@@ -153,6 +153,7 @@ mod split_closed_matrix {
     fn authenticate(user: &str, service: &str) -> Request {
         Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             service: Some(service.into()),

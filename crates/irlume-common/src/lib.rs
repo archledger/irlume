@@ -722,6 +722,10 @@ pub enum Request {
         /// or intent assertion. Older daemons ignore this opt-in.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         guidance: bool,
+        /// Allow multi-hint detailed coaching transitions when `guidance` is
+        /// also true. Older daemons ignore this field and emit coarse guidance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extended_guidance: bool,
         /// Opt in to typed hardware errors. Omitted/false preserves legacy
         /// Error replies; older daemons ignore this additional request field.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -744,6 +748,10 @@ pub enum Request {
         /// `VerifyTest` with `Error("bad request")`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         guidance: bool,
+        /// Allow multi-hint detailed coaching transitions when `guidance` is
+        /// also true. Older daemons ignore this field and emit coarse guidance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extended_guidance: bool,
         /// Opt in to typed hardware and posture errors.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         structured_errors: bool,
@@ -2063,11 +2071,25 @@ pub struct CameraGroupProfileSummary {
     pub last_captured_at: Option<u64>,
 }
 
-/// Advisory transitions for an opted-in verification. Neither is a decision.
+/// Maximum number of `Response::AuthGuidance` frames accepted or emitted
+/// during a single detailed-guidance verification exchange.
+pub const MAX_GUIDANCE_EVENTS: usize = 32;
+
+/// Advisory transitions for an opted-in verification. None is a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthGuidance {
     LookTowardCamera,
+    MoveCloser,
+    MoveFarther,
+    CenterFace,
+    TooBright,
+    TooDark,
+    SingleFaceOnly,
+    HoldStill,
     Clear,
+    /// Forward-compatibility fallback for future daemon guidance variants.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Assurance tier that produced a camera-evaluated authentication verdict
@@ -4785,6 +4807,7 @@ mod tests {
             old,
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user,
                 service: Some(service),
@@ -4794,6 +4817,7 @@ mod tests {
 
         let without_attestation = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "alice".into(),
             service: Some("kde".into()),
@@ -4808,6 +4832,7 @@ mod tests {
 
         let new = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "alice".into(),
             service: Some("sudo".into()),
@@ -4819,6 +4844,7 @@ mod tests {
             round_trip,
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user,
                 service: Some(service),
@@ -5029,6 +5055,7 @@ mod live_status_request_tests {
     fn verify_test_wire_shape_omits_false_flags_and_is_unknown_to_legacy_decoders() {
         let minimal = super::Request::VerifyTest {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "alice".into(),
         };
@@ -5040,6 +5067,7 @@ mod live_status_request_tests {
             decoded_minimal,
             super::Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 ref user,
             } if user == "alice"
@@ -5047,6 +5075,7 @@ mod live_status_request_tests {
 
         let full = super::Request::VerifyTest {
             guidance: true,
+            extended_guidance: false,
             structured_errors: true,
             user: "alice".into(),
         };
@@ -5061,6 +5090,7 @@ mod live_status_request_tests {
             decoded_full,
             super::Request::VerifyTest {
                 guidance: true,
+                extended_guidance: false,
                 structured_errors: true,
                 ref user,
             } if user == "alice"
@@ -5077,6 +5107,82 @@ mod live_status_request_tests {
             serde_json::from_str::<OlderDaemonRequest>(&full_wire).is_err(),
             "older daemons must reject VerifyTest as an unknown variant"
         );
+    }
+
+    #[test]
+    fn auth_guidance_detailed_variants_and_extended_flag_are_wire_compatible() {
+        let legacy_verify =
+            r#"{"VerifyTest":{"guidance":true,"structured_errors":true,"user":"alice"}}"#;
+        let decoded: super::Request = serde_json::from_str(legacy_verify)
+            .expect("legacy VerifyTest without extended_guidance");
+        assert!(matches!(
+            decoded,
+            super::Request::VerifyTest {
+                guidance: true,
+                extended_guidance: false,
+                structured_errors: true,
+                ref user,
+            } if user == "alice"
+        ));
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy_verify);
+
+        let detailed = super::Request::VerifyTest {
+            guidance: true,
+            extended_guidance: true,
+            structured_errors: true,
+            user: "alice".into(),
+        };
+        let detailed_wire = serde_json::to_string(&detailed).unwrap();
+        assert!(detailed_wire.contains(r#""extended_guidance":true"#));
+        assert!(matches!(
+            serde_json::from_str::<super::Request>(&detailed_wire).unwrap(),
+            super::Request::VerifyTest {
+                guidance: true,
+                extended_guidance: true,
+                structured_errors: true,
+                ref user,
+            } if user == "alice"
+        ));
+
+        let legacy_auth = r#"{"Authenticate":{"user":"alice","service":null}}"#;
+        let decoded_auth: super::Request = serde_json::from_str(legacy_auth)
+            .expect("legacy Authenticate without extended_guidance");
+        assert!(matches!(
+            decoded_auth,
+            super::Request::Authenticate {
+                guidance: false,
+                extended_guidance: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&decoded_auth).unwrap(), legacy_auth);
+
+        for variant in [
+            super::AuthGuidance::LookTowardCamera,
+            super::AuthGuidance::MoveCloser,
+            super::AuthGuidance::MoveFarther,
+            super::AuthGuidance::CenterFace,
+            super::AuthGuidance::TooBright,
+            super::AuthGuidance::TooDark,
+            super::AuthGuidance::SingleFaceOnly,
+            super::AuthGuidance::HoldStill,
+            super::AuthGuidance::Clear,
+        ] {
+            let wire = serde_json::to_string(&super::Response::AuthGuidance(variant)).unwrap();
+            let round_trip: super::Response = serde_json::from_str(&wire).unwrap();
+            assert!(
+                matches!(round_trip, super::Response::AuthGuidance(v) if v == variant),
+                "round-trip failed for {variant:?}: {wire}"
+            );
+        }
+
+        let future: super::Response =
+            serde_json::from_str(r#"{"AuthGuidance":"FutureCoachingHint"}"#)
+                .expect("unknown AuthGuidance variant must decode to Unknown");
+        assert!(matches!(
+            future,
+            super::Response::AuthGuidance(super::AuthGuidance::Unknown)
+        ));
     }
 
     #[test]

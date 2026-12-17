@@ -160,6 +160,7 @@ mod split_authentication_gates {
         match entry {
             Entry::Authenticate => Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: user.into(),
                 service: None,

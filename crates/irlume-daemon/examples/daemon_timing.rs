@@ -399,6 +399,7 @@ fn trial_on_stream(
 ) -> Result<TrialTiming, String> {
     let request = encode_request(&Request::Authenticate {
         guidance: false,
+        extended_guidance: false,
         user: options.user.clone(),
         service: options.service.clone(),
         structured_errors: true,

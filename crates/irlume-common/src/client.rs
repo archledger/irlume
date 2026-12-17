@@ -21,7 +21,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 mod guidance;
-pub use guidance::verify_with_guidance;
+pub use guidance::{verify_with_detailed_guidance, verify_with_guidance};
 #[cfg(test)]
 mod guidance_tests;
 mod position_session;
@@ -978,6 +978,7 @@ mod tests {
     fn oversized_request() -> Request {
         Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "a".repeat(8 * 1024 * 1024),
             service: None,

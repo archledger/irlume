@@ -968,9 +968,22 @@
     },
     "authTestGuidanceData": {
       "type": "object",
-      "description": "Opt-in positioning advice for an ongoing verification. Null clears the suggestion.",
+      "description": "Opt-in positioning and lighting coaching for an ongoing verification. Plain `--guidance` emits only `hint` (`look-toward-camera` or null); `--guidance=detailed` also emits `coaching` (one of eight categorical coaching codes or null on clear). Null clears the suggestion.",
       "properties": {
-        "hint": { "enum": ["look-toward-camera", null] }
+        "hint": { "enum": ["look-toward-camera", null] },
+        "coaching": {
+          "enum": [
+            "look-toward-camera",
+            "move-closer",
+            "move-farther",
+            "center-face",
+            "too-bright",
+            "too-dark",
+            "single-face-only",
+            "hold-still",
+            null
+          ]
+        }
       },
       "required": ["hint"],
       "additionalProperties": false

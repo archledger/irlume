@@ -32,12 +32,35 @@ class ContractTests(unittest.TestCase):
         for hint in ("look-toward-camera", None):
             line["data"] = {"hint": hint}
             self.assertEqual(validate(line, event=True), [])
-        for invalid in ({}, {"hint": "unknown"}, {"hint": None, "score": 0.5}):
+        for coaching in (
+            "look-toward-camera",
+            "move-closer",
+            "move-farther",
+            "center-face",
+            "too-bright",
+            "too-dark",
+            "single-face-only",
+            "hold-still",
+        ):
+            line["data"] = {"hint": "look-toward-camera", "coaching": coaching}
+            self.assertEqual(validate(line, event=True), [], coaching)
+        line["data"] = {"hint": None, "coaching": None}
+        self.assertEqual(validate(line, event=True), [])
+        for invalid in (
+            {},
+            {"hint": "unknown"},
+            {"hint": "look-toward-camera", "coaching": "spoof-detected"},
+            {"hint": None, "score": 0.5},
+        ):
             line["data"] = invalid
-            self.assertTrue(validate(line, event=True))
+            self.assertTrue(validate(line, event=True), invalid)
         line["data"] = {"hint": None}
         line["terminal"] = True
         self.assertTrue(validate(line, event=True))
+        self.assertIn(
+            "auth-test-detailed-guidance",
+            CONFORMANCE.STREAMING_CAPABILITY_REFUSALS,
+        )
 
     def test_status_observation_fields_are_optional_booleans(self):
         validate, note = CONFORMANCE.load_validator(

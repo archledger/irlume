@@ -27,12 +27,13 @@ pub(super) struct Notification {
     reader: UnixStream,
     writer: Arc<Mutex<Option<UnixStream>>>,
     guidance: Option<Arc<VerificationHint>>,
-    shown: bool,
+    shown: Option<AuthGuidance>,
+    sent_events: usize,
 }
 
 impl Notification {
-    pub(super) fn enable_guidance(&mut self, scope: &mut OperationScope) {
-        let hint = Arc::new(VerificationHint::default());
+    pub(super) fn enable_guidance(&mut self, scope: &mut OperationScope, extended: bool) {
+        let hint = Arc::new(VerificationHint::new(extended));
         scope.guidance = Some(Arc::clone(&hint));
         self.guidance = Some(hint);
     }
@@ -41,20 +42,37 @@ impl Notification {
         let Some(hint) = &self.guidance else {
             return Ok(());
         };
-        let visible = hint.visible_at(now, self.shown);
-        if self.shown != visible {
-            let event = if visible {
-                AuthGuidance::LookTowardCamera
-            } else {
-                AuthGuidance::Clear
-            };
-            if send_guidance(event, |line| {
-                enrollment_session::try_write_optional(stream, line)
-            })? {
-                self.shown = visible;
-                if !visible {
-                    self.guidance = None;
+        let extended = hint.is_extended();
+        let desired = hint.desired_at(now, self.shown);
+        if self.shown == desired {
+            return Ok(());
+        }
+        let event = match desired {
+            Some(next) => {
+                // Always reserve the final slot of MAX_GUIDANCE_EVENTS for Clear
+                // so a busy session never leaves a stale hint without budget.
+                if extended && self.sent_events + 1 >= irlume_common::MAX_GUIDANCE_EVENTS {
+                    return Ok(());
                 }
+                next
+            }
+            None => {
+                if extended && self.sent_events >= irlume_common::MAX_GUIDANCE_EVENTS {
+                    self.guidance = None;
+                    return Ok(());
+                }
+                AuthGuidance::Clear
+            }
+        };
+        if send_guidance(event, |line| {
+            enrollment_session::try_write_optional(stream, line)
+        })? {
+            self.shown = desired;
+            self.sent_events += 1;
+            if (!extended && desired.is_none())
+                || (extended && self.sent_events >= irlume_common::MAX_GUIDANCE_EVENTS)
+            {
+                self.guidance = None;
             }
         }
         Ok(())
@@ -116,7 +134,8 @@ pub(super) fn channel(notify: bool) -> (ReplySender, Receiver<WorkerReply>, Opti
             reader,
             writer: Arc::new(Mutex::new(Some(writer))),
             guidance: None,
-            shown: false,
+            shown: None,
+            sent_events: 0,
         }),
         _ => None,
     };
@@ -279,7 +298,7 @@ mod tests {
             crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
         let (tx, rx, wake) = channel(true);
         let mut wake = wake.unwrap();
-        wake.enable_guidance(&mut scope);
+        wake.enable_guidance(&mut scope, false);
         let (server, client) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(4)))
@@ -299,7 +318,10 @@ mod tests {
                     Instant::now() + Duration::from_secs(6),
                 )
             });
-            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(1)));
+            scope.verification_guidance(Some((
+                AuthGuidance::LookTowardCamera,
+                Instant::now() + Duration::from_secs(1),
+            )));
             assert!(matches!(
                 read_response(&mut reader),
                 Response::AuthGuidance(AuthGuidance::LookTowardCamera)
@@ -308,7 +330,10 @@ mod tests {
                 read_response(&mut reader),
                 Response::AuthGuidance(AuthGuidance::Clear)
             ));
-            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(5)));
+            scope.verification_guidance(Some((
+                AuthGuidance::LookTowardCamera,
+                Instant::now() + Duration::from_secs(5),
+            )));
             tx.send(Response::Error("terminal".into()).into()).unwrap();
             assert!(matches!(read_response(&mut reader),Response::Error(s) if s=="terminal"));
             waiter.join().unwrap().unwrap();
@@ -325,10 +350,13 @@ mod tests {
         let (tx, rx, wake) = channel(true);
         let mut wake = wake.unwrap();
         assert!(!scope.wants_verification_guidance());
-        wake.enable_guidance(&mut scope);
+        wake.enable_guidance(&mut scope, false);
         assert!(scope.clone().wants_verification_guidance());
         assert!(!other.wants_verification_guidance());
-        scope.verification_guidance(Some(Instant::now() + Duration::from_secs(3)));
+        scope.verification_guidance(Some((
+            AuthGuidance::LookTowardCamera,
+            Instant::now() + Duration::from_secs(3),
+        )));
         scope.verification_guidance(None);
         let (server, client) = UnixStream::pair().unwrap();
         wake.pump_guidance(&server, Instant::now()).unwrap();
@@ -352,17 +380,17 @@ mod tests {
             crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
         let (_tx, _rx, wake) = channel(true);
         let mut wake = wake.unwrap();
-        wake.enable_guidance(&mut scope);
+        wake.enable_guidance(&mut scope, false);
         let (server, client) = UnixStream::pair().unwrap();
         let mut reader = BufReader::new(client);
         let now = Instant::now();
         let deadline = now + Duration::from_secs(5);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
         scope.verification_guidance(None);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
         drop(server);
         assert!(matches!(
@@ -384,7 +412,7 @@ mod tests {
             crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
         let (_tx, rx, wake) = channel(true);
         let mut wake = wake.unwrap();
-        wake.enable_guidance(&mut scope);
+        wake.enable_guidance(&mut scope, false);
         let (mut server, mut client) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -408,16 +436,16 @@ mod tests {
             filled
         };
         let filled = fill(&mut server);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, Instant::now()).unwrap();
-        assert!(!wake.shown);
+        assert!(wake.shown.is_none());
         scope.verification_guidance(None);
         client.read_exact(&mut vec![0; filled]).unwrap();
         wake.pump_guidance(&server, Instant::now()).unwrap();
-        assert!(!wake.shown);
-        scope.verification_guidance(Some(deadline));
+        assert!(wake.shown.is_none());
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, Instant::now()).unwrap();
-        assert!(wake.shown);
+        assert_eq!(wake.shown, Some(AuthGuidance::LookTowardCamera));
         assert!(matches!(
             read_response(&mut BufReader::new(&client)),
             Response::AuthGuidance(AuthGuidance::LookTowardCamera)
@@ -425,7 +453,7 @@ mod tests {
         fill(&mut server);
         scope.verification_guidance(None);
         wake.pump_guidance(&server, Instant::now()).unwrap();
-        assert!(wake.shown);
+        assert_eq!(wake.shown, Some(AuthGuidance::LookTowardCamera));
         let link = ClientLink::default();
         assert!(link.claim());
         let stop = CancelToken::new();
@@ -460,6 +488,84 @@ mod tests {
         assert!(!send_guidance(LookTowardCamera, |_| Ok(0)).unwrap());
         assert!(send_guidance(LookTowardCamera, |_| Ok(1)).is_err());
         assert!(send_guidance(LookTowardCamera, |line| Ok(line.len())).unwrap());
+    }
+
+    #[test]
+    fn legacy_guidance_mode_collapses_detailed_hints_and_keeps_one_show_one_clear() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        use irlume_common::AuthGuidance::{CenterFace, Clear, LookTowardCamera, MoveCloser};
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+
+        // Legacy mode (extended = false): ignores non-LookTowardCamera hints,
+        // and emits at most one LookTowardCamera and one Clear.
+        {
+            let mut scope = crate::diagnostics::DiagnosticState::default()
+                .begin(OperationClass::Authentication);
+            let (_tx, _rx, wake) = channel(true);
+            let mut wake = wake.unwrap();
+            wake.enable_guidance(&mut scope, false);
+            assert!(scope.wants_verification_guidance());
+            assert!(!scope.wants_extended_verification_guidance());
+            let (server, client) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(client);
+
+            scope.verification_guidance(Some((MoveCloser, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            scope.verification_guidance(Some((LookTowardCamera, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            scope.verification_guidance(Some((CenterFace, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            // After the one clear, further LookTowardCamera events are ignored.
+            scope.verification_guidance(Some((LookTowardCamera, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            drop(server);
+
+            assert!(matches!(
+                read_response(&mut reader),
+                Response::AuthGuidance(LookTowardCamera)
+            ));
+            assert!(matches!(
+                read_response(&mut reader),
+                Response::AuthGuidance(Clear)
+            ));
+            assert!(reader.fill_buf().unwrap().is_empty());
+        }
+
+        // Extended mode (extended = true): streams MoveCloser -> CenterFace -> Clear
+        // cleanly, deduplicates identical hints, and allows a later hint after Clear.
+        {
+            let mut scope = crate::diagnostics::DiagnosticState::default()
+                .begin(OperationClass::Authentication);
+            let (_tx, _rx, wake) = channel(true);
+            let mut wake = wake.unwrap();
+            wake.enable_guidance(&mut scope, true);
+            assert!(scope.wants_verification_guidance());
+            assert!(scope.wants_extended_verification_guidance());
+            let (server, client) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(client);
+
+            scope.verification_guidance(Some((MoveCloser, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            // Duplicate pump emits nothing.
+            wake.pump_guidance(&server, now).unwrap();
+            scope.verification_guidance(Some((CenterFace, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            scope.verification_guidance(None);
+            wake.pump_guidance(&server, now).unwrap();
+            scope.verification_guidance(Some((LookTowardCamera, deadline)));
+            wake.pump_guidance(&server, now).unwrap();
+            drop(server);
+
+            for expected in [MoveCloser, CenterFace, Clear, LookTowardCamera] {
+                assert!(matches!(
+                    read_response(&mut reader),
+                    Response::AuthGuidance(got) if got == expected
+                ));
+            }
+            assert!(reader.fill_buf().unwrap().is_empty());
+        }
     }
 
     #[test]

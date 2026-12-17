@@ -81,6 +81,12 @@ STREAMING_CAPABILITY_REFUSALS = {
         (["auth", "test", "--guidance"], "usage-error"),
         (["auth", "test", "--events=jsonl", "--guidance", "--guidance"], "usage-error"),
     ],
+    "auth-test-detailed-guidance": [
+        (["auth", "test", "--guidance=detailed"], "usage-error"),
+        (["auth", "test", "--events=jsonl", "--guidance=bogus"], "usage-error"),
+        (["auth", "test", "--events=jsonl", "--guidance", "--guidance=detailed"], "usage-error"),
+        (["auth", "test", "--events=jsonl", "--guidance=detailed", "--guidance=detailed"], "usage-error"),
+    ],
     "camera-diagnostics": [
         # Runs a bounded, gated capture through the daemon, so this script must
         # not invoke it for real. Accepting an events flag and dropping it would

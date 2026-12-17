@@ -1150,13 +1150,14 @@ impl App {
             ),
             Suspend::MoreAction(invocation) => {
                 let args = invocation.args(&self.user);
-                if invocation.action.args == ["auth", "test", "--events=jsonl"] {
+                if invocation
+                    .action
+                    .args
+                    .starts_with(&["auth", "test", "--events=jsonl"])
+                {
                     println!("Look at the camera for the authentication test.");
-                    match actions::auth_test_feedback(
-                        std::process::Command::new(Self::self_exe())
-                            .args(&args)
-                            .output(),
-                    ) {
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    match run_streaming_auth_test(Self::self_exe(), &args) {
                         Ok(outcome) if outcome.granted => self.log('✓', outcome.message),
                         Ok(outcome) => self.set_error(outcome.message),
                         Err(message) => self.set_error(message),
@@ -2174,4 +2175,47 @@ pub(super) fn legacy_enroll_worker(
     let _ = send(WMsg::Done {
         ambient_lit: ambient_lit_total,
     });
+}
+
+fn run_streaming_auth_test(
+    exe: String,
+    args: &[String],
+) -> Result<actions::AuthTestOutcome, &'static str> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start the authentication test.")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Could not capture authentication test output.")?;
+    let mut last_line: Option<String> = None;
+    let mut last_printed: Option<&'static str> = None;
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(msg) = actions::guidance_line_for_event(&line) {
+            if last_printed != Some(msg) {
+                println!("  {msg}");
+                let _ = std::io::stdout().flush();
+                last_printed = Some(msg);
+            }
+        } else if actions::is_guidance_clear_event(&line) {
+            last_printed = None;
+        }
+        last_line = Some(line);
+    }
+    let status = child
+        .wait()
+        .map_err(|_| "Authentication test ended before exit status was available.")?;
+    actions::auth_test_feedback_from_stream(status, last_line.as_deref())
 }

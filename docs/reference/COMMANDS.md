@@ -217,7 +217,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 5b8b1db4303c3b85395a4b1acf275e570cc0241785e1a79d2d98e2616d211e20 -->
+<!-- parser option inventory sha256: 01c6d39621d427b1c672eb3416cf0f095ed2803949835fab958af6a9ed9ad6c8 -->
 
 ```text
 irlume - local face authentication
@@ -339,7 +339,7 @@ MACHINE-READABLE OUTPUT (for desktop integrations; see docs/reference/INTEGRATIO
                         camera census, camera diagnostics, login status, login plan/apply/
                         verify/rollback: one line of JSON on stdout, stable check ids and error
                         codes, nothing else printed
-  auth test --events=jsonl [--guidance] [--user USER]
+  auth test --events=jsonl [--guidance | --guidance=detailed] [--user USER]
                         streams one JSON document per line once started;
                         a refusal before streaming is one JSON error document
   --contract N          declare the contract version you implement; omitted

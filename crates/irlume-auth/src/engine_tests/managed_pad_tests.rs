@@ -10,16 +10,17 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
-    use crate::guidance::Miss;
+    use crate::guidance::{Miss, RetryHint};
+    use irlume_common::AuthGuidance;
     use std::sync::Mutex;
     #[derive(Default)]
-    struct Sink(Mutex<Vec<Option<Instant>>>);
+    struct Sink(Mutex<Vec<Option<(AuthGuidance, Instant)>>>);
     impl irlume_common::diagnostics::DiagnosticSink for Sink {
         fn wants_verification_guidance(&self) -> bool {
             true
         }
-        fn verification_guidance(&self, until: Option<Instant>) {
-            self.0.lock().unwrap().push(until);
+        fn verification_guidance(&self, state: Option<(AuthGuidance, Instant)>) {
+            self.0.lock().unwrap().push(state);
         }
     }
     let _guard = env_guard();
@@ -35,13 +36,16 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
             |engine, hint| {
                 calls += 1;
                 if calls == 3 {
-                    assert_eq!(*sink.0.lock().unwrap(), [Some(end)]);
+                    assert_eq!(
+                        *sink.0.lock().unwrap(),
+                        [Some((AuthGuidance::LookTowardCamera, end))]
+                    );
                     return Err(CapturePathError::ConcurrentPair(
                         irlume_common::Error::Hardware("tail".into()),
                     ));
                 }
                 clock.set(clock.get() + Duration::from_millis(125));
-                *hint = Some(Miss::Turned);
+                *hint = Some(RetryHint::Legacy(Miss::Turned));
                 let mut sample = visible_pair_sample(engine, calls, 0.2, false);
                 sample.assessment.verdict = Verdict::Uncertain;
                 sample.assessment.rgb_pad = PadEvidence::NotApplicable;
@@ -56,13 +60,186 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
         );
         if expected {
             assert!(matches!(outcome, Err(CapturePathError::ConcurrentPair(_))));
-            assert_eq!(*sink.0.lock().unwrap(), [Some(end), None]);
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((AuthGuidance::LookTowardCamera, end)), None]
+            );
         } else {
             assert!(outcome.is_ok());
             assert_eq!(calls, 2);
             assert!(sink.0.lock().unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
+    use crate::guidance::{CoachingReason, RetryHint};
+    use irlume_common::AuthGuidance;
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct DetailedSink(Mutex<Vec<Option<(AuthGuidance, Instant)>>>);
+    impl irlume_common::diagnostics::DiagnosticSink for DetailedSink {
+        fn wants_verification_guidance(&self) -> bool {
+            true
+        }
+        fn wants_extended_verification_guidance(&self) -> bool {
+            true
+        }
+        fn verification_guidance(&self, state: Option<(AuthGuidance, Instant)>) {
+            self.0.lock().unwrap().push(state);
+        }
+    }
+    let _guard = env_guard();
+    let mut state = shared();
+    let sink = DetailedSink::default();
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let end = start + Duration::from_secs(2);
+    let mut calls = 0;
+    let outcome = state.engine.collect_concurrent_with_retry_observer(
+        end,
+        |engine, hint| {
+            calls += 1;
+            clock.set(clock.get() + Duration::from_millis(110));
+            match calls {
+                1 | 2 => {
+                    *hint = Some(RetryHint::Detailed(CoachingReason::MoveCloser));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                3 => {
+                    // Higher priority SingleFaceOnly preempts immediately inside 300ms freeze.
+                    *hint = Some(RetryHint::Detailed(CoachingReason::SingleFaceOnly));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                4 => {
+                    // Spoof terminates immediately and clears active guidance on drop.
+                    *hint = None;
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Spoof;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                _ => unreachable!("Spoof terminates the retry loop"),
+            }
+        },
+        &sink,
+        || clock.get(),
+    );
+    assert!(outcome.is_ok());
+    assert_eq!(calls, 4);
+    assert_eq!(
+        *sink.0.lock().unwrap(),
+        [
+            Some((AuthGuidance::MoveCloser, end)),
+            Some((AuthGuidance::SingleFaceOnly, end)),
+            None,
+        ]
+    );
+}
+
+#[test]
+fn assess_pair_reject_clears_prev_center_for_guidance() {
+    use irlume_camera::contracts::StreamRole;
+    use irlume_camera::test_support::{
+        bound_uniform_frame, uniform_ir_stats, Camera, Endpoint, Guard as CameraGuard,
+    };
+    use irlume_common::split_key::SplitDomain;
+    const RGB: &str = "/dev/irlume-guidance-skew-rgb";
+    const IR: &str = "/dev/irlume-guidance-skew-ir";
+    let _guard = env_guard();
+    let mut state = shared();
+    let _camera = CameraGuard::install(&[Camera {
+        topology: "/devices/guidance-skew-pair".into(),
+        identity: "1234:0099:pair".into(),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: SplitDomain::Usb2,
+        ports: vec![1],
+        endpoints: vec![
+            Endpoint {
+                path: RGB.into(),
+                formats: vec![*b"YUYV"],
+            },
+            Endpoint {
+                path: IR.into(),
+                formats: vec![*b"GREY"],
+            },
+        ],
+    }])
+    .expect("install synthetic camera guard");
+    let engine = &mut state.engine;
+    let operation = engine
+        .acquire_account_camera(
+            &[RGB, IR],
+            irlume_camera::lease::CameraOperationKind::Authentication,
+            Duration::from_secs(1),
+        )
+        .expect("acquire synthetic account camera");
+    let t0 = Instant::now();
+    let stale = t0 + MAX_CROSS_SPECTRUM_SKEW + Duration::from_secs(2);
+    let rgb = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(RGB, StreamRole::Rgb)
+            .expect("rgb frame binding"),
+        t0,
+    );
+    let ir = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(IR, StreamRole::Ir)
+            .expect("ir frame binding"),
+        stale,
+    );
+    let mut hint = None;
+    let mut prev_center = Some((0.5, 0.5));
+    let deferred = engine
+        .assess_pair_with_guidance(
+            PairCapture::Ordinary(rgb, ir, uniform_ir_stats()),
+            (Vec::new(), None),
+            PairAssessmentContext {
+                operation: &operation,
+                capture_mode: None,
+                sequential: false,
+                pair_sequential_retried: false,
+                rgb_hard_retried: false,
+                held_sessions: true,
+                ir_ms: Some(1),
+                rgb_pad_score: None,
+                diagnostics: &(),
+            },
+            Some(crate::guidance::GuidanceSlot {
+                hint: &mut hint,
+                prev_center: &mut prev_center,
+            }),
+        )
+        .ok()
+        .expect("stale pair rejects cleanly as Uncertain");
+    assert_eq!(deferred.assessment.verdict, Verdict::Uncertain);
+    assert_eq!(hint, None);
+    assert_eq!(
+        prev_center, None,
+        "EligiblePairEvidence::Reject must clear prev_center so HoldStill never spans a skew gap"
+    );
 }
 
 #[test]

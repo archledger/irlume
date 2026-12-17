@@ -117,7 +117,7 @@ MACHINE-READABLE OUTPUT (for desktop integrations; see docs/reference/INTEGRATIO
                         camera census, camera diagnostics, login status, login plan/apply/
                         verify/rollback: one line of JSON on stdout, stable check ids and error
                         codes, nothing else printed
-  auth test --events=jsonl [--guidance] [--user USER]
+  auth test --events=jsonl [--guidance | --guidance=detailed] [--user USER]
                         streams one JSON document per line once started;
                         a refusal before streaming is one JSON error document
   --contract N          declare the contract version you implement; omitted

@@ -763,45 +763,90 @@ pub(crate) struct OperationScope {
     pub(super) guidance: Option<Arc<VerificationHint>>,
 }
 
-/// The latest desired interval for this connection. The worker never waits
-/// for the reader. Only sending a hint uses up the connection's allowance.
-#[derive(Default)]
+struct VerificationHintState {
+    desired: Option<(irlume_common::AuthGuidance, Instant)>,
+    cleared: bool,
+}
+
+/// The latest desired guidance state for this connection. The worker never
+/// waits for the reader. Only sending a hint uses up the connection's
+/// allowance.
 pub(super) struct VerificationHint {
-    origin: OnceLock<Instant>,
-    until_ns: AtomicU64,
-    cleared: AtomicBool,
+    extended: bool,
+    state: Mutex<VerificationHintState>,
 }
 
 impl VerificationHint {
-    pub(super) fn visible_at(&self, now: Instant, shown: bool) -> bool {
-        // Only the waiter knows whether the show reached the socket. Before
-        // that, an unsent interval may be replaced. Afterward, latch its
-        // first clear even if a new streak starts before the next poll.
-        if !shown {
-            self.cleared.swap(false, Ordering::AcqRel);
+    pub(super) fn new(extended: bool) -> Self {
+        Self {
+            extended,
+            state: Mutex::new(VerificationHintState {
+                desired: None,
+                cleared: false,
+            }),
         }
-        self.active_until().is_some_and(|end| now < end) && !self.cleared.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_extended(&self) -> bool {
+        self.extended
+    }
+
+    pub(super) fn desired_at(
+        &self,
+        now: Instant,
+        shown: Option<irlume_common::AuthGuidance>,
+    ) -> Option<irlume_common::AuthGuidance> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.extended {
+            // Only the waiter knows whether the show reached the socket. Before
+            // that, an unsent interval may be replaced. Afterward, latch its
+            // first clear even if a new streak starts before the next poll.
+            if shown.is_none() {
+                guard.cleared = false;
+            }
+            if guard.cleared {
+                return None;
+            }
+            return match guard.desired {
+                Some((irlume_common::AuthGuidance::LookTowardCamera, end)) if now < end => {
+                    Some(irlume_common::AuthGuidance::LookTowardCamera)
+                }
+                _ => None,
+            };
+        }
+        match guard.desired {
+            Some((hint, end)) if now < end => Some(hint),
+            _ => None,
+        }
     }
 
     pub(super) fn active_until(&self) -> Option<Instant> {
-        let ns = self.until_ns.load(Ordering::Acquire);
-        if ns == 0 {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.extended && guard.cleared {
             return None;
         }
-        self.origin.get()?.checked_add(Duration::from_nanos(ns))
+        guard.desired.map(|(_, end)| end)
     }
 
-    fn publish(&self, until: Option<Instant>) {
-        let ns = until
-            .and_then(|end| {
-                let origin = *self.origin.get_or_init(Instant::now);
-                u64::try_from(end.saturating_duration_since(origin).as_nanos()).ok()
-            })
-            .unwrap_or(0);
-        self.until_ns.store(ns, Ordering::Release);
-        if ns == 0 {
-            self.cleared.store(true, Ordering::Release);
+    fn publish(&self, state: Option<(irlume_common::AuthGuidance, Instant)>) {
+        let normalized = state.and_then(|(hint, end)| match hint {
+            irlume_common::AuthGuidance::Clear | irlume_common::AuthGuidance::Unknown => None,
+            other => Some((other, end)),
+        });
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.extended {
+            match normalized {
+                Some((irlume_common::AuthGuidance::LookTowardCamera, end)) => {
+                    guard.desired = Some((irlume_common::AuthGuidance::LookTowardCamera, end));
+                }
+                _ => {
+                    guard.desired = None;
+                    guard.cleared = true;
+                }
+            }
+            return;
         }
+        guard.desired = normalized;
     }
 }
 
@@ -922,9 +967,15 @@ impl DiagnosticSink for OperationScope {
         self.guidance.is_some()
     }
 
-    fn verification_guidance(&self, until: Option<Instant>) {
+    fn wants_extended_verification_guidance(&self) -> bool {
+        self.guidance
+            .as_ref()
+            .is_some_and(|hint| hint.is_extended())
+    }
+
+    fn verification_guidance(&self, state: Option<(irlume_common::AuthGuidance, Instant)>) {
         if let Some(hint) = &self.guidance {
-            hint.publish(until);
+            hint.publish(state);
         }
     }
 

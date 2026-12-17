@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add prioritized, hysteresis-debounced live verification coaching for the
+  managed concurrent RGB+IR path via additive `AuthGuidance` wire variants,
+  opt-in `extended_guidance` on `Request::VerifyTest` and
+  `Request::Authenticate`, Machine API capability
+  `auth-test-detailed-guidance` (`irlume auth test --events=jsonl
+  --guidance=detailed` emitting optional `coaching` codes `single-face-only`,
+  `too-bright`, `too-dark`, `move-farther`, `move-closer`, `center-face`,
+  `look-toward-camera`, `hold-still`, or `null`), and live terminal coaching in
+  the TUI's "Test authentication for this account" action. Keeps plain
+  `--guidance` (`auth-test-guidance`), bare `irlume auth test` usage-error
+  conformance, TUI `[i]` (`IdentifyFor`), `Error::PrivacyShutter`, and
+  `irlume-pam` unchanged, and never inspects PAD or match scores.
 - Parse Microsoft UVC 1.5 `MetadataId_CaptureStats` (`id = 3`, 80 bytes) in a
   single pass alongside `MetadataId_FrameIllumination` (`id = 6`), add
   descriptor-gated, selector-isolated `MSXU_CONTROL_METADATA` (`0x09`) opt-in

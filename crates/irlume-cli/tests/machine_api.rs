@@ -520,12 +520,14 @@ fn every_doctor_check_id_is_documented_and_every_documented_id_exists() {
         undocumented.is_empty(),
         "these check ids ship without a row in the MACHINE-API.md registry: {undocumented:?}"
     );
-    // Two documented ids are conditionally present rather than always
+    // Three documented ids are conditionally present rather than always
     // emitted (the registry table says so): `pam-faillock` only under root
     // with the faillock binary answering, `camera-groups` only when groups
-    // exist or the secondary store cannot be read. They are allowed to be
-    // absent from a run; an id NOT in that allowlist must report every time.
-    const CONDITIONALLY_PRESENT: &[&str] = &["camera-groups", "pam-faillock"];
+    // exist or the secondary store cannot be read, and `model-cache` only when
+    // the running daemon reports a prepacked ONNX cache summary on `Health`.
+    // They are allowed to be absent from a run; an id NOT in that allowlist
+    // must report every time.
+    const CONDITIONALLY_PRESENT: &[&str] = &["camera-groups", "model-cache", "pam-faillock"];
     let missing: Vec<_> = documented
         .difference(&emitted)
         .filter(|id| !CONDITIONALLY_PRESENT.contains(id))
@@ -569,6 +571,85 @@ fn doctor_onnxruntime_check_names_its_resolved_candidate() {
             .is_some_and(|detail| !detail.is_empty()),
         "onnxruntime must identify its resolved candidate and verdict: {check}"
     );
+}
+
+#[test]
+fn doctor_model_cache_check_renders_daemon_health_summary() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = std::env::temp_dir().join(format!("irlume-doctor-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let sock_path = dir.join("irlume.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake daemon");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    if reader.read_line(&mut line).is_ok() {
+                        let resp = match serde_json::from_str::<irlume_common::Request>(&line) {
+                            Ok(irlume_common::Request::Health) => irlume_common::Response::Health {
+                                tier: "secure".into(),
+                                rgb_dev: None,
+                                ir_dev: None,
+                                mesh: true,
+                                adapter: false,
+                                rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+                                ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                                apparmor: None,
+                                split_trust: Some(false),
+                                model_cache: Some(irlume_common::ModelCacheStatus::Active {
+                                    cached_roles: vec!["recognizer".into(), "rgb_pad".into()],
+                                    fsverity_active: true,
+                                    disk_bytes: 950 * 1024 * 1024,
+                                }),
+                            },
+                            _ => irlume_common::Response::Error("unsupported".into()),
+                        };
+                        let encoded = serde_json::to_string(&resp).unwrap();
+                        let _ = writeln!(stream, "{encoded}");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["doctor", "--json"])
+        .env("IRLUME_SOCKET", &sock_path)
+        .output()
+        .expect("run irlume");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    server.join().expect("join fake daemon");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let check = document["data"]["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["id"] == "model-cache")
+        .cloned()
+        .expect("model-cache check present when daemon reports Health.model_cache");
+    assert_eq!(check["state"], "pass");
+    let detail = check["detail"].as_str().expect("detail string");
+    assert!(detail.contains("recognizer, rgb_pad"), "{detail}");
+    assert!(detail.contains("fs-verity active"), "{detail}");
+    assert!(detail.contains("950 MiB"), "{detail}");
 }
 
 #[test]

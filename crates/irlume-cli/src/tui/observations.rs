@@ -327,6 +327,7 @@ impl LightState {
                 // The experimental split opt-in is status's and doctor's to
                 // report (ADR-0032, amendment 2026-10-13).
                 split_trust: _,
+                model_cache: _,
             }) => Some(HealthInfo {
                 tier,
                 rgb_dev,

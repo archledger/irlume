@@ -445,10 +445,9 @@ fn remove_source_files() -> Result<String, String> {
     }
     targets.extend(source_file_targets());
     let _ = std::fs::remove_dir_all("/etc/systemd/system/irlumed.service.d");
-    // The model tree (the two common source-install prefixes).
-    for d in ["/usr/share/irlume", "/usr/local/share/irlume"] {
-        let _ = std::fs::remove_dir_all(d);
-    }
+    // Model share dirs (common source-install prefixes) and the derived
+    // host-local prepacked ONNX cache (ADR-0047).
+    remove_sweep_dirs(Path::new("/"));
     // The wallet handoff helpers' directory (package lanes fill it; the
     // password-verify helper beside it is in the target list above).
     let _ = std::fs::remove_dir_all("/usr/libexec/irlume");
@@ -549,18 +548,33 @@ fn remove_source_desktop_files(share: &Path) -> std::io::Result<usize> {
     Ok(removed)
 }
 
+/// Non-user-data directories swept by `irlume uninstall` on both source
+/// removals and package residual cleanup, regardless of `--keep-data`.
+/// Includes `/var/cache/irlume` (derived reproducible prepacked ONNX weights,
+/// ADR-0047) and never includes `/var/lib/irlume` or `/etc/irlume`.
+const UNINSTALL_SWEEP_DIRS: [&str; 3] = [
+    "/usr/share/irlume",
+    "/usr/local/share/irlume",
+    "/var/cache/irlume",
+];
+
+fn remove_sweep_dirs(root: &Path) {
+    for rel in UNINSTALL_SWEEP_DIRS {
+        let target = root.join(rel.trim_start_matches('/'));
+        let _ = std::fs::remove_dir_all(target);
+    }
+}
+
 /// Remove irlume artifacts a package `remove` leaves behind: the admin-created
-/// `logs debug on` systemd drop-in (not package-owned), empty share dirs a
-/// package manager can leave, and the install channel the installer added.
-/// Runs for every install method.
+/// `logs debug on` systemd drop-in (not package-owned), empty share dirs and
+/// derived cache dirs a package manager can leave, and the install channel the
+/// installer added. Runs for every install method.
 fn clean_residuals(origin: &InstallOrigin) {
     // `irlume logs debug on` drops this in; it survives a package remove.
     let _ = std::fs::remove_dir_all("/etc/systemd/system/irlumed.service.d");
     let _ = systemctl(&["daemon-reload"]);
-    // Empty model/onnxruntime dirs a package remove can leave behind.
-    for d in ["/usr/share/irlume", "/usr/local/share/irlume"] {
-        let _ = std::fs::remove_dir_all(d);
-    }
+    // Empty model/onnxruntime share dirs and derived prepacked ONNX cache.
+    remove_sweep_dirs(Path::new("/"));
     // Ask the same channel manager that created the repository to remove its
     // exact identity. Generated filenames vary by distro/release, and keyrings
     // are shared ownership domains, so neither is safe to infer and unlink.
@@ -4851,6 +4865,37 @@ mod tests {
         ] {
             assert!(has(p), "missing dbless-lane target {p}");
         }
+    }
+
+    #[test]
+    fn uninstall_sweep_dirs_remove_model_cache_without_touching_state_root() {
+        assert!(UNINSTALL_SWEEP_DIRS.contains(&"/var/cache/irlume"));
+        assert!(!UNINSTALL_SWEEP_DIRS.contains(&"/var/lib/irlume"));
+        assert!(!UNINSTALL_SWEEP_DIRS.contains(&"/etc/irlume"));
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-uninstall-cache-sweep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("var/cache/irlume/onnx/deadbeef");
+        let share = root.join("usr/share/irlume/models");
+        let state = root.join("var/lib/irlume/enrollments");
+        let cfg = root.join("etc/irlume");
+        for dir in [&cache, &share, &state, &cfg] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(cache.join("model.onnx.data"), b"derived").unwrap();
+        std::fs::write(state.join("user.enc"), b"enrollment").unwrap();
+        std::fs::write(cfg.join("settings.conf"), b"model_cache=1\n").unwrap();
+
+        remove_sweep_dirs(&root);
+
+        assert!(!root.join("var/cache/irlume").exists());
+        assert!(!root.join("usr/share/irlume").exists());
+        assert!(state.join("user.enc").is_file());
+        assert!(cfg.join("settings.conf").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

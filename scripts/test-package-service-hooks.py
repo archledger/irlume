@@ -128,6 +128,9 @@ elif name == "mkdir" and args == ["-p", "-m", "0700", os.environ["HOOK_STATE_DIR
     Path(args[3]).mkdir(mode=0o700, parents=True, exist_ok=True)
 elif name == "touch" and args == [os.environ["HOOK_STATE_DIR"] + "/.reconcile-timer-armed"]:
     Path(args[0]).touch()
+elif name == "rm" and args == ["-rf", os.environ["HOOK_CACHE_DIR"]]:
+    import shutil
+    shutil.rmtree(args[1], ignore_errors=True)
 elif name == "apparmor_parser" and args == ["-r", "/etc/apparmor.d/usr.bin.irlumed"]:
     if state.get("parser_fails", False):
         print("synthetic AppArmor parser failure", file=sys.stderr)
@@ -169,7 +172,8 @@ class PackageServiceHookTests(unittest.TestCase):
 
     def run_hook(self, family, service, socket, old="0.11.3", reconcile=("enabled", False),
                  timer_armed=True, hook="postinstall", action="configure", systemd=True,
-                 fail_systemctl=False, dpkg_root=False, parser_fails=False):
+                 fail_systemctl=False, dpkg_root=False, parser_fails=False,
+                 cache_present=False):
         # reconcile is one (enabled, active) pair for all three units, or a
         # dict giving each unit its own. timer_armed=False leaves out the
         # one-time timer marker, as on an install from before 0.7.0 or an
@@ -183,6 +187,13 @@ class PackageServiceHookTests(unittest.TestCase):
             # Do not override shell builtins: dash rejects a function named [.
             fixture_state = directory / "var/lib/irlume"
             fixture_state.mkdir(parents=True)
+            fixture_cache = (
+                (directory / "offline-root" / "var/cache/irlume")
+                if dpkg_root
+                else (directory / "var/cache/irlume")
+            )
+            if cache_present:
+                (fixture_cache / "onnx").mkdir(parents=True)
             runtime = directory / "run/systemd/system"
             if systemd:
                 runtime.mkdir(parents=True)
@@ -195,8 +206,13 @@ class PackageServiceHookTests(unittest.TestCase):
                 text = (ROOT / (f"packaging/debian/{hook}.sh" if family == "debian"
                                 else "packaging/arch/irlume.install")).read_text()
             script = directory / "hook.sh"
-            script.write_text(text.replace("/var/lib/irlume", str(fixture_state))
-                              .replace("/run/systemd/system", str(runtime)))
+            relocated = (
+                text.replace("/var/lib/irlume", str(fixture_state))
+                .replace("/run/systemd/system", str(runtime))
+            )
+            if not dpkg_root:
+                relocated = relocated.replace("/var/cache/irlume", str(fixture_cache))
+            script.write_text(relocated)
             state_path = directory / "state.json"
             state_path.write_text(json.dumps({
                 "units": {
@@ -211,7 +227,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 "preset": FEDORA_PRESET, "calls": [], "errors": [],
                 "fail_systemctl": fail_systemctl, "parser_fails": parser_fails,
             }))
-            for name in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "mkdir", "touch"):
+            for name in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "mkdir", "touch", "rm"):
                 shim = directory / name
                 shim.write_text(f"#!{sys.executable}\n{SHIM}")
                 shim.chmod(0o700)
@@ -220,6 +236,7 @@ class PackageServiceHookTests(unittest.TestCase):
             env = {
                 "PATH": str(directory), "HOOK_STATE": str(state_path),
                 "HOOK_STATE_DIR": str(fixture_state),
+                "HOOK_CACHE_DIR": str(fixture_cache),
                 "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1",
                 "DPKG_ROOT": str(directory / "offline-root") if dpkg_root else "",
             }
@@ -257,6 +274,7 @@ class PackageServiceHookTests(unittest.TestCase):
                     raise
             state = json.loads(state_path.read_text())
             state["timer_armed"] = marker.exists()
+            state["cache_exists"] = fixture_cache.exists()
             self.assertEqual(process.returncode, 0, stderr)
             if not parser_fails:
                 self.assertEqual(stderr, "", stdout)
@@ -289,6 +307,16 @@ class PackageServiceHookTests(unittest.TestCase):
                                       hook="postremove", action=action)
                 self.assertEqual(state["calls"], [["systemctl", "daemon-reload"]]
                                  if action in ("remove", "purge") else [])
+
+    def test_debian_postremove_cleans_model_cache_only_on_remove_or_purge(self):
+        for action in ("remove", "purge", "upgrade"):
+            with self.subTest(action=action):
+                state = self.run_hook("debian", ("enabled", True), ("enabled", True),
+                                      hook="postremove", action=action, cache_present=True)
+                if action in ("remove", "purge"):
+                    self.assertFalse(state["cache_exists"], action)
+                else:
+                    self.assertTrue(state["cache_exists"], action)
 
     def test_debian_removal_hooks_leave_offline_managers_alone(self):
         for hook in ("preremove", "postremove"):

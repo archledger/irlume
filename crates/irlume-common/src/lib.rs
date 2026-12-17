@@ -1965,6 +1965,26 @@ pub enum PadModelStatus {
     LoadFailed,
 }
 
+/// Daemon-reported state of the host-local prepacked ONNX model cache (ADR-0047).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelCacheStatus {
+    /// One or more manifest-verified heavy ONNX models loaded from
+    /// `/var/cache/irlume/onnx/`.
+    Active {
+        cached_roles: Vec<String>,
+        fsverity_active: bool,
+        disk_bytes: u64,
+    },
+    /// Disabled by `IRLUME_MODEL_CACHE=0` or `model_cache=0` in `settings.conf`.
+    Disabled,
+    /// Enabled, but fell back to in-memory `HashedModel` loading.
+    Fallback { reason: String },
+    /// Forward-compatibility arm for a state introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
 /// `text` as one bounded line, safe for the journal, a terminal and a
 /// support report: every control character (C0, DEL, C1) and the Unicode
 /// line and paragraph separators become spaces, runs of whitespace collapse,
@@ -2451,6 +2471,10 @@ pub enum Response {
         /// `None` means the daemon predates this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_trust: Option<bool>,
+        /// Host-local prepacked ONNX model cache state (ADR-0047).
+        /// `None` when the daemon predates this field or runs `Backend::LiteRt`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_cache: Option<ModelCacheStatus>,
     },
     /// A framing-guide sample (`PositionSample`).
     Position(PositionReport),
@@ -5026,6 +5050,68 @@ mod tests {
             }
             other => panic!("expected Health, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn health_model_cache_status_round_trips_and_defaults_none_for_old_daemons() {
+        let old: Response = serde_json::from_str(
+            r#"{"Health":{"tier":"secure","rgb_dev":null,"ir_dev":null,"mesh":true,"adapter":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            Response::Health {
+                model_cache: None,
+                ..
+            }
+        ));
+
+        for status in [
+            ModelCacheStatus::Active {
+                cached_roles: vec!["recognizer".into(), "rgb_pad".into()],
+                fsverity_active: true,
+                disk_bytes: 996_147_200,
+            },
+            ModelCacheStatus::Disabled,
+            ModelCacheStatus::Fallback {
+                reason: "untrusted cache root".into(),
+            },
+        ] {
+            let msg = Response::Health {
+                tier: "secure".into(),
+                rgb_dev: None,
+                ir_dev: None,
+                mesh: true,
+                adapter: false,
+                rgb_pad: Some(PadModelStatus::Loaded),
+                ir_pad: Some(PadModelStatus::Loaded),
+                version: "0.17.1".into(),
+                apparmor: None,
+                split_trust: Some(false),
+                model_cache: Some(status.clone()),
+            };
+            let wire = serde_json::to_string(&msg).unwrap();
+            let back: Response = serde_json::from_str(&wire).unwrap();
+            assert!(matches!(
+                back,
+                Response::Health {
+                    model_cache: Some(ref got),
+                    ..
+                } if got == &status
+            ));
+        }
+
+        let future: Response = serde_json::from_str(
+            r#"{"Health":{"tier":"secure","rgb_dev":null,"ir_dev":null,"mesh":true,"adapter":false,"model_cache":{"state":"future_mode"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            future,
+            Response::Health {
+                model_cache: Some(ModelCacheStatus::Unknown),
+                ..
+            }
+        ));
     }
 
     /// `Authenticate` crosses a live-upgrade boundary in both directions: an

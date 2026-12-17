@@ -30,7 +30,7 @@ pub mod ir_only_evaluation;
 pub mod ir_request_evaluation;
 
 use irlume_liveness::{LivenessGate, Signals, Verdict};
-use irlume_vision::{align, Adapter, Detection, Embedder, Landmarks5, EMBED_DIM};
+use irlume_vision::{align, Adapter, Detection, Landmarks5, EMBED_DIM};
 
 /// Model-only LiteRT payload admission and CPU preflight.
 #[cfg(feature = "litert-backend")]
@@ -274,9 +274,10 @@ impl Rescue {
 
 /// Assurance tier of this engine, derived from the available camera hardware.
 pub use irlume_core::biopolicy::Tier;
-/// The vision detector, re-exported for the daemon's enrollment preflight
-/// closure signature (#613: the preflight measures the detected face region).
-pub use irlume_vision::Detector;
+/// The vision detector, heavy session types, and ORT runtime identity,
+/// re-exported for the daemon's enrollment preflight closure signature (#613)
+/// and host-local prepacked ONNX cache (ADR-0047).
+pub use irlume_vision::{ort_runtime_identity, Detector, Embedder, PadVit};
 
 /// What one capture+assessment produced.
 pub struct Assessment {
@@ -4784,6 +4785,33 @@ impl Engine {
         Self::load_recognition(Detector::load_from_memory(detector.bytes())?, model)
     }
 
+    /// Construct the Hybrid engine from a checked detector and a pre-built
+    /// recognizer session (such as one loaded from a verified host-local
+    /// prepacked ONNX cache, ADR-0047).
+    ///
+    /// `embed_space` must identify the verified recognizer weights that
+    /// produced `emb` (`embed:<source_sha256>`).
+    ///
+    /// # Errors
+    /// Returns the session error if the detector model cannot be loaded.
+    pub fn load_with_embedder(
+        detector: &irlume_common::HashedModel,
+        emb: Embedder,
+        embed_space: String,
+    ) -> irlume_common::Result<Self> {
+        let det = Detector::load_from_memory(detector.bytes())?;
+        Ok(Self::from_recognition(
+            det,
+            emb,
+            embed_space,
+            irlume_common::backend::Selection {
+                backend: irlume_common::backend::Backend::Hybrid,
+                generation: [0; 16],
+            },
+            selected_ir_available(irlume_camera::DEFAULT_IR_DEVICE),
+        ))
+    }
+
     fn load_recognition(
         det: Detector,
         model: &irlume_common::HashedModel,
@@ -5518,6 +5546,14 @@ impl Engine {
             Err(error) => return (self, Some(error)),
         }
         (self, None)
+    }
+
+    /// Attach a pre-built ViT RGB PAD session (such as one loaded from a
+    /// verified host-local prepacked ONNX cache, ADR-0047).
+    #[must_use]
+    pub fn with_vit_pad_session(mut self, pad: PadVit) -> Self {
+        self.vit_pad = Some(pad);
+        self
     }
 
     pub fn has_vit_pad(&self) -> bool {
@@ -22013,5 +22049,30 @@ mod engine_tests {
             stats.saturation_frame.is_some(),
             "raw lit saturation evidence must be preserved"
         );
+    }
+
+    #[test]
+    fn load_with_embedder_and_with_vit_pad_session_preserve_space_and_pad() {
+        let _g = env_guard();
+        ort_init();
+        let det_path = model_path("face_detection_yunet_2023mar.onnx");
+        let rec_path = model_path("glintr100.onnx");
+        let vit_path = model_path("liveness_vit.onnx");
+        if !std::path::Path::new(&det_path).is_file()
+            || !std::path::Path::new(&rec_path).is_file()
+            || !std::path::Path::new(&vit_path).is_file()
+        {
+            return;
+        }
+        let det = irlume_common::HashedModel::new(std::fs::read(&det_path).expect("det"));
+        let rec = irlume_common::HashedModel::new(std::fs::read(&rec_path).expect("rec"));
+        let space = format!("embed:{}", rec.sha256());
+        let emb = Embedder::load_from_memory(rec.bytes()).expect("embedder");
+        let vit = PadVit::load_from_memory(&std::fs::read(&vit_path).expect("vit")).expect("vit");
+        let engine = Engine::load_with_embedder(&det, emb, space.clone())
+            .expect("load_with_embedder")
+            .with_vit_pad_session(vit);
+        assert_eq!(engine.embed_space(), space.as_str());
+        assert!(engine.has_vit_pad());
     }
 }

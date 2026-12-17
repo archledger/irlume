@@ -462,6 +462,8 @@ in
       # Private persistent machine state. The mode mask tightens a loose
       # existing directory without widening one whose owner bits are stricter.
       "d /var/lib/irlume ~0700 root root -"
+      # Private host-local prepacked ONNX model cache (ADR-0047).
+      "d /var/cache/irlume ~0700 root root -"
       "d /run/lock/irlume 2751 root video -"
     ];
 

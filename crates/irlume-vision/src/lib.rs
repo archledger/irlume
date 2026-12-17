@@ -552,7 +552,14 @@ mod onnx {
     /// answered every client "still starting" indefinitely while systemd
     /// showed it healthy. `GetApi` documents null as "this version is
     /// unsupported", so null IS the version answer, not a call failure.
-    fn probe_runtime(name: &std::ffi::CStr) -> Result<String, String> {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct OrtIdentity {
+        version: String,
+        build_info: String,
+        description: String,
+    }
+
+    fn probe_runtime(name: &std::ffi::CStr) -> Result<OrtIdentity, String> {
         // SAFETY: dlopen/dlerror/dlsym/dlclose with valid NUL-terminated
         // strings; the handle is non-null when dlsym runs, retained on
         // success, and closed on the failures past it. The two OrtApiBase
@@ -611,15 +618,19 @@ mod onnx {
                 libc::dlclose(handle);
             }
             match verdict {
-                Ok(version) => Ok(describe_runtime(&version, &mapped)),
+                Ok((version, build_info)) => Ok(OrtIdentity {
+                    description: describe_runtime(&version, &mapped),
+                    version,
+                    build_info,
+                }),
                 Err(why) => Err(format!("{why} (the loader mapped {mapped})")),
             }
         }
     }
 
-    /// The verdict on an `OrtApiBase`: the runtime's version string when it
-    /// provides the API level pinned ort will demand, the refusal naming its
-    /// version and the floor when it does not.
+    /// The verdict on an `OrtApiBase`: the runtime's `(version, build_info)`
+    /// strings when it provides the API level pinned ort will demand, the
+    /// refusal naming its version and the floor when it does not.
     ///
     /// Separate from [`probe_runtime`] so the floor decision is testable
     /// against an in-process fake `OrtApiBase` (#304 review): the real
@@ -630,10 +641,13 @@ mod onnx {
     /// # Safety
     ///
     /// `base` must be null or point to a live `OrtApiBase` whose function
-    /// pointers are callable; the version string, when non-null, is copied
-    /// out while the library backing it is still mapped (the caller holds
-    /// the dlopen handle across this call).
-    unsafe fn inspect_api_base(base: *const ort::sys::OrtApiBase) -> Result<String, String> {
+    /// pointers are callable, and any non-null `OrtApi` returned by `GetApi`
+    /// must expose a valid `GetBuildInfoString` entry; returned strings, when
+    /// non-null, are copied out while the library backing them is still mapped
+    /// (the caller holds the dlopen handle across this call).
+    unsafe fn inspect_api_base(
+        base: *const ort::sys::OrtApiBase,
+    ) -> Result<(String, String), String> {
         if base.is_null() {
             return Err(
                 "OrtGetApiBase returned null; the library is not a usable ONNX Runtime".to_string(),
@@ -649,14 +663,23 @@ mod onnx {
         };
         // `GetApi` documents null as "this version is unsupported", so null
         // IS the version answer, not a call failure.
-        if ((*base).GetApi)(ort::MINOR_VERSION).is_null() {
+        let api = ((*base).GetApi)(ort::MINOR_VERSION);
+        if api.is_null() {
             return Err(format!(
                 "this is ONNX Runtime {version}, which does not provide API level {api} \
                  (first shipped in ONNX Runtime 1.{api}); irlume needs 1.{api} or newer",
                 api = ort::MINOR_VERSION
             ));
         }
-        Ok(version)
+        let build_info_ptr = ((*api).GetBuildInfoString)();
+        let build_info = if build_info_ptr.is_null() {
+            "(unknown build)".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(build_info_ptr)
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok((version, build_info))
     }
 
     /// Probe, then hand the SAME name to pinned ort, which retains the handle
@@ -671,10 +694,10 @@ mod onnx {
     /// pinned binding enables the provider's events by default, and a dropped
     /// builder leaves that default in place (ADR-0044 §1). The process
     /// environment is still never written.
-    fn load_ort(path: &std::path::Path) -> Result<String, String> {
+    fn load_ort(path: &std::path::Path) -> Result<OrtIdentity, String> {
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
-        let version = probe_runtime(&name)
+        let identity = probe_runtime(&name)
             .map_err(|why| format!("cannot load ONNX Runtime from {}: {why}", path.display()))?;
         ort::init_from(path)
             .map(|builder| builder.with_telemetry(false).commit())
@@ -684,16 +707,16 @@ mod onnx {
                     path.display()
                 )
             })
-            .and_then(|inserted| environment_committed(inserted, version))
+            .and_then(|inserted| environment_committed(inserted, identity))
     }
 
-    /// The verdict on the environment builder's `commit`: `Ok(version)` when
+    /// The verdict on the environment builder's `commit`: `Ok(value)` when
     /// irlume's builder is the one the crate took. Otherwise another
     /// environment was configured before the loader ran, and nothing says
     /// its telemetry is off, so the runtime is refused.
-    fn environment_committed(inserted: bool, version: String) -> Result<String, String> {
+    fn environment_committed<T>(inserted: bool, value: T) -> Result<T, String> {
         if inserted {
-            Ok(version)
+            Ok(value)
         } else {
             Err(
                 "an ONNX Runtime environment was configured before irlume could disable its \
@@ -704,10 +727,11 @@ mod onnx {
         }
     }
 
-    static ORT_VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    static ORT_VERDICT: std::sync::OnceLock<Result<OrtIdentity, String>> =
+        std::sync::OnceLock::new();
 
     /// Settle the onnxruntime library BEFORE ort's lazy default path can park
-    /// on it.
+    /// on it, and return the cached runtime identity.
     ///
     /// `load-dynamic`'s failure mode for an unresolvable library is not an
     /// error: the loader walks its paths and the process parks forever in a
@@ -718,7 +742,7 @@ mod onnx {
     /// environment is never written: mutating it here would be unsound once
     /// any other thread exists, and this crate's constructors are public API
     /// with no single-threaded guarantee.
-    fn ensure_ort_resolvable() -> irlume_common::Result<()> {
+    fn ensure_ort_identity() -> irlume_common::Result<&'static OrtIdentity> {
         ORT_VERDICT
             .get_or_init(|| {
                 let explicit = std::env::var_os("ORT_DYLIB_PATH");
@@ -736,9 +760,10 @@ mod onnx {
                             PACKAGED_ORTS[1]
                         ));
                     }
-                    return load_ort(&path).map(|version| {
+                    return load_ort(&path).inspect(|identity| {
                         irlume_common::dlog!(
-                            "onnxruntime {version} loaded from {}",
+                            "onnxruntime {} loaded from {}",
+                            identity.description,
                             path.display()
                         );
                     });
@@ -746,8 +771,11 @@ mod onnx {
                 // No explicit path, no packaged copy: ask the system loader,
                 // through ort so acceptance and retention still apply.
                 load_ort(std::path::Path::new("libonnxruntime.so"))
-                    .map(|version| {
-                        irlume_common::dlog!("onnxruntime {version} loaded via the system loader");
+                    .inspect(|identity| {
+                        irlume_common::dlog!(
+                            "onnxruntime {} loaded via the system loader",
+                            identity.description
+                        );
                     })
                     .map_err(|system_error| {
                         format!(
@@ -758,8 +786,27 @@ mod onnx {
                         )
                     })
             })
-            .clone()
-            .map_err(irlume_common::Error::Hardware)
+            .as_ref()
+            .map_err(|e| irlume_common::Error::Hardware(e.clone()))
+    }
+
+    fn ensure_ort_resolvable() -> irlume_common::Result<()> {
+        ensure_ort_identity().map(|_| ())
+    }
+
+    /// The resolved ONNX Runtime `(version, build_info)` identity.
+    ///
+    /// Settles the ONNX Runtime probe on first call and returns the runtime's
+    /// `GetVersionString()` and `GetBuildInfoString()` values for host-local
+    /// prepacked cache keying (ADR-0047).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ONNX Runtime cannot be resolved, fails the API
+    /// floor check, or fails environment initialization.
+    pub fn ort_runtime_identity() -> irlume_common::Result<(&'static str, &'static str)> {
+        let identity = ensure_ort_identity()?;
+        Ok((identity.version.as_str(), identity.build_info.as_str()))
     }
 
     /// The text `runtime_resolution` reports for a runtime of `version`
@@ -788,7 +835,7 @@ mod onnx {
             .as_deref()
             .unwrap_or(std::path::Path::new("libonnxruntime.so"));
         let verdict = match std::ffi::CString::new(name.as_os_str().as_encoded_bytes()) {
-            Ok(name) => probe_runtime(&name),
+            Ok(name) => probe_runtime(&name).map(|identity| identity.description),
             Err(_) => Err(format!("{} contains a NUL byte", name.display())),
         };
         (candidate, verdict)
@@ -891,6 +938,89 @@ mod onnx {
             .map_err(err)
     }
 
+    const PREPACK_EXT_MIN_BYTES: &str = "1024";
+
+    fn validate_ext_data_filename(ext_data_filename: &str) -> irlume_common::Result<()> {
+        if ext_data_filename.is_empty()
+            || ext_data_filename == "."
+            || ext_data_filename == ".."
+            || ext_data_filename.contains(['/', '\\', '\0'])
+        {
+            return Err(irlume_common::Error::Io(format!(
+                "external data filename must be a single path component: {ext_data_filename:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn build_session_from_file(
+        model_path: &std::path::Path,
+        pool: &IntraPool,
+    ) -> irlume_common::Result<Session> {
+        ensure_ort_resolvable()?;
+        session_options(pool)?
+            .commit_from_file(model_path)
+            .map_err(err)
+    }
+
+    fn build_heavy_from_prepacked_file(
+        model_path: &std::path::Path,
+    ) -> irlume_common::Result<Session> {
+        let pool = heavy_pool();
+        build_or_small_pool(&pool, |pool| build_session_from_file(model_path, pool))
+    }
+
+    fn export_session_prepacked(
+        model: &[u8],
+        out_model_path: &std::path::Path,
+        ext_data_filename: &str,
+        pool: &IntraPool,
+    ) -> irlume_common::Result<()> {
+        ensure_ort_resolvable()?;
+        let _session = session_options(pool)?
+            .with_optimized_model_path(out_model_path)
+            .map_err(err)?
+            .with_config_entry(
+                "session.optimized_model_external_initializers_file_name",
+                ext_data_filename,
+            )
+            .map_err(err)?
+            .with_config_entry(
+                "session.optimized_model_external_initializers_min_size_in_bytes",
+                PREPACK_EXT_MIN_BYTES,
+            )
+            .map_err(err)?
+            .with_config_entry("session.save_external_prepacked_constant_initializers", "1")
+            .map_err(err)?
+            .commit_from_memory(model)
+            .map_err(err)?;
+        Ok(())
+    }
+
+    fn remove_partial_export(out_model_path: &std::path::Path, ext_data_filename: &str) {
+        let _ = std::fs::remove_file(out_model_path);
+        if let Some(parent) = out_model_path.parent() {
+            let _ = std::fs::remove_file(parent.join(ext_data_filename));
+        }
+    }
+
+    fn export_heavy_prepacked_model(
+        model: &[u8],
+        out_model_path: &std::path::Path,
+        ext_data_filename: &str,
+    ) -> irlume_common::Result<()> {
+        validate_ext_data_filename(ext_data_filename)?;
+        let pool = heavy_pool();
+        let mut attempt = 0usize;
+        build_or_small_pool(&pool, |pool| {
+            if attempt > 0 {
+                remove_partial_export(out_model_path, ext_data_filename);
+            }
+            attempt += 1;
+            export_session_prepacked(model, out_model_path, ext_data_filename, pool)
+        })
+    }
+
     /// AuraFace embedder (ONNX). Loaded once in the daemon.
     pub struct Embedder {
         session: InferenceSession,
@@ -913,6 +1043,37 @@ mod onnx {
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
                 session: InferenceSession::Onnx(build(model, &heavy_pool())?),
+            })
+        }
+
+        /// Export a pre-optimized ONNX graph and external prepacked constant
+        /// initializers for host-local `mmap` loading (ADR-0047).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `ext_data_filename` is not a single filename,
+        /// or if ONNX Runtime fails to build or write the optimized artifacts.
+        pub fn export_prepacked_model(
+            model: &[u8],
+            out_model_path: &std::path::Path,
+            ext_data_filename: &str,
+        ) -> irlume_common::Result<()> {
+            export_heavy_prepacked_model(model, out_model_path, ext_data_filename)
+        }
+
+        /// Load an embedder session from a verified pre-optimized ONNX graph
+        /// whose external prepacked initializers sit beside `model_path`
+        /// (ADR-0047).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if ONNX Runtime cannot initialize or load the
+        /// prepacked session from `model_path`.
+        pub fn load_from_prepacked_file(
+            model_path: &std::path::Path,
+        ) -> irlume_common::Result<Self> {
+            Ok(Self {
+                session: InferenceSession::Onnx(build_heavy_from_prepacked_file(model_path)?),
             })
         }
 
@@ -2458,6 +2619,38 @@ mod onnx {
             })
         }
 
+        /// Export a pre-optimized ViT RGB PAD ONNX graph and external
+        /// prepacked constant initializers for host-local `mmap` loading
+        /// (ADR-0047).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `ext_data_filename` is not a single filename,
+        /// or if ONNX Runtime fails to build or write the optimized artifacts.
+        pub fn export_prepacked_model(
+            model: &[u8],
+            out_model_path: &std::path::Path,
+            ext_data_filename: &str,
+        ) -> irlume_common::Result<()> {
+            export_heavy_prepacked_model(model, out_model_path, ext_data_filename)
+        }
+
+        /// Load a ViT RGB PAD session from a verified pre-optimized ONNX graph
+        /// whose external prepacked initializers sit beside `model_path`
+        /// (ADR-0047).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if ONNX Runtime cannot initialize or load the
+        /// prepacked session from `model_path`.
+        pub fn load_from_prepacked_file(
+            model_path: &std::path::Path,
+        ) -> irlume_common::Result<Self> {
+            Ok(Self {
+                session: InferenceSession::Onnx(build_heavy_from_prepacked_file(model_path)?),
+            })
+        }
+
         /// [`Self::load_from_memory`] with an explicit pool and without the
         /// small-pool fallback, for the gate that the pool never changes an
         /// output bit.
@@ -3569,10 +3762,10 @@ mod onnx {
         #[test]
         fn only_a_builder_irlume_committed_is_accepted() {
             assert_eq!(
-                environment_committed(true, "1.32.0".into()).unwrap(),
+                environment_committed(true, String::from("1.32.0")).unwrap(),
                 "1.32.0"
             );
-            let error = environment_committed(false, "1.32.0".into()).unwrap_err();
+            let error = environment_committed(false, String::from("1.32.0")).unwrap_err();
             assert!(error.contains("telemetry"), "{error}");
         }
 
@@ -3603,9 +3796,9 @@ mod onnx {
 #[cfg(feature = "onnx")]
 pub use onnx::{
     blaze_anchors, blaze_letterbox_input, decode_short_range_best, map_checked_mesh_output,
-    mesh_box_valid, mesh_output_plausible, runtime_resolution, selftest_alignment_identity,
-    Adapter, BlazeRescue, Detector, Embedder, FaceMesh, PadIr, PadVit, BLAZE_INPUT,
-    BLAZE_SCORE_THRESHOLD, MESH_INPUT, MESH_N, MESH_N_IRIS,
+    mesh_box_valid, mesh_output_plausible, ort_runtime_identity, runtime_resolution,
+    selftest_alignment_identity, Adapter, BlazeRescue, Detector, Embedder, FaceMesh, PadIr, PadVit,
+    BLAZE_INPUT, BLAZE_SCORE_THRESHOLD, MESH_INPUT, MESH_N, MESH_N_IRIS,
 };
 
 /// Pure decode tests for the short-range head: the reject half (floor, NaN)
@@ -4009,6 +4202,96 @@ mod model_tests {
                 "{differing} of {} output values differ between 2 threads and {pool:?}; \
                  a pool must not change what the models answer",
                 reference.len()
+            );
+        }
+    }
+
+    #[test]
+    fn ort_runtime_identity_returns_non_empty_version_and_build_info() {
+        ort_init();
+        let (version, build_info) = ort_runtime_identity().expect("ort runtime identity");
+        assert!(!version.is_empty(), "version must be non-empty");
+        assert!(!build_info.is_empty(), "build_info must be non-empty");
+        assert_eq!(
+            ort_runtime_identity().expect("cached identity"),
+            (version, build_info)
+        );
+    }
+
+    #[test]
+    fn prepacked_export_rejects_path_traversal_external_data_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_model = dir.path().join("model.onnx");
+        for bad in ["", ".", "..", "../escape.data", "sub/model.data", "a\0b"] {
+            assert!(
+                Embedder::export_prepacked_model(&[], &out_model, bad).is_err(),
+                "Embedder must reject invalid ext_data_filename {bad:?}"
+            );
+            assert!(
+                PadVit::export_prepacked_model(&[], &out_model, bad).is_err(),
+                "PadVit must reject invalid ext_data_filename {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepacked_heavy_models_match_memory_load_bit_for_bit() {
+        ort_init();
+        let rec_path = model_path("glintr100.onnx");
+        let vit_path = model_path("liveness_vit.onnx");
+        if !std::path::Path::new(&rec_path).is_file() || !std::path::Path::new(&vit_path).is_file()
+        {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let rec_bytes = std::fs::read(&rec_path).expect("recognizer weights");
+        let rec_out = dir.path().join("recognizer.onnx");
+        Embedder::export_prepacked_model(&rec_bytes, &rec_out, "recognizer.onnx.data")
+            .expect("export prepacked recognizer");
+        let mut mem_emb = Embedder::load_from_memory(&rec_bytes).expect("memory recognizer");
+        let mut pre_emb =
+            Embedder::load_from_prepacked_file(&rec_out).expect("prepacked recognizer");
+        for seed in [PINNED_EMBEDDING_INPUT_SEED, 1] {
+            let input = chip(seed);
+            let mem_e = mem_emb.embed(&input).expect("mem embed");
+            let pre_e = pre_emb.embed(&input).expect("pre embed");
+            assert_eq!(
+                mem_e.map(f32::to_bits),
+                pre_e.map(f32::to_bits),
+                "prepacked Embedder::embed must be bit-identical to memory load"
+            );
+            let mem_tta = mem_emb.embed_tta(&input).expect("mem embed_tta");
+            let pre_tta = pre_emb.embed_tta(&input).expect("pre embed_tta");
+            assert_eq!(
+                mem_tta.map(f32::to_bits),
+                pre_tta.map(f32::to_bits),
+                "prepacked Embedder::embed_tta must be bit-identical to memory load"
+            );
+        }
+        drop(mem_emb);
+        drop(pre_emb);
+
+        let vit_bytes = std::fs::read(&vit_path).expect("vit weights");
+        let vit_out = dir.path().join("vit.onnx");
+        PadVit::export_prepacked_model(&vit_bytes, &vit_out, "vit.onnx.data")
+            .expect("export prepacked vit");
+        let mut mem_vit = PadVit::load_from_memory(&vit_bytes).expect("memory vit");
+        let mut pre_vit = PadVit::load_from_prepacked_file(&vit_out).expect("prepacked vit");
+        for name in ["face_roi_300x260", "clipped_roi_521x463"] {
+            let (data, width, height, bbox) = crate::onnx::pad_vit_input_tests::fixture_frame(name);
+            let view = align::RgbView {
+                data: &data,
+                width,
+                height,
+            };
+            let mem_s = mem_vit.p_spoof(&view, &bbox).expect("mem vit p_spoof");
+            let pre_s = pre_vit.p_spoof(&view, &bbox).expect("pre vit p_spoof");
+            assert_eq!(
+                mem_s.to_bits(),
+                pre_s.to_bits(),
+                "prepacked PadVit::p_spoof must be bit-identical to memory load for {name}"
             );
         }
     }

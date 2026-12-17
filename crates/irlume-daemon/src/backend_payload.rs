@@ -19,22 +19,25 @@ pub(super) fn build_selected(
     config: &crate::EngineBuildConfig,
     selection: Selection,
     models: Option<crate::CoreModels>,
+    heartbeat: Option<&dyn Fn()>,
 ) -> Result<BuiltEngine> {
     if selection.backend == Backend::Hybrid {
         let (engine, rgb_pad, ir_pad) = match models {
-            Some(models) => crate::build_engine_from_config(config, models),
-            None => crate::rebuild_engine_from_config(config),
+            Some(models) => crate::build_engine_from_config(config, models, None, heartbeat),
+            None => crate::rebuild_engine_from_config_with_heartbeat(config, heartbeat),
         }?;
         return Ok((engine.with_hybrid_selection(selection)?, rgb_pad, ir_pad));
     }
 
     #[cfg(feature = "litert-backend")]
     {
-        enabled::installed_factory(config, selection)?.build()
+        let built = enabled::installed_factory(config, selection)?.build()?;
+        crate::publish_latest_model_cache_status(None);
+        Ok(built)
     }
     #[cfg(not(feature = "litert-backend"))]
     {
-        let _ = (config, selection);
+        let _ = (config, selection, heartbeat);
         Err(Error::Policy(
             "this irlumed build has no LiteRT backend".into(),
         ))
@@ -287,6 +290,17 @@ mod tests {
     #[test]
     fn backend_default_factory_unchanged_without_optional_payload() {
         let _guard = crate::tests::env_lock();
+        struct CacheEnvReset(Option<std::ffi::OsString>);
+        impl Drop for CacheEnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("IRLUME_MODEL_CACHE", v),
+                    None => std::env::remove_var("IRLUME_MODEL_CACHE"),
+                }
+            }
+        }
+        let _cache_off = CacheEnvReset(std::env::var_os("IRLUME_MODEL_CACHE"));
+        std::env::set_var("IRLUME_MODEL_CACHE", "0");
         let model = |name| format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"));
         let config = EngineBuildConfig {
             det: model("face_detection_yunet_2023mar.onnx"),
@@ -325,7 +339,7 @@ mod tests {
         )
         .unwrap();
         for models in [Some(verified), None] {
-            let (active, _, _) = super::build_selected(&config, restored, models).unwrap();
+            let (active, _, _) = super::build_selected(&config, restored, models, None).unwrap();
             assert_eq!(active.profile_selection(), restored);
             assert_eq!(active.enrollment_store(), store);
         }

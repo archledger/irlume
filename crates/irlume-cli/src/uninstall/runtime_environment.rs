@@ -568,15 +568,204 @@ fn systemd_unit_call(
     }
 }
 
-fn pin_unit_on_address(
-    address: &str,
+struct ConnectJob {
+    address: String,
+    deadline: Instant,
+    reply: std::sync::mpsc::SyncSender<Result<Channel, String>>,
+}
+
+struct ConnectState {
+    busy: bool,
+    pending: Option<ConnectJob>,
+    shutdown: bool,
+}
+
+struct ConnectBusyReset<'a>(&'a (std::sync::Mutex<ConnectState>, std::sync::Condvar));
+
+impl Drop for ConnectBusyReset<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.busy = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Single fixed worker thread isolating libdbus's blocking `connect(2)` inside
+/// `Channel::open_private` so a stalled system bus cannot hang `uninstall` past
+/// `UNIT_PIN_TIMEOUT`.
+///
+/// At most one connect worker runs per process: if `connect(2)` blocks past the
+/// caller's deadline, callers return `Err` at `deadline` without spawning extra
+/// threads, any late-opened `Channel` is dropped immediately on the worker (no
+/// `RefUnit` was ever acquired), and subsequent calls recover once unblocked.
+struct BusConnectWorker {
+    shared: std::sync::Arc<(std::sync::Mutex<ConnectState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BusConnectWorker {
+    fn spawn() -> Result<Self, String> {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(ConnectState {
+                busy: false,
+                pending: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("irlume-bus-connect".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*worker_shared;
+                    let Ok(mut state) = lock.lock() else {
+                        return;
+                    };
+                    while state.pending.is_none() && !state.shutdown {
+                        let Ok(guard) = cvar.wait(state) else {
+                            return;
+                        };
+                        state = guard;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    state.pending.take()
+                };
+                if let Some(job) = job {
+                    let _reset = ConnectBusyReset(&worker_shared);
+                    let result = if Instant::now() >= job.deadline {
+                        Err("system bus connect timed out".to_owned())
+                    } else {
+                        // Never honor DBUS_SYSTEM_BUS_ADDRESS or a caller-selected bus.
+                        match Channel::open_private(&job.address) {
+                            Ok(channel) => {
+                                if Instant::now() >= job.deadline {
+                                    drop(channel);
+                                    Err("system bus connect timed out".to_owned())
+                                } else {
+                                    Ok(channel)
+                                }
+                            }
+                            Err(_) => Err("cannot open system bus".to_owned()),
+                        }
+                    };
+                    let _ = job.reply.try_send(result);
+                }
+            })
+            .map_err(|_| "spawn system bus connect worker failed".to_owned())?;
+        #[cfg(not(test))]
+        let _ = handle;
+        Ok(Self {
+            shared,
+            #[cfg(test)]
+            handle: Some(handle),
+        })
+    }
+
+    fn open_shared(
+        shared: &(std::sync::Mutex<ConnectState>, std::sync::Condvar),
+        address: &str,
+        deadline: Instant,
+    ) -> Result<Channel, String> {
+        let (lock, cvar) = shared;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut state = lock
+                .lock()
+                .map_err(|_| "system bus connect worker poisoned".to_owned())?;
+            while state.busy {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| "system bus connect timed out".to_owned())?;
+                if remaining.is_zero() {
+                    return Err("system bus connect timed out".to_owned());
+                }
+                let (guard, timeout) = cvar
+                    .wait_timeout(state, remaining)
+                    .map_err(|_| "system bus connect worker poisoned".to_owned())?;
+                state = guard;
+                if timeout.timed_out() && state.busy {
+                    return Err("system bus connect timed out".to_owned());
+                }
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| "system bus connect timed out".to_owned())?;
+            if remaining.is_zero() {
+                return Err("system bus connect timed out".to_owned());
+            }
+            state.busy = true;
+            state.pending = Some(ConnectJob {
+                address: address.to_owned(),
+                deadline,
+                reply: reply_tx,
+            });
+            cvar.notify_one();
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        match reply_rx.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("system bus connect timed out".to_owned())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("system bus connect worker stopped".to_owned())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn open(&self, address: &str, deadline: Instant) -> Result<Channel, String> {
+        Self::open_shared(&self.shared, address, deadline)
+    }
+}
+
+#[cfg(test)]
+impl Drop for BusConnectWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn shared_connect_worker(
+) -> Result<std::sync::Arc<(std::sync::Mutex<ConnectState>, std::sync::Condvar)>, String> {
+    static WORKER: std::sync::Mutex<Option<BusConnectWorker>> = std::sync::Mutex::new(None);
+    let mut guard = WORKER
+        .lock()
+        .map_err(|_| "system bus connect worker poisoned".to_owned())?;
+    if let Some(worker) = guard.as_ref() {
+        return Ok(std::sync::Arc::clone(&worker.shared));
+    }
+    let worker = BusConnectWorker::spawn()?;
+    let shared = std::sync::Arc::clone(&worker.shared);
+    *guard = Some(worker);
+    Ok(shared)
+}
+
+fn open_private_bounded(address: &str, deadline: Instant) -> Result<Channel, String> {
+    let shared = shared_connect_worker()?;
+    BusConnectWorker::open_shared(&shared, address, deadline)
+}
+
+fn pin_unit_on_channel(
+    channel: Channel,
     unit: &'static str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<UnitPin, String> {
-    let deadline = Instant::now() + timeout;
-    // Never honor DBUS_SYSTEM_BUS_ADDRESS or a caller-selected bus.
-    let channel =
-        Channel::open_private(address).map_err(|_| "cannot open system bus".to_owned())?;
     let hello = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "Hello")
         .map_err(|_| "build Hello message failed".to_owned())?;
     let _ = dbus_driver_call(&channel, hello, deadline)?;
@@ -599,6 +788,16 @@ fn pin_unit_on_address(
         unit,
         owner,
     })
+}
+
+fn pin_unit_on_address(
+    address: &str,
+    unit: &'static str,
+    timeout: Duration,
+) -> Result<UnitPin, String> {
+    let deadline = Instant::now() + timeout;
+    let channel = open_private_bounded(address, deadline)?;
+    pin_unit_on_channel(channel, unit, deadline)
 }
 
 #[cfg(test)]
@@ -999,35 +1198,34 @@ mod tests {
         assert_eq!(called, 2);
     }
 
+    struct TestBus(std::process::Child);
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_bus() -> (TestBus, String) {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .expect("read dbus-daemon address");
+        let address = address.trim().to_owned();
+        assert!(!address.is_empty(), "dbus-daemon printed an empty address");
+        (TestBus(child), address)
+    }
+
     #[test]
     fn pin_unit_roundtrip_unref_on_drop_and_fail_closed_dbus_cases() {
-        use std::io::{BufRead, BufReader};
-        use std::process::{Child, Stdio};
-
-        struct Bus(Child);
-        impl Drop for Bus {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        fn spawn_bus() -> (Bus, String) {
-            let mut child = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn private dbus-daemon");
-            let mut address = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut address)
-                .expect("read dbus-daemon address");
-            let address = address.trim().to_owned();
-            assert!(!address.is_empty(), "dbus-daemon printed an empty address");
-            (Bus(child), address)
-        }
-
         // 1. Unreachable socket fails cleanly.
         assert!(pin_unit_on_address(
             "unix:path=/nonexistent/irlume-unit-pin-test.sock",
@@ -1221,5 +1419,179 @@ mod tests {
             }
             worker.join().unwrap();
         }
+    }
+
+    /// Create an `AF_UNIX` listening socket whose listen backlog is saturated
+    /// and never `accept()`ed, so any subsequent blocking `connect(2)` (such as
+    /// `libdbus`'s `Channel::open_private`) stalls until this guard drops.
+    struct StalledUnixSocket {
+        path: std::path::PathBuf,
+        _listener: std::os::unix::net::UnixListener,
+        _backlog_fillers: Vec<std::os::fd::OwnedFd>,
+    }
+
+    impl StalledUnixSocket {
+        fn new() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::net::UnixListener;
+
+            let path = std::env::temp_dir().join(format!(
+                "irlume-uninstall-bus-stall-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind stalled unix socket");
+            // SAFETY: `listener` owns a valid bound AF_UNIX stream socket fd.
+            let rc = unsafe { libc::listen(listener.as_raw_fd(), 1) };
+            assert_eq!(rc, 0, "listen(fd, 1) failed");
+
+            let path_bytes = path.as_os_str().as_bytes();
+            let mut sun: libc::sockaddr_un =
+                // SAFETY: `sockaddr_un` is a C POD struct where all-zero is valid.
+                unsafe { std::mem::zeroed() };
+            sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            assert!(
+                path_bytes.len() < sun.sun_path.len(),
+                "socket path too long for sockaddr_un"
+            );
+            for (dst, &byte) in sun.sun_path.iter_mut().zip(path_bytes.iter()) {
+                *dst = byte as libc::c_char;
+            }
+            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+                + path_bytes.len()
+                + 1) as libc::socklen_t;
+
+            let mut fillers = Vec::new();
+            let mut saturated = false;
+            for _ in 0..64 {
+                // SAFETY: creates a fresh non-blocking AF_UNIX client socket.
+                let fd = unsafe {
+                    libc::socket(
+                        libc::AF_UNIX,
+                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        0,
+                    )
+                };
+                assert!(fd >= 0, "socket() failed");
+                // SAFETY: `fd` is a newly created valid fd owned exclusively here.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: `owned` is a valid socket fd and `sun` is initialized
+                // for `addr_len` bytes.
+                let rc = unsafe {
+                    libc::connect(
+                        owned.as_raw_fd(),
+                        (&raw const sun).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                };
+                if rc == 0 {
+                    fillers.push(owned);
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EAGAIN)
+                        || err.raw_os_error() == Some(libc::EINPROGRESS)
+                    {
+                        saturated = true;
+                        break;
+                    }
+                    panic!("unexpected connect() error while saturating backlog: {err}");
+                }
+            }
+            assert!(saturated, "failed to saturate AF_UNIX listen backlog");
+            Self {
+                path,
+                _listener: listener,
+                _backlog_fillers: fillers,
+            }
+        }
+
+        fn dbus_address(&self) -> String {
+            format!("unix:path={}", self.path.display())
+        }
+    }
+
+    impl Drop for StalledUnixSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn stalled_system_bus_connect_is_bounded_by_deadline_and_recovers() {
+        let worker = BusConnectWorker::spawn().expect("spawn isolated bus connect worker");
+        let stalled = StalledUnixSocket::new();
+        let stalled_addr = stalled.dbus_address();
+
+        // First call stalls in libdbus connect(2) on the saturated backlog and
+        // must fail cleanly at its deadline.
+        let started = Instant::now();
+        let first = worker.open(&stalled_addr, started + Duration::from_millis(80));
+        let first_elapsed = started.elapsed();
+        assert!(first.is_err(), "stalled connect must fail at deadline");
+        assert!(
+            first_elapsed < Duration::from_millis(300),
+            "stalled connect must stay bounded by deadline (elapsed {first_elapsed:?})"
+        );
+
+        // Second call while worker is still wedged must also return at its
+        // deadline without spawning extra threads.
+        let started_second = Instant::now();
+        let second = worker.open(&stalled_addr, started_second + Duration::from_millis(50));
+        let second_elapsed = started_second.elapsed();
+        assert!(second.is_err(), "busy stalled worker must fail at deadline");
+        assert!(
+            second_elapsed < Duration::from_millis(250),
+            "busy stalled worker must stay bounded by deadline (elapsed {second_elapsed:?})"
+        );
+
+        // Releasing the saturated socket unblocks connect(2), and the same
+        // worker recovers automatically for a live RefUnit/UnrefUnit roundtrip.
+        drop(stalled);
+
+        let (_bus, live_addr) = spawn_bus();
+        let server = dbus::blocking::Connection::new_address(&live_addr).unwrap();
+        server
+            .request_name(SYSTEMD_SERVICE, false, true, false)
+            .unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_ref = false;
+            while Instant::now() < deadline {
+                server
+                    .channel()
+                    .read_write(Some(Duration::from_millis(10)))
+                    .unwrap();
+                while let Some(msg) = server.channel().pop_message() {
+                    let member = msg.member();
+                    if member.as_deref() == Some("RefUnit") {
+                        saw_ref = true;
+                        let reply = msg.method_return();
+                        let _ = server.channel().send(reply);
+                        let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                    } else if member.as_deref() == Some("UnrefUnit") {
+                        assert!(saw_ref, "UnrefUnit arrived before RefUnit");
+                        let reply = msg.method_return();
+                        let _ = server.channel().send(reply);
+                        let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                        return;
+                    }
+                }
+            }
+            panic!("recovery server never completed RefUnit + UnrefUnit");
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let channel = worker
+            .open(&live_addr, deadline)
+            .expect("worker must recover once stalled socket clears");
+        let pin = pin_unit_on_channel(channel, SERVICE_UNIT, deadline)
+            .expect("live RefUnit must succeed after recovery");
+        drop(pin);
+        server_thread.join().unwrap();
     }
 }

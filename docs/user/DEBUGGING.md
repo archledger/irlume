@@ -98,7 +98,7 @@ irlume camera diagnostics --concurrent --compare-formats
 
 Pass `--rgb-format mjpg` (or `yuyv` / `nv12` / `auto`) to test a single format, or add `--json` for Contract 1 machine output suitable for bug reports.
 
-**Electronic or darkness-triggered firmware privacy shutters:** Laptops without a mechanical lens slider (for example ASUS Zenbook S 14 `UX5406SA`, USB `3277:0059`) can report `privacy_engaged: false` in passive `irlume camera census` while idle and only assert `V4L2_CID_PRIVACY=1` and blank frames mid-stream, reverting to `0` after the stream closes. If live verification fails with a privacy-shutter refusal while census shows it open, check the laptop's camera privacy key (such as `F10` / `Fn+F10`) and ambient lighting.
+**Electronic or darkness-triggered firmware privacy shutters:** Laptops without a mechanical lens slider (for example ASUS Zenbook S 14 `UX5406SA`, USB `3277:0059`) can report `privacy_engaged: false` in passive `irlume camera census --json` while idle and only assert `V4L2_CID_PRIVACY=1` and blank frames mid-stream, reverting to `0` after the stream closes. If live verification fails with a privacy-shutter refusal while census shows it open, check the laptop's camera privacy key (such as `F10` / `Fn+F10`) and ambient lighting.
 
 ## Fingerprint reader stopped responding
 

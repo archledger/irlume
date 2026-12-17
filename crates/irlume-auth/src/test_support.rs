@@ -63,6 +63,8 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         ir_ambient_share: None,
         rgb_frame_mean: 0.0,
         head_yaw_signed: None,
+        rgb_sharpness: None,
+        rgb_contrast: None,
         shipped_ir_fake: match ir_pad {
             PadEvidence::Score(score) => Some(score),
             _ => None,

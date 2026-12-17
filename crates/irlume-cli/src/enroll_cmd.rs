@@ -34,12 +34,259 @@ pub(crate) fn scans_flag(
     }
 }
 
+/// Parsed arguments for `irlume enroll --improve [--profile P] [--scans N]`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ImproveArgs {
+    pub(crate) profile: Option<String>,
+    pub(crate) scans: usize,
+}
+
+/// Resolution of a target profile for `irlume enroll --improve`.
+#[derive(Debug)]
+pub(crate) enum ImproveProfileResolution<'a> {
+    Selected(&'a irlume_common::ProfileSummary),
+    NoProfiles,
+    NotFound(String),
+    Ambiguous(Vec<String>),
+}
+
+/// Parse `--improve` and its options on `irlume enroll`.
+///
+/// Returns `Ok(None)` when `--improve` is absent and no `--improve`-only flags
+/// were supplied, `Ok(Some(ImproveArgs))` when `--improve` is valid, or
+/// `Err(reason)` for exit-2 usage errors.
+pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<ImproveArgs>, String> {
+    if args.iter().any(|a| a.starts_with("--improve=")) {
+        return Err("--improve takes no value".into());
+    }
+    let improve = args.iter().any(|a| a == "--improve");
+    if !improve {
+        if flag_present(args, "--profile") {
+            return Err("--profile is only valid with --improve".into());
+        }
+        return Ok(None);
+    }
+
+    for incompatible in [
+        "--reset",
+        "--add-camera",
+        "--name",
+        "--camera-choice",
+        "--split-camera-choice",
+    ] {
+        if flag_present(args, incompatible) {
+            return Err(format!("--improve cannot be combined with {incompatible}"));
+        }
+    }
+
+    let profile = if flag_present(args, "--profile") {
+        match flag(args, "--profile") {
+            Some(p) if !p.is_empty() && !p.starts_with("--") => Some(p.to_string()),
+            _ => return Err("--profile requires a profile name".into()),
+        }
+    } else {
+        None
+    };
+
+    let scans = match flag(args, "--scans") {
+        None if flag_present(args, "--scans") => return Err("--scans requires a count".into()),
+        None => irlume_core::storage::IMPROVE_SCANS,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => return Err("--scans must be a positive integer".into()),
+        },
+    };
+
+    Ok(Some(ImproveArgs { profile, scans }))
+}
+
+/// Resolve which existing profile `irlume enroll --improve` should add scans to.
+pub(crate) fn resolve_improve_profile<'a>(
+    profiles: &'a [irlume_common::ProfileSummary],
+    requested: Option<&str>,
+) -> ImproveProfileResolution<'a> {
+    if profiles.is_empty() {
+        return ImproveProfileResolution::NoProfiles;
+    }
+    if let Some(name) = requested {
+        return match profiles.iter().find(|p| p.name == name) {
+            Some(p) => ImproveProfileResolution::Selected(p),
+            None => ImproveProfileResolution::NotFound(name.to_string()),
+        };
+    }
+    if profiles.len() == 1 {
+        ImproveProfileResolution::Selected(&profiles[0])
+    } else {
+        ImproveProfileResolution::Ambiguous(profiles.iter().map(|p| p.name.clone()).collect())
+    }
+}
+
+/// Format a concise single-line pose and lighting coverage summary for CLI output.
+pub(crate) fn format_coverage_line(cov: &irlume_common::ProfileCoverage) -> String {
+    if cov.total_scans == 0 {
+        return format!("coverage: 0/{} scans", cov.max_scans);
+    }
+    if cov.classified_scans == 0 {
+        return format!(
+            "coverage: legacy ({}/{} scans, no pose/lighting metadata yet)",
+            cov.total_scans, cov.max_scans
+        );
+    }
+    let header = if cov.classified_scans < cov.total_scans {
+        format!(
+            "coverage: {}/{} scans ({} classified)",
+            cov.total_scans, cov.max_scans, cov.classified_scans
+        )
+    } else {
+        format!("coverage: {}/{} scans", cov.total_scans, cov.max_scans)
+    };
+    format!(
+        "{header} | yaw L:{} C:{} R:{} | pitch U:{} L:{} D:{} | light dim:{} norm:{} bright:{}",
+        cov.yaw.left,
+        cov.yaw.center,
+        cov.yaw.right,
+        cov.pitch.up,
+        cov.pitch.level,
+        cov.pitch.down,
+        cov.lighting.dim,
+        cov.lighting.normal,
+        cov.lighting.bright,
+    )
+}
+
+/// `irlume enroll --improve [--profile P] [--scans N]`: show current pose and
+/// lighting coverage, suggest missing conditions, and add scans through
+/// `Request::AddScan`.
+fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+
+    let list_reply = daemon_request(&Request::ListProfiles {
+        user: user.to_string(),
+        structured_errors: false,
+        handles: false,
+        report_backend_generation: false,
+    });
+    let (target_profile, pre_coverage) = match list_reply {
+        Ok(Response::Enrollment { profiles, .. }) => {
+            match resolve_improve_profile(&profiles, improve.profile.as_deref()) {
+                ImproveProfileResolution::Selected(summary) => {
+                    (summary.name.clone(), summary.coverage.clone())
+                }
+                ImproveProfileResolution::NoProfiles => {
+                    eprintln!(
+                        "[enroll] '{user}' has no enrolled face profiles yet; run `irlume enroll` first"
+                    );
+                    return std::process::ExitCode::FAILURE;
+                }
+                ImproveProfileResolution::NotFound(name) => {
+                    eprintln!("[enroll] no face profile '{name}' for '{user}'");
+                    return std::process::ExitCode::FAILURE;
+                }
+                ImproveProfileResolution::Ambiguous(names) => {
+                    eprintln!(
+                        "[enroll] '{user}' has multiple face profiles ({}); choose one with --profile <name>",
+                        names.join(", ")
+                    );
+                    return std::process::ExitCode::from(2);
+                }
+            }
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!("enroll --improve failed: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("enroll --improve: unexpected response {other:?}");
+            return std::process::ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("enroll --improve: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(cov) = &pre_coverage {
+        println!(
+            "[enroll] improving '{target_profile}': {}",
+            format_coverage_line(cov)
+        );
+        let tips = cov.suggested_next_conditions();
+        if !tips.is_empty() {
+            println!("[enroll] suggested next conditions: {}", tips.join("; "));
+        }
+    }
+    if !is_root() {
+        eprintln!("[enroll] approve the system authentication dialog before capture; each additional scan request needs approval");
+    }
+    eprintln!(
+        "[enroll] '{user}': adding {} scan(s) to '{target_profile}'; stay in frame, look at the camera…",
+        improve.scans
+    );
+    let request = Request::AddScan {
+        user: user.to_string(),
+        profile: target_profile,
+        scans: Some(improve.scans),
+        report_enrollment: true,
+    };
+    match daemon_request(&request) {
+        Ok(Response::Enrolled {
+            profile,
+            added,
+            total,
+            ambient_lit,
+            coverage,
+            ..
+        }) => {
+            if let Some(n) = ambient_lit.filter(|&n| n > 0) {
+                println!(
+                    "[enroll] {n} scan(s) were lit mainly by the room, not provably by the \
+                     IR emitter; dark-room login is unverified. Check it with the lights \
+                     off: irlume identify"
+                );
+            }
+            println!("[enroll] improved '{profile}': added {added} scan(s) ({total} total)");
+            if let Some(cov) = coverage {
+                println!("[enroll] {}", format_coverage_line(&cov));
+                let next = cov.suggested_next_conditions();
+                if !next.is_empty() {
+                    println!("[enroll] next: {}", next.join("; "));
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Ok(msg)) => {
+            println!("[enroll] {msg}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!("enroll --improve failed: {e}");
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("enroll --improve: unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("enroll --improve: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// `irlume enroll --user U [--name "..."]`: enroll a NEW face profile (captures
 /// the default number of scans) via the daemon, which owns the camera. Default
 /// profile name is "Face Profile N".
 pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
     use irlume_common::{Request, Response};
     let user = user_arg(args);
+    match parse_enroll_improve_args(args) {
+        Ok(Some(improve)) => return enroll_improve(&user, improve),
+        Ok(None) => {}
+        Err(reason) => {
+            eprintln!("[enroll] {reason}");
+            return std::process::ExitCode::from(2);
+        }
+    }
     let name = flag(args, "--name").map(String::from);
     let scans = match scans_flag(args, "enroll") {
         Ok(s) => s,
@@ -118,6 +365,7 @@ pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
             added,
             total,
             ambient_lit,
+            coverage,
             ..
         }) => {
             if let Some(n) = ambient_lit.filter(|&n| n > 0) {
@@ -135,6 +383,9 @@ pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
                      to it ({total} total). A face can only own one profile; to strengthen \
                      recognition use `irlume profiles add-scan --profile '{profile}'`."
                 );
+            }
+            if let Some(cov) = coverage {
+                println!("[enroll] {}", format_coverage_line(&cov));
             }
             println!("[enroll] if face sign-in stops working, `irlume tui` shows why.");
             std::process::ExitCode::SUCCESS
@@ -751,6 +1002,9 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                     if profile_ir::needs_capture(p) {
                         println!("      Add IR scans with an IR camera: irlume profiles add-scan --profile {} --user {quoted_user}", shell_single_quote(&p.name));
                     }
+                    if let Some(cov) = &p.coverage {
+                        println!("      {}", format_coverage_line(cov));
+                    }
                     for s in &p.scans {
                         println!("      - {s}");
                     }
@@ -764,6 +1018,7 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
             total,
             added_scans,
             ambient_lit,
+            coverage,
             ..
         }) => {
             println!(
@@ -776,6 +1031,9 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                      the IR emitter; dark-room login is unverified. Check it with the \
                      lights off: irlume identify"
                 );
+            }
+            if let Some(cov) = coverage {
+                println!("[profiles] {}", format_coverage_line(&cov));
             }
             std::process::ExitCode::SUCCESS
         }
@@ -1209,4 +1467,173 @@ pub(crate) fn usage_profiles() -> std::process::ExitCode {
         \x20                                       (it cannot be turned on; see issue #386)"
     );
     std::process::ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irlume_common::{
+        LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage, ProfileSummary,
+    };
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn summary(name: &str, coverage: Option<ProfileCoverage>) -> ProfileSummary {
+        ProfileSummary {
+            name: name.into(),
+            scans: vec!["Face Scan 1".into()],
+            scans_by_recognizer: Default::default(),
+            live_recognizer: None,
+            ir: None,
+            scan_captured_at: Vec::new(),
+            coverage,
+        }
+    }
+
+    #[test]
+    fn enroll_improve_parses_defaults_and_rejects_incompatible_flags() {
+        assert_eq!(
+            parse_enroll_improve_args(&args(&["enroll", "--name", "Main", "--scans", "10"])),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&["enroll", "--improve"])),
+            Ok(Some(ImproveArgs {
+                profile: None,
+                scans: irlume_core::storage::IMPROVE_SCANS,
+            }))
+        );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&[
+                "enroll",
+                "--improve",
+                "--profile",
+                "Main",
+                "--scans",
+                "3"
+            ])),
+            Ok(Some(ImproveArgs {
+                profile: Some("Main".into()),
+                scans: 3,
+            }))
+        );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&[
+                "enroll",
+                "--improve",
+                "--profile=Work",
+                "--scans=7"
+            ])),
+            Ok(Some(ImproveArgs {
+                profile: Some("Work".into()),
+                scans: 7,
+            }))
+        );
+
+        for bad in [
+            args(&["enroll", "--improve=yes"]),
+            args(&["enroll", "--improve", "--reset"]),
+            args(&["enroll", "--improve", "--add-camera"]),
+            args(&["enroll", "--improve", "--name", "Other"]),
+            args(&["enroll", "--improve", "--camera-choice", "{}"]),
+            args(&["enroll", "--improve", "--split-camera-choice", "{}"]),
+            args(&["enroll", "--improve", "--profile"]),
+            args(&["enroll", "--improve", "--profile="]),
+            args(&["enroll", "--improve", "--profile", "--scans", "3"]),
+            args(&["enroll", "--improve", "--scans", "0"]),
+            args(&["enroll", "--improve", "--scans", "abc"]),
+            args(&["enroll", "--profile", "Main"]),
+        ] {
+            assert!(
+                parse_enroll_improve_args(&bad).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enroll_improve_resolves_profiles_for_zero_one_and_multiple() {
+        assert!(matches!(
+            resolve_improve_profile(&[], None),
+            ImproveProfileResolution::NoProfiles
+        ));
+        let one = [summary("Main", None)];
+        assert!(matches!(
+            resolve_improve_profile(&one, None),
+            ImproveProfileResolution::Selected(p) if p.name == "Main"
+        ));
+        assert!(matches!(
+            resolve_improve_profile(&one, Some("Missing")),
+            ImproveProfileResolution::NotFound(name) if name == "Missing"
+        ));
+        let two = [summary("Main", None), summary("Partner", None)];
+        assert!(matches!(
+            resolve_improve_profile(&two, None),
+            ImproveProfileResolution::Ambiguous(names) if names == vec!["Main", "Partner"]
+        ));
+        assert!(matches!(
+            resolve_improve_profile(&two, Some("Partner")),
+            ImproveProfileResolution::Selected(p) if p.name == "Partner"
+        ));
+    }
+
+    #[test]
+    fn format_coverage_line_renders_classified_partial_legacy_and_empty() {
+        let empty = ProfileCoverage {
+            total_scans: 0,
+            max_scans: 30,
+            classified_scans: 0,
+            yaw: PoseYawBuckets::default(),
+            pitch: PosePitchBuckets::default(),
+            lighting: LightingBuckets::default(),
+        };
+        assert_eq!(format_coverage_line(&empty), "coverage: 0/30 scans");
+
+        let legacy = ProfileCoverage {
+            total_scans: 10,
+            max_scans: 30,
+            classified_scans: 0,
+            yaw: PoseYawBuckets::default(),
+            pitch: PosePitchBuckets::default(),
+            lighting: LightingBuckets::default(),
+        };
+        assert!(format_coverage_line(&legacy).contains("legacy"));
+        assert!(format_coverage_line(&legacy).contains("10/30"));
+
+        let full = ProfileCoverage {
+            total_scans: 5,
+            max_scans: 30,
+            classified_scans: 5,
+            yaw: PoseYawBuckets {
+                left: 1,
+                center: 3,
+                right: 1,
+            },
+            pitch: PosePitchBuckets {
+                up: 1,
+                level: 3,
+                down: 1,
+            },
+            lighting: LightingBuckets {
+                dim: 1,
+                normal: 2,
+                bright: 2,
+            },
+        };
+        let line = format_coverage_line(&full);
+        assert!(line.contains("5/30 scans"));
+        assert!(line.contains("yaw L:1 C:3 R:1"));
+        assert!(line.contains("pitch U:1 L:3 D:1"));
+        assert!(line.contains("light dim:1 norm:2 bright:2"));
+        assert!(!line.contains("classified"));
+
+        let partial = ProfileCoverage {
+            total_scans: 15,
+            classified_scans: 5,
+            ..full
+        };
+        assert!(format_coverage_line(&partial).contains("15/30 scans (5 classified)"));
+    }
 }

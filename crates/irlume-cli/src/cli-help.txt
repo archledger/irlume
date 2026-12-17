@@ -33,6 +33,8 @@ ENROLLMENT & AUTH
                         ADR-0024); a choice flag names a guarded ordinary
                         or authorized split pair for this operation only
                         (split stays refused until activation)
+  enroll --improve [--profile P] [--scans K]
+                        add coverage scans to an existing profile (default 5)
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)

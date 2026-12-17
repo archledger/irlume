@@ -302,6 +302,7 @@ fn enrollment_frame_keeps_the_daemon_state_visible() {
         target: 5,
         base: 0,
         ambient_base: 0,
+        improve: false,
         session_merge: None,
     });
     let text = draw_text(&app);

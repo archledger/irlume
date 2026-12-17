@@ -708,6 +708,9 @@
                     "description": "Stored raw-IR calibration is withheld while unknown IR scans for this recognizer remain in this profile."
                   }
                 }
+              },
+              "coverage": {
+                "$ref": "#/$defs/profileCoverage"
               }
             }
           }
@@ -717,6 +720,98 @@
         },
         "require_challenge": {
           "type": "boolean"
+        }
+      }
+    },
+    "profileCoverage": {
+      "description": "Optional pose and lighting bucket coverage for one profile and the loaded recognizer. Display and enrollment-guidance metadata only; absent from older daemons.",
+      "type": "object",
+      "required": [
+        "total_scans",
+        "max_scans",
+        "classified_scans",
+        "yaw",
+        "pitch",
+        "lighting"
+      ],
+      "properties": {
+        "total_scans": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_scans": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "classified_scans": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "yaw": {
+          "type": "object",
+          "required": [
+            "left",
+            "center",
+            "right"
+          ],
+          "properties": {
+            "left": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "center": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "right": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "pitch": {
+          "type": "object",
+          "required": [
+            "up",
+            "level",
+            "down"
+          ],
+          "properties": {
+            "up": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "level": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "down": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "lighting": {
+          "type": "object",
+          "required": [
+            "dim",
+            "normal",
+            "bright"
+          ],
+          "properties": {
+            "dim": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "normal": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bright": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },

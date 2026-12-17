@@ -734,6 +734,9 @@ struct EnrollUi {
     /// Ambient-lit count of scans added BEFORE this worker started (the
     /// merged scan(s)), folded into the completion note's total (#312).
     ambient_base: usize,
+    /// True when adding scans to an existing profile (`[a] improve`), so
+    /// `draw_enroll` can show missing pose/lighting condition tips.
+    improve: bool,
 }
 
 impl EnrollUi {

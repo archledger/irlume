@@ -205,6 +205,7 @@ fn fake_enroll(base: usize, target: usize) -> (mpsc::Sender<WMsg>, EnrollUi) {
             target,
             base,
             ambient_base: 0,
+            improve: false,
         },
     )
 }

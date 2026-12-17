@@ -5,6 +5,36 @@
 
 use crate::tui::*;
 
+/// Compact single-line coverage badge for a Faces profile card (safe at 80x24).
+pub(in crate::tui) fn format_tui_coverage_badge(cov: &irlume_common::ProfileCoverage) -> String {
+    if cov.total_scans == 0 {
+        return "coverage: 0 scans".into();
+    }
+    if cov.classified_scans == 0 {
+        return "coverage: legacy scans (no pose/light data)".into();
+    }
+    let yaw_filled = usize::from(cov.yaw.left > 0)
+        + usize::from(cov.yaw.center > 0)
+        + usize::from(cov.yaw.right > 0);
+    let pitch_filled = usize::from(cov.pitch.up > 0)
+        + usize::from(cov.pitch.level > 0)
+        + usize::from(cov.pitch.down > 0);
+    let light_filled = usize::from(cov.lighting.dim > 0)
+        + usize::from(cov.lighting.normal > 0)
+        + usize::from(cov.lighting.bright > 0);
+    format!(
+        "coverage: yaw {yaw_filled}/3 · pitch {pitch_filled}/3 · light {light_filled}/3 ({}/{})",
+        cov.total_scans, cov.max_scans
+    )
+}
+
+fn format_tui_improve_tip(cov: &irlume_common::ProfileCoverage, width: usize) -> Option<String> {
+    let tips = cov.suggested_next_conditions();
+    let first = tips.first()?;
+    let text = format!("Tip: {first}");
+    Some(clip_columns(&text, width))
+}
+
 impl App {
     pub(in crate::tui) fn draw_enroll(&self, f: &mut Frame, area: Rect) {
         use framing_viewfinder::Guide;
@@ -92,6 +122,13 @@ impl App {
             format!("Check: journalctl -u irlumed -n 50 ({error})")
         } else if e.phase == EnrollmentPhase::LegacyScan {
             "Approve the system dialog if prompted".into()
+        } else if e.improve {
+            self.profiles
+                .iter()
+                .find(|p| p.name == e.profile)
+                .and_then(|p| p.coverage.as_ref())
+                .and_then(|cov| format_tui_improve_tip(cov, usize::from(area.width)))
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -412,6 +449,12 @@ impl App {
                     lines.push(Line::from(
                         "     [a] Improve Recognition with an IR camera.",
                     ));
+                }
+                if let Some(cov) = &p.coverage {
+                    lines.push(Line::from(Span::styled(
+                        format!("     {}", format_tui_coverage_badge(cov)),
+                        Style::new().dim(),
+                    )));
                 }
                 lines
             }

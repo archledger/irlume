@@ -732,3 +732,49 @@ fn deferred_metadata_keeps_its_real_fd_mappings_and_original_format_snapshot() {
     assert_closed(&device, peer);
     assert_eq!(device.lock().unwrap().format, (UVCH, 65536));
 }
+
+#[test]
+fn metadata_log_records_capture_stats_per_timestamp_and_clears_on_begin_burst() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let mut items = vec![0u8; 80];
+    items[0..4].copy_from_slice(&METADATA_ID_CAPTURE_STATS.to_le_bytes());
+    items[4..8].copy_from_slice(&80u32.to_le_bytes());
+    items[8..12].copy_from_slice(&0x0000_0405u32.to_le_bytes());
+    items[16..24].copy_from_slice(&40_000u64.to_le_bytes());
+    items[36..40].copy_from_slice(&400u32.to_le_bytes());
+    items[72..80].copy_from_slice(&((30u64 << 32) | 1u64).to_le_bytes());
+    items.extend_from_slice(&METADATA_ID_FRAME_ILLUMINATION.to_le_bytes());
+    items.extend_from_slice(&16u32.to_le_bytes());
+    items.extend_from_slice(&1u32.to_le_bytes());
+    items.extend_from_slice(&[0u8; 4]);
+
+    let mut payload = vec![0u8; 10];
+    payload.push((2 + items.len()) as u8);
+    payload.push(0x82); // EOH | EOF, no PTS/SCR
+    payload.extend_from_slice(&items);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.payload = Some(payload);
+        fake.frame_flags = [0].into();
+        fake.timestamps = [42_000].into();
+    }
+    let (mut log, peer) = log_for(&device);
+    log.start().unwrap();
+    log.drain();
+    assert_eq!(log.illumination_at(42_000), Some(Illumination::Lit));
+    assert_eq!(
+        log.capture_stats_at(42_000),
+        Some(FrameCaptureStats {
+            exposure_time_100ns: Some(40_000),
+            iso_speed: Some(400),
+            sensor_framerate_num: Some(30),
+            sensor_framerate_den: Some(1),
+        })
+    );
+    assert_eq!(log.capture_stats_at(99_999), None);
+    log.begin_burst();
+    assert_eq!(log.illumination_at(42_000), None);
+    assert_eq!(log.capture_stats_at(42_000), None);
+    drop(log);
+    assert_closed(&device, peer);
+}

@@ -1680,8 +1680,19 @@ impl ConsumerScan {
 /// churn of /proc, and counting them as blind spots would put the degradation
 /// warning on every scan on every machine.
 fn foreign_consumers(proc_root: &std::path::Path, dev: &str, self_pid: u32) -> ConsumerScan {
-    let mut scan = ConsumerScan::default();
     if dev.is_empty() {
+        return ConsumerScan::default();
+    }
+    foreign_consumers_on_nodes(proc_root, &[dev.to_owned()], self_pid)
+}
+
+fn foreign_consumers_on_nodes(
+    proc_root: &std::path::Path,
+    devs: &[String],
+    self_pid: u32,
+) -> ConsumerScan {
+    let mut scan = ConsumerScan::default();
+    if devs.is_empty() || devs.iter().all(String::is_empty) {
         return scan;
     }
     let entries = match std::fs::read_dir(proc_root) {
@@ -1712,7 +1723,11 @@ fn foreign_consumers(proc_root: &std::path::Path, dev: &str, self_pid: u32) -> C
         for fd in fds {
             let Ok(fd) = fd else { continue };
             match std::fs::read_link(fd.path()) {
-                Ok(target) if target.as_os_str() == std::ffi::OsStr::new(dev) => {
+                Ok(target)
+                    if devs.iter().any(|dev| {
+                        !dev.is_empty() && target.as_os_str() == std::ffi::OsStr::new(dev)
+                    }) =>
+                {
                     holds = true;
                     break;
                 }
@@ -1732,6 +1747,60 @@ fn foreign_consumers(proc_root: &std::path::Path, dev: &str, self_pid: u32) -> C
         }
     }
     scan
+}
+
+/// Collect `/dev/<node>` paths for all video4linux nodes sharing `device`'s
+/// VideoControl USB interface so a VideoControl-scoped write (such as MSXU
+/// `0x09` Metadata) stands down when another process holds any sibling node
+/// (e.g. the RGB node on the same VideoControl interface).
+///
+/// Returns `Err(())` when sysfs cannot be inspected (fail closed).
+fn same_videocontrol_nodes(
+    device: &str,
+    video_class_root: &std::path::Path,
+) -> Result<Vec<String>, ()> {
+    let mut nodes = Vec::new();
+    let push_unique = |list: &mut Vec<String>, path: String| {
+        if !path.is_empty() && !list.iter().any(|existing| existing == &path) {
+            list.push(path);
+        }
+    };
+    push_unique(&mut nodes, device.to_owned());
+    let canonical = std::fs::canonicalize(device).ok();
+    if let Some(ref resolved) = canonical {
+        if let Some(s) = resolved.to_str() {
+            push_unique(&mut nodes, s.to_owned());
+        }
+    }
+    let node_name = canonical
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(device))
+        .file_name()
+        .and_then(|n| n.to_str());
+    let Some(node_name) = node_name else {
+        return Ok(nodes);
+    };
+    let dev_link = video_class_root.join(node_name).join("device");
+    let target_iface = match std::fs::canonicalize(&dev_link) {
+        Ok(iface) => iface,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(()),
+        Err(_) => return Ok(nodes),
+    };
+    let entries = std::fs::read_dir(video_class_root).map_err(|_| ())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
+        match std::fs::canonicalize(entry.path().join("device")) {
+            Ok(iface) if iface == target_iface => {
+                if let Some(name) = entry.file_name().to_str() {
+                    push_unique(&mut nodes, format!("/dev/{name}"));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Err(()),
+            Err(_) => {}
+        }
+    }
+    Ok(nodes)
 }
 
 fn apply_capture_action_guarded(
@@ -1868,35 +1937,155 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
         out.push_str("  no single Microsoft XU (none, or ambiguous)\n");
         return Ok(out);
     };
+    struct FdXuReportIo(c_int);
+    impl XuReportIo for FdXuReportIo {
+        fn get_info(&mut self, unit: u8, selector: u8) -> XuResult<u8> {
+            get_info(self.0, unit, selector)
+        }
+        fn get_len(&mut self, unit: u8, selector: u8) -> XuResult<usize> {
+            get_len(self.0, unit, selector)
+        }
+        fn get_def(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+            get_of(self.0, unit, selector, UVC_GET_DEF, len)
+        }
+        fn get_cur(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+            get_cur(self.0, unit, selector, len)
+        }
+        fn get_max(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+            get_of(self.0, unit, selector, UVC_GET_MAX, len)
+        }
+    }
+    append_microsoft_xu_selector_report(&mut out, &ms, &mut FdXuReportIo(fd));
+    Ok(out)
+}
+
+trait XuReportIo {
+    fn get_info(&mut self, unit: u8, selector: u8) -> XuResult<u8>;
+    fn get_len(&mut self, unit: u8, selector: u8) -> XuResult<usize>;
+    fn get_def(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn get_cur(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn get_max(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+}
+
+fn append_microsoft_xu_selector_report(
+    out: &mut String,
+    ms: &crate::uvc_descriptor::ExtensionUnit,
+    io: &mut impl XuReportIo,
+) {
+    let mut unresponsive: Option<XuError> = None;
     for (name, selector) in [
         ("exposure", 0x02_u8),
         ("face-auth", crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+        ("metadata", crate::uvc_descriptor::MSXU_METADATA),
         ("ir-torch", crate::uvc_descriptor::MSXU_IR_TORCH),
     ] {
         if !ms.advertises(selector) {
             out.push_str(&format!("  {name} (sel {selector:02x}): not advertised\n"));
             continue;
         }
+        if let Some(err) = unresponsive {
+            out.push_str(&format!("  {name} (sel {selector:02x}): skipped ({err})\n"));
+            continue;
+        }
         let unit = ms.unit_id;
-        let info = get_info(fd, unit, selector)
+        let info_res = io.get_info(unit, selector);
+        if let Err(err @ XuError::Unresponsive(_)) = info_res {
+            unresponsive = Some(err);
+        }
+        let info = info_res
             .map(|b| format!("{b:#04x}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let len = get_len(fd, unit, selector)
+
+        let len_res = match unresponsive {
+            Some(err) => Err(err),
+            None => {
+                let res = io.get_len(unit, selector);
+                if let Err(err @ XuError::Unresponsive(_)) = res {
+                    unresponsive = Some(err);
+                }
+                res
+            }
+        };
+        let len = len_res
             .map(|n| n.to_string())
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let def = get_len(fd, unit, selector)
-            .and_then(|n| get_of(fd, unit, selector, UVC_GET_DEF, n))
+
+        let def_res = match (unresponsive, len_res) {
+            (Some(err), _) | (None, Err(err)) => Err(err),
+            (None, Ok(n)) => {
+                let res = io.get_def(unit, selector, n);
+                if let Err(err @ XuError::Unresponsive(_)) = res {
+                    unresponsive = Some(err);
+                }
+                res
+            }
+        };
+        let def = def_res
             .map(|v| format!("{v:02x?}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let cur = get_len(fd, unit, selector)
-            .and_then(|n| get_cur(fd, unit, selector, n))
+
+        let cur_res = match (unresponsive, len_res) {
+            (Some(err), _) | (None, Err(err)) => Err(err),
+            (None, Ok(n)) => {
+                let res = io.get_cur(unit, selector, n);
+                if let Err(err @ XuError::Unresponsive(_)) = res {
+                    unresponsive = Some(err);
+                }
+                res
+            }
+        };
+        let cur = cur_res
             .map(|v| format!("{v:02x?}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
+
+        let extra = if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
+            || selector == crate::uvc_descriptor::MSXU_METADATA
+        {
+            let max_res = match (unresponsive, len_res) {
+                (Some(err), _) | (None, Err(err)) => Err(err),
+                (None, Ok(n)) => {
+                    let res = io.get_max(unit, selector, n);
+                    if let Err(err @ XuError::Unresponsive(_)) = res {
+                        unresponsive = Some(err);
+                    }
+                    res
+                }
+            };
+            match max_res {
+                Ok(max_bytes) => {
+                    let mut suffix = format!(" max={max_bytes:02x?}");
+                    if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION {
+                        if let Some(ifaces) = parse_face_auth_get_max_interfaces(&max_bytes) {
+                            let formatted: Vec<String> = ifaces
+                                .into_iter()
+                                .map(|(iface, mode_bits)| {
+                                    format!(
+                                        "iface 0x{iface:02x} ({})",
+                                        format_face_auth_mode_bits(mode_bits)
+                                    )
+                                })
+                                .collect();
+                            if formatted.is_empty() {
+                                suffix.push_str(" ir_interfaces=[none]");
+                            } else {
+                                suffix.push_str(&format!(
+                                    " ir_interfaces=[{}]",
+                                    formatted.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                    suffix
+                }
+                Err(e) => format!(" max=refused ({e})"),
+            }
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}\n"
+            "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}{extra}\n"
         ));
     }
-    Ok(out)
 }
 
 fn enable_guarded(
@@ -2797,6 +2986,505 @@ impl Drop for StreamMode {
             );
         }
     }
+}
+
+/// Low-level UVC XU I/O seam for best-effort `MSXU_CONTROL_METADATA` (`0x09`)
+/// opt-in, so unit tests can exercise every stand-down, write, crash-claim,
+/// and restore path without hardware.
+trait MetadataXuIo: Send + Sync {
+    fn get_info(&self, unit: u8, selector: u8) -> XuResult<u8>;
+    fn get_len(&self, unit: u8, selector: u8) -> XuResult<usize>;
+    fn get_max(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn get_cur(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()>;
+    fn set_cur_restore(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.set_cur(unit, selector, data)
+    }
+}
+
+struct V4lMetadataXuIo {
+    handle: std::sync::Arc<v4l::device::Handle>,
+    lease: Option<crate::lease::CameraLease>,
+}
+
+impl V4lMetadataXuIo {
+    fn with_lease<T>(&self, f: impl FnOnce() -> XuResult<T>) -> XuResult<T> {
+        if let Some(lease) = &self.lease {
+            lease.run_active(f)
+        } else {
+            f()
+        }
+    }
+}
+
+impl MetadataXuIo for V4lMetadataXuIo {
+    fn get_info(&self, unit: u8, selector: u8) -> XuResult<u8> {
+        self.with_lease(|| get_info(self.handle.fd(), unit, selector))
+    }
+    fn get_len(&self, unit: u8, selector: u8) -> XuResult<usize> {
+        self.with_lease(|| get_len(self.handle.fd(), unit, selector))
+    }
+    fn get_max(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+        self.with_lease(|| get_of(self.handle.fd(), unit, selector, UVC_GET_MAX, len))
+    }
+    fn get_cur(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+        self.with_lease(|| get_cur(self.handle.fd(), unit, selector, len))
+    }
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.with_lease(|| set_cur(self.handle.fd(), unit, selector, data))
+    }
+    fn set_cur_restore(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.with_lease(|| {
+            let fd = self.handle.fd();
+            if let Some(lease) = self.lease.as_ref().filter(|l| l.is_split_pair()) {
+                let endpoint = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                    .map_err(|_| XuError::Unresponsive(libc::ESTALE))?;
+                let endpoint = endpoint
+                    .to_str()
+                    .ok_or(XuError::Unresponsive(libc::ESTALE))?;
+                lease
+                    .require_restore_fd(endpoint, fd)
+                    .map_err(|_| XuError::Unresponsive(libc::ESTALE))?;
+                set_cur_admitted(fd, unit, selector, data)
+            } else {
+                set_cur(fd, unit, selector, data)
+            }
+        })
+    }
+}
+
+/// Best-effort RAII guard holding an opt-in `MSXU_CONTROL_METADATA` (`0x09`)
+/// enable for one IR session and restoring the displaced value (`0`) after
+/// stream shutdown.
+///
+/// Completely isolated from [`StreamMode`] (`0x06`/`0x0A`): uses its own
+/// `{filing_key}-msxu09` record and lock so a failure or leftover here never
+/// collides with or blocks emitter activation or authentication.
+pub(crate) struct MetadataOptInGuard {
+    io: std::sync::Arc<dyn MetadataXuIo>,
+    unit: u8,
+    applied: Vec<u8>,
+    restore: Vec<u8>,
+    armed: bool,
+    record: Option<crate::stream_record::StreamRecord>,
+    producer: Option<crate::capture_shutdown::Producer>,
+}
+
+impl MetadataOptInGuard {
+    fn armed(
+        io: std::sync::Arc<dyn MetadataXuIo>,
+        unit: u8,
+        applied: Vec<u8>,
+        restore: Vec<u8>,
+        record: crate::stream_record::StreamRecord,
+    ) -> Self {
+        Self {
+            io,
+            unit,
+            applied,
+            restore,
+            armed: true,
+            record: Some(record),
+            producer: None,
+        }
+    }
+
+    pub(crate) fn with_producer(mut self, producer: crate::capture_shutdown::Producer) -> Self {
+        self.producer = Some(producer);
+        self
+    }
+
+    fn restore_best_effort(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let selector = crate::uvc_descriptor::MSXU_METADATA;
+        // Read current control value BEFORE retiring the record so a failed
+        // teardown GET_CUR does not spend a claimed record's restore_attempts
+        // budget when no restoring write was ever attempted.
+        match self.io.get_cur(self.unit, selector, self.applied.len()) {
+            Err(err) => {
+                irlume_common::dlog!(
+                    "[ir_metadata] MSXU 0x09 restore read on unit{} failed: {err}",
+                    self.unit
+                );
+                // Drop handle without retiring so the Applied record stays
+                // claimable with its restore_attempts budget intact.
+                let _ = self.record.take();
+                return;
+            }
+            Ok(now) if now != self.applied => {
+                irlume_common::dlog!(
+                    "[ir_metadata] leaving unit{}/sel{selector} at {:02x?}: value changed externally",
+                    self.unit,
+                    now
+                );
+                if let Some(record) = self.record.take() {
+                    match record.retire() {
+                        Ok(record) => {
+                            if let Err(why) = record.resolve() {
+                                irlume_common::dlog!(
+                                    "[ir_metadata] MSXU 0x09 record cleanup failed: {why}"
+                                );
+                            }
+                        }
+                        Err(boxed) => {
+                            let (record, why) = *boxed;
+                            drop(record);
+                            irlume_common::dlog!(
+                                "[ir_metadata] MSXU 0x09 external-change retire failed: {why}"
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            Ok(_) => {}
+        }
+
+        // Control still holds self.applied: retire the record (persisting
+        // Prepared and counting the claimed attempt) BEFORE issuing the
+        // restoring SET_CUR so a crash during the write cannot bypass the cap.
+        let record = match self.record.take() {
+            Some(record) => match record.retire() {
+                Ok(record) => Some(record),
+                Err(boxed) => {
+                    let (record, why) = *boxed;
+                    drop(record);
+                    irlume_common::dlog!(
+                        "[ir_metadata] MSXU 0x09 restore skipped: cannot retire record ({why})"
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
+        let outcome = self
+            .io
+            .set_cur_restore(self.unit, selector, &self.restore)
+            .and_then(|()| {
+                let restored = self.io.get_cur(self.unit, selector, self.restore.len())?;
+                if restored == self.restore {
+                    Ok(())
+                } else {
+                    Err(XuError::Unresponsive(libc::EIO))
+                }
+            });
+        match outcome {
+            Ok(()) => {
+                if let Some(record) = record {
+                    if let Err(why) = record.resolve() {
+                        irlume_common::dlog!(
+                            "[ir_metadata] MSXU 0x09 record cleanup failed: {why}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                irlume_common::dlog!(
+                    "[ir_metadata] MSXU 0x09 restore on unit{} failed: {err}",
+                    self.unit
+                );
+                if let Some(record) = record {
+                    if let Err(boxed) = record.mark_applied() {
+                        let why = boxed.1;
+                        irlume_common::dlog!(
+                            "[ir_metadata] MSXU 0x09 record re-promotion failed: {why}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MetadataOptInGuard {
+    fn drop(&mut self) {
+        if let Some(producer) = self.producer.take() {
+            if !producer.is_quiescent() {
+                let owner = Self {
+                    io: std::sync::Arc::clone(&self.io),
+                    unit: self.unit,
+                    applied: std::mem::take(&mut self.applied),
+                    restore: std::mem::take(&mut self.restore),
+                    armed: self.armed,
+                    record: self.record.take(),
+                    producer: None,
+                };
+                self.armed = false;
+                producer.after_stop(owner);
+                return;
+            }
+        }
+        self.restore_best_effort();
+    }
+}
+
+/// Best-effort opt-in for `MSXU_CONTROL_METADATA` (`0x09`) on an already-leased
+/// IR file descriptor before `STREAMON`.
+///
+/// Strictly gated by USB descriptor advertisement (`MSXU_METADATA`), read-write
+/// `GET_INFO` (`GET | SET`), `GET_LEN == 4`, `GET_MAX > 0`, `GET_CUR == 0`,
+/// `IRLUME_IR_EMITTER != off/none` (and not overriding the same unit/selector),
+/// `IRLUME_NO_ILLUM_META != 1`, and zero foreign consumers on any video node
+/// sharing the same VideoControl interface. Any failure is logged via `dlog!`
+/// and returns `None` without ever blocking camera open or emitter control.
+pub(crate) fn enable_metadata_opt_in(
+    handle: std::sync::Arc<v4l::device::Handle>,
+    device: &str,
+    lease: Option<crate::lease::CameraLease>,
+) -> Option<MetadataOptInGuard> {
+    if emitter_explicitly_disabled()
+        || std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1")
+    {
+        return None;
+    }
+    let id = match crate::uvc_descriptor::identity_from_fd(handle.fd()) {
+        Ok(id) => id,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (identity unreadable: {err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let io = std::sync::Arc::new(V4lMetadataXuIo { handle, lease });
+    let video_class_root = crate::hostfs::video_class_root();
+    enable_metadata_opt_in_with_io(
+        io,
+        device,
+        &id,
+        std::path::Path::new("/proc"),
+        &video_class_root,
+    )
+}
+
+fn enable_metadata_opt_in_with_io(
+    io: std::sync::Arc<dyn MetadataXuIo>,
+    device: &str,
+    id: &crate::uvc_descriptor::CameraIdentity,
+    proc_root: &std::path::Path,
+    video_class_root: &std::path::Path,
+) -> Option<MetadataOptInGuard> {
+    const UVC_INFO_GET_SUPPORTED: u8 = 1 << 0;
+    const METADATA_CTRL_LEN: usize = 4;
+    let selector = crate::uvc_descriptor::MSXU_METADATA;
+
+    if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let ms = id.microsoft_xu()?;
+    if !ms.advertises(selector) {
+        return None;
+    }
+    let unit = ms.unit_id;
+    match override_setting(std::env::var("IRLUME_IR_EMITTER")) {
+        OverrideSetting::Disabled => return None,
+        OverrideSetting::Control(ctrl) if ctrl.unit == unit && ctrl.selector == selector => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (explicit IRLUME_IR_EMITTER override targets unit{unit}/sel{selector})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+        OverrideSetting::Absent | OverrideSetting::Malformed(_) | OverrideSetting::Control(_) => {}
+    }
+    let vc_nodes = match same_videocontrol_nodes(device, video_class_root) {
+        Ok(nodes) => nodes,
+        Err(()) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (VideoControl sibling nodes unreadable)",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if foreign_consumers_on_nodes(proc_root, &vc_nodes, std::process::id()).stands_down() {
+        irlume_common::dlog!(
+            "[ir_metadata] {}: skipping MSXU 0x09 opt-in (foreign consumer holds VideoControl node)",
+            crate::camera_text(device)
+        );
+        return None;
+    }
+    let info = match io.get_info(unit, selector) {
+        Ok(info) => info,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_INFO refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if info & UVC_INFO_GET_SUPPORTED == 0 || !info_allows_set(info) {
+        return None;
+    }
+    let len = match io.get_len(unit, selector) {
+        Ok(len) => len,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_LEN refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if len != METADATA_CTRL_LEN {
+        return None;
+    }
+    let max_bytes = match io.get_max(unit, selector, METADATA_CTRL_LEN) {
+        Ok(bytes) if bytes.len() == METADATA_CTRL_LEN => bytes,
+        Ok(_) => return None,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_MAX refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let max_val = u32::from_le_bytes(max_bytes.as_slice().try_into().ok()?);
+    if max_val == 0 {
+        return None;
+    }
+    let lock = match crate::stream_record::acquire_for_selector(id, selector) {
+        Ok(lock) => lock,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (lock unavailable: {err:?})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let cur_bytes = match io.get_cur(unit, selector, METADATA_CTRL_LEN) {
+        Ok(bytes) if bytes.len() == METADATA_CTRL_LEN => bytes,
+        Ok(_) => return None,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_CUR refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let cur_val = u32::from_le_bytes(cur_bytes.as_slice().try_into().ok()?);
+    if cur_val > 0 {
+        // Metadata is already enabled: never issue a forward SET_CUR. Only
+        // claim if a confirmed irlume crash record matches these exact bytes.
+        return crate::stream_record::claim_for_selector(lock, id, unit, selector, &cur_bytes).map(
+            |(displaced, record)| MetadataOptInGuard::armed(io, unit, cur_bytes, displaced, record),
+        );
+    }
+    let record = match crate::stream_record::save_for_selector(
+        lock, id, unit, selector, &max_bytes, &cur_bytes,
+    ) {
+        Ok(record) => record,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (cannot record write: {err:?})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    // Recheck GET_CUR after saving the Prepared record so another client
+    // enabling metadata during record publication is never adopted and undone.
+    match io.get_cur(unit, selector, METADATA_CTRL_LEN) {
+        Ok(recheck) if recheck == cur_bytes => {}
+        Ok(recheck) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 SET_CUR (value changed to {recheck:02x?} before write)",
+                crate::camera_text(device)
+            );
+            if let Err(why) = record.resolve() {
+                irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+            }
+            return None;
+        }
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 SET_CUR (pre-write recheck failed: {err})",
+                crate::camera_text(device)
+            );
+            if let Err(why) = record.resolve() {
+                irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+            }
+            return None;
+        }
+    }
+    if let Err(err) = io.set_cur(unit, selector, &max_bytes) {
+        irlume_common::dlog!(
+            "[ir_metadata] {}: MSXU 0x09 SET_CUR({max_val}) failed ({err})",
+            crate::camera_text(device)
+        );
+        if let Err(why) = record.resolve() {
+            irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+        }
+        return None;
+    }
+    // Read back the actual control value so clamped writes are stored and
+    // matched accurately at teardown, and no-op / failed readbacks never
+    // publish an inaccurate Applied record.
+    let applied_bytes = match io.get_cur(unit, selector, METADATA_CTRL_LEN) {
+        Ok(actual) if actual == cur_bytes => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 SET_CUR({max_val}) read back displaced value; not arming",
+                crate::camera_text(device)
+            );
+            if let Err(why) = record.resolve() {
+                irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+            }
+            return None;
+        }
+        Ok(actual) if actual.len() == METADATA_CTRL_LEN => actual,
+        Ok(actual) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 post-write readback returned unexpected len {}",
+                crate::camera_text(device),
+                actual.len()
+            );
+            if let Err(why) = record.resolve() {
+                irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+            }
+            return None;
+        }
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 post-write readback failed ({err}); not publishing applied record",
+                crate::camera_text(device)
+            );
+            if let Err(why) = record.resolve() {
+                irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+            }
+            return None;
+        }
+    };
+    let applied_val = u32::from_le_bytes(applied_bytes.as_slice().try_into().ok()?);
+    let record = match record.mark_applied_with_value(&applied_bytes) {
+        Ok(record) => record,
+        Err(boxed) => {
+            let (record, why) = *boxed;
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 enabled ({applied_val} B) but confirmation failed ({why})",
+                crate::camera_text(device)
+            );
+            record
+        }
+    };
+    irlume_common::dlog!(
+        "[ir_metadata] {}: enabled MSXU 0x09 metadata (dwValue={applied_val})",
+        crate::camera_text(device)
+    );
+    Some(MetadataOptInGuard::armed(
+        io,
+        unit,
+        applied_bytes,
+        cur_bytes,
+        record,
+    ))
 }
 
 #[cfg(test)]
@@ -5496,6 +6184,68 @@ pub(crate) fn face_auth_payload(def: &[u8], max: &[u8]) -> std::result::Result<V
     }
 
     Ok(out)
+}
+
+/// Decode a read-only `MSXU_CONTROL_FACE_AUTHENTICATION` (`0x06`) `GET_MAX`
+/// payload into `(bInterfaceNumber, mode_bits)` pairs (Microsoft Extensions to
+/// UVC 1.5 section 2.2.2.6).
+///
+/// Layout: 1-byte `bNumEntries`, followed by `bNumEntries` 8-byte entries
+/// (`bInterfaceNumber` + 7-byte little-endian `bmControlFlags` where only
+/// `D0..D2` are defined and `D3..D55` are reserved zero), followed by optional
+/// zero-valued vendor padding. Returns `None` on empty, truncated, duplicate-
+/// interface, nonzero-reserved, or nonzero-padding payloads.
+pub(crate) fn parse_face_auth_get_max_interfaces(payload: &[u8]) -> Option<Vec<(u8, u8)>> {
+    const DEFINED_MODES: u8 = 0x07;
+    const FACE_AUTH_MODES: u8 = (1 << 1) | (1 << 2);
+    let entries = usize::from(*payload.first()?);
+    let tail = 1usize.checked_add(entries.checked_mul(8)?)?;
+    if payload.len() < tail {
+        return None;
+    }
+    if payload[tail..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries);
+    for i in 0..entries {
+        let at = 1 + i * 8;
+        let interface = payload[at];
+        if out.iter().any(|&(seen, _)| seen == interface) {
+            return None;
+        }
+        let flags = payload[at + 1];
+        if flags & !DEFINED_MODES != 0 {
+            return None;
+        }
+        // UVC 1.5 section 2.2.2.6: each entry must advertise exactly one of
+        // D1 (alternative illumination) or D2 (background subtraction); D0 is optional.
+        if (flags & FACE_AUTH_MODES).count_ones() != 1 {
+            return None;
+        }
+        if payload[at + 2..at + 8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.push((interface, flags & DEFINED_MODES));
+    }
+    Some(out)
+}
+
+fn format_face_auth_mode_bits(mode_bits: u8) -> String {
+    let mut labels = Vec::with_capacity(3);
+    if mode_bits & (1 << 0) != 0 {
+        labels.push("D0");
+    }
+    if mode_bits & (1 << 1) != 0 {
+        labels.push("D1");
+    }
+    if mode_bits & (1 << 2) != 0 {
+        labels.push("D2");
+    }
+    if labels.is_empty() {
+        "none".into()
+    } else {
+        labels.join("|")
+    }
 }
 
 /// Read a Face Authentication `SET_CUR` payload back as promotion evidence.
@@ -12523,6 +13273,853 @@ mod tests {
         assert_eq!(
             already, wanted,
             "the state a working camera is already in is what setup would write"
+        );
+    }
+
+    #[test]
+    fn parse_face_auth_get_max_interfaces_decodes_valid_and_rejects_malformed() {
+        // Microsoft UVC 1.5 section 2.2.2.6 example: interface 0x03 (D0|D1 = 3),
+        // interface 0x0b (D1 = 2), plus D2 (4) and D0|D2 (5).
+        let valid = [2, 3, 3, 0, 0, 0, 0, 0, 0, 11, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&valid),
+            Some(vec![(3, 3), (11, 2)])
+        );
+        let valid_d2 = [2, 4, 4, 0, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&valid_d2),
+            Some(vec![(4, 4), (5, 5)])
+        );
+        // Entries advertising neither D1 nor D2 (0x00, 0x01) or both D1 and D2
+        // (0x06, 0x07) violate UVC 1.5 section 2.2.2.6 and must be rejected.
+        for bad_flags in [0x00_u8, 0x01, 0x06, 0x07] {
+            assert_eq!(
+                parse_face_auth_get_max_interfaces(&[1, 3, bad_flags, 0, 0, 0, 0, 0, 0]),
+                None,
+                "flags {bad_flags:#04x} must be rejected"
+            );
+        }
+        // Zero entries (with or without zero trailing padding).
+        assert_eq!(parse_face_auth_get_max_interfaces(&[0]), Some(vec![]));
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[0, 0, 0, 0]),
+            Some(vec![])
+        );
+        // Empty, truncated, nonzero reserved bits D3..D55, nonzero trailing
+        // padding, and duplicate interface numbers are all rejected.
+        assert_eq!(parse_face_auth_get_max_interfaces(&[]), None);
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 0x08, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0, 0, 0, 1]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0, 0, 0, 0, 1]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[
+                2, 3, 2, 0, 0, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn metadata_opt_in_stands_down_on_env_disable_or_nonzero_cur_or_foreign_consumers() {
+        use std::sync::{Arc, Mutex};
+
+        let _env = crate::testenv::env_lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-msxu09-opt-in-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _state = crate::testenv::EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let _emitter_unset = crate::testenv::EnvGuard::unset("IRLUME_IR_EMITTER");
+        let _meta_unset = crate::testenv::EnvGuard::unset("IRLUME_NO_ILLUM_META");
+
+        // Build a valid single-configuration CameraIdentity advertising MSXU
+        // unit 14 with selector 0x06 (D5) and selector 0x09 (D8).
+        let mut desc = vec![
+            18, 1, 0, 2, 0, 0, 0, 64, 0x77, 0x32, 0x59, 0, 0, 1, 0, 0, 0, 1,
+        ];
+        desc.extend_from_slice(&[9, 2, 0, 0, 1, 1, 0, 0x80, 50]);
+        desc.extend_from_slice(&[9, 4, 2, 0, 0, 0x0e, 1, 0, 0]);
+        desc.extend_from_slice(&[27, 0x24, 6, 14]);
+        desc.extend_from_slice(&crate::uvc_descriptor::MS_CAMERA_CONTROL_XU);
+        // bNumControls = 2, bNrInPins = 1, baSourceID = [1], bControlSize = 2,
+        // bmControls = [0x20 (sel 6), 0x01 (sel 9)], iExtension = 0.
+        desc.extend_from_slice(&[2, 1, 1, 2, 0x20, 0x01, 0]);
+        let id = crate::uvc_descriptor::CameraIdentity {
+            descriptors: desc,
+            active_configuration: 1,
+            interface_number: 2,
+            vid: 0x3277,
+            pid: 0x0059,
+            serial: None,
+            usb_devpath: "/devices/synthetic-msxu09".into(),
+        };
+        let record_path = dir
+            .join("ir-emitter-stream")
+            .join("selectors")
+            .join(format!(
+                "{}.json",
+                crate::stream_record::filing_key_for_selector(
+                    &id,
+                    crate::uvc_descriptor::MSXU_METADATA
+                )
+            ));
+
+        struct MockState {
+            info: u8,
+            len: usize,
+            max: Vec<u8>,
+            cur: Vec<u8>,
+            fail_set: bool,
+            writes: Vec<Vec<u8>>,
+            prepared_observed_before_write: bool,
+            record_path: std::path::PathBuf,
+        }
+        struct MockIo(Arc<Mutex<MockState>>);
+        impl MetadataXuIo for MockIo {
+            fn get_info(&self, _unit: u8, _selector: u8) -> XuResult<u8> {
+                Ok(self.0.lock().unwrap().info)
+            }
+            fn get_len(&self, _unit: u8, _selector: u8) -> XuResult<usize> {
+                Ok(self.0.lock().unwrap().len)
+            }
+            fn get_max(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                Ok(self.0.lock().unwrap().max.clone())
+            }
+            fn get_cur(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                Ok(self.0.lock().unwrap().cur.clone())
+            }
+            fn set_cur(&self, _unit: u8, _selector: u8, data: &[u8]) -> XuResult<()> {
+                let mut state = self.0.lock().unwrap();
+                if let Ok(body) = std::fs::read_to_string(&state.record_path) {
+                    if let Ok(rec) =
+                        serde_json::from_str::<crate::stream_record::StreamWrite>(&body)
+                    {
+                        if rec.state == crate::stream_record::WriteState::Prepared {
+                            state.prepared_observed_before_write = true;
+                        }
+                    }
+                }
+                state.writes.push(data.to_vec());
+                if state.fail_set {
+                    return Err(XuError::Unsupported);
+                }
+                state.cur = data.to_vec();
+                Ok(())
+            }
+        }
+
+        let empty_proc = dir.join("proc-empty");
+        std::fs::create_dir_all(&empty_proc).unwrap();
+        let empty_v4l = dir.join("sys-v4l-empty");
+        std::fs::create_dir_all(&empty_v4l).unwrap();
+        let foreign_proc = dir.join("proc-foreign");
+        std::fs::create_dir_all(foreign_proc.join("4242/fd")).unwrap();
+        std::fs::write(foreign_proc.join("4242/comm"), "cheese\n").unwrap();
+        std::os::unix::fs::symlink("/dev/video2", foreign_proc.join("4242/fd/3")).unwrap();
+
+        let make_state = |cur: u32, max: u32| {
+            Arc::new(Mutex::new(MockState {
+                info: 0x03,
+                len: 4,
+                max: max.to_le_bytes().to_vec(),
+                cur: cur.to_le_bytes().to_vec(),
+                fail_set: false,
+                writes: Vec::new(),
+                prepared_observed_before_write: false,
+                record_path: record_path.clone(),
+            }))
+        };
+
+        // (a1) IRLUME_IR_EMITTER=off performs zero writes.
+        {
+            let _off = crate::testenv::EnvGuard::set("IRLUME_IR_EMITTER", "off");
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (a2) IRLUME_NO_ILLUM_META=1 performs zero writes.
+        {
+            let _no_meta = crate::testenv::EnvGuard::set("IRLUME_NO_ILLUM_META", "1");
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (a3) Foreign consumer holding /dev/video2 performs zero writes.
+        {
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &foreign_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (b) Non-zero GET_CUR (> 0) with no leftover record performs zero writes.
+        {
+            let state = make_state(4096, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (b2) Read-only GET_INFO (0x01), SET-only (0x02), D2 disabled by
+        // automatic mode (0x07), D5 disabled by commit state (0x23),
+        // GET_LEN != 4, or GET_MAX == 0 all perform zero writes.
+        for (info, len, max) in [
+            (0x01u8, 4usize, 4096u32),
+            (0x02, 4, 4096),
+            (0x03 | (1 << 2), 4, 4096),
+            (0x03 | (1 << 5), 4, 4096),
+            (0x03, 8, 4096),
+            (0x03, 4, 0),
+        ] {
+            let state = make_state(0, max);
+            {
+                let mut s = state.lock().unwrap();
+                s.info = info;
+                s.len = len;
+            }
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (c) cur == 0 && max > 0 writes Prepared -> SET_CUR(max) -> Applied,
+        // then restores 0 and removes record on drop.
+        {
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            )
+            .expect("opt-in guard must arm when cur == 0 && max > 0");
+            assert!(
+                state.lock().unwrap().prepared_observed_before_write,
+                "Prepared record must be on disk before SET_CUR"
+            );
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![4096u32.to_le_bytes().to_vec()]
+            );
+            let stored: crate::stream_record::StreamWrite =
+                serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+            assert_eq!(stored.state, crate::stream_record::WriteState::Applied);
+            assert_eq!(stored.selector, crate::uvc_descriptor::MSXU_METADATA);
+
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![4096u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()]
+            );
+            assert_eq!(state.lock().unwrap().cur, 0u32.to_le_bytes().to_vec());
+            assert!(!record_path.exists(), "record removed after clean restore");
+        }
+
+        // (d) ioctl SET_CUR failure cleans up Prepared record and returns None cleanly.
+        {
+            let state = make_state(0, 4096);
+            state.lock().unwrap().fail_set = true;
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(
+                !record_path.exists(),
+                "failed SET_CUR removes prepared record"
+            );
+        }
+
+        // (e) Crash leftover claim: cur == max with Applied record on disk
+        // performs zero forward write, arms restore, and restores 0 on drop.
+        {
+            let lock = crate::stream_record::acquire_for_selector(
+                &id,
+                crate::uvc_descriptor::MSXU_METADATA,
+            )
+            .unwrap();
+            drop(
+                crate::stream_record::save_for_selector(
+                    lock,
+                    &id,
+                    14,
+                    crate::uvc_descriptor::MSXU_METADATA,
+                    &4096u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                )
+                .unwrap()
+                .mark_applied()
+                .unwrap(),
+            );
+            let state = make_state(4096, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            )
+            .expect("applied 0x09 leftover must be claimed");
+            assert!(
+                state.lock().unwrap().writes.is_empty(),
+                "claiming already-applied 0x09 leftover must not issue a forward write"
+            );
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![0u32.to_le_bytes().to_vec()]
+            );
+            assert!(
+                !record_path.exists(),
+                "claimed leftover removed after restore"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_opt_in_hardening_override_recheck_readback_and_read_failure_budget() {
+        use std::sync::{Arc, Mutex};
+
+        let _env = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-msxu09-hardening-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _state = crate::testenv::EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let _emitter_unset = crate::testenv::EnvGuard::unset("IRLUME_IR_EMITTER");
+        let _meta_unset = crate::testenv::EnvGuard::unset("IRLUME_NO_ILLUM_META");
+
+        let mut desc = vec![
+            18, 1, 0, 2, 0, 0, 0, 64, 0x77, 0x32, 0x59, 0, 0, 1, 0, 0, 0, 1,
+        ];
+        desc.extend_from_slice(&[9, 2, 0, 0, 1, 1, 0, 0x80, 50]);
+        desc.extend_from_slice(&[9, 4, 2, 0, 0, 0x0e, 1, 0, 0]);
+        desc.extend_from_slice(&[27, 0x24, 6, 14]);
+        desc.extend_from_slice(&crate::uvc_descriptor::MS_CAMERA_CONTROL_XU);
+        desc.extend_from_slice(&[2, 1, 1, 2, 0x20, 0x01, 0]);
+        let id = crate::uvc_descriptor::CameraIdentity {
+            descriptors: desc,
+            active_configuration: 1,
+            interface_number: 2,
+            vid: 0x3277,
+            pid: 0x0059,
+            serial: None,
+            usb_devpath: "/devices/synthetic-msxu09-harden".into(),
+        };
+        let record_path = dir
+            .join("ir-emitter-stream")
+            .join("selectors")
+            .join(format!(
+                "{}.json",
+                crate::stream_record::filing_key_for_selector(
+                    &id,
+                    crate::uvc_descriptor::MSXU_METADATA
+                )
+            ));
+        let empty_proc = dir.join("proc-empty");
+        std::fs::create_dir_all(&empty_proc).unwrap();
+        let empty_v4l = dir.join("sys-v4l-empty");
+        std::fs::create_dir_all(&empty_v4l).unwrap();
+
+        // Build synthetic sysfs VideoControl layout: video0 (RGB) and video2 (IR)
+        // share vc_iface_0; video4 belongs to a separate vc_iface_1.
+        let vc_iface_0 = dir.join("sys-devices/1-2:1.0");
+        let vc_iface_1 = dir.join("sys-devices/1-9:1.0");
+        std::fs::create_dir_all(&vc_iface_0).unwrap();
+        std::fs::create_dir_all(&vc_iface_1).unwrap();
+        let shared_v4l = dir.join("sys-v4l-shared");
+        for (node, iface) in [
+            ("video0", &vc_iface_0),
+            ("video2", &vc_iface_0),
+            ("video4", &vc_iface_1),
+        ] {
+            let entry = shared_v4l.join(node);
+            std::fs::create_dir_all(&entry).unwrap();
+            std::os::unix::fs::symlink(iface, entry.join("device")).unwrap();
+        }
+        let rgb_sibling_proc = dir.join("proc-rgb-sibling");
+        std::fs::create_dir_all(rgb_sibling_proc.join("5151/fd")).unwrap();
+        std::fs::write(rgb_sibling_proc.join("5151/comm"), "firefox\n").unwrap();
+        std::os::unix::fs::symlink("/dev/video0", rgb_sibling_proc.join("5151/fd/9")).unwrap();
+
+        let other_cam_proc = dir.join("proc-other-cam");
+        std::fs::create_dir_all(other_cam_proc.join("5252/fd")).unwrap();
+        std::fs::write(other_cam_proc.join("5252/comm"), "obs\n").unwrap();
+        std::os::unix::fs::symlink("/dev/video4", other_cam_proc.join("5252/fd/9")).unwrap();
+
+        #[derive(Default)]
+        struct HardeningState {
+            cur: Vec<u8>,
+            max: Vec<u8>,
+            writes: Vec<Vec<u8>>,
+            get_cur_calls: usize,
+            scripted_get_cur: std::collections::VecDeque<XuResult<Vec<u8>>>,
+            clamped_value: Option<Vec<u8>>,
+        }
+        struct HardeningIo(Arc<Mutex<HardeningState>>);
+        impl MetadataXuIo for HardeningIo {
+            fn get_info(&self, _unit: u8, _selector: u8) -> XuResult<u8> {
+                Ok(0x03)
+            }
+            fn get_len(&self, _unit: u8, _selector: u8) -> XuResult<usize> {
+                Ok(4)
+            }
+            fn get_max(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                Ok(self.0.lock().unwrap().max.clone())
+            }
+            fn get_cur(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                let mut s = self.0.lock().unwrap();
+                s.get_cur_calls += 1;
+                if let Some(res) = s.scripted_get_cur.pop_front() {
+                    return res;
+                }
+                Ok(s.cur.clone())
+            }
+            fn set_cur(&self, _unit: u8, _selector: u8, data: &[u8]) -> XuResult<()> {
+                let mut s = self.0.lock().unwrap();
+                s.writes.push(data.to_vec());
+                if let Some(clamped) = s.clamped_value.clone() {
+                    if data == s.max.as_slice() {
+                        s.cur = clamped;
+                        return Ok(());
+                    }
+                }
+                s.cur = data.to_vec();
+                Ok(())
+            }
+        }
+
+        // [Finding 5] Foreign consumer holding sibling RGB node (/dev/video0)
+        // on the same VideoControl interface must make IR opt-in stand down;
+        // foreign consumer on an unrelated VideoControl interface (/dev/video4)
+        // must not block opt-in.
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &rgb_sibling_proc,
+                &shared_v4l,
+            );
+            assert!(
+                guard.is_none(),
+                "foreign holder on sibling RGB node of same VideoControl interface must stand down"
+            );
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &other_cam_proc,
+                &shared_v4l,
+            );
+            assert!(
+                guard.is_some(),
+                "foreign holder on a different VideoControl interface must not block opt-in"
+            );
+            drop(guard);
+        }
+
+        // [Finding 4] Explicit IRLUME_IR_EMITTER targeting unit 14 selector 9
+        // suppresses automatic opt-in; an override targeting a different
+        // selector (unit 14 selector 6) keeps opt-in active.
+        {
+            let _ov = crate::testenv::EnvGuard::set("IRLUME_IR_EMITTER", "14:9:0,0,0,0");
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(
+                guard.is_none(),
+                "explicit override on 14:9 must suppress automatic 0x09 opt-in"
+            );
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+        {
+            let _ov = crate::testenv::EnvGuard::set("IRLUME_IR_EMITTER", "14:6:1,2,2,0,0,0,0,0,0");
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(
+                guard.is_some(),
+                "override on a different selector (14:6) must keep 0x09 opt-in enabled"
+            );
+            drop(guard);
+        }
+
+        // [Finding 6] Client enables metadata after initial GET_CUR==0 and
+        // Prepared record save: post-save recheck sees nonzero and aborts
+        // without issuing SET_CUR or leaving a Prepared record.
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 4096u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                scripted_get_cur: std::collections::VecDeque::from([
+                    Ok(0u32.to_le_bytes().to_vec()),
+                    Ok(2048u32.to_le_bytes().to_vec()),
+                ]),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none());
+            assert!(
+                state.lock().unwrap().writes.is_empty(),
+                "post-save recheck seeing nonzero must not write SET_CUR"
+            );
+            assert!(
+                !record_path.exists(),
+                "aborted Prepared record must be resolved"
+            );
+        }
+
+        // [Finding 7a] Firmware clamps SET_CUR(4096) to 1024: record and guard
+        // must store 1024 so teardown restores 0 instead of misreading external change.
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                clamped_value: Some(1024u32.to_le_bytes().to_vec()),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            )
+            .expect("clamped nonzero write must arm guard");
+            let stored: crate::stream_record::StreamWrite =
+                serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+            assert_eq!(stored.state, crate::stream_record::WriteState::Applied);
+            assert_eq!(
+                stored.applied, "00040000",
+                "Applied record must store clamped readback value (1024 LE)"
+            );
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![4096u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()],
+                "teardown must restore 0 after comparing against clamped 1024"
+            );
+            assert!(!record_path.exists());
+        }
+
+        // [Finding 7b] Firmware acks SET_CUR(4096) but stays at 0: must resolve
+        // record, not publish Applied, and return None.
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                clamped_value: Some(0u32.to_le_bytes().to_vec()),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(
+                guard.is_none(),
+                "no-op SET_CUR keeping 0 must not arm guard"
+            );
+            assert!(!record_path.exists(), "no-op SET_CUR must remove record");
+        }
+
+        // [Finding 7c] Post-SET_CUR readback fails: must not publish Applied
+        // record or arm guard.
+        {
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 0u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                scripted_get_cur: std::collections::VecDeque::from([
+                    Ok(0u32.to_le_bytes().to_vec()),
+                    Ok(0u32.to_le_bytes().to_vec()),
+                    Err(XuError::Unresponsive(libc::ETIMEDOUT)),
+                ]),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none(), "failed post-write readback must not arm");
+            assert!(
+                !record_path.exists(),
+                "failed post-write readback must not leave an Applied record"
+            );
+        }
+
+        // [Finding 3] Teardown GET_CUR failures on a claimed record must NOT
+        // spend restore_attempts: 3 failed reads still allow a 4th claim + restore.
+        {
+            let lock = crate::stream_record::acquire_for_selector(
+                &id,
+                crate::uvc_descriptor::MSXU_METADATA,
+            )
+            .unwrap();
+            drop(
+                crate::stream_record::save_for_selector(
+                    lock,
+                    &id,
+                    14,
+                    crate::uvc_descriptor::MSXU_METADATA,
+                    &4096u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                )
+                .unwrap()
+                .mark_applied()
+                .unwrap(),
+            );
+            for _ in 0..3 {
+                let state = Arc::new(Mutex::new(HardeningState {
+                    cur: 4096u32.to_le_bytes().to_vec(),
+                    max: 4096u32.to_le_bytes().to_vec(),
+                    scripted_get_cur: std::collections::VecDeque::from([
+                        Ok(4096u32.to_le_bytes().to_vec()),
+                        Err(XuError::Unresponsive(libc::ETIMEDOUT)),
+                    ]),
+                    ..Default::default()
+                }));
+                let guard = enable_metadata_opt_in_with_io(
+                    Arc::new(HardeningIo(state.clone())),
+                    "/dev/video2",
+                    &id,
+                    &empty_proc,
+                    &empty_v4l,
+                )
+                .expect("claimed 0x09 record must remain claimable across read failures");
+                drop(guard);
+                assert!(
+                    state.lock().unwrap().writes.is_empty(),
+                    "failed teardown read must not issue restore write"
+                );
+                let stored: crate::stream_record::StreamWrite =
+                    serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+                assert_eq!(
+                    stored.restore_attempts, 0,
+                    "failed teardown GET_CUR without any write must not spend restore_attempts"
+                );
+            }
+            // 4th attempt succeeds cleanly and restores 0.
+            let state = Arc::new(Mutex::new(HardeningState {
+                cur: 4096u32.to_le_bytes().to_vec(),
+                max: 4096u32.to_le_bytes().to_vec(),
+                ..Default::default()
+            }));
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(HardeningIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+            )
+            .expect("4th session must still claim record after 3 failed reads");
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![0u32.to_le_bytes().to_vec()]
+            );
+            assert!(!record_path.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microsoft_xu_report_stops_after_unresponsive_and_continues_after_unsupported() {
+        let ms = crate::uvc_descriptor::ExtensionUnit {
+            unit_id: 14,
+            guid: crate::uvc_descriptor::MS_CAMERA_CONTROL_XU,
+            num_controls: 2,
+            // Advertise selectors 0x06 (bit 5) and 0x09 (bit 8).
+            bm_controls: vec![0x20, 0x01],
+        };
+
+        #[derive(Default)]
+        struct ScriptedReportIo {
+            calls: Vec<(u8, &'static str)>,
+            def_err: Option<XuError>,
+            cur_err: Option<XuError>,
+        }
+        impl XuReportIo for ScriptedReportIo {
+            fn get_info(&mut self, _unit: u8, selector: u8) -> XuResult<u8> {
+                self.calls.push((selector, "GET_INFO"));
+                Ok(0x03)
+            }
+            fn get_len(&mut self, _unit: u8, selector: u8) -> XuResult<usize> {
+                self.calls.push((selector, "GET_LEN"));
+                Ok(4)
+            }
+            fn get_def(&mut self, _unit: u8, selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_DEF"));
+                if let Some(err) = self.def_err {
+                    return Err(err);
+                }
+                Ok(vec![0, 0, 0, 0])
+            }
+            fn get_cur(&mut self, _unit: u8, selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_CUR"));
+                if let Some(err) = self.cur_err {
+                    return Err(err);
+                }
+                Ok(vec![0, 0, 0, 0])
+            }
+            fn get_max(&mut self, _unit: u8, selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MAX"));
+                Ok(vec![0, 0, 0, 0])
+            }
+        }
+
+        // 1. Unresponsive on GET_DEF stops immediately: no GET_CUR, no GET_MAX,
+        // and no queries on subsequent selector 0x09.
+        let mut io = ScriptedReportIo {
+            def_err: Some(XuError::Unresponsive(libc::ETIMEDOUT)),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut io);
+        assert_eq!(
+            io.calls,
+            vec![(0x06, "GET_INFO"), (0x06, "GET_LEN"), (0x06, "GET_DEF")],
+            "must send zero further requests after GET_DEF Unresponsive"
+        );
+        assert!(out.contains("face-auth (sel 06):"), "{out}");
+        assert!(out.contains("metadata (sel 09): skipped"), "{out}");
+
+        // 2. Unresponsive on GET_CUR stops before GET_MAX and before selector 0x09.
+        let mut io = ScriptedReportIo {
+            cur_err: Some(XuError::Unresponsive(libc::EIO)),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut io);
+        assert_eq!(
+            io.calls,
+            vec![
+                (0x06, "GET_INFO"),
+                (0x06, "GET_LEN"),
+                (0x06, "GET_DEF"),
+                (0x06, "GET_CUR"),
+            ],
+            "must send zero further requests after GET_CUR Unresponsive"
+        );
+
+        // 3. Unsupported on GET_DEF continues to GET_CUR, GET_MAX, and selector 0x09.
+        let mut io = ScriptedReportIo {
+            def_err: Some(XuError::Unsupported),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut io);
+        assert_eq!(
+            io.calls,
+            vec![
+                (0x06, "GET_INFO"),
+                (0x06, "GET_LEN"),
+                (0x06, "GET_DEF"),
+                (0x06, "GET_CUR"),
+                (0x06, "GET_MAX"),
+                (0x09, "GET_INFO"),
+                (0x09, "GET_LEN"),
+                (0x09, "GET_DEF"),
+                (0x09, "GET_CUR"),
+                (0x09, "GET_MAX"),
+            ],
+            "Unsupported must continue reporting remaining queries and selectors"
         );
     }
 }

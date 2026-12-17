@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use irlume_common::{
-    CameraDiagnosticsOptions, CameraDiagnosticsReport, CameraIlluminationNode,
+    CameraCaptureStats, CameraDiagnosticsOptions, CameraDiagnosticsReport, CameraIlluminationNode,
     CameraIlluminationState, CameraRoleDiagnostic, DiagnosticRgbFormat, Request, Response,
 };
 
@@ -199,6 +199,28 @@ fn format_illumination_line(illum: &CameraIlluminationState) -> String {
     }
 }
 
+fn format_capture_stats_line(stats: &CameraCaptureStats) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(exposure_100ns) = stats.exposure_time_100ns {
+        let ms = exposure_100ns as f64 / 10_000.0;
+        parts.push(format!("Exposure: {ms:.1} ms"));
+    }
+    if let Some(iso) = stats.iso_speed {
+        parts.push(format!("ISO {iso}"));
+    }
+    if let (Some(num), Some(den)) = (stats.sensor_framerate_num, stats.sensor_framerate_den) {
+        if den > 0 {
+            let fps = f64::from(num) / f64::from(den);
+            parts.push(format!("Sensor: {fps:.1} fps"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
 fn format_summary_role(role: &CameraRoleDiagnostic) -> String {
     match &role.evidence {
         Some(ev) => format!(
@@ -223,6 +245,19 @@ fn write_pass_lines(
     let _ = writeln!(out, "{indent}{}", format_skew_line(skew_us, rgb, ir));
     if let Some(illum) = illumination {
         let _ = writeln!(out, "{indent}{}", format_illumination_line(illum));
+        if let Some(stats_line) = illum
+            .capture_stats
+            .as_ref()
+            .and_then(format_capture_stats_line)
+        {
+            let _ = writeln!(out, "{indent}{stats_line}");
+        }
+        if illum.metadata_inverted == Some(true) {
+            let _ = writeln!(
+                out,
+                "{indent}[!] Illumination metadata inverted (dark frames brighter than lit frames; firmware flags ignored)"
+            );
+        }
     }
 }
 
@@ -627,6 +662,8 @@ mod tests {
                 frames_classified: Some(10),
                 frames_lit: Some(5),
                 ambient_observed: Some(true),
+                capture_stats: None,
+                metadata_inverted: None,
             }),
             comparisons: Vec::new(),
         };
@@ -777,6 +814,8 @@ mod tests {
                 frames_classified: None,
                 frames_lit: None,
                 ambient_observed: None,
+                capture_stats: None,
+                metadata_inverted: None,
             }),
             comparisons: Vec::new(),
         };
@@ -790,6 +829,71 @@ mod tests {
         assert!(
             !ir_fail_text.contains("capture did not run"),
             "missing stats after IR capture must not claim capture did not run: {ir_fail_text}"
+        );
+    }
+
+    #[test]
+    fn render_human_includes_capture_stats_and_inversion_warning_only_when_present() {
+        let rgb_ev = sample_evidence("rgb", Some("YUYV"), Some((640, 480)), (30, 1), true, None);
+        let ir_ev = sample_evidence("ir", Some("GREY"), Some((640, 360)), (30, 1), true, None);
+        let with_stats = CameraDiagnosticsReport {
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(rgb_ev.clone()),
+            },
+            ir: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(ir_ev.clone()),
+            },
+            skew_us: Some(10_000),
+            capture_strategy: "burst".into(),
+            illumination: Some(CameraIlluminationState {
+                node: CameraIlluminationNode::Present,
+                frames_classified: Some(10),
+                frames_lit: Some(5),
+                ambient_observed: Some(false),
+                capture_stats: Some(irlume_common::CameraCaptureStats {
+                    exposure_time_100ns: Some(40_000),
+                    iso_speed: Some(400),
+                    sensor_framerate_num: Some(30),
+                    sensor_framerate_den: Some(1),
+                }),
+                metadata_inverted: Some(true),
+            }),
+            comparisons: Vec::new(),
+        };
+        let rendered = render_human(&with_stats);
+        assert!(
+            rendered.contains("Exposure: 4.0 ms | ISO 400 | Sensor: 30.0 fps"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[!] Illumination metadata inverted"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("/dev/video"));
+        assert!(!rendered.contains('\u{2014}'));
+
+        let without_stats = CameraDiagnosticsReport {
+            illumination: Some(CameraIlluminationState {
+                node: CameraIlluminationNode::Present,
+                frames_classified: Some(10),
+                frames_lit: Some(5),
+                ambient_observed: Some(true),
+                capture_stats: None,
+                metadata_inverted: None,
+            }),
+            ..with_stats
+        };
+        let plain = render_human(&without_stats);
+        assert!(!plain.contains("Exposure:"), "{plain}");
+        assert!(!plain.contains("ISO "), "{plain}");
+        assert!(!plain.contains("Sensor:"), "{plain}");
+        assert!(
+            !plain.contains("[!] Illumination metadata inverted"),
+            "{plain}"
         );
     }
 

@@ -597,6 +597,13 @@ pub struct IrCaptureStats {
     /// against emissive NIR displays); `None` when debug tracing is off or D1
     /// metadata did not confirm an adjacent dark partner.
     pub ambient_partner_frame: Option<Vec<u8>>,
+    /// Per-frame sensor capture statistics (`MetadataId_CaptureStats`, `id = 3`)
+    /// reported by the camera for the selected gate frame, when available.
+    pub capture_stats: Option<ir_metadata::FrameCaptureStats>,
+    /// True when firmware illumination flags were detected inverted against
+    /// measured burst brightness (`median(dark) - median(lit) >= 20.0`), so
+    /// downstream frame selection, ambient stats, and provenance ignored them.
+    pub illumination_metadata_inverted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -6256,6 +6263,18 @@ fn illumination_state(
         frames_classified: stats.map(|stats| stats.camera_classified_frames),
         frames_lit: stats.map(|stats| stats.camera_lit_frames),
         ambient_observed: stats.map(|stats| stats.ambient_observed),
+        capture_stats: stats.and_then(|stats| {
+            stats
+                .capture_stats
+                .map(|cs| irlume_common::CameraCaptureStats {
+                    exposure_time_100ns: cs.exposure_time_100ns,
+                    iso_speed: cs.iso_speed,
+                    sensor_framerate_num: cs.sensor_framerate_num,
+                    sensor_framerate_den: cs.sensor_framerate_den,
+                })
+        }),
+        metadata_inverted: stats
+            .and_then(|stats| stats.illumination_metadata_inverted.then_some(true)),
     }
 }
 
@@ -9277,7 +9296,17 @@ impl IrCamera {
                 "before Face Authentication D1",
             )?
             .with_timing(capture_timing::Recorder::from_control(control))
-            .with_producer(producer)
+            .with_producer(producer.clone())
+        };
+        let metadata_opt_in = if meta.is_some() {
+            ir_emitter::enable_metadata_opt_in(
+                self.dev.handle(),
+                &self.device,
+                Some(self.lease.clone()),
+            )
+            .map(|guard| guard.with_producer(producer))
+        } else {
+            None
         };
         let emitter_ms = emitter_started.elapsed().as_millis();
         // Install the producer-first owner before any operation can STREAMON.
@@ -9291,6 +9320,7 @@ impl IrCamera {
                 .as_ref()
                 .map(|evidence| yuyv_exposure::YuyvContentLatch::new(*evidence.raw())),
             lit: mode.lit(),
+            _metadata_opt_in: metadata_opt_in,
             _mode: mode,
             meta,
             _session_slot: session_slot,
@@ -9358,6 +9388,9 @@ pub struct IrSession<'a> {
     /// The camera's own per-frame illumination reporting, when it has any.
     /// `None` means this camera cannot say, and brightness decides as before.
     meta: Option<ir_metadata::IlluminationLog>,
+    /// Best-effort opt-in guard for `MSXU_CONTROL_METADATA` (`0x09`), restored
+    /// after acknowledged producer shutdown and isolated from `_mode` (`0x06`).
+    _metadata_opt_in: Option<ir_emitter::MetadataOptInGuard>,
     /// Restores the face-auth control after acknowledged producer shutdown.
     /// The session's explicit Drop stops image production while holding its
     /// allocation, closes metadata, then releases the image ring. This field
@@ -9441,6 +9474,7 @@ impl IrSession<'_> {
                 let _ = stream.quiesce();
             },
         );
+        self._metadata_opt_in = None;
         self._mode = ir_emitter::StreamMode::inert();
         self.lit = false;
         finish_privacy_teardown(refusal, restore)
@@ -9582,7 +9616,7 @@ impl IrSession<'_> {
                     .iter()
                     .map(|f| ir_probe::saturated_fraction(f, w))
                     .collect();
-                if ir_metadata::burst_plateau_reached(&means, &flags_now, Some(&clipped_now)) {
+                if burst_plateau_guard(&means, &flags_now, Some(&clipped_now)) {
                     irlume_common::dlog!(
                         "[ir-burst] plateau after {} frames (cap {IR_BURST}); the gate frame is decided",
                         frames.len()
@@ -9591,7 +9625,7 @@ impl IrSession<'_> {
                 }
             }
         }
-        let flags: Vec<Option<ir_metadata::Illumination>> = match meta {
+        let flags: Vec<Option<ir_metadata::Illumination>> = match meta.as_mut() {
             Some(log) => {
                 // The last frame's record can land just after its image buffer.
                 log.drain();
@@ -9741,15 +9775,31 @@ impl IrSession<'_> {
                 .map(|f| ir_probe::saturated_fraction(f, w))
                 .collect()
         });
+        let (metadata_inverted, effective_flags, provenance_flags) = contain_inverted_illumination(
+            &means,
+            &flags,
+            provenance_flags,
+            clipped_fracs.as_deref(),
+        );
+        if metadata_inverted {
+            irlume_common::dlog!(
+                "[ir] {}: illumination metadata appears inverted (dark-flagged frames are brighter than lit-flagged frames); ignoring firmware flags for selection and provenance",
+                camera_text(device)
+            );
+        }
         let best_i =
-            ir_metadata::best_gate_frame(&means, &flags, clipped_fracs.as_deref()).unwrap_or(0);
+            ir_metadata::best_gate_frame(&means, &effective_flags, clipped_fracs.as_deref())
+                .unwrap_or(0);
         let paired_saturation =
-            paired_saturation_evidence(&frames, &means, &flags, best_i, white_level);
+            paired_saturation_evidence(&frames, &means, &effective_flags, best_i, white_level);
         let ambient_partner_frame = if irlume_common::dbglog::on() {
-            adjacent_dark_partner(&frames, &means, &flags, best_i)
+            adjacent_dark_partner(&frames, &means, &effective_flags, best_i)
         } else {
             None
         };
+        let capture_stats = meta
+            .as_deref()
+            .and_then(|log| stamps.get(best_i).and_then(|&t| log.capture_stats_at(t)));
         let mut best = Some(frames[best_i].clone());
 
         // Windows-Hello-style ambient subtraction. EXPERIMENTAL, opt-in. On a
@@ -9787,7 +9837,7 @@ impl IrSession<'_> {
             // neighbour as before. Adjacency still bounds auto-exposure drift
             // between the pair; metadata only settles which neighbour is
             // genuinely the emitter-off exposure.
-            let ambient_i = ir_metadata::ambient_partner(best_i, &means, &flags);
+            let ambient_i = ir_metadata::ambient_partner(best_i, &means, &effective_flags);
             if let Some(ai) = ambient_i {
                 let (lit_mean, amb_mean) = (means[best_i], means[ai]);
                 // Subtract only when there is a real strobe gap (a genuine off-frame,
@@ -9858,13 +9908,14 @@ impl IrSession<'_> {
         // mean, and reporting that as the lit level would feed the ambient-relative
         // gates a strobe gap that never happened. With no metadata both fall back
         // to the burst extremes, unchanged.
+        let effective_classified = effective_flags.iter().filter(|f| f.is_some()).count();
         let best_mean = means.get(best_i).copied().unwrap_or(0.0);
-        let (lit_level, ambient_level) = if from_camera == 0 {
+        let (lit_level, ambient_level) = if effective_classified == 0 {
             (bmax, bmin)
         } else {
             let dark_min = means
                 .iter()
-                .zip(&flags)
+                .zip(&effective_flags)
                 .filter(|(_, f)| matches!(f, Some(ir_metadata::Illumination::Dark)))
                 .map(|(m, _)| *m)
                 .fold(f64::INFINITY, f64::min);
@@ -9893,7 +9944,7 @@ impl IrSession<'_> {
         if (0.0..ir_dark::DARK_MEAN_MAX).contains(&best_mean)
             || best_mean >= ir_dark::SATURATED_MIN_MEAN
         {
-            let frames_lit = flags
+            let frames_lit = effective_flags
                 .iter()
                 .filter(|f| matches!(f, Some(ir_metadata::Illumination::Lit)))
                 .count();
@@ -9902,7 +9953,7 @@ impl IrSession<'_> {
                 emitter_disabled: ir_emitter::emitter_explicitly_disabled(),
                 privacy_engaged: privacy_engaged(device),
                 frames_lit,
-                frames_classified: from_camera,
+                frames_classified: effective_classified,
                 frame_mean: best_mean,
                 frame_stddev: ir_dark::frame_stddev(&frames[best_i]),
                 // The brightest METADATA-LIT frame, never the overall maximum:
@@ -9910,7 +9961,7 @@ impl IrSession<'_> {
                 // camera's own lit flag ties brightness to the emitter (#268).
                 lit_max_mean: means
                     .iter()
-                    .zip(&flags)
+                    .zip(&effective_flags)
                     .filter(|(_, f)| matches!(f, Some(ir_metadata::Illumination::Lit)))
                     .map(|(m, _)| *m)
                     .fold(0.0f64, f64::max),
@@ -9956,10 +10007,11 @@ impl IrSession<'_> {
                 ambient_partner_frame,
                 lit_mean: lit_level as f32,
                 ambient_mean: ambient_level as f32,
-                ambient_observed: flags
-                    .iter()
-                    .any(|f| matches!(f, Some(ir_metadata::Illumination::Lit)))
-                    && flags
+                ambient_observed: !metadata_inverted
+                    && effective_flags
+                        .iter()
+                        .any(|f| matches!(f, Some(ir_metadata::Illumination::Lit)))
+                    && effective_flags
                         .iter()
                         .any(|f| matches!(f, Some(ir_metadata::Illumination::Dark))),
                 burst_frames,
@@ -9969,6 +10021,8 @@ impl IrSession<'_> {
                 lit_saturated_frac: paired_saturation.lit_saturated_frac,
                 ambient_saturated_frac: paired_saturation.ambient_saturated_frac,
                 persistent_saturated_frac: paired_saturation.persistent_saturated_frac,
+                capture_stats,
+                illumination_metadata_inverted: metadata_inverted,
             },
         ))
     }
@@ -9998,6 +10052,7 @@ impl IrSession<'_> {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         close_ir_stream(&mut self.stream, &mut self.meta)
             .map_err(|error| map_io(&self.cam.device, error))?;
+        self._metadata_opt_in = None;
         // A restore failure PROPAGATES before any replacement write:
         // the guard is spent after one attempt, and an unrecorded write whose
         // restore failed would otherwise become permanently unowned.
@@ -10034,7 +10089,7 @@ impl IrSession<'_> {
             self.cam.format_evidence.is_some(),
             "before recovered Face Authentication D1",
         )?
-        .with_producer(producer);
+        .with_producer(producer.clone());
         let lit = mode.lit();
         let (meta, mode) = install_recovered_resources(
             stream,
@@ -10056,6 +10111,16 @@ impl IrSession<'_> {
                 let _ = stream.quiesce();
             },
         )?;
+        self._metadata_opt_in = if meta.is_some() {
+            ir_emitter::enable_metadata_opt_in(
+                self.cam.dev.handle(),
+                &self.cam.device,
+                Some(self.cam.lease.clone()),
+            )
+            .map(|guard| guard.with_producer(producer))
+        } else {
+            None
+        };
         self.meta = meta;
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
@@ -10659,6 +10724,71 @@ fn illumination_provenance(
         Some(ir_metadata::Illumination::Lit) => contracts::IlluminationProvenance::ActiveIr,
         Some(ir_metadata::Illumination::Dark) => contracts::IlluminationProvenance::Ambient,
         None => contracts::IlluminationProvenance::Unknown,
+    }
+}
+
+/// Guard early plateau exit against inverted or suspiciously inverted bursts.
+///
+/// Refuses to short-circuit when strobe inversion is already established or
+/// when an early partial burst (such as 3 frames `[Lit(dim), Dark(bright),
+/// Lit(dim)]` or `[Lit(dim), None(bright), Lit(dim)]`) has a non-`Lit` frame at
+/// least [`ir_metadata::INVERSION_MIN_DELTA`] brighter than the brightest
+/// `Lit`-flagged frame, ensuring enough samples accumulate to confirm or refute
+/// inversion after the burst.
+fn burst_plateau_guard(
+    means: &[f64],
+    flags: &[Option<ir_metadata::Illumination>],
+    clipped: Option<&[f64]>,
+) -> bool {
+    if ir_metadata::illumination_metadata_inverted(means, flags, clipped) {
+        return false;
+    }
+    let lit_max = means
+        .iter()
+        .zip(flags)
+        .filter(|(m, f)| m.is_finite() && matches!(f, Some(ir_metadata::Illumination::Lit)))
+        .map(|(&m, _)| m)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let non_lit_max = means
+        .iter()
+        .zip(flags)
+        .filter(|(m, f)| m.is_finite() && !matches!(f, Some(ir_metadata::Illumination::Lit)))
+        .map(|(&m, _)| m)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if lit_max.is_finite()
+        && non_lit_max.is_finite()
+        && non_lit_max - lit_max >= ir_metadata::INVERSION_MIN_DELTA
+    {
+        return false;
+    }
+    ir_metadata::burst_plateau_reached(means, flags, clipped)
+}
+
+/// Contain strobe-inverted firmware metadata across frame selection, derived
+/// burst stats, and provenance.
+///
+/// When [`ir_metadata::illumination_metadata_inverted`] fires, both the
+/// effective selection flags and provenance flags are cleared to `None` so
+/// selection falls back to brightest-of-burst and provenance becomes `Unknown`
+/// (never `ActiveIr` or `Ambient`).
+fn contain_inverted_illumination(
+    means: &[f64],
+    flags: &[Option<ir_metadata::Illumination>],
+    provenance_flags: Vec<Option<ir_metadata::Illumination>>,
+    clipped: Option<&[f64]>,
+) -> (
+    bool,
+    Vec<Option<ir_metadata::Illumination>>,
+    Vec<Option<ir_metadata::Illumination>>,
+) {
+    if ir_metadata::illumination_metadata_inverted(means, flags, clipped) {
+        (
+            true,
+            vec![None; flags.len()],
+            vec![None; provenance_flags.len()],
+        )
+    } else {
+        (false, flags.to_vec(), provenance_flags)
     }
 }
 
@@ -14479,18 +14609,47 @@ mod tests {
             persistent_saturated_frac: None,
             saturation_frame: None,
             ambient_partner_frame: None,
+            capture_stats: None,
+            illumination_metadata_inverted: false,
         };
         let state = illumination_state(Present, Some(&stats));
         assert_eq!(state.node, irlume_common::CameraIlluminationNode::Present);
         assert_eq!(state.frames_classified, Some(12));
         assert_eq!(state.frames_lit, Some(5));
         assert_eq!(state.ambient_observed, Some(true));
+        assert_eq!(state.capture_stats, None);
+        assert_eq!(state.metadata_inverted, None);
+
+        let inverted_stats = IrCaptureStats {
+            capture_stats: Some(ir_metadata::FrameCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            illumination_metadata_inverted: true,
+            ambient_observed: false,
+            ..stats
+        };
+        let inverted_state = illumination_state(Present, Some(&inverted_stats));
+        assert_eq!(
+            inverted_state.capture_stats,
+            Some(irlume_common::CameraCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            })
+        );
+        assert_eq!(inverted_state.metadata_inverted, Some(true));
 
         let bare = illumination_state(Absent, None);
         assert_eq!(bare.node, irlume_common::CameraIlluminationNode::Absent);
         assert_eq!(bare.frames_classified, None);
         assert_eq!(bare.frames_lit, None);
         assert_eq!(bare.ambient_observed, None);
+        assert_eq!(bare.capture_stats, None);
+        assert_eq!(bare.metadata_inverted, None);
     }
 
     #[test]
@@ -16021,6 +16180,91 @@ mod tests {
             illumination_provenance(derived[1]),
             contracts::IlluminationProvenance::Ambient
         );
+    }
+
+    #[test]
+    fn inversion_burst_plateau_guard_blocks_early_exit_on_inverted_or_suspicious_bursts() {
+        use ir_metadata::Illumination::{Dark, Lit};
+        // Normal steady emitter still exits early at frame 3.
+        assert!(burst_plateau_guard(
+            &[150.0, 150.0, 150.0],
+            &[Some(Lit), Some(Lit), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Normal strobing emitter exits early at frame 3.
+        assert!(burst_plateau_guard(
+            &[180.0, 5.0, 178.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Full 4-frame inverted strobe must never early-exit on misflagged Lit frames.
+        assert!(!burst_plateau_guard(
+            &[20.0, 80.0, 20.0, 82.0],
+            &[Some(Lit), Some(Dark), Some(Lit), Some(Dark)],
+            Some(&[0.0, 0.0, 0.0, 0.0]),
+        ));
+        // Partial 3-frame inverted strobe starting with Lit must wait for a
+        // second Dark frame before allowing plateau exit.
+        assert!(!burst_plateau_guard(
+            &[20.0, 80.0, 20.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Partial 3-frame burst where the bright middle frame dropped its
+        // illumination flag (`None`) must also not early-exit before 2 Dark
+        // frames can accumulate.
+        assert!(!burst_plateau_guard(
+            &[20.0, 85.0, 20.0],
+            &[Some(Lit), None, Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+    }
+
+    #[test]
+    fn inversion_containment_clears_effective_and_provenance_flags_and_picks_brightest() {
+        use ir_metadata::Illumination::{Dark, Lit};
+        let means = [18.0, 92.0, 20.0, 95.0];
+        let raw_flags = [Some(Lit), Some(Dark), Some(Lit), Some(Dark)];
+        let clipped = [0.0, 0.0, 0.0, 0.0];
+        let sequences = [0, 1, 2, 3];
+        let provenance_in = provenance_illumination(&raw_flags, &sequences, None);
+
+        let (inverted, effective_flags, provenance_out) =
+            contain_inverted_illumination(&means, &raw_flags, provenance_in, Some(&clipped));
+        assert!(inverted);
+        assert_eq!(effective_flags, vec![None; 4]);
+        assert_eq!(provenance_out, vec![None; 4]);
+
+        // Selection falls back to brightest-of-burst (frame 3, mean 95.0) instead
+        // of trusting the misflagged Lit frame (frame 2, mean 20.0).
+        let best_i = ir_metadata::best_gate_frame(&means, &effective_flags, Some(&clipped))
+            .expect("burst is non-empty");
+        assert_eq!(best_i, 3);
+        assert_eq!(
+            illumination_provenance(provenance_out[best_i]),
+            contracts::IlluminationProvenance::Unknown
+        );
+        // Raw firmware counts remain observable for diagnostics and fail-closed split_capture.
+        assert_eq!(raw_flags.iter().filter(|f| f.is_some()).count(), 4);
+        assert_eq!(ir_metadata::count_lit(&raw_flags), 2);
+        // Ambient observed stays false under containment.
+        let ambient_observed = !inverted
+            && effective_flags.iter().any(|f| matches!(f, Some(Lit)))
+            && effective_flags.iter().any(|f| matches!(f, Some(Dark)));
+        assert!(!ambient_observed);
+
+        // Normal burst passes flags and provenance through untouched.
+        let normal_means = [92.0, 18.0, 95.0, 20.0];
+        let normal_prov = provenance_illumination(&raw_flags, &sequences, None);
+        let (normal_inv, normal_eff, normal_prov_out) = contain_inverted_illumination(
+            &normal_means,
+            &raw_flags,
+            normal_prov.clone(),
+            Some(&clipped),
+        );
+        assert!(!normal_inv);
+        assert_eq!(normal_eff, raw_flags.to_vec());
+        assert_eq!(normal_prov_out, normal_prov);
     }
 
     #[test]
@@ -19891,6 +20135,8 @@ mod tests {
             persistent_saturated_frac: None,
             saturation_frame: None,
             ambient_partner_frame: None,
+            capture_stats: None,
+            illumination_metadata_inverted: false,
         }
     }
 

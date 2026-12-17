@@ -218,6 +218,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Refresh the KDE Plasma 6 System Settings module (`irlume-kcm`) UI with
+  pure-Kirigami grouped cards (`SectionCard`, `StatusRow`, `StatusBadge`,
+  `NavRow`) while keeping the `Qt 6.5` / `KF 6.2` floor and zero
+  `kirigami-addons` dependency: add a top readiness summary card, inline
+  per-row TUI handoff buttons, chevron navigation rows (including
+  `--page settings`), paired USB camera cards with wrapping plain-text
+  evidence chips, human-first login wiring rows with `Wired` / `Not wired`
+  badges, and collapsible Diagnostics cards with click-to-expand detail
+  drawers, `Copy ID`, and share-safe `Copy summary` clipboard actions.
+
 - Accept `--since=<duration>` (in addition to `--since <duration>`) on
   `irlume support-report --json` while preserving empty `stderr` and Contract 1
   `usage-error` envelopes, and label negotiated V4L2 capability rates in human

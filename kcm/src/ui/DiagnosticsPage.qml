@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Diagnostics: the doctor document as a list grouped by state, problems
-// first. Each row has a state icon, a plain title for its check id (the id
-// stays visible for support), and the detail: in full for a row that needs
-// attention, on one line for the rest. Conditionally present check ids
-// render only when present, exactly as the contract says.
+// Diagnostics: the doctor document grouped by state inside collapsible Plasma
+// cards, problems first. Clicking any check toggles an inline detail drawer
+// with its full plain-text description and a Copy ID action (nothing hides
+// behind hover-only tooltips). Footer offers a share-safe Copy summary action.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -16,7 +15,7 @@ import org.kde.kcmutils as KCMUtils
 
 import "labels.js" as L
 
-KCMUtils.ScrollViewKCM {
+KCMUtils.SimpleKCM {
     id: root
 
     title: "Diagnostics"
@@ -25,12 +24,24 @@ KCMUtils.ScrollViewKCM {
     property bool pending: false
     property string failure: ""
     property string launchFailure: ""
+    property string copyNotice: ""
 
     readonly property bool loaded: root.doc !== null && root.doc.ok === true
     readonly property bool cliFound: kcm.irlumePath().length > 0
+    readonly property real cardMaxWidth: Kirigami.Units.gridUnit * 38
+    readonly property real cardWidth: Math.min(root.cardMaxWidth,
+        Math.max(Kirigami.Units.gridUnit * 14,
+            root.width - root.leftPadding - root.rightPadding - Kirigami.Units.gridUnit * 2))
     // Counts per contract state, from the rows actually shown. `admin`
     // counts the root-only checks among the undetermined ones.
     property var counts: ({fail: 0, warn: 0, unknown: 0, pass: 0, info: 0, other: 0, admin: 0})
+    // Structured groups for collapsible card rendering.
+    property var groups: []
+    // Per-group open/collapsed map keyed by groupKey ("fail", "warn", ...).
+    property var openGroups: ({})
+    // Per-check expanded drawer overrides keyed by checkId.
+    property var expandedChecks: ({})
+
     // Whether anything calls for a look in irlume. The root-only checks
     // are left out: they are undetermined for every ordinary account, and
     // the terminal interface cannot settle them either.
@@ -61,36 +72,77 @@ KCMUtils.ScrollViewKCM {
         return text;
     }
 
+    function toggleGroup(key) {
+        const next = {};
+        for (const k in root.openGroups) {
+            next[k] = root.openGroups[k];
+        }
+        next[key] = !next[key];
+        root.openGroups = next;
+    }
+
+    function isRowExpanded(checkId, defaultOpen) {
+        if (checkId in root.expandedChecks) {
+            return root.expandedChecks[checkId] === true;
+        }
+        return defaultOpen;
+    }
+
+    function toggleCheck(checkId, defaultOpen) {
+        const next = {};
+        for (const k in root.expandedChecks) {
+            next[k] = root.expandedChecks[k];
+        }
+        next[checkId] = !root.isRowExpanded(checkId, defaultOpen);
+        root.expandedChecks = next;
+    }
+
+    function copyCheckId(checkId) {
+        const id = L.text(checkId).trim();
+        if (id.length === 0) {
+            return;
+        }
+        kcm.copyToClipboard(id);
+        root.copyNotice = "Copied " + id + " to clipboard.";
+    }
+
+    function copySummary() {
+        const ver = root.doc && root.doc.engine_version ? L.text(root.doc.engine_version) : "";
+        kcm.copyToClipboard(L.formatDiagnosticsSummary(ver, checks));
+        root.copyNotice = "Copied diagnostics summary to clipboard.";
+    }
+
     // The model is built from the document alone (never from the theme),
     // so it is rebuilt only when a new document arrives.
     function rebuild() {
         checks.clear();
         const c = {fail: 0, warn: 0, unknown: 0, pass: 0, info: 0, other: 0, admin: 0};
-        // Read the document directly: this runs from onDocChanged, before
-        // bindings on `doc` are guaranteed to have caught up.
         const doc = root.doc;
         const data = doc !== null && doc.ok === true && doc.data ? doc.data : {};
         const rows = [];
         const all = L.list(data.checks);
+        const keys = ["fail", "warn", "unknown", "pass", "info"];
         for (let i = 0; i < all.length; ++i) {
             const check = all[i] || {};
             if (L.checkHidden(check.id)) {
                 continue;
             }
             const group = L.checkGroupIndex(check.state);
-            const key = ["fail", "warn", "unknown", "pass", "info"][group];
-            c[key === undefined ? "other" : key] += 1;
+            const key = keys[group] === undefined ? "other" : keys[group];
+            c[key] += 1;
             if (L.checkNeedsAdmin(check)) {
                 c.admin += 1;
             }
-            rows.push({order: i, group: group, check: check});
+            rows.push({order: i, group: group, key: key, check: check});
         }
-        // Problems first; the doctor order within a group.
         rows.sort((a, b) => a.group !== b.group ? a.group - b.group : a.order - b.order);
         const perGroup = {};
         for (const row of rows) {
             perGroup[row.group] = (perGroup[row.group] || 0) + 1;
         }
+
+        const builtGroups = [];
+        const groupMap = {};
         for (const row of rows) {
             const check = row.check;
             const detail = L.text(check.detail);
@@ -99,8 +151,6 @@ KCMUtils.ScrollViewKCM {
             let raw = detail;
             let full = true;
             if (L.checkNeedsAdmin(check)) {
-                // The permission error it replaces stays out of the tooltip
-                // and the accessible description too.
                 shown = "Checked only with administrator rights (run: sudo irlume doctor).";
                 raw = "";
             } else if ((state === "warn" || state === "fail") && detail.length === 0) {
@@ -110,7 +160,8 @@ KCMUtils.ScrollViewKCM {
             } else if (state === "pass" || state === "info") {
                 full = false;
             }
-            checks.append({
+            const sectionText = L.checkGroupTitle(row.group) + " (" + perGroup[row.group] + ")";
+            const entry = {
                 checkId: L.text(check.id),
                 title: L.checkTitle(check.id),
                 checkState: state,
@@ -118,14 +169,41 @@ KCMUtils.ScrollViewKCM {
                 shown: shown,
                 raw: raw,
                 wrap: full,
-                section: L.checkGroupTitle(row.group) + " (" + perGroup[row.group] + ")",
-            });
+                section: sectionText,
+                groupKey: row.key,
+                defaultExpanded: state === "fail" || state === "warn"
+            };
+            checks.append(entry);
+            if (!(row.key in groupMap)) {
+                const g = {
+                    key: row.key,
+                    section: sectionText,
+                    level: entry.level,
+                    items: []
+                };
+                groupMap[row.key] = g;
+                builtGroups.push(g);
+            }
+            groupMap[row.key].items.push(entry);
         }
+
+        const hasAttention = c.fail + c.warn + c.other + (c.unknown - c.admin) > 0;
         root.counts = c;
+        root.groups = builtGroups;
+        root.expandedChecks = {};
+        root.openGroups = {
+            fail: true,
+            warn: true,
+            unknown: true,
+            other: true,
+            pass: !hasAttention,
+            info: !hasAttention
+        };
     }
 
     function refresh() {
         root.failure = "";
+        root.copyNotice = "";
         root.pending = true;
         kcm.request("doctor");
     }
@@ -154,16 +232,12 @@ KCMUtils.ScrollViewKCM {
         }
         function onRequestFailed(name, reason) {
             if (name === "doctor") {
-                // A failed request leaves no document: the page shows why,
-                // not the previous answer as if it were current.
                 root.doc = null;
                 root.failure = reason;
                 root.pending = false;
             }
         }
         function onLaunchFailed(origin, reason) {
-            // Only this page's own clicks: a launch that fails after the
-            // user moved to another page is not that page's error.
             if (origin === "diagnostics") {
                 root.launchFailure = reason;
             }
@@ -210,167 +284,287 @@ KCMUtils.ScrollViewKCM {
         }
     }
 
-    view: ListView {
-        id: list
+    ColumnLayout {
+        id: listContainer
         objectName: "checkList"
+        readonly property alias model: checks
+        Layout.fillWidth: true
+        spacing: Kirigami.Units.largeSpacing
 
-        model: checks
-        clip: true
-        reuseItems: false
-        activeFocusOnTab: true
-        keyNavigationEnabled: true
-        currentIndex: -1
-
-        section.property: "section"
-        section.criteria: ViewSection.FullString
-        section.delegate: Kirigami.ListSectionHeader {
-            required property string section
-            objectName: "section"
-            width: ListView.view ? ListView.view.width : implicitWidth
-            text: section
-        }
-
-        delegate: Controls.ItemDelegate {
-            id: row
-
-            required property int index
-            required property string checkId
-            required property string title
-            required property string level
-            required property string shown
-            required property string raw
-            required property bool wrap
-
-            objectName: "check-" + row.checkId
-            width: ListView.view ? ListView.view.width : implicitWidth
-            hoverEnabled: false
-            down: false
-            highlighted: ListView.isCurrentItem && list.activeFocus
-
-            Accessible.name: row.title + ", " + L.levelWord(row.level)
-            // The id leads the description: support and bug reports key on it.
-            Accessible.description: (row.title !== row.checkId ? ("Check " + row.checkId + ". ") : "")
-                + row.shown + (row.raw.length > 0 && row.raw !== row.shown ? " " + row.raw : "")
-
-            onClicked: list.currentIndex = row.index
-
-            contentItem: RowLayout {
-                spacing: Kirigami.Units.largeSpacing
-
-                Kirigami.Icon {
-                    Layout.alignment: Qt.AlignTop
-                    Layout.topMargin: Math.max(0, Math.round((titleLabel.implicitHeight - height) / 2))
-                    implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                    implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                    source: L.levelIcon(row.level)
-                    Accessible.ignored: true
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 0
-
-                    // The title, then the raw id right beside it (support
-                    // and bug reports key on the id), then free space. The
-                    // widths come from the row's own width, which the view
-                    // sets, so the layout never feeds its own result back.
-                    // A long id takes at most two fifths and wraps.
-                    RowLayout {
-                        id: titleRow
-                        readonly property real room: Math.max(0, row.availableWidth
-                            - Kirigami.Units.iconSizes.smallMedium - Kirigami.Units.largeSpacing)
-                        readonly property real idWidth: idLabel.visible
-                            ? Math.min(idLabel.implicitWidth, Math.floor(titleRow.room * 0.4)) : 0
-                        Layout.fillWidth: true
-                        spacing: 0
-
-                        Controls.Label {
-                            id: titleLabel
-                            Layout.maximumWidth: Math.max(0, titleRow.room
-                                - (idLabel.visible ? titleRow.idWidth + Kirigami.Units.largeSpacing : 0))
-                            text: row.title
-                            wrapMode: Text.Wrap
-                            font.weight: Font.DemiBold
-                            color: row.highlighted ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
-                            Accessible.ignored: true
-                        }
-                        SecondaryLabel {
-                            id: idLabel
-                            Layout.alignment: Qt.AlignTop
-                            Layout.leftMargin: Kirigami.Units.largeSpacing
-                            Layout.maximumWidth: titleRow.idWidth
-                            visible: row.title !== row.checkId
-                            text: row.checkId
-                            wrapMode: Text.Wrap
-                            font: Kirigami.Theme.smallFont
-                            selected: row.highlighted
-                            Accessible.ignored: true
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                        }
-                    }
-
-                    SecondaryLabel {
-                        id: detailLabel
-                        objectName: "detail"
-                        Layout.fillWidth: true
-                        visible: row.shown.length > 0
-                        text: row.shown
-                        wrapMode: row.wrap ? Text.Wrap : Text.NoWrap
-                        maximumLineCount: row.wrap ? undefined : 1
-                        elide: row.wrap ? Text.ElideNone : Text.ElideRight
-                        selected: row.highlighted
-                        Accessible.ignored: true
-
-                        HoverHandler {
-                            id: detailHover
-                        }
-                        // The full text of a shortened detail, or the raw
-                        // detail behind a replaced one. Shown on hover, and
-                        // while the row is the keyboard's current row.
-                        readonly property string fullText: row.raw.length > 0 && row.raw !== row.shown
-                            ? row.raw : (detailLabel.truncated ? row.shown : "")
-                        Controls.ToolTip.text: detailLabel.fullText
-                        Controls.ToolTip.visible: (detailHover.hovered || row.highlighted)
-                            && detailLabel.fullText.length > 0
-                        Controls.ToolTip.delay: row.highlighted ? 0 : Kirigami.Units.toolTipDelay
-                    }
-                }
-            }
-        }
-
-        // Placed at the top, as the other pages place theirs.
         Kirigami.LoadingPlaceholder {
             objectName: "loading"
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: Kirigami.Units.gridUnit * 4
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: Kirigami.Units.gridUnit * 4
             visible: root.doc === null && root.pending
             text: "Running the diagnostics…"
         }
 
         Kirigami.PlaceholderMessage {
             objectName: "empty"
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: Kirigami.Units.gridUnit * 2
-            width: parent.width - Kirigami.Units.gridUnit * 4
+            Layout.alignment: Qt.AlignHCenter
+            Layout.fillWidth: true
+            Layout.maximumWidth: root.cardMaxWidth
+            Layout.topMargin: Kirigami.Units.gridUnit * 2
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
             visible: checks.count === 0 && !(root.doc === null && root.pending)
             icon.name: root.loaded ? "tools-report-bug" : "dialog-warning"
             text: root.loaded ? "No checks were reported" : "No diagnostics available"
             explanation: root.loaded ? "irlume answered without any checks. Refresh to ask again."
                                      : "The message at the top says why. Refresh to ask again."
         }
+
+        ColumnLayout {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.fillWidth: true
+            Layout.maximumWidth: root.cardMaxWidth
+            spacing: Kirigami.Units.largeSpacing
+            visible: checks.count > 0
+
+            Repeater {
+                model: root.groups
+
+                delegate: SectionCard {
+                    id: groupCard
+                    required property var modelData
+                    readonly property var group: groupCard.modelData || ({key: "", section: "", level: L.NEUTRAL, items: []})
+                    readonly property bool isOpen: root.openGroups[groupCard.group.key] === true
+                    readonly property real innerRoom: Math.max(Kirigami.Units.gridUnit * 10,
+                        root.cardWidth - 2 * (Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing) - 2)
+
+                    maxWidth: root.cardMaxWidth
+                    cardWidth: root.cardWidth
+
+                    // Collapsible Group Header
+                    Controls.ItemDelegate {
+                        id: groupHeader
+                        objectName: "group-" + groupCard.group.key
+                        Layout.fillWidth: true
+                        hoverEnabled: true
+                        topPadding: Kirigami.Units.largeSpacing * 0.75
+                        bottomPadding: Kirigami.Units.largeSpacing * 0.75
+                        leftPadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                        rightPadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+
+                        Accessible.name: groupCard.group.section + (groupCard.isOpen ? ", expanded" : ", collapsed")
+                        Keys.onReturnPressed: clicked()
+                        Keys.onEnterPressed: clicked()
+                        onClicked: root.toggleGroup(groupCard.group.key)
+
+                        background: Rectangle {
+                            color: groupHeader.hovered
+                                ? Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.08)
+                                : Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.04)
+                            border.width: groupHeader.visualFocus ? 2 : 0
+                            border.color: Kirigami.Theme.highlightColor
+                        }
+
+                        contentItem: RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
+
+                            Kirigami.Icon {
+                                implicitWidth: Kirigami.Units.iconSizes.small
+                                implicitHeight: Kirigami.Units.iconSizes.small
+                                source: L.levelIcon(groupCard.group.level)
+                                Accessible.ignored: true
+                            }
+                            Controls.Label {
+                                objectName: "section"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: groupCard.group.section
+                                textFormat: Text.PlainText
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                                Accessible.ignored: true
+                            }
+                            SecondaryLabel {
+                                text: groupCard.isOpen ? "Hide" : "Show"
+                                font: Kirigami.Theme.smallFont
+                                Accessible.ignored: true
+                            }
+                            Kirigami.Icon {
+                                implicitWidth: Kirigami.Units.iconSizes.small
+                                implicitHeight: Kirigami.Units.iconSizes.small
+                                source: groupCard.isOpen ? "go-down-symbolic" : "go-next-symbolic"
+                                Accessible.ignored: true
+                            }
+                        }
+                    }
+
+                    // Expandable check rows inside this group
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        visible: groupCard.isOpen
+
+                        Repeater {
+                            model: groupCard.isOpen ? groupCard.group.items : []
+
+                            delegate: ColumnLayout {
+                                id: rowWrap
+                                required property var modelData
+                                readonly property var entry: rowWrap.modelData || ({})
+                                readonly property bool expanded: root.isRowExpanded(rowWrap.entry.checkId, rowWrap.entry.defaultExpanded === true)
+                                readonly property real rowTextRoom: Math.max(Kirigami.Units.gridUnit * 8,
+                                    groupCard.innerRoom - 2 * Kirigami.Units.iconSizes.small - 2 * Kirigami.Units.largeSpacing)
+
+                                objectName: "check-" + rowWrap.entry.checkId
+                                Layout.fillWidth: true
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 1
+                                    color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.09)
+                                }
+
+                                Controls.ItemDelegate {
+                                    id: checkButton
+                                    objectName: "checkToggle-" + rowWrap.entry.checkId
+                                    Layout.fillWidth: true
+                                    hoverEnabled: true
+                                    topPadding: Kirigami.Units.largeSpacing * 0.8
+                                    bottomPadding: rowWrap.expanded ? Kirigami.Units.smallSpacing : Kirigami.Units.largeSpacing * 0.8
+                                    leftPadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                                    rightPadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+
+                                    Accessible.name: rowWrap.entry.title + ", " + L.levelWord(rowWrap.entry.level)
+                                        + (rowWrap.expanded ? ", expanded" : ", collapsed")
+                                    Accessible.description: (rowWrap.entry.title !== rowWrap.entry.checkId
+                                        ? ("Check " + rowWrap.entry.checkId + ". ") : "")
+                                        + rowWrap.entry.shown
+                                        + (rowWrap.entry.raw.length > 0 && rowWrap.entry.raw !== rowWrap.entry.shown
+                                           ? (" " + rowWrap.entry.raw) : "")
+
+                                    Keys.onReturnPressed: clicked()
+                                    Keys.onEnterPressed: clicked()
+                                    onClicked: root.toggleCheck(rowWrap.entry.checkId, rowWrap.entry.defaultExpanded === true)
+
+                                    contentItem: RowLayout {
+                                        spacing: Kirigami.Units.largeSpacing * 0.75
+
+                                        Kirigami.Icon {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 2
+                                            implicitWidth: Kirigami.Units.iconSizes.small
+                                            implicitHeight: Kirigami.Units.iconSizes.small
+                                            source: L.levelIcon(rowWrap.entry.level)
+                                            Accessible.ignored: true
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 3
+
+                                            Flow {
+                                                Layout.fillWidth: true
+                                                spacing: Kirigami.Units.smallSpacing
+
+                                                Controls.Label {
+                                                    width: Math.min(Math.ceil(implicitWidth) + 1, rowWrap.rowTextRoom)
+                                                    text: rowWrap.entry.title
+                                                    textFormat: Text.PlainText
+                                                    font.weight: Font.DemiBold
+                                                    wrapMode: Text.Wrap
+                                                    color: (checkButton.highlighted || checkButton.down)
+                                                        ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                                    Accessible.ignored: true
+                                                }
+
+                                                StatusBadge {
+                                                    visible: rowWrap.entry.title !== rowWrap.entry.checkId
+                                                    text: rowWrap.entry.checkId
+                                                    level: "chip"
+                                                    maxWidth: rowWrap.rowTextRoom
+                                                }
+                                            }
+
+                                            SecondaryLabel {
+                                                objectName: "detail"
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                visible: !rowWrap.expanded && rowWrap.entry.shown.length > 0
+                                                text: rowWrap.entry.shown
+                                                wrapMode: Text.NoWrap
+                                                maximumLineCount: 1
+                                                elide: Text.ElideRight
+                                                selected: checkButton.highlighted || checkButton.down
+                                                Accessible.ignored: true
+                                            }
+                                        }
+
+                                        Kirigami.Icon {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 2
+                                            implicitWidth: Kirigami.Units.iconSizes.small
+                                            implicitHeight: Kirigami.Units.iconSizes.small
+                                            source: rowWrap.expanded ? "go-down-symbolic" : "go-next-symbolic"
+                                            Accessible.ignored: true
+                                        }
+                                    }
+                                }
+
+                                // Expanded detail drawer (full unwrapped plain text + Copy ID)
+                                ColumnLayout {
+                                    visible: rowWrap.expanded
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                                        + Kirigami.Units.iconSizes.small + Kirigami.Units.largeSpacing * 0.75
+                                    Layout.rightMargin: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                                    Layout.bottomMargin: Kirigami.Units.largeSpacing * 0.9
+                                    spacing: Kirigami.Units.smallSpacing
+
+                                    SecondaryLabel {
+                                        objectName: "detail"
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        visible: rowWrap.entry.shown.length > 0
+                                        text: rowWrap.entry.shown
+                                        wrapMode: Text.Wrap
+                                        Accessible.ignored: true
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: Kirigami.Units.smallSpacing
+
+                                        SecondaryLabel {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: "Check ID: " + rowWrap.entry.checkId
+                                            font.family: "monospace"
+                                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                            wrapMode: Text.Wrap
+                                            Accessible.ignored: true
+                                        }
+                                        Controls.Button {
+                                            objectName: "copyId-" + rowWrap.entry.checkId
+                                            text: "Copy ID"
+                                            icon.name: "edit-copy"
+                                            Accessible.name: "Copy check ID " + rowWrap.entry.checkId
+                                            onClicked: root.copyCheckId(rowWrap.entry.checkId)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    footerPaddingEnabled: false
     footer: PageFooter {
         busy: root.pending
-        // While nothing is on screen the loading placeholder says it.
         busyText: root.doc === null ? "" : "Running the diagnostics…"
+        noticeText: root.copyNotice
         active: root.isCurrentPage
+        secondaryActionText: root.loaded && checks.count > 0 ? "Copy summary" : ""
+        secondaryActionIcon: "edit-copy"
         actionText: root.loaded && !root.needsLook ? "Open irlume" : ""
+        onSecondaryActionTriggered: root.copySummary()
         onActionTriggered: root.launch()
         onRefreshRequested: root.refresh()
     }

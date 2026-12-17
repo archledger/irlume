@@ -214,7 +214,7 @@ void waitLayoutStable(QQuickItem *page)
     }
 }
 
-// The words an item shows: `text`, or `value` for a StateValue row.
+// The words an item shows: `text`, or `value` for a StatusRow.
 QString textOf(const QQuickItem *item)
 {
     if (item == nullptr) {
@@ -389,63 +389,85 @@ QList<QVariantMap> modelRows(QAbstractItemModel *model)
 
 void checkOverview(const Ctx &c)
 {
-    const QStringList rows = {
-        QStringLiteral("daemonRow"), QStringLiteral("enrollmentRow"), QStringLiteral("keyringRow"),
-        QStringLiteral("templatesRow"), QStringLiteral("recoveryRow"), QStringLiteral("sensorsRow"),
-        QStringLiteral("fingerprintRow"),
+    const QStringList coreRows = {
+        QStringLiteral("daemonRow"), QStringLiteral("enrollmentRow"), QStringLiteral("sensorsRow"),
+        QStringLiteral("keyringRow"), QStringLiteral("templatesRow"), QStringLiteral("recoveryRow"),
     };
     const bool hasStatus = c.set != QLatin1String("refused") && c.set != QLatin1String("failure");
+    const bool expectFingerprint = c.set == QLatin1String("edge")
+        || c.set == QLatin1String("key-missing")
+        || c.set == QLatin1String("short")
+        || c.set == QLatin1String("unreachable")
+        || c.set == QLatin1String("starting")
+        || c.set == QLatin1String("access-denied");
     // The short set's version document advertises no capabilities.
     const QStringList details = c.set == QLatin1String("short")
         ? QStringList{}
         : QStringList{QStringLiteral("detailsSection"), QStringLiteral("detailsActions")};
     c.visible(QStringLiteral("detailsSection"), !details.isEmpty());
     if (hasStatus) {
-        // Face sensors and Fingerprint reader sit with the other status
-        // rows, above the actions.
-        c.order(QStringList{QStringLiteral("statusSection")} + rows
-                + QStringList{QStringLiteral("changesSection"), QStringLiteral("enrollmentActions"),
-                              QStringLiteral("secretsActions")}
-                + details);
+        QStringList expectedOrder = QStringList{QStringLiteral("readinessCard"), QStringLiteral("statusSection")} + coreRows;
+        if (expectFingerprint) {
+            expectedOrder << QStringLiteral("fingerprintRow");
+        }
+        expectedOrder += details;
+        expectedOrder << QStringLiteral("versionRow");
+        c.order(expectedOrder);
         c.visible(QStringLiteral("noStatus"), false);
+        c.visible(QStringLiteral("fingerprintRow"), expectFingerprint);
     } else {
+        c.visible(QStringLiteral("readinessCard"), false);
         c.visible(QStringLiteral("noStatus"));
         c.visible(QStringLiteral("statusMessage"));
         c.visible(QStringLiteral("daemonRow"), false);
-        // The message sits under the version, above the navigation.
-        c.order(QStringList{QStringLiteral("versionRow"), QStringLiteral("noStatus")} + details);
+        c.order(QStringList{QStringLiteral("noStatus")} + details + QStringList{QStringLiteral("versionRow")});
     }
     c.outsideContent(QStringLiteral("footerRefresh"));
     if (c.set == QLatin1String("real")) {
-        for (const QString &row : rows.mid(0, 6)) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
+        for (const QString &row : coreRows) {
             c.level(row, QStringLiteral("good"));
         }
-        c.level(QStringLiteral("fingerprintRow"), QStringLiteral("neutral"));
+        c.visible(QStringLiteral("fingerprintRow"), false);
         c.textContains(QStringLiteral("enrollmentRow"), QStringLiteral("1 profile, 16 scans"));
         c.visible(QStringLiteral("statusMessage"), false);
         c.showsText(QStringLiteral("keyringRow"), QStringLiteral("Sealing: Tier 2 \u00b7 pcrlock"));
         c.textContains(QStringLiteral("walletButton"), QStringLiteral("Manage wallet unlock"));
         c.textContains(QStringLiteral("recoveryButton"), QStringLiteral("Change recovery passphrase"));
+        c.visible(QStringLiteral("navLogin"));
+        c.visible(QStringLiteral("navCameras"));
+        c.visible(QStringLiteral("navDiagnostics"));
+        c.visible(QStringLiteral("navSettings"));
     } else if (c.set == QLatin1String("unreachable")) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
         c.level(QStringLiteral("daemonRow"), QStringLiteral("problem"));
         c.level(QStringLiteral("sensorsRow"), QStringLiteral("unknown"));
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("not checked (daemon not reachable)"));
         c.level(QStringLiteral("templatesRow"), QStringLiteral("unknown"));
     } else if (c.set == QLatin1String("starting")) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
         c.level(QStringLiteral("daemonRow"), QStringLiteral("attention"));
         // A starting daemon is reachable; the row must not say otherwise.
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("not checked (daemon still starting)"));
         c.nowhere(QStringLiteral("not reachable"));
     } else if (c.set == QLatin1String("access-denied")) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
         c.level(QStringLiteral("daemonRow"), QStringLiteral("problem"));
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("(daemon not reachable from this account)"));
     } else if (c.set == QLatin1String("edge")) {
+        // edge/status.json has encrypted templates with key_present: false.
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
         c.textContains(QStringLiteral("recoveryButton"), QStringLiteral("Set recovery passphrase"));
         // Fingerprint is the sign-in method and no reader was found: no
         // biometric path is left, which is not mere information.
         c.level(QStringLiteral("fingerprintRow"), QStringLiteral("attention"));
         c.textContains(QStringLiteral("fingerprintRow"), QStringLiteral("the sign-in method is fingerprint"));
+    } else if (c.set == QLatin1String("short") || c.set == QLatin1String("long")) {
+        // Partial or unrecognized Contract 1 status fields must never fall
+        // through to "good" (ready).
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("unknown"));
     } else if (c.set == QLatin1String("key-missing")) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
         c.level(QStringLiteral("templatesRow"), QStringLiteral("problem"));
         c.level(QStringLiteral("sensorsRow"), QStringLiteral("attention"));
         c.level(QStringLiteral("fingerprintRow"), QStringLiteral("good"));
@@ -525,7 +547,31 @@ void checkDiagnostics(const Ctx &c)
         c.visible(QStringLiteral("summaryMessage"));
         c.textContains(QStringLiteral("summaryMessage"), QStringLiteral("1 warning, 2 not determined, 21 passing"));
         c.outsideContent(QStringLiteral("summaryMessage"));
+        c.outsideContent(QStringLiteral("footerSecondaryAction"));
         c.visible(QStringLiteral("footerAction"), false);
+        // Problem groups come above collapsed Passing and Informational cards.
+        c.order({QStringLiteral("group-warn"), QStringLiteral("group-unknown"),
+                 QStringLiteral("group-pass"), QStringLiteral("group-info")});
+        // Passing and Informational groups start collapsed while warnings exist.
+        // Leave `pass` expanded at the end of pass 1 so pass 2 (after Refresh)
+        // also verifies rebuild() resets group expansion cleanly.
+        c.visible(QStringLiteral("check-install-hygiene"));
+        c.visible(QStringLiteral("check-tpm"), false);
+        QMetaObject::invokeMethod(c.page, "toggleGroup", Q_ARG(QVariant, QStringLiteral("pass")));
+        waitLayoutStable(c.page);
+        c.visible(QStringLiteral("check-tpm"));
+        QMetaObject::invokeMethod(c.page, "toggleCheck", Q_ARG(QVariant, QStringLiteral("tpm")), Q_ARG(QVariant, false));
+        waitLayoutStable(c.page);
+        c.visible(QStringLiteral("copyId-tpm"));
+        QMetaObject::invokeMethod(c.page, "copyCheckId", Q_ARG(QVariant, QStringLiteral("tpm")));
+        check(c.module->property("lastCopied").toString() == QLatin1String("tpm"),
+              QStringLiteral("copyCheckId copies the raw check id"));
+        QMetaObject::invokeMethod(c.page, "copySummary");
+        const QString copiedSummary = c.module->property("lastCopied").toString();
+        check(copiedSummary.contains(QLatin1String("[WARN] install-hygiene"))
+                  && copiedSummary.contains(QLatin1String("Passing: 21, Informational: 7"))
+                  && !copiedSummary.contains(QLatin1String("Permission denied")),
+              QStringLiteral("copySummary copies a share-safe diagnostics summary"));
     } else if (c.set == QLatin1String("edge")) {
         check(sections.first() == QLatin1String("Failing (1)") && sections.last() == QLatin1String("Other (1)"),
               QStringLiteral("failing first, unknown states last (%1)").arg(sections.join(QStringLiteral(", "))));
@@ -625,6 +671,8 @@ void checkLogin(const Ctx &c)
         c.showsText(QStringLiteral("selinuxRow"), QStringLiteral("not determined"));
         c.showsText(QStringLiteral("selinuxRow"), QStringLiteral("Reading it needs administrator rights on SELinux systems."));
         c.level(QStringLiteral("surface-plasmalogin"), QStringLiteral("good"));
+        c.showsText(QStringLiteral("surface-plasmalogin"), QStringLiteral("Login screen"));
+        c.showsText(QStringLiteral("surface-plasmalogin"), QStringLiteral("Wired"));
         c.outsideContent(QStringLiteral("footerAction"));
         c.textContains(QStringLiteral("footerAction"), QStringLiteral("Change wiring"));
     } else if (c.set == QLatin1String("edge")) {

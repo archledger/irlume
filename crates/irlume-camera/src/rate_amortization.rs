@@ -41,7 +41,7 @@ pub(crate) const CONTINUITY_PROBE_ESCALATED_DELTAS: usize = 15;
 pub(crate) const MAX_STALENESS: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Rollback valve, house style: `IRLUME_RATE_AMORTIZATION=0` disables reuse.
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     // Deliberately not cached: this is read once per capture session start,
     // and caching would freeze a debug toggle for the process lifetime.
     !matches!(std::env::var("IRLUME_RATE_AMORTIZATION"), Ok(v) if v == "0")

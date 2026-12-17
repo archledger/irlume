@@ -47,6 +47,11 @@ fn fault() -> io::Error {
     io::Error::other(UnconfirmedShutdown)
 }
 
+#[cfg(test)]
+pub(crate) fn fault_for_test() -> io::Error {
+    fault()
+}
+
 pub(crate) fn is_fault(error: &io::Error) -> bool {
     error
         .get_ref()

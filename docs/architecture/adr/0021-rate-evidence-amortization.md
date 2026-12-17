@@ -251,3 +251,48 @@ starts after expiry measured 30 intervals on each role. The corresponding
 renewed starts measured 30 RGB and 5 IR intervals and reached rate readiness
 466 and 462 ms earlier. Both follow-ups still measured 5 and 5. These were
 two comparisons of the private experiment, not a desktop unlock guarantee.
+
+## Amendment 2026-12-16: retain validated post-flush probe frames and opt-in parallel pair startup
+
+Once paired rate establishment passes its full continuity probe (5 deltas,
+escalating to 15) or full 30-delta floor check with zero parked startup
+buffers, discarding the already-validated post-flush frames forces Sample 1 to
+wait for another full RGB and IR burst. On warm repeats, paired authentication,
+enrollment, and verify-test sessions may now retain a bounded ring of those
+post-flush frames for reuse in Sample 1 without altering the ADR-0021
+admission barrier, floor arithmetic, parked-buffer rules, or ADR-0031 checks:
+
+1. **Bounded raw-payload retention:** `TrackedStream` keeps at most `IR_BURST`
+   (10) raw V4L2 payload buffers for IR after its 5-frame startup flush and at
+   most `RGB_BURST` (5) raw V4L2 payload buffers for RGB strictly after AE
+   warm-up settles (`1 + ae_warmup` discards skipped first). Frames are stored
+   as raw V4L2 payload bytes, never pre-decoded pixels, so attested YUYV IR
+   streams (`ADR-0031` section 4) still inspect every retained and fresh frame
+   through `YuyvContentLatch::observe` before decode in contiguous sequence
+   order.
+2. **Metadata correlation and fail-closed clearing:** While retaining IR probe
+   frames, `establish_pair_rate` drains kernel metadata on every dequeue
+   (`drain_bounded(0)` during startup flush and `drain_bounded(32)` post-flush)
+   so the 8-buffer kernel metadata ring never overflows, then retains only the
+   timestamps matching the buffered frames. Any parked startup buffer, corrupt
+   frame, stream error, privacy refusal, admission reset, stream recovery,
+   warm-up discard, `disable_rate_amortization`, age over 500 ms, or
+   `IRLUME_RETAINED_PROBE_BURST=0` clears retained frames immediately and falls
+   back to fresh capture. When RGB still owes AE warm-up discards at
+   `capture_pair_with`, retained IR frames are cleared so RGB and IR stay
+   aligned in wall time. Diagnostic sessions keep probe retention disabled.
+3. **Opt-in parallel pair startup with one-shot RGB-first fallback:**
+   `establish_pair_rate` keeps RGB-first activation (`PairStartupOrder::RgbBeforeIr`)
+   as the default for all unprofiled, single-interface, and split pairs
+   (`ADR-0032`). Opting in with `IRLUME_PARALLEL_STREAM_START=1` (or a future
+   profile opt-in on distinct USB streaming interfaces) selects
+   `PairStartupOrder::ParallelWithRgbFallback`, skipping the blocking
+   RGB-before-IR prime so both streams start concurrently during paired rate
+   establishment. If a recoverable UVC startup error (`ENOSPC`, `EIO`,
+   `EBUSY`, `EPIPE`, `TimedOut`, `WouldBlock`) occurs before both streams
+   deliver a sound frame, the pair is recorded in a process-local blocklist,
+   both sessions recover, and one sequential `RgbBeforeIr` pass runs; all later
+   requests for that pair in the daemon process start RGB-first directly.
+   Privacy refusals, deadline expiration, cancellation, unconfirmed shutdowns,
+   and lease errors never trigger fallback. `IRLUME_PARALLEL_STREAM_START=0`
+   forces RGB-first startup unconditionally.

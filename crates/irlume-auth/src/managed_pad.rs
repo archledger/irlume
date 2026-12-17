@@ -520,6 +520,8 @@ impl Engine {
                     })
                 },
                 |rgb, ir| {
+                    rgb.enable_retained_probe_burst();
+                    ir.enable_retained_probe_burst();
                     // Each stream's rate evidence follows its own outcome, so
                     // a stream whose window was established before its twin
                     // failed still reports how (ADR-0021 telemetry).

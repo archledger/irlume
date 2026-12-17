@@ -5915,6 +5915,8 @@ impl Engine {
         });
         let pair = pair.map_err(|error| setup_error(RuntimeDegradation::PairArmFailure, error))?;
         let result = with_owned_pair(pair, diagnostics, |rgb, ir| {
+            rgb.enable_retained_probe_burst();
+            ir.enable_retained_probe_burst();
             let started = std::time::Instant::now();
             let rate = irlume_camera::establish_pair_rate(rgb, ir);
             diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {

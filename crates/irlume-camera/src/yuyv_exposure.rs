@@ -1653,7 +1653,8 @@ mod tests {
         let means: Vec<f64> = burst
             .iter()
             .map(|frame| {
-                let luma = crate::decode_ir(frame, crate::IrPixel::YuyvLuma, 20, 10);
+                let luma = crate::decode_ir(frame, crate::IrPixel::YuyvLuma, 20, 10)
+                    .expect("YUYV luma decode is infallible");
                 luma.iter().map(|&y| f64::from(y)).sum::<f64>() / luma.len() as f64
             })
             .collect();
@@ -1930,7 +1931,8 @@ mod tests {
                     dark_bytes(w, h, &[])
                 };
                 assert_eq!(latch.observe(&payload), None, "frame {sequence}");
-                let luma = crate::decode_ir(&payload, crate::IrPixel::YuyvLuma, width, height);
+                let luma = crate::decode_ir(&payload, crate::IrPixel::YuyvLuma, width, height)
+                    .expect("YUYV luma decode is infallible");
                 let mean = luma.iter().map(|&y| f64::from(y)).sum::<f64>() / luma.len() as f64;
                 frames.push((sequence, mean as f32));
             }

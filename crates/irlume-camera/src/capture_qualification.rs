@@ -2600,6 +2600,35 @@ mod tests {
     }
 
     #[test]
+    fn ir_stream_contract_accepts_zero_stride_mjpg_and_rejects_zero_image_size_or_zero_stride_grey()
+    {
+        let interval = ExactInterval::new(1, 30).unwrap();
+        let requested = RequestedStream::new(640, 400, "MJPG".into(), interval).unwrap();
+        let accepted =
+            AcceptedStream::new(640, 400, "MJPG".into(), 0, 96_000, 1, 7, 1, 2, 0, interval)
+                .expect("IR MJPG allows stride == 0");
+        let contract = StreamContract::new(
+            QualifiedStreamRole::Ir,
+            requested,
+            accepted,
+            ExactRate::new(15, 2).unwrap(),
+        )
+        .expect("IR MJPG stream contract validates");
+        assert_eq!(contract.role, QualifiedStreamRole::Ir);
+        assert_eq!(contract.accepted.fourcc, "MJPG");
+        assert_eq!(contract.accepted.stride, 0);
+
+        assert_eq!(
+            AcceptedStream::new(640, 400, "MJPG".into(), 0, 0, 1, 7, 1, 2, 0, interval),
+            Err(QualificationError::InvalidEvidence)
+        );
+        assert_eq!(
+            AcceptedStream::new(640, 400, "GREY".into(), 0, 256_000, 1, 0, 0, 0, 0, interval),
+            Err(QualificationError::InvalidEvidence)
+        );
+    }
+
+    #[test]
     fn store_publishes_one_atomic_0600_record_and_loads_it() {
         use std::os::unix::fs::PermissionsExt as _;
 

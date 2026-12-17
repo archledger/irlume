@@ -519,7 +519,9 @@ fn ir_burst_reuses_retained_raw_yuyv_frames_through_latch_and_correlates_all_ten
             latch.as_mut().unwrap().observe(buf).is_none(),
             "clean YUYV bytes must not trip latch"
         );
-        let decoded = dec.decode(buf, 2, 1);
+        let decoded = dec
+            .decode(buf, 2, 1)
+            .expect("YUYV luma decode must succeed");
         assert_eq!(decoded.len(), 2);
         if retained_frame.is_some() {
             ir.check_dequeue_boundary()

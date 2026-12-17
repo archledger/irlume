@@ -2317,6 +2317,40 @@ mod tests {
     }
 
     #[test]
+    fn ir_mjpg_layout_allows_zero_stride_at_ir_geometries_and_enforces_bounds() {
+        for (w, h) in [(340u32, 340u32), (640, 400)] {
+            let layout =
+                PayloadLayout::new(*b"MJPG", w, h, 0).expect("IR MJPG permits bytesperline == 0");
+            let ok_meta = v4l::buffer::Metadata {
+                bytesused: 4096,
+                ..v4l::buffer::Metadata::default()
+            };
+            let ok_facts = DequeuedBufferFacts::from_v4l(&ok_meta, 65_536).expect("bounded");
+            assert!(layout.validate(&ok_facts).is_ok(), "{w}x{h}");
+
+            let tiny_meta = v4l::buffer::Metadata {
+                bytesused: 2,
+                ..v4l::buffer::Metadata::default()
+            };
+            let tiny_facts = DequeuedBufferFacts::from_v4l(&tiny_meta, 65_536).expect("bounded");
+            assert_eq!(
+                layout.validate(&tiny_facts),
+                Err(DequeuedBufferError::PayloadTooShort {
+                    bytes_used: 2,
+                    minimum: crate::mjpg::MIN_MJPG_FRAME_BYTES,
+                })
+            );
+        }
+        assert_eq!(
+            PayloadLayout::new(*b"MJPG", 0, 400, 0),
+            Err(DequeuedBufferError::InvalidGeometry {
+                width: 0,
+                height: 400,
+            })
+        );
+    }
+
+    #[test]
     fn single_runtime_provenance_echoes_complete_evidence() {
         use crate::contracts::{
             CameraGeneration, CameraInstanceId, IlluminationProvenance, StreamRole,

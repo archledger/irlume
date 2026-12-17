@@ -481,9 +481,13 @@ impl Drop for Guard {
 
 /// Exercise the native GREY decoder on a fixed synthetic 2x2 payload.
 /// This is format-domain evidence, never a negotiated stream or biometric frame.
+///
+/// # Panics
+/// Panics only if native GREY8 passthrough unexpectedly returns an error.
 #[must_use]
 pub fn grey_fixture() -> Vec<u8> {
     crate::decode_ir(&[0, 64, 128, 255], crate::IrPixel::Grey8, 2, 2)
+        .expect("GREY8 passthrough is infallible")
 }
 
 /// Uniform non-biometric pixels with synthetic transport facts and a supplied

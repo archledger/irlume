@@ -4839,7 +4839,7 @@ impl<S: CameraState> Drop for CameraStateStream<'_, S> {
 /// streams luma in it (the ThinkPad T480's 5986:1141, #887): fourteen of the
 /// forty most-reported UVC webcams offer nothing but YUYV, and so does the CI's
 /// loopback RGB feeder. A YUYV-only node becomes IR only on its USB
-/// descriptor's word, through [`role_with_ir_attestation`] (ADR-0031 §1),
+/// descriptor's word, through [`role_with_ir_attestations`] (ADR-0031 §1),
 /// never through this table.
 ///
 /// MJPG sits outside `UNCOMPRESSED_COLOUR_FOURCCS`: Motion-JPEG is a generic
@@ -5387,9 +5387,12 @@ pub fn classify_node(device: &str) -> Result<NodeKind, Unreadable> {
     let fourccs: Vec<[u8; 4]> = formats.iter().map(|f| f.fourcc.repr).collect();
     // The attestation reads the USB device's sysfs descriptor and nothing
     // else: no further ioctl, no stream, no emitter (ADR-0031 §1).
-    Ok(NodeKind::Camera(role_with_ir_attestation(&fourccs, || {
-        uvc_descriptor::ir_function_evidence_for_node(device).is_ok()
-    })))
+    Ok(NodeKind::Camera(role_with_ir_attestations(
+        &fourccs,
+        || uvc_descriptor::ir_function_evidence_for_node(device).is_ok(),
+        ir_mjpg_enabled(),
+        || uvc_descriptor::mjpg_ir_evidence_for_node(device).is_ok(),
+    )))
 }
 
 /// `VIDIOC_QUERYCAP`, raw. The pinned v4l crate's `Device::query_caps` cannot
@@ -5557,6 +5560,54 @@ pub(crate) fn offers_only_luma_ir_container(fourccs: &[[u8; 4]]) -> bool {
     !fourccs.is_empty() && fourccs.iter().all(|cc| LUMA_IR_FOURCCS.contains(&cc))
 }
 
+/// Whether a node's advertised capture formats are exclusively `MJPG`, the
+/// compressed container eligible for lab-gated MJPEG IR attestation when
+/// `IRLUME_IR_MJPG=1` is set.
+pub(crate) fn offers_only_mjpg_ir_container(fourccs: &[[u8; 4]]) -> bool {
+    !fourccs.is_empty() && fourccs.iter().all(|cc| cc == b"MJPG")
+}
+
+/// Whether lab-gated MJPEG IR decoding and `[MJPG]`-only IR attestation are
+/// enabled (`IRLUME_IR_MJPG=1`, OFF by default).
+///
+/// Phase 2A permits diagnostic and lab capture testing of MJPEG-delivered IR
+/// streams while keeping [`clipping_white_level`] at `None` for
+/// [`IrPixel::MjpgLuma`] so credential release still fails closed as exposure
+/// unmeasurable until Phase 2B hardware PAD qualification.
+pub(crate) fn ir_mjpg_enabled() -> bool {
+    std::env::var("IRLUME_IR_MJPG")
+        .map(|v| irlume_common::config::truthy(&v))
+        .unwrap_or(false)
+}
+
+/// [`role_from_formats`], with ADR-0031 §1 attestation for `[YUYV]`-only nodes
+/// and optional lab-gated (`IRLUME_IR_MJPG=1`) attestation for `[MJPG]`-only
+/// nodes.
+///
+/// Each attestation closure runs only for its exact container shape (and
+/// `mjpg_attested` runs only when `mjpg_enabled` is true), so a GREY camera,
+/// metadata node, or ordinary webcam pays no extra descriptor read. Pure over
+/// its arguments so all four callers (`classify_node`, `census`, `lease`, and
+/// `negotiate_ir_format_via`) enforce identical rules.
+pub(crate) fn role_with_ir_attestations(
+    fourccs: &[[u8; 4]],
+    luma_attested: impl FnOnce() -> bool,
+    mjpg_enabled: bool,
+    mjpg_attested: impl FnOnce() -> bool,
+) -> Role {
+    let role = role_from_formats(fourccs);
+    if role != Role::Rgb {
+        return role;
+    }
+    if (offers_only_luma_ir_container(fourccs) && luma_attested())
+        || (mjpg_enabled && offers_only_mjpg_ir_container(fourccs) && mjpg_attested())
+    {
+        Role::Ir
+    } else {
+        role
+    }
+}
+
 /// [`role_from_formats`], with the one exception ADR-0031 §1 makes: a node
 /// whose formats say `Rgb` only because it offers YUYV is `Ir` when
 /// `attested` says its USB function declares an infrared stream.
@@ -5566,16 +5617,12 @@ pub(crate) fn offers_only_luma_ir_container(fourccs: &[[u8; 4]]) -> bool {
 /// `Rgb` into `Ir`: an unreadable, malformed or refusing descriptor keeps
 /// the format answer. Pure over the closure, so every row of the rule is
 /// testable without a camera.
+#[cfg(test)]
 pub(crate) fn role_with_ir_attestation(
     fourccs: &[[u8; 4]],
     attested: impl FnOnce() -> bool,
 ) -> Role {
-    let role = role_from_formats(fourccs);
-    if role == Role::Rgb && offers_only_luma_ir_container(fourccs) && attested() {
-        Role::Ir
-    } else {
-        role
-    }
+    role_with_ir_attestations(fourccs, attested, false, || false)
 }
 
 /// The video nodes found in a directory, and why the answer may be short.
@@ -8691,11 +8738,11 @@ fn capture_rgb_burst_from_stream<S: ValidatedStream>(
     Ok(frames)
 }
 
-/// Complete an RGB MJPEG frame decode by checking cooperative cancellation and
-/// the request deadline before returning either pixels or a decode error.
-/// Checking `control` first ensures cancellation/deadline errors take precedence
-/// over both a decoded final frame and a decode failure (avoiding revoking
-/// cached rate evidence on an already-cancelled request).
+/// Complete an MJPEG frame decode (RGB or IR) by checking cooperative
+/// cancellation and the request deadline before returning either pixels or a
+/// decode error. Checking `control` first ensures cancellation/deadline errors
+/// take precedence over both a decoded final frame and a decode failure
+/// (avoiding revoking cached rate evidence on an already-cancelled request).
 fn finish_mjpg_decode(
     device: &str,
     decoded: Result<Vec<u8>, mjpg::MjpgDecodeError>,
@@ -9170,14 +9217,19 @@ pub(crate) enum IrPixel {
     Nv12Luma,
     /// YUYV: every even byte is 8-bit luma.
     YuyvLuma,
+    /// MJPG: Motion-JPEG decoded via bounded pure-Rust `mjpg_to_luma`
+    /// (ADR-0045; opt-in via `IRLUME_IR_MJPG=1`, clipping ceiling `None`
+    /// until Phase 2B hardware PAD qualification).
+    MjpgLuma,
 }
 
 /// IR format preference: native 8-bit grey, then the 16-bit grey family, then
-/// luma extraction from the packed colour containers. Field data (mined from
+/// luma extraction from the packed colour containers, and finally lab-gated
+/// Motion-JPEG (`IRLUME_IR_MJPG=1`) at lowest priority. Field data (mined from
 /// sibling projects): IR sensors that expose ONLY MJPG or NV12 exist, and
 /// 16-bit grey IR nodes exist; a GREY-only assumption silently demotes those
 /// machines to the RGB convenience tier.
-const IR_CANDIDATES: [(&[u8; 4], IrPixel); 8] = [
+const IR_CANDIDATES: [(&[u8; 4], IrPixel); 9] = [
     (b"GREY", IrPixel::Grey8),
     (b"Y8  ", IrPixel::Grey8),
     (b"Y800", IrPixel::Grey8),
@@ -9186,6 +9238,7 @@ const IR_CANDIDATES: [(&[u8; 4], IrPixel); 8] = [
     (b"Y12 ", IrPixel::Grey16),
     (b"NV12", IrPixel::Nv12Luma),
     (b"YUYV", IrPixel::YuyvLuma),
+    (b"MJPG", IrPixel::MjpgLuma),
 ];
 
 /// What the IR candidate walk settled on: the format the driver echoed, how
@@ -9249,24 +9302,44 @@ fn negotiate_ir_format_via(
             uvc_descriptor::identity_from_fd(dev.handle().fd())
                 .is_ok_and(|identity| identity.ir_function_evidence().is_ok())
         },
+        ir_mjpg_enabled(),
+        || {
+            uvc_descriptor::identity_from_fd(dev.handle().fd())
+                .is_ok_and(|identity| identity.mjpg_ir_evidence().is_ok())
+        },
         |cc| discrete_frame_sizes(dev, cc),
         |fmt| apply(dev, fmt),
     )
 }
 
 /// [`negotiate_ir_format_via`] with every device read injected: the
-/// fd-bound attestation, the discrete-size enumeration and the format
-/// ioctl. The walk itself (which candidates are tried, which size each is
-/// requested at and which echo is accepted) is the same code on a camera and
-/// in a test, so a test can see the exact format handed to the ioctl.
+/// fd-bound attestations, the lab gate, the discrete-size enumeration and the
+/// format ioctl. The walk itself (which candidates are tried, which size each
+/// is requested at and which echo is accepted) is the same code on a camera
+/// and in a test, so a test can see the exact format handed to the ioctl.
 fn ir_candidate_walk(
     device: &str,
     offered: &[[u8; 4]],
     attested: impl Fn() -> bool,
+    mjpg_enabled: bool,
+    mjpg_attested: impl Fn() -> bool,
     sizes: impl Fn(&[u8; 4]) -> Vec<(u32, u32)>,
     apply: impl Fn(&Format) -> std::io::Result<Format>,
 ) -> irlume_common::Result<IrNegotiation> {
     for (cc, pix) in IR_CANDIDATES {
+        if pix == IrPixel::MjpgLuma {
+            if !mjpg_enabled {
+                continue;
+            }
+            // Select MJPG only on nodes already classified IR by grey formats
+            // or on [MJPG]-only nodes attested via fd-bound USB descriptors
+            // (matching classify_node, census, and lease::require_split_descriptor).
+            let grey_backed = !offered.is_empty() && role_from_formats(offered) == Role::Ir;
+            let mjpg_only_attested = offers_only_mjpg_ir_container(offered) && mjpg_attested();
+            if !grey_backed && !mjpg_only_attested {
+                continue;
+            }
+        }
         // If enumeration is unavailable, keep the historical behaviour and try
         // each candidate blind; otherwise only ask for formats it advertises.
         if !offered.is_empty() && !offered.contains(cc) {
@@ -9286,10 +9359,24 @@ fn ir_candidate_walk(
         }
     }
     let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
+    if offers_only_mjpg_ir_container(offered) {
+        let detail = if mjpg_enabled {
+            "MJPEG-only IR requires USB descriptor attestation (KSMEDIA_MJPG_IR or \
+             single-stream MS-XU face-authentication control without colour controls) \
+             and driver format acceptance."
+        } else {
+            "MJPEG-only IR is lab-gated behind IRLUME_IR_MJPG=1 (credential release \
+             remains refused as exposure unmeasurable until hardware PAD qualification)."
+        };
+        return Err(Error::Hardware(format!(
+            "{device}: IR camera offers only [{}]; {detail}",
+            offered_str.join(", ")
+        )));
+    }
     Err(Error::Hardware(format!(
         "{device}: IR camera offers only [{}]; irlume decodes native grey \
-         (GREY/Y8/Y800), 16-bit grey (Y16/Y10/Y12), or a luma plane \
-         (NV12/YUYV). MJPEG-only IR nodes are not supported yet.",
+         (GREY/Y8/Y800), 16-bit grey (Y16/Y10/Y12), luma planes (NV12/YUYV), \
+         or lab-gated MJPEG (IRLUME_IR_MJPG=1).",
         offered_str.join(", ")
     )))
 }
@@ -9409,19 +9496,25 @@ fn unattested_luma_ir_warning(device: &str, pix: IrPixel, attested: bool) -> Opt
 /// Prefer [`IrDecoder`] inside a capture session: this entry point rescales
 /// each Y16 frame independently, which is fine for a one-shot decode but makes
 /// frame-to-frame brightness comparisons meaningless.
-pub(crate) fn decode_ir(buf: &[u8], pix: IrPixel, w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn decode_ir(
+    buf: &[u8],
+    pix: IrPixel,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, mjpg::MjpgDecodeError> {
     let plane = (w as usize).saturating_mul(h as usize);
     match pix {
-        IrPixel::Grey8 => buf[..plane.min(buf.len())].to_vec(),
+        IrPixel::Grey8 => Ok(buf[..plane.min(buf.len())].to_vec()),
         IrPixel::Grey16 => {
             let active = &buf[..plane.saturating_mul(2).min(buf.len())];
-            grey16_to_8_at(active, grey16_shift(active))
+            Ok(grey16_to_8_at(active, grey16_shift(active)))
         }
         IrPixel::Nv12Luma => {
             let luma = plane.min(buf.len());
-            buf[..luma].to_vec()
+            Ok(buf[..luma].to_vec())
         }
-        IrPixel::YuyvLuma => buf.iter().step_by(2).take(plane).copied().collect(),
+        IrPixel::YuyvLuma => Ok(buf.iter().step_by(2).take(plane).copied().collect()),
+        IrPixel::MjpgLuma => mjpg::mjpg_to_luma(buf, w, h),
     }
 }
 
@@ -9481,7 +9574,7 @@ pub(crate) fn clipping_white_level(pix: IrPixel, quantization: Quantization) -> 
     match (pix, quantization) {
         (IrPixel::Grey8, Quantization::LimitedRange) => Some(235),
         (IrPixel::Grey8, Quantization::FullRange | Quantization::Default) => Some(u8::MAX),
-        (IrPixel::Grey16 | IrPixel::Nv12Luma | IrPixel::YuyvLuma, _) => None,
+        (IrPixel::Grey16 | IrPixel::Nv12Luma | IrPixel::YuyvLuma | IrPixel::MjpgLuma, _) => None,
     }
 }
 
@@ -9528,7 +9621,12 @@ impl IrDecoder {
         clipping_white_level(self.pix, self.quantization)
     }
 
-    pub(crate) fn decode(&mut self, buf: &[u8], w: u32, h: u32) -> Vec<u8> {
+    pub(crate) fn decode(
+        &mut self,
+        buf: &[u8],
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>, mjpg::MjpgDecodeError> {
         match self.pix {
             IrPixel::Grey16 => {
                 let plane_bytes = (w as usize)
@@ -9537,7 +9635,7 @@ impl IrDecoder {
                     .min(buf.len());
                 let active = &buf[..plane_bytes];
                 let shift = *self.shift.get_or_insert_with(|| grey16_shift(active));
-                grey16_to_8_at(active, shift)
+                Ok(grey16_to_8_at(active, shift))
             }
             other => decode_ir(buf, other, w, h),
         }
@@ -10633,7 +10731,7 @@ impl IrSession<'_> {
                     camera_text(device)
                 );
             }
-            let data = dec.decode(buf, w, h);
+            let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
             if retained_frame.is_some() {
                 stream
                     .check_dequeue_boundary()
@@ -12015,14 +12113,11 @@ pub mod ir_probe {
                     super::contracts::IlluminationProvenance::Unknown,
                     rate_evidence,
                 )?;
+                let data = dec.decode(payload, w, h).map_err(|error| {
+                    super::Error::Hardware(format!("{device}: MJPEG decode failed: {error}"))
+                })?;
                 Ok((
-                    Frame::from_provenance(
-                        w,
-                        h,
-                        Spectrum::Ir,
-                        dec.decode(payload, w, h),
-                        provenance,
-                    )?,
+                    Frame::from_provenance(w, h, Spectrum::Ir, data, provenance)?,
                     t0.elapsed().as_secs_f64() * 1000.0,
                 ))
             },
@@ -12476,7 +12571,7 @@ pub fn capture_ir_streaming<B>(
             }
             None => None,
         };
-        let data = dec.decode(buf, w, h);
+        let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
         let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
         if ir_frame_disposition(mean) == IrFrameDisposition::SkipBlown {
             continue;
@@ -12628,7 +12723,7 @@ pub fn capture_ir_sequence(
             if let Some(log) = meta.as_mut() {
                 log.drain();
             }
-            let data = dec.decode(buf, w, h);
+            let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
             let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
             if mean > best_mean {
                 best_mean = mean;
@@ -15310,7 +15405,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             if let Some(log) = meta.as_mut() {
                 log.drain();
             }
-            let data = dec.decode(buf, w, h);
+            let data = dec.decode(buf, w, h).ok()?;
             let m = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
             means.push(m as f32);
         }
@@ -16456,7 +16551,7 @@ mod tests {
         amb_padded.extend_from_slice(&[0x55; 64]);
         assert_eq!(
             decode_ir(&lit_padded, IrPixel::Grey8, w, h),
-            lit,
+            Ok(lit),
             "decode_ir(Grey8) must normalize to the w * h image plane"
         );
         let (padded_sub, padded_shift) = ir_probe::subtract_aligned(&lit_padded, &amb_padded, w, h);
@@ -17782,8 +17877,10 @@ mod tests {
             )
             .expect("every frame is observed, unconditionally and directly in the loop body");
         let decoded = burst
-            .find("\n            let data = dec.decode(buf, w, h);\n")
-            .expect("every frame is decoded directly in the loop body");
+            .find(
+                "\n            let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;\n",
+            )
+            .expect("every frame is decoded directly in the loop body with cancellation precedence");
         assert!(
             retained_pop < observed && dequeued < observed && observed < decoded,
             "the observation sits between both frame sources and the decode"
@@ -23506,6 +23603,7 @@ mod tests {
             assert_eq!(clipping_white_level(IrPixel::Grey16, q), None);
             assert_eq!(clipping_white_level(IrPixel::Nv12Luma, q), None);
             assert_eq!(clipping_white_level(IrPixel::YuyvLuma, q), None);
+            assert_eq!(clipping_white_level(IrPixel::MjpgLuma, q), None);
         }
         // And the decoder reports its own format's answer, since that is what
         // the capture actually negotiated.
@@ -23515,6 +23613,10 @@ mod tests {
         );
         assert_eq!(
             IrDecoder::new(IrPixel::Grey16, Quantization::Default).white_level(),
+            None
+        );
+        assert_eq!(
+            IrDecoder::new(IrPixel::MjpgLuma, Quantization::Default).white_level(),
             None
         );
     }
@@ -23555,7 +23657,7 @@ mod tests {
         for v in [0u16, 256, 512, 1023] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        let decoded = decode_ir(&buf, IrPixel::Grey16, 4, 1);
+        let decoded = decode_ir(&buf, IrPixel::Grey16, 4, 1).expect("Grey16 decode is infallible");
         assert_eq!(
             decoded.last().copied(),
             Some(255),
@@ -25672,7 +25774,13 @@ mod tests {
                 "{label} no longer reads the attestation; if it moved, move this test with it"
             );
             assert!(
-                !text.contains(".ir_function_evidence()") && !text.contains("identity_from_fd"),
+                text.contains("uvc_descriptor::mjpg_ir_evidence_for_node("),
+                "{label} no longer reads the MJPEG IR attestation; if it moved, move this test with it"
+            );
+            assert!(
+                !text.contains(".ir_function_evidence()")
+                    && !text.contains(".mjpg_ir_evidence()")
+                    && !text.contains("identity_from_fd"),
                 "{label} must not use the fd-bound attestation"
             );
         }
@@ -25695,6 +25803,9 @@ mod tests {
             "\nfn ir_function_evidence_from_dirs(",
             "\npub(crate) fn ir_format_scan_for_node(",
             "\npub fn ir_format_scan_for_function(",
+            "\npub(crate) fn mjpg_ir_evidence_for_node(",
+            "\nfn mjpg_ir_evidence_from_dirs(",
+            "\npub(crate) fn mjpg_ir_evidence(",
             "\npub fn ir_format_guids_for_function(",
             "\npub fn unmapped_ir_streams_for_usb_device(",
             "\npub fn unmapped_ir_streams_in_descriptors(",
@@ -25739,6 +25850,8 @@ mod tests {
                     attestation_reads.set(attestation_reads.get() + 1);
                     attested
                 },
+                false,
+                || false,
                 |_| {
                     size_reads.set(size_reads.get() + 1);
                     t480_sizes()
@@ -25794,6 +25907,8 @@ mod tests {
         for needed in [
             "uvc_descriptor::identity_from_fd(dev.handle().fd())",
             ".ir_function_evidence()",
+            ".mjpg_ir_evidence()",
+            "ir_mjpg_enabled()",
             "ir_candidate_walk(",
         ] {
             assert!(
@@ -25802,9 +25917,23 @@ mod tests {
             );
         }
         assert!(
-            !walk.contains("ir_function_evidence_for_node"),
+            !walk.contains("ir_function_evidence_for_node")
+                && !walk.contains("mjpg_ir_evidence_for_node"),
             "capture must not attest from the node path"
         );
+        let lease_src = include_str!("lease.rs");
+        let split_check = source_body(lease_src, "\n    pub(crate) fn require_split_descriptor(");
+        for needed in [
+            "crate::role_with_ir_attestations(",
+            "identity.ir_function_evidence()",
+            "crate::ir_mjpg_enabled()",
+            "identity.mjpg_ir_evidence()",
+        ] {
+            assert!(
+                split_check.contains(needed),
+                "lease::require_split_descriptor lost {needed}"
+            );
+        }
         assert!(
             source_body(lib, "\nfn ir_candidate_walk(")
                 .contains("Format::new(requested.0, requested.1, FourCC::new(cc))"),
@@ -25961,8 +26090,10 @@ mod tests {
         let with_hot_pixel = words(&[0, 256, 512, 2047]); // one 11-bit sample
 
         let mut session = IrDecoder::new(IrPixel::Grey16, Quantization::Default);
-        let a = session.decode(&first, 2, 2);
-        let b = session.decode(&with_hot_pixel, 2, 2);
+        let a = session.decode(&first, 2, 2).expect("Grey16 decode");
+        let b = session
+            .decode(&with_hot_pixel, 2, 2)
+            .expect("Grey16 decode");
         assert_eq!(a, vec![0, 64, 128, 255]);
         // Same scale: the unchanged samples decode to the SAME bytes.
         assert_eq!(&b[..3], &a[..3]);
@@ -25970,11 +26101,17 @@ mod tests {
         // A fresh session re-estimates, so a genuinely deeper feed still maps
         // onto the full range instead of clipping forever.
         let mut next = IrDecoder::new(IrPixel::Grey16, Quantization::Default);
-        assert_eq!(next.decode(&with_hot_pixel, 2, 2), vec![0, 32, 64, 255]);
+        assert_eq!(
+            next.decode(&with_hot_pixel, 2, 2).expect("Grey16 decode"),
+            vec![0, 32, 64, 255]
+        );
 
         // 8-bit formats carry no scale and are untouched by the session state.
         let mut grey8 = IrDecoder::new(IrPixel::Grey8, Quantization::Default);
-        assert_eq!(grey8.decode(&[9, 9], 1, 2), vec![9, 9]);
+        assert_eq!(
+            grey8.decode(&[9, 9], 1, 2).expect("Grey8 decode"),
+            vec![9, 9]
+        );
     }
 
     #[test]
@@ -25982,22 +26119,25 @@ mod tests {
         use super::{decode_ir, IrPixel};
         // Grey8: byte-for-byte passthrough.
         assert_eq!(
-            decode_ir(&[1, 2, 3, 4], IrPixel::Grey8, 2, 2),
+            decode_ir(&[1, 2, 3, 4], IrPixel::Grey8, 2, 2).unwrap(),
             vec![1, 2, 3, 4]
         );
         // NV12 (2x2): 4 luma bytes then interleaved UV; only luma survives.
         assert_eq!(
-            decode_ir(&[10, 20, 30, 40, 128, 128], IrPixel::Nv12Luma, 2, 2),
+            decode_ir(&[10, 20, 30, 40, 128, 128], IrPixel::Nv12Luma, 2, 2).unwrap(),
             vec![10, 20, 30, 40]
         );
         // YUYV (2 px): Y0 U Y1 V → the even bytes.
         assert_eq!(
-            decode_ir(&[90, 0, 91, 0], IrPixel::YuyvLuma, 2, 1),
+            decode_ir(&[90, 0, 91, 0], IrPixel::YuyvLuma, 2, 1).unwrap(),
             vec![90, 91]
         );
         // Grey16 goes through the depth-estimating converter.
         let buf: Vec<u8> = [1023u16, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(decode_ir(&buf, IrPixel::Grey16, 2, 1), vec![255, 0]);
+        assert_eq!(
+            decode_ir(&buf, IrPixel::Grey16, 2, 1).unwrap(),
+            vec![255, 0]
+        );
     }
 
     /// A YUYV session decodes the raw luma bytes, unexpanded, under every
@@ -26013,7 +26153,11 @@ mod tests {
             Quantization::LimitedRange,
         ] {
             let mut session = IrDecoder::new(IrPixel::YuyvLuma, quantization);
-            assert_eq!(session.decode(&payload, 256, 1), raw, "{quantization:?}");
+            assert_eq!(
+                session.decode(&payload, 256, 1).unwrap(),
+                raw,
+                "{quantization:?}"
+            );
             assert_eq!(session.white_level(), None, "{quantization:?}");
         }
     }
@@ -26028,8 +26172,246 @@ mod tests {
             .iter()
             .position(|p| matches!(p, IrPixel::Nv12Luma | IrPixel::YuyvLuma))
             .unwrap();
+        let last_yuyv = order.iter().rposition(|p| *p == IrPixel::YuyvLuma).unwrap();
+        let mjpg_pos = order.iter().position(|p| *p == IrPixel::MjpgLuma).unwrap();
         assert!(last_grey8 < first_grey16, "native grey must be tried first");
         assert!(first_grey16 < first_luma, "grey16 before luma extraction");
+        assert!(
+            last_yuyv < mjpg_pos && mjpg_pos + 1 == order.len(),
+            "lab-gated MjpgLuma must sit strictly after YUYV at lowest priority"
+        );
+    }
+
+    #[test]
+    fn offers_only_luma_and_mjpg_ir_containers_stay_strictly_separate() {
+        assert!(offers_only_luma_ir_container(&[*b"YUYV"]));
+        assert!(!offers_only_luma_ir_container(&[*b"MJPG"]));
+        assert!(!offers_only_luma_ir_container(&[*b"YUYV", *b"MJPG"]));
+
+        assert!(offers_only_mjpg_ir_container(&[*b"MJPG"]));
+        assert!(!offers_only_mjpg_ir_container(&[*b"YUYV"]));
+        assert!(!offers_only_mjpg_ir_container(&[*b"GREY", *b"MJPG"]));
+        assert!(!offers_only_mjpg_ir_container(&[*b"MJPG", *b"YUYV"]));
+        assert!(!offers_only_mjpg_ir_container(&[]));
+    }
+
+    #[test]
+    fn ir_mjpg_enabled_is_off_by_default_and_parses_truthy_values() {
+        let _lock = testenv::env_lock();
+        {
+            let _g = testenv::EnvGuard::unset("IRLUME_IR_MJPG");
+            assert!(!ir_mjpg_enabled());
+        }
+        for val in ["", "0", "false", "no", "off", "random"] {
+            let _g = testenv::EnvGuard::set("IRLUME_IR_MJPG", val);
+            assert!(!ir_mjpg_enabled(), "{val:?} must stay disabled");
+        }
+        for val in ["1", "true", "YES", " on "] {
+            let _g = testenv::EnvGuard::set("IRLUME_IR_MJPG", val);
+            assert!(ir_mjpg_enabled(), "{val:?} must enable lab gate");
+        }
+    }
+
+    #[test]
+    fn role_with_ir_attestations_gates_mjpg_only_behind_flag_and_descriptor_proof() {
+        let mjpg_calls = std::cell::Cell::new(0);
+        let luma_calls = std::cell::Cell::new(0);
+        let bump_luma = || {
+            luma_calls.set(luma_calls.get() + 1);
+            true
+        };
+        let bump_mjpg = || {
+            mjpg_calls.set(mjpg_calls.get() + 1);
+            true
+        };
+
+        // Lab gate OFF (default): [MJPG]-only stays RGB and never reads descriptors.
+        assert_eq!(
+            role_with_ir_attestations(&[*b"MJPG"], bump_luma, false, bump_mjpg),
+            Role::Rgb
+        );
+        assert_eq!((luma_calls.get(), mjpg_calls.get()), (0, 0));
+
+        // Lab gate ON: attested [MJPG]-only promotes to IR; unattested stays RGB.
+        assert_eq!(
+            role_with_ir_attestations(&[*b"MJPG"], bump_luma, true, bump_mjpg),
+            Role::Ir
+        );
+        assert_eq!((luma_calls.get(), mjpg_calls.get()), (0, 1));
+        assert_eq!(
+            role_with_ir_attestations(&[*b"MJPG"], bump_luma, true, || false),
+            Role::Rgb
+        );
+
+        // Multi-format colour webcams and native grey IR nodes never consult MJPG attestation.
+        assert_eq!(
+            role_with_ir_attestations(&[*b"MJPG", *b"YUYV"], bump_luma, true, bump_mjpg),
+            Role::Rgb
+        );
+        assert_eq!(
+            role_with_ir_attestations(&[*b"GREY", *b"MJPG"], bump_luma, true, bump_mjpg),
+            Role::Ir
+        );
+        assert_eq!((luma_calls.get(), mjpg_calls.get()), (0, 1));
+    }
+
+    #[test]
+    fn ir_candidate_walk_gates_mjpg_behind_flag_and_fd_attestation() {
+        use std::cell::Cell;
+
+        let echo = |fmt: &Format| Ok(*fmt);
+
+        // Lab gate OFF (default): [MJPG]-only refuses without reading MJPG attestation.
+        let mjpg_reads = Cell::new(0);
+        let err = ir_candidate_walk(
+            "/dev/video2",
+            &[*b"MJPG"],
+            || false,
+            false,
+            || {
+                mjpg_reads.set(mjpg_reads.get() + 1);
+                true
+            },
+            |_| Vec::new(),
+            echo,
+        )
+        .expect_err("default mode must skip MJPG");
+        assert_eq!(mjpg_reads.get(), 0);
+        assert!(
+            err.to_string().contains("IRLUME_IR_MJPG=1"),
+            "refusal should name lab gate: {err}"
+        );
+
+        // Lab gate ON + attested [MJPG]-only negotiates MjpgLuma with luma_attested == false.
+        let neg = ir_candidate_walk(
+            "/dev/video2",
+            &[*b"MJPG"],
+            || panic!("YUYV attestation must not run for MJPG"),
+            true,
+            || {
+                mjpg_reads.set(mjpg_reads.get() + 1);
+                true
+            },
+            |_| panic!("discrete size enumeration must not run for MJPG"),
+            echo,
+        )
+        .expect("attested MJPG-only IR negotiates under lab gate");
+        assert_eq!(neg.pixel, IrPixel::MjpgLuma);
+        assert_eq!(neg.format.fourcc.repr, *b"MJPG");
+        assert_eq!(neg.requested, (IR_W, IR_H));
+        assert!(!neg.luma_attested);
+        assert_eq!(mjpg_reads.get(), 1);
+
+        // Lab gate ON + unattested [MJPG]-only refuses closed.
+        let unattested_err = ir_candidate_walk(
+            "/dev/video2",
+            &[*b"MJPG"],
+            || false,
+            true,
+            || false,
+            |_| Vec::new(),
+            echo,
+        )
+        .expect_err("unattested MJPG-only must refuse");
+        assert!(
+            unattested_err
+                .to_string()
+                .contains("USB descriptor attestation"),
+            "{unattested_err}"
+        );
+
+        // Lab gate ON + [GREY, MJPG] prefers GREY first; falls back to MJPG only if GREY is rejected.
+        let grey_wins = ir_candidate_walk(
+            "/dev/video2",
+            &[*b"GREY", *b"MJPG"],
+            || false,
+            true,
+            || panic!("GREY-backed IR must not need MJPG attestation"),
+            |_| Vec::new(),
+            echo,
+        )
+        .expect("GREY wins over MJPG");
+        assert_eq!(grey_wins.pixel, IrPixel::Grey8);
+
+        let grey_rejected_fallback = ir_candidate_walk(
+            "/dev/video2",
+            &[*b"GREY", *b"MJPG"],
+            || false,
+            true,
+            || panic!("GREY-backed IR must not need MJPG attestation"),
+            |_| Vec::new(),
+            |fmt| {
+                let mut out = *fmt;
+                if &fmt.fourcc.repr == b"GREY" {
+                    out.fourcc = FourCC::new(b"MJPG");
+                }
+                Ok(out)
+            },
+        )
+        .expect("GREY-backed IR falls back to MJPG under lab gate when GREY is rejected");
+        assert_eq!(grey_rejected_fallback.pixel, IrPixel::MjpgLuma);
+
+        // Blind fallback (empty offered list) never guesses MJPG even with lab gate ON.
+        let blind_err = ir_candidate_walk(
+            "/dev/video2",
+            &[],
+            || false,
+            true,
+            || true,
+            |_| Vec::new(),
+            |fmt| {
+                let mut out = *fmt;
+                out.fourcc = FourCC::new(b"NONE");
+                Ok(out)
+            },
+        );
+        assert!(blind_err.is_err());
+    }
+
+    #[test]
+    fn ir_decoder_mjpg_luma_decodes_mono_and_ycbcr_fails_closed_and_honors_cancellation() {
+        let mono_seed = include_bytes!("../../../fuzz/seeds/mjpg_decode/mono-1x1-8x8.mjpg");
+        let ycbcr_seed = include_bytes!("../../../fuzz/seeds/mjpg_decode/valid-jfif-8x8.jpg");
+
+        let mut dec = IrDecoder::new(IrPixel::MjpgLuma, Quantization::Default);
+        assert_eq!(dec.white_level(), None);
+
+        let mono = dec
+            .decode(mono_seed, 8, 8)
+            .expect("1-component monochrome MJPEG IR decodes");
+        assert_eq!(mono.len(), 8 * 8);
+
+        let ycbcr = dec
+            .decode(ycbcr_seed, 8, 8)
+            .expect("3-component YCbCr MJPEG IR decodes to luma");
+        assert_eq!(ycbcr.len(), 8 * 8);
+
+        // Corrupt payload fails closed via MjpgDecodeError.
+        let corrupt = dec
+            .decode(&[0x00, 0x01, 0x02, 0x03], 8, 8)
+            .expect_err("corrupt MJPEG IR must fail closed");
+        assert_eq!(corrupt, mjpg::MjpgDecodeError::MissingSoi);
+
+        // Cancellation and deadline expiry take precedence over IR MJPEG decode failure.
+        let cancelled = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
+        let err = finish_mjpg_decode("/dev/video2", Err(corrupt.clone()), &cancelled)
+            .expect_err("cancelled control must fail");
+        assert!(
+            matches!(err, Error::Preempted(_)),
+            "cancellation must take precedence over IR MJPEG decode error, got {err:?}"
+        );
+
+        let expired = CaptureControl::with_progress(no_progress()).with_deadline(Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        ));
+        let err = finish_mjpg_decode("/dev/video2", Err(corrupt), &expired)
+            .expect_err("expired control must fail");
+        assert!(
+            matches!(err, Error::DeadlineExpired),
+            "deadline expiry must take precedence over IR MJPEG decode error, got {err:?}"
+        );
     }
 
     #[test]

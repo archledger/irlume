@@ -758,8 +758,12 @@ impl CameraLease {
             irlume_common::Error::Hardware("opened descriptor formats are unavailable".into())
         })?;
         let formats: Vec<_> = formats.iter().map(|format| format.fourcc.repr).collect();
-        let actual_role =
-            crate::role_with_ir_attestation(&formats, || identity.ir_function_evidence().is_ok());
+        let actual_role = crate::role_with_ir_attestations(
+            &formats,
+            || identity.ir_function_evidence().is_ok(),
+            crate::ir_mjpg_enabled(),
+            || identity.mjpg_ir_evidence().is_ok(),
+        );
         let wanted = match role {
             StreamRole::Rgb => crate::Role::Rgb,
             StreamRole::Ir => crate::Role::Ir,

@@ -1181,6 +1181,7 @@ dependencies = [
 name = "irlume-cli"
 version = "0.17.1"
 dependencies = [
+ "dbus",
  "hmac",
  "image",
  "irlume-auth",

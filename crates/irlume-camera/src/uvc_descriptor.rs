@@ -870,6 +870,21 @@ pub(crate) struct IrFunctionEvidence {
     pub(crate) streaming_interface: u8,
 }
 
+/// What attested a single-stream MJPEG-only USB VideoControl function as
+/// infrared under the `IRLUME_IR_MJPG=1` lab gate: either a Microsoft
+/// `KSDATAFORMAT_SUBTYPE_MJPG_IR` (`Data2 = 0x0002`) format GUID on its sole
+/// VideoStreaming interface, or ADR-0031 §1's single-stream
+/// `MS_CAMERA_CONTROL_XU` `0x06` + no-colour-controls evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MjpgIrEvidence {
+    /// Single VideoStreaming interface carries `KSDATAFORMAT_SUBTYPE_MJPG_IR`
+    /// (`Data2 = 0x0002`).
+    MjpgIrGuid { streaming_interface: u8 },
+    /// ADR-0031 §1 VideoControl function attestation (one stream, MS-XU
+    /// face-authentication control 0x06, no colour Processing Unit controls).
+    MsXuFunction(IrFunctionEvidence),
+}
+
 /// Whether the VideoControl function at `vc_interface` of the active
 /// descriptor view `view` attests an infrared stream (ADR-0031 §1, clauses
 /// b to d; clause a, the node's formats, is the caller's).
@@ -954,6 +969,56 @@ fn ir_function_evidence_from_dirs(
         raw_descriptors_from_dirs(iface_dir, dev_dir).map_err(|_| IrFunctionRefusal::Unreadable)?;
     let view = active_descriptor_view(&raw, configuration).ok_or(IrFunctionRefusal::Malformed)?;
     ir_function_evidence(&view, vc_interface)
+}
+
+/// Whether the VideoControl function at `vc_interface` of the active
+/// descriptor view `view` attests an MJPEG-only infrared stream: accepts
+/// either single-VS `KSDATAFORMAT_SUBTYPE_MJPG_IR` (`Data2 = 0x0002`) when
+/// the same VideoStreaming interface does not also advertise ordinary
+/// non-IR `MJPG`, OR ADR-0031 §1's single-stream + `MS_CAMERA_CONTROL_XU`
+/// `0x06` + no colour Processing Unit controls.
+pub(crate) fn mjpg_ir_evidence(
+    view: &[u8],
+    vc_interface: u8,
+) -> Result<MjpgIrEvidence, IrFunctionRefusal> {
+    let function = match video_control_walk(view, vc_interface) {
+        Some(VideoControlWalk::Function(function)) => function,
+        Some(VideoControlWalk::NotVideoControl) => return Err(IrFunctionRefusal::NotVideoControl),
+        None => return Err(IrFunctionRefusal::Malformed),
+    };
+    let streaming_interface = match function.streaming_interfaces.as_slice() {
+        [only] => *only,
+        other => return Err(IrFunctionRefusal::StreamingInterfaces(other.len())),
+    };
+    let Some((guids, overlapping_fourccs)) = ir_format_scan_for_function(view, vc_interface) else {
+        return Err(IrFunctionRefusal::Malformed);
+    };
+    if guids.contains(&IrFormatGuid::MjpgIr) && !overlapping_fourccs.contains(b"MJPG") {
+        return Ok(MjpgIrEvidence::MjpgIrGuid {
+            streaming_interface,
+        });
+    }
+    ir_function_evidence(view, vc_interface).map(MjpgIrEvidence::MsXuFunction)
+}
+
+/// [`mjpg_ir_evidence`] for the function behind `video_device`, from sysfs
+/// alone (never opens `/dev/video*` or streams frames).
+pub(crate) fn mjpg_ir_evidence_for_node(
+    video_device: &str,
+) -> Result<MjpgIrEvidence, IrFunctionRefusal> {
+    let iface_dir = interface_dir(video_device).map_err(|_| IrFunctionRefusal::Unreadable)?;
+    let dev_dir = ancestor_with(&iface_dir, "descriptors").ok_or(IrFunctionRefusal::Unreadable)?;
+    mjpg_ir_evidence_from_dirs(&iface_dir, &dev_dir)
+}
+
+fn mjpg_ir_evidence_from_dirs(
+    iface_dir: &Path,
+    dev_dir: &Path,
+) -> Result<MjpgIrEvidence, IrFunctionRefusal> {
+    let (raw, configuration, vc_interface) =
+        raw_descriptors_from_dirs(iface_dir, dev_dir).map_err(|_| IrFunctionRefusal::Unreadable)?;
+    let view = active_descriptor_view(&raw, configuration).ok_or(IrFunctionRefusal::Malformed)?;
+    mjpg_ir_evidence(&view, vc_interface)
 }
 
 /// Microsoft `KSDATAFORMAT_SUBTYPE_*_IR` format GUIDs advertised on the single
@@ -2059,6 +2124,14 @@ impl CameraIdentity {
         let view = active_descriptor_view(&self.descriptors, self.active_configuration)
             .ok_or(IrFunctionRefusal::Malformed)?;
         ir_function_evidence(&view, self.interface_number)
+    }
+
+    /// [`mjpg_ir_evidence`] for this identity's function, bound to the open
+    /// file descriptor the identity was read from.
+    pub(crate) fn mjpg_ir_evidence(&self) -> Result<MjpgIrEvidence, IrFunctionRefusal> {
+        let view = active_descriptor_view(&self.descriptors, self.active_configuration)
+            .ok_or(IrFunctionRefusal::Malformed)?;
+        mjpg_ir_evidence(&view, self.interface_number)
     }
 
     pub fn usb_id(&self) -> String {
@@ -5517,6 +5590,330 @@ mod tests {
         assert_eq!(
             ir_format_scan_for_function(&build_complete(&non_overlap_cs), 0),
             Some((vec![IrFormatGuid::MjpgIr], Vec::new()))
+        );
+    }
+
+    #[test]
+    fn mjpg_ir_evidence_accepts_mjpg_ir_guid_or_msxu_and_rejects_rgb_multistream_and_malformed() {
+        // Minimal valid single-stream UVC descriptor with configurable VS CS descriptors.
+        let build_single_vs = |extra_vs: &[u8]| -> Vec<u8> {
+            let mut vc_block = Vec::new();
+            let header = [
+                13,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x00,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ];
+            let it = [
+                18,
+                DESC_CS_INTERFACE,
+                2,
+                1,
+                0x01,
+                0x02,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                0,
+                0,
+                0,
+            ];
+            let ot = [9, DESC_CS_INTERFACE, 3, 2, 0x01, 0x01, 0, 1, 0];
+            vc_block.extend_from_slice(&header);
+            vc_block.extend_from_slice(&it);
+            vc_block.extend_from_slice(&ot);
+            let total = u16::try_from(vc_block.len()).unwrap().to_le_bytes();
+            vc_block[5] = total[0];
+            vc_block[6] = total[1];
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                0,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOCONTROL,
+                0,
+                0,
+            ]);
+            body.extend_from_slice(&vc_block);
+            body.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                1,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOSTREAMING,
+                0,
+                0,
+            ]);
+            body.extend_from_slice(extra_vs);
+            let mut raw = vec![0u8; 18];
+            raw[0] = 18;
+            raw[1] = DESC_DEVICE;
+            raw[17] = 1;
+            let total_cfg = u16::try_from(9 + body.len()).unwrap().to_le_bytes();
+            raw.extend_from_slice(&[
+                9,
+                DESC_CONFIGURATION,
+                total_cfg[0],
+                total_cfg[1],
+                2, // bNumInterfaces: VC 0 + VS 1
+                1, // bConfigurationValue
+                0,
+                0x80,
+                50,
+            ]);
+            raw.extend_from_slice(&body);
+            raw
+        };
+
+        // 1. Single-VS KSMEDIA_MJPG_IR (Data2 = 0x0002) passes WITHOUT MS-XU.
+        let mjpg_ir_blob = build_single_vs(&vs_format_frame_based(1, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            mjpg_ir_evidence(&mjpg_ir_blob, 0),
+            Ok(MjpgIrEvidence::MjpgIrGuid {
+                streaming_interface: 1,
+            })
+        );
+
+        // fd-bound CameraIdentity agrees with the pure descriptor parser.
+        let fd_id = CameraIdentity {
+            descriptors: mjpg_ir_blob.clone(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x1234,
+            pid: 0x5678,
+            serial: None,
+            usb_devpath: "/devices/pci0000:00/usb1/1-1".into(),
+        };
+        assert_eq!(
+            fd_id.mjpg_ir_evidence(),
+            Ok(MjpgIrEvidence::MjpgIrGuid {
+                streaming_interface: 1,
+            })
+        );
+
+        // Sysfs reader mjpg_ir_evidence_from_dirs also agrees without opening /dev.
+        let root =
+            std::env::temp_dir().join(format!("irlume-mjpg-ir-ev-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dev = root.join("1-1");
+        let iface = dev.join("1-1:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::write(dev.join("descriptors"), &mjpg_ir_blob).unwrap();
+        std::fs::write(dev.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
+        assert_eq!(
+            mjpg_ir_evidence_from_dirs(&iface, &dev),
+            Ok(MjpgIrEvidence::MjpgIrGuid {
+                streaming_interface: 1,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Single-VS standard UVC without KSMEDIA_MJPG_IR falls back to ADR-0031 §1
+        //    MS-XU 0x06 + no colour controls (proven against real T480_IR & ASUS VC 2).
+        assert_eq!(
+            mjpg_ir_evidence(T480_IR, 0),
+            Ok(MjpgIrEvidence::MsXuFunction(IrFunctionEvidence {
+                msxu_unit: 8,
+                streaming_interface: 1,
+            }))
+        );
+        assert!(matches!(
+            mjpg_ir_evidence(ASUS, 2),
+            Ok(MjpgIrEvidence::MsXuFunction(IrFunctionEvidence {
+                streaming_interface: 3,
+                ..
+            }))
+        ));
+
+        // 3. Ordinary RGB functions (no MjpgIr GUID, no MS-XU or colour PU controls) refuse.
+        assert_eq!(
+            mjpg_ir_evidence(&build_single_vs(&vs_format_mjpeg(1)), 0),
+            Err(IrFunctionRefusal::NoMicrosoftXu)
+        );
+        assert!(matches!(
+            mjpg_ir_evidence(T480_RGB, 0),
+            Err(IrFunctionRefusal::NoMicrosoftXu | IrFunctionRefusal::ColourProcessing(_))
+        ));
+        assert!(matches!(
+            mjpg_ir_evidence(ASUS, 0),
+            Err(IrFunctionRefusal::NoMicrosoftXu | IrFunctionRefusal::ColourProcessing(_))
+        ));
+
+        // 4. Multi-stream VC (BRIO VC 0 -> VS 1 + VS 2) refuses with StreamingInterfaces(2).
+        assert_eq!(
+            mjpg_ir_evidence(BRIO, 0),
+            Err(IrFunctionRefusal::StreamingInterfaces(2))
+        );
+
+        // 5. Malformed VS frame-based descriptor (< 28 bytes) fails closed as Malformed.
+        let mut short_fb = vs_format_frame_based(1, &KSMEDIA_MJPG_IR);
+        short_fb.truncate(27);
+        short_fb[0] = 27;
+        assert_eq!(
+            mjpg_ir_evidence(&build_single_vs(&short_fb), 0),
+            Err(IrFunctionRefusal::Malformed)
+        );
+    }
+
+    #[test]
+    fn mjpg_ir_evidence_rejects_mjpg_ir_guid_when_ordinary_mjpg_overlaps_unless_msxu_attests() {
+        let build_vc = |with_msxu: bool, extra_vs: &[u8]| -> Vec<u8> {
+            let mut vc_block = Vec::new();
+            let header = [
+                13u8,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x00,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ];
+            let it = [
+                18u8,
+                DESC_CS_INTERFACE,
+                2,
+                1,
+                0x01,
+                0x02,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                0,
+                0,
+                0,
+            ];
+            let ot_src = if with_msxu { 8 } else { 1 };
+            let ot = [9u8, DESC_CS_INTERFACE, 3, 2, 0x01, 0x01, 0, ot_src, 0];
+            vc_block.extend_from_slice(&header);
+            vc_block.extend_from_slice(&it);
+            if with_msxu {
+                // UVC Extension Unit: 4-byte header + 16-byte GUID + 6-byte body = 26 bytes.
+                // unit_id=8, MS_CAMERA_CONTROL_XU, bNumControls=1, bNrInPins=1,
+                // baSourceID=[1], bControlSize=1, bmControls=[1<<5] (selector 6), iExtension=0.
+                let mut xu = Vec::with_capacity(26);
+                xu.extend_from_slice(&[26u8, DESC_CS_INTERFACE, SUBTYPE_EXTENSION_UNIT, 8]);
+                xu.extend_from_slice(&MS_CAMERA_CONTROL_XU);
+                xu.extend_from_slice(&[1, 1, 1, 1, 1 << (MSXU_FACE_AUTHENTICATION - 1), 0]);
+                vc_block.extend_from_slice(&xu);
+            }
+            vc_block.extend_from_slice(&ot);
+            let total = u16::try_from(vc_block.len()).unwrap().to_le_bytes();
+            vc_block[5] = total[0];
+            vc_block[6] = total[1];
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                0,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOCONTROL,
+                0,
+                0,
+            ]);
+            body.extend_from_slice(&vc_block);
+            body.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                1,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOSTREAMING,
+                0,
+                0,
+            ]);
+            body.extend_from_slice(extra_vs);
+            let mut raw = vec![0u8; 18];
+            raw[0] = 18;
+            raw[1] = DESC_DEVICE;
+            raw[17] = 1;
+            let total_cfg = u16::try_from(9 + body.len()).unwrap().to_le_bytes();
+            raw.extend_from_slice(&[
+                9,
+                DESC_CONFIGURATION,
+                total_cfg[0],
+                total_cfg[1],
+                2,
+                1,
+                0,
+                0x80,
+                50,
+            ]);
+            raw.extend_from_slice(&body);
+            raw
+        };
+
+        let yuy2_ordinary: [u8; 16] = [
+            0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+
+        // 1. Overlapping ordinary VS_FORMAT_MJPEG + KSMEDIA_MJPG_IR without MS-XU must refuse
+        //    so unpatched kernels exposing only ordinary MJPG cannot pass GUID attestation.
+        let mut mixed_mjpg = Vec::new();
+        mixed_mjpg.extend_from_slice(&vs_format_mjpeg(1));
+        mixed_mjpg.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            mjpg_ir_evidence(&build_vc(false, &mixed_mjpg), 0),
+            Err(IrFunctionRefusal::NoMicrosoftXu)
+        );
+
+        // 2. Non-overlapping ordinary YUY2 + KSMEDIA_MJPG_IR preserves GUID-only acceptance.
+        let mut non_overlap = Vec::new();
+        non_overlap.extend_from_slice(&vs_format_uncompressed(1, &yuy2_ordinary));
+        non_overlap.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            mjpg_ir_evidence(&build_vc(false, &non_overlap), 0),
+            Ok(MjpgIrEvidence::MjpgIrGuid {
+                streaming_interface: 1,
+            })
+        );
+
+        // 3. Overlapping ordinary MJPEG + KSMEDIA_MJPG_IR with valid ADR-0031 MS-XU falls back
+        //    to independent MsXuFunction attestation.
+        assert_eq!(
+            mjpg_ir_evidence(&build_vc(true, &mixed_mjpg), 0),
+            Ok(MjpgIrEvidence::MsXuFunction(IrFunctionEvidence {
+                msxu_unit: 8,
+                streaming_interface: 1,
+            }))
         );
     }
 }

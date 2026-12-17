@@ -126,6 +126,13 @@ pub(crate) struct NodeFacts {
     pub luma_ir_check: Option<
         Result<crate::uvc_descriptor::IrFunctionEvidence, crate::uvc_descriptor::IrFunctionRefusal>,
     >,
+    /// The USB descriptor's answer for an `[MJPG]`-only node when
+    /// `IRLUME_IR_MJPG=1` is enabled: either `KSMEDIA_MJPG_IR` or ADR-0031 §1
+    /// MS-XU evidence, or the clause that refused. `None` when the lab gate is
+    /// off or the node does not offer `[MJPG]` alone.
+    pub mjpg_ir_check: Option<
+        Result<crate::uvc_descriptor::MjpgIrEvidence, crate::uvc_descriptor::IrFunctionRefusal>,
+    >,
     /// Microsoft `KSDATAFORMAT_SUBTYPE_*_IR` format GUIDs read passively from
     /// sysfs on single-streaming-interface UVC functions. `None` when absent,
     /// unreadable, or multi-stream (where sysfs cannot attribute one VS
@@ -234,6 +241,35 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
             Ok(attested) => format!(
                 "IR by USB descriptor: one video stream (interface {}), Microsoft \
                  face-authentication control (unit {}), no colour controls",
+                attested.streaming_interface, attested.msxu_unit
+            ),
+            Err(refusal) => format!("not IR by USB descriptor: {refusal}"),
+        });
+    }
+
+    let mjpg_ir =
+        matches!(&facts.fourccs, Some(list) if crate::offers_only_mjpg_ir_container(list));
+    let mjpg_descriptor_answer = facts.mjpg_ir_check.as_ref().filter(|check| {
+        mjpg_ir
+            && !DUMMY_DRIVERS.contains(&facts.driver.as_str())
+            && match facts.role {
+                Role::Ir => check.is_ok(),
+                Role::Rgb => check.is_err(),
+                Role::Other => false,
+            }
+    });
+    if let Some(check) = mjpg_descriptor_answer {
+        evidence.push(match check {
+            Ok(crate::uvc_descriptor::MjpgIrEvidence::MjpgIrGuid {
+                streaming_interface,
+            }) => format!(
+                "IR by USB descriptor: one video stream (interface {streaming_interface}), \
+                 KSMEDIA_MJPG_IR format GUID (IRLUME_IR_MJPG lab gate)"
+            ),
+            Ok(crate::uvc_descriptor::MjpgIrEvidence::MsXuFunction(attested)) => format!(
+                "IR by USB descriptor: one video stream (interface {}), Microsoft \
+                 face-authentication control (unit {}), no colour controls \
+                 (IRLUME_IR_MJPG lab gate)",
                 attested.streaming_interface, attested.msxu_unit
             ),
             Err(refusal) => format!("not IR by USB descriptor: {refusal}"),
@@ -350,6 +386,14 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
                 CensusVerdict::SupportedWithLimits(
                     "supported with limits: IR delivered as YUYV has no measured exposure \
                      ceiling yet, so face authentication refuses it as exposure unmeasurable",
+                ),
+            ),
+            Role::Ir if facts.paired && mjpg_ir => (
+                CensusClass::UvcIr { paired: true },
+                CensusVerdict::SupportedWithLimits(
+                    "supported with limits: IR delivered as MJPEG is gated behind \
+                     IRLUME_IR_MJPG=1 and has no measured exposure ceiling yet, so face \
+                     authentication refuses it as exposure unmeasurable",
                 ),
             ),
             Role::Ir if facts.paired && !facts.fourccs.as_ref().is_some_and(|formats| {
@@ -567,6 +611,10 @@ fn facts_for(
         .as_deref()
         .filter(|list| crate::offers_only_luma_ir_container(list))
         .map(|_| crate::uvc_descriptor::ir_function_evidence_for_node(path));
+    let mjpg_ir_check = fourccs
+        .as_deref()
+        .filter(|list| crate::ir_mjpg_enabled() && crate::offers_only_mjpg_ir_container(list))
+        .map(|_| crate::uvc_descriptor::mjpg_ir_evidence_for_node(path));
     let (ir_format_guids, non_ir_overlapping_fourccs, uvc_descriptor) =
         if on_usb && driver == "uvcvideo" {
             let (guids, overlapping) = match crate::uvc_descriptor::ir_format_scan_for_node(path) {
@@ -596,6 +644,7 @@ fn facts_for(
         privacy: privacy_observed(path),
         paired: paired.contains(path),
         luma_ir_check,
+        mjpg_ir_check,
         ir_format_guids,
         non_ir_overlapping_fourccs,
         uvc_descriptor,
@@ -1012,6 +1061,7 @@ mod tests {
             privacy: Some(false),
             paired: true,
             luma_ir_check: None,
+            mjpg_ir_check: None,
             ir_format_guids: None,
             non_ir_overlapping_fourccs: Some(Vec::new()),
             uvc_descriptor: None,
@@ -2635,5 +2685,109 @@ mod tests {
             panic!("expected Broken verdict, got {:?}", entry.verdict);
         };
         assert!(note.contains("a kernel or firmware problem"), "{note}");
+    }
+
+    #[test]
+    fn mjpg_only_ir_census_rows_report_lab_gate_and_unmeasured_ceiling_without_dev_paths() {
+        use crate::uvc_descriptor::{IrFunctionEvidence, IrFunctionRefusal, MjpgIrEvidence};
+
+        // 1. Paired [MJPG]-only IR attested via KSMEDIA_MJPG_IR GUID.
+        let mut guid_ir = facts("/dev/video2", Role::Ir, &[b"MJPG"]);
+        guid_ir.mjpg_ir_check = Some(Ok(MjpgIrEvidence::MjpgIrGuid {
+            streaming_interface: 3,
+        }));
+        let entry = node_entry_from_facts(&guid_ir);
+        assert_eq!(entry.class, CensusClass::UvcIr { paired: true });
+        assert!(
+            matches!(
+                entry.verdict,
+                CensusVerdict::SupportedWithLimits(note)
+                    if note.contains("IRLUME_IR_MJPG=1")
+                        && note.contains("exposure unmeasurable")
+                        && !note.contains("IR capture formats could not be confirmed")
+            ),
+            "{:?}",
+            entry.verdict
+        );
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "IR by USB descriptor: one video stream (interface 3), \
+                      KSMEDIA_MJPG_IR format GUID (IRLUME_IR_MJPG lab gate)"
+            }),
+            "{:?}",
+            entry.evidence
+        );
+        assert_no_dev_path_in_entry_text(&entry);
+
+        // 2. Paired [MJPG]-only IR attested via MS-XU 0x06 + no colour controls.
+        let mut msxu_ir = facts("/dev/video2", Role::Ir, &[b"MJPG"]);
+        msxu_ir.mjpg_ir_check = Some(Ok(MjpgIrEvidence::MsXuFunction(IrFunctionEvidence {
+            msxu_unit: 10,
+            streaming_interface: 3,
+        })));
+        let entry = node_entry_from_facts(&msxu_ir);
+        assert_eq!(entry.class, CensusClass::UvcIr { paired: true });
+        assert!(
+            matches!(
+                entry.verdict,
+                CensusVerdict::SupportedWithLimits(note)
+                    if note.contains("IRLUME_IR_MJPG=1") && note.contains("exposure unmeasurable")
+            ),
+            "{:?}",
+            entry.verdict
+        );
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "IR by USB descriptor: one video stream (interface 3), Microsoft \
+                      face-authentication control (unit 10), no colour controls \
+                      (IRLUME_IR_MJPG lab gate)"
+            }),
+            "{:?}",
+            entry.evidence
+        );
+        assert_no_dev_path_in_entry_text(&entry);
+
+        // 3. Unpaired [MJPG]-only IR keeps standalone IR verdict with descriptor evidence.
+        let mut unpaired = msxu_ir;
+        unpaired.paired = false;
+        let entry = node_entry_from_facts(&unpaired);
+        assert_eq!(entry.class, CensusClass::UvcIr { paired: false });
+        assert!(matches!(
+            entry.verdict,
+            CensusVerdict::SupportedWithLimits(note) if note.contains("standalone IR sensor")
+        ));
+        assert_no_dev_path_in_entry_text(&entry);
+
+        // 4. Unattested [MJPG]-only RGB node prints the refusal when checked, and
+        //    prints nothing when the lab gate was off (mjpg_ir_check == None).
+        let mut rgb_refused = facts("/dev/video0", Role::Rgb, &[b"MJPG"]);
+        rgb_refused.paired = false;
+        rgb_refused.mjpg_ir_check = Some(Err(IrFunctionRefusal::NoMicrosoftXu));
+        let entry = node_entry_from_facts(&rgb_refused);
+        assert_eq!(entry.class, CensusClass::UvcRgb { paired: false });
+        assert!(entry
+            .evidence
+            .iter()
+            .any(|e| e == "not IR by USB descriptor: no Microsoft camera-control unit"));
+        assert_no_dev_path_in_entry_text(&entry);
+
+        let mut rgb_default = facts("/dev/video0", Role::Rgb, &[b"MJPG"]);
+        rgb_default.paired = false;
+        let entry = node_entry_from_facts(&rgb_default);
+        assert_eq!(entry.class, CensusClass::UvcRgb { paired: false });
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("by USB descriptor")));
+
+        // 5. Dummy loopback [MJPG] node never prints USB descriptor lines.
+        let mut dummy = rgb_refused;
+        dummy.driver = "v4l2loopback".into();
+        let entry = node_entry_from_facts(&dummy);
+        assert_eq!(entry.class, CensusClass::DummyNode);
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("by USB descriptor")));
     }
 }

@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) decoding for RGB frames
-//! (ADR-0045).
+//! Bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) decoding for RGB8 and
+//! 8-bit luma IR frames (ADR-0045).
 //!
 //! Camera payloads arrive from USB devices into the privileged daemon, so every
 //! frame passes through explicit byte, marker, dimension, colorspace, sampling,
 //! and scan bounds before `zune-jpeg` decodes pixels in safe strict mode.
-//! Phase 1 supports baseline/extended sequential DCT (`SOF0`/`SOF1`) single-scan
-//! 3-component (`YCbCr`/`RGB`) frames with power-of-two horizontal sampling
-//! factors (`1`, `2`, or `4`, covering UVC 4:4:4, 4:2:2, 4:2:0, and 4:1:1).
-//! Horizontal factor `3` is rejected explicitly as
-//! [`crate::mjpg::MjpgDecodeError::UnsupportedSampling`] because `zune-jpeg`
-//! requires power-of-two horizontal upsampling ratios. UVC webcams that omit
-//! the standard ITU-T T.81 Annex K Huffman tables (`DHT`) receive them
-//! automatically before `SOS`.
+//! RGB decoding ([`crate::mjpg::mjpg_to_rgb`]) supports baseline/extended
+//! sequential DCT (`SOF0`/`SOF1`) single-scan 3-component (`YCbCr`/`RGB`)
+//! frames with power-of-two horizontal sampling factors (`1`, `2`, or `4`,
+//! covering UVC 4:4:4, 4:2:2, 4:2:0, and 4:1:1). Luma decoding
+//! ([`crate::mjpg::mjpg_to_luma`]) accepts single-scan `SOF0`/`SOF1`
+//! 1-component `1x1` grayscale (`Luma`) frames and 3-component `YCbCr` frames
+//! using verified sampling ratios (`1x1`, `2x1`, `2x2`, or `4x1`), explicitly
+//! rejecting `1x2` vertical subsampling, non-1x1 monochrome sampling, and
+//! 3-component `RGB` inputs. Unsupported sampling ratios are reported
+//! explicitly as [`crate::mjpg::MjpgDecodeError::UnsupportedSampling`]. UVC
+//! webcams that omit the standard ITU-T T.81 Annex K Huffman tables (`DHT`)
+//! receive them automatically before `SOS`.
 
 use std::borrow::Cow;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -30,14 +34,14 @@ pub const MIN_MJPG_FRAME_BYTES: usize = 4;
 /// high-quality webcam MJPEG frames while capping untrusted input allocation.
 pub const MAX_MJPG_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum accepted width for a negotiated MJPEG RGB frame (DCI 4K).
+/// Maximum accepted width for a negotiated MJPEG frame (DCI 4K).
 pub const MAX_MJPG_WIDTH: u32 = 4096;
 
-/// Maximum accepted height for a negotiated MJPEG RGB frame.
+/// Maximum accepted height for a negotiated MJPEG frame.
 pub const MAX_MJPG_HEIGHT: u32 = 4096;
 
-/// Maximum accepted decoded pixel count for an MJPEG RGB frame (4096 x 2160,
-/// about 25.3 MiB of interleaved RGB8 output).
+/// Maximum accepted decoded pixel count for an MJPEG frame (4096 x 2160,
+/// about 25.3 MiB of interleaved RGB8 output or 8.4 MiB of 8-bit luma).
 pub const MAX_MJPG_PIXELS: u64 = 4096 * 2160;
 
 /// Standard ISO/IEC 10918-1 (ITU-T T.81) Annex K Huffman tables (Tables K.3,
@@ -114,11 +118,11 @@ const ANNEX_K_DHT_SEGMENT: [u8; 420] = [
     0xF9, 0xFA,
 ];
 
-/// Why a raw V4L2 Motion-JPEG payload was refused instead of producing RGB8
+/// Why a raw V4L2 Motion-JPEG payload was refused instead of producing decoded
 /// pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MjpgDecodeError {
-    /// Expected geometry is zero or exceeds the bounded RGB MJPEG ceiling.
+    /// Expected geometry is zero or exceeds the bounded MJPEG ceiling.
     InvalidGeometry { width: u32, height: u32 },
     /// Payload is shorter than the minimum MJPEG framing floor.
     PayloadTooShort { len: usize, minimum: usize },
@@ -129,17 +133,18 @@ pub enum MjpgDecodeError {
     /// Payload uses a JPEG coding scheme outside Baseline/Extended Sequential
     /// DCT (`SOF0`/`SOF1`), such as Progressive DCT (`SOF2`).
     UnsupportedSof(u8),
-    /// Payload uses a legal JPEG component sampling factor outside Phase 1
-    /// decoder support (specifically non-power-of-two horizontal sampling such
-    /// as `3x1`, which `zune-jpeg` cannot upsample).
+    /// Payload uses a legal JPEG component sampling factor outside bounded
+    /// decoder support (such as non-power-of-two horizontal sampling, non-1x1
+    /// grayscale sampling, or `1x2` vertical subsampling under luma output).
     UnsupportedSampling { horizontal: u8, vertical: u8 },
     /// Marker framing before `SOS` is truncated, malformed, or violates single-
-    /// scan 3-component RGB MJPEG invariants.
+    /// scan MJPEG invariants.
     MalformedHeader(&'static str),
     /// Frame ended without a `SOS` (`0xFF 0xDA`) scan header.
     MissingSos,
-    /// Decoded headers report a component count or input colorspace other than
-    /// 3-component `YCbCr` or `RGB`.
+    /// Decoded headers report a component count or input colorspace outside the
+    /// requested decoder mode (`YCbCr`/`RGB` for RGB8; 1-component `Luma` or
+    /// 3-component `YCbCr` for 8-bit luma).
     UnsupportedColorSpace {
         components: u8,
         colorspace: Option<&'static str>,
@@ -151,7 +156,8 @@ pub enum MjpgDecodeError {
     },
     /// Underlying strict JPEG decoder rejected the bitstream.
     DecodeFailed(String),
-    /// Decoded output size did not equal `expected_width * expected_height * 3`.
+    /// Decoded output size did not equal the expected byte count for the
+    /// negotiated geometry and output format.
     OutputLengthMismatch { expected: usize, actual: usize },
 }
 
@@ -178,7 +184,7 @@ impl std::fmt::Display for MjpgDecodeError {
                 vertical,
             } => write!(
                 f,
-                "unsupported MJPEG sampling factor {horizontal}x{vertical} (requires power-of-two horizontal sampling: 1, 2, or 4)"
+                "unsupported MJPEG sampling factor {horizontal}x{vertical} (outside supported decoder sampling ratios)"
             ),
             Self::MalformedHeader(reason) => write!(f, "malformed MJPEG header: {reason}"),
             Self::MissingSos => f.write_str("MJPEG payload missing SOS marker"),
@@ -234,11 +240,26 @@ fn colorspace_name(cs: ColorSpace) -> &'static str {
     }
 }
 
+/// Component and sampling policy shared by [`mjpg_to_rgb`] and
+/// [`mjpg_to_luma`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MjpgComponentMode {
+    /// Strict 3-component (`YCbCr`/`RGB`) decoding into interleaved RGB8.
+    Rgb3,
+    /// 1-component `1x1` grayscale (`Luma`) or 3-component `YCbCr` decoding
+    /// into 8-bit luma (`ColorSpace::Luma`).
+    Luma1Or3,
+}
+
 /// Validate JPEG marker framing up to `SOS`, reject non-baseline schemes and
-/// non-3-component scans, validate `DRI` / `RST0..=RST7` cadence and interval
-/// count, strip trailing USB bytes past `EOI`, and splice ISO/IEC 10918-1
-/// Annex K `DHT` tables immediately before `SOS` when the camera omitted `DHT`.
-fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
+/// unsupported component layouts for `mode`, validate `DRI` / `RST0..=RST7`
+/// cadence and interval count, strip trailing USB bytes past `EOI`, and splice
+/// ISO/IEC 10918-1 Annex K `DHT` tables immediately before `SOS` when the
+/// camera omitted `DHT`.
+fn prepare_mjpg_frame(
+    mjpg: &[u8],
+    mode: MjpgComponentMode,
+) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
     if mjpg.len() < MIN_MJPG_FRAME_BYTES {
         return Err(MjpgDecodeError::PayloadTooShort {
             len: mjpg.len(),
@@ -256,7 +277,7 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
     }
 
     let mut pos = 2usize;
-    let mut total_mcus: Option<usize> = None;
+    let mut sof_info: Option<(usize, u8)> = None;
     let mut seen_dht = false;
     let mut restart_interval: u16 = 0;
 
@@ -301,7 +322,7 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
             }
             // Baseline (SOF0) and Extended Sequential (SOF1) DCT.
             0xC0 | 0xC1 => {
-                if total_mcus.is_some() {
+                if sof_info.is_some() {
                     return Err(MjpgDecodeError::MalformedHeader("duplicate SOF before SOS"));
                 }
             }
@@ -309,9 +330,9 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
             0xC4 => {
                 seen_dht = true;
             }
-            // Start of Scan: verify framing and single-scan 3-component layout.
+            // Start of Scan: verify framing and single-scan component layout.
             0xDA => {
-                let Some(mcus) = total_mcus else {
+                let Some((mcus, sof_components)) = sof_info else {
                     return Err(MjpgDecodeError::MalformedHeader("SOS before SOF"));
                 };
                 if pos + 2 > mjpg.len() {
@@ -321,15 +342,18 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
                 if seg_len < 6 || pos + seg_len > mjpg.len() {
                     return Err(MjpgDecodeError::MalformedHeader("invalid SOS length"));
                 }
-                // Single-scan interleaved RGB MJPEG carries all 3 components in
-                // the sole scan (Ls == 6 + 2 * Ns == 12 when Ns == 3). Rejecting
-                // multi-scan baseline streams also prevents full-image MCUs
-                // buffering in the decoder.
+                // Single-scan MJPEG carries every SOF component in the sole
+                // scan (Ls == 6 + 2 * Ns: 8 bytes when Ns == 1, 12 bytes when
+                // Ns == 3). Rejecting multi-scan baseline streams also prevents
+                // full-image MCU buffering in the decoder.
                 let ns = mjpg[pos + 2];
-                if ns != 3 || seg_len != 6 + 2 * usize::from(ns) {
-                    return Err(MjpgDecodeError::MalformedHeader(
-                        "SOS must carry all 3 interleaved components",
-                    ));
+                if ns != sof_components || seg_len != 6 + 2 * usize::from(ns) {
+                    let reason = if sof_components == 1 {
+                        "SOS must carry the 1 grayscale component"
+                    } else {
+                        "SOS must carry all 3 interleaved components"
+                    };
+                    return Err(MjpgDecodeError::MalformedHeader(reason));
                 }
                 // ITU-T T.81 Table B.3 mandates Ss = 0, Se = 63, Ah = Al = 0
                 // for sequential DCT (SOF0/SOF1). Validate the full tuple
@@ -387,7 +411,7 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
             ));
         }
         if matches!(marker, 0xC0 | 0xC1) {
-            total_mcus = Some(parse_sof_mcus(&mjpg[pos + 2..pos + seg_len])?);
+            sof_info = Some(parse_sof_mcus(&mjpg[pos + 2..pos + seg_len], mode)?);
         } else if marker == 0xDD {
             if seg_len != 4 {
                 return Err(MjpgDecodeError::MalformedHeader("invalid DRI length"));
@@ -406,8 +430,8 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
 }
 
 /// Parse `SOF0`/`SOF1` body (after the 2-byte length) to compute the exact
-/// interleaved MCU count for 3-component RGB/YCbCr frames.
-fn parse_sof_mcus(body: &[u8]) -> Result<usize, MjpgDecodeError> {
+/// MCU count and component count for `mode`.
+fn parse_sof_mcus(body: &[u8], mode: MjpgComponentMode) -> Result<(usize, u8), MjpgDecodeError> {
     if body.len() < 6 {
         return Err(MjpgDecodeError::MalformedHeader("truncated SOF segment"));
     }
@@ -420,7 +444,11 @@ fn parse_sof_mcus(body: &[u8]) -> Result<usize, MjpgDecodeError> {
     if body.len() != 6 + 3 * usize::from(components) {
         return Err(MjpgDecodeError::MalformedHeader("invalid SOF length"));
     }
-    if components != 3 {
+    let allowed_components = match mode {
+        MjpgComponentMode::Rgb3 => components == 3,
+        MjpgComponentMode::Luma1Or3 => matches!(components, 1 | 3),
+    };
+    if !allowed_components {
         return Err(MjpgDecodeError::UnsupportedColorSpace {
             components,
             colorspace: None,
@@ -428,32 +456,82 @@ fn parse_sof_mcus(body: &[u8]) -> Result<usize, MjpgDecodeError> {
     }
     let mut max_h = 0usize;
     let mut max_v = 0usize;
-    for comp in body[6..].chunks_exact(3) {
-        let h_samp = usize::from(comp[1] >> 4);
-        let v_samp = usize::from(comp[1] & 0x0F);
+    let mut first_sampling: Option<(usize, usize)> = None;
+    for (idx, comp) in body[6..].chunks_exact(3).enumerate() {
+        let h_u8 = comp[1] >> 4;
+        let v_u8 = comp[1] & 0x0F;
+        let h_samp = usize::from(h_u8);
+        let v_samp = usize::from(v_u8);
         if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) {
             return Err(MjpgDecodeError::MalformedHeader(
                 "invalid SOF sampling factor",
             ));
         }
-        // Horizontal sampling factor 3 is valid ITU-T T.81 JPEG but outside
-        // zune-jpeg's power-of-two upsampler support (ADR-0045 Phase 1).
-        // Report it distinctly as unsupported sampling rather than malformed.
-        if !h_samp.is_power_of_two() {
+        if mode == MjpgComponentMode::Luma1Or3 && components == 1 {
+            // zune-jpeg 0.5.17 resets 1-component grayscale streams to 1x1 MCUs
+            // in reset_params(); rejecting H>1 or V>1 prevents our DRI restart
+            // count from disagreeing with the decoder.
+            if h_samp != 1 || v_samp != 1 {
+                return Err(MjpgDecodeError::UnsupportedSampling {
+                    horizontal: h_u8,
+                    vertical: v_u8,
+                });
+            }
+        } else if mode == MjpgComponentMode::Luma1Or3
+            && components == 3
+            && idx > 0
+            && (h_samp != 1 || v_samp != 1)
+        {
+            // Restrict 3-component YCbCr luma decoding to standard 1x1 chroma
+            // sampling (h1=v1=h2=v2=1) so asymmetric or oversampled chroma
+            // layouts cannot enter zune-jpeg's unverified Luma paths.
             return Err(MjpgDecodeError::UnsupportedSampling {
-                horizontal: comp[1] >> 4,
-                vertical: comp[1] & 0x0F,
+                horizontal: h_u8,
+                vertical: v_u8,
             });
+        } else if !h_samp.is_power_of_two() {
+            // Horizontal sampling factor 3 is valid ITU-T T.81 JPEG but outside
+            // zune-jpeg's power-of-two upsampler support (ADR-0045 Phase 1).
+            // Report it distinctly as unsupported sampling rather than malformed.
+            return Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: h_u8,
+                vertical: v_u8,
+            });
+        }
+        if first_sampling.is_none() {
+            first_sampling = Some((h_samp, v_samp));
         }
         max_h = max_h.max(h_samp);
         max_v = max_v.max(v_samp);
     }
+    if mode == MjpgComponentMode::Luma1Or3 && components == 3 {
+        // Allow only verified 3-component YCbCr sampling ratios for luma output:
+        // 4:4:4 (1x1), 4:2:2 (2x1), 4:2:0 (2x2), and 4:1:1 (4x1). Rejects 1x2
+        // (SampleRatios::V), where zune-jpeg 0.5.17 miscomputes mcu_height under
+        // ColorSpace::Luma output, and rejects any frame whose Y component is
+        // subsampled relative to the MCU (since Luma output skips upsampling).
+        if !matches!((max_h, max_v), (1, 1) | (2, 1) | (2, 2) | (4, 1)) {
+            return Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: u8::try_from(max_h).unwrap_or(0),
+                vertical: u8::try_from(max_v).unwrap_or(0),
+            });
+        }
+        if let Some((y_h, y_v)) = first_sampling {
+            if y_h != max_h || y_v != max_v {
+                return Err(MjpgDecodeError::UnsupportedSampling {
+                    horizontal: u8::try_from(y_h).unwrap_or(0),
+                    vertical: u8::try_from(y_v).unwrap_or(0),
+                });
+            }
+        }
+    }
     let mcu_cols = width.div_ceil(max_h * 8);
     let mcu_rows = height.div_ceil(max_v * 8);
-    mcu_cols
+    let total_mcus = mcu_cols
         .checked_mul(mcu_rows)
         .filter(|&mcus| mcus > 0)
-        .ok_or(MjpgDecodeError::MalformedHeader("MCU count overflow"))
+        .ok_or(MjpgDecodeError::MalformedHeader("MCU count overflow"))?;
+    Ok((total_mcus, components))
 }
 
 struct ScanBounds {
@@ -557,25 +635,11 @@ fn locate_scan_end(
     })
 }
 
-/// Decode one V4L2 Motion-JPEG (`MJPG`) payload into tightly packed interleaved
-/// RGB8 bytes (`expected_width * expected_height * 3`).
-///
-/// Enforces ADR-0045 bounds: pure-Rust safe decoding (`set_use_unsafe(false)`),
-/// strict truncated-frame rejection (`set_strict_mode(true)`), single-scan
-/// baseline DCT (`SOF0`/`SOF1`), automatic Annex K `DHT` injection for DHT-less
-/// UVC cameras, 3-component `YCbCr`/`RGB` validation, and exact dimension
-/// matching against the negotiated V4L2 geometry.
-///
-/// # Errors
-///
-/// Returns [`MjpgDecodeError`] if the negotiated geometry exceeds bounds, the
-/// payload is truncated, oversized, malformed, progressive, non-3-component,
-/// disagrees with `(expected_width, expected_height)`, or fails strict JPEG
-/// decoding. Never returns silently zero-filled or grey-filled partial frames.
-pub fn mjpg_to_rgb(
+fn decode_mjpg(
     mjpg: &[u8],
     expected_width: u32,
     expected_height: u32,
+    mode: MjpgComponentMode,
 ) -> Result<Vec<u8>, MjpgDecodeError> {
     if !geometry_is_bounded(expected_width, expected_height) {
         return Err(MjpgDecodeError::InvalidGeometry {
@@ -583,7 +647,7 @@ pub fn mjpg_to_rgb(
             height: expected_height,
         });
     }
-    let prepared = prepare_mjpg_frame(mjpg)?;
+    let prepared = prepare_mjpg_frame(mjpg, mode)?;
 
     let width_usize =
         usize::try_from(expected_width).map_err(|_| MjpgDecodeError::InvalidGeometry {
@@ -595,9 +659,13 @@ pub fn mjpg_to_rgb(
             width: expected_width,
             height: expected_height,
         })?;
+    let (channels, out_colorspace) = match mode {
+        MjpgComponentMode::Rgb3 => (3usize, ColorSpace::RGB),
+        MjpgComponentMode::Luma1Or3 => (1usize, ColorSpace::Luma),
+    };
     let expected_len = width_usize
         .checked_mul(height_usize)
-        .and_then(|pixels| pixels.checked_mul(3))
+        .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or(MjpgDecodeError::InvalidGeometry {
             width: expected_width,
             height: expected_height,
@@ -609,7 +677,7 @@ pub fn mjpg_to_rgb(
         .set_max_width(width_usize)
         .set_max_height(height_usize)
         .jpeg_set_max_scans(1)
-        .jpeg_set_out_colorspace(ColorSpace::RGB);
+        .jpeg_set_out_colorspace(out_colorspace);
 
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(prepared.as_ref()), options);
     decoder
@@ -626,7 +694,16 @@ pub fn mjpg_to_rgb(
         });
     }
     let input_cs = decoder.input_colorspace();
-    if info.components != 3 || !matches!(input_cs, Some(ColorSpace::YCbCr | ColorSpace::RGB)) {
+    let supported_input = match mode {
+        MjpgComponentMode::Rgb3 => {
+            info.components == 3 && matches!(input_cs, Some(ColorSpace::YCbCr | ColorSpace::RGB))
+        }
+        MjpgComponentMode::Luma1Or3 => matches!(
+            (info.components, input_cs),
+            (1, Some(ColorSpace::Luma)) | (3, Some(ColorSpace::YCbCr))
+        ),
+    };
+    if !supported_input {
         return Err(MjpgDecodeError::UnsupportedColorSpace {
             components: info.components,
             colorspace: input_cs.map(colorspace_name),
@@ -649,6 +726,65 @@ pub fn mjpg_to_rgb(
         .decode_into(&mut out)
         .map_err(|err| MjpgDecodeError::DecodeFailed(err.to_string()))?;
     Ok(out)
+}
+
+/// Decode one V4L2 Motion-JPEG (`MJPG`) payload into tightly packed interleaved
+/// RGB8 bytes (`expected_width * expected_height * 3`).
+///
+/// Enforces ADR-0045 bounds: pure-Rust safe decoding (`set_use_unsafe(false)`),
+/// strict truncated-frame rejection (`set_strict_mode(true)`), single-scan
+/// baseline DCT (`SOF0`/`SOF1`), automatic Annex K `DHT` injection for DHT-less
+/// UVC cameras, 3-component `YCbCr`/`RGB` validation, and exact dimension
+/// matching against the negotiated V4L2 geometry.
+///
+/// # Errors
+///
+/// Returns [`MjpgDecodeError`] if the negotiated geometry exceeds bounds, the
+/// payload is truncated, oversized, malformed, progressive, non-3-component,
+/// disagrees with `(expected_width, expected_height)`, or fails strict JPEG
+/// decoding. Never returns silently zero-filled or grey-filled partial frames.
+pub fn mjpg_to_rgb(
+    mjpg: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<Vec<u8>, MjpgDecodeError> {
+    decode_mjpg(
+        mjpg,
+        expected_width,
+        expected_height,
+        MjpgComponentMode::Rgb3,
+    )
+}
+
+/// Decode one V4L2 Motion-JPEG (`MJPG`) IR payload into tightly packed 8-bit
+/// luma bytes (`expected_width * expected_height`).
+///
+/// Enforces ADR-0045 bounds: pure-Rust safe decoding (`set_use_unsafe(false)`),
+/// strict truncated-frame rejection (`set_strict_mode(true)`), single-scan
+/// baseline DCT (`SOF0`/`SOF1`), automatic Annex K `DHT` injection for DHT-less
+/// UVC cameras, 1-component `1x1` grayscale (`ColorSpace::Luma`) or 3-component
+/// `YCbCr` (`4:4:4`, `4:2:2`, `4:2:0`, `4:1:1`) validation, and exact dimension
+/// matching against the negotiated V4L2 geometry. Explicitly rejects `1x2`
+/// vertical subsampling, non-1x1 monochrome sampling, and 3-component `RGB`.
+///
+/// # Errors
+///
+/// Returns [`MjpgDecodeError`] if the negotiated geometry exceeds bounds, the
+/// payload is truncated, oversized, malformed, progressive, uses an unsupported
+/// sampling ratio or colorspace, disagrees with `(expected_width,
+/// expected_height)`, or fails strict JPEG decoding. Never returns silently
+/// zero-filled or grey-filled partial frames.
+pub fn mjpg_to_luma(
+    mjpg: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<Vec<u8>, MjpgDecodeError> {
+    decode_mjpg(
+        mjpg,
+        expected_width,
+        expected_height,
+        MjpgComponentMode::Luma1Or3,
+    )
 }
 
 #[cfg(test)]
@@ -1168,5 +1304,598 @@ mod tests {
         let second = mjpg_to_rgb(&seed[2..], w, h).expect("prefixed 16x16 seed is deterministic");
         assert_eq!(first, second);
         assert_eq!(first.len(), (w as usize) * (h as usize) * 3);
+    }
+
+    struct LumaTestSpec {
+        width: u16,
+        height: u16,
+        components: u8,
+        h_y: u8,
+        v_y: u8,
+        y_bias: i8,
+        bias_chroma: bool,
+        include_dht: bool,
+        include_avi1: bool,
+        include_eoi: bool,
+        dri: u16,
+        rgb_app14: bool,
+        rgb_comp_ids: bool,
+    }
+
+    impl LumaTestSpec {
+        fn mono(width: u16, height: u16) -> Self {
+            Self {
+                width,
+                height,
+                components: 1,
+                h_y: 1,
+                v_y: 1,
+                y_bias: 0,
+                bias_chroma: false,
+                include_dht: true,
+                include_avi1: false,
+                include_eoi: true,
+                dri: 0,
+                rgb_app14: false,
+                rgb_comp_ids: false,
+            }
+        }
+
+        fn ycbcr(width: u16, height: u16, h_y: u8, v_y: u8) -> Self {
+            Self {
+                components: 3,
+                h_y,
+                v_y,
+                ..Self::mono(width, height)
+            }
+        }
+
+        fn build(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0xFF, 0xD8]);
+            if self.include_avi1 {
+                out.extend_from_slice(&[
+                    0xFF, 0xE0, 0x00, 0x10, b'A', b'V', b'I', b'1', 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00,
+                ]);
+            }
+            if self.rgb_app14 {
+                // Adobe APP14 marker with transform = 0 (RGB for 3 components).
+                out.extend_from_slice(&[
+                    0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ]);
+            }
+            // DQT: table 0 with all 1s.
+            out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+            out.extend_from_slice(&[1u8; 64]);
+
+            let comp_ids: [u8; 3] = if self.rgb_comp_ids {
+                [b'R', b'G', b'B']
+            } else {
+                [1, 2, 3]
+            };
+
+            // SOF0
+            let sof_len = 8u16 + 3 * u16::from(self.components);
+            out.extend_from_slice(&[0xFF, 0xC0]);
+            out.extend_from_slice(&sof_len.to_be_bytes());
+            out.push(8);
+            out.extend_from_slice(&self.height.to_be_bytes());
+            out.extend_from_slice(&self.width.to_be_bytes());
+            out.push(self.components);
+            for (c, &comp_id) in comp_ids
+                .iter()
+                .enumerate()
+                .take(usize::from(self.components))
+            {
+                let samp = if c == 0 {
+                    (self.h_y << 4) | self.v_y
+                } else {
+                    0x11
+                };
+                out.extend_from_slice(&[comp_id, samp, 0x00]);
+            }
+
+            if self.include_dht {
+                out.extend_from_slice(&ANNEX_K_DHT_SEGMENT);
+            }
+            if self.dri > 0 {
+                out.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04]);
+                out.extend_from_slice(&self.dri.to_be_bytes());
+            }
+
+            // SOS
+            let sos_len = 6u16 + 2 * u16::from(self.components);
+            out.extend_from_slice(&[0xFF, 0xDA]);
+            out.extend_from_slice(&sos_len.to_be_bytes());
+            out.push(self.components);
+            for (c, &comp_id) in comp_ids
+                .iter()
+                .enumerate()
+                .take(usize::from(self.components))
+            {
+                let td_ta = if c == 0 { 0x00 } else { 0x11 };
+                out.extend_from_slice(&[comp_id, td_ta]);
+            }
+            out.extend_from_slice(&[0x00, 0x3F, 0x00]);
+
+            let mcus_x = usize::from(self.width).div_ceil(usize::from(self.h_y) * 8);
+            let mcus_y = usize::from(self.height).div_ceil(usize::from(self.v_y) * 8);
+            let mcu_count = mcus_x * mcus_y;
+            let y_blocks_per_mcu = usize::from(self.h_y) * usize::from(self.v_y);
+            let mut rst_idx = 0usize;
+            let mut y_pred_reset = true;
+            let mut c_pred_reset = true;
+            let mut bits = BitWriter::new(&mut out);
+
+            for mcu in 0..mcu_count {
+                for _ in 0..y_blocks_per_mcu {
+                    if y_pred_reset && self.y_bias > 0 {
+                        // Table K.3 category 10 (`11111110`, 8 bits) + +512 (`10_0000_0000`, 10 bits).
+                        bits.push(0b1111_1110, 8);
+                        bits.push(0b10_0000_0000, 10);
+                    } else if y_pred_reset && self.y_bias < 0 {
+                        // Table K.3 category 10 (`11111110`, 8 bits) + -512 (`01_1111_1111`, 10 bits).
+                        bits.push(0b1111_1110, 8);
+                        bits.push(0b01_1111_1111, 10);
+                    } else {
+                        bits.push(0b00, 2);
+                    }
+                    y_pred_reset = false;
+                    bits.push(0b1010, 4);
+                }
+                for _ in 1..self.components {
+                    if c_pred_reset && self.bias_chroma {
+                        // Table K.4 category 10 (`1111111110`, 10 bits) + +512 (`10_0000_0000`, 10 bits).
+                        bits.push(0b11_1111_1110, 10);
+                        bits.push(0b10_0000_0000, 10);
+                    } else {
+                        bits.push(0b00, 2);
+                    }
+                    bits.push(0b00, 2);
+                }
+                c_pred_reset = false;
+                if self.dri > 0 && (mcu + 1) % usize::from(self.dri) == 0 && mcu + 1 < mcu_count {
+                    bits.flush_ones();
+                    let code = 0xD0 + u8::try_from(rst_idx % 8).unwrap();
+                    out.extend_from_slice(&[0xFF, code]);
+                    rst_idx += 1;
+                    y_pred_reset = true;
+                    c_pred_reset = true;
+                    bits = BitWriter::new(&mut out);
+                }
+            }
+            bits.flush_ones();
+
+            if self.include_eoi {
+                out.extend_from_slice(&[0xFF, 0xD9]);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn luma_1comp_mono_with_dht_dhtless_missing_eoi_and_zero_padded_decode_identically() {
+        let with_dht = LumaTestSpec {
+            y_bias: 1,
+            ..LumaTestSpec::mono(8, 8)
+        }
+        .build();
+        let dhtless_bare = LumaTestSpec {
+            y_bias: 1,
+            include_dht: false,
+            ..LumaTestSpec::mono(8, 8)
+        }
+        .build();
+        let dhtless_avi1 = LumaTestSpec {
+            y_bias: 1,
+            include_dht: false,
+            include_avi1: true,
+            ..LumaTestSpec::mono(8, 8)
+        }
+        .build();
+        let missing_eoi = LumaTestSpec {
+            y_bias: 1,
+            include_dht: false,
+            include_eoi: false,
+            ..LumaTestSpec::mono(8, 8)
+        }
+        .build();
+        let mut zero_padded = with_dht.clone();
+        zero_padded.extend_from_slice(&[0u8; 64]);
+
+        let expected = mjpg_to_luma(&with_dht, 8, 8).expect("1-comp baseline grayscale decodes");
+        assert_eq!(expected.len(), 8 * 8);
+        for &px in &expected {
+            assert!(
+                (190..=194).contains(&px),
+                "expected +512 DC luma near 192, got {px}"
+            );
+        }
+        assert_eq!(
+            mjpg_to_luma(&dhtless_bare, 8, 8).expect("bare DHT-less 1-comp mono decodes"),
+            expected
+        );
+        assert_eq!(
+            mjpg_to_luma(&dhtless_avi1, 8, 8).expect("AVI1 DHT-less 1-comp mono decodes"),
+            expected
+        );
+        assert_eq!(
+            mjpg_to_luma(&missing_eoi, 8, 8).expect("1-comp mono without EOI decodes"),
+            expected
+        );
+        assert_eq!(
+            mjpg_to_luma(&zero_padded, 8, 8)
+                .expect("1-comp mono with trailing zero padding decodes"),
+            expected
+        );
+
+        // mjpg_to_rgb continues rejecting 1-component grayscale frames unchanged.
+        assert_eq!(
+            mjpg_to_rgb(&with_dht, 8, 8),
+            Err(MjpgDecodeError::UnsupportedColorSpace {
+                components: 1,
+                colorspace: None,
+            })
+        );
+    }
+
+    #[test]
+    fn luma_1comp_mono_dri_restart_intervals_decode_and_fail_closed() {
+        let full = LumaTestSpec {
+            y_bias: -1,
+            dri: 4,
+            ..LumaTestSpec::mono(32, 72)
+        }
+        .build();
+        let expected = mjpg_to_luma(&full, 32, 72).expect("1-comp DRI frame decodes");
+        assert_eq!(expected.len(), 32 * 72);
+        for &px in &expected {
+            assert!(
+                (62..=66).contains(&px),
+                "expected -512 DC luma near 64 across all RST rows, got {px}"
+            );
+        }
+
+        let no_eoi = LumaTestSpec {
+            y_bias: -1,
+            dri: 4,
+            include_dht: false,
+            include_eoi: false,
+            ..LumaTestSpec::mono(32, 72)
+        }
+        .build();
+        assert_eq!(
+            mjpg_to_luma(&no_eoi, 32, 72).expect("1-comp DRI without DHT/EOI decodes"),
+            expected
+        );
+
+        let mut with_tail = full.clone();
+        with_tail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            mjpg_to_luma(&with_tail, 32, 72).expect("1-comp DRI with post-EOI USB tail decodes"),
+            expected
+        );
+
+        // Truncated before final RST + premature EOI -> refused.
+        let last_rst = full
+            .windows(2)
+            .rposition(|w| w[0] == 0xFF && (0xD0..=0xD7).contains(&w[1]))
+            .expect("has RST");
+        let mut cut_at_rst = full[..last_rst].to_vec();
+        cut_at_rst.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(matches!(
+            mjpg_to_luma(&cut_at_rst, 32, 72),
+            Err(MjpgDecodeError::MalformedHeader(
+                "incomplete restart intervals before EOI"
+            ))
+        ));
+
+        // Truncated mid-scan inside final row -> DecodeFailed.
+        let mut cut_last_row = full[..last_rst + 3].to_vec();
+        cut_last_row.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(matches!(
+            mjpg_to_luma(&cut_last_row, 32, 72),
+            Err(MjpgDecodeError::DecodeFailed(_))
+        ));
+    }
+
+    #[test]
+    fn luma_3comp_ycbcr_verified_sampling_ratios_extract_y_channel() {
+        for (label, width, height, h_y, v_y, include_dht) in [
+            ("4:4:4 (1x1)", 16u16, 16u16, 1u8, 1u8, true),
+            ("4:2:2 (2x1)", 16, 16, 2, 1, false),
+            ("4:2:0 (2x2)", 16, 16, 2, 2, false),
+            ("4:1:1 (4x1)", 32, 8, 4, 1, true),
+        ] {
+            // Bias both Cb and Cr heavily while setting Y = +512 (~192); luma
+            // extraction must return the Y plane unaffected by chroma.
+            let frame = LumaTestSpec {
+                y_bias: 1,
+                bias_chroma: true,
+                include_dht,
+                ..LumaTestSpec::ycbcr(width, height, h_y, v_y)
+            }
+            .build();
+            let luma = mjpg_to_luma(&frame, u32::from(width), u32::from(height))
+                .unwrap_or_else(|err| panic!("{label} must decode: {err}"));
+            assert_eq!(
+                luma.len(),
+                usize::from(width) * usize::from(height),
+                "{label}"
+            );
+            for &px in &luma {
+                assert!(
+                    (190..=194).contains(&px),
+                    "{label}: expected Y plane near 192 unaffected by chroma, got {px}"
+                );
+            }
+
+            // Neutral Y (0 => ~128) with heavy chroma bias still yields ~128 luma.
+            let neutral = LumaTestSpec {
+                y_bias: 0,
+                bias_chroma: true,
+                include_dht,
+                ..LumaTestSpec::ycbcr(width, height, h_y, v_y)
+            }
+            .build();
+            let luma_neutral = mjpg_to_luma(&neutral, u32::from(width), u32::from(height))
+                .unwrap_or_else(|err| panic!("{label} neutral must decode: {err}"));
+            for &px in &luma_neutral {
+                assert!(
+                    (126..=130).contains(&px),
+                    "{label}: expected neutral Y near 128, got {px}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn luma_rejects_unsupported_sampling_rgb_colorspace_and_malformed_inputs() {
+        // 1x2 (SampleRatios::V) 3-component YCbCr is explicitly rejected.
+        let sample_v = LumaTestSpec::ycbcr(8, 16, 1, 2).build();
+        assert_eq!(
+            mjpg_to_luma(&sample_v, 8, 16),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 1,
+                vertical: 2,
+            })
+        );
+
+        // Other unverified 3-component ratios (4x2 and subsampled Y) fail closed.
+        let sample_4x2 = LumaTestSpec::ycbcr(32, 16, 4, 2).build();
+        assert_eq!(
+            mjpg_to_luma(&sample_4x2, 32, 16),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 4,
+                vertical: 2,
+            })
+        );
+
+        let mut subsampled_y = LumaTestSpec::ycbcr(16, 8, 1, 1).build();
+        let sof = subsampled_y
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        // Set component 2 (Cb) to 2x1 while component 1 (Y) stays 1x1.
+        assert_eq!(subsampled_y[sof + 14], 0x11);
+        subsampled_y[sof + 14] = 0x21;
+        assert_eq!(
+            mjpg_to_luma(&subsampled_y, 16, 8),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 1,
+            })
+        );
+
+        // Non-1x1 chroma sampling: asymmetric (2,1),(2,1),(1,1), asymmetric
+        // (2,1),(1,1),(2,1), and symmetric (2,2),(2,2),(2,2) must be rejected.
+        let mut asym_cb = LumaTestSpec::ycbcr(16, 8, 2, 1).build();
+        let sof = asym_cb
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(asym_cb[sof + 14], 0x11);
+        asym_cb[sof + 14] = 0x21; // (2,1),(2,1),(1,1)
+        assert_eq!(
+            mjpg_to_luma(&asym_cb, 16, 8),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 1,
+            })
+        );
+
+        let mut asym_cr = LumaTestSpec::ycbcr(16, 8, 2, 1).build();
+        let sof = asym_cr
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(asym_cr[sof + 17], 0x11);
+        asym_cr[sof + 17] = 0x21; // (2,1),(1,1),(2,1)
+        assert_eq!(
+            mjpg_to_luma(&asym_cr, 16, 8),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 1,
+            })
+        );
+
+        let mut sym_2x2 = LumaTestSpec::ycbcr(16, 16, 2, 2).build();
+        let sof = sym_2x2
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(sym_2x2[sof + 14], 0x11);
+        assert_eq!(sym_2x2[sof + 17], 0x11);
+        sym_2x2[sof + 14] = 0x22;
+        sym_2x2[sof + 17] = 0x22; // (2,2),(2,2),(2,2)
+        assert_eq!(
+            mjpg_to_luma(&sym_2x2, 16, 16),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 2,
+            })
+        );
+
+        // 1-component mono with H>1 or V>1 is explicitly rejected.
+        for (h_y, v_y) in [(2u8, 1u8), (1, 2), (2, 2)] {
+            let mono_non_1x1 = LumaTestSpec {
+                h_y,
+                v_y,
+                ..LumaTestSpec::mono(16, 16)
+            }
+            .build();
+            assert_eq!(
+                mjpg_to_luma(&mono_non_1x1, 16, 16),
+                Err(MjpgDecodeError::UnsupportedSampling {
+                    horizontal: h_y,
+                    vertical: v_y,
+                }),
+                "1-comp mono {h_y}x{v_y} must be rejected"
+            );
+        }
+
+        // 3-component RGB (via Adobe APP14 transform=0 or R/G/B component IDs) is rejected.
+        let rgb_app14 = LumaTestSpec {
+            rgb_app14: true,
+            ..LumaTestSpec::ycbcr(8, 8, 1, 1)
+        }
+        .build();
+        assert_eq!(
+            mjpg_to_luma(&rgb_app14, 8, 8),
+            Err(MjpgDecodeError::UnsupportedColorSpace {
+                components: 3,
+                colorspace: Some("RGB"),
+            })
+        );
+        let rgb_ids = LumaTestSpec {
+            rgb_comp_ids: true,
+            ..LumaTestSpec::ycbcr(8, 8, 1, 1)
+        }
+        .build();
+        assert_eq!(
+            mjpg_to_luma(&rgb_ids, 8, 8),
+            Err(MjpgDecodeError::UnsupportedColorSpace {
+                components: 3,
+                colorspace: Some("RGB"),
+            })
+        );
+
+        // 1-component SOS header with mismatched Ns / Ls reports accurate message.
+        let mut bad_mono_sos = LumaTestSpec::mono(8, 8).build();
+        let sos = bad_mono_sos
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("has SOS");
+        bad_mono_sos[sos + 4] = 2; // Ns = 2 on a 1-component SOF
+        assert_eq!(
+            mjpg_to_luma(&bad_mono_sos, 8, 8),
+            Err(MjpgDecodeError::MalformedHeader(
+                "SOS must carry the 1 grayscale component"
+            ))
+        );
+
+        // Progressive SOF2, 4-component CMYK, dimension mismatch, and framing bounds fail closed.
+        let prog = build_uniform_8x8_jpeg(8, 8, true, false, true, 0xC2, 1);
+        assert_eq!(
+            mjpg_to_luma(&prog, 8, 8),
+            Err(MjpgDecodeError::UnsupportedSof(0xC2))
+        );
+        let cmyk = build_uniform_8x8_jpeg(8, 8, true, false, true, 0xC0, 4);
+        assert_eq!(
+            mjpg_to_luma(&cmyk, 8, 8),
+            Err(MjpgDecodeError::UnsupportedColorSpace {
+                components: 4,
+                colorspace: None,
+            })
+        );
+        let valid_mono = LumaTestSpec::mono(8, 8).build();
+        assert_eq!(
+            mjpg_to_luma(&valid_mono, 16, 16),
+            Err(MjpgDecodeError::DimensionMismatch {
+                expected: (16, 16),
+                actual: (8, 8),
+            })
+        );
+        assert!(matches!(
+            mjpg_to_luma(&[], 8, 8),
+            Err(MjpgDecodeError::PayloadTooShort { .. })
+        ));
+        assert_eq!(
+            mjpg_to_luma(&[0x00, 0x00, 0x00, 0x00], 8, 8),
+            Err(MjpgDecodeError::MissingSoi)
+        );
+        assert!(matches!(
+            mjpg_to_luma(&valid_mono, 0, 8),
+            Err(MjpgDecodeError::InvalidGeometry { .. })
+        ));
+        assert!(matches!(
+            mjpg_to_luma(&valid_mono, 4096, 4096),
+            Err(MjpgDecodeError::InvalidGeometry { .. })
+        ));
+    }
+
+    #[test]
+    fn luma_fuzz_seeds_and_non_multiple_of_8_geometries_decode_deterministically() {
+        let mono_8x8 = include_bytes!("../../../fuzz/seeds/mjpg_decode/mono-1x1-8x8.mjpg");
+        let first = mjpg_to_luma(mono_8x8, 8, 8).expect("mono 8x8 seed decodes");
+        assert_eq!(first, mjpg_to_luma(mono_8x8, 8, 8).unwrap());
+        assert_eq!(first.len(), 8 * 8);
+
+        for (label, seed, want_w, want_h) in [
+            (
+                "prefixed-mono-16x16.bin",
+                &include_bytes!("../../../fuzz/seeds/mjpg_decode/prefixed-mono-16x16.bin")[..],
+                16u32,
+                16u32,
+            ),
+            (
+                "ycbcr-422-16x8.bin",
+                &include_bytes!("../../../fuzz/seeds/mjpg_decode/ycbcr-422-16x8.bin")[..],
+                16,
+                8,
+            ),
+            (
+                "ycbcr-420-16x16.bin",
+                &include_bytes!("../../../fuzz/seeds/mjpg_decode/ycbcr-420-16x16.bin")[..],
+                16,
+                16,
+            ),
+        ] {
+            let w = u32::from(seed[0]) % 65;
+            let h = u32::from(seed[1]) % 65;
+            assert_eq!((w, h), (want_w, want_h), "{label}");
+            let out = mjpg_to_luma(&seed[2..], w, h)
+                .unwrap_or_else(|err| panic!("{label} must decode: {err}"));
+            assert_eq!(out, mjpg_to_luma(&seed[2..], w, h).unwrap(), "{label}");
+            assert_eq!(out.len(), (w as usize) * (h as usize), "{label}");
+        }
+
+        // Non-multiple-of-8 dimensions (matching real Windows Hello IR sizes such as 340x340).
+        for (label, spec) in [
+            ("mono 13x11", LumaTestSpec::mono(13, 11)),
+            ("4:2:2 20x12", LumaTestSpec::ycbcr(20, 12, 2, 1)),
+            ("4:2:0 20x12", LumaTestSpec::ycbcr(20, 12, 2, 2)),
+            ("4:1:1 36x12", LumaTestSpec::ycbcr(36, 12, 4, 1)),
+        ] {
+            let frame = spec.build();
+            let out = mjpg_to_luma(&frame, u32::from(spec.width), u32::from(spec.height))
+                .unwrap_or_else(|err| panic!("{label} must decode: {err}"));
+            assert_eq!(
+                out.len(),
+                usize::from(spec.width) * usize::from(spec.height),
+                "{label}"
+            );
+        }
+
+        // Extended sequential DCT (SOF1) is accepted for 1-component mono too.
+        let sof1_mono = build_uniform_8x8_jpeg(8, 8, true, false, true, 0xC1, 1);
+        assert_eq!(
+            mjpg_to_luma(&sof1_mono, 8, 8)
+                .expect("SOF1 1-component grayscale decodes")
+                .len(),
+            8 * 8
+        );
     }
 }

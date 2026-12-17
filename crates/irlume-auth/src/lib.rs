@@ -581,6 +581,9 @@ struct CapturedScan {
     /// Normalized 5-point `(ir_norm, rgb_norm)` landmark pairs retained in
     /// memory during enrollment to fit `IrToRgbRegistration` on commit.
     paired_landmarks: Option<PairedNormLandmarks>,
+    /// Verified camera binding captured while the capture operation lease held,
+    /// so commit/publication refuses if another camera replaces the path later.
+    capture_binding: Option<irlume_core::storage::CameraBinding>,
 }
 
 fn normalized_paired_landmarks(
@@ -719,14 +722,12 @@ fn ambient_subtract_enabled() -> bool {
 fn should_attempt_motion_compensated_ambient_subtract(
     enabled: bool,
     raw_lit: &[u8],
+    ambient: &[u8],
     stats: &irlume_camera::IrCaptureStats,
 ) -> bool {
     if !enabled || !stats.ambient_observed {
         return false;
     }
-    let Some(ambient) = stats.ambient_partner_frame.as_deref() else {
-        return false;
-    };
     let amb_mean = irlume_camera::ir_probe::mean(ambient);
     let lit_mean = irlume_camera::ir_probe::mean(raw_lit);
     amb_mean >= irlume_camera::ir_probe::LOW_AMBIENT_SKIP
@@ -745,13 +746,31 @@ fn maybe_apply_motion_compensated_ambient_subtract(
     let Some(lit_face) = ir_top else {
         return Ok(false);
     };
-    let raw_lit = ir_stats.saturation_frame.as_deref().unwrap_or(ir_data);
-    if !should_attempt_motion_compensated_ambient_subtract(enabled, raw_lit, ir_stats) {
-        return Ok(false);
-    }
-    let Some(ambient) = ir_stats.ambient_partner_frame.as_deref() else {
+    let Some(plane_len) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .filter(|&n| n > 0)
+    else {
         return Ok(false);
     };
+    let Some(raw_lit) = ir_stats
+        .saturation_frame
+        .as_deref()
+        .unwrap_or(ir_data)
+        .get(..plane_len)
+    else {
+        return Ok(false);
+    };
+    let Some(ambient) = ir_stats
+        .ambient_partner_frame
+        .as_deref()
+        .and_then(|buf| buf.get(..plane_len))
+    else {
+        return Ok(false);
+    };
+    if !should_attempt_motion_compensated_ambient_subtract(enabled, raw_lit, ambient, ir_stats) {
+        return Ok(false);
+    }
     let amb_rgb = irlume_camera::grey_to_rgb(ambient);
     let amb_view = align::RgbView {
         data: &amb_rgb,
@@ -9989,7 +10008,11 @@ impl Engine {
             // decides whether the frame is kept, so a turned/tilted (but live)
             // face can't be saved as a bad template even if the user moved during
             // the countdown. Same bounds (and neutral) the enrollment guide uses.
-            if let Some(scan) = self.enrollment_scan(a, policy.use_ir, pitch_neutral)? {
+            if let Some(mut scan) = self.enrollment_scan(a, policy.use_ir, pitch_neutral)? {
+                let binding = self
+                    .capture_binding_under_operation(operation)
+                    .map_err(CapturePathError::Other)?;
+                scan.capture_binding = Some(binding);
                 out.push(scan);
                 attempts.admitted();
                 // Progress resets the inactivity clock: a capture that keeps
@@ -10044,6 +10067,7 @@ impl Engine {
                         && (0.0..=255.0).contains(&a.rgb_frame_mean))
                     .then_some(a.rgb_frame_mean),
                     paired_landmarks: a.paired_landmarks,
+                    capture_binding: None,
                 }));
             }
         }
@@ -10481,6 +10505,7 @@ impl Engine {
         let single_pass =
             enr.profiles.is_empty() && matches!(&capture, EnrollmentCapture::Ordinary { .. });
         let mut completed = 0;
+        let mut captured_binding: Option<irlume_core::storage::CameraBinding> = None;
         let (enr, outcome) = self.capture_enrollment_observed(
             enr,
             profile_name,
@@ -10506,6 +10531,20 @@ impl Engine {
                     diagnostics,
                     &progress,
                 )?;
+                for scan in &scans {
+                    if let Some(binding) = &scan.capture_binding {
+                        if let Some(prev) = &captured_binding {
+                            if prev != binding {
+                                return Err(irlume_common::Error::Hardware(
+                                    "camera changed during enrollment; nothing was saved, please retry"
+                                        .into(),
+                                ));
+                            }
+                        } else {
+                            captured_binding = Some(binding.clone());
+                        }
+                    }
+                }
                 completed += scans.len();
                 Ok(scans)
             },
@@ -10523,6 +10562,14 @@ impl Engine {
             self.with_prepared_camera_publication(|| {
                 observer.check()?;
                 self.validate_profile_publication()?;
+                if let Some(bound) = &captured_binding {
+                    if &self.current_binding() != bound {
+                        return Err(irlume_common::Error::Hardware(
+                            "camera changed before enrollment could be saved; nothing was saved, please retry"
+                                .into(),
+                        ));
+                    }
+                }
                 irlume_common::write_atomic_reporting(path, bytes, 0o600)
                     .map_err(|error| irlume_common::Error::Io(error.to_string()))
             })
@@ -10688,7 +10735,7 @@ impl Engine {
                 )));
             }
             let added = captured.len().min(room);
-            let live_binding = self.current_binding();
+            let live_binding = self.resolve_commit_binding(&captured)?;
             // Merging into an existing profile updates registration only when
             // the live pair matches the enrollment's complete camera binding
             // (or backfills an unbound legacy enrollment), preserving any
@@ -10756,7 +10803,7 @@ impl Engine {
         }
         let name = profile_name.unwrap_or_else(|| enr.next_profile_name());
         let fresh_enrollment = enr.profiles.is_empty();
-        let live_binding = self.current_binding();
+        let live_binding = self.resolve_commit_binding(&captured)?;
         // Fit IR-to-RGB registration from this capture's paired landmarks when
         // the live pair matches this enrollment's complete camera binding (or
         // binds an unbound enrollment); clear an existing registration ONLY on
@@ -10837,6 +10884,63 @@ impl Engine {
             rgb: irlume_camera::device_identity(&self.rgb_dev),
             ir: irlume_camera::device_identity(&self.ir_dev),
         }
+    }
+
+    /// Snapshot the camera binding while an active capture operation lease
+    /// holds, validating lease continuity before and after reading identities
+    /// so a device replacement during the read fails closed.
+    fn capture_binding_under_operation(
+        &self,
+        operation: &irlume_camera::lease::CameraOperationSession,
+    ) -> irlume_common::Result<irlume_core::storage::CameraBinding> {
+        operation.lease().validate().map_err(lease_unavailable)?;
+        let binding = self.current_binding();
+        operation.lease().validate().map_err(lease_unavailable)?;
+        Ok(binding)
+    }
+
+    /// Verify that all captured scans share consistent camera provenance and
+    /// still match the live binding before mutating or publishing enrollment
+    /// state. Prevents associating landmarks captured on camera A with a camera
+    /// B that replaced the same device paths after capture returned.
+    fn resolve_commit_binding(
+        &self,
+        scans: &[CapturedScan],
+    ) -> irlume_common::Result<irlume_core::storage::CameraBinding> {
+        let live_binding = self.current_binding();
+        let mut observed: Option<&irlume_core::storage::CameraBinding> = None;
+        for scan in scans {
+            if let Some(captured) = &scan.capture_binding {
+                if let Some(prev) = observed {
+                    if prev != captured {
+                        return Err(irlume_common::Error::Hardware(
+                            "camera changed during enrollment; nothing was saved, please retry"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    observed = Some(captured);
+                }
+            }
+        }
+        if let Some(captured) = observed {
+            if scans
+                .iter()
+                .any(|s| s.paired_landmarks.is_some() && s.capture_binding.is_none())
+            {
+                return Err(irlume_common::Error::Hardware(
+                    "camera provenance missing for paired enrollment scan; nothing was saved, please retry"
+                        .into(),
+                ));
+            }
+            if captured != &live_binding {
+                return Err(irlume_common::Error::Hardware(
+                    "camera changed before enrollment could be saved; nothing was saved, please retry"
+                        .into(),
+                ));
+            }
+        }
+        Ok(live_binding)
     }
 
     #[cfg(test)]
@@ -11212,7 +11316,8 @@ impl Engine {
                  Scans of different faces can't be mixed in one profile."
             )));
         }
-        let (added, ambient_lit) = self.apply_added_scans(&mut enr, idx, captured);
+        let captured_binding = captured.first().and_then(|s| s.capture_binding.clone());
+        let (added, ambient_lit) = self.apply_added_scans(&mut enr, idx, captured)?;
         let total = enr.profiles[idx].scans_in(&self.embed_space);
         let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
         let coverage = enr.profiles[idx].coverage_in(&self.embed_space);
@@ -11221,6 +11326,14 @@ impl Engine {
             return Err(irlume_common::Error::Preempted(
                 "enrollment stopped before publication".into(),
             ));
+        }
+        if let Some(bound) = &captured_binding {
+            if &self.current_binding() != bound {
+                return Err(irlume_common::Error::Hardware(
+                    "camera changed before enrollment could be saved; nothing was saved, please retry"
+                        .into(),
+                ));
+            }
         }
         self.save_profile(&enr)?;
         Ok(AddScanOutcome {
@@ -11237,9 +11350,9 @@ impl Engine {
         enr: &mut irlume_core::storage::Enrollment,
         idx: usize,
         captured: Vec<CapturedScan>,
-    ) -> (Vec<String>, usize) {
+    ) -> irlume_common::Result<(Vec<String>, usize)> {
         use irlume_core::storage::{self, FaceScan};
-        let live_binding = self.current_binding();
+        let live_binding = self.resolve_commit_binding(&captured)?;
         // Adding scans to an existing profile updates registration only when
         // the live pair matches the enrollment's complete camera binding (or
         // backfills an unbound legacy enrollment), preserving any existing
@@ -11281,7 +11394,7 @@ impl Engine {
         if enr.camera_binding.is_none() {
             enr.camera_binding = Some(live_binding);
         }
-        (added, ambient_lit)
+        Ok((added, ambient_lit))
     }
 
     /// One framing-guide sample for guided enrollment: capture, detect, and
@@ -18442,6 +18555,7 @@ mod engine_tests {
                             yaw: None,
                             rgb_brightness: None,
                             paired_landmarks: None,
+                            capture_binding: None,
                         })
                         .collect())
                 },
@@ -18722,6 +18836,7 @@ mod engine_tests {
                         yaw: None,
                         rgb_brightness: None,
                         paired_landmarks: None,
+                        capture_binding: None,
                     })
                     .collect())
             },
@@ -18773,6 +18888,7 @@ mod engine_tests {
                         yaw: None,
                         rgb_brightness: None,
                         paired_landmarks: None,
+                        capture_binding: None,
                     })
                     .collect())
             },
@@ -18902,6 +19018,7 @@ mod engine_tests {
             yaw: None,
             rgb_brightness: None,
             paired_landmarks: None,
+            capture_binding: None,
         };
         for preempt in [false, true] {
             let result = s.engine.capture_enrollment(
@@ -20251,6 +20368,7 @@ mod engine_tests {
                                     paired_landmarks: Some(make_pairs(
                                         cx, cy, 1.08, 4.0, 0.05, -0.02,
                                     )),
+                                    capture_binding: None,
                                 }
                             })
                             .collect())
@@ -20284,6 +20402,7 @@ mod engine_tests {
                                 yaw: None,
                                 rgb_brightness: None,
                                 paired_landmarks: None,
+                                capture_binding: None,
                             })
                             .collect())
                     },
@@ -20310,6 +20429,7 @@ mod engine_tests {
                             yaw: None,
                             rgb_brightness: None,
                             paired_landmarks: None,
+                            capture_binding: None,
                         })
                         .collect())
                 })
@@ -20335,6 +20455,7 @@ mod engine_tests {
                                 yaw: None,
                                 rgb_brightness: None,
                                 paired_landmarks: Some(make_pairs(cx, cy, 0.96, -3.0, -0.04, 0.03)),
+                                capture_binding: None,
                             }
                         })
                         .collect())
@@ -20363,6 +20484,7 @@ mod engine_tests {
                             yaw: None,
                             rgb_brightness: None,
                             paired_landmarks: None,
+                            capture_binding: None,
                         })
                         .collect())
                 })
@@ -20745,6 +20867,7 @@ mod engine_tests {
                                 yaw: None,
                                 rgb_brightness: None,
                                 paired_landmarks: Some(make_pairs(cx, cy, 1.06, 3.0, 0.04, -0.02)),
+                                capture_binding: None,
                             }
                         })
                         .collect())
@@ -20788,6 +20911,7 @@ mod engine_tests {
                                     paired_landmarks: Some(make_pairs(
                                         cx, cy, 1.06, 3.0, 0.04, -0.02,
                                     )),
+                                    capture_binding: None,
                                 }
                             })
                             .collect())
@@ -20854,6 +20978,7 @@ mod engine_tests {
                         yaw: None,
                         rgb_brightness: None,
                         paired_landmarks: Some(make_pairs(cx, cy, scale, rot, tx, ty)),
+                        capture_binding: None,
                     })
                     .collect()
             };
@@ -20915,7 +21040,9 @@ mod engine_tests {
         // 4. AddScan on Camera B (and with partial live binding) MUST NOT overwrite reg_a.
         let mut enr_add_b = enr_a.clone();
         s.engine.with_test_binding(cam_b, |engine| {
-            engine.apply_added_scans(&mut enr_add_b, 0, make_scans(0, 0.92, -6.0, -0.08, 0.06));
+            engine
+                .apply_added_scans(&mut enr_add_b, 0, make_scans(0, 0.92, -6.0, -0.08, 0.06))
+                .expect("camera B add_scan succeeds");
         });
         assert_eq!(
             enr_add_b.ir_to_rgb_registration,
@@ -20925,11 +21052,13 @@ mod engine_tests {
 
         let mut enr_add_partial = enr_a.clone();
         s.engine.with_test_binding(partial_a, |engine| {
-            engine.apply_added_scans(
-                &mut enr_add_partial,
-                0,
-                make_scans(0, 0.92, -6.0, -0.08, 0.06),
-            );
+            engine
+                .apply_added_scans(
+                    &mut enr_add_partial,
+                    0,
+                    make_scans(0, 0.92, -6.0, -0.08, 0.06),
+                )
+                .expect("partial live binding add_scan succeeds");
         });
         assert_eq!(
             enr_add_partial.ir_to_rgb_registration,
@@ -20940,7 +21069,9 @@ mod engine_tests {
         // 5. AddScan on the SAME Camera A DOES refresh registration to the new fit.
         let mut enr_add_same = enr_a;
         s.engine.with_test_binding(cam_a, |engine| {
-            engine.apply_added_scans(&mut enr_add_same, 0, make_scans(0, 0.96, -3.0, -0.04, 0.03));
+            engine
+                .apply_added_scans(&mut enr_add_same, 0, make_scans(0, 0.96, -3.0, -0.04, 0.03))
+                .expect("same camera add_scan succeeds");
         });
         let reg_refreshed = enr_add_same
             .ir_to_rgb_registration
@@ -21123,6 +21254,7 @@ mod engine_tests {
                                 yaw: None,
                                 rgb_brightness: None,
                                 paired_landmarks: None,
+                                capture_binding: None,
                             })
                             .collect())
                     },
@@ -21130,5 +21262,210 @@ mod engine_tests {
                 .expect("enroll succeeds")
         });
         assert!(s.engine.active_registration.is_none());
+    }
+
+    #[test]
+    fn enrollment_rejects_binding_swap_between_capture_and_commit_across_all_paths() {
+        use irlume_core::storage::{CameraBinding, Enrollment, FaceProfile, FaceScan};
+
+        let _g = env_guard();
+        let mut s = shared();
+
+        let make_pairs = |cx: f32, cy: f32| {
+            let ir_pts = [
+                (cx - 0.08, cy - 0.06),
+                (cx + 0.08, cy - 0.06),
+                (cx, cy),
+                (cx - 0.06, cy + 0.08),
+                (cx + 0.06, cy + 0.08),
+            ];
+            let mut rgb_pts = [(0.0f32, 0.0f32); 5];
+            for (i, &(x, y)) in ir_pts.iter().enumerate() {
+                rgb_pts[i] = (1.05 * x + 0.03, 1.05 * y - 0.02);
+            }
+            (ir_pts, rgb_pts)
+        };
+        let mut face0 = vec![0.0f32; 512];
+        face0[0] = 1.0;
+
+        let cam_a = CameraBinding::Ordinary {
+            rgb: Some("usb:swap-a-rgb".into()),
+            ir: Some("usb:swap-a-ir".into()),
+        };
+        let cam_b = CameraBinding::Ordinary {
+            rgb: Some("usb:swap-b-rgb".into()),
+            ir: Some("usb:swap-b-ir".into()),
+        };
+        let centers = [(0.35f32, 0.40f32), (0.50, 0.45), (0.60, 0.55)];
+        let make_scans = |binding: Option<CameraBinding>| -> Vec<CapturedScan> {
+            centers
+                .iter()
+                .map(|&(cx, cy)| CapturedScan {
+                    rgb: face0.clone(),
+                    ir: Some(face0.clone()),
+                    center_edge_ratio: 1.4,
+                    brightness: 100.0,
+                    pitch: 0.45,
+                    ambient_share: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    paired_landmarks: Some(make_pairs(cx, cy)),
+                    capture_binding: binding.clone(),
+                })
+                .collect()
+        };
+
+        // 1. New enrollment: scans captured on camera A, live binding swaps to camera B before commit.
+        let mut scans_new = make_scans(Some(cam_a.clone())).into_iter();
+        let err_new = s
+            .engine
+            .with_test_binding(cam_b.clone(), |engine| {
+                engine.capture_enrollment(
+                    Enrollment::new("swap-user"),
+                    Some("Profile 1".into()),
+                    3,
+                    |_, count, _, _| Ok(scans_new.by_ref().take(count).collect()),
+                )
+            })
+            .expect_err("new enrollment must reject binding swap between capture and commit");
+        assert!(matches!(err_new, irlume_common::Error::Hardware(_)));
+
+        // 2. Merge into unbound legacy enrollment: scans from camera A, live binding is camera B.
+        let mut legacy = Enrollment::new("swap-merge-user");
+        legacy.camera_binding = None;
+        legacy.profiles.push(FaceProfile {
+            name: "Profile 1".into(),
+            scans: vec![FaceScan {
+                name: "Scan 1".into(),
+                rgb: face0.clone(),
+                ir: None,
+                ir_space: None,
+                embed_space: Some(s.engine.embed_space.clone()),
+                ir_center_edge_ratio: 0.0,
+                ir_brightness: 0.0,
+                pitch: 0.45,
+                captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
+            }],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        let mut scans_merge = make_scans(Some(cam_a.clone())).into_iter();
+        let err_merge = s
+            .engine
+            .with_test_binding(cam_b.clone(), |engine| {
+                engine.capture_enrollment(legacy.clone(), None, 3, |_, count, _, _| {
+                    Ok(scans_merge.by_ref().take(count).collect())
+                })
+            })
+            .expect_err("merge must reject binding swap between capture and commit");
+        assert!(matches!(err_merge, irlume_common::Error::Hardware(_)));
+
+        // 3. AddScan: scans from camera A, live binding is camera B; enrollment stays unmutated.
+        let mut enr_add = legacy.clone();
+        let err_add = s
+            .engine
+            .with_test_binding(cam_b.clone(), |engine| {
+                engine.apply_added_scans(&mut enr_add, 0, make_scans(Some(cam_a.clone())))
+            })
+            .expect_err("add_scan must reject binding swap between capture and commit");
+        assert!(matches!(err_add, irlume_common::Error::Hardware(_)));
+        assert!(enr_add.camera_binding.is_none());
+        assert!(enr_add.ir_to_rgb_registration.is_none());
+        assert_eq!(enr_add.profiles[0].scans.len(), 1);
+
+        // 4. Mixed-camera capture (pass 1 on camera A, pass 2 on camera B) is also rejected.
+        let mut mixed = make_scans(Some(cam_a.clone()));
+        mixed[2].capture_binding = Some(cam_b.clone());
+        let mut mixed_iter = mixed.into_iter();
+        let err_mixed = s
+            .engine
+            .with_test_binding(cam_a, |engine| {
+                engine.capture_enrollment(
+                    Enrollment::new("mixed-user"),
+                    Some("Profile 1".into()),
+                    3,
+                    |_, count, _, _| Ok(mixed_iter.by_ref().take(count).collect()),
+                )
+            })
+            .expect_err("mixed-camera scans in one enrollment must be rejected");
+        assert!(matches!(err_mixed, irlume_common::Error::Hardware(_)));
+    }
+
+    #[test]
+    fn maybe_apply_motion_compensated_ambient_subtract_handles_padded_grey_slices() {
+        let (w, h) = (96u32, 96u32);
+        let amb_lm: irlume_vision::Landmarks5 = [
+            (36.0, 36.0),
+            (60.0, 36.0),
+            (48.0, 48.0),
+            (40.0, 62.0),
+            (56.0, 62.0),
+        ];
+        let lit_lm: irlume_vision::Landmarks5 = [
+            (39.0, 34.0),
+            (63.0, 34.0),
+            (51.0, 46.0),
+            (43.0, 60.0),
+            (59.0, 60.0),
+        ];
+        let ambient = vec![50u8; (w * h) as usize];
+        let lit = vec![140u8; (w * h) as usize];
+
+        let mut ir_data_padded = lit.clone();
+        ir_data_padded.extend_from_slice(&[0xEE; 32]);
+        let mut amb_padded = ambient.clone();
+        amb_padded.extend_from_slice(&[0x11; 32]);
+
+        let lit_det = Detection {
+            bbox: [24.0, 24.0, 72.0, 72.0],
+            score: 0.95,
+            landmarks: lit_lm,
+        };
+        let amb_det = Detection {
+            bbox: [24.0, 24.0, 72.0, 72.0],
+            score: 0.92,
+            landmarks: amb_lm,
+        };
+        let mut stats = irlume_camera::IrCaptureStats {
+            lit_mean: 140.0,
+            ambient_mean: 50.0,
+            ambient_observed: true,
+            burst_frames: 10,
+            camera_classified_frames: 10,
+            camera_lit_frames: 5,
+            white_level: Some(255),
+            lit_saturated_frac: None,
+            ambient_saturated_frac: None,
+            persistent_saturated_frac: None,
+            saturation_frame: None,
+            ambient_partner_frame: Some(amb_padded),
+            capture_stats: None,
+            illumination_metadata_inverted: false,
+        };
+        let applied = maybe_apply_motion_compensated_ambient_subtract(
+            true,
+            &mut ir_data_padded,
+            w,
+            h,
+            &mut stats,
+            Some(&lit_det),
+            |view| {
+                assert_eq!(view.data.len(), (w * h * 3) as usize);
+                Ok(Some(amb_det.clone()))
+            },
+        )
+        .expect("padded GREY subtraction succeeds");
+        assert!(
+            applied,
+            "padded GREY frames must still apply motion-compensated subtraction"
+        );
+        assert_eq!(ir_data_padded.len(), (w * h) as usize);
+        assert!(
+            stats.saturation_frame.is_some(),
+            "raw lit saturation evidence must be preserved"
+        );
     }
 }

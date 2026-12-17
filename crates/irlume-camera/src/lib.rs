@@ -9030,14 +9030,18 @@ fn unattested_luma_ir_warning(device: &str, pix: IrPixel, attested: bool) -> Opt
 /// each Y16 frame independently, which is fine for a one-shot decode but makes
 /// frame-to-frame brightness comparisons meaningless.
 pub(crate) fn decode_ir(buf: &[u8], pix: IrPixel, w: u32, h: u32) -> Vec<u8> {
+    let plane = (w as usize).saturating_mul(h as usize);
     match pix {
-        IrPixel::Grey8 => buf.to_vec(),
-        IrPixel::Grey16 => grey16_to_8_at(buf, grey16_shift(buf)),
+        IrPixel::Grey8 => buf[..plane.min(buf.len())].to_vec(),
+        IrPixel::Grey16 => {
+            let active = &buf[..plane.saturating_mul(2).min(buf.len())];
+            grey16_to_8_at(active, grey16_shift(active))
+        }
         IrPixel::Nv12Luma => {
-            let luma = (w as usize * h as usize).min(buf.len());
+            let luma = plane.min(buf.len());
             buf[..luma].to_vec()
         }
-        IrPixel::YuyvLuma => buf.iter().step_by(2).copied().collect(),
+        IrPixel::YuyvLuma => buf.iter().step_by(2).take(plane).copied().collect(),
     }
 }
 
@@ -9147,8 +9151,13 @@ impl IrDecoder {
     pub(crate) fn decode(&mut self, buf: &[u8], w: u32, h: u32) -> Vec<u8> {
         match self.pix {
             IrPixel::Grey16 => {
-                let shift = *self.shift.get_or_insert_with(|| grey16_shift(buf));
-                grey16_to_8_at(buf, shift)
+                let plane_bytes = (w as usize)
+                    .saturating_mul(h as usize)
+                    .saturating_mul(2)
+                    .min(buf.len());
+                let active = &buf[..plane_bytes];
+                let shift = *self.shift.get_or_insert_with(|| grey16_shift(active));
+                grey16_to_8_at(active, shift)
             }
             other => decode_ir(buf, other, w, h),
         }
@@ -11338,9 +11347,11 @@ pub mod ir_probe {
         let Some(len) = w_us.checked_mul(h_us) else {
             return (subtract(lit, ambient), (0, 0));
         };
-        if lit.len() != len || ambient.len() != len {
+        if lit.len() < len || ambient.len() < len {
             return (subtract(lit, ambient), (0, 0));
         }
+        let lit = &lit[..len];
+        let ambient = &ambient[..len];
 
         let r_us = RADIUS as usize;
         let x_start = (w_us / 4).max(r_us);
@@ -15976,6 +15987,21 @@ mod tests {
             ir_probe::subtract_aligned(&tiny[..5], &tiny, 4, 4),
             (tiny[..5].to_vec(), (0, 0))
         );
+
+        // Trailing GREY padding bytes beyond w * h must not disable alignment or
+        // leak through decode_ir.
+        let mut lit_padded = lit.clone();
+        lit_padded.extend_from_slice(&[0xAA; 64]);
+        let mut amb_padded = ambient.clone();
+        amb_padded.extend_from_slice(&[0x55; 64]);
+        assert_eq!(
+            decode_ir(&lit_padded, IrPixel::Grey8, w, h),
+            lit,
+            "decode_ir(Grey8) must normalize to the w * h image plane"
+        );
+        let (padded_sub, padded_shift) = ir_probe::subtract_aligned(&lit_padded, &amb_padded, w, h);
+        assert_eq!(padded_shift, (4, -3));
+        assert_eq!(padded_sub, aligned);
     }
 
     #[test]

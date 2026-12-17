@@ -443,6 +443,11 @@ pub struct CrossSpectrumGeometry {
 /// cross-spectrum co-location (`GetAreaOfOverlap`).
 pub const CROSS_SPECTRUM_MIN_IOU: f32 = 0.35;
 /// Minimum calibrated overlap relative to the smaller bounding box area.
+///
+/// At [`CROSS_SPECTRUM_MIN_IOU`] = 0.35, `IoU >= 0.35` already implies
+/// `min_overlap >= 2 * 0.35 / 1.35 = 51.85%`; this floor stays explicit so it
+/// becomes independently effective if `CROSS_SPECTRUM_MIN_IOU` is ever lowered
+/// below `1/3`.
 pub const CROSS_SPECTRUM_MIN_OVERLAP: f32 = 0.50;
 /// Maximum normalized projected center distance between projected IR and RGB
 /// face boxes when calibrated registration is active.

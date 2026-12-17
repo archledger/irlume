@@ -442,6 +442,9 @@ const MIN_MOTION_COMP_SCALE: f32 = 0.90;
 const MAX_MOTION_COMP_SCALE: f32 = 1.11;
 const MAX_MOTION_COMP_ROT_DEG: f32 = 10.0;
 const MAX_MOTION_COMP_SHIFT_FRAC: f32 = 0.12;
+const MIN_MOTION_COMP_FACE_SPAN_PX: f32 = 4.0;
+const MAX_MOTION_COMP_REPROJ_RMS_FRAC: f32 = 0.05;
+const MAX_MOTION_COMP_REPROJ_MAX_FRAC: f32 = 0.08;
 
 /// Fitted 2D similarity mapping normalized IR coordinates `(0..=1)` into
 /// normalized RGB coordinates `(0..=1)`, stored in row-major 2x3 affine form.
@@ -531,13 +534,15 @@ pub fn fit_ir_to_rgb_registration(
         }
     }
 
-    let (fit, used_ir, used_rgb): (Affine2, &[Point2], &[Point2]) =
-        if inlier_ir.len() >= MIN_REGISTRATION_POINTS && inlier_ir.len() < ir_norm_pts.len() {
-            let refit = estimate_similarity(&inlier_ir, &inlier_rgb)?;
-            (refit, &inlier_ir, &inlier_rgb)
-        } else {
-            (initial, ir_norm_pts, rgb_norm_pts)
-        };
+    if inlier_ir.len() < MIN_REGISTRATION_POINTS {
+        return None;
+    }
+
+    let fit = if inlier_ir.len() < ir_norm_pts.len() {
+        estimate_similarity(&inlier_ir, &inlier_rgb)?
+    } else {
+        initial
+    };
 
     if !fit.m.iter().all(|v| v.is_finite()) {
         return None;
@@ -556,9 +561,15 @@ pub fn fit_ir_to_rgb_registration(
         return None;
     }
 
-    let sum_sq: f64 = used_ir
+    let final_errs = residuals(&fit);
+    let (final_ir, final_rgb) = filter_by_threshold(&final_errs, MAX_REGISTRATION_INLIER_ERR);
+    if final_ir.len() < MIN_REGISTRATION_POINTS {
+        return None;
+    }
+
+    let sum_sq: f64 = final_ir
         .iter()
-        .zip(used_rgb)
+        .zip(&final_rgb)
         .map(|(&(ix, iy), &(rx, ry))| {
             let (px, py) = fit.apply(ix, iy);
             let dx = f64::from(px) - f64::from(rx);
@@ -566,12 +577,12 @@ pub fn fit_ir_to_rgb_registration(
             dx * dx + dy * dy
         })
         .sum();
-    let rms_error = (sum_sq / used_ir.len() as f64).sqrt() as f32;
+    let rms_error = (sum_sq / final_ir.len() as f64).sqrt() as f32;
     if !rms_error.is_finite() || rms_error > MAX_REGISTRATION_RMS {
         return None;
     }
 
-    let point_pairs = u32::try_from(used_ir.len()).ok()?;
+    let point_pairs = u32::try_from(final_ir.len()).ok()?;
     Some(FittedRegistration {
         matrix: fit.m,
         point_pairs,
@@ -579,12 +590,12 @@ pub fn fit_ir_to_rgb_registration(
     })
 }
 
-/// Bilinearly warp an 8-bit greyscale image of size `w x h` using `dst_to_src`
-/// (mapping destination pixel coordinates to source pixel coordinates), with
-/// zero-padding outside source bounds. Returns `None` on invalid dimensions,
-/// mismatched buffer length, or non-finite transform entries.
-#[must_use]
-pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Option<Vec<u8>> {
+fn warp_grey_affine_with_support(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    dst_to_src: &Affine2,
+) -> Option<(Vec<u8>, Vec<bool>)> {
     if w == 0 || h == 0 || !dst_to_src.m.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -597,6 +608,8 @@ pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Opt
 
     let wf = w as f32;
     let hf = h as f32;
+    let max_sx = (w - 1) as f32;
+    let max_sy = (h - 1) as f32;
     let wi = i64::from(w);
     let hi = i64::from(h);
     let sample = |ix: i64, iy: i64| -> f32 {
@@ -608,6 +621,7 @@ pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Opt
     };
 
     let mut out = vec![0u8; len];
+    let mut supported = vec![false; len];
     for y in 0..h_us {
         let yf = y as f32;
         let row = y * w_us;
@@ -615,6 +629,9 @@ pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Opt
             let (sx, sy) = dst_to_src.apply(x as f32, yf);
             if !(sx > -1.0 && sx < wf && sy > -1.0 && sy < hf) {
                 continue;
+            }
+            if sx >= 0.0 && sx <= max_sx && sy >= 0.0 && sy <= max_sy {
+                supported[row + x] = true;
             }
             let x0 = sx.floor() as i64;
             let y0 = sy.floor() as i64;
@@ -630,7 +647,16 @@ pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Opt
             out[row + x] = val.round().clamp(0.0, 255.0) as u8;
         }
     }
-    Some(out)
+    Some((out, supported))
+}
+
+/// Bilinearly warp an 8-bit greyscale image of size `w x h` using `dst_to_src`
+/// (mapping destination pixel coordinates to source pixel coordinates), with
+/// zero-padding outside source bounds. Returns `None` on invalid dimensions,
+/// mismatched buffer length, or non-finite transform entries.
+#[must_use]
+pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Option<Vec<u8>> {
+    warp_grey_affine_with_support(src, w, h, dst_to_src).map(|(out, _)| out)
 }
 
 /// Output of landmark-aligned ambient IR subtraction (`lit - warp(ambient)`).
@@ -638,7 +664,7 @@ pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Opt
 pub struct MotionCompensatedSubtraction {
     /// Resulting 8-bit greyscale subtracted frame (`w * h` bytes).
     pub frame: Vec<u8>,
-    /// Mean brightness of `frame` (0..=255).
+    /// Full-frame mean brightness of `frame` (0..=255).
     pub mean: f32,
     /// Inter-frame landmark centroid translation magnitude in pixels.
     pub shift_px: f32,
@@ -651,7 +677,9 @@ pub struct MotionCompensatedSubtraction {
 /// `lit.saturating_sub(warped_ambient)`. Returns `None` if inputs are
 /// malformed, inter-frame motion exceeds physical bounds (scale outside
 /// `[0.90, 1.11]`, rotation > 10 deg, centroid shift > 12% of max dimension),
-/// or the subtracted frame mean falls below `min_result_mean`.
+/// landmark reprojection error exceeds bounds relative to face size, or the
+/// mean brightness over pixels with valid ambient support falls below
+/// `min_result_mean`.
 #[must_use]
 pub fn motion_compensated_ambient_subtract(
     lit: &[u8],
@@ -694,6 +722,45 @@ pub fn motion_compensated_ambient_subtract(
         return None;
     }
 
+    let (min_x, max_x, min_y, max_y) = lit_landmarks.iter().fold(
+        (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(mnx, mxx, mny, mxy), &(x, y)| {
+            let (xf, yf) = (f64::from(x), f64::from(y));
+            (mnx.min(xf), mxx.max(xf), mny.min(yf), mxy.max(yf))
+        },
+    );
+    let face_span = (max_x - min_x).hypot(max_y - min_y) as f32;
+    if !face_span.is_finite() || face_span < MIN_MOTION_COMP_FACE_SPAN_PX {
+        return None;
+    }
+    let mut reproj_sq_sum = 0.0f64;
+    let mut reproj_max = 0.0f64;
+    for (&(ax, ay), &(lx, ly)) in ambient_landmarks.iter().zip(lit_landmarks.iter()) {
+        let (px, py) = amb_to_lit.apply(ax, ay);
+        let dx = f64::from(px) - f64::from(lx);
+        let dy = f64::from(py) - f64::from(ly);
+        let err = dx.hypot(dy);
+        if !err.is_finite() {
+            return None;
+        }
+        reproj_sq_sum += err * err;
+        if err > reproj_max {
+            reproj_max = err;
+        }
+    }
+    let reproj_rms = (reproj_sq_sum / lit_landmarks.len() as f64).sqrt() as f32;
+    if !reproj_rms.is_finite()
+        || reproj_rms > MAX_MOTION_COMP_REPROJ_RMS_FRAC * face_span
+        || (reproj_max as f32) > MAX_MOTION_COMP_REPROJ_MAX_FRAC * face_span
+    {
+        return None;
+    }
+
     let centroid = |pts: &Landmarks5| -> (f64, f64) {
         let (sx, sy) = pts.iter().fold((0.0f64, 0.0f64), |(ax, ay), &(x, y)| {
             (ax + f64::from(x), ay + f64::from(y))
@@ -709,15 +776,27 @@ pub fn motion_compensated_ambient_subtract(
     }
 
     let dst_to_src = amb_to_lit.invert()?;
-    let warped = warp_grey_affine(ambient, w, h, &dst_to_src)?;
-    let frame: Vec<u8> = lit
-        .iter()
-        .zip(&warped)
-        .map(|(&l, &a)| l.saturating_sub(a))
-        .collect();
-    let sum: u64 = frame.iter().map(|&p| u64::from(p)).sum();
-    let mean = (sum as f64 / frame.len() as f64) as f32;
-    if !mean.is_finite() || mean < min_result_mean {
+    let (warped, supported) = warp_grey_affine_with_support(ambient, w, h, &dst_to_src)?;
+    let mut frame = Vec::with_capacity(len);
+    let mut full_sum = 0u64;
+    let mut matched_sum = 0u64;
+    let mut matched_count = 0u64;
+    for ((&l, &a), &is_supported) in lit.iter().zip(&warped).zip(&supported) {
+        let sub = l.saturating_sub(a);
+        frame.push(sub);
+        let sub_u64 = u64::from(sub);
+        full_sum += sub_u64;
+        if is_supported {
+            matched_sum += sub_u64;
+            matched_count += 1;
+        }
+    }
+    if matched_count == 0 {
+        return None;
+    }
+    let matched_mean = (matched_sum as f64 / matched_count as f64) as f32;
+    let mean = (full_sum as f64 / frame.len() as f64) as f32;
+    if !matched_mean.is_finite() || matched_mean < min_result_mean || !mean.is_finite() {
         return None;
     }
     Some(MotionCompensatedSubtraction {
@@ -1278,5 +1357,128 @@ mod tests {
             12.0
         )
         .is_none());
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_rejects_when_trimming_leaves_fewer_than_ten_inliers() {
+        let ir_pts = [
+            (0.20f32, 0.20f32),
+            (0.40, 0.20),
+            (0.60, 0.20),
+            (0.80, 0.20),
+            (0.30, 0.50),
+            (0.50, 0.50),
+            (0.70, 0.50),
+            (0.25, 0.80),
+            (0.50, 0.80),
+            (0.75, 0.80),
+        ];
+        // Clean 10-point fit still passes with point_pairs == 10.
+        let clean_rgb: Vec<(f32, f32)> = ir_pts
+            .iter()
+            .map(|&(x, y)| (1.02 * x + 0.02, 1.02 * y - 0.01))
+            .collect();
+        let clean = fit_ir_to_rgb_registration(&ir_pts, &clean_rgb)
+            .expect("clean 10-point registration must pass");
+        assert_eq!(clean.point_pairs, 10);
+        assert!(clean.rms_error < 1e-4);
+
+        // One outlier with residual > 0.08 leaves only 9 inliers; must be rejected
+        // instead of restoring the outlier back into a 10-point fit.
+        let mut with_one_outlier = clean_rgb;
+        with_one_outlier[9] = (with_one_outlier[9].0 + 0.11, with_one_outlier[9].1);
+        assert!(
+            fit_ir_to_rgb_registration(&ir_pts, &with_one_outlier).is_none(),
+            "10 correspondences with 1 outlier (>0.08) leaves 9 inliers and must return None"
+        );
+    }
+
+    #[test]
+    fn motion_compensated_ambient_subtract_rejects_poor_landmark_fit_with_identity_similarity() {
+        let (w, h) = (100u32, 100u32);
+        // Symmetric opposite-sign distortion: eyes widen by 16 px (+8/-8) while
+        // an equally wide mouth narrows by 16 px (-8/+8), so best similarity is
+        // exact identity (scale=1.0, rot=0, shift=0) even though 4 landmarks are
+        // 8 px off.
+        let amb_lm: Landmarks5 = [
+            (35.0, 35.0),
+            (65.0, 35.0),
+            (50.0, 50.0),
+            (35.0, 65.0),
+            (65.0, 65.0),
+        ];
+        let lit_lm: Landmarks5 = [
+            (27.0, 35.0),
+            (73.0, 35.0),
+            (50.0, 50.0),
+            (43.0, 65.0),
+            (57.0, 65.0),
+        ];
+        let ambient = vec![50u8; (w * h) as usize];
+        let lit = vec![120u8; (w * h) as usize];
+        assert!(
+            motion_compensated_ambient_subtract(&lit, &ambient, w, h, &lit_lm, &amb_lm, 12.0)
+                .is_none(),
+            "poor non-rigid landmark fit must be rejected even when best similarity is identity"
+        );
+    }
+
+    #[test]
+    fn motion_compensated_ambient_subtract_excludes_unsupported_warp_pixels_from_floor() {
+        let (w, h) = (100u32, 100u32);
+        // Pure +10 px right shift (within 12% shift cap = 12 px).
+        let amb_lm: Landmarks5 = [
+            (32.0, 36.0),
+            (56.0, 36.0),
+            (44.0, 48.0),
+            (36.0, 62.0),
+            (52.0, 62.0),
+        ];
+        let lit_lm: Landmarks5 = [
+            (42.0, 36.0),
+            (66.0, 36.0),
+            (54.0, 48.0),
+            (46.0, 62.0),
+            (62.0, 62.0),
+        ];
+        let ambient = vec![100u8; (w * h) as usize];
+        let mut lit = vec![100u8; (w * h) as usize];
+        // Columns 0..10 have no ambient support after +10 px shift (dst_to_src maps
+        // x in 0..10 to sx in -10..-1); setting them to 200 yields full-frame mean
+        // 20.0 >= 12.0 even though all matched pixels (columns 10..100) subtract to 0.
+        for y in 0..h {
+            for x in 0..10 {
+                lit[(y * w + x) as usize] = 200;
+            }
+        }
+        assert!(
+            motion_compensated_ambient_subtract(&lit, &ambient, w, h, &lit_lm, &amb_lm, 12.0)
+                .is_none(),
+            "unsupported zero-padded warp columns must not satisfy min_result_mean"
+        );
+    }
+
+    #[test]
+    fn warp_grey_affine_bilinear_fractional_matches_hand_calculated_values() {
+        // 3x3 greyscale source with distinct pixel values so bilinear interpolation
+        // differs sharply from nearest-neighbor.
+        let src: [u8; 9] = [0, 100, 200, 40, 120, 220, 80, 160, 240];
+        // dst_to_src(x, y) = (x + 0.25, y + 0.50)
+        let dst_to_src = Affine2 {
+            m: [1.0, 0.0, 0.25, 0.0, 1.0, 0.50],
+        };
+        let out = warp_grey_affine(&src, 3, 3, &dst_to_src).expect("valid 3x3 fractional warp");
+        // Hand-calculated bilinear values for fx=0.25, fy=0.50:
+        // (0,0) -> (0.25, 0.50): 0.75*0.5*0 + 0.25*0.5*100 + 0.75*0.5*40 + 0.25*0.5*120 = 42.5 -> 43
+        // (1,0) -> (1.25, 0.50): 0.75*0.5*100 + 0.25*0.5*200 + 0.75*0.5*120 + 0.25*0.5*220 = 135.0 -> 135
+        // (2,0) -> (2.25, 0.50): 0.75*0.5*200 + 0.25*0.5*0 + 0.75*0.5*220 + 0.25*0.5*0 = 157.5 -> 158
+        // (0,1) -> (0.25, 1.50): 0.75*0.5*40 + 0.25*0.5*120 + 0.75*0.5*80 + 0.25*0.5*160 = 80.0 -> 80
+        // (1,1) -> (1.25, 1.50): 0.75*0.5*120 + 0.25*0.5*220 + 0.75*0.5*160 + 0.25*0.5*240 = 162.5 -> 163
+        // (2,1) -> (2.25, 1.50): 0.75*0.5*220 + 0.25*0.5*0 + 0.75*0.5*240 + 0.25*0.5*0 = 172.5 -> 173
+        // (0,2) -> (0.25, 2.50): 0.75*0.5*80 + 0.25*0.5*160 + 0 + 0 = 50.0 -> 50
+        // (1,2) -> (1.25, 2.50): 0.75*0.5*160 + 0.25*0.5*240 + 0 + 0 = 90.0 -> 90
+        // (2,2) -> (2.25, 2.50): 0.75*0.5*240 + 0 + 0 + 0 = 90.0 -> 90
+        let expected: [u8; 9] = [43, 135, 158, 80, 163, 173, 50, 90, 90];
+        assert_eq!(out, expected);
     }
 }

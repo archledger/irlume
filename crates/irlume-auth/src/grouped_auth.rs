@@ -698,6 +698,8 @@ impl Engine {
                     .chain(std::iter::repeat_with(|| None)),
             )
             .collect();
+        let registration =
+            crate::calibrated_registration_for_live_pair(enr, &self.current_binding()).cloned();
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_samples_with(
                 samples,
@@ -727,7 +729,7 @@ impl Engine {
                                 held_sessions: false,
                                 ir_ms: None,
                                 rgb_pad_score,
-                                ir_to_rgb_registration: enr.ir_to_rgb_registration.clone(),
+                                ir_to_rgb_registration: registration.clone(),
                                 diagnostics,
                             },
                         )
@@ -821,6 +823,8 @@ impl Engine {
             samples.len(),
             started.elapsed().as_millis()
         );
+        let registration =
+            crate::calibrated_registration_for_live_pair(enr, &self.current_binding()).cloned();
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_samples_with(
                 samples,
@@ -842,7 +846,7 @@ impl Engine {
                                 held_sessions: false,
                                 ir_ms: None,
                                 rgb_pad_score: None,
-                                ir_to_rgb_registration: enr.ir_to_rgb_registration.clone(),
+                                ir_to_rgb_registration: registration.clone(),
                                 diagnostics,
                             },
                         )

@@ -543,6 +543,11 @@ impl Engine {
                     })
                 },
                 |rgb, ir| {
+                    let registration = crate::calibrated_registration_for_live_pair(
+                        enrollment,
+                        &self.current_binding(),
+                    )
+                    .cloned();
                     self.collect_concurrent_with_retry_observer(
                         deadline,
                         |engine, hint| {
@@ -552,7 +557,7 @@ impl Engine {
                                 mode,
                                 operation,
                                 &mut windows,
-                                enrollment.ir_to_rgb_registration.clone(),
+                                registration.clone(),
                                 diagnostics,
                                 diagnostics.wants_verification_guidance().then_some(
                                     guidance::GuidanceSlot {

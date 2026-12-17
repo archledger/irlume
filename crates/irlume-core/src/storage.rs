@@ -740,11 +740,23 @@ fn is_encrypted_enrollment(v: &serde_json::Value) -> irlume_common::Result<bool>
 /// host) or emitting pretty plaintext when not (dev / no-TPM). Pure; tested
 /// without a TPM.
 /// The on-disk bytes of `e`: the sealed envelope under `key`, or plaintext.
+fn validate_enrollment_registration(e: &Enrollment) -> irlume_common::Result<()> {
+    if let Some(reg) = &e.ir_to_rgb_registration {
+        if !reg.is_valid() {
+            return Err(irlume_common::Error::Protocol(
+                "enrollment contains invalid ir_to_rgb_registration".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Public for fixtures that write a store without touching a TPM.
 ///
 /// # Errors
-/// Returns an error when serialization or encryption fails.
+/// Returns an error when validation, serialization or encryption fails.
 pub fn serialize_enrollment(e: &Enrollment, key: Option<&[u8]>) -> irlume_common::Result<Vec<u8>> {
+    validate_enrollment_registration(e)?;
     match key {
         Some(k) => {
             // The serialized enrollment is template plaintext; keep it zeroized
@@ -1336,6 +1348,7 @@ fn save_in(
     ) -> irlume_common::Result<Option<template_key::WriteKey>>,
     publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
 ) -> irlume_common::Result<()> {
+    validate_enrollment_registration(e)?;
     let _state = template_key::UserStateLock::acquire_in(store, &e.user, false)?;
     let dir = store.primary_dir();
     fs::create_dir_all(&dir).map_err(|er| irlume_common::Error::Io(er.to_string()))?;
@@ -6113,5 +6126,85 @@ mod tests {
         let encoded = serde_json::to_string(&with_reg).expect("serialize with reg");
         let decoded: Enrollment = serde_json::from_str(&encoded).expect("round-trip");
         assert_eq!(decoded.ir_to_rgb_registration, Some(reg));
+    }
+
+    #[test]
+    fn enrollment_save_rejects_invalid_ir_to_rgb_registration() {
+        let _g = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-core-invalid-reg-save-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("IRLUME_STATE_DIR");
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+
+        let invalid_reg = IrToRgbRegistration {
+            matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            point_pairs: 15,
+            rms_error: 0.01,
+        };
+        let valid_reg = IrToRgbRegistration {
+            matrix: [1.0, 0.0, 0.02, 0.0, 1.0, -0.01],
+            point_pairs: 15,
+            rms_error: 0.01,
+        };
+
+        let mut invalid = sample();
+        invalid.user = "invalid-reg-user".into();
+        invalid.ir_to_rgb_registration = Some(invalid_reg);
+
+        // serialize_enrollment rejects invalid registration before encoding.
+        let ser_err = serialize_enrollment(&invalid, None).unwrap_err();
+        assert!(
+            ser_err.to_string().contains("ir_to_rgb_registration"),
+            "unexpected serialize error: {ser_err}"
+        );
+
+        // save_in rejects invalid registration before resolving keys or touching disk.
+        let mut key_resolved = false;
+        let save_err = save_with_key(&invalid, |_, _| {
+            key_resolved = true;
+            Ok(None)
+        })
+        .unwrap_err();
+        assert!(
+            save_err.to_string().contains("ir_to_rgb_registration"),
+            "unexpected save error: {save_err}"
+        );
+        assert!(
+            !key_resolved,
+            "invalid registration must fail before template key resolution"
+        );
+        assert!(
+            !profile_path(&invalid.user).exists(),
+            "invalid registration must not write a profile file"
+        );
+
+        // Valid registration and None both save and deserialize cleanly.
+        let mut valid = sample();
+        valid.user = "valid-reg-user".into();
+        valid.ir_to_rgb_registration = Some(valid_reg.clone());
+        save_with_key(&valid, |_, _| Ok(None)).expect("valid registration saves");
+        let saved_bytes = fs::read(profile_path(&valid.user)).expect("saved bytes");
+        let loaded = deserialize_enrollment(&saved_bytes, None).expect("loads back");
+        assert_eq!(loaded.ir_to_rgb_registration, Some(valid_reg));
+
+        let mut none_reg = sample();
+        none_reg.user = "none-reg-user".into();
+        none_reg.ir_to_rgb_registration = None;
+        save_with_key(&none_reg, |_, _| Ok(None)).expect("None registration saves");
+        let none_bytes = fs::read(profile_path(&none_reg.user)).expect("none bytes");
+        let loaded_none = deserialize_enrollment(&none_bytes, None).expect("loads none back");
+        assert!(loaded_none.ir_to_rgb_registration.is_none());
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+            None => std::env::remove_var("IRLUME_STATE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

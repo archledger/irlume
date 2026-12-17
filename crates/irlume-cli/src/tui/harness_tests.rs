@@ -448,6 +448,7 @@ fn profile(name: &str, scans: &[&str]) -> ProfileSummary {
         live_recognizer: None,
         ir: None,
         scan_captured_at: Vec::new(),
+        coverage: None,
     }
 }
 

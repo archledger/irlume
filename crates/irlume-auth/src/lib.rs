@@ -2055,6 +2055,9 @@ mod adapter_match_tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -10349,6 +10352,9 @@ impl Engine {
                     ir_brightness: s.brightness,
                     pitch: s.pitch,
                     captured_at,
+                    yaw: None,
+                    rgb_brightness: None,
+                    ambient_lit: None,
                 });
             }
             self.refit_profile_calib(&mut enr.profiles[idx]);
@@ -10401,6 +10407,9 @@ impl Engine {
                 ir_brightness: s.brightness,
                 pitch: s.pitch,
                 captured_at,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             });
         }
         let n = prof.scans.len();
@@ -10804,6 +10813,9 @@ impl Engine {
                 ir_brightness: c.brightness,
                 pitch: c.pitch,
                 captured_at,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             });
             added.push(sname);
         }
@@ -12536,6 +12548,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             })
             .collect();
         // an unseen genuine IR probe: same identity base, fresh noise
@@ -13450,6 +13465,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -14454,6 +14472,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
         };
         let mut enr = Enrollment::new("u");
@@ -15564,6 +15585,9 @@ mod engine_tests {
             ir_brightness: 90.0,
             pitch: 0.5,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -15585,6 +15609,9 @@ mod engine_tests {
                 ir_brightness: 0.0,
                 pitch: 0.5,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

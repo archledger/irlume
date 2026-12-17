@@ -1680,6 +1680,100 @@ pub struct ProfileSummary {
     /// `scans.len()` as "date not recorded" for every scan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scan_captured_at: Vec<Option<u64>>,
+    /// Pose and lighting bucket coverage across the loaded recognizer's scans.
+    /// Absent from older daemons; display and enrollment guidance only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ProfileCoverage>,
+}
+
+/// Horizontal head-yaw scan counts for one profile's live-recognizer scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoseYawBuckets {
+    pub left: usize,
+    pub center: usize,
+    pub right: usize,
+}
+
+/// Vertical head-pitch scan counts for one profile's live-recognizer scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PosePitchBuckets {
+    pub up: usize,
+    pub level: usize,
+    pub down: usize,
+}
+
+/// Lighting condition scan counts for one profile's live-recognizer scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightingBuckets {
+    pub dim: usize,
+    pub normal: usize,
+    pub bright: usize,
+}
+
+/// Aggregate pose and lighting bucket coverage for one profile and the loaded
+/// recognizer. Display and enrollment-guidance metadata only; never a matching
+/// input or an authentication readiness verdict.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCoverage {
+    pub total_scans: usize,
+    pub max_scans: usize,
+    /// Count of live-recognizer scans carrying coverage metadata (finite yaw,
+    /// RGB brightness, or ambient-lit classification). Zero on legacy
+    /// enrollments so pre-coverage profiles never appear empty.
+    pub classified_scans: usize,
+    pub yaw: PoseYawBuckets,
+    pub pitch: PosePitchBuckets,
+    pub lighting: LightingBuckets,
+}
+
+impl ProfileCoverage {
+    /// Deterministic suggestions for missing pose or lighting buckets to target
+    /// on the next enrollment or improve-recognition round.
+    #[must_use]
+    pub fn suggested_next_conditions(&self) -> Vec<&'static str> {
+        if self.max_scans > 0 && self.total_scans >= self.max_scans {
+            return Vec::new();
+        }
+        if self.total_scans == 0 {
+            return vec!["look straight ahead in normal indoor lighting"];
+        }
+        if self.classified_scans == 0 {
+            return vec!["add scans across slight angles and varied lighting to record coverage"];
+        }
+
+        let mut tips = Vec::new();
+        match (self.yaw.left == 0, self.yaw.right == 0) {
+            (true, true) => tips.push("slight left and right turns"),
+            (true, false) => tips.push("slight turn left"),
+            (false, true) => tips.push("slight turn right"),
+            (false, false) => {}
+        }
+        if self.yaw.center == 0 {
+            tips.push("look straight ahead");
+        }
+        match (self.pitch.up == 0, self.pitch.down == 0) {
+            (true, true) => tips.push("slightly higher and lower head angles"),
+            (true, false) => tips.push("look slightly up"),
+            (false, true) => tips.push("look slightly down"),
+            (false, false) => {}
+        }
+        if self.pitch.level == 0 {
+            tips.push("level head angle");
+        }
+        match (self.lighting.dim == 0, self.lighting.bright == 0) {
+            (true, true) => tips.push("dimmer and brighter room lighting"),
+            (true, false) => tips.push("dimmer room lighting"),
+            (false, true) => tips.push("brighter room lighting"),
+            (false, false) => {}
+        }
+        if self.lighting.normal == 0 {
+            tips.push("normal indoor lighting");
+        }
+        if tips.is_empty() {
+            tips.push("appearance variants (glasses on/off)");
+        }
+        tips
+    }
 }
 
 /// Aggregate IR scan compatibility for one profile and the loaded recognizer.
@@ -2312,6 +2406,10 @@ pub enum Response {
         /// daemon older than 0.9.1), which callers must not render as 0.
         #[serde(default)]
         ambient_lit: Option<usize>,
+        /// Updated pose and lighting bucket coverage for this profile after the
+        /// capture completes. Absent from older daemons; omitted when unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<ProfileCoverage>,
     },
     SelfTest {
         passed: bool,
@@ -2996,6 +3094,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             require_eyes_open: false,
             closure_calibrated: false,
@@ -3329,6 +3428,138 @@ mod tests {
         let back: super::CameraGroupProfileSummary =
             serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
         assert_eq!(back, group);
+    }
+
+    #[test]
+    fn profile_coverage_suggested_next_conditions_and_wire_downgrade() {
+        let old_profile = r#"{"name":"P","scans":["s"]}"#;
+        let mut p: super::ProfileSummary = serde_json::from_str(old_profile).unwrap();
+        assert_eq!(p.coverage, None);
+        assert!(serde_json::to_value(&p).unwrap().get("coverage").is_none());
+
+        let cov = super::ProfileCoverage {
+            total_scans: 5,
+            max_scans: 30,
+            classified_scans: 5,
+            yaw: super::PoseYawBuckets {
+                left: 0,
+                center: 5,
+                right: 0,
+            },
+            pitch: super::PosePitchBuckets {
+                up: 0,
+                level: 5,
+                down: 0,
+            },
+            lighting: super::LightingBuckets {
+                dim: 0,
+                normal: 5,
+                bright: 0,
+            },
+        };
+        let suggestions = cov.suggested_next_conditions();
+        assert!(suggestions.iter().any(|s| s.contains("left")));
+        assert!(suggestions.iter().any(|s| s.contains("right")));
+        assert!(suggestions.iter().any(|s| s.contains("dim")));
+        assert!(suggestions.iter().any(|s| s.contains("bright")));
+
+        let full_cov = super::ProfileCoverage {
+            total_scans: 9,
+            max_scans: 30,
+            classified_scans: 9,
+            yaw: super::PoseYawBuckets {
+                left: 3,
+                center: 3,
+                right: 3,
+            },
+            pitch: super::PosePitchBuckets {
+                up: 3,
+                level: 3,
+                down: 3,
+            },
+            lighting: super::LightingBuckets {
+                dim: 3,
+                normal: 3,
+                bright: 3,
+            },
+        };
+        assert_eq!(
+            full_cov.suggested_next_conditions(),
+            vec!["appearance variants (glasses on/off)"]
+        );
+
+        let maxed_cov = super::ProfileCoverage {
+            total_scans: 30,
+            ..full_cov.clone()
+        };
+        assert!(maxed_cov.suggested_next_conditions().is_empty());
+
+        let legacy_cov = super::ProfileCoverage {
+            total_scans: 10,
+            max_scans: 30,
+            classified_scans: 0,
+            yaw: super::PoseYawBuckets::default(),
+            pitch: super::PosePitchBuckets::default(),
+            lighting: super::LightingBuckets::default(),
+        };
+        let legacy_tips = legacy_cov.suggested_next_conditions();
+        assert_eq!(legacy_tips.len(), 1);
+        assert!(legacy_tips[0].contains("coverage"));
+
+        p.coverage = Some(cov.clone());
+        let wire = serde_json::to_value(&p).unwrap();
+        let back: super::ProfileSummary = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back.coverage, Some(cov.clone()));
+        #[derive(serde::Deserialize)]
+        struct OldProfile {
+            name: String,
+            scans: Vec<String>,
+        }
+        let old_reader: OldProfile = serde_json::from_value(wire).unwrap();
+        assert_eq!(old_reader.name, "P");
+        assert_eq!(old_reader.scans, ["s"]);
+
+        // Response::Enrolled without coverage decodes to None and omits key when None.
+        let enrolled_none = super::Response::Enrolled {
+            profile: "P".into(),
+            created: true,
+            added: 5,
+            total: 5,
+            room: Some(25),
+            added_scans: vec![],
+            ambient_lit: Some(0),
+            coverage: None,
+        };
+        let v_none = serde_json::to_value(&enrolled_none).unwrap();
+        assert!(v_none["Enrolled"].get("coverage").is_none());
+
+        let enrolled_some = super::Response::Enrolled {
+            profile: "P".into(),
+            created: true,
+            added: 5,
+            total: 5,
+            room: Some(25),
+            added_scans: vec![],
+            ambient_lit: Some(0),
+            coverage: Some(cov.clone()),
+        };
+        let mut v_some = serde_json::to_value(&enrolled_some).unwrap();
+        let decoded_some: super::Response = serde_json::from_value(v_some.clone()).unwrap();
+        let super::Response::Enrolled { coverage, .. } = decoded_some else {
+            panic!("expected Enrolled");
+        };
+        assert_eq!(coverage, Some(cov));
+
+        v_some["Enrolled"]
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage")
+            .expect("coverage serialized");
+        let decoded_old: super::Response = serde_json::from_value(v_some).unwrap();
+        let super::Response::Enrolled { coverage, .. } = decoded_old else {
+            panic!("expected Enrolled");
+        };
+        assert_eq!(coverage, None);
     }
 
     #[test]
@@ -3879,6 +4110,7 @@ mod tests {
             room: Some(22),
             added_scans: vec!["scan1".into()],
             ambient_lit: Some(2),
+            coverage: None,
         };
         let mut v = serde_json::to_value(&full).expect("serialize");
         let obj = v
@@ -4883,6 +5115,7 @@ mod tests {
                 room: Some(27),
                 added_scans: vec![],
                 ambient_lit: Some(0),
+                coverage: None,
             },
             Response::Enrolled {
                 profile: "Face Profile 1".into(),
@@ -4892,6 +5125,26 @@ mod tests {
                 room: Some(22),
                 added_scans: vec!["scan8".into()],
                 ambient_lit: Some(2),
+                coverage: Some(ProfileCoverage {
+                    total_scans: 8,
+                    max_scans: 30,
+                    classified_scans: 1,
+                    yaw: PoseYawBuckets {
+                        left: 0,
+                        center: 1,
+                        right: 0,
+                    },
+                    pitch: PosePitchBuckets {
+                        up: 0,
+                        level: 1,
+                        down: 0,
+                    },
+                    lighting: LightingBuckets {
+                        dim: 0,
+                        normal: 0,
+                        bright: 1,
+                    },
+                }),
             },
         ] {
             let wire = serde_json::to_string(&r).unwrap();
@@ -4906,6 +5159,7 @@ mod tests {
                         room: r1,
                         added_scans: s1,
                         ambient_lit: l1,
+                        coverage: cov1,
                     },
                     Response::Enrolled {
                         profile: p2,
@@ -4915,9 +5169,13 @@ mod tests {
                         room: r2,
                         added_scans: s2,
                         ambient_lit: l2,
+                        coverage: cov2,
                     },
                 ) => {
-                    assert_eq!((p1, c1, a1, t1, r1, s1, l1), (p2, c2, a2, t2, r2, s2, l2));
+                    assert_eq!(
+                        (p1, c1, a1, t1, r1, s1, l1, cov1),
+                        (p2, c2, a2, t2, r2, s2, l2, cov2)
+                    );
                 }
                 _ => panic!("Enrolled did not round-trip to Enrolled"),
             }

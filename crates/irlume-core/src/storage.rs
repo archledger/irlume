@@ -106,6 +106,22 @@ pub struct FaceScan {
     /// cost ADR-0024 accepts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<u64>,
+    /// Signed horizontal head yaw (`HeadPose::yaw_signed`, negative = image-left,
+    /// positive = image-right) at capture. Display and coverage metadata only,
+    /// never a matching input. Omitted when absent so legacy scans re-serialize
+    /// byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaw: Option<f32>,
+    /// Mean 8-bit RGB frame brightness (`0.0..=255.0`) at capture. Display and
+    /// coverage metadata only, never a matching input. Omitted when absent so
+    /// legacy scans re-serialize byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb_brightness: Option<f32>,
+    /// Whether ambient room light dominated the IR burst at capture. Display
+    /// and coverage metadata only, never a matching input. Omitted when absent
+    /// so legacy scans re-serialize byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_lit: Option<bool>,
 }
 
 /// Now as unix seconds for a scan's [`FaceScan::captured_at`]; `None` when
@@ -159,6 +175,101 @@ impl FaceProfile {
             .iter()
             .filter(|s| recognizer_space_matches(s.embed_space.as_deref(), space))
             .count()
+    }
+
+    /// Compute deterministic pose and lighting bucket coverage strictly over
+    /// scans compatible with `space` (same filter as [`Self::scans_in`]).
+    ///
+    /// Display and enrollment-guidance metadata only; never a matching input.
+    /// Legacy scans lacking `yaw`, `rgb_brightness`, and `ambient_lit` do not
+    /// increment `classified_scans`, and non-finite or unrecorded (`pitch == 0.0`)
+    /// values are ignored.
+    #[must_use]
+    pub fn coverage_in(&self, space: &str) -> irlume_common::ProfileCoverage {
+        const YAW_CENTER_LIMIT: f32 = 0.10;
+        const PITCH_DEFAULT_NEUTRAL: f32 = 0.50;
+        const PITCH_LEVEL_TOL: f32 = 0.08;
+        const RGB_DIM_MAX: f32 = 70.0;
+        const RGB_BRIGHT_MIN: f32 = 170.0;
+
+        let matching: Vec<&FaceScan> = self
+            .scans
+            .iter()
+            .filter(|s| recognizer_space_matches(s.embed_space.as_deref(), space))
+            .collect();
+
+        let mut pitches: Vec<f32> = matching
+            .iter()
+            .map(|s| s.pitch)
+            .filter(|&p| p.is_finite() && p > 0.0)
+            .collect();
+        let pitch_neutral = if pitches.len() >= 2 {
+            pitches.sort_by(f32::total_cmp);
+            pitches[pitches.len() / 2]
+        } else {
+            PITCH_DEFAULT_NEUTRAL
+        };
+        let pitch_lo = pitch_neutral - PITCH_LEVEL_TOL;
+        let pitch_hi = pitch_neutral + PITCH_LEVEL_TOL;
+
+        let mut cov = irlume_common::ProfileCoverage {
+            total_scans: matching.len(),
+            max_scans: MAX_SCANS_PER_PROFILE,
+            classified_scans: 0,
+            yaw: irlume_common::PoseYawBuckets::default(),
+            pitch: irlume_common::PosePitchBuckets::default(),
+            lighting: irlume_common::LightingBuckets::default(),
+        };
+
+        for s in matching {
+            let has_yaw = if let Some(yaw) = s.yaw.filter(|v| v.is_finite()) {
+                if yaw < -YAW_CENTER_LIMIT {
+                    cov.yaw.left += 1;
+                } else if yaw > YAW_CENTER_LIMIT {
+                    cov.yaw.right += 1;
+                } else {
+                    cov.yaw.center += 1;
+                }
+                true
+            } else {
+                false
+            };
+
+            if s.pitch.is_finite() && s.pitch > 0.0 {
+                if s.pitch < pitch_lo {
+                    cov.pitch.up += 1;
+                } else if s.pitch > pitch_hi {
+                    cov.pitch.down += 1;
+                } else {
+                    cov.pitch.level += 1;
+                }
+            }
+
+            let has_lighting = if s.ambient_lit == Some(true) {
+                cov.lighting.bright += 1;
+                true
+            } else if let Some(b) = s
+                .rgb_brightness
+                .filter(|v| v.is_finite() && (0.0..=255.0).contains(v))
+            {
+                if b < RGB_DIM_MAX {
+                    cov.lighting.dim += 1;
+                } else if b > RGB_BRIGHT_MIN {
+                    cov.lighting.bright += 1;
+                } else {
+                    cov.lighting.normal += 1;
+                }
+                true
+            } else {
+                false
+            };
+
+            if has_yaw || has_lighting {
+                cov.classified_scans += 1;
+            }
+        }
+
+        cov
     }
 
     /// This profile's calibration for `space`, or `None`.
@@ -505,6 +616,9 @@ fn migrate(old: LegacyProfile) -> Enrollment {
             ir_brightness: old.ir_brightness_samples.get(i).copied().unwrap_or(0.0),
             pitch: 0.0,        // legacy scans predate pitch calibration
             captured_at: None, // and record no capture time
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         })
         .collect();
     Enrollment {
@@ -2291,6 +2405,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -2548,6 +2665,9 @@ mod tests {
                     ir_brightness: 90.0,
                     pitch: 0.52,
                     captured_at: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    ambient_lit: None,
                 }],
             }],
             require_eyes_open: true,
@@ -5030,6 +5150,9 @@ mod tests {
             ir_brightness: bright,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -5044,6 +5167,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -5097,6 +5223,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -5196,6 +5325,9 @@ mod tests {
                     ir_brightness: 0.0,
                     pitch: 0.0,
                     captured_at: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    ambient_lit: None,
                 },
                 scan_with_ir(1.5, 100.0),
             ],
@@ -5656,6 +5788,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         };
         let mut e = Enrollment::new("u");
         e.profiles.push(FaceProfile {
@@ -5749,5 +5884,192 @@ mod tests {
             // never the sudo shape, whatever HOME is.
             assert!(!privileged_with_foreign_home(1000, "/home/wisbfime"));
         }
+    }
+
+    #[test]
+    fn legacy_face_scan_without_coverage_fields_reserializes_byte_for_byte() {
+        let legacy = FaceScan {
+            name: "Face Scan 1".into(),
+            rgb: vec![0.25, 0.75],
+            ir: None,
+            ir_space: None,
+            embed_space: Some(LEGACY_RECOGNIZER_SPACE.into()),
+            ir_center_edge_ratio: 1.15,
+            ir_brightness: 82.0,
+            pitch: 0.49,
+            captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
+        };
+        let raw = serde_json::to_string(&legacy).unwrap();
+        assert!(!raw.contains("\"yaw\""));
+        assert!(!raw.contains("\"rgb_brightness\""));
+        assert!(!raw.contains("\"ambient_lit\""));
+        let decoded: FaceScan = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.yaw, None);
+        assert_eq!(decoded.rgb_brightness, None);
+        assert_eq!(decoded.ambient_lit, None);
+        let reserialized = serde_json::to_string(&decoded).unwrap();
+        assert_eq!(
+            reserialized, raw,
+            "legacy FaceScan must re-serialize byte-for-byte unchanged"
+        );
+    }
+
+    #[test]
+    fn profile_coverage_classifies_yaw_pitch_lighting_buckets_and_handles_legacy_or_non_finite() {
+        let space = "embed:test-space";
+        let other_space = "embed:other-space";
+        let mk = |name: &str,
+                  embed_space: Option<&str>,
+                  pitch: f32,
+                  yaw: Option<f32>,
+                  rgb_brightness: Option<f32>,
+                  ambient_lit: Option<bool>| FaceScan {
+            name: name.into(),
+            rgb: vec![1.0],
+            ir: None,
+            ir_space: None,
+            embed_space: embed_space.map(String::from),
+            ir_center_edge_ratio: 0.0,
+            ir_brightness: 0.0,
+            pitch,
+            captured_at: None,
+            yaw,
+            rgb_brightness,
+            ambient_lit,
+        };
+
+        // Pure legacy profile: pitch recorded on some scans, pitch=0.0 on others,
+        // no yaw/rgb_brightness/ambient_lit => classified_scans MUST be 0.
+        let legacy_profile = FaceProfile {
+            name: "Legacy".into(),
+            scans: vec![
+                mk("s1", Some(space), 0.50, None, None, None),
+                mk("s2", Some(space), 0.0, None, None, None),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let legacy_cov = legacy_profile.coverage_in(space);
+        assert_eq!(legacy_cov.total_scans, 2);
+        assert_eq!(legacy_cov.max_scans, MAX_SCANS_PER_PROFILE);
+        assert_eq!(legacy_cov.classified_scans, 0);
+        assert_eq!(legacy_cov.yaw, irlume_common::PoseYawBuckets::default());
+        assert_eq!(
+            legacy_cov.lighting,
+            irlume_common::LightingBuckets::default()
+        );
+        // s1 pitch 0.50 falls in level around default 0.50; s2 pitch 0.0 is ignored.
+        assert_eq!(
+            legacy_cov.pitch,
+            irlume_common::PosePitchBuckets {
+                up: 0,
+                level: 1,
+                down: 0,
+            }
+        );
+
+        // Mixed profile with neutral pitch around 0.60, exact threshold edges,
+        // ambient_lit overriding brightness into bright once, other-space scans skipped,
+        // and NaN/infinite/negative values ignored cleanly.
+        let profile = FaceProfile {
+            name: "Mixed".into(),
+            scans: vec![
+                // Left yaw (< -0.10), pitch up (< 0.60 - 0.08 = 0.52), dim (< 70.0)
+                mk(
+                    "s1",
+                    Some(space),
+                    0.45,
+                    Some(-0.15),
+                    Some(69.9),
+                    Some(false),
+                ),
+                // Center yaw (-0.10 exact), pitch level (0.60), normal (70.0 exact)
+                mk(
+                    "s2",
+                    Some(space),
+                    0.60,
+                    Some(-0.10),
+                    Some(70.0),
+                    Some(false),
+                ),
+                // Center yaw (0.10 exact), pitch level (0.60), normal (170.0 exact)
+                mk("s3", Some(space), 0.60, Some(0.10), Some(170.0), None),
+                // Right yaw (> 0.10), pitch down (> 0.60 + 0.08 = 0.68), bright (> 170.0)
+                mk(
+                    "s4",
+                    Some(space),
+                    0.72,
+                    Some(0.20),
+                    Some(170.1),
+                    Some(false),
+                ),
+                // Center yaw (0.0), pitch 0.60, ambient_lit=true overrides normal brightness into bright ONCE
+                mk("s5", Some(space), 0.60, Some(0.0), Some(110.0), Some(true)),
+                // Legacy scan (unclassified) with unrecorded pitch 0.0
+                mk("legacy", Some(space), 0.0, None, None, None),
+                // Non-finite and out-of-range fields must be ignored cleanly
+                mk(
+                    "bad-num",
+                    Some(space),
+                    f32::NAN,
+                    Some(f32::INFINITY),
+                    Some(f32::NAN),
+                    None,
+                ),
+                mk(
+                    "neg-bright",
+                    Some(space),
+                    f32::INFINITY,
+                    Some(f32::NEG_INFINITY),
+                    Some(-10.0),
+                    None,
+                ),
+                // Other recognizer space: completely ignored
+                mk(
+                    "foreign",
+                    Some(other_space),
+                    0.40,
+                    Some(-0.50),
+                    Some(20.0),
+                    Some(true),
+                ),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let cov = profile.coverage_in(space);
+        assert_eq!(cov.total_scans, 8);
+        assert_eq!(cov.max_scans, MAX_SCANS_PER_PROFILE);
+        assert_eq!(cov.classified_scans, 5);
+        assert_eq!(
+            cov.yaw,
+            irlume_common::PoseYawBuckets {
+                left: 1,
+                center: 3,
+                right: 1,
+            }
+        );
+        // Valid finite pitches > 0: [0.45, 0.60, 0.60, 0.60, 0.72] -> median = 0.60.
+        // up (< 0.52): 0.45 (1); level (0.52..=0.68): 0.60 x3 (3); down (> 0.68): 0.72 (1).
+        assert_eq!(
+            cov.pitch,
+            irlume_common::PosePitchBuckets {
+                up: 1,
+                level: 3,
+                down: 1,
+            }
+        );
+        // dim: 69.9 (1); normal: 70.0, 170.0 (2); bright: 170.1, ambient_lit=true (2).
+        assert_eq!(
+            cov.lighting,
+            irlume_common::LightingBuckets {
+                dim: 1,
+                normal: 2,
+                bright: 2,
+            }
+        );
     }
 }

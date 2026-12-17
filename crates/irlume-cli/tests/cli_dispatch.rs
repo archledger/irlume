@@ -277,6 +277,7 @@ fn one_profile() -> Vec<ProfileSummary> {
         live_recognizer: None,
         ir: None,
         scan_captured_at: Vec::new(),
+        coverage: None,
     }]
 }
 
@@ -1113,6 +1114,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
             room: Some(22),
             added_scans: Vec::new(),
             ambient_lit: None,
+            coverage: None,
         },
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
@@ -1527,6 +1529,7 @@ fn a_username_matching_a_subcommand_is_not_eaten_by_the_scan() {
                 room: None,
                 added_scans: vec!["scan-1".into()],
                 ambient_lit: None,
+                coverage: None,
             },
             _ => Response::Error("unexpected request".into()),
         }

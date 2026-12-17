@@ -124,6 +124,7 @@ fn guided_enrollment_uses_one_batch_after_one_countdown() {
                 room: Some(20),
                 added_scans: vec![],
                 ambient_lit: Some(0),
+                coverage: None,
             },
         ] {
             writeln!(socket, "{}", serde_json::to_string(&response).unwrap()).unwrap();
@@ -306,6 +307,7 @@ fn exercise_guided_session(viewfinder: bool, send_geometry: bool) -> Vec<WMsg> {
                 room: Some(20),
                 added_scans: vec![],
                 ambient_lit: Some(0),
+                coverage: None,
             },
         ] {
             writeln!(socket, "{}", serde_json::to_string(&response).unwrap()).unwrap();
@@ -1102,6 +1104,7 @@ fn task2_review_same_explicit_generation_can_continue_or_undo_a_merge() {
                     room: Some(4),
                     added_scans: vec![],
                     ambient_lit: Some(0),
+                    coverage: None,
                 };
                 writeln!(socket, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
                 serde_json::from_str(&line).unwrap()

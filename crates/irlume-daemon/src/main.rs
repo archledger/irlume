@@ -6101,6 +6101,7 @@ fn summarize_enrollment(
                             ir_dim,
                         )),
                         scan_captured_at,
+                        coverage: None,
                     }
                 })
                 .collect(),
@@ -10964,6 +10965,7 @@ fn dispatch_after_authorization(
                     room: Some(out.room),
                     added_scans: out.added_scans,
                     ambient_lit: Some(out.ambient_lit),
+                    coverage: None,
                 },
                 Ok(out) => Response::Ok(format!(
                     "added {} to '{profile}' ({total} scans for the loaded recognizer)",
@@ -11964,6 +11966,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             room: Some(irlume_core::storage::MAX_SCANS_PER_PROFILE.saturating_sub(scans)),
             added_scans: Vec::new(),
             ambient_lit: Some(ambient_lit),
+            coverage: None,
         },
         irlume_auth::EnrollOutcome::Merged {
             name,
@@ -11980,6 +11983,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             room: Some(room),
             added_scans,
             ambient_lit: Some(ambient_lit),
+            coverage: None,
         },
     }
 }
@@ -14321,6 +14325,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -14373,6 +14380,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -14419,6 +14429,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         };
         let mut p = FaceProfile {
             name: "P".into(),
@@ -14510,6 +14523,7 @@ mod tests {
                 room,
                 added_scans,
                 ambient_lit,
+                ..
             } => {
                 assert_eq!(profile, "Face Profile 1");
                 assert_eq!(
@@ -18231,6 +18245,7 @@ mod tests {
                                 live_recognizer: None,
                                 ir: None,
                                 scan_captured_at: Vec::new(),
+                                coverage: None,
                             }],
                             require_eyes_open: false,
                             closure_calibrated: false,
@@ -20347,6 +20362,7 @@ mod tests {
                     live_recognizer: None,
                     ir: None,
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 ir_ratio_calibrated: true,
                 camera_groups: Vec::new(),
@@ -23053,6 +23069,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -26107,6 +26126,7 @@ mod tests {
                     live_recognizer: None,
                     ir: None,
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 ir_ratio_calibrated: false,
                 camera_groups: Vec::new(),
@@ -32018,6 +32038,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -32113,6 +32136,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -32782,6 +32808,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

@@ -3303,6 +3303,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -3323,6 +3324,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -3352,6 +3354,7 @@ mod tests {
                 live_recognizer: Some("embed:model-b".into()),
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -4139,6 +4142,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             true,
         );

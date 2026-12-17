@@ -6718,6 +6718,7 @@ fn profiles_listing_renders_profiles_and_toggle_state() {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             require_eyes_open: true,
             closure_calibrated: false,
@@ -6767,6 +6768,7 @@ fn profile_ir_listing_text_and_json_keep_counts_and_targeted_refresh_command() {
                         calibration_withheld: true,
                     }),
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 require_eyes_open: false,
                 closure_calibrated: false,
@@ -6822,6 +6824,7 @@ fn profile_recognizer_refresh_hint_keeps_the_selected_account() {
                     live_recognizer: Some("embed:current".into()),
                     ir: None,
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 require_eyes_open: false,
                 closure_calibrated: false,
@@ -7061,6 +7064,7 @@ fn split_camera_choice_cli_forwards_user_profile_and_scans_without_reset() {
         room: Some(27),
         added_scans: vec!["Scan 1".into(), "Scan 2".into(), "Scan 3".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, err) = run(&mut sb.cmd(&[
         "enroll",
@@ -7352,6 +7356,7 @@ fn enroll_reports_a_new_profile_and_forwards_the_flags() {
         room: Some(27),
         added_scans: vec!["Scan 1".into(), "Scan 2".into(), "Scan 3".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, _) = run(&mut sb.cmd(&[
         "enroll", "--user", "tester", "--name", "Night", "--scans", "3",
@@ -7393,6 +7398,7 @@ fn enroll_merge_points_at_add_scan() {
         room: Some(22),
         added_scans: vec!["Scan 7".into(), "Scan 8".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, _) = run(&mut sb.cmd(&["enroll", "--user", "tester"]));
     assert_eq!(code, 0);
@@ -7461,6 +7467,7 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             require_eyes_open: false,
             closure_calibrated: false,
@@ -7588,6 +7595,7 @@ fn setup_walks_every_step_noninteractively() {
             room: Some(24),
             added_scans: Vec::new(),
             ambient_lit: None,
+            coverage: None,
         },
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),

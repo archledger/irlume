@@ -238,3 +238,36 @@ their sources, qualification applicability, and why any profile was ignored.
   modules (contributor cost); runtime crowd telemetry (rejected: privacy).
   The highest-value near-term work is the calibrated camera-tune
   measurement path, not a loader full of speculative knobs.
+
+## Amendment 2026-12-16: Schema v2 optional capture preferences and shared runtime loader
+
+Accepted for schema v2 plumbing (per-camera `.toml` files remain gated on
+recorded hardware evidence; no speculative profiles ship ahead of measurement).
+
+1. **Schema version 2 (`[capture]`):** The loader accepts `schema_version = 1`
+   (evidence-only; declaring `[capture]` in v1 is rejected) and
+   `schema_version = 2` (optional `[capture]` table under
+   `#[serde(deny_unknown_fields)]`), rejecting all other versions. Supported
+   `[capture]` fields:
+   - `preferred_rgb_format`: optional `"YUYV"`, `"NV12"`, or `"MJPG"` (ADR-0045
+     Phase 2).
+   - `preferred_rgb_bus_speed`: optional `"any"` (default), `"usb2"`
+     (`0 < speed_millimbps <= 480_000`), or `"usb3"`
+     (`speed_millimbps >= 5_000_000`). Rejected if set without
+     `preferred_rgb_format`.
+   - `parallel_stream_start`: optional boolean opt-in for concurrent stream
+     startup on profiled dual-VideoControl devices.
+2. **Idempotent shared loader (`irlumed` and `irlume doctor` parity):**
+   `profiles::load_and_install_default()` loads `/usr/share/irlume/cameras.d`
+   at daemon startup, logs v1 and v2 counts and ignored refusals, and installs
+   the immutable table into a process-wide `OnceLock`. Read-only probes such as
+   `irlume doctor` call `profiles::runtime_profiles()`, which lazily loads the
+   same directory once (treating an absent directory as empty) so both paths
+   resolve identical preferences without IPC drift.
+3. **Preserved layer boundaries and automatic fallback:** Schema v2 preferences
+   never manufacture or bypass ADR-0007 capture qualifications, delivered-rate
+   floors, or explicit diagnostic `--rgb-format` overrides, and never override
+   the hardware-verified Logitech BRIO `800x600 YUYV` concurrent quirk. When
+   `VIDIOC_S_FMT` or `VIDIOC_TRY_FMT` rejects or alters a profile-preferred
+   format, negotiation logs via `dlog!` and falls back to the compiled
+   `DECODABLE_RGB` order.

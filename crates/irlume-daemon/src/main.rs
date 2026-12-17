@@ -872,11 +872,11 @@ fn main() {
             jout_warn!("irlumed: WARNING: could not set {DAEMON_SOCKET_MODE:o} on {socket}: {e}");
         }
     }
-    // ADR-0023 shipped camera profiles: optional, read-only, evidence-only
-    // in schema v1 (zero executable tuning fields per the Phase B per-field
-    // decisions). Every refusal is named in the journal; loading changes no
-    // capture behavior. A missing directory is an empty set, not an error.
-    match irlume_auth::profiles::load_dir(std::path::Path::new("/usr/share/irlume/cameras.d")) {
+    // ADR-0023 shipped camera profiles: optional, read-only, evidence-only in
+    // schema v1 and optional capture preferences (with runtime fallback) in
+    // schema v2 (ADR-0045 Phase 2). Every refusal is named in the journal; a
+    // missing directory is an empty set, not an error.
+    match irlume_auth::profiles::load_and_install_default() {
         Ok(loaded) => {
             for ignored in &loaded.ignored {
                 jout_warn!(
@@ -886,9 +886,23 @@ fn main() {
                 );
             }
             if !loaded.profiles.is_empty() {
+                let v1_count = loaded
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.schema_version == irlume_auth::profiles::PROFILE_SCHEMA_VERSION_V1
+                    })
+                    .count();
+                let v2_count = loaded
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.schema_version == irlume_auth::profiles::PROFILE_SCHEMA_VERSION_V2
+                    })
+                    .count();
                 jout_info!(
-                    "irlumed: {} camera profile(s) loaded (identity + evidence; \
-                     no executable fields in schema v1)",
+                    "irlumed: {} camera profile(s) loaded ({v1_count} v1 evidence-only, \
+                     {v2_count} v2 capture-preference)",
                     loaded.profiles.len()
                 );
             }

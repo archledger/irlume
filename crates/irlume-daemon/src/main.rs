@@ -12835,6 +12835,7 @@ mod tests {
         refused.close();
         let request = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -15846,6 +15847,7 @@ mod tests {
         DeleteAllFaceData => Request::DeleteAllFaceData { user: u() },
         Authenticate => Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: u(),
             service: Some("kde".into()),
@@ -15853,6 +15855,7 @@ mod tests {
         },
         VerifyTest => Request::VerifyTest {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: u(),
         },
@@ -17255,6 +17258,7 @@ mod tests {
         let nobody = peer(NOBODY);
         let auth = |service: Option<&str>, intent_confirmation| Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: service.map(str::to_string),
@@ -17318,6 +17322,7 @@ mod tests {
         let response = dispatch_before_engine(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: "root".into(),
                 service: Some("sudo".into()),
@@ -17430,6 +17435,7 @@ mod tests {
         let typed_auth = pregate(
             &Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -17451,6 +17457,7 @@ mod tests {
         let prose_auth = pregate(
             &Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -17676,6 +17683,7 @@ mod tests {
             for typed_req in [
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: true,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -17683,6 +17691,7 @@ mod tests {
                 },
                 Request::VerifyTest {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: true,
                     user: user.into(),
                 },
@@ -17826,6 +17835,7 @@ mod tests {
                 Request::IdentifyFor { user: user.into() },
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -17928,6 +17938,7 @@ mod tests {
         };
         let authenticate = |structured_errors| Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors,
             user: user.into(),
             service: Some("kde".into()),
@@ -18101,6 +18112,7 @@ mod tests {
         match dispatch_before_engine(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -18122,6 +18134,7 @@ mod tests {
         match dispatch_before_engine(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -18847,6 +18860,7 @@ mod tests {
         let _g = test_support::env_read();
         let authenticate = |user: &str| Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             service: Some("sudo".into()),
@@ -18953,6 +18967,7 @@ mod tests {
         let wire = |user: &str| {
             let mut line = serde_json::to_string(&Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: user.into(),
                 service: Some("sudo".into()),
@@ -19332,6 +19347,7 @@ mod tests {
             (
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -19342,6 +19358,7 @@ mod tests {
             (
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -19438,6 +19455,7 @@ mod tests {
         };
         let request = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -19800,6 +19818,7 @@ mod tests {
         let user = users::name_for_uid(unsafe { libc::geteuid() }).unwrap();
         let request = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             user: user.clone(),
             service: None,
             intent_confirmation: None,
@@ -19898,6 +19917,7 @@ mod tests {
                     let req = Request::Authenticate {
                         user: "root".into(),
                         guidance: opt_in,
+                        extended_guidance: false,
                         service: service.map(String::from),
                         intent_confirmation: None,
                         structured_errors: true,
@@ -19918,9 +19938,10 @@ mod tests {
                     });
                     assert!(job.payload.link.claim());
                     assert_eq!(job.payload.scope.wants_verification_guidance(), expected);
-                    job.payload
-                        .scope
-                        .verification_guidance(Some(Instant::now() + Duration::from_secs(5)));
+                    job.payload.scope.verification_guidance(Some((
+                        irlume_common::AuthGuidance::LookTowardCamera,
+                        Instant::now() + Duration::from_secs(5),
+                    )));
                     let mut reader = BufReader::new(stream);
                     let mut response = || {
                         let mut line = String::new();
@@ -19965,6 +19986,7 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let request = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             user: "root".into(),
             service: None,
             intent_confirmation: None,
@@ -20024,6 +20046,7 @@ mod tests {
             let (mut client, server) = UnixStream::pair().unwrap();
             let request = Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 user: "root".into(),
                 service: None,
                 intent_confirmation: None,
@@ -20077,6 +20100,7 @@ mod tests {
             let user = users::name_for_uid(peer.uid).expect("test user exists");
             let request = Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 user,
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -21206,6 +21230,7 @@ mod tests {
         let verify = dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 user: user.clone(),
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -21446,6 +21471,7 @@ mod tests {
                 Request::KeyringInfo { user: name.clone() },
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: name.clone(),
                     service: Some("kde".into()),
@@ -21837,6 +21863,7 @@ mod tests {
     fn trace_correlation_ignores_a_client_supplied_operation_id() {
         let mut wire = serde_json::to_value(Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "carol".into(),
             service: Some("sudo".into()),
@@ -22618,6 +22645,7 @@ mod tests {
         let _g = env_lock();
         let sudo_with = |attestation| Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -22987,6 +23015,7 @@ mod tests {
             },
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: "a/b".into(),
                 service: None,
@@ -23056,6 +23085,7 @@ mod tests {
         match dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: None,
@@ -23113,6 +23143,7 @@ mod tests {
                 users::name_for_uid(unsafe { libc::getuid() }).unwrap_or_else(|| "root".into());
             let request = Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: local_user,
                 // A screen-unlock service so the convenience-tier engine
@@ -23288,6 +23319,7 @@ mod tests {
         match dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: Some("kde".into()),
@@ -23337,6 +23369,7 @@ mod tests {
         let me = crate::users::name_for_uid(uid).expect("own account");
         let verify = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: me.clone(),
             service: None,
@@ -23371,6 +23404,7 @@ mod tests {
         let response = dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: me.clone(),
                 service: Some("kde".into()),
@@ -23760,6 +23794,7 @@ mod tests {
             match dispatch(
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: "carol".into(),
                     service: Some(service.into()),
@@ -23802,6 +23837,7 @@ mod tests {
         match dispatch(
             Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: user.clone(),
             },
@@ -23835,6 +23871,7 @@ mod tests {
             match dispatch(
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: true,
                     user: user.clone(),
                     service: service.clone(),
@@ -23887,6 +23924,7 @@ mod tests {
         let auth_reply = dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: user.clone(),
                 service: None,
@@ -23898,6 +23936,7 @@ mod tests {
         let test_reply = dispatch(
             Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: user.clone(),
             },
@@ -23960,6 +23999,7 @@ mod tests {
         let reply = dispatch(
             Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user,
             },
@@ -23993,6 +24033,7 @@ mod tests {
         let _g = env_lock();
         let req = Request::VerifyTest {
             guidance: false,
+            extended_guidance: false,
             structured_errors: true,
             user: "root".into(),
         };
@@ -24042,6 +24083,7 @@ mod tests {
         let ready = std::sync::atomic::AtomicBool::new(true);
         let wire = serde_json::to_string(&Request::VerifyTest {
             guidance: false,
+            extended_guidance: false,
             structured_errors: true,
             user,
         })
@@ -24079,6 +24121,7 @@ mod tests {
         let reply = dispatch_before_engine(
             Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: user.clone(),
             },
@@ -24163,6 +24206,7 @@ mod tests {
         match dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -24202,6 +24246,7 @@ mod tests {
             dispatch(
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: false,
                     user: user.clone(),
                     service: Some("kde".into()),
@@ -24353,6 +24398,7 @@ mod tests {
             .is_none());
         let authenticate = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             service: None,
@@ -24549,6 +24595,7 @@ mod tests {
         let (me, owner) = own_account();
         let request = || Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             user: me.clone(),
             service: Some("kde-fingerprint".into()),
             structured_errors: false,
@@ -24719,6 +24766,7 @@ mod tests {
         assert_ne!(then, now, "the test does not run as nobody");
         let authenticate = || Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -24821,6 +24869,7 @@ mod tests {
         assert!(refused(&response), "{response:?}");
         let authenticate = Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             service: Some("kde-fingerprint".into()),
@@ -24915,6 +24964,7 @@ mod tests {
         let me = users::name_for_uid(then).expect("own name");
         let authenticate = |user: &str| Request::Authenticate {
             guidance: false,
+            extended_guidance: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -25439,6 +25489,7 @@ mod tests {
                         dispatch(
                             Request::Authenticate {
                                 guidance: false,
+                                extended_guidance: false,
                                 structured_errors: false,
                                 user: user.clone(),
                                 service: Some("kde".into()),
@@ -25511,6 +25562,7 @@ mod tests {
                 dispatch(
                     Request::Authenticate {
                         guidance: false,
+                        extended_guidance: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -25599,6 +25651,7 @@ mod tests {
                     dispatch(
                         Request::Authenticate {
                             guidance: false,
+                            extended_guidance: false,
                             structured_errors: false,
                             user: user.clone(),
                             service: Some("kde".into()),
@@ -25635,6 +25688,7 @@ mod tests {
                 dispatch(
                     Request::Authenticate {
                         guidance: false,
+                        extended_guidance: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -25684,6 +25738,7 @@ mod tests {
         match dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -27800,6 +27855,7 @@ mod tests {
             let verify = dispatch(
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     user: user.clone(),
                     service: Some("plasmalogin".into()),
                     structured_errors: false,
@@ -30688,6 +30744,7 @@ mod tests {
         let resp = dispatch(
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),

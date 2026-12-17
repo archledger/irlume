@@ -2339,6 +2339,7 @@ fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Respo
     let reply = irlume_common::client::request_before_deadline(
         &Request::VerifyTest {
             guidance: false,
+            extended_guidance: false,
             user: user.clone(),
             structured_errors: true,
         },
@@ -2349,6 +2350,7 @@ fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Respo
         return irlume_common::client::request_before_deadline(
             &Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 user,
                 service: None,
                 intent_confirmation: None,
@@ -2438,6 +2440,7 @@ pub fn auth_test(args: &[String]) -> ExitCode {
                 let hint = match state {
                     irlume_common::AuthGuidance::LookTowardCamera => Some("look-toward-camera"),
                     irlume_common::AuthGuidance::Clear => None,
+                    _ => return,
                 };
                 stream.progress("guidance", json!({ "hint": hint }));
             });
@@ -3013,6 +3016,7 @@ mod tests {
                 serde_json::from_str::<Request>(&line1).unwrap(),
                 Request::VerifyTest {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: true,
                     ref user,
                 } if user == "alice"
@@ -3026,6 +3030,7 @@ mod tests {
                 serde_json::from_str::<Request>(&line2).unwrap(),
                 Request::Authenticate {
                     guidance: false,
+                    extended_guidance: false,
                     structured_errors: true,
                     ref user,
                     service: None,

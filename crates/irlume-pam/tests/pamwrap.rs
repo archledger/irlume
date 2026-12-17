@@ -1693,6 +1693,7 @@ fn pamwrap_privileged_yes_prompts_once_and_attests_every_service() {
         match &pair[1] {
             Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user,
                 service,

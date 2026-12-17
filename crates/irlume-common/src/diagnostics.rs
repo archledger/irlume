@@ -1362,9 +1362,15 @@ pub trait DiagnosticSink: Send + Sync {
         false
     }
 
-    /// Request-local feedback only, never a trace or support event. A deadline
-    /// shows the generic positioning hint until then; `None` retires it.
-    fn verification_guidance(&self, _until: Option<std::time::Instant>) {}
+    /// Whether the opted-in verification connection requested multi-hint
+    /// detailed coaching rather than legacy coarse guidance.
+    fn wants_extended_verification_guidance(&self) -> bool {
+        false
+    }
+
+    /// Request-local feedback only, never a trace or support event. A hint and
+    /// deadline show that advisory transition until then; `None` retires it.
+    fn verification_guidance(&self, _state: Option<(crate::AuthGuidance, std::time::Instant)>) {}
 
     fn emit_share_safe(&self, _kind: ShareSafeEventKind) {}
 

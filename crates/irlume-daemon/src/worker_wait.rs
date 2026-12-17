@@ -299,7 +299,10 @@ mod tests {
                     Instant::now() + Duration::from_secs(6),
                 )
             });
-            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(1)));
+            scope.verification_guidance(Some((
+                AuthGuidance::LookTowardCamera,
+                Instant::now() + Duration::from_secs(1),
+            )));
             assert!(matches!(
                 read_response(&mut reader),
                 Response::AuthGuidance(AuthGuidance::LookTowardCamera)
@@ -308,7 +311,10 @@ mod tests {
                 read_response(&mut reader),
                 Response::AuthGuidance(AuthGuidance::Clear)
             ));
-            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(5)));
+            scope.verification_guidance(Some((
+                AuthGuidance::LookTowardCamera,
+                Instant::now() + Duration::from_secs(5),
+            )));
             tx.send(Response::Error("terminal".into()).into()).unwrap();
             assert!(matches!(read_response(&mut reader),Response::Error(s) if s=="terminal"));
             waiter.join().unwrap().unwrap();
@@ -328,7 +334,10 @@ mod tests {
         wake.enable_guidance(&mut scope);
         assert!(scope.clone().wants_verification_guidance());
         assert!(!other.wants_verification_guidance());
-        scope.verification_guidance(Some(Instant::now() + Duration::from_secs(3)));
+        scope.verification_guidance(Some((
+            AuthGuidance::LookTowardCamera,
+            Instant::now() + Duration::from_secs(3),
+        )));
         scope.verification_guidance(None);
         let (server, client) = UnixStream::pair().unwrap();
         wake.pump_guidance(&server, Instant::now()).unwrap();
@@ -357,12 +366,12 @@ mod tests {
         let mut reader = BufReader::new(client);
         let now = Instant::now();
         let deadline = now + Duration::from_secs(5);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
         scope.verification_guidance(None);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, now).unwrap();
         drop(server);
         assert!(matches!(
@@ -408,14 +417,14 @@ mod tests {
             filled
         };
         let filled = fill(&mut server);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, Instant::now()).unwrap();
         assert!(!wake.shown);
         scope.verification_guidance(None);
         client.read_exact(&mut vec![0; filled]).unwrap();
         wake.pump_guidance(&server, Instant::now()).unwrap();
         assert!(!wake.shown);
-        scope.verification_guidance(Some(deadline));
+        scope.verification_guidance(Some((AuthGuidance::LookTowardCamera, deadline)));
         wake.pump_guidance(&server, Instant::now()).unwrap();
         assert!(wake.shown);
         assert!(matches!(

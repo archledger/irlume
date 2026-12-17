@@ -922,9 +922,9 @@ impl DiagnosticSink for OperationScope {
         self.guidance.is_some()
     }
 
-    fn verification_guidance(&self, until: Option<Instant>) {
+    fn verification_guidance(&self, state: Option<(irlume_common::AuthGuidance, Instant)>) {
         if let Some(hint) = &self.guidance {
-            hint.publish(until);
+            hint.publish(state.map(|(_, until)| until));
         }
     }
 

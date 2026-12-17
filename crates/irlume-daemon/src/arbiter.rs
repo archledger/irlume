@@ -783,6 +783,7 @@ mod tests {
         assert_eq!(
             classify(&Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: false,
                 user: "u".into(),
                 service: None,
@@ -820,6 +821,7 @@ mod tests {
         assert_eq!(
             classify(&Request::VerifyTest {
                 guidance: false,
+                extended_guidance: false,
                 structured_errors: true,
                 user: "u".into(),
             }),

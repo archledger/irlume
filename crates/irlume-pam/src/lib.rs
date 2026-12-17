@@ -1420,6 +1420,7 @@ fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestat
         .is_some_and(irlume_common::pam_service::ServiceKind::wants_consent_instruction);
     match request(&Request::Authenticate {
         guidance: false,
+        extended_guidance: false,
         structured_errors: false,
         user: user.to_string(),
         service,

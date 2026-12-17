@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 #[test]
 fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
     use crate::guidance::Miss;
+    use irlume_common::AuthGuidance;
     use std::sync::Mutex;
     #[derive(Default)]
-    struct Sink(Mutex<Vec<Option<Instant>>>);
+    struct Sink(Mutex<Vec<Option<(AuthGuidance, Instant)>>>);
     impl irlume_common::diagnostics::DiagnosticSink for Sink {
         fn wants_verification_guidance(&self) -> bool {
             true
         }
-        fn verification_guidance(&self, until: Option<Instant>) {
-            self.0.lock().unwrap().push(until);
+        fn verification_guidance(&self, state: Option<(AuthGuidance, Instant)>) {
+            self.0.lock().unwrap().push(state);
         }
     }
     let _guard = env_guard();
@@ -35,7 +36,10 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
             |engine, hint| {
                 calls += 1;
                 if calls == 3 {
-                    assert_eq!(*sink.0.lock().unwrap(), [Some(end)]);
+                    assert_eq!(
+                        *sink.0.lock().unwrap(),
+                        [Some((AuthGuidance::LookTowardCamera, end))]
+                    );
                     return Err(CapturePathError::ConcurrentPair(
                         irlume_common::Error::Hardware("tail".into()),
                     ));
@@ -56,7 +60,10 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
         );
         if expected {
             assert!(matches!(outcome, Err(CapturePathError::ConcurrentPair(_))));
-            assert_eq!(*sink.0.lock().unwrap(), [Some(end), None]);
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((AuthGuidance::LookTowardCamera, end)), None]
+            );
         } else {
             assert!(outcome.is_ok());
             assert_eq!(calls, 2);

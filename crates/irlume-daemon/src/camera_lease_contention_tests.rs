@@ -167,6 +167,7 @@ mod camera_lease_contention {
             write_enrollment(&sb.dir, &enrollment);
             let authenticate = |structured_errors: bool| Request::Authenticate {
                 guidance: false,
+                extended_guidance: false,
                 user: user.clone(),
                 service: Some("gdm-password".into()),
                 structured_errors,

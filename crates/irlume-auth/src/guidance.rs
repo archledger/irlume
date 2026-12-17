@@ -2,6 +2,7 @@
 // Copyright the irlume contributors.
 
 use irlume_common::diagnostics::DiagnosticSink;
+use irlume_common::AuthGuidance;
 use irlume_liveness::{Cues, Signals, Verdict};
 use irlume_vision::Detection;
 use std::time::{Duration, Instant};
@@ -90,7 +91,10 @@ impl<'a> Guidance<'a> {
                     && now.saturating_duration_since(since) >= Duration::from_millis(100)
                 {
                     self.visible = true;
-                    self.sink.verification_guidance(Some(self.deadline));
+                    self.sink.verification_guidance(Some((
+                        AuthGuidance::LookTowardCamera,
+                        self.deadline,
+                    )));
                 }
                 return;
             }
@@ -119,13 +123,13 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Sink(Mutex<Vec<Option<Instant>>>);
+    struct Sink(Mutex<Vec<Option<(AuthGuidance, Instant)>>>);
     impl DiagnosticSink for Sink {
         fn wants_verification_guidance(&self) -> bool {
             true
         }
-        fn verification_guidance(&self, until: Option<Instant>) {
-            self.0.lock().unwrap().push(until);
+        fn verification_guidance(&self, state: Option<(AuthGuidance, Instant)>) {
+            self.0.lock().unwrap().push(state);
         }
     }
 
@@ -216,10 +220,19 @@ mod tests {
             assert!(sink.0.lock().unwrap().is_empty());
             hints.retry(Some(Miss::Absent), at(250));
             hints.retry(Some(Miss::Absent), at(400));
-            assert_eq!(*sink.0.lock().unwrap(), [Some(at(1000))]);
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((AuthGuidance::LookTowardCamera, at(1000)))]
+            );
             hints.retry(None, at(500));
-            assert_eq!(*sink.0.lock().unwrap(), [Some(at(1000)), None]);
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((AuthGuidance::LookTowardCamera, at(1000))), None]
+            );
         }
-        assert_eq!(*sink.0.lock().unwrap(), [Some(at(1000)), None]);
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::LookTowardCamera, at(1000))), None]
+        );
     }
 }

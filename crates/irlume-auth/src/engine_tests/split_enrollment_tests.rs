@@ -319,6 +319,8 @@ fn scan(seed: usize) -> CapturedScan {
         brightness: 90.0,
         pitch: 0.5,
         ambient_share: None,
+        yaw: None,
+        rgb_brightness: None,
     }
 }
 

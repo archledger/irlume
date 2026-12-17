@@ -448,6 +448,7 @@ mod split_runtime_gates {
                     name: "Face Profile 2".into(),
                     scans: 1,
                     ambient_lit: 0,
+                    coverage: irlume_common::ProfileCoverage::default(),
                 });
                 assert_eq!(
                     wire(&split_reply_for_peer(request, enrolled.clone(), 1000)),

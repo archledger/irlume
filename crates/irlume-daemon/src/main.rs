@@ -6101,7 +6101,7 @@ fn summarize_enrollment(
                             ir_dim,
                         )),
                         scan_captured_at,
-                        coverage: None,
+                        coverage: Some(p.coverage_in(live_recognizer)),
                     }
                 })
                 .collect(),
@@ -10965,7 +10965,7 @@ fn dispatch_after_authorization(
                     room: Some(out.room),
                     added_scans: out.added_scans,
                     ambient_lit: Some(out.ambient_lit),
-                    coverage: None,
+                    coverage: Some(out.coverage),
                 },
                 Ok(out) => Response::Ok(format!(
                     "added {} to '{profile}' ({total} scans for the loaded recognizer)",
@@ -11956,6 +11956,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             name,
             scans,
             ambient_lit,
+            coverage,
         } => Response::Enrolled {
             profile: name,
             created: true,
@@ -11966,7 +11967,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             room: Some(irlume_core::storage::MAX_SCANS_PER_PROFILE.saturating_sub(scans)),
             added_scans: Vec::new(),
             ambient_lit: Some(ambient_lit),
-            coverage: None,
+            coverage: Some(coverage),
         },
         irlume_auth::EnrollOutcome::Merged {
             name,
@@ -11975,6 +11976,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             room,
             added_scans,
             ambient_lit,
+            coverage,
         } => Response::Enrolled {
             profile: name,
             created: false,
@@ -11983,7 +11985,7 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
             room: Some(room),
             added_scans,
             ambient_lit: Some(ambient_lit),
-            coverage: None,
+            coverage: Some(coverage),
         },
     }
 }
@@ -14513,6 +14515,7 @@ mod tests {
             room: 22,
             added_scans: vec!["Face Scan 8".into()],
             ambient_lit: 1,
+            coverage: irlume_common::ProfileCoverage::default(),
         });
         match merged {
             Response::Enrolled {
@@ -14548,6 +14551,7 @@ mod tests {
             name: "Face Profile 2".into(),
             scans: 3,
             ambient_lit: 0,
+            coverage: irlume_common::ProfileCoverage::default(),
         });
         match new {
             Response::Enrolled {
@@ -14563,6 +14567,129 @@ mod tests {
             }
             other => panic!("new enroll must answer Enrolled, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn enrollment_summary_and_enrolled_response_carry_profile_coverage() {
+        use irlume_common::{LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage};
+        use irlume_core::storage::{Enrollment, FaceProfile, FaceScan, MAX_SCANS_PER_PROFILE};
+
+        let space = "embed:live-model";
+        let mk_scan = |name: &str,
+                       pitch: f32,
+                       yaw: Option<f32>,
+                       rgb_brightness: Option<f32>,
+                       ambient_lit: Option<bool>| FaceScan {
+            name: name.into(),
+            rgb: vec![0.0; 4],
+            ir: None,
+            ir_space: None,
+            embed_space: Some(space.into()),
+            ir_center_edge_ratio: 0.0,
+            ir_brightness: 0.0,
+            pitch,
+            captured_at: None,
+            yaw,
+            rgb_brightness,
+            ambient_lit,
+        };
+        let enr = Enrollment {
+            user: "u".into(),
+            profiles: vec![
+                FaceProfile {
+                    name: "Tracked".into(),
+                    ir_calib: None,
+                    ir_calibs: Default::default(),
+                    scans: vec![
+                        mk_scan("s1", 0.50, Some(-0.15), Some(60.0), Some(false)),
+                        mk_scan("s2", 0.50, Some(0.15), Some(190.0), Some(false)),
+                    ],
+                },
+                FaceProfile {
+                    name: "Legacy".into(),
+                    ir_calib: None,
+                    ir_calibs: Default::default(),
+                    scans: vec![mk_scan("old", 0.50, None, None, None)],
+                },
+            ],
+            ..Default::default()
+        };
+        let sum = summarize_enrollment(Some(&enr), space, "raw", 512);
+        let tracked_cov = sum.profiles[0]
+            .coverage
+            .as_ref()
+            .expect("ProfileSummary must carry coverage");
+        assert_eq!(tracked_cov.total_scans, 2);
+        assert_eq!(tracked_cov.max_scans, MAX_SCANS_PER_PROFILE);
+        assert_eq!(tracked_cov.classified_scans, 2);
+        assert_eq!(
+            tracked_cov.yaw,
+            PoseYawBuckets {
+                left: 1,
+                center: 0,
+                right: 1,
+            }
+        );
+        assert_eq!(
+            tracked_cov.lighting,
+            LightingBuckets {
+                dim: 1,
+                normal: 0,
+                bright: 1,
+            }
+        );
+        let legacy_cov = sum.profiles[1]
+            .coverage
+            .as_ref()
+            .expect("legacy profile summary still carries coverage with classified_scans=0");
+        assert_eq!(legacy_cov.total_scans, 1);
+        assert_eq!(legacy_cov.classified_scans, 0);
+
+        let expected_cov = ProfileCoverage {
+            total_scans: 2,
+            max_scans: MAX_SCANS_PER_PROFILE,
+            classified_scans: 2,
+            yaw: PoseYawBuckets {
+                left: 1,
+                center: 0,
+                right: 1,
+            },
+            pitch: PosePitchBuckets {
+                up: 0,
+                level: 2,
+                down: 0,
+            },
+            lighting: LightingBuckets {
+                dim: 1,
+                normal: 0,
+                bright: 1,
+            },
+        };
+        let reply = enroll_response(irlume_auth::EnrollOutcome::New {
+            name: "Tracked".into(),
+            scans: 2,
+            ambient_lit: 0,
+            coverage: expected_cov.clone(),
+        });
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ProfileCoverage>(wire["Enrolled"]["coverage"].clone())
+                .unwrap(),
+            expected_cov
+        );
+
+        let without_cov = Response::Enrolled {
+            profile: "Old".into(),
+            created: true,
+            added: 1,
+            total: 1,
+            room: Some(29),
+            added_scans: Vec::new(),
+            ambient_lit: Some(0),
+            coverage: None,
+        };
+        let wire_none = serde_json::to_value(&without_cov).unwrap();
+        assert!(wire_none["Enrolled"].get("coverage").is_none());
     }
 
     /// A reason about the capture (no face, liveness, pose) reaches a

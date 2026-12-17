@@ -33,6 +33,7 @@ pub(crate) fn enrolldev(args: &[String]) -> std::process::ExitCode {
             name,
             scans,
             ambient_lit,
+            ..
         }) => {
             println!("[enrolldev] enrolled '{name}' ({scans} scans)");
             if ambient_lit > 0 {

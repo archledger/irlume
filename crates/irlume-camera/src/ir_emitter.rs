@@ -4385,6 +4385,42 @@ fn override_memo() -> &'static OverrideMemo {
     MEMO.get_or_init(Default::default)
 }
 
+/// Clear remembered `IRLUME_IR_EMITTER` override decisions after a
+/// suspend-resume gap so post-resume USB re-enumeration re-validates emitter
+/// state cleanly. Leaves a poisoned mutex untouched (fail-closed write
+/// limiter invariant).
+pub(crate) fn clear_override_memo() {
+    if let Ok(mut memo) = override_memo().lock() {
+        memo.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_override_memo_for_test() {
+    if let Ok(mut memo) = override_memo().lock() {
+        memo.insert(
+            OverrideKey {
+                rdev: 0xfeed_cafe,
+                configuration: 1,
+                interface_number: 0,
+                vid: 0x3277,
+                pid: 0x0059,
+                unit: 99,
+                selector: 1,
+            },
+            OverrideDecision {
+                payload: vec![1, 3, 2],
+                applied: true,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_memo_len_for_test() -> usize {
+    override_memo().lock().map_or(0, |memo| memo.len())
+}
+
 /// What an apply path DID to the control, which is not the same question as
 /// whether the payload was accepted.
 ///
@@ -12913,6 +12949,27 @@ mod tests {
             "a camera that cannot answer GET_CUR must not be reported as lit \
              on the strength of an earlier write"
         );
+    }
+
+    #[test]
+    fn clear_override_memo_removes_cached_decisions() {
+        use std::os::fd::AsRawFd;
+
+        let _g = env_guard();
+        let f = non_uvc_fd();
+        let id = identity(0x3277, 0x0059);
+        let c = ctrl(24, 25, vec![1, 3, 2]);
+        let key = override_key(f.as_raw_fd(), &id, &c).unwrap();
+        override_memo().lock().unwrap().insert(
+            key,
+            OverrideDecision {
+                payload: c.payload.clone(),
+                applied: true,
+            },
+        );
+        assert!(override_memo().lock().unwrap().contains_key(&key));
+        clear_override_memo();
+        assert!(!override_memo().lock().unwrap().contains_key(&key));
     }
 
     /// A variable that is SET but unusable must not read as "not set".

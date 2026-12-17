@@ -227,6 +227,8 @@ pub use split_capture::{
 // the store (#429); every record type stays crate-private so no other code
 // path grows a reader of these files.
 pub mod stream_record;
+mod suspend_epoch;
+pub use suspend_epoch::check_suspend_and_invalidate;
 pub mod uvc_descriptor;
 mod yuyv_exposure;
 mod yuyv_fd;

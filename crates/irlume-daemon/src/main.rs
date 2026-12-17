@@ -120,6 +120,7 @@ mod lid_state;
 #[cfg(test)]
 mod listener_tests;
 mod live;
+mod onnx_cache;
 mod operation_authorization;
 mod position_session;
 mod reply_encoding;
@@ -15134,6 +15135,7 @@ mod tests {
         ("trace_stream.rs", include_str!("trace_stream.rs")),
         ("worker_wait.rs", include_str!("worker_wait.rs")),
         ("reply_encoding.rs", include_str!("reply_encoding.rs")),
+        ("onnx_cache.rs", include_str!("onnx_cache.rs")),
         (
             "operation_authorization.rs",
             include_str!("operation_authorization.rs"),
@@ -23078,14 +23080,14 @@ mod tests {
         }
     }
 
-    fn model_path(name: &str) -> String {
+    pub(crate) fn model_path(name: &str) -> String {
         format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
     /// Set the telemetry switch, then point `ort` (load-dynamic) at the
     /// packaged onnxruntime when the test env doesn't already provide
     /// `ORT_DYLIB_PATH`. Same fallbacks as irlume-auth's engine tests.
-    fn ort_init() {
+    pub(crate) fn ort_init() {
         // A test against a runtime that has the telemetry provider must not
         // send its initialization event: the switch is set before the first
         // load, as the vision crate's test helper sets it.

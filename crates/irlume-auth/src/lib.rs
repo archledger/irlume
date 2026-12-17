@@ -4914,9 +4914,11 @@ impl Engine {
     /// Whether the standing camera devices (`self.rgb_dev`, plus `self.ir_dev`
     /// when IR is available) all report `removable=fixed`.
     ///
-    /// Returns `false` when any active side reports `"removable"` or
-    /// `"unknown"`, so desktops and untagged USB bridges never suffer false
-    /// closed-lid refusals.
+    /// Resolves pinned symlink aliases (`/dev/v4l/by-id/...`,
+    /// `/dev/v4l/by-path/...`) through [`irlume_camera::node_removable_class`]
+    /// before checking sysfs. Returns `false` when any active side reports
+    /// `"removable"` or `"unknown"`, so desktops and untagged USB bridges never
+    /// suffer false closed-lid refusals.
     pub(crate) fn standing_camera_is_built_in(&self) -> bool {
         #[cfg(test)]
         if let Some(override_val) = self.standing_built_in_override {

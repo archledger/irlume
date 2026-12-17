@@ -6009,10 +6009,20 @@ fn removable_class(raw: Option<&str>) -> &'static str {
 }
 
 /// The `removable` classification of a camera node for `doctor`'s per-node
-/// line: `fixed` (internal), `removable` (external), or `unknown` (the kernel
-/// prints `unknown` for many legitimate internal devices; honesty over guess).
+/// line and closed-lid policy: `fixed` (internal), `removable` (external), or
+/// `unknown` (the kernel prints `unknown` for many legitimate internal devices;
+/// honesty over guess).
+///
+/// Resolves symlink aliases such as `/dev/v4l/by-id/...` and
+/// `/dev/v4l/by-path/...` before querying `/sys/class/video4linux/<node>` so
+/// pinned device aliases classify identically to their underlying `/dev/videoN`
+/// node.
 pub fn node_removable_class(device: &str) -> &'static str {
-    let node = device.strip_prefix("/dev/").unwrap_or(device);
+    let canonical = std::fs::canonicalize(device)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    let resolved = canonical.as_deref().unwrap_or(device);
+    let node = resolved.strip_prefix("/dev/").unwrap_or(resolved);
     let link = hostfs::video_class_entry(node).join("device");
     let Ok(real) = std::fs::canonicalize(&link) else {
         return "unknown";
@@ -16071,6 +16081,74 @@ mod tests {
         assert_eq!(removable_class(Some("unknown\n")), "unknown");
         assert_eq!(removable_class(None), "unknown");
         assert_eq!(removable_class(Some("")), "unknown");
+    }
+
+    #[test]
+    fn node_removable_class_resolves_v4l_by_id_and_by_path_symlinks() {
+        let fixture = hostfs::test::fixture_with(|dev, sys| {
+            std::fs::write(dev.join("video0"), b"").unwrap();
+            std::fs::write(dev.join("video2"), b"").unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-id")).unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-path")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../video0",
+                dev.join("v4l/by-id/usb-builtin-video-index0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../../video2", dev.join("v4l/by-id/video0")).unwrap();
+            std::os::unix::fs::symlink("../../video99", dev.join("v4l/by-id/dangling")).unwrap();
+
+            let fixed_usb = sys.join("devices/pci0000:00/usb1/1-4");
+            let fixed_iface = fixed_usb.join("1-4:1.0");
+            std::fs::create_dir_all(&fixed_iface).unwrap();
+            std::fs::write(fixed_usb.join("removable"), "fixed\n").unwrap();
+            std::fs::create_dir_all(sys.join("class/video4linux/video0")).unwrap();
+            std::os::unix::fs::symlink(&fixed_iface, sys.join("class/video4linux/video0/device"))
+                .unwrap();
+
+            let ext_usb = sys.join("devices/pci0000:00/usb2/2-1");
+            let ext_iface = ext_usb.join("2-1:1.0");
+            std::fs::create_dir_all(&ext_iface).unwrap();
+            std::fs::write(ext_usb.join("removable"), "removable\n").unwrap();
+            std::fs::create_dir_all(sys.join("class/video4linux/video2")).unwrap();
+            std::os::unix::fs::symlink(&ext_iface, sys.join("class/video4linux/video2/device"))
+                .unwrap();
+        });
+
+        let video0 = fixture.dev().join("video0");
+        let by_id_fixed = fixture.dev().join("v4l/by-id/usb-builtin-video-index0");
+        let by_path_ext = fixture
+            .dev()
+            .join("v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0");
+        let colliding_alias = fixture.dev().join("v4l/by-id/video0");
+        let dangling = fixture.dev().join("v4l/by-id/dangling");
+
+        assert_eq!(node_removable_class(video0.to_str().unwrap()), "fixed");
+        assert_eq!(
+            node_removable_class(by_id_fixed.to_str().unwrap()),
+            "fixed",
+            "by-id alias to built-in video0 must resolve to fixed"
+        );
+        assert_eq!(
+            node_removable_class(by_path_ext.to_str().unwrap()),
+            "removable",
+            "by-path alias to external video2 must resolve to removable"
+        );
+        assert_eq!(
+            node_removable_class(colliding_alias.to_str().unwrap()),
+            "removable",
+            "alias whose basename happens to be video0 must resolve to its target video2"
+        );
+        assert_eq!(
+            node_removable_class(dangling.to_str().unwrap()),
+            "unknown",
+            "dangling alias must report unknown"
+        );
     }
 
     /// The settings-driven switch turns the fixed-camera requirement on by

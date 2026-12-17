@@ -295,6 +295,13 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /var/lib/irlume/ rw,
   /var/lib/irlume/** rw,
 
+  # Host-local prepacked ONNX model cache (ADR-0047): root-owned 0700 tree
+  # holding derived .onnx / .onnx.data / receipt.json and .build.lock.
+  # Read-only mmap(PROT_READ) requires only `r` (never `m`).
+  /var/cache/ r,
+  /var/cache/irlume/ rw,
+  /var/cache/irlume/** rwk,
+
   # Camera-busy diagnostics name the process holding the device (readdir /proc,
   # readlink each fd to find who holds the camera node, read its comm).
   /proc/ r,

@@ -731,6 +731,11 @@ APPARMOR_RUNTIME_RULES=(
   # ONNX Runtime falls back to PCI enumeration during hardware discovery.
   "/sys/bus/pci/devices/ r,"
   "/proc/sys/kernel/random/boot_id r,"
+  # Host-local prepacked ONNX model cache (ADR-0047): read-only mmap needs r,
+  # staging and flock need rw/k, and no m permission is granted.
+  "/var/cache/ r,"
+  "/var/cache/irlume/ rw,"
+  "/var/cache/irlume/** rwk,"
 )
 APPARMOR_DBUS_RULES=(
   "dbus (send) bus=system path=/org/freedesktop/login1 interface=org.freedesktop.DBus.Properties member=Get peer=(name=org.freedesktop.login1),"
@@ -866,6 +871,32 @@ for lane in packaging/tmpfiles.d/irlume.conf nix/module.nix; do
     printf '  ok    %-34s %s\n' "private state tmpfiles rule" "$lane"
   else
     printf '  MISS  %-34s %s\n' "private state tmpfiles rule" "$lane"
+    fail=1
+  fi
+done
+CACHE_TMPFILES_RULE="d /var/cache/irlume ~0700 root root -"
+for lane in packaging/tmpfiles.d/irlume.conf nix/module.nix; do
+  if uncommented "$lane" | grep -F -- "$CACHE_TMPFILES_RULE" >/dev/null; then
+    printf '  ok    %-34s %s\n' "private cache tmpfiles rule" "$lane"
+  else
+    printf '  MISS  %-34s %s\n' "private cache tmpfiles rule" "$lane"
+    fail=1
+  fi
+done
+CACHE_CLEANUP_MARKERS=(
+  "packaging/debian/postremove.sh|/var/cache/irlume"
+  "packaging/ppa/debian/postrm|/var/cache/irlume"
+  "packaging/arch/irlume.install|/var/cache/irlume"
+  "packaging/arch-git/irlume.install|/var/cache/irlume"
+  "packaging/fedora/irlume.spec|/var/cache/irlume"
+)
+for marker in "${CACHE_CLEANUP_MARKERS[@]}"; do
+  lane="${marker%%|*}"
+  needle="${marker#*|}"
+  if uncommented "$lane" | grep -F -- "$needle" >/dev/null; then
+    printf '  ok    %-34s %s\n' "cache uninstall cleanup" "$lane"
+  else
+    printf '  MISS  %-34s %s\n' "cache uninstall cleanup" "$lane"
     fail=1
   fi
 done

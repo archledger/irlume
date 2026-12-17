@@ -135,6 +135,9 @@ elif name == "apparmor_parser" and args == ["-r", "/etc/apparmor.d/usr.bin.irlum
         state["profile_loaded"] = True
 elif name == "policy-rc.d" and len(args) == 2 and args[0] in state["units"] and args[1] in ("start", "restart", "try-restart", "stop"):
     status = state["policy"]
+elif name == "rm" and args == ["-rf", os.environ["HOOK_CACHE_DIR"]]:
+    import shutil
+    shutil.rmtree(args[1], ignore_errors=True)
 else:
     status = unexpected()
 path.write_text(json.dumps(state))
@@ -230,12 +233,19 @@ class PpaServiceHookTests(unittest.TestCase):
     def run_hook(self, service=("enabled", False), socket=("enabled", False),
                  *, old="0.11.3-1", action="configure", policy=0,
                  systemd=True, dpkg_root=False, hook="postinst",
-                 parser_fails=False, parser_available=True):
+                 parser_fails=False, parser_available=True, cache_present=False):
         with tempfile.TemporaryDirectory(prefix="irlume-ppa-hook-") as temporary:
             directory = Path(temporary)
             runtime = directory / "run/systemd/system"
             if systemd:
                 runtime.mkdir(parents=True)
+            fixture_cache = (
+                (directory / "offline-root" / "var/cache/irlume")
+                if dpkg_root
+                else (directory / "var/cache/irlume")
+            )
+            if cache_present:
+                (fixture_cache / "onnx").mkdir(parents=True)
             boundary = directory / "commands"
             boundary.mkdir()
             state_path = directory / "state.json"
@@ -252,7 +262,7 @@ class PpaServiceHookTests(unittest.TestCase):
             state_path.write_text(json.dumps({"units": units, "calls": [], "errors": [],
                 "fresh": old is None, "policy": policy, "prepared": False, "profile_loaded": False,
                 "parser_fails": parser_fails, "reloads": 0, "activation_order": [], "purged": []}))
-            for name in ("systemctl", "deb-systemd-helper", "systemd-tmpfiles", "apparmor_parser", "policy-rc.d"):
+            for name in ("systemctl", "deb-systemd-helper", "systemd-tmpfiles", "apparmor_parser", "policy-rc.d", "rm"):
                 if name == "apparmor_parser" and not parser_available:
                     continue
                 path = boundary / name
@@ -266,6 +276,8 @@ class PpaServiceHookTests(unittest.TestCase):
             # Relocate filesystem probes, never action decisions. Keep the
             # original guards executable for present/absent/offline cases.
             text = text.replace("/run/systemd/system", str(runtime))
+            if not dpkg_root:
+                text = text.replace("/var/cache/irlume", str(fixture_cache))
             text = text.replace("/usr/bin/deb-systemd-helper", str(boundary / "deb-systemd-helper"))
             # Do not permit an absolute service executable to escape PATH.
             if re.search(r"/(?:usr/)?s?bin/(?:systemctl|deb-systemd-invoke|systemd-tmpfiles|apparmor_parser)\b", text):
@@ -274,6 +286,7 @@ class PpaServiceHookTests(unittest.TestCase):
             script.write_text(text)
             env = {"PATH": str(boundary), "HOOK_STATE": str(state_path),
                    "HOOK_POLICY": str(boundary / "policy-rc.d"), "LC_ALL": "C",
+                   "HOOK_CACHE_DIR": str(fixture_cache),
                    "DPKG_ROOT": str(directory / "offline-root") if dpkg_root else "",
                    "PYTHONDONTWRITEBYTECODE": "1"}
             args = [self.commands["sh"], str(script), action]
@@ -282,6 +295,7 @@ class PpaServiceHookTests(unittest.TestCase):
             stdout, stderr = run(args, cwd=directory, env=env)
             state = json.loads(state_path.read_text())
             state["stdout"], state["stderr"] = stdout, stderr
+            state["cache_exists"] = fixture_cache.exists()
             self.assertEqual(state["errors"], [], "unexpected or unsafe hook command")
             return state
 
@@ -444,11 +458,15 @@ class PpaServiceHookTests(unittest.TestCase):
                 self.assertTrue(all(unit["stops"] == 0 for unit in state["units"].values()))
 
     def test_remove_reloads_and_purge_covers_every_unit_once(self):
-        removed = self.run_hook(hook="postrm", action="remove")
+        removed = self.run_hook(hook="postrm", action="remove", cache_present=True)
         self.assertGreater(removed["reloads"], 0)
-        purged = self.run_hook(hook="postrm", action="purge")
+        self.assertFalse(removed["cache_exists"])
+        purged = self.run_hook(hook="postrm", action="purge", cache_present=True)
         self.assertCountEqual(purged["purged"], UNITS)
         self.assertEqual(purged["activation_order"], [])
+        self.assertFalse(purged["cache_exists"])
+        upgraded = self.run_hook(hook="postrm", action="upgrade", cache_present=True)
+        self.assertTrue(upgraded["cache_exists"])
 
     def test_abort_recovery_only_restarts_an_active_pair_with_an_old_version(self):
         # Match the selected debhelper no-start recovery policy explicitly;

@@ -602,16 +602,28 @@ mod tests {
 
     #[test]
     fn schema_v1_rejects_capture_section_and_v2_parses_optional_preferences() {
-        let d = dir();
-        let v1_with_capture = format!(
-            "{}\n[capture]\npreferred_rgb_format = \"MJPG\"\n",
-            valid_body("046d", "085e")
-        );
-        write(&d, "046d-085e.toml", &v1_with_capture);
-        let loaded = load_dir(&d).expect("load");
-        assert!(loaded.profiles.is_empty());
-        assert!(loaded.ignored[0].reason.contains("capture"));
-        let _ = std::fs::remove_dir_all(&d);
+        for (label, capture_block) in [
+            (
+                "populated [capture]",
+                "[capture]\npreferred_rgb_format = \"MJPG\"\n",
+            ),
+            ("empty [capture]", "[capture]\n"),
+        ] {
+            let d = dir();
+            let v1_with_capture = format!("{}\n{capture_block}", valid_body("046d", "085e"));
+            write(&d, "046d-085e.toml", &v1_with_capture);
+            let loaded = load_dir(&d).expect("load");
+            assert!(
+                loaded.profiles.is_empty(),
+                "schema v1 with {label} must be rejected"
+            );
+            assert!(
+                loaded.ignored[0].reason.contains("capture"),
+                "unexpected reason for {label}: {}",
+                loaded.ignored[0].reason
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
 
         let d = dir();
         let v2_body = |vid: &str, pid: &str, capture: &str| {

@@ -241,10 +241,11 @@ human `irlume doctor` report gives the account's name and the paths.
 on every run, including checks that do not apply to this machine, so a consumer
 may read an id it knows about and cannot find as "this engine version does not
 run that check" rather than as "it passed". A check never disappears because it
-had nothing to say. Two later additions are conditionally present instead:
+had nothing to say. Three later additions are conditionally present instead:
 `camera-groups` (emitted when camera groups exist or the secondary store cannot
-be read) and `pam-faillock` (emitted only when running as root and the
-`faillock` tool answers; see their rows).
+be read), `pam-faillock` (emitted only when running as root and the `faillock`
+tool answers), and `model-cache` (emitted only when `irlumed` answers `Health`
+with a host-local prepacked ONNX cache summary; see their rows).
 
 `id` values are public API. The list may grow; an id is never renamed and never
 reused for a different meaning. The registry as of this contract:

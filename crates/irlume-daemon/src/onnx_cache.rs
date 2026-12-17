@@ -340,10 +340,11 @@ fn detect_x86_leaf7_extra() -> (bool, bool, bool, bool, bool) {
         (false, false)
     };
 
-    let has_osxsave = (leaf1_ecx & (1 << 27)) != 0;
+    const XSAVE_AND_OSXSAVE: u32 = (1 << 26) | (1 << 27);
+    let has_osxsave = (leaf1_ecx & XSAVE_AND_OSXSAVE) == XSAVE_AND_OSXSAVE;
     let os_amx = if has_osxsave {
-        // SAFETY: CPUID leaf 1 ECX bit 27 (`OSXSAVE`) confirms XGETBV is
-        // enabled by the OS and will not fault with #UD.
+        // SAFETY: CPUID leaf 1 ECX bits 26 (`XSAVE`) and 27 (`OSXSAVE`) confirm
+        // XGETBV is supported and enabled by the OS and will not fault with #UD.
         let xcr0 = unsafe { _xgetbv(0) };
         (xcr0 & 0x0006_0000) == 0x0006_0000
     } else {
@@ -394,13 +395,27 @@ pub(crate) fn load_or_build_cached<T>(
         source_sha256,
     ) {
         let model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
-        let session = load_prepacked(&model_path).map_err(CacheError::Load)?;
-        return Ok(CacheLoadOutcome {
-            session,
-            fsverity_active: verified.fsverity_active,
-            disk_bytes: verified.disk_bytes,
-            cache_hit: true,
-        });
+        match load_prepacked(&model_path) {
+            Ok(session) => {
+                return Ok(CacheLoadOutcome {
+                    session,
+                    fsverity_active: verified.fsverity_active,
+                    disk_bytes: verified.disk_bytes,
+                    cache_hit: true,
+                });
+            }
+            Err(load_err) => {
+                // Quarantine the unbootable cache key under LOCK_EX so the next
+                // startup rebuilds cleanly instead of failing repeatedly on the
+                // same artifact.
+                let lock_file = lock.unlock_into_file();
+                if let Ok(_ex_lock) = FlockGuard::lock_exclusive(lock_file) {
+                    let _ = remove_entry_at(&onnx_fd, &cache_key);
+                    let _ = onnx_fd.sync_all();
+                }
+                return Err(CacheError::Load(load_err));
+            }
+        }
     }
 
     // Slow path: release LOCK_SH, acquire LOCK_EX, double-check, then derive.
@@ -418,13 +433,24 @@ pub(crate) fn load_or_build_cached<T>(
     ) {
         lock.downgrade_shared()?;
         let model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
-        let session = load_prepacked(&model_path).map_err(CacheError::Load)?;
-        return Ok(CacheLoadOutcome {
-            session,
-            fsverity_active: verified.fsverity_active,
-            disk_bytes: verified.disk_bytes,
-            cache_hit: true,
-        });
+        match load_prepacked(&model_path) {
+            Ok(session) => {
+                return Ok(CacheLoadOutcome {
+                    session,
+                    fsverity_active: verified.fsverity_active,
+                    disk_bytes: verified.disk_bytes,
+                    cache_hit: true,
+                });
+            }
+            Err(load_err) => {
+                let lock_file = lock.unlock_into_file();
+                if let Ok(_ex_lock) = FlockGuard::lock_exclusive(lock_file) {
+                    let _ = remove_entry_at(&onnx_fd, &cache_key);
+                    let _ = onnx_fd.sync_all();
+                }
+                return Err(CacheError::Load(load_err));
+            }
+        }
     }
 
     // Remove any corrupt or partial `<cache_key>` directory under LOCK_EX.
@@ -1133,6 +1159,19 @@ fn fchmod_checked(file: &File, mode: libc::mode_t) -> io::Result<()> {
     Ok(())
 }
 
+fn normalize_verity_block_size(fs_bsize: u64, page_size: u64) -> u32 {
+    let max_block = if page_size >= 512 && page_size.is_power_of_two() {
+        page_size
+    } else {
+        4096
+    };
+    if (512..=max_block).contains(&fs_bsize) && fs_bsize.is_power_of_two() {
+        u32::try_from(fs_bsize).unwrap_or(4096)
+    } else {
+        4096
+    }
+}
+
 fn query_fs_stats(dir_fd: &File) -> io::Result<(u64, u32)> {
     // SAFETY: `statvfs` is a POD C struct that can be zero-initialized before
     // `fstatvfs` populates every field.
@@ -1146,12 +1185,19 @@ fn query_fs_stats(dir_fd: &File) -> io::Result<(u64, u32)> {
     } else {
         st.f_bsize
     };
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns the host
+    // page size (or -1 on error, handled cleanly by `try_from`).
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
     #[expect(
         clippy::useless_conversion,
         reason = "statvfs field widths differ between 32-bit and 64-bit Linux targets"
     )]
     let avail = u64::from(st.f_bavail).saturating_mul(u64::from(unit));
-    let block_size = u32::try_from(st.f_bsize).unwrap_or(4096);
+    #[expect(
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ between 32-bit and 64-bit Linux targets"
+    )]
+    let block_size = normalize_verity_block_size(u64::from(st.f_bsize), page_size);
     Ok((avail, block_size))
 }
 
@@ -1536,6 +1582,30 @@ fn scan_model_proto(
             (20, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
                 scan_function_proto(msg, expected_location, state, depth + 1)?;
+            }
+            (21, 2) => {
+                let msg = read_len_delimited(&mut buf)?;
+                scan_training_info_proto(msg, expected_location, state, depth + 1)?;
+            }
+            _ => skip_wire_value(&mut buf, wire_type)?,
+        }
+    }
+    Ok(())
+}
+
+fn scan_training_info_proto(
+    mut buf: &[u8],
+    expected_location: &str,
+    state: &mut ProtoScanState,
+    depth: usize,
+) -> Result<(), CacheError> {
+    check_proto_depth(depth)?;
+    while !buf.is_empty() {
+        let (field_num, wire_type) = read_tag(&mut buf)?;
+        match (field_num, wire_type) {
+            (1 | 2, 2) => {
+                let msg = read_len_delimited(&mut buf)?;
+                scan_graph_proto(msg, expected_location, state, depth + 1)?;
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -2113,6 +2183,103 @@ mod tests {
             validate_prepacked_onnx_proto(&missing_loc, DATA_FILENAME),
             Err(CacheError::InvalidArtifact(_))
         ));
+
+        // Path traversal hidden inside ModelProto.training_info (field 21 ->
+        // initialization field 1 / algorithm field 2) must also be rejected.
+        for training_field in [1u32, 2u32] {
+            let mut hidden_tensor = Vec::new();
+            pb_bytes_field(13, &pb_kv("location", "../escape.data"), &mut hidden_tensor);
+            pb_varint_field(14, 1, &mut hidden_tensor);
+            let mut hidden_graph = Vec::new();
+            pb_bytes_field(5, &hidden_tensor, &mut hidden_graph);
+            let mut training_info = Vec::new();
+            pb_bytes_field(training_field, &hidden_graph, &mut training_info);
+            let mut model_with_training = valid.clone();
+            pb_bytes_field(21, &training_info, &mut model_with_training);
+            assert!(
+                matches!(
+                    validate_prepacked_onnx_proto(&model_with_training, DATA_FILENAME),
+                    Err(CacheError::InvalidArtifact(_))
+                ),
+                "must reject traversal inside training_info field {training_field}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_load_failure_quarantines_unbootable_cache_key() {
+        let (base, cfg) = make_trusted_tree("quarantine");
+        let proto = synthetic_model_proto(
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "Gemm+77|0;16;0"),
+            ],
+            Some(1),
+        );
+        let src = b"quarantine-test-source";
+        let sha = hex_lower(&Sha256::digest(src));
+
+        load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights").unwrap();
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("initial build succeeds");
+
+        let key = compute_cache_key(
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &cpu_isa_fingerprint(),
+        );
+        let key_dir = cfg.cache_root.join(ONNX_SUBDIR).join(&key);
+        assert!(key_dir.is_dir(), "cache key exists before warm failure");
+
+        let err = load_or_build_cached::<()>(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || panic!("warm hit should not call source reader"),
+            |_, _, _| panic!("warm hit should not call exporter"),
+            |_| {
+                Err(irlume_common::Error::Hardware(
+                    "synthetic warm load failure".into(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CacheError::Load(_)));
+        assert!(
+            !key_dir.exists(),
+            "unbootable cache key must be quarantined on warm load failure"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_verity_block_size_clamps_to_power_of_two_within_page_size() {
+        assert_eq!(normalize_verity_block_size(4096, 4096), 4096);
+        assert_eq!(normalize_verity_block_size(1024, 4096), 1024);
+        assert_eq!(normalize_verity_block_size(512, 4096), 512);
+        assert_eq!(normalize_verity_block_size(0, 4096), 4096);
+        assert_eq!(normalize_verity_block_size(256, 4096), 4096);
+        assert_eq!(normalize_verity_block_size(3000, 4096), 4096);
+        assert_eq!(normalize_verity_block_size(65536, 4096), 4096);
+        assert_eq!(normalize_verity_block_size(16384, 16384), 16384);
     }
 
     #[test]

@@ -579,60 +579,67 @@ fn load_recognizer_for_engine(
             // never enter `/var/cache/irlume/onnx/`.
             if ModelRole::Recognizer.accepts(&sha256) {
                 if let Some(cfg) = cache_ctx.config.clone() {
-                    if let Ok((ort_ver, ort_build)) = irlume_auth::ort_runtime_identity() {
-                        let mut held = Some(model);
-                        let outcome = onnx_cache::load_or_build_cached(
-                            &cfg,
-                            onnx_cache::HeavyRole::Recognizer,
-                            &sha256,
-                            ort_ver,
-                            ort_build,
-                            cache_ctx.heartbeat,
-                            || {
-                                held.take().ok_or_else(|| {
-                                    onnx_cache::CacheError::SourceChanged(
-                                        "in-memory source already consumed".into(),
-                                    )
-                                })
-                            },
-                            irlume_auth::Embedder::export_prepacked_model,
-                            irlume_auth::Embedder::load_from_prepacked_file,
-                        );
-                        match outcome {
-                            Ok(outcome) => {
-                                jout_info!(
-                                    "irlumed: recognizer loaded from prepacked ONNX cache ({}, {}, {} MiB)",
-                                    if outcome.cache_hit { "hit" } else { "built" },
-                                    if outcome.fsverity_active { "fs-verity" } else { "sha256" },
-                                    outcome.disk_bytes / (1024 * 1024)
-                                );
-                                cache_ctx.record_cached(
-                                    onnx_cache::HeavyRole::Recognizer,
-                                    outcome.fsverity_active,
-                                    outcome.disk_bytes,
-                                );
-                                return irlume_auth::Engine::load_with_embedder(
-                                    detector,
-                                    outcome.session,
-                                    format!("embed:{sha256}"),
-                                );
-                            }
-                            Err(err) => {
-                                let reason = err.to_string();
-                                jout_notice!(
-                                    "irlumed: prepacked ONNX cache fallback for recognizer ({reason}); loading in-memory"
-                                );
-                                cache_ctx.record_fallback(reason);
-                                if let Some(still_held) = held {
-                                    return irlume_auth::Engine::load_with_weights(
+                    match irlume_auth::ort_runtime_identity() {
+                        Ok((ort_ver, ort_build)) => {
+                            let mut held = Some(model);
+                            let outcome = onnx_cache::load_or_build_cached(
+                                &cfg,
+                                onnx_cache::HeavyRole::Recognizer,
+                                &sha256,
+                                ort_ver,
+                                ort_build,
+                                cache_ctx.heartbeat,
+                                || {
+                                    held.take().ok_or_else(|| {
+                                        onnx_cache::CacheError::SourceChanged(
+                                            "in-memory source already consumed".into(),
+                                        )
+                                    })
+                                },
+                                irlume_auth::Embedder::export_prepacked_model,
+                                irlume_auth::Embedder::load_from_prepacked_file,
+                            );
+                            match outcome {
+                                Ok(outcome) => {
+                                    jout_info!(
+                                        "irlumed: recognizer loaded from prepacked ONNX cache ({}, {}, {} MiB)",
+                                        if outcome.cache_hit { "hit" } else { "built" },
+                                        if outcome.fsverity_active { "fs-verity" } else { "sha256" },
+                                        outcome.disk_bytes / (1024 * 1024)
+                                    );
+                                    cache_ctx.record_cached(
+                                        onnx_cache::HeavyRole::Recognizer,
+                                        outcome.fsverity_active,
+                                        outcome.disk_bytes,
+                                    );
+                                    return irlume_auth::Engine::load_with_embedder(
                                         detector,
-                                        &still_held,
+                                        outcome.session,
+                                        format!("embed:{sha256}"),
                                     );
                                 }
-                                let fallback =
-                                    read_verified_recognizer_fallback(source_path, strict)?;
-                                return irlume_auth::Engine::load_with_weights(detector, &fallback);
+                                Err(err) => {
+                                    let reason = err.to_string();
+                                    jout_notice!(
+                                        "irlumed: prepacked ONNX cache fallback for recognizer ({reason}); loading in-memory"
+                                    );
+                                    cache_ctx.record_fallback(reason);
+                                    if let Some(still_held) = held {
+                                        return irlume_auth::Engine::load_with_weights(
+                                            detector,
+                                            &still_held,
+                                        );
+                                    }
+                                    let fallback =
+                                        read_verified_recognizer_fallback(source_path, strict)?;
+                                    return irlume_auth::Engine::load_with_weights(
+                                        detector, &fallback,
+                                    );
+                                }
                             }
+                        }
+                        Err(err) => {
+                            cache_ctx.record_fallback(format!("ORT identity unavailable: {err}"));
                         }
                     }
                 }

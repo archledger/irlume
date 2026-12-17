@@ -282,7 +282,7 @@ fi
 %systemd_postun_with_restart irlumed.service
 %systemd_postun irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service
 if [ "$1" -eq 0 ] && [ -d /var/cache/irlume ]; then
-    rm -rf /var/cache/irlume
+    rm -rf /var/cache/irlume 2>/dev/null || :
 fi
 
 # 0.2.0 removed the IR adapter, so IR templates enrolled under 0.1.x no longer

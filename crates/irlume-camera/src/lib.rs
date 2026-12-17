@@ -2406,6 +2406,50 @@ pub enum StartupRecheckReport {
     AcceptedAfterRecheck(frame_provenance::DeliveredRateEvidence),
 }
 
+/// Maximum age of the newest retained post-flush probe frame when Sample #1
+/// consumes the retained ring. Far tighter than `MAX_CROSS_SPECTRUM_SKEW`
+/// (3 s) so a paused caller never reuses stale frames.
+const MAX_RETAINED_FRAME_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Rollback valve, house style: `IRLUME_RETAINED_PROBE_BURST=0` disables
+/// probe-frame retention while leaving ADR-0021 rate amortization intact.
+fn retained_probe_burst_enabled() -> bool {
+    // Deliberately not cached so runtime/test toggles take effect immediately.
+    !matches!(std::env::var("IRLUME_RETAINED_PROBE_BURST"), Ok(v) if v.trim() == "0")
+}
+
+/// One validated post-flush frame retained during a paired rate fill for
+/// optional reuse at the start of the first burst on that session (ADR-0021
+/// amendment). Stores raw V4L2 payload bytes only so every consumer runs the
+/// same decode and `YuyvContentLatch` pipeline as freshly dequeued frames.
+struct RetainedFrame {
+    payload: Vec<u8>,
+    facts: frame_provenance::DequeuedBufferFacts,
+    sequence: frame_provenance::SequenceObservation,
+    timestamp: frame_provenance::TimestampObservation,
+    observed_at: std::time::Instant,
+    rate_evidence: frame_provenance::DeliveredRateEvidence,
+}
+
+#[derive(Default)]
+enum ProbeRetention {
+    #[default]
+    Disabled,
+    Enabled {
+        capacity: usize,
+        min_sound_observation: u64,
+        frames: std::collections::VecDeque<RetainedFrame>,
+        epoch: u64,
+    },
+}
+
+/// Phase of a paired rate fill reported to the optional per-dequeue hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DequeuePhase {
+    StartupFlush,
+    PostFlushRetaining,
+}
+
 struct TrackedStream<S> {
     stream: Option<S>,
     control: CaptureControl,
@@ -2418,6 +2462,12 @@ struct TrackedStream<S> {
     discarded_observations: u64,
     sequence_span_sum: u64,
     recovery_epoch_pending: bool,
+    /// Monotonic counter incremented on every stream recovery so retained
+    /// probe frames from an older epoch can never be consumed after recovery.
+    retention_epoch: u64,
+    /// Bounded raw-payload ring populated during paired post-flush rate fill
+    /// when explicitly opted in by paired auth/enroll/verify-test sessions.
+    probe_retention: ProbeRetention,
     /// ADR-0021 amortization identity for this stream, when the session was
     /// created with one.
     amort_key: Option<rate_amortization::Key>,
@@ -2459,6 +2509,8 @@ impl<S> TrackedStream<S> {
             discarded_observations: 0,
             sequence_span_sum: 0,
             recovery_epoch_pending: false,
+            retention_epoch: 0,
+            probe_retention: ProbeRetention::Disabled,
             amort_key: None,
             health_admitted: false,
             admission: None,
@@ -2486,6 +2538,85 @@ impl<S> TrackedStream<S> {
     /// authentication amortization cache.
     fn disable_rate_amortization(&mut self) {
         self.amort_key = None;
+        self.probe_retention = ProbeRetention::Disabled;
+    }
+
+    /// Enable bounded raw-payload retention for post-flush validated frames
+    /// during paired rate establishment. Requires an amortization key and the
+    /// `IRLUME_RETAINED_PROBE_BURST` toggle to stay enabled.
+    fn enable_probe_retention(&mut self, capacity: usize, min_sound_observation: u64) {
+        if capacity == 0 || !retained_probe_burst_enabled() || self.amort_key.is_none() {
+            self.probe_retention = ProbeRetention::Disabled;
+            return;
+        }
+        self.probe_retention = ProbeRetention::Enabled {
+            capacity,
+            min_sound_observation,
+            frames: std::collections::VecDeque::with_capacity(capacity),
+            epoch: self.retention_epoch,
+        };
+    }
+
+    fn probe_retention_enabled(&self) -> bool {
+        matches!(self.probe_retention, ProbeRetention::Enabled { .. })
+            && retained_probe_burst_enabled()
+            && self.amort_key.is_some()
+    }
+
+    fn clear_retained_probe_frames(&mut self) {
+        if let ProbeRetention::Enabled { frames, .. } = &mut self.probe_retention {
+            frames.clear();
+        }
+    }
+
+    fn retained_probe_timestamps(&self) -> Vec<i64> {
+        match &self.probe_retention {
+            ProbeRetention::Enabled { frames, .. } => {
+                frames.iter().map(|f| f.facts.timestamp_micros()).collect()
+            }
+            ProbeRetention::Disabled => Vec::new(),
+        }
+    }
+
+    fn current_window_meets_floor(&self) -> bool {
+        let policy = self.rate_config.policy();
+        self.rate_window.meets_floor(
+            policy.floor_num(),
+            policy.floor_den(),
+            policy.tolerance_percent(),
+        )
+    }
+
+    /// Consume retained post-flush frames if the ring is fresh, same-epoch,
+    /// park-free, and floor-passing; otherwise clear the ring and return empty.
+    fn take_retained_probe_frames(
+        &mut self,
+        now: std::time::Instant,
+    ) -> std::collections::VecDeque<RetainedFrame> {
+        let current_meets_floor = self.current_window_meets_floor();
+        let ProbeRetention::Enabled { frames, epoch, .. } = &mut self.probe_retention else {
+            return std::collections::VecDeque::new();
+        };
+        if !retained_probe_burst_enabled()
+            || self.amort_key.is_none()
+            || *epoch != self.retention_epoch
+            || self.recovery_epoch_pending
+            || self.parked_startup_buffers != 0
+            || frames.is_empty()
+            || !current_meets_floor
+        {
+            frames.clear();
+            return std::collections::VecDeque::new();
+        }
+        let newest_ok = frames.back().is_some_and(|newest| {
+            now.saturating_duration_since(newest.observed_at) <= MAX_RETAINED_FRAME_AGE
+                && newest.rate_evidence.meets_floor()
+        });
+        if !newest_ok {
+            frames.clear();
+            return std::collections::VecDeque::new();
+        }
+        std::mem::take(frames)
     }
 
     /// Number of faulty startup buffers parked during paired concurrent rate
@@ -2533,6 +2664,7 @@ impl<S> TrackedStream<S> {
         self.admission = None;
         self.parked_startup_buffers = 0;
         self.primed_parked_startup_buffers = 0;
+        self.clear_retained_probe_frames();
         if let Some(key) = &self.amort_key {
             rate_amortization::invalidate(key);
         }
@@ -2581,6 +2713,7 @@ impl<S> TrackedStream<S> {
         }
         self.stream = stream.take();
         self.recovery_epoch_pending = true;
+        self.retention_epoch = self.retention_epoch.wrapping_add(1);
         self.invalidate_rate_evidence();
         // Drop the pre-recovery rate window immediately. The recovered stream
         // has its own STREAMON transient and its timestamps may move to a new
@@ -2859,23 +2992,47 @@ impl<S: ValidatedStream> TrackedStream<S> {
     }
 
     fn next_discarded_tracking_parks(&mut self, parked: &mut u32) -> std::io::Result<()> {
+        self.next_discarded_tracking_parks_inner(parked, false)
+    }
+
+    fn next_discarded_tracking_parks_inner(
+        &mut self,
+        parked: &mut u32,
+        retain: bool,
+    ) -> std::io::Result<()> {
         if let Some(admission) = &mut self.admission {
             admission.checked = None;
         }
-        self.control.check_io()?;
+        if !retain {
+            self.clear_retained_probe_frames();
+        }
+        if let Err(error) = self.control.check_io() {
+            self.clear_retained_probe_frames();
+            return Err(error);
+        }
         let Self {
             control,
             stream,
             sequence,
             timestamp,
             rate_window,
+            rate_config,
             observations,
             sound_observations,
             discarded_observations,
             sequence_span_sum,
             recovery_epoch_pending,
+            retention_epoch,
+            probe_retention,
+            amort_key,
+            parked_startup_buffers,
             ..
         } = self;
+        let clear_retained = |retention: &mut ProbeRetention| {
+            if let ProbeRetention::Enabled { frames, .. } = retention {
+                frames.clear();
+            }
+        };
         let dequeued = stream
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
@@ -2884,27 +3041,38 @@ impl<S: ValidatedStream> TrackedStream<S> {
         // both admissions if this dequeue parked a buffer.
         if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
             *parked += 1;
+            clear_retained(probe_retention);
         }
-        control.check_io()?;
-        let (facts, delivered) = match dequeued {
-            Ok((_, facts)) => {
-                begin_recovered_continuity_epoch(
+        if let Err(error) = control.check_io() {
+            clear_retained(probe_retention);
+            return Err(error);
+        }
+        let (payload, facts, delivered) = match dequeued {
+            Ok((payload, facts)) => {
+                if let Err(error) = begin_recovered_continuity_epoch(
                     recovery_epoch_pending,
                     sequence,
                     timestamp,
                     rate_window,
-                )?;
-                (facts, true)
+                ) {
+                    clear_retained(probe_retention);
+                    return Err(error);
+                }
+                (Some(payload), facts, true)
             }
-            Err(ValidatedDequeueError::Corrupt(facts)) => (facts, false),
+            Err(ValidatedDequeueError::Corrupt(facts)) => {
+                clear_retained(probe_retention);
+                (None, facts, false)
+            }
             Err(error) => {
+                clear_retained(probe_retention);
                 if error.invalidates_timestamp_epoch() {
                     timestamp.fail_current_epoch();
                 }
                 return Err(error.into_io());
             }
         };
-        observe_continuity_facts(
+        let (sequence_obs, timestamp_obs) = match observe_continuity_facts(
             sequence,
             timestamp,
             observations,
@@ -2912,12 +3080,78 @@ impl<S: ValidatedStream> TrackedStream<S> {
             sequence_span_sum,
             &facts,
             true,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                clear_retained(probe_retention);
+                return Err(error);
+            }
+        };
         if delivered {
-            rate_window
+            if let Err(error) = rate_window
                 .observe_success(facts.timestamp_micros())
-                .map_err(std::io::Error::other)?;
+                .map_err(std::io::Error::other)
+            {
+                clear_retained(probe_retention);
+                return Err(error);
+            }
             *sound_observations += 1;
+            if retain && *parked == 0 && *parked_startup_buffers == 0 {
+                if let ProbeRetention::Enabled {
+                    capacity,
+                    min_sound_observation,
+                    frames,
+                    epoch,
+                } = probe_retention
+                {
+                    if !retained_probe_burst_enabled()
+                        || amort_key.is_none()
+                        || *epoch != *retention_epoch
+                        || sequence_obs.gap() != 0
+                        || sequence_obs.discontinuity()
+                        || timestamp_obs.discontinuity()
+                        || timestamp_obs.clock() != frame_provenance::TimestampClock::Monotonic
+                    {
+                        frames.clear();
+                    } else if *sound_observations >= *min_sound_observation && *capacity > 0 {
+                        if let Some(raw_bytes) = payload {
+                            let policy = rate_config.policy();
+                            let meets_floor = rate_window.meets_floor(
+                                policy.floor_num(),
+                                policy.floor_den(),
+                                policy.tolerance_percent(),
+                            );
+                            let (requested_num, requested_den) = rate_config.requested().parts();
+                            let (accepted_num, accepted_den) = rate_config.accepted().parts();
+                            let rate_evidence = frame_provenance::DeliveredRateEvidence::new(
+                                rate_config.role(),
+                                (requested_num, requested_den),
+                                (accepted_num, accepted_den),
+                                (policy.floor_num(), policy.floor_den()),
+                                policy.tolerance_percent(),
+                                rate_window.count() as u32,
+                                rate_window.span_us(),
+                                rate_window.delivered_rate(),
+                                rate_window.max_delta_us(),
+                                meets_floor,
+                                &sequence_obs,
+                                &timestamp_obs,
+                            );
+                            if frames.len() == *capacity {
+                                frames.pop_front();
+                            }
+                            frames.push_back(RetainedFrame {
+                                payload: raw_bytes.to_vec(),
+                                facts,
+                                sequence: sequence_obs,
+                                timestamp: timestamp_obs,
+                                observed_at: std::time::Instant::now(),
+                                rate_evidence,
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3157,6 +3391,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
     > {
         // A failed delivery must not leave a previous checked window eligible.
         let mut admission = self.admission.take();
+        self.clear_retained_probe_frames();
         self.fill_rate_evidence().map_err(DeliveryError::Io)?;
 
         let Self {
@@ -3559,6 +3794,25 @@ fn finish_hidden_rate_fill<E>(
     result
 }
 
+fn finish_paired_rate_metadata<E>(
+    result: Result<(), E>,
+    privacy_refused: bool,
+    retained_timestamps: &[i64],
+    meta: &mut Option<ir_metadata::IlluminationLog>,
+) -> Result<(), E> {
+    let keep_retained = result.is_ok() && !retained_timestamps.is_empty();
+    finish_hidden_rate_fill(result, privacy_refused, || {
+        if let Some(log) = meta.as_mut() {
+            if keep_retained {
+                log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+                log.retain_timestamps(retained_timestamps);
+            } else {
+                log.drain();
+            }
+        }
+    })
+}
+
 /// Establish the delivered-rate window for TWO streams by filling each one on
 /// its own thread, so the two fills run CONCURRENTLY rather than one after the
 /// other.
@@ -3578,6 +3832,7 @@ fn finish_hidden_rate_fill<E>(
 ///
 /// After this returns, each stream's `next()` sees a ready window and its own
 /// fill no-ops, so the capture loop measures only the settled rate.
+#[cfg(test)]
 fn establish_concurrent_rate<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
@@ -3614,10 +3869,29 @@ fn paired_rate_cancel_error() -> std::io::Error {
     std::io::Error::other(PairedRateFillCancelled)
 }
 
+#[cfg(test)]
 fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    let mut noop_primary = |_phase: DequeuePhase| {};
+    let mut noop_secondary = |_phase: DequeuePhase| {};
+    establish_concurrent_rate_with_hooks(
+        primary,
+        secondary,
+        cancelled,
+        &mut noop_primary,
+        &mut noop_secondary,
+    )
+}
+
+fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedStream + Send>(
+    primary: &mut TrackedStream<A>,
+    secondary: &mut TrackedStream<B>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
 ) -> std::io::Result<()> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
@@ -3626,12 +3900,34 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     let secondary_primed_parked = std::mem::take(&mut secondary.primed_parked_startup_buffers);
     primary.parked_startup_buffers = primary_primed_parked;
     secondary.parked_startup_buffers = secondary_primed_parked;
-    let (preparation, primary_parked, secondary_parked) =
-        establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
+    let allow_retention_pass1 = primary_primed_parked == 0 && secondary_primed_parked == 0;
+    if !allow_retention_pass1 {
+        primary.clear_retained_probe_frames();
+        secondary.clear_retained_probe_frames();
+    }
+    let (preparation, primary_parked, secondary_parked) = establish_paired_rate_pass(
+        primary,
+        secondary,
+        &cancelled,
+        started,
+        true,
+        allow_retention_pass1,
+        on_primary_dequeue,
+        on_secondary_dequeue,
+    );
     if primary_parked == 0 && secondary_parked == 0 {
         if preparation.is_err() {
             primary.parked_startup_buffers = 0;
             secondary.parked_startup_buffers = 0;
+            primary.clear_retained_probe_frames();
+            secondary.clear_retained_probe_frames();
+        } else {
+            if !primary.current_window_meets_floor() {
+                primary.clear_retained_probe_frames();
+            }
+            if !secondary.current_window_meets_floor() {
+                secondary.clear_retained_probe_frames();
+            }
         }
         return preparation;
     }
@@ -3644,8 +3940,16 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
         secondary.parked_startup_buffers = secondary_primed_parked.saturating_add(secondary_parked);
         reset_paired_rate_admission(primary);
         reset_paired_rate_admission(secondary);
-        let (fresh, fresh_primary_parked, fresh_secondary_parked) =
-            establish_paired_rate_pass(primary, secondary, &cancelled, started, false);
+        let (fresh, fresh_primary_parked, fresh_secondary_parked) = establish_paired_rate_pass(
+            primary,
+            secondary,
+            &cancelled,
+            started,
+            false,
+            false,
+            on_primary_dequeue,
+            on_secondary_dequeue,
+        );
         fresh?;
         if fresh_primary_parked != 0 || fresh_secondary_parked != 0 {
             return Err(std::io::Error::other(
@@ -3665,6 +3969,7 @@ fn reset_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>
     stream.health_admitted = false;
     stream.rate_window.reset();
     stream.clear_rate_evidence();
+    stream.clear_retained_probe_frames();
 }
 
 fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
@@ -3672,12 +3977,16 @@ fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStre
     stream.invalidate_rate_evidence();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
     cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     pair_fill_started: std::time::Instant,
     allow_early_exit_on_park: bool,
+    allow_retention: bool,
+    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
 ) -> (std::io::Result<()>, u32, u32) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
@@ -3694,12 +4003,14 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             let primary = &mut *primary;
             let parked = &mut primary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready_with_parked(
+                drain_until_both_ready_with_hook(
                     primary,
                     &count,
                     &cancelled,
                     parked,
                     pair_parked.as_deref(),
+                    allow_retention,
+                    on_primary_dequeue,
                 )
             }))
         };
@@ -3710,12 +4021,14 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             let secondary = &mut *secondary;
             let parked = &mut secondary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready_with_parked(
+                drain_until_both_ready_with_hook(
                     secondary,
                     &count,
                     &cancelled,
                     parked,
                     pair_parked.as_deref(),
+                    allow_retention,
+                    on_secondary_dequeue,
                 )
             }))
         };
@@ -3741,6 +4054,10 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     // A fast worker can exhaust its drain budget before its peer reports
     // Parked. Never publish a completion from a pass we have to discard.
     let parked = primary_parked != 0 || secondary_parked != 0;
+    if parked || result.is_err() {
+        primary.clear_retained_probe_frames();
+        secondary.clear_retained_probe_frames();
+    }
     let result = result.map(|(primary_done, secondary_done)| {
         if !parked {
             record_paired_rate_completion(primary, primary_done);
@@ -3757,13 +4074,15 @@ fn next_paired_startup_discard<S: ValidatedStream>(
     parked: &mut u32,
     cancelled: &std::sync::atomic::AtomicBool,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
+    retain: bool,
 ) -> std::io::Result<()> {
     use std::sync::atomic::Ordering;
     loop {
         if cancelled.load(Ordering::Acquire) {
+            stream.clear_retained_probe_frames();
             return Err(paired_rate_cancel_error());
         }
-        match stream.next_discarded_tracking_parks(parked) {
+        match stream.next_discarded_tracking_parks_inner(parked, retain) {
             Err(error)
                 if mmap_capture::parked(&error)
                     && *parked <= mmap_capture::MAX_PARKED_STARTUP_ERRORS
@@ -3782,6 +4101,7 @@ fn next_paired_startup_discard<S: ValidatedStream>(
                 }
                 stream.rate_window.reset();
                 stream.clear_rate_evidence();
+                stream.clear_retained_probe_frames();
                 // next_discarded checks cancellation/deadline/privacy/lease
                 // boundaries on every attempt; no sleep or hidden restart here.
             }
@@ -3811,12 +4131,36 @@ fn drain_until_both_ready<S: ValidatedStream>(
 }
 
 // Date the window at the worker's last drain, not the later pair join.
+#[cfg(test)]
 fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::time::Instant> {
+    let mut noop = |_phase: DequeuePhase| {};
+    drain_until_both_ready_with_hook(
+        stream,
+        ready_count,
+        cancelled,
+        parked_startup,
+        pair_parked,
+        true,
+        &mut noop,
+    )
+}
+
+// Date the window at the worker's last drain, not the later pair join.
+#[allow(clippy::too_many_arguments)]
+fn drain_until_both_ready_with_hook<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    ready_count: &std::sync::atomic::AtomicUsize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    parked_startup: &mut u32,
+    pair_parked: Option<&std::sync::atomic::AtomicBool>,
+    allow_retention: bool,
+    on_dequeue: &mut dyn FnMut(DequeuePhase),
 ) -> std::io::Result<std::time::Instant> {
     use std::sync::atomic::Ordering;
     let start_sound_observations = stream.sound_observations;
@@ -3831,11 +4175,12 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             return Err(paired_rate_cancel_error());
         }
         if let Err(error) =
-            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked, false)
         {
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
+        on_dequeue(DequeuePhase::StartupFlush);
         if pair_parked_now() && observed_sound_in_pass(stream) {
             break;
         }
@@ -3846,6 +4191,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     // so a fill that fails at its next dequeue reports nothing rather than
     // how a window that no longer stands was established.
     stream.clear_rate_evidence();
+    stream.clear_retained_probe_frames();
     // When this stream began collecting the window that will establish it,
     // after its flush; each stream's rate evidence measures from here.
     let mut collected_since = std::time::Instant::now();
@@ -3874,14 +4220,19 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             if cancelled.load(Ordering::Acquire) {
                 return Err(paired_rate_cancel_error());
             }
+            let retain = allow_retention && *parked_startup == 0 && !pair_parked_now();
             if let Err(error) =
-                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked, retain)
             {
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && observed_sound_in_pass(stream) {
-                break;
+            on_dequeue(DequeuePhase::PostFlushRetaining);
+            if pair_parked_now() {
+                stream.clear_retained_probe_frames();
+                if observed_sound_in_pass(stream) {
+                    break;
+                }
             }
             attempts += 1;
         }
@@ -3904,14 +4255,19 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             if cancelled.load(Ordering::Acquire) {
                 return Err(paired_rate_cancel_error());
             }
+            let retain = allow_retention && *parked_startup == 0 && !pair_parked_now();
             if let Err(error) =
-                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked, retain)
             {
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && observed_sound_in_pass(stream) {
-                break;
+            on_dequeue(DequeuePhase::PostFlushRetaining);
+            if pair_parked_now() {
+                stream.clear_retained_probe_frames();
+                if observed_sound_in_pass(stream) {
+                    break;
+                }
             }
             attempts += 1;
         }
@@ -3962,12 +4318,14 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 probe_missed = Some(stream.rate_window.count());
                 stream.rate_window.reset();
                 stream.clear_rate_evidence();
+                stream.clear_retained_probe_frames();
                 // The full window that follows is a new collection.
                 collected_since = std::time::Instant::now();
             }
         }
     }
     if !reported && pair_parked_now() && observed_sound_in_pass(stream) {
+        stream.clear_retained_probe_frames();
         ready_count.fetch_add(1, Ordering::AcqRel);
         reported = true;
     }
@@ -3979,11 +4337,16 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
+        let retain = allow_retention && *parked_startup == 0 && !pair_parked_now();
         if let Err(error) =
-            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked, retain)
         {
             cancelled.store(true, Ordering::Release);
             return Err(error);
+        }
+        on_dequeue(DequeuePhase::PostFlushRetaining);
+        if pair_parked_now() {
+            stream.clear_retained_probe_frames();
         }
         if !reported && pair_parked_now() && observed_sound_in_pass(stream) {
             ready_count.fetch_add(1, Ordering::AcqRel);
@@ -4008,6 +4371,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
         attempts += 1;
     }
     if pair_parked_now() {
+        stream.clear_retained_probe_frames();
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
@@ -4023,6 +4387,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     // per-frame sliding judgment governs from here, exactly as after the
     // single-stream probe admission.
     if !stream.rate_window.ready() && !stream.health_admitted {
+        stream.clear_retained_probe_frames();
         return Err(std::io::Error::other(
             "could not establish delivered-rate evidence within the bounded fill",
         ));
@@ -7543,6 +7908,39 @@ impl<'a> RgbSession<'a> {
         self.stream.disable_rate_amortization();
     }
 
+    /// Opt this paired RGB session into retaining post-AE-warmup validated
+    /// frames during [`establish_pair_rate`] for reuse in the first burst
+    /// (ADR-0021 amendment). No-op when `IRLUME_RETAINED_PROBE_BURST=0` or
+    /// rate amortization is disabled on this session.
+    pub fn enable_retained_probe_burst(&mut self) {
+        let min_sound_observation = self
+            .ae_warmup_baseline
+            .saturating_add(2)
+            .saturating_add(self.cam.ae_warmup as u64);
+        self.stream
+            .enable_probe_retention(RGB_BURST, min_sound_observation);
+    }
+
+    /// Discard any probe frames currently buffered on this RGB session.
+    pub fn clear_retained_probe_frames(&mut self) {
+        self.stream.clear_retained_probe_frames();
+    }
+
+    /// Whether this RGB session has already observed enough sound frames in
+    /// the current stream epoch to satisfy its auto-exposure warm-up without
+    /// additional discards.
+    #[must_use]
+    pub fn ae_warmup_satisfied(&self) -> bool {
+        if self.warmed {
+            return true;
+        }
+        let observed = self
+            .stream
+            .sound_observations
+            .saturating_sub(self.ae_warmup_baseline);
+        remaining_ae_warmup_discards(self.cam.ae_warmup, observed) == 0
+    }
+
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
         self.stream.parked_startup_buffers()
     }
@@ -9421,6 +9819,19 @@ impl IrSession<'_> {
         self.stream.disable_rate_amortization();
     }
 
+    /// Opt this paired IR session into retaining raw post-flush validated
+    /// frames during [`establish_pair_rate`] for reuse at the start of the
+    /// first burst (ADR-0021 amendment). No-op when
+    /// `IRLUME_RETAINED_PROBE_BURST=0` or rate amortization is disabled.
+    pub fn enable_retained_probe_burst(&mut self) {
+        self.stream.enable_probe_retention(IR_BURST, 1);
+    }
+
+    /// Discard any probe frames currently buffered on this IR session.
+    pub fn clear_retained_probe_frames(&mut self) {
+        self.stream.clear_retained_probe_frames();
+    }
+
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
         self.stream.parked_startup_buffers()
     }
@@ -10169,14 +10580,46 @@ pub fn establish_pair_rate(
 ) -> irlume_common::Result<()> {
     let device = rgb.cam.device.clone();
     start_rgb_before_ir(&device, &mut rgb.stream, &ir.stream, &rgb.progress)?;
-    let result = establish_concurrent_rate(&mut rgb.stream, &mut ir.stream);
+    let result = if rgb.stream.rate_window.ready() && ir.stream.rate_window.ready() {
+        Ok(())
+    } else {
+        let ir_retaining = ir.stream.probe_retention_enabled();
+        let mut ir_meta = ir.meta.as_mut();
+        let mut rgb_hook = |_phase: DequeuePhase| {};
+        let mut ir_hook = |phase: DequeuePhase| {
+            if !ir_retaining {
+                return;
+            }
+            if let Some(log) = ir_meta.as_mut() {
+                match phase {
+                    DequeuePhase::StartupFlush => log.drain_bounded(0),
+                    DequeuePhase::PostFlushRetaining => {
+                        log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+                    }
+                }
+            }
+        };
+        establish_concurrent_rate_with_hooks(
+            &mut rgb.stream,
+            &mut ir.stream,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut rgb_hook,
+            &mut ir_hook,
+        )
+    };
     let privacy_refused = ir.stream.privacy_refused();
-    let result = finish_hidden_rate_fill(result, privacy_refused, || {
-        if let Some(log) = ir.meta.as_mut() {
-            log.drain();
-        }
-    });
+    let retained_timestamps = if !privacy_refused && result.is_ok() {
+        ir.stream.retained_probe_timestamps()
+    } else {
+        rgb.stream.clear_retained_probe_frames();
+        ir.stream.clear_retained_probe_frames();
+        Vec::new()
+    };
+    let result =
+        finish_paired_rate_metadata(result, privacy_refused, &retained_timestamps, &mut ir.meta);
     if ir.stream.take_privacy_refusal() {
+        rgb.stream.clear_retained_probe_frames();
+        ir.stream.clear_retained_probe_frames();
         let refusal = result
             .err()
             .map(|error| map_io(&ir.cam.device, error))
@@ -14017,6 +14460,7 @@ mod tests {
     include!("first_session_settle_tests.rs");
     include!("raw_burst_startup_tests.rs");
     include!("rate_evidence_tests.rs");
+    include!("probe_retention_tests.rs");
     mod ir_rate_renewal {
         include!("ir_rate_renewal_tests.rs");
     }

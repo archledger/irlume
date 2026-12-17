@@ -1085,62 +1085,9 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
         }
     };
 
-    // Sharpness: variance of the 3x3 Laplacian inside the face bbox (the
-    // standard blur/focus measure; low = defocused or motion-smeared sample).
-    let laplacian_var_bbox = |data: &[u8], w: u32, h: u32, ch: usize, bbox: &[f32; 4]| -> f32 {
-        let (x1, y1) = (bbox[0].max(1.0) as u32, bbox[1].max(1.0) as u32);
-        let (x2, y2) = (
-            (bbox[2] as u32).min(w.saturating_sub(1)),
-            (bbox[3] as u32).min(h.saturating_sub(1)),
-        );
-        if x2 <= x1 || y2 <= y1 {
-            return 0.0;
-        }
-        let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0u64);
-        for y in y1..y2 {
-            for x in x1..x2 {
-                let lap = 4.0 * luma(data, w, ch, x, y)
-                    - luma(data, w, ch, x - 1, y)
-                    - luma(data, w, ch, x + 1, y)
-                    - luma(data, w, ch, x, y - 1)
-                    - luma(data, w, ch, x, y + 1);
-                sum += lap as f64;
-                sum2 += (lap * lap) as f64;
-                cnt += 1;
-            }
-        }
-        if cnt == 0 {
-            0.0
-        } else {
-            let mean = sum / cnt as f64;
-            (sum2 / cnt as f64 - mean * mean) as f32
-        }
-    };
-
-    // Face contrast: p90 - p10 luma spread inside the bbox. A dim-but-usable
-    // face keeps its spread; a flat backlit face (the "IR face too dark"
-    // failure axis) loses it, which mean brightness alone cannot show.
-    let contrast_bbox = |data: &[u8], w: u32, h: u32, ch: usize, bbox: &[f32; 4]| -> f32 {
-        let (x1, y1) = (bbox[0].max(0.0) as u32, bbox[1].max(0.0) as u32);
-        let (x2, y2) = ((bbox[2] as u32).min(w), (bbox[3] as u32).min(h));
-        if x2 <= x1 || y2 <= y1 {
-            return 0.0;
-        }
-        let mut v: Vec<f32> = (y1..y2)
-            .flat_map(|y| (x1..x2).map(move |x| (x, y)))
-            .map(|(x, y)| luma(data, w, ch, x, y))
-            .collect();
-        v.sort_by(f32::total_cmp);
-        v[(v.len() - 1) * 9 / 10] - v[(v.len() - 1) / 10]
-    };
-
-    // 5-point landmarks flattened to [x0,y0,...,x4,y4] + inter-ocular pixel
-    // distance (the distance-to-camera proxy; landmarks 0,1 are the eyes).
+    // 5-point landmarks flattened to [x0,y0,...,x4,y4].
     let lm_flat = |lm: &irlume_vision::Landmarks5| -> Vec<f32> {
         lm.iter().flat_map(|&(x, y)| [x, y]).collect()
-    };
-    let iod_px = |lm: &irlume_vision::Landmarks5| -> f32 {
-        ((lm[1].0 - lm[0].0).powi(2) + (lm[1].1 - lm[0].1).powi(2)).sqrt()
     };
 
     let run = || -> irlume_common::Result<usize> {
@@ -1322,7 +1269,7 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
                 rec.insert("rgb_brightness".into(), json_f32(rgb_bri));
                 rec.insert(
                     "rgb_sharpness".into(),
-                    json_f32(laplacian_var_bbox(
+                    json_f32(irlume_vision::quality::laplacian_var_bbox(
                         &rgbf.data,
                         rgbf.width,
                         rgbf.height,
@@ -1332,7 +1279,7 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
                 );
                 rec.insert(
                     "rgb_contrast".into(),
-                    json_f32(contrast_bbox(
+                    json_f32(irlume_vision::quality::contrast_bbox(
                         &rgbf.data,
                         rgbf.width,
                         rgbf.height,
@@ -1348,7 +1295,10 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
                     "rgb_landmarks".into(),
                     serde_json::to_value(lm_flat(&t.landmarks)).unwrap(),
                 );
-                rec.insert("rgb_iod_px".into(), json_f32(iod_px(&t.landmarks)));
+                rec.insert(
+                    "rgb_iod_px".into(),
+                    json_f32(irlume_vision::quality::inter_ocular_px(&t.landmarks)),
+                );
                 rec.insert("rgb_emb".into(), serde_json::to_value(e.to_vec()).unwrap());
             }
             rec.insert("rgb_present".into(), rgb_top.is_some().into());
@@ -1393,13 +1343,15 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
                 rec.insert("ir_brightness".into(), json_f32(ir_bri));
                 rec.insert(
                     "ir_sharpness".into(),
-                    json_f32(laplacian_var_bbox(
+                    json_f32(irlume_vision::quality::laplacian_var_bbox(
                         &irf.data, irf.width, irf.height, 1, &t.bbox,
                     )),
                 );
                 rec.insert(
                     "ir_contrast".into(),
-                    json_f32(contrast_bbox(&irf.data, irf.width, irf.height, 1, &t.bbox)),
+                    json_f32(irlume_vision::quality::contrast_bbox(
+                        &irf.data, irf.width, irf.height, 1, &t.bbox,
+                    )),
                 );
                 rec.insert(
                     "ir_bbox".into(),
@@ -1409,7 +1361,10 @@ pub(crate) fn calcapture(args: &[String]) -> std::process::ExitCode {
                     "ir_landmarks".into(),
                     serde_json::to_value(lm_flat(&t.landmarks)).unwrap(),
                 );
-                rec.insert("ir_iod_px".into(), json_f32(iod_px(&t.landmarks)));
+                rec.insert(
+                    "ir_iod_px".into(),
+                    json_f32(irlume_vision::quality::inter_ocular_px(&t.landmarks)),
+                );
                 rec.insert(
                     "ir_center_edge_ratio".into(),
                     json_f32(ir_center_edge_ratio),

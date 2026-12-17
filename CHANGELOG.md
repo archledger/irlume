@@ -7,6 +7,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) infrared luma
+  decoding (`IrPixel::MjpgLuma`) behind the default-off `IRLUME_IR_MJPG=1`
+  lab gate, attested passively from sysfs and fd-bound USB descriptors
+  (`KSMEDIA_MJPG_IR` or ADR-0031 MS-XU without colour processing controls)
+  while keeping credential release fail-closed (`white_level() == None`)
+  until hardware PAD and exposure qualification completes (ADR-0045).
 - Detect ghost-IR USB cameras in `irlume camera census` and `irlume doctor` by
   passively scanning sysfs USB descriptors on unbound camera-class interfaces
   for VideoStreaming interfaces that advertise exclusively kernel-unmapped

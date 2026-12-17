@@ -457,7 +457,7 @@ fn parse_sof_mcus(body: &[u8], mode: MjpgComponentMode) -> Result<(usize, u8), M
     let mut max_h = 0usize;
     let mut max_v = 0usize;
     let mut first_sampling: Option<(usize, usize)> = None;
-    for comp in body[6..].chunks_exact(3) {
+    for (idx, comp) in body[6..].chunks_exact(3).enumerate() {
         let h_u8 = comp[1] >> 4;
         let v_u8 = comp[1] & 0x0F;
         let h_samp = usize::from(h_u8);
@@ -477,6 +477,18 @@ fn parse_sof_mcus(body: &[u8], mode: MjpgComponentMode) -> Result<(usize, u8), M
                     vertical: v_u8,
                 });
             }
+        } else if mode == MjpgComponentMode::Luma1Or3
+            && components == 3
+            && idx > 0
+            && (h_samp != 1 || v_samp != 1)
+        {
+            // Restrict 3-component YCbCr luma decoding to standard 1x1 chroma
+            // sampling (h1=v1=h2=v2=1) so asymmetric or oversampled chroma
+            // layouts cannot enter zune-jpeg's unverified Luma paths.
+            return Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: h_u8,
+                vertical: v_u8,
+            });
         } else if !h_samp.is_power_of_two() {
             // Horizontal sampling factor 3 is valid ITU-T T.81 JPEG but outside
             // zune-jpeg's power-of-two upsampler support (ADR-0045 Phase 1).
@@ -1672,8 +1684,57 @@ mod tests {
         assert_eq!(
             mjpg_to_luma(&subsampled_y, 16, 8),
             Err(MjpgDecodeError::UnsupportedSampling {
-                horizontal: 1,
+                horizontal: 2,
                 vertical: 1,
+            })
+        );
+
+        // Non-1x1 chroma sampling: asymmetric (2,1),(2,1),(1,1), asymmetric
+        // (2,1),(1,1),(2,1), and symmetric (2,2),(2,2),(2,2) must be rejected.
+        let mut asym_cb = LumaTestSpec::ycbcr(16, 8, 2, 1).build();
+        let sof = asym_cb
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(asym_cb[sof + 14], 0x11);
+        asym_cb[sof + 14] = 0x21; // (2,1),(2,1),(1,1)
+        assert_eq!(
+            mjpg_to_luma(&asym_cb, 16, 8),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 1,
+            })
+        );
+
+        let mut asym_cr = LumaTestSpec::ycbcr(16, 8, 2, 1).build();
+        let sof = asym_cr
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(asym_cr[sof + 17], 0x11);
+        asym_cr[sof + 17] = 0x21; // (2,1),(1,1),(2,1)
+        assert_eq!(
+            mjpg_to_luma(&asym_cr, 16, 8),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 1,
+            })
+        );
+
+        let mut sym_2x2 = LumaTestSpec::ycbcr(16, 16, 2, 2).build();
+        let sof = sym_2x2
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("has SOF0");
+        assert_eq!(sym_2x2[sof + 14], 0x11);
+        assert_eq!(sym_2x2[sof + 17], 0x11);
+        sym_2x2[sof + 14] = 0x22;
+        sym_2x2[sof + 17] = 0x22; // (2,2),(2,2),(2,2)
+        assert_eq!(
+            mjpg_to_luma(&sym_2x2, 16, 16),
+            Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: 2,
+                vertical: 2,
             })
         );
 

@@ -15405,7 +15405,16 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             if let Some(log) = meta.as_mut() {
                 log.drain();
             }
-            let data = dec.decode(buf, w, h).ok()?;
+            let data = match dec.decode(buf, w, h) {
+                Ok(data) => data,
+                Err(err) => {
+                    irlume_common::dlog!(
+                        "[ir-setup] {}: MJPEG decode failed: {err}",
+                        camera_text(device)
+                    );
+                    return None;
+                }
+            };
             let m = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
             means.push(m as f32);
         }

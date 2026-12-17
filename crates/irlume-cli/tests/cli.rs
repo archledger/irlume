@@ -7503,7 +7503,14 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
 
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 2, "{log:?}");
-    assert!(matches!(&log[0], Request::ListProfiles { user, .. } if user == "tester"));
+    assert!(matches!(
+        &log[0],
+        Request::ListProfiles {
+            user,
+            report_backend_generation: true,
+            ..
+        } if user == "tester"
+    ));
     assert!(matches!(
         &log[1],
         Request::AddScan {
@@ -7512,6 +7519,75 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
             scans: Some(5),
             report_enrollment: true,
         } if user == "tester" && profile == "Main"
+    ));
+}
+
+#[test]
+fn enroll_improve_binds_listed_backend_generation_without_relisting() {
+    use irlume_common::{BackendProfileMutation, ProfileSummary};
+
+    let sb = Sandbox::new("enrollimprovegen");
+    let listed_gen = [0x42; 16];
+    let log = serve(&sock(&sb), move |req| match req {
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: vec![ProfileSummary {
+                name: "Main".into(),
+                scans: vec!["Face Scan 1".into()],
+                scans_by_recognizer: Default::default(),
+                live_recognizer: None,
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: None,
+            }],
+            backend_generation: Some(listed_gen),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::BackendProfileMutation {
+            generation,
+            mutation: BackendProfileMutation::AddScan { .. },
+        } if *generation == listed_gen => Response::Error(
+            "the inference backend changed; list face profiles and confirm again".into(),
+        ),
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let (code, _, err) = run(&mut sb.cmd(&["enroll", "--improve", "--user", "tester"]));
+    assert_eq!(code, 1, "changed backend must fail closed: {err}");
+    assert!(
+        err.contains("the inference backend changed"),
+        "expected backend-change refusal in stderr: {err}"
+    );
+
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.len(),
+        2,
+        "must not issue a second ListProfiles or retry with a fresh generation: {log:?}"
+    );
+    assert!(matches!(
+        &log[0],
+        Request::ListProfiles {
+            user,
+            report_backend_generation: true,
+            ..
+        } if user == "tester"
+    ));
+    assert!(matches!(
+        &log[1],
+        Request::BackendProfileMutation {
+            generation,
+            mutation: BackendProfileMutation::AddScan {
+                user,
+                profile,
+                scans: Some(5),
+                report_enrollment: true,
+            },
+        } if *generation == listed_gen && user == "tester" && profile == "Main"
     ));
 }
 

@@ -253,6 +253,51 @@ pub(crate) fn format_coverage_line(cov: &irlume_common::ProfileCoverage) -> Stri
     )
 }
 
+/// Bind an `enroll --improve` `AddScan` request to the backend generation
+/// returned by the listing that selected the target profile.
+///
+/// On a backend-configured host, refuses when the listing carried no
+/// generation, carried the default zero generation, or no longer matches the
+/// configured selection instead of re-listing a fresh generation.
+pub(crate) fn bind_improve_request(
+    user: &str,
+    profile: String,
+    scans: usize,
+    listed_generation: Option<[u8; 16]>,
+    configured_selection: Option<
+        Result<irlume_common::backend::Selection, irlume_common::backend::SelectionError>,
+    >,
+) -> Result<irlume_common::Request, String> {
+    use irlume_common::Request;
+
+    let request = Request::AddScan {
+        user: user.to_string(),
+        profile,
+        scans: Some(scans),
+        report_enrollment: true,
+    };
+    if let Some(selected) = configured_selection {
+        let selected = selected.map_err(|error| error.to_string())?;
+        let Some(generation) = listed_generation else {
+            return Err(
+                "cannot establish the active face store; refresh profiles after restarting irlumed"
+                    .into(),
+            );
+        };
+        if generation == [0; 16] || generation != selected.generation {
+            return Err(
+                "the configured backend is not the one that listed these profiles; restart irlumed and refresh profiles"
+                    .into(),
+            );
+        }
+        return Ok(request.bind_profile_generation(generation));
+    }
+    Ok(match listed_generation {
+        Some(generation) => request.bind_profile_generation(generation),
+        None => request,
+    })
+}
+
 /// `irlume enroll --improve [--profile P] [--scans N]`: show current pose and
 /// lighting coverage, suggest missing conditions, and add scans through
 /// `Request::AddScan`.
@@ -263,33 +308,37 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
         user: user.to_string(),
         structured_errors: false,
         handles: false,
-        report_backend_generation: false,
+        report_backend_generation: true,
     });
-    let (target_profile, pre_coverage) = match list_reply {
-        Ok(Response::Enrollment { profiles, .. }) => {
-            match resolve_improve_profile(&profiles, improve.profile.as_deref()) {
-                ImproveProfileResolution::Selected(summary) => {
-                    (summary.name.clone(), summary.coverage.clone())
-                }
-                ImproveProfileResolution::NoProfiles => {
-                    eprintln!(
-                        "[enroll] '{user}' has no enrolled face profiles yet; run `irlume enroll` first"
-                    );
-                    return std::process::ExitCode::FAILURE;
-                }
-                ImproveProfileResolution::NotFound(name) => {
-                    eprintln!("[enroll] no face profile '{name}' for '{user}'");
-                    return std::process::ExitCode::FAILURE;
-                }
-                ImproveProfileResolution::Ambiguous(names) => {
-                    eprintln!(
-                        "[enroll] '{user}' has multiple face profiles ({}); choose one with --profile <name>",
-                        names.join(", ")
-                    );
-                    return std::process::ExitCode::from(2);
-                }
+    let (target_profile, pre_coverage, backend_generation) = match list_reply {
+        Ok(Response::Enrollment {
+            profiles,
+            backend_generation,
+            ..
+        }) => match resolve_improve_profile(&profiles, improve.profile.as_deref()) {
+            ImproveProfileResolution::Selected(summary) => (
+                summary.name.clone(),
+                summary.coverage.clone(),
+                backend_generation,
+            ),
+            ImproveProfileResolution::NoProfiles => {
+                eprintln!(
+                    "[enroll] '{user}' has no enrolled face profiles yet; run `irlume enroll` first"
+                );
+                return std::process::ExitCode::FAILURE;
             }
-        }
+            ImproveProfileResolution::NotFound(name) => {
+                eprintln!("[enroll] no face profile '{name}' for '{user}'");
+                return std::process::ExitCode::FAILURE;
+            }
+            ImproveProfileResolution::Ambiguous(names) => {
+                eprintln!(
+                    "[enroll] '{user}' has multiple face profiles ({}); choose one with --profile <name>",
+                    names.join(", ")
+                );
+                return std::process::ExitCode::from(2);
+            }
+        },
         Ok(Response::Error(e)) => {
             eprintln!("enroll --improve failed: {e}");
             return std::process::ExitCode::FAILURE;
@@ -298,6 +347,25 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
             eprintln!("enroll --improve: unexpected response {other:?}");
             return std::process::ExitCode::FAILURE;
         }
+        Err(e) => {
+            eprintln!("enroll --improve: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let configured_selection = (!profile_backend_record_absent()).then(|| {
+        irlume_common::backend::read_selection(std::path::Path::new(
+            irlume_common::backend::SELECTION_PATH,
+        ))
+    });
+    let request = match bind_improve_request(
+        user,
+        target_profile.clone(),
+        improve.scans,
+        backend_generation,
+        configured_selection,
+    ) {
+        Ok(request) => request,
         Err(e) => {
             eprintln!("enroll --improve: {e}");
             return std::process::ExitCode::FAILURE;
@@ -321,13 +389,7 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
         "[enroll] '{user}': adding {} scan(s) to '{target_profile}'; stay in frame, look at the camera…",
         improve.scans
     );
-    let request = Request::AddScan {
-        user: user.to_string(),
-        profile: target_profile,
-        scans: Some(improve.scans),
-        report_enrollment: true,
-    };
-    match daemon_request(&request) {
+    match daemon_request_observed(&request) {
         Ok(Response::Enrolled {
             profile,
             added,
@@ -1766,5 +1828,73 @@ mod tests {
             ..full
         };
         assert!(format_coverage_line(&partial).contains("15/30 scans (5 classified)"));
+    }
+
+    #[test]
+    fn bind_improve_request_retains_listed_generation_and_refuses_changed_backend() {
+        use irlume_common::backend::{Backend, Selection};
+        use irlume_common::{BackendProfileMutation, Request};
+
+        let gen_a = [0x11; 16];
+        let gen_b = [0x22; 16];
+        let sel_a = Selection {
+            backend: Backend::Hybrid,
+            generation: gen_a,
+        };
+        let sel_b = Selection {
+            backend: Backend::Hybrid,
+            generation: gen_b,
+        };
+
+        // Untouched host with legacy daemon (no generation reported): plain AddScan.
+        assert!(matches!(
+            bind_improve_request("alice", "Main".into(), 5, None, None),
+            Ok(Request::AddScan {
+                user,
+                profile,
+                scans: Some(5),
+                report_enrollment: true,
+            }) if user == "alice" && profile == "Main"
+        ));
+
+        // Untouched host with generation-reporting daemon: retains listed generation.
+        assert!(matches!(
+            bind_improve_request("alice", "Main".into(), 5, Some([0; 16]), None),
+            Ok(Request::BackendProfileMutation {
+                generation,
+                mutation: BackendProfileMutation::AddScan {
+                    user,
+                    profile,
+                    scans: Some(5),
+                    report_enrollment: true,
+                },
+            }) if generation == [0; 16] && user == "alice" && profile == "Main"
+        ));
+
+        // Configured host with matching generation binds that exact generation.
+        assert!(matches!(
+            bind_improve_request("alice", "Main".into(), 5, Some(gen_a), Some(Ok(sel_a))),
+            Ok(Request::BackendProfileMutation {
+                generation,
+                mutation: BackendProfileMutation::AddScan {
+                    user,
+                    profile,
+                    scans: Some(5),
+                    report_enrollment: true,
+                },
+            }) if generation == gen_a && user == "alice" && profile == "Main"
+        ));
+
+        // Configured host refuses if backend switched between listing and mutation.
+        let err = bind_improve_request("alice", "Main".into(), 5, Some(gen_a), Some(Ok(sel_b)))
+            .unwrap_err();
+        assert!(err.contains("configured backend is not the one"), "{err}");
+
+        // Configured host refuses missing or zero generation from listing.
+        assert!(bind_improve_request("alice", "Main".into(), 5, None, Some(Ok(sel_a))).is_err());
+        assert!(
+            bind_improve_request("alice", "Main".into(), 5, Some([0; 16]), Some(Ok(sel_a)))
+                .is_err()
+        );
     }
 }

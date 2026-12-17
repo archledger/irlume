@@ -7561,24 +7561,21 @@ impl RgbCamera {
         }
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)?;
-        // Pick a decodable format the camera actually offers, or validate an
-        // explicit diagnostic override without silently falling back.
-        let chosen = match forced_format {
-            None => negotiate_rgb_format(device, &dev)?,
-            Some(fourcc) => negotiate_forced_rgb_format(device, &dev, fourcc)?,
-        };
+        // Pick a decodable format the camera actually offers (honoring any
+        // applicable schema v2 profile preference with automatic fallback), or
+        // validate an explicit diagnostic override without silently falling back.
         let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
-        let preferred = rgb_request_for_context(fd_context.as_ref(), chosen);
-        let (requested, fmt) =
-            negotiate_rgb_geometry(chosen, preferred, |fmt| state.set_format(&dev, fmt))
-                .map_err(|e| map_io(device, e))?;
-        if fmt.fourcc.repr != chosen {
-            return Err(Error::Hardware(format!(
-                "{device}: driver gave {}, expected {}",
-                fourcc_str(&fmt.fourcc.repr),
-                fourcc_str(&chosen)
-            )));
-        }
+        let negotiation = negotiate_rgb_stream_via(
+            device,
+            &dev,
+            forced_format,
+            fd_context.as_ref(),
+            profiles::runtime_profiles(),
+            |fmt| state.set_format(&dev, fmt),
+        )?;
+        let chosen = negotiation.chosen;
+        let requested = negotiation.requested;
+        let fmt = negotiation.format;
         let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
         let preferred_interval = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt);
         let interval = negotiate_interval_after_format_with_preference(
@@ -7939,22 +7936,17 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
     let (fmt, fourcc, preferred_fps) = match role {
         Role::Rgb => {
-            let chosen = negotiate_rgb_format(device, &dev)?;
             let fd_context =
                 uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
-            let preferred = rgb_request_for_context(fd_context.as_ref(), chosen);
-            let (_, fmt) = negotiate_rgb_geometry(chosen, preferred, |fmt| try_format(&dev, fmt))
-                .map_err(|e| map_io(device, e))?;
-            // Mirror open()'s echo check: a driver that answers with a
-            // different fourcc would fail capture, so it must not report as a
-            // negotiated stream here.
-            if fmt.fourcc.repr != chosen {
-                return Err(Error::Hardware(format!(
-                    "{device}: driver gave {}, expected {}",
-                    fourcc_str(&fmt.fourcc.repr),
-                    fourcc_str(&chosen)
-                )));
-            }
+            let negotiation = negotiate_rgb_stream_via(
+                device,
+                &dev,
+                None,
+                fd_context.as_ref(),
+                profiles::runtime_profiles(),
+                |fmt| try_format(&dev, fmt),
+            )?;
+            let fmt = negotiation.format;
             let preferred_fps = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt)
                 .and_then(|interval| {
                     let domain = frame_interval::frame_interval_capabilities_for_fd(
@@ -8510,6 +8502,40 @@ fn choose_rgb_format(offered: &[[u8; 4]]) -> Option<[u8; 4]> {
         .map(|f| **f)
 }
 
+/// Prefer `preferred` ahead of `DECODABLE_RGB` when it is both decodable and
+/// advertised in `offered`, otherwise fall back to [`choose_rgb_format`].
+fn choose_rgb_format_with_preference(
+    offered: &[[u8; 4]],
+    preferred: Option<[u8; 4]>,
+) -> Option<[u8; 4]> {
+    if let Some(fourcc) = preferred {
+        if DECODABLE_RGB.contains(&&fourcc) && offered.contains(&fourcc) {
+            return Some(fourcc);
+        }
+    }
+    choose_rgb_format(offered)
+}
+
+/// Resolve an optional schema v2 RGB format preference for `context`.
+/// Preserves the hardware-verified Logitech BRIO `800x600 YUYV` concurrent
+/// endpoint unless overridden explicitly via a diagnostic flag.
+fn profile_preferred_rgb_format(
+    profiles: &[profiles::CameraProfile],
+    context: Option<&uvc_descriptor::FdCameraContext>,
+) -> Option<[u8; 4]> {
+    let ctx = context?;
+    if brio_rgb_concurrent_endpoint(ctx) {
+        return None;
+    }
+    profiles::resolve_capture_preferences(
+        profiles,
+        ctx.identity.vid,
+        ctx.identity.pid,
+        ctx.connection.speed_millimbps,
+    )
+    .preferred_rgb_format
+}
+
 /// Detects an Intel IPU6/IPU7 MIPI camera complex and returns which generation
 /// ("IPU6" or "IPU7"), or None. These are common on 2020+ Intel laptops (Tiger
 /// Lake onward; IPU7 on Lunar Lake / Panther Lake / Arrow Lake). They expose no
@@ -8730,41 +8756,108 @@ pub(crate) fn node_capture_formats_probed(device: &str) -> Option<Vec<[u8; 4]>> 
         .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
 }
 
-/// Choose the format to capture in: the first `DECODABLE_RGB` entry the camera
-/// advertises. If it advertises none we can decode (e.g. RGB3-only), fail with
-/// a message that names what it offers rather than a bare "expected YUYV".
-fn negotiate_rgb_format(device: &str, dev: &Device) -> irlume_common::Result<[u8; 4]> {
-    let offered: Vec<[u8; 4]> = Capture::enum_formats(dev)
-        .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
-        .unwrap_or_default();
-    // If enumeration is unavailable, keep the historical behaviour (try YUYV).
-    if offered.is_empty() {
-        return Ok(*b"YUYV");
-    }
-    if let Some(f) = choose_rgb_format(&offered) {
-        return Ok(f);
-    }
-    let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
-    Err(Error::Hardware(format!(
-        "{device}: RGB camera offers only [{}]; irlume needs a supported RGB \
-         format (YUYV, NV12, or MJPG).",
-        offered_str.join(", ")
-    )))
+/// What the RGB candidate negotiation settled on: the chosen fourcc, the
+/// frame size requested, and the format echoed by the driver.
+#[derive(Debug, Clone, Copy)]
+struct RgbNegotiation {
+    chosen: [u8; 4],
+    requested: (u32, u32),
+    format: Format,
 }
 
-fn negotiate_forced_rgb_format(
+/// Shared RGB format + geometry negotiation used by both
+/// [`RgbCamera::open_uvc_with_format`] (`VIDIOC_S_FMT`) and
+/// [`negotiated_stream`] (`VIDIOC_TRY_FMT`) so `irlume doctor` always reports
+/// the exact format `irlumed` negotiates.
+fn negotiate_rgb_stream_via(
     device: &str,
     dev: &Device,
-    fourcc: [u8; 4],
-) -> irlume_common::Result<[u8; 4]> {
+    forced_format: Option<[u8; 4]>,
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    profiles: &[profiles::CameraProfile],
+    apply: impl FnMut(&Format) -> std::io::Result<Format>,
+) -> irlume_common::Result<RgbNegotiation> {
     let offered: Vec<[u8; 4]> = Capture::enum_formats(dev)
         .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
         .unwrap_or_default();
-    select_forced_rgb_format(&offered, fourcc).inspect_err(|err| {
-        irlume_common::dlog!(
-            "{device}: RGB format override {} refused: {err}",
-            fourcc_str(&fourcc)
-        );
+    rgb_candidate_walk(device, &offered, forced_format, context, profiles, apply)
+}
+
+/// Pure RGB format + geometry walk with format application injected so both
+/// capture and `doctor` execute identical preference and fallback logic.
+fn rgb_candidate_walk(
+    device: &str,
+    offered: &[[u8; 4]],
+    forced_format: Option<[u8; 4]>,
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    profiles: &[profiles::CameraProfile],
+    mut apply: impl FnMut(&Format) -> std::io::Result<Format>,
+) -> irlume_common::Result<RgbNegotiation> {
+    if let Some(fourcc) = forced_format {
+        let chosen = select_forced_rgb_format(offered, fourcc).inspect_err(|err| {
+            irlume_common::dlog!(
+                "{device}: RGB format override {} refused: {err}",
+                fourcc_str(&fourcc)
+            );
+        })?;
+        return apply_rgb_candidate(device, chosen, context, &mut apply);
+    }
+
+    // If enumeration is unavailable, keep the historical behaviour (try YUYV).
+    if offered.is_empty() {
+        return apply_rgb_candidate(device, *b"YUYV", context, &mut apply);
+    }
+
+    let standard = choose_rgb_format(offered);
+    let profile_pref = profile_preferred_rgb_format(profiles, context);
+    let Some(first) = choose_rgb_format_with_preference(offered, profile_pref) else {
+        let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
+        return Err(Error::Hardware(format!(
+            "{device}: RGB camera offers only [{}]; irlume needs a supported RGB \
+             format (YUYV, NV12, or MJPG).",
+            offered_str.join(", ")
+        )));
+    };
+
+    if Some(first) != standard {
+        match apply_rgb_candidate(device, first, context, &mut apply) {
+            Ok(negotiation) => return Ok(negotiation),
+            Err(err) => {
+                irlume_common::dlog!(
+                    "{device}: profile-preferred RGB format {} failed ({err}); falling back to standard format order",
+                    fourcc_str(&first)
+                );
+                if let Some(fallback) = standard {
+                    return apply_rgb_candidate(device, fallback, context, &mut apply);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    apply_rgb_candidate(device, first, context, &mut apply)
+}
+
+fn apply_rgb_candidate(
+    device: &str,
+    chosen: [u8; 4],
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    apply: &mut impl FnMut(&Format) -> std::io::Result<Format>,
+) -> irlume_common::Result<RgbNegotiation> {
+    let preferred = rgb_request_for_context(context, chosen);
+    let (requested, fmt) =
+        negotiate_rgb_geometry(chosen, preferred, apply).map_err(|e| map_io(device, e))?;
+    if fmt.fourcc.repr != chosen {
+        return Err(Error::Hardware(format!(
+            "{device}: driver gave {}, expected {}",
+            fourcc_str(&fmt.fourcc.repr),
+            fourcc_str(&chosen)
+        )));
+    }
+    Ok(RgbNegotiation {
+        chosen,
+        requested,
+        format: fmt,
     })
 }
 
@@ -23282,6 +23375,245 @@ mod tests {
         // Undecodable RGB format (e.g. RGB3-only) still fails negotiation.
         assert_eq!(choose_rgb_format(&[*b"RGB3"]), None);
         assert_eq!(choose_rgb_format(&[*b"BGR3"]), None);
+    }
+
+    #[test]
+    fn rgb_format_preference_prioritizes_advertised_decodable_and_falls_back_cleanly() {
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"YUYV", *b"MJPG"], Some(*b"MJPG")),
+            Some(*b"MJPG")
+        );
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"YUYV", *b"NV12", *b"MJPG"], Some(*b"NV12")),
+            Some(*b"NV12")
+        );
+        // Unadvertised or undecodable preference falls back to standard order.
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"YUYV", *b"NV12"], Some(*b"MJPG")),
+            Some(*b"YUYV")
+        );
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"YUYV", *b"RGB3"], Some(*b"RGB3")),
+            Some(*b"YUYV")
+        );
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"MJPG", *b"YUYV"], None),
+            Some(*b"YUYV")
+        );
+        assert_eq!(
+            choose_rgb_format_with_preference(&[*b"RGB3"], Some(*b"MJPG")),
+            None
+        );
+    }
+
+    #[test]
+    fn rgb_candidate_walk_applies_v2_profile_with_fallback_and_preserves_overrides_and_brio() {
+        let make_ctx = |vid: u16, pid: u16, speed_millimbps: u64| uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid,
+                pid,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: None,
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let make_profile = |vid: &str,
+                            pid: &str,
+                            fmt: profiles::PreferredRgbFormat,
+                            speed: profiles::BusSpeedScope| {
+            profiles::CameraProfile {
+                schema_version: profiles::PROFILE_SCHEMA_VERSION_V2,
+                identity: profiles::ProfileIdentity {
+                    vid: vid.into(),
+                    pid: pid.into(),
+                    model: "Test".into(),
+                },
+                evidence: profiles::ProfileEvidence {
+                    measured_at_unix: 1,
+                    method: "test".into(),
+                    artifact_sha256: "a".repeat(64),
+                },
+                capture: Some(profiles::ProfileCapturePreferences {
+                    preferred_rgb_format: Some(fmt),
+                    preferred_rgb_bus_speed: Some(speed),
+                    parallel_stream_start: None,
+                }),
+            }
+        };
+
+        let profiles = vec![
+            make_profile(
+                "04f2",
+                "b6bf",
+                profiles::PreferredRgbFormat::Mjpg,
+                profiles::BusSpeedScope::Usb2,
+            ),
+            make_profile(
+                "046d",
+                "085e",
+                profiles::PreferredRgbFormat::Mjpg,
+                profiles::BusSpeedScope::Any,
+            ),
+        ];
+
+        // 1. USB 2.0 HP camera with MJPG profile preference selects MJPG.
+        let hp_usb2 = make_ctx(0x04f2, 0xb6bf, 480_000);
+        let mut calls = Vec::new();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&hp_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                Ok(*fmt)
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"MJPG");
+        assert_eq!(calls, vec![(640, 480, *b"MJPG")]);
+
+        // 2. Same profile scoped to usb2 does NOT apply on USB 3.0 SuperSpeed.
+        let hp_usb3 = make_ctx(0x04f2, 0xb6bf, 5_000_000);
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&hp_usb3),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                Ok(*fmt)
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+        assert_eq!(calls, vec![(640, 480, *b"YUYV")]);
+
+        // 3. If driver rejects preferred MJPG (EINVAL), fall back cleanly to YUYV.
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&hp_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                if fmt.fourcc.repr == *b"MJPG" {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                } else {
+                    Ok(*fmt)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+        assert_eq!(calls, vec![(640, 480, *b"MJPG"), (640, 480, *b"YUYV")]);
+
+        // 4. If driver echoes wrong fourcc for preferred MJPG, fall back cleanly to YUYV.
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&hp_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                if fmt.fourcc.repr == *b"MJPG" {
+                    Ok(Format::new(640, 480, FourCC::new(b"YUYV")))
+                } else {
+                    Ok(*fmt)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+        assert_eq!(calls, vec![(640, 480, *b"MJPG"), (640, 480, *b"YUYV")]);
+
+        // 5. Explicit diagnostic --rgb-format override always beats profile preference
+        //    and never falls back silently.
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            Some(*b"YUYV"),
+            Some(&hp_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                Ok(*fmt)
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+        assert_eq!(calls, vec![(640, 480, *b"YUYV")]);
+
+        // 6. BRIO hardware-verified 800x600 YUYV concurrent quirk is preserved over
+        //    profile preference unless overridden by an explicit diagnostic flag.
+        let brio_usb2 = make_ctx(0x046d, 0x085e, 480_000);
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&brio_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                Ok(*fmt)
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+        assert_eq!(neg.requested, (BRIO_RGB_W, BRIO_RGB_H));
+        assert_eq!(calls, vec![(BRIO_RGB_W, BRIO_RGB_H, *b"YUYV")]);
+
+        calls.clear();
+        let neg = rgb_candidate_walk(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            Some(*b"MJPG"),
+            Some(&brio_usb2),
+            &profiles,
+            |fmt| {
+                calls.push((fmt.width, fmt.height, fmt.fourcc.repr));
+                Ok(*fmt)
+            },
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"MJPG");
+        assert_eq!(neg.requested, (RGB_W, RGB_H));
+    }
+
+    #[test]
+    fn rgb_capture_and_doctor_share_one_rgb_negotiation_helper() {
+        let lib = include_str!("lib.rs");
+        let open_rgb = source_body(lib, "\nimpl RgbCamera {");
+        assert!(
+            open_rgb.contains("negotiate_rgb_stream_via("),
+            "RgbCamera::open_uvc_with_format must call negotiate_rgb_stream_via"
+        );
+        let doctor_probe = source_body(lib, "\npub fn negotiated_stream(");
+        assert!(
+            doctor_probe.contains("negotiate_rgb_stream_via("),
+            "negotiated_stream must share negotiate_rgb_stream_via with RgbCamera::open_uvc_with_format"
+        );
+        assert!(
+            open_rgb.contains("profiles::runtime_profiles()")
+                && doctor_probe.contains("profiles::runtime_profiles()"),
+            "both capture and doctor must read the same runtime_profiles() set"
+        );
     }
 
     #[test]

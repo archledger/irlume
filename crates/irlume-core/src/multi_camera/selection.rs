@@ -1436,6 +1436,7 @@ mod tests {
             id: super::super::CameraGroupId::new(id.into()).expect("group id"),
             pair: pair(identity),
             profiles: Vec::new(),
+            ir_to_rgb_registration: None,
         };
         let store = SecondaryStore {
             format_version: super::super::SECONDARY_STORE_VERSION,

@@ -321,6 +321,8 @@ fn scan(seed: usize) -> CapturedScan {
         ambient_share: None,
         yaw: None,
         rgb_brightness: None,
+        paired_landmarks: None,
+        capture_binding: None,
     }
 }
 

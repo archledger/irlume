@@ -266,6 +266,7 @@ mod split_whole_call {
                         scans: enrollment.profiles[0].scans.clone(),
                         ir_calibs: enrollment.profiles[0].ir_calibs.clone(),
                     }],
+                    ir_to_rgb_registration: None,
                 }],
             };
             irlume_core::multi_camera::save_secondary(

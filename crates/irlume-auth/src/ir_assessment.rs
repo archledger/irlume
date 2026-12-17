@@ -1092,6 +1092,7 @@ mod tests {
                     profile: "main".into(),
                     scans: vec![scan(pitch, with_ir), scan(pitch, with_ir)],
                 }],
+                ir_to_rgb_registration: None,
             }
         }
 

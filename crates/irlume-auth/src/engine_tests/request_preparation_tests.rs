@@ -892,6 +892,7 @@ fn guarded_split_secondary_real_intent_is_issued_only_after_retained_machine_adm
                 pair: &pair,
                 group_id: &group,
                 profile: &payload,
+                ir_to_rgb_registration: None,
                 start_enr: &enrollment,
                 start_primary_sha256: &irlume_common::sha256_hex(&primary),
                 authorization: &authorization,
@@ -1677,6 +1678,7 @@ fn operation_choice_group_refusal_after_preparation_cannot_recover_forward() {
             pair: &pair,
             group_id: "cam-1234-0001-ordinary",
             profile: &profile,
+            ir_to_rgb_registration: None,
             start_enr: &enrollment,
             start_primary_sha256: &irlume_common::sha256_hex(&primary),
             authorization: &authorization,
@@ -1720,6 +1722,7 @@ fn operation_choice_group_refusal_after_preparation_cannot_recover_forward() {
             pair: &pair,
             group_id: "cam-1234-0001-ordinary",
             profile: &profile,
+            ir_to_rgb_registration: None,
             start_enr: &enrollment,
             start_primary_sha256: &irlume_common::sha256_hex(&primary),
             authorization: &authorization,
@@ -2468,6 +2471,7 @@ fn automatic_account_primary_is_selected_instead_of_standing_pair_before_open() 
                 scans: enrollment.profiles[0].scans.clone(),
                 ir_calibs: Default::default(),
             }],
+            ir_to_rgb_registration: None,
         }],
     };
     std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();

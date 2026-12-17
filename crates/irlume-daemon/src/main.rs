@@ -23220,6 +23220,7 @@ mod tests {
             }],
             require_eyes_open: false,
             camera_binding: None,
+            ir_to_rgb_registration: None,
             closure_calibration: None,
         }
     }
@@ -32192,6 +32193,7 @@ mod tests {
                     profile: "Face Profile 1".into(),
                     scans: enr.profiles[0].scans.clone(),
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         irlume_core::multi_camera::save_secondary(
@@ -32289,6 +32291,7 @@ mod tests {
                     profile: "Face Profile 1".into(),
                     scans: enr.profiles[0].scans.clone(),
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         (enr, store)
@@ -32962,6 +32965,7 @@ mod tests {
                     profile: "Face Profile 1".into(),
                     scans: enr.profiles[0].scans.clone(),
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         // Plaintext, so neither load below asks for the template key.

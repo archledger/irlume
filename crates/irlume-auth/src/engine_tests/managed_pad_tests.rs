@@ -225,6 +225,7 @@ fn assess_pair_reject_clears_prev_center_for_guidance() {
                 held_sessions: true,
                 ir_ms: Some(1),
                 rgb_pad_score: None,
+                ir_to_rgb_registration: None,
                 diagnostics: &(),
             },
             Some(crate::guidance::GuidanceSlot {

@@ -364,6 +364,9 @@ pub struct Cues {
     pub face_in_ir: bool,
     /// RGB and IR face roughly co-located; defeats RGB-deepfake + IR-blocker.
     pub cross_spectrum_aligned: bool,
+    /// Calibrated cross-spectrum IoU when a valid camera-scoped IR-to-RGB
+    /// affine registration was supplied; `None` on uncalibrated fallback.
+    pub cross_spectrum_overlap: Option<f32>,
     /// IR face region is brightly lit by the emitter (skin reflectance).
     pub ir_reflectance_ok: bool,
     /// The IR face region's center is brighter than its edges by at least
@@ -424,6 +427,91 @@ pub struct Cues {
 pub const IR_FACE_MIN_BRIGHTNESS: f32 = 35.0;
 /// Max normalized center distance between the RGB and IR face.
 pub const CROSS_SPECTRUM_TOLERANCE: f32 = 0.30;
+
+/// Calibrated cross-spectrum bounding-box geometry for one paired assessment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossSpectrumGeometry {
+    /// Normalized RGB face bbox `[x0, y0, x1, y1]` in `0.0..=1.0`.
+    pub rgb_bbox: [f32; 4],
+    /// Normalized IR face bbox `[x0, y0, x1, y1]` in `0.0..=1.0`.
+    pub ir_bbox: [f32; 4],
+    /// Persisted 2x3 row-major affine mapping normalized IR -> normalized RGB.
+    pub ir_to_rgb_affine: [f32; 6],
+}
+
+/// Minimum calibrated projected-IR / RGB bounding-box IoU required to pass
+/// cross-spectrum co-location (`GetAreaOfOverlap`).
+pub const CROSS_SPECTRUM_MIN_IOU: f32 = 0.35;
+/// Minimum calibrated overlap relative to the smaller bounding box area.
+///
+/// At [`CROSS_SPECTRUM_MIN_IOU`] = 0.35, `IoU >= 0.35` already implies
+/// `min_overlap >= 2 * 0.35 / 1.35 = 51.85%`; this floor stays explicit so it
+/// becomes independently effective if `CROSS_SPECTRUM_MIN_IOU` is ever lowered
+/// below `1/3`.
+pub const CROSS_SPECTRUM_MIN_OVERLAP: f32 = 0.50;
+/// Maximum normalized projected center distance between projected IR and RGB
+/// face boxes when calibrated registration is active.
+pub const CROSS_SPECTRUM_CALIBRATED_TOLERANCE: f32 = 0.18;
+
+fn calibrated_overlap(g: &CrossSpectrumGeometry) -> Option<(f32, f32, f32)> {
+    if !g.rgb_bbox.iter().all(|v| v.is_finite())
+        || !g.ir_bbox.iter().all(|v| v.is_finite())
+        || !g.ir_to_rgb_affine.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let [rx0, ry0, rx1, ry1] = g.rgb_bbox.map(f64::from);
+    let [ix0, iy0, ix1, iy1] = g.ir_bbox.map(f64::from);
+    if !(rx1 > rx0 && ry1 > ry0 && ix1 > ix0 && iy1 > iy0) {
+        return None;
+    }
+    let [m0, m1, m2, m3, m4, m5] = g.ir_to_rgb_affine.map(f64::from);
+    let det = m0 * m4 - m1 * m3;
+    if !det.is_finite() || !(0.10..=10.0).contains(&det) {
+        return None;
+    }
+
+    let corners = [(ix0, iy0), (ix1, iy0), (ix0, iy1), (ix1, iy1)];
+    let mut px0 = f64::INFINITY;
+    let mut py0 = f64::INFINITY;
+    let mut px1 = f64::NEG_INFINITY;
+    let mut py1 = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let px = m0 * x + m1 * y + m2;
+        let py = m3 * x + m4 * y + m5;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        px0 = px0.min(px);
+        py0 = py0.min(py);
+        px1 = px1.max(px);
+        py1 = py1.max(py);
+    }
+
+    let rgb_area = (rx1 - rx0) * (ry1 - ry0);
+    let proj_area = (px1 - px0) * (py1 - py0);
+    if !(rgb_area > 0.0 && proj_area > 0.0 && rgb_area.is_finite() && proj_area.is_finite()) {
+        return None;
+    }
+    let inter_w = (rx1.min(px1) - rx0.max(px0)).max(0.0);
+    let inter_h = (ry1.min(py1) - ry0.max(py0)).max(0.0);
+    let inter = inter_w * inter_h;
+    let union = rgb_area + proj_area - inter;
+    if !(union > 0.0 && union.is_finite()) {
+        return None;
+    }
+    let iou = (inter / union) as f32;
+    let min_overlap = (inter / rgb_area.min(proj_area)) as f32;
+    let rcx = (rx0 + rx1) * 0.5;
+    let rcy = (ry0 + ry1) * 0.5;
+    let pcx = (px0 + px1) * 0.5;
+    let pcy = (py0 + py1) * 0.5;
+    let proj_dist = (rcx - pcx).hypot(rcy - pcy) as f32;
+    if !(iou.is_finite() && min_overlap.is_finite() && proj_dist.is_finite()) {
+        return None;
+    }
+    Some((iou, min_overlap, proj_dist))
+}
 /// Minimum detector score to trust a face.
 pub const MIN_FACE_SCORE: f32 = 0.6;
 /// Center/edge IR brightness ratio above which the face region is treated as
@@ -577,6 +665,19 @@ impl LivenessGate {
     /// Decide live / spoof / uncertain from the captured signals. Any hard
     /// failure rejects (no weighted fusion).
     pub fn evaluate(&self, s: &Signals) -> (Verdict, Cues, String) {
+        self.evaluate_calibrated(s, None)
+    }
+
+    /// Decide live / spoof / uncertain from the captured signals, optionally
+    /// checking cross-spectrum co-location through a persisted camera-scoped
+    /// IR-to-RGB affine registration (`GetAreaOfOverlap`). When `geometry` is
+    /// `None` or carries invalid/singular geometry, falls back to the legacy
+    /// normalized center-distance gate.
+    pub fn evaluate_calibrated(
+        &self,
+        s: &Signals,
+        geometry: Option<&CrossSpectrumGeometry>,
+    ) -> (Verdict, Cues, String) {
         let mut cues = Cues::default();
 
         let Some(rgb) = s.rgb_face.filter(|f| f.score >= MIN_FACE_SCORE) else {
@@ -600,15 +701,33 @@ impl LivenessGate {
         };
         cues.face_in_ir = true;
 
-        // Cross-spectrum co-location: the same face in both spectra.
-        let dist = ((rgb.cx - ir.cx).powi(2) + (rgb.cy - ir.cy).powi(2)).sqrt();
-        cues.cross_spectrum_aligned = dist <= CROSS_SPECTRUM_TOLERANCE;
-        if !cues.cross_spectrum_aligned {
-            return (
-                Verdict::Uncertain,
-                cues,
-                format!("RGB/IR face mismatch (dist {dist:.2}); re-center"),
-            );
+        // Cross-spectrum co-location: calibrated bounding-box overlap when a
+        // valid camera-scoped registration is available, else legacy center
+        // distance.
+        if let Some((iou, min_overlap, proj_dist)) = geometry.and_then(calibrated_overlap) {
+            cues.cross_spectrum_overlap = Some(iou);
+            cues.cross_spectrum_aligned = iou >= CROSS_SPECTRUM_MIN_IOU
+                && min_overlap >= CROSS_SPECTRUM_MIN_OVERLAP
+                && proj_dist <= CROSS_SPECTRUM_CALIBRATED_TOLERANCE;
+            if !cues.cross_spectrum_aligned {
+                return (
+                    Verdict::Uncertain,
+                    cues,
+                    format!(
+                        "RGB/IR calibrated face mismatch (overlap {iou:.2}, dist {proj_dist:.2}); re-center"
+                    ),
+                );
+            }
+        } else {
+            let dist = ((rgb.cx - ir.cx).powi(2) + (rgb.cy - ir.cy).powi(2)).sqrt();
+            cues.cross_spectrum_aligned = dist <= CROSS_SPECTRUM_TOLERANCE;
+            if !cues.cross_spectrum_aligned {
+                return (
+                    Verdict::Uncertain,
+                    cues,
+                    format!("RGB/IR face mismatch (dist {dist:.2}); re-center"),
+                );
+            }
         }
 
         // Head-orientation gate (Windows-Hello-style ±15° frontality): a face
@@ -1798,6 +1917,172 @@ mod tests {
     fn no_subject_is_uncertain() {
         let s = Signals::default();
         assert_eq!(LivenessGate::new().evaluate(&s).0, Verdict::Uncertain);
+    }
+
+    #[test]
+    fn evaluate_calibrated_passes_genuine_colocated_face_with_parallax_affine() {
+        let gate = LivenessGate::new();
+        let mut s = live_signals();
+        // Known camera pair parallax + scale: rgb_x = 1.05 * ir_x + 0.06, rgb_y = 1.05 * ir_y - 0.03.
+        let affine = [1.05, 0.0, 0.06, 0.0, 1.05, -0.03];
+        let ir_bbox = [0.28, 0.28, 0.56, 0.64];
+        // Projected IR bbox: [0.354, 0.264, 0.648, 0.642]. Place RGB bbox closely aligned.
+        let rgb_bbox = [0.36, 0.27, 0.65, 0.64];
+        s.rgb_face = Some(FaceBox {
+            cx: 0.505,
+            cy: 0.455,
+            score: 0.95,
+        });
+        s.ir_face = Some(FaceBox {
+            cx: 0.42,
+            cy: 0.46,
+            score: 0.92,
+        });
+        let geom = CrossSpectrumGeometry {
+            rgb_bbox,
+            ir_bbox,
+            ir_to_rgb_affine: affine,
+        };
+        let (verdict, cues, _reason) = gate.evaluate_calibrated(&s, Some(&geom));
+        assert_eq!(verdict, Verdict::Live);
+        assert!(cues.cross_spectrum_aligned);
+        let overlap = cues
+            .cross_spectrum_overlap
+            .expect("calibrated path records overlap");
+        assert!(
+            overlap >= 0.70,
+            "genuine calibrated pair expected overlap >= 0.70, got {overlap}"
+        );
+    }
+
+    #[test]
+    fn evaluate_calibrated_rejects_side_by_side_and_scale_spoof_with_uncertain() {
+        let gate = LivenessGate::new();
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let rgb_bbox = [0.30, 0.25, 0.60, 0.65];
+
+        // Horizontal side-by-side spoof shifted by 0.25: naive center distance 0.25 <= 0.30
+        // would pass uncalibrated, but calibrated GetAreaOfOverlap rejects it.
+        let mut s = live_signals();
+        s.rgb_face = Some(FaceBox {
+            cx: 0.45,
+            cy: 0.45,
+            score: 0.95,
+        });
+        s.ir_face = Some(FaceBox {
+            cx: 0.70,
+            cy: 0.45,
+            score: 0.92,
+        });
+        let side_geom = CrossSpectrumGeometry {
+            rgb_bbox,
+            ir_bbox: [0.55, 0.25, 0.85, 0.65],
+            ir_to_rgb_affine: identity,
+        };
+        let (verdict, cues, reason) = gate.evaluate_calibrated(&s, Some(&side_geom));
+        assert_eq!(verdict, Verdict::Uncertain);
+        assert!(!cues.cross_spectrum_aligned);
+        assert_eq!(cues.deny_cause, DenyCause::Other);
+        assert!(cues.cross_spectrum_overlap.is_some());
+        assert!(
+            reason.contains("RGB/IR calibrated face mismatch"),
+            "unexpected reason: {reason}"
+        );
+
+        // Vertical offset spoof.
+        let vert_geom = CrossSpectrumGeometry {
+            rgb_bbox,
+            ir_bbox: [0.30, 0.50, 0.60, 0.90],
+            ir_to_rgb_affine: identity,
+        };
+        let (verdict, cues, _) = gate.evaluate_calibrated(&s, Some(&vert_geom));
+        assert_eq!(verdict, Verdict::Uncertain);
+        assert!(!cues.cross_spectrum_aligned);
+
+        // Scale mismatch spoof (tiny IR face centered inside RGB face: proj_dist == 0,
+        // min_overlap == 1.0, but IoU << 0.35).
+        s.ir_face = Some(FaceBox {
+            cx: 0.45,
+            cy: 0.45,
+            score: 0.92,
+        });
+        let scale_geom = CrossSpectrumGeometry {
+            rgb_bbox,
+            ir_bbox: [0.42, 0.40, 0.48, 0.50],
+            ir_to_rgb_affine: identity,
+        };
+        let (verdict, cues, _) = gate.evaluate_calibrated(&s, Some(&scale_geom));
+        assert_eq!(verdict, Verdict::Uncertain);
+        assert!(!cues.cross_spectrum_aligned);
+        assert!(cues.cross_spectrum_overlap.unwrap() < CROSS_SPECTRUM_MIN_IOU);
+    }
+
+    #[test]
+    fn evaluate_calibrated_none_matches_legacy_and_invalid_geometry_falls_back_safely() {
+        let gate = LivenessGate::new();
+
+        // Passing pair: None matches evaluate() byte-for-byte.
+        let s_ok = live_signals();
+        let (v1, c1, r1) = gate.evaluate(&s_ok);
+        let (v2, c2, r2) = gate.evaluate_calibrated(&s_ok, None);
+        assert_eq!((v1, r1), (v2, r2));
+        assert_eq!(c1.cross_spectrum_aligned, c2.cross_spectrum_aligned);
+        assert!(c2.cross_spectrum_overlap.is_none());
+
+        // Failing uncalibrated pair (dist = 0.45 > 0.30): None matches evaluate() byte-for-byte.
+        let mut s_far = live_signals();
+        s_far.rgb_face = Some(FaceBox {
+            cx: 0.20,
+            cy: 0.50,
+            score: 0.95,
+        });
+        s_far.ir_face = Some(FaceBox {
+            cx: 0.65,
+            cy: 0.50,
+            score: 0.92,
+        });
+        let (v1, c1, r1) = gate.evaluate(&s_far);
+        let (v2, c2, r2) = gate.evaluate_calibrated(&s_far, None);
+        assert_eq!(v1, Verdict::Uncertain);
+        assert_eq!((v1, r1), (v2, r2));
+        assert_eq!(c1.cross_spectrum_aligned, c2.cross_spectrum_aligned);
+        assert!(c2.cross_spectrum_overlap.is_none());
+
+        // Malformed geometries (singular, reflection, NaN, inverted bbox) fall back
+        // safely to the legacy distance gate without panicking or bypassing it.
+        let bad_geoms = [
+            CrossSpectrumGeometry {
+                rgb_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_to_rgb_affine: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            CrossSpectrumGeometry {
+                rgb_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_to_rgb_affine: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            },
+            CrossSpectrumGeometry {
+                rgb_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_to_rgb_affine: [f32::NAN, 0.0, 0.0, 0.0, 1.0, 0.0],
+            },
+            CrossSpectrumGeometry {
+                rgb_bbox: [0.6, 0.3, 0.3, 0.6],
+                ir_bbox: [0.3, 0.3, 0.6, 0.6],
+                ir_to_rgb_affine: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            },
+        ];
+        for bad in &bad_geoms {
+            let (v_far, c_far, _) = gate.evaluate_calibrated(&s_far, Some(bad));
+            assert_eq!(v_far, Verdict::Uncertain);
+            assert!(!c_far.cross_spectrum_aligned);
+            assert!(c_far.cross_spectrum_overlap.is_none());
+
+            let (v_ok, c_ok, _) = gate.evaluate_calibrated(&s_ok, Some(bad));
+            assert_eq!(v_ok, Verdict::Live);
+            assert!(c_ok.cross_spectrum_aligned);
+            assert!(c_ok.cross_spectrum_overlap.is_none());
+        }
     }
 }
 

@@ -386,6 +386,12 @@ pub struct SecondaryGroup {
     pub id: CameraGroupId,
     pub pair: GroupPair,
     pub profiles: Vec<SecondaryProfileScans>,
+    /// Camera-scoped 2D affine mapping normalized IR coordinates into
+    /// normalized RGB coordinates for this physical pair (ADR-0024).
+    /// Omitted when absent so pre-registration secondary stores stay
+    /// compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_to_rgb_registration: Option<crate::calib::IrToRgbRegistration>,
 }
 
 /// The secondary store: owner, generation, the primary-snapshot binding,
@@ -473,6 +479,14 @@ impl SecondaryStore {
                     "group {} has no profile scans",
                     group.id.as_str()
                 )));
+            }
+            if let Some(reg) = &group.ir_to_rgb_registration {
+                if !reg.is_valid() {
+                    return Err(SecondaryStoreError::Invalid(format!(
+                        "group {} has invalid ir_to_rgb_registration",
+                        group.id.as_str()
+                    )));
+                }
             }
             let mut profile_refs = std::collections::BTreeSet::new();
             for scans in &group.profiles {
@@ -1073,6 +1087,7 @@ mod tests {
                     profile: "main".into(),
                     scans: vec![scan(); 10],
                 }],
+                ir_to_rgb_registration: None,
             }],
         }
     }
@@ -1947,6 +1962,7 @@ mod tests {
                     profile: "main".into(),
                     scans: vec![scan()],
                 }],
+                ir_to_rgb_registration: None,
             })
             .collect();
         assert!(many.validate().is_err());
@@ -1957,5 +1973,40 @@ mod tests {
         assert!(save_secondary_with_key(&path, &many, None).is_err());
         assert!(matches!(load_secondary(&path), Ok(None)));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn secondary_group_legacy_json_omits_registration_and_validate_rejects_invalid() {
+        let base = store();
+        let serialized = serde_json::to_string(&base).expect("serialize store");
+        assert!(
+            !serialized.contains("ir_to_rgb_registration"),
+            "None registration must be omitted: {serialized}"
+        );
+        let parsed: SecondaryStore = serde_json::from_str(&serialized).expect("legacy parse");
+        assert!(parsed.groups[0].ir_to_rgb_registration.is_none());
+        parsed.validate().expect("valid without registration");
+
+        let mut with_valid = parsed.clone();
+        with_valid.groups[0].ir_to_rgb_registration = Some(crate::calib::IrToRgbRegistration {
+            matrix: [0.98, 0.02, -0.03, -0.02, 0.98, 0.01],
+            point_pairs: 20,
+            rms_error: 0.012,
+        });
+        with_valid.validate().expect("valid with registration");
+
+        let mut with_invalid = parsed;
+        with_invalid.groups[0].ir_to_rgb_registration = Some(crate::calib::IrToRgbRegistration {
+            matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            point_pairs: 20,
+            rms_error: 0.01,
+        });
+        let err = with_invalid
+            .validate()
+            .expect_err("singular registration must fail SecondaryStore::validate");
+        assert!(
+            matches!(err, SecondaryStoreError::Invalid(ref msg) if msg.contains("ir_to_rgb_registration")),
+            "unexpected error: {err:?}"
+        );
     }
 }

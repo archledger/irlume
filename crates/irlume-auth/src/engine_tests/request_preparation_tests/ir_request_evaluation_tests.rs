@@ -176,6 +176,7 @@ fn plant(engine: &Engine, root: &std::path::Path, secondary: bool) {
                     scans: enrollment.profiles[0].scans.clone(),
                     ir_calibs: Default::default(),
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();

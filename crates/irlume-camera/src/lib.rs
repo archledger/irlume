@@ -25693,8 +25693,8 @@ mod tests {
         for signature in [
             "\npub(crate) fn ir_function_evidence_for_node(",
             "\nfn ir_function_evidence_from_dirs(",
-            "\npub(crate) fn ir_format_guids_for_node(",
-            "\nfn ir_format_guids_from_dirs(",
+            "\npub(crate) fn ir_format_scan_for_node(",
+            "\npub fn ir_format_scan_for_function(",
             "\npub fn ir_format_guids_for_function(",
             "\npub fn unmapped_ir_streams_for_usb_device(",
             "\npub fn unmapped_ir_streams_in_descriptors(",

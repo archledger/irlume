@@ -18,8 +18,8 @@ use irlume_camera::ir_metadata::{
 };
 use irlume_camera::uvc_descriptor::{
     active_descriptor_view, extension_units_for_interface, ir_format_guids_for_function,
-    unmapped_ir_streams_in_descriptors, video_control_function, CameraIdentity,
-    MS_CAMERA_CONTROL_XU,
+    ir_format_scan_for_function, unmapped_ir_streams_in_descriptors, video_control_function,
+    CameraIdentity, MS_CAMERA_CONTROL_XU,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -76,8 +76,10 @@ fuzz_target!(|data: &[u8]| {
         for interface in [data[0], 0, 1, 2] {
             let function = video_control_function(view, interface);
             assert_eq!(function, video_control_function(view, interface));
+            let ir_scan = ir_format_scan_for_function(view, interface);
+            assert_eq!(ir_scan, ir_format_scan_for_function(view, interface));
             let ir_guids = ir_format_guids_for_function(view, interface);
-            assert_eq!(ir_guids, ir_format_guids_for_function(view, interface));
+            assert_eq!(ir_guids, ir_scan.as_ref().map(|(guids, _)| guids.clone()));
             match &function {
                 Some(function) => {
                     assert_eq!(

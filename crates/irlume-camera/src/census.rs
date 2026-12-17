@@ -131,6 +131,11 @@ pub(crate) struct NodeFacts {
     /// unreadable, or multi-stream (where sysfs cannot attribute one VS
     /// interface to a single `/dev/videoN` node).
     pub ir_format_guids: Option<Vec<crate::uvc_descriptor::IrFormatGuid>>,
+    /// Ordinary (non-IR) V4L2 fourccs (`MJPG`, `Y16 `, `GREY`) also advertised
+    /// on the same single VideoStreaming interface. Used to avoid suppressing a
+    /// kernel-dropped IR GUID warning when an ordinary format independently
+    /// accounts for the observed V4L2 fourcc.
+    pub non_ir_overlapping_fourccs: Option<Vec<[u8; 4]>>,
     /// Passive UVC descriptor metadata (`bcdDevice`, `bcdUVC`, MS-XU summary)
     /// read from sysfs on USB `uvcvideo` nodes. `None` when non-USB, non-UVC,
     /// or unreadable.
@@ -249,7 +254,23 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
                 }
                 let is_dropped = |g: crate::uvc_descriptor::IrFormatGuid| match &facts.fourccs {
                     Some(list) if !list.is_empty() && facts.role != Role::Other => {
-                        !list.contains(&g.expected_v4l2_fourcc())
+                        let fourcc = g.expected_v4l2_fourcc();
+                        if !list.contains(&fourcc) {
+                            true
+                        } else if g.kernel_drops_guid() {
+                            // Suppress a known kernel-dropped IR GUID warning only
+                            // when descriptor inspection confirms no ordinary (non-IR)
+                            // format on this VS interface can independently expose
+                            // the observed fourcc (for example ordinary VS_FORMAT_MJPEG
+                            // alongside KSMEDIA_MJPG_IR, or ordinary Y16 alongside
+                            // KSMEDIA_L16_IR).
+                            facts
+                                .non_ir_overlapping_fourccs
+                                .as_deref()
+                                .is_none_or(|ordinary| ordinary.contains(&fourcc))
+                        } else {
+                            false
+                        }
                     }
                     _ => g.kernel_drops_guid(),
                 };
@@ -546,14 +567,20 @@ fn facts_for(
         .as_deref()
         .filter(|list| crate::offers_only_luma_ir_container(list))
         .map(|_| crate::uvc_descriptor::ir_function_evidence_for_node(path));
-    let (ir_format_guids, uvc_descriptor) = if on_usb && driver == "uvcvideo" {
-        (
-            crate::uvc_descriptor::ir_format_guids_for_node(path),
-            crate::uvc_descriptor::uvc_descriptor_summary_for_node(path),
-        )
-    } else {
-        (None, None)
-    };
+    let (ir_format_guids, non_ir_overlapping_fourccs, uvc_descriptor) =
+        if on_usb && driver == "uvcvideo" {
+            let (guids, overlapping) = match crate::uvc_descriptor::ir_format_scan_for_node(path) {
+                Some((guids, overlapping)) => (Some(guids), Some(overlapping)),
+                None => (None, None),
+            };
+            (
+                guids,
+                overlapping,
+                crate::uvc_descriptor::uvc_descriptor_summary_for_node(path),
+            )
+        } else {
+            (None, None, None)
+        };
     NodeFacts {
         node: path.to_string(),
         role,
@@ -570,6 +597,7 @@ fn facts_for(
         paired: paired.contains(path),
         luma_ir_check,
         ir_format_guids,
+        non_ir_overlapping_fourccs,
         uvc_descriptor,
     }
 }
@@ -823,18 +851,21 @@ fn unbound_camera_entry(camera: &UnboundCamera) -> CensusEntry {
             "formats"
         };
         evidence.push(format!(
-            "UVC streaming interface {} advertises unmapped IR {noun}: {} \
-             (running uvcvideo creates no capture node when all formats are unmapped)",
+            "UVC streaming interface {} advertises IR {noun} not mapped by upstream Linux \
+             uvcvideo: {} (uvcvideo creates no capture node when all formats on a stream are \
+             unmapped)",
             stream.vs_interface,
             labels.join(", ")
         ));
     }
     let verdict = CensusVerdict::Broken(match (deauthorized.is_empty(), unbound.is_empty()) {
         (true, _) if has_unmapped_ir => {
-            "the running Linux uvcvideo driver does not map the advertised IR format GUID(s), \
-             so it creates no V4L2 video node for this USB camera function: a kernel uvcvideo \
-             format-mapping gap, not a missing module or irlume fault. Report the USB identity \
-             and descriptor evidence with `irlume support-report`"
+            "USB camera-class hardware enumerated with no driver bound and advertises IR format \
+             GUID(s) that upstream Linux uvcvideo does not map, which can prevent uvcvideo from \
+             creating a V4L2 video node for an IR-only function. Check `dmesg | grep -iE \
+             \"uvc|usb\"` and that the uvcvideo module is loaded to rule out a missing driver or \
+             other probe failure; if uvcvideo is running, report the USB identity and descriptor \
+             evidence with `irlume support-report`"
         }
         (true, _) => {
             "USB camera-class hardware enumerated with no driver bound: a kernel or firmware \
@@ -982,6 +1013,7 @@ mod tests {
             paired: true,
             luma_ir_check: None,
             ir_format_guids: None,
+            non_ir_overlapping_fourccs: Some(Vec::new()),
             uvc_descriptor: None,
         }
     }
@@ -2288,8 +2320,9 @@ mod tests {
         );
         assert!(
             entry_l16.evidence.iter().any(|e| {
-                e == "UVC streaming interface 3 advertises unmapped IR format: KSMEDIA_L16_IR \
-                      (running uvcvideo creates no capture node when all formats are unmapped)"
+                e == "UVC streaming interface 3 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_L16_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
             }),
             "{:?}",
             entry_l16.evidence
@@ -2302,8 +2335,10 @@ mod tests {
             "verdict must explain unmapped IR GUIDs: {note}"
         );
         assert!(
-            !note.contains("module is loaded"),
-            "verdict must not blame a missing uvcvideo module: {note}"
+            note.contains("module is loaded")
+                && note.contains("dmesg")
+                && !note.contains("not a missing module"),
+            "verdict must keep missing-module and probe-failure checks open: {note}"
         );
         assert_no_dev_path_in_entry_text(&entry_l16);
 
@@ -2316,8 +2351,9 @@ mod tests {
         );
         assert!(
             entry_mjpg.evidence.iter().any(|e| {
-                e == "UVC streaming interface 3 advertises unmapped IR format: KSMEDIA_MJPG_IR \
-                      (running uvcvideo creates no capture node when all formats are unmapped)"
+                e == "UVC streaming interface 3 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_MJPG_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
             }),
             "{:?}",
             entry_mjpg.evidence
@@ -2373,8 +2409,9 @@ mod tests {
         );
         assert!(
             entry.evidence.iter().any(|e| {
-                e == "UVC streaming interface 2 advertises unmapped IR format: KSMEDIA_MJPG_IR \
-                      (running uvcvideo creates no capture node when all formats are unmapped)"
+                e == "UVC streaming interface 2 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_MJPG_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
             }),
             "{:?}",
             entry.evidence
@@ -2391,7 +2428,10 @@ mod tests {
             panic!("expected Broken verdict, got {:?}", entry.verdict);
         };
         assert!(
-            note.contains("uvcvideo") && note.contains("does not map"),
+            note.contains("uvcvideo")
+                && note.contains("does not map")
+                && note.contains("module is loaded")
+                && note.contains("dmesg"),
             "{note}"
         );
         assert_no_dev_path_in_entry_text(&entry);
@@ -2418,7 +2458,8 @@ mod tests {
             entry.evidence
         );
 
-        // Patched kernel mapping MJPG_IR -> MJPG suppresses the dropped-GUID warning.
+        // Patched kernel mapping MJPG_IR -> MJPG (with no ordinary MJPEG on the
+        // same VS interface) suppresses the dropped-GUID warning.
         let mut mjpg_patched = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
         mjpg_patched.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
         let entry = node_entry_from_facts(&mjpg_patched);
@@ -2427,7 +2468,48 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|e| e.contains("not mapped by Linux uvcvideo")),
-            "patched kernel exposing MJPG must suppress false MJPG_IR warning: {:?}",
+            "patched kernel exposing unambiguous MJPG must suppress false MJPG_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Mixed ordinary MJPEG + KSMEDIA_MJPG_IR on one VS interface must NOT
+        // suppress the warning on an unpatched kernel merely because ordinary
+        // MJPEG exposes MJPG.
+        let mut mjpg_ambiguous = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
+        mjpg_ambiguous.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
+        mjpg_ambiguous.non_ir_overlapping_fourccs = Some(vec![*b"MJPG"]);
+        let entry = node_entry_from_facts(&mjpg_ambiguous);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_MJPG_IR"
+            }),
+            "overlapping ordinary MJPEG must preserve KSMEDIA_MJPG_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Same disambiguation for ordinary Y16 alongside KSMEDIA_L16_IR.
+        let mut y16_ambiguous = facts("/dev/video2", Role::Ir, &[b"Y16 "]);
+        y16_ambiguous.ir_format_guids = Some(vec![IrFormatGuid::L16Ir]);
+        y16_ambiguous.non_ir_overlapping_fourccs = Some(vec![*b"Y16 "]);
+        let entry = node_entry_from_facts(&y16_ambiguous);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_L16_IR"
+            }),
+            "overlapping ordinary Y16 must preserve KSMEDIA_L16_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Missing disambiguation (None) fails safe and preserves the warning.
+        let mut unknown_overlap = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
+        unknown_overlap.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
+        unknown_overlap.non_ir_overlapping_fourccs = None;
+        let entry = node_entry_from_facts(&unknown_overlap);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_MJPG_IR"
+            }),
+            "missing overlap disambiguation must preserve KSMEDIA_MJPG_IR warning: {:?}",
             entry.evidence
         );
 
@@ -2485,9 +2567,9 @@ mod tests {
         });
         assert!(
             plural.evidence.iter().any(|e| {
-                e == "UVC streaming interface 3 advertises unmapped IR formats: \
-                      KSMEDIA_L16_IR, KSMEDIA_MJPG_IR (running uvcvideo creates no \
-                      capture node when all formats are unmapped)"
+                e == "UVC streaming interface 3 advertises IR formats not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_L16_IR, KSMEDIA_MJPG_IR (uvcvideo creates no capture node \
+                      when all formats on a stream are unmapped)"
             }),
             "{:?}",
             plural.evidence
@@ -2514,7 +2596,7 @@ mod tests {
             partly
                 .evidence
                 .iter()
-                .any(|e| e.contains("UVC streaming interface 3 advertises unmapped IR format:")),
+                .any(|e| e.contains("UVC streaming interface 3 advertises IR format not mapped by upstream Linux uvcvideo:")),
             "{:?}",
             partly.evidence
         );

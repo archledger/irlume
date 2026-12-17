@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Detect ghost-IR USB cameras in `irlume camera census` and `irlume doctor` by
+  passively scanning sysfs USB descriptors on unbound camera-class interfaces
+  for VideoStreaming interfaces that advertise exclusively kernel-unmapped
+  Microsoft IR format GUIDs (`KSMEDIA_L16_IR` / `KSMEDIA_MJPG_IR`), and
+  cross-check advertised IR GUIDs against live V4L2 `fourccs` (disambiguating
+  overlapping ordinary formats such as `VS_FORMAT_MJPEG` and ordinary `Y16`)
+  so patched kernels that map an IR GUID suppress false warnings.
 - Add deterministic closed-lid docking camera selection and lazy post-suspend
   cache invalidation: `irlumed` reads systemd-logind `LidClosed` over the fixed
   system bus with AppArmor destination alignment and unique-owner sender

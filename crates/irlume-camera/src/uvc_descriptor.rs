@@ -965,8 +965,35 @@ fn ir_function_evidence_from_dirs(
 /// `/dev/videoN` node from sysfs alone, so this returns `None` rather than
 /// risking cross-stream misattribution. Malformed or truncated VS format
 /// descriptors also return `None`.
+/// Map an ordinary (non-IR) UVC format GUID to the V4L2 fourcc it can expose
+/// when that fourcc overlaps an [`IrFormatGuid::expected_v4l2_fourcc`].
+fn non_ir_overlapping_fourcc(guid: &[u8]) -> Option<[u8; 4]> {
+    if guid.len() != 16 || IrFormatGuid::from_bytes(guid).is_some() {
+        return None;
+    }
+    match &guid[0..4] {
+        b"MJPG" => Some(*b"MJPG"),
+        b"Y16 " | b"INVZ" => Some(*b"Y16 "),
+        b"GREY" | b"Y800" | b"Y8  " | b"INVI" => Some(*b"GREY"),
+        _ => None,
+    }
+}
+
+/// Microsoft `ksmedia.h` IR format GUIDs AND any overlapping ordinary (non-IR)
+/// V4L2 fourccs (`MJPG`, `Y16 `, `GREY`) advertised on the single
+/// VideoStreaming interface owned by VideoControl interface `vc_interface`.
+///
+/// Follows the same attribution boundary as ADR-0031 §1: a VideoControl
+/// function with more than one streaming interface (such as a composite RGB+IR
+/// function sharing one VideoControl interface) cannot be attributed to one
+/// `/dev/videoN` node from sysfs alone, so this returns `None` rather than
+/// risking cross-stream misattribution. Malformed or truncated VS format
+/// descriptors also return `None`.
 #[doc(hidden)]
-pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec<IrFormatGuid>> {
+pub fn ir_format_scan_for_function(
+    desc: &[u8],
+    vc_interface: u8,
+) -> Option<(Vec<IrFormatGuid>, Vec<[u8; 4]>)> {
     let function = video_control_function(desc, vc_interface)?;
     let [streaming_interface] = function.streaming_interfaces.as_slice() else {
         return None;
@@ -974,6 +1001,7 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
     let mut in_target_vs = false;
     let mut vs_block_closed = false;
     let mut found = std::collections::BTreeSet::new();
+    let mut overlapping_non_ir = std::collections::BTreeSet::new();
     let mut i = 0usize;
     while i < desc.len() {
         let len = usize::from(desc[i]);
@@ -1001,6 +1029,8 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
                         }
                         if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
                             found.insert(guid);
+                        } else if let Some(fourcc) = non_ir_overlapping_fourcc(&d[5..21]) {
+                            overlapping_non_ir.insert(fourcc);
                         }
                     }
                     SUBTYPE_VS_FORMAT_FRAME_BASED => {
@@ -1009,7 +1039,15 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
                         }
                         if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
                             found.insert(guid);
+                        } else if let Some(fourcc) = non_ir_overlapping_fourcc(&d[5..21]) {
+                            overlapping_non_ir.insert(fourcc);
                         }
+                    }
+                    SUBTYPE_VS_FORMAT_MJPEG => {
+                        if len < 11 {
+                            return None;
+                        }
+                        overlapping_non_ir.insert(*b"MJPG");
                     }
                     _ => {}
                 }
@@ -1019,7 +1057,17 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
         }
         i = end;
     }
-    Some(found.into_iter().collect())
+    Some((
+        found.into_iter().collect(),
+        overlapping_non_ir.into_iter().collect(),
+    ))
+}
+
+/// Microsoft `ksmedia.h` IR format GUIDs advertised on the single
+/// VideoStreaming interface owned by VideoControl interface `vc_interface`.
+#[doc(hidden)]
+pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec<IrFormatGuid>> {
+    ir_format_scan_for_function(desc, vc_interface).map(|(guids, _)| guids)
 }
 
 /// Passively scan a raw USB `descriptors` blob for VideoStreaming interfaces
@@ -1554,16 +1602,15 @@ pub(crate) fn uvc_descriptor_summary_for_node(video_device: &str) -> Option<UvcD
 
 /// [`ir_format_guids_for_function`] for the USB device behind `video_device`,
 /// read passively from sysfs alone (never opens `/dev/video*`).
-pub(crate) fn ir_format_guids_for_node(video_device: &str) -> Option<Vec<IrFormatGuid>> {
+pub(crate) fn ir_format_scan_for_node(
+    video_device: &str,
+) -> Option<(Vec<IrFormatGuid>, Vec<[u8; 4]>)> {
     let iface_dir = interface_dir(video_device).ok()?;
     let dev_dir = ancestor_with(&iface_dir, "descriptors")?;
-    ir_format_guids_from_dirs(&iface_dir, &dev_dir)
-}
-
-fn ir_format_guids_from_dirs(iface_dir: &Path, dev_dir: &Path) -> Option<Vec<IrFormatGuid>> {
-    let (raw, configuration, vc_interface) = raw_descriptors_from_dirs(iface_dir, dev_dir).ok()?;
+    let (raw, configuration, vc_interface) =
+        raw_descriptors_from_dirs(&iface_dir, &dev_dir).ok()?;
     let view = active_descriptor_view(&raw, configuration)?;
-    ir_format_guids_for_function(&view, vc_interface)
+    ir_format_scan_for_function(&view, vc_interface)
 }
 
 /// The USB `idVendor:idProduct` behind `video_device`.
@@ -5332,5 +5379,144 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuzz_seed_raw_unmapped_ir_stream_exercises_positive_path() {
+        let seed =
+            include_bytes!("../../../fuzz/seeds/uvc_illumination/uvc-raw-unmapped-ir-stream.bin");
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(seed, 1, &[0, 1]),
+            vec![UnmappedIrStream {
+                vs_interface: 1,
+                guids: vec![IrFormatGuid::L16Ir, IrFormatGuid::MjpgIr],
+            }]
+        );
+    }
+
+    #[test]
+    fn ir_format_scan_reports_overlapping_ordinary_mjpg_and_y16_formats() {
+        let build_complete = |extra_vs: &[u8]| {
+            let mut vc_block = Vec::new();
+            let header = [
+                13u8,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x00,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ];
+            let it = [
+                18,
+                DESC_CS_INTERFACE,
+                2,
+                1,
+                0x01,
+                0x02,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                0,
+                0,
+                0,
+            ];
+            let ot = [9, DESC_CS_INTERFACE, 3, 2, 0x01, 0x01, 0, 1, 0];
+            let total = (header.len() + it.len() + ot.len()) as u16;
+            vc_block.extend_from_slice(&header);
+            vc_block[5..7].copy_from_slice(&total.to_le_bytes());
+            vc_block.extend_from_slice(&it);
+            vc_block.extend_from_slice(&ot);
+
+            let mut out = vec![9, DESC_CONFIGURATION, 0, 0, 2, 1, 0, 0x80, 50];
+            out.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                0,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOCONTROL,
+                0,
+                0,
+            ]);
+            out.extend_from_slice(&vc_block);
+            out.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                1,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOSTREAMING,
+                0,
+                0,
+            ]);
+            out.extend_from_slice(extra_vs);
+            let cfg_len = out.len() as u16;
+            out[2..4].copy_from_slice(&cfg_len.to_le_bytes());
+            out
+        };
+
+        let y16_ordinary: [u8; 16] = [
+            0x59, 0x31, 0x36, 0x20, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let yuy2_ordinary: [u8; 16] = [
+            0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let vs_mjpeg_desc = [
+            11u8,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_MJPEG,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        // Mixed ordinary MJPEG + KSMEDIA_MJPG_IR flags overlapping MJPG.
+        let mut mixed_mjpg_cs = Vec::new();
+        mixed_mjpg_cs.extend_from_slice(&vs_mjpeg_desc);
+        mixed_mjpg_cs.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&mixed_mjpg_cs), 0),
+            Some((vec![IrFormatGuid::MjpgIr], vec![*b"MJPG"]))
+        );
+
+        // Mixed ordinary Y16 + KSMEDIA_L16_IR flags overlapping Y16.
+        let mut mixed_y16_cs = Vec::new();
+        mixed_y16_cs.extend_from_slice(&vs_format_uncompressed(1, &y16_ordinary));
+        mixed_y16_cs.extend_from_slice(&vs_format_uncompressed(2, &KSMEDIA_L16_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&mixed_y16_cs), 0),
+            Some((vec![IrFormatGuid::L16Ir], vec![*b"Y16 "]))
+        );
+
+        // Ordinary YUY2 + KSMEDIA_MJPG_IR has no overlapping fourcc for MJPG.
+        let mut non_overlap_cs = Vec::new();
+        non_overlap_cs.extend_from_slice(&vs_format_uncompressed(1, &yuy2_ordinary));
+        non_overlap_cs.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&non_overlap_cs), 0),
+            Some((vec![IrFormatGuid::MjpgIr], Vec::new()))
+        );
     }
 }

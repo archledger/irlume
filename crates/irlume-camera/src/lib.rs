@@ -2418,6 +2418,13 @@ fn retained_probe_burst_enabled() -> bool {
     !matches!(std::env::var("IRLUME_RETAINED_PROBE_BURST"), Ok(v) if v.trim() == "0")
 }
 
+/// Runtime gate for probe-frame retention: requires both ADR-0021 rate
+/// amortization (`IRLUME_RATE_AMORTIZATION` not `0`) and
+/// `IRLUME_RETAINED_PROBE_BURST` not `0`.
+fn probe_retention_runtime_enabled() -> bool {
+    rate_amortization::enabled() && retained_probe_burst_enabled()
+}
+
 /// One validated post-flush frame retained during a paired rate fill for
 /// optional reuse at the start of the first burst on that session (ADR-0021
 /// amendment). Stores raw V4L2 payload bytes only so every consumer runs the
@@ -2542,10 +2549,10 @@ impl<S> TrackedStream<S> {
     }
 
     /// Enable bounded raw-payload retention for post-flush validated frames
-    /// during paired rate establishment. Requires an amortization key and the
-    /// `IRLUME_RETAINED_PROBE_BURST` toggle to stay enabled.
+    /// during paired rate establishment. Requires an amortization key and both
+    /// `IRLUME_RATE_AMORTIZATION` and `IRLUME_RETAINED_PROBE_BURST` enabled.
     fn enable_probe_retention(&mut self, capacity: usize, min_sound_observation: u64) {
-        if capacity == 0 || !retained_probe_burst_enabled() || self.amort_key.is_none() {
+        if capacity == 0 || !probe_retention_runtime_enabled() || self.amort_key.is_none() {
             self.probe_retention = ProbeRetention::Disabled;
             return;
         }
@@ -2559,7 +2566,7 @@ impl<S> TrackedStream<S> {
 
     fn probe_retention_enabled(&self) -> bool {
         matches!(self.probe_retention, ProbeRetention::Enabled { .. })
-            && retained_probe_burst_enabled()
+            && probe_retention_runtime_enabled()
             && self.amort_key.is_some()
     }
 
@@ -2597,7 +2604,7 @@ impl<S> TrackedStream<S> {
         let ProbeRetention::Enabled { frames, epoch, .. } = &mut self.probe_retention else {
             return std::collections::VecDeque::new();
         };
-        if !retained_probe_burst_enabled()
+        if !probe_retention_runtime_enabled()
             || self.amort_key.is_none()
             || *epoch != self.retention_epoch
             || self.recovery_epoch_pending
@@ -3104,7 +3111,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                     epoch,
                 } = probe_retention
                 {
-                    if !retained_probe_burst_enabled()
+                    if !probe_retention_runtime_enabled()
                         || amort_key.is_none()
                         || *epoch != *retention_epoch
                         || sequence_obs.gap() != 0
@@ -3977,7 +3984,10 @@ fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStre
     stream.invalidate_rate_evidence();
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired rate pass threads two mutable streams, shared cancellation, timing origin, policy flags, and two dequeue hooks"
+)]
 fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
@@ -4044,6 +4054,12 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             (Ok(primary_done), Ok(secondary_done)) => Ok((primary_done, secondary_done)),
             (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(b),
             (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(b),
+            (Err(a), Err(b))
+                if !is_non_recoverable_pair_boundary_error(&a)
+                    && is_non_recoverable_pair_boundary_error(&b) =>
+            {
+                Err(b)
+            }
             (Err(a), _) => Err(a),
             (_, Err(b)) => Err(b),
         }
@@ -4152,7 +4168,6 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
 }
 
 // Date the window at the worker's last drain, not the later pair join.
-#[allow(clippy::too_many_arguments)]
 fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
@@ -8197,7 +8212,10 @@ fn warm_up_ae_discards<S: ValidatedStream>(
 /// post-AE-warmup probe frames when fresh and floor-passing and dequeuing only
 /// the remaining frames fresh through the exact same decoder and provenance
 /// checks.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries stream, burst count, warmup gate, negotiated format identity, binding, and endpoint check"
+)]
 fn capture_rgb_burst_from_stream<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     n: usize,
@@ -10774,27 +10792,47 @@ fn clear_parallel_startup_blocklist() {
         .clear();
 }
 
+fn clamp_pair_startup_order(
+    order: PairStartupOrder,
+    is_split: bool,
+    env_override: Option<&str>,
+) -> PairStartupOrder {
+    if is_split || env_override.map(str::trim) == Some("0") {
+        PairStartupOrder::RgbBeforeIr
+    } else {
+        order
+    }
+}
+
+fn is_non_recoverable_pair_boundary_error(error: &std::io::Error) -> bool {
+    let check = |err: &std::io::Error| {
+        is_privacy_boundary_error(err)
+            || capture_control::is_cancelled(err)
+            || capture_control::is_expired(err)
+            || capture_shutdown::is_fault(err)
+            || err.get_ref().is_some_and(|inner| {
+                inner.is::<lease::CameraLeaseError>()
+                    || inner.is::<CaptureEvidenceError>()
+                    || inner.is::<StreamBoundaryRefusal>()
+            })
+    };
+    let source = mmap_capture::source_io(error);
+    check(error) || (!std::ptr::eq(source, error) && check(source))
+}
+
 fn is_recoverable_parallel_startup_error(error: &std::io::Error) -> bool {
-    if is_privacy_boundary_error(error)
-        || capture_control::is_cancelled(error)
-        || capture_control::is_expired(error)
-        || capture_shutdown::is_fault(error)
-        || error.get_ref().is_some_and(|inner| {
-            inner.is::<lease::CameraLeaseError>()
-                || inner.is::<CaptureEvidenceError>()
-                || inner.is::<StreamBoundaryRefusal>()
-        })
-    {
+    if is_non_recoverable_pair_boundary_error(error) {
         return false;
     }
+    let source = mmap_capture::source_io(error);
     if matches!(
-        error.raw_os_error(),
+        source.raw_os_error(),
         Some(libc::ENOSPC | libc::EIO | libc::EBUSY | libc::EPIPE | libc::ETIMEDOUT | libc::EAGAIN)
     ) {
         return true;
     }
     matches!(
-        error.kind(),
+        source.kind(),
         std::io::ErrorKind::TimedOut
             | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::BrokenPipe
@@ -10820,6 +10858,9 @@ trait PairRateTarget {
 
     fn rgb_device(&self) -> &str;
     fn ir_device(&self) -> &str;
+    fn is_split_pair(&self) -> bool {
+        false
+    }
     fn rgb_progress(&self) -> Progress;
     fn streams_and_meta(
         &mut self,
@@ -10853,6 +10894,10 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
 
     fn ir_device(&self) -> &str {
         &self.ir.cam.device
+    }
+
+    fn is_split_pair(&self) -> bool {
+        self.rgb.cam.lease.is_split_pair() || self.ir.cam.lease.is_split_pair()
     }
 
     fn rgb_progress(&self) -> Progress {
@@ -10905,6 +10950,8 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     let rgb_device = target.rgb_device().to_owned();
     let ir_device = target.ir_device().to_owned();
     let progress = target.rgb_progress();
+    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
+    let order = clamp_pair_startup_order(order, target.is_split_pair(), env_override.as_deref());
 
     let (fresh_pair, rgb_sound_before, ir_sound_before) = {
         let (rgb, ir, _) = target.streams_and_meta();
@@ -10960,7 +11007,6 @@ fn establish_pair_rate_target<T: PairRateTarget>(
         };
         let privacy_refused = target.privacy_refused();
         if should_fallback_parallel_startup(&result, both_observed_sound, privacy_refused) {
-            blocklist_parallel_startup(&rgb_device, &ir_device);
             {
                 let (rgb, ir, ir_meta) = target.streams_and_meta();
                 rgb.clear_retained_probe_frames();
@@ -10969,13 +11015,14 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                     log.drain();
                 }
             }
+            target.recover_both()?;
+            blocklist_parallel_startup(&rgb_device, &ir_device);
             irlume_common::dlog!(
                 "[rate-fill] parallel startup failed before both streams observed a sound frame \
                  ({}, {}); blocklisting pair and falling back once to RGB-first startup",
                 camera_text(&rgb_device),
                 camera_text(&ir_device),
             );
-            target.recover_both()?;
             {
                 let (rgb, ir, _) = target.streams_and_meta();
                 start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
@@ -11033,6 +11080,9 @@ pub fn establish_pair_rate(
 /// Establish paired delivered-rate evidence using an explicit
 /// [`PairStartupOrder`].
 ///
+/// Split pairs (ADR-0032) and `IRLUME_PARALLEL_STREAM_START=0` are always
+/// clamped to [`PairStartupOrder::RgbBeforeIr`].
+///
 /// # Errors
 ///
 /// Returns hardware, lease, privacy, cancellation, or deadline errors if rate
@@ -11043,8 +11093,20 @@ pub fn establish_pair_rate_with_order(
     ir: &mut IrSession<'_>,
     order: PairStartupOrder,
 ) -> irlume_common::Result<()> {
+    let is_split = rgb.cam.lease.is_split_pair() || ir.cam.lease.is_split_pair();
+    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
+    let effective = clamp_pair_startup_order(order, is_split, env_override.as_deref());
     let mut pair = LivePairRateTarget { rgb, ir };
-    establish_pair_rate_target(&mut pair, order)
+    establish_pair_rate_target(&mut pair, effective)
+}
+
+/// Keep RGB and IR in lockstep when RGB still owes AE warm-up discards (for
+/// example BRIO after parallel startup): clear retained IR probe frames so the
+/// IR burst captures freshly alongside RGB's remaining warm-up frames.
+fn enforce_pair_retention_skew_guard<I>(rgb_ae_warmup_satisfied: bool, ir: &mut TrackedStream<I>) {
+    if !rgb_ae_warmup_satisfied {
+        ir.clear_retained_probe_frames();
+    }
 }
 
 /// Capture a held pair while draining the finished side until both captures end.
@@ -11063,15 +11125,6 @@ pub fn establish_pair_rate_with_order(
 /// # Panics
 ///
 /// Propagates a panic from either callback after joining the companion worker.
-/// Keep RGB and IR in lockstep when RGB still owes AE warm-up discards (for
-/// example BRIO after parallel startup): clear retained IR probe frames so the
-/// IR burst captures freshly alongside RGB's remaining warm-up frames.
-fn enforce_pair_retention_skew_guard<I>(rgb_ae_warmup_satisfied: bool, ir: &mut TrackedStream<I>) {
-    if !rgb_ae_warmup_satisfied {
-        ir.clear_retained_probe_frames();
-    }
-}
-
 pub fn capture_pair_with<R: Send, I: Send>(
     rgb: &mut RgbSession<'_>,
     ir: &mut IrSession<'_>,

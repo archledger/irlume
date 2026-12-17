@@ -88,7 +88,10 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
 
     // Warm IR 5-delta continuity probe (twin already ready): 5 flush + 1 seed + 5 deltas = 11.
     // Must retain the 6 post-flush raw YUYV frames (sequences 6..=11) verbatim.
-    rate_amortization::test_support::force_completion(ir_key.clone(), Some(std::time::Instant::now()));
+    rate_amortization::test_support::force_completion(
+        ir_key.clone(),
+        Some(std::time::Instant::now()),
+    );
     let mut ir = raw_yuyv_stream(contracts::StreamRole::Ir, node, 60, 66_667);
     ir.enable_probe_retention(IR_BURST, 1);
     let ready = std::sync::atomic::AtomicUsize::new(1);
@@ -105,7 +108,11 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
     )
     .expect("warm IR probe admission");
     let retained = ir.take_retained_probe_frames(std::time::Instant::now());
-    assert_eq!(retained.len(), 6, "1 seed + 5 probe deltas after 5-frame IR flush");
+    assert_eq!(
+        retained.len(),
+        6,
+        "1 seed + 5 probe deltas after 5-frame IR flush"
+    );
     for (offset, frame) in retained.iter().enumerate() {
         let seq = 6 + offset as u32;
         assert_eq!(frame.sequence.raw(), seq);
@@ -119,7 +126,9 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
     }
     assert!(retained.back().unwrap().rate_evidence.meets_floor());
     // Taking clears the ring so a second take yields nothing.
-    assert!(ir.take_retained_probe_frames(std::time::Instant::now()).is_empty());
+    assert!(ir
+        .take_retained_probe_frames(std::time::Instant::now())
+        .is_empty());
 
     // Cold IR 30-delta full fill (> 10 post-flush frames): ring caps at IR_BURST (10) newest.
     rate_amortization::test_support::force_completion(ir_key.clone(), None);
@@ -143,7 +152,10 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
     assert_eq!(seqs, (27..=36).collect::<Vec<u32>>());
 
     // Standard RGB (AE_WARMUP = 6 -> skip sound_observations 1..=7, retain >= 8, cap = RGB_BURST = 5).
-    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(std::time::Instant::now()));
+    rate_amortization::test_support::force_completion(
+        rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
     let mut rgb_std = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 60, 66_667);
     rgb_std.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     for _ in 0..7 {
@@ -199,8 +211,14 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
     let node = "/dev/video-probe-retain-clear";
     let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
     let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
-    rate_amortization::test_support::force_completion(ir_key.clone(), Some(std::time::Instant::now()));
-    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(std::time::Instant::now()));
+    rate_amortization::test_support::force_completion(
+        ir_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    rate_amortization::test_support::force_completion(
+        rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
 
     let seed_retained = || {
         let mut s = raw_yuyv_stream(contracts::StreamRole::Ir, node, 60, 66_667);
@@ -264,7 +282,9 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
     for _ in 0..6 {
         s.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
     }
-    assert!(s.take_retained_probe_frames(std::time::Instant::now()).is_empty());
+    assert!(s
+        .take_retained_probe_frames(std::time::Instant::now())
+        .is_empty());
 
     // 8. Parked startup buffer during paired fill yields zero retained frames on both streams.
     let mut rgb = TrackedStream::new(
@@ -280,14 +300,20 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
     rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     ir.enable_probe_retention(IR_BURST, 1);
     establish_concurrent_rate(&mut rgb, &mut ir).expect("paired retry after park succeeds");
-    assert!(rgb.take_retained_probe_frames(std::time::Instant::now()).is_empty());
-    assert!(ir.take_retained_probe_frames(std::time::Instant::now()).is_empty());
+    assert!(rgb
+        .take_retained_probe_frames(std::time::Instant::now())
+        .is_empty());
+    assert!(ir
+        .take_retained_probe_frames(std::time::Instant::now())
+        .is_empty());
 
     // 9. IRLUME_RETAINED_PROBE_BURST=0 disables enabling AND prevents taking.
     let mut s = seed_retained();
     {
         let _off = crate::testenv::EnvGuard::set("IRLUME_RETAINED_PROBE_BURST", "0");
-        assert!(s.take_retained_probe_frames(std::time::Instant::now()).is_empty());
+        assert!(s
+            .take_retained_probe_frames(std::time::Instant::now())
+            .is_empty());
         let mut s2 = raw_yuyv_stream(contracts::StreamRole::Ir, node, 20, 66_667);
         s2.enable_probe_retention(IR_BURST, 1);
         assert!(!s2.probe_retention_enabled());
@@ -305,8 +331,14 @@ fn probe_retention_dequeue_phase_hook_drives_flush_and_post_flush_metadata_reten
     let node = "/dev/video-probe-hook";
     let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
     let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
-    rate_amortization::test_support::force_completion(ir_key.clone(), Some(std::time::Instant::now()));
-    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(std::time::Instant::now()));
+    rate_amortization::test_support::force_completion(
+        ir_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    rate_amortization::test_support::force_completion(
+        rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
 
     let mut rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 120, 66_667);
     let mut ir = raw_yuyv_stream(contracts::StreamRole::Ir, node, 120, 66_667);
@@ -325,7 +357,9 @@ fn probe_retention_dequeue_phase_hook_drives_flush_and_post_flush_metadata_reten
     .expect("paired warm probe succeeds");
 
     // RGB startup_flush is 0, so every RGB dequeue is PostFlushRetaining.
-    assert!(rgb_phases.iter().all(|&p| p == DequeuePhase::PostFlushRetaining));
+    assert!(rgb_phases
+        .iter()
+        .all(|&p| p == DequeuePhase::PostFlushRetaining));
     assert!(rgb_phases.len() >= 6);
 
     // IR startup_flush is 5, so first 5 callbacks are StartupFlush and the rest PostFlushRetaining.
@@ -412,16 +446,8 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
 
     let ready = std::sync::atomic::AtomicUsize::new(1);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    drain_until_both_ready_with_hook(
-        &mut ir,
-        &ready,
-        &cancelled,
-        &mut 0,
-        None,
-        true,
-        &mut |_| {},
-    )
-    .expect("warm IR probe admission");
+    drain_until_both_ready_with_hook(&mut ir, &ready, &cancelled, &mut 0, None, true, &mut |_| {})
+        .expect("warm IR probe admission");
     // 5 flush + 6 probe = 11 observations, 6 retained (sequences 6..=11).
     assert_eq!(ir.observations, 11);
     let retained_ts = ir.retained_probe_timestamps();
@@ -602,7 +628,8 @@ fn rgb_burst_reuses_five_retained_post_warmup_frames_and_clears_on_warmup_discar
     let mut rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 40, 66_667);
     rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     for _ in 0..(1 + AE_WARMUP + RGB_BURST) {
-        rgb.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
+        rgb.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
     }
     rgb.health_admitted = true;
     let obs_before = rgb.observations;
@@ -633,7 +660,8 @@ fn rgb_burst_reuses_five_retained_post_warmup_frames_and_clears_on_warmup_discar
     let mut rgb2 = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 40, 66_667);
     rgb2.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     for _ in 0..(1 + AE_WARMUP + 2) {
-        rgb2.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
+        rgb2.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
     }
     rgb2.health_admitted = true;
     assert_eq!(rgb2.observations, 9);
@@ -660,7 +688,8 @@ fn rgb_burst_reuses_five_retained_post_warmup_frames_and_clears_on_warmup_discar
     let mut rgb3 = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 40, 66_667);
     rgb3.enable_probe_retention(RGB_BURST, 1);
     for _ in 0..5 {
-        rgb3.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
+        rgb3.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
     }
     rgb3.health_admitted = true;
     assert_eq!(rgb3.retained_probe_timestamps().len(), 5);
@@ -750,7 +779,8 @@ fn capture_pair_with_skew_guard_protects_brio_parallel_and_preserves_15fps_lapto
         let mut ir = raw_yuyv_stream(contracts::StreamRole::Ir, node, 40, 66_667);
         ir.enable_probe_retention(IR_BURST, 1);
         for _ in 0..6 {
-            ir.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
+            ir.next_discarded_tracking_parks_inner(&mut 0, true)
+                .unwrap();
         }
         assert_eq!(ir.retained_probe_timestamps().len(), 6);
         ir
@@ -792,4 +822,71 @@ fn diagnostics_keep_probe_retention_disabled() {
         2,
         "only the RgbSession and IrSession method definitions exist in irlume-camera; diagnostics never opt in"
     );
+}
+
+#[test]
+fn rate_amortization_disable_prevents_probe_retention_and_consumption() {
+    let _lock = crate::testenv::env_lock();
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let node = "/dev/video-probe-amort-disabled";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    rate_amortization::test_support::force_completion(key.clone(), Some(std::time::Instant::now()));
+
+    // 1. With IRLUME_RATE_AMORTIZATION=0 set up front, enable_probe_retention
+    // must keep retention disabled and retain zero frames.
+    {
+        let _amort = crate::testenv::EnvGuard::set("IRLUME_RATE_AMORTIZATION", "0");
+        let mut ir = raw_yuyv_stream(contracts::StreamRole::Ir, node, 40, 66_667);
+        ir.enable_probe_retention(IR_BURST, 1);
+        assert!(
+            !ir.probe_retention_enabled(),
+            "IRLUME_RATE_AMORTIZATION=0 must keep probe retention disabled"
+        );
+        for _ in 0..8 {
+            ir.next_discarded_tracking_parks_inner(&mut 0, true)
+                .unwrap();
+        }
+        assert!(ir.retained_probe_timestamps().is_empty());
+        assert!(ir
+            .take_retained_probe_frames(std::time::Instant::now())
+            .is_empty());
+    }
+
+    // 2. If enabled while amortization was on, toggling IRLUME_RATE_AMORTIZATION=0
+    // before retention or consumption must prevent retaining new frames and
+    // must clear + return empty from take_retained_probe_frames.
+    let mut ir = {
+        let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let mut s = raw_yuyv_stream(contracts::StreamRole::Ir, node, 40, 66_667);
+        s.enable_probe_retention(IR_BURST, 1);
+        assert!(s.probe_retention_enabled());
+        for _ in 0..6 {
+            s.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
+        }
+        assert_eq!(s.retained_probe_timestamps().len(), 6);
+        s
+    };
+
+    {
+        let _amort = crate::testenv::EnvGuard::set("IRLUME_RATE_AMORTIZATION", "0");
+        assert!(
+            !ir.probe_retention_enabled(),
+            "probe_retention_enabled must reflect IRLUME_RATE_AMORTIZATION=0"
+        );
+        assert!(
+            ir.take_retained_probe_frames(std::time::Instant::now())
+                .is_empty(),
+            "IRLUME_RATE_AMORTIZATION=0 must refuse consuming buffered frames"
+        );
+        assert!(
+            ir.retained_probe_timestamps().is_empty(),
+            "failed take_retained_probe_frames under IRLUME_RATE_AMORTIZATION=0 must clear buffer"
+        );
+        // Further post-flush dequeues while toggled off must also retain nothing.
+        ir.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+        assert!(ir.retained_probe_timestamps().is_empty());
+    }
+
+    rate_amortization::test_support::force_completion(key, None);
 }

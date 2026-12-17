@@ -119,6 +119,11 @@ pub(super) fn parked_error_for_test() -> io::Error {
     parked_error()
 }
 
+#[cfg(test)]
+pub(super) fn start_operation_error_for_test(source: io::Error) -> io::Error {
+    operation_error(Operation::Start, source)
+}
+
 struct Mapping {
     ptr: NonNull<libc::c_void>,
     len: usize,

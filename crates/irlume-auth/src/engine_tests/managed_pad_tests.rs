@@ -157,6 +157,92 @@ fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
 }
 
 #[test]
+fn assess_pair_reject_clears_prev_center_for_guidance() {
+    use irlume_camera::contracts::StreamRole;
+    use irlume_camera::test_support::{
+        bound_uniform_frame, uniform_ir_stats, Camera, Endpoint, Guard as CameraGuard,
+    };
+    use irlume_common::split_key::SplitDomain;
+    const RGB: &str = "/dev/irlume-guidance-skew-rgb";
+    const IR: &str = "/dev/irlume-guidance-skew-ir";
+    let _guard = env_guard();
+    let mut state = shared();
+    let _camera = CameraGuard::install(&[Camera {
+        topology: "/devices/guidance-skew-pair".into(),
+        identity: "1234:0099:pair".into(),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: SplitDomain::Usb2,
+        ports: vec![1],
+        endpoints: vec![
+            Endpoint {
+                path: RGB.into(),
+                formats: vec![*b"YUYV"],
+            },
+            Endpoint {
+                path: IR.into(),
+                formats: vec![*b"GREY"],
+            },
+        ],
+    }])
+    .expect("install synthetic camera guard");
+    let engine = &mut state.engine;
+    let operation = engine
+        .acquire_account_camera(
+            &[RGB, IR],
+            irlume_camera::lease::CameraOperationKind::Authentication,
+            Duration::from_secs(1),
+        )
+        .expect("acquire synthetic account camera");
+    let t0 = Instant::now();
+    let stale = t0 + MAX_CROSS_SPECTRUM_SKEW + Duration::from_secs(2);
+    let rgb = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(RGB, StreamRole::Rgb)
+            .expect("rgb frame binding"),
+        t0,
+    );
+    let ir = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(IR, StreamRole::Ir)
+            .expect("ir frame binding"),
+        stale,
+    );
+    let mut hint = None;
+    let mut prev_center = Some((0.5, 0.5));
+    let deferred = engine
+        .assess_pair_with_guidance(
+            PairCapture::Ordinary(rgb, ir, uniform_ir_stats()),
+            (Vec::new(), None),
+            PairAssessmentContext {
+                operation: &operation,
+                capture_mode: None,
+                sequential: false,
+                pair_sequential_retried: false,
+                rgb_hard_retried: false,
+                held_sessions: true,
+                ir_ms: Some(1),
+                rgb_pad_score: None,
+                diagnostics: &(),
+            },
+            Some(crate::guidance::GuidanceSlot {
+                hint: &mut hint,
+                prev_center: &mut prev_center,
+            }),
+        )
+        .ok()
+        .expect("stale pair rejects cleanly as Uncertain");
+    assert_eq!(deferred.assessment.verdict, Verdict::Uncertain);
+    assert_eq!(hint, None);
+    assert_eq!(
+        prev_center, None,
+        "EligiblePairEvidence::Reject must clear prev_center so HoldStill never spans a skew gap"
+    );
+}
+
+#[test]
 fn managed_pending_collects_five_fresh_samples_and_materializes_only_the_last() {
     let _guard = env_guard();
     let mut state = shared();

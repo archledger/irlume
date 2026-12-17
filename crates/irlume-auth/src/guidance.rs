@@ -129,7 +129,7 @@ fn usable(face: &Detection) -> bool {
         && height > 1e-3
 }
 
-fn valid_face_box(face: &Detection, w: u32, h: u32) -> bool {
+pub(super) fn valid_face_box(face: &Detection, w: u32, h: u32) -> bool {
     w > 0
         && h > 0
         && irlume_vision::detection_is_finite(face)

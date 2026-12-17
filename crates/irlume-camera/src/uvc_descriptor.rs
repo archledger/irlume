@@ -42,10 +42,19 @@ pub const MS_CAMERA_CONTROL_XU: [u8; 16] = [
     0xDC, 0x95, 0x3F, 0x0F, 0x32, 0x26, 0x4E, 0x4C, 0x92, 0xC9, 0xA0, 0x47, 0x82, 0xF4, 0x3B, 0xC8,
 ];
 
+/// `MSXU_CONTROL_EXPOSURE`. Microsoft UVC 1.5 extended exposure mode control.
+pub const MSXU_EXPOSURE: u8 = 0x02;
+
 /// `MSXU_CONTROL_FACE_AUTHENTICATION`. Selects a streaming interface's
 /// face-authentication mode, which is what drives the illuminator on the Hello
 /// cameras irlume targets.
 pub const MSXU_FACE_AUTHENTICATION: u8 = 0x06;
+
+/// `MSXU_CONTROL_CAMERA_EXTRINSICS`. Per-endpoint 3D camera extrinsics table.
+pub const MSXU_CAMERA_EXTRINSICS: u8 = 0x07;
+
+/// `MSXU_CONTROL_CAMERA_INTRINSICS`. Per-endpoint pinhole camera intrinsics.
+pub const MSXU_CAMERA_INTRINSICS: u8 = 0x08;
 
 /// `MSXU_CONTROL_METADATA`. A unit advertising it can carry per-frame
 /// illumination records (`uvc_meta_detect_msxu`); one that cannot leaves the

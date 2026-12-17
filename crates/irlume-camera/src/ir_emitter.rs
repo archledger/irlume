@@ -1302,6 +1302,13 @@ fn writes_attempted() -> &'static std::sync::atomic::AtomicUsize {
     &N
 }
 
+/// `GET_INFO` says the control accepts `GET_*` value requests (UVC 1.5
+/// Table 4-3, D0 = Supports GET value requests).
+pub(crate) fn info_allows_get(info: u8) -> bool {
+    const GET_SUPPORTED: u8 = 1 << 0;
+    info & GET_SUPPORTED != 0
+}
+
 /// `GET_INFO` says the control accepts `SET_CUR` and is not currently disabled.
 ///
 /// D1 is "supports SET value requests". D2 and D5 mean the control is disabled
@@ -1951,6 +1958,9 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
         fn get_cur(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
             get_cur(self.0, unit, selector, len)
         }
+        fn get_min(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+            get_of(self.0, unit, selector, UVC_GET_MIN, len)
+        }
         fn get_max(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
             get_of(self.0, unit, selector, UVC_GET_MAX, len)
         }
@@ -1959,11 +1969,229 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
     Ok(out)
 }
 
+/// Hard upper bound on a single read-only MSXU control payload read by
+/// [`microsoft_xu_report`]. Rejects zero-length and oversized controls before
+/// issuing any `GET_DEF`/`GET_CUR`/`GET_MIN`/`GET_MAX` ioctl.
+pub(crate) const MAX_MSXU_REPORT_BYTES: usize = 256;
+
+/// Decoded `KSCAMERA_EXTENDEDPROP_VIDEOPROCSETTING` tail when an extended
+/// property payload carries `Size >= 64` bytes (32-byte header + 32-byte
+/// setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtendedPropVideoProc {
+    pub(crate) mode: u32,
+    pub(crate) min: i32,
+    pub(crate) max: i32,
+    pub(crate) step: i32,
+    pub(crate) current: i64,
+}
+
+/// Decoded `KSCAMERA_EXTENDEDPROP_HEADER` (`ksmedia.h`, 32 bytes) plus
+/// optional trailing `KSCAMERA_EXTENDEDPROP_VALUE` (8 bytes, total >= 40) or
+/// `KSCAMERA_EXTENDEDPROP_VIDEOPROCSETTING` (32 bytes, total >= 64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtendedPropHeaderSummary {
+    pub(crate) version: u32,
+    pub(crate) pin_id: u32,
+    pub(crate) size: u32,
+    pub(crate) result: u32,
+    pub(crate) capability: u64,
+    pub(crate) flags: u64,
+    pub(crate) value: Option<u64>,
+    pub(crate) video_proc: Option<ExtendedPropVideoProc>,
+}
+
+/// Decoded `MFCameraExtrinsics` count header (`MSXU_CONTROL_CAMERA_EXTRINSICS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtrinsicsHeaderSummary {
+    pub(crate) transform_count: u32,
+}
+
+/// Decoded `MFPinholeCameraIntrinsics` count header
+/// (`MSXU_CONTROL_CAMERA_INTRINSICS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntrinsicsHeaderSummary {
+    pub(crate) intrinsic_model_count: u32,
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_le_bytes(slice))
+}
+
+fn le_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn le_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(i64::from_le_bytes(slice))
+}
+
+/// Decode a `KSCAMERA_EXTENDEDPROP_HEADER` payload in pure Rust with strict
+/// bounds checks (little-endian, zero `unsafe`).
+pub(crate) fn parse_extended_prop_header(bytes: &[u8]) -> Option<ExtendedPropHeaderSummary> {
+    const HEADER_BYTES: usize = 32;
+    const VALUE_TOTAL_BYTES: usize = 40;
+    const VIDEOPROC_TOTAL_BYTES: usize = 64;
+
+    if bytes.len() < HEADER_BYTES {
+        return None;
+    }
+    let version = le_u32(bytes, 0)?;
+    let pin_id = le_u32(bytes, 4)?;
+    let size = le_u32(bytes, 8)?;
+    let result = le_u32(bytes, 12)?;
+    let capability = le_u64(bytes, 16)?;
+    let flags = le_u64(bytes, 24)?;
+
+    let declared_size = usize::try_from(size).ok()?;
+    if version == 0 || declared_size < HEADER_BYTES || declared_size > bytes.len() {
+        return None;
+    }
+
+    let (value, video_proc) = if declared_size >= VIDEOPROC_TOTAL_BYTES {
+        let mode = le_u32(bytes, 32)?;
+        let min = le_i32(bytes, 36)?;
+        let max = le_i32(bytes, 40)?;
+        let step = le_i32(bytes, 44)?;
+        let current_u64 = le_u64(bytes, 48)?;
+        let current = le_i64(bytes, 48)?;
+        (
+            Some(current_u64),
+            Some(ExtendedPropVideoProc {
+                mode,
+                min,
+                max,
+                step,
+                current,
+            }),
+        )
+    } else if declared_size >= VALUE_TOTAL_BYTES {
+        (Some(le_u64(bytes, 32)?), None)
+    } else {
+        (None, None)
+    };
+
+    Some(ExtendedPropHeaderSummary {
+        version,
+        pin_id,
+        size,
+        result,
+        capability,
+        flags,
+        value,
+        video_proc,
+    })
+}
+
+/// Decode the leading `TransformCount` header of `MSXU_CONTROL_CAMERA_EXTRINSICS`.
+pub(crate) fn parse_extrinsics_header(bytes: &[u8]) -> Option<ExtrinsicsHeaderSummary> {
+    Some(ExtrinsicsHeaderSummary {
+        transform_count: le_u32(bytes, 0)?,
+    })
+}
+
+/// Decode the leading `IntrinsicModelCount` header of
+/// `MSXU_CONTROL_CAMERA_INTRINSICS`.
+pub(crate) fn parse_intrinsics_header(bytes: &[u8]) -> Option<IntrinsicsHeaderSummary> {
+    Some(IntrinsicsHeaderSummary {
+        intrinsic_model_count: le_u32(bytes, 0)?,
+    })
+}
+
+fn format_extended_prop_summary(summary: &ExtendedPropHeaderSummary) -> String {
+    let mut out = format!(
+        "version={} size={} cap={:#x} flags={:#x}",
+        summary.version, summary.size, summary.capability, summary.flags
+    );
+    if let Some(vp) = summary.video_proc {
+        out.push_str(&format!(
+            " mode={} min={} max={} step={} cur={}",
+            vp.mode, vp.min, vp.max, vp.step, vp.current
+        ));
+    } else if let Some(value) = summary.value {
+        out.push_str(&format!(" value={value}"));
+    }
+    out
+}
+
+fn format_ir_torch_wire_summary(
+    cur: &[u8],
+    def: Option<&[u8]>,
+    min: Option<&[u8]>,
+    max: Option<&[u8]>,
+) -> Option<String> {
+    if cur.len() != 8 {
+        return None;
+    }
+    let cur_mode = le_u32(cur, 0)?;
+    let cur_val = le_u32(cur, 4)?;
+    let mut out = format!("wire_mode={cur_mode:#x} value={cur_val}");
+    if let Some(d) = def.filter(|b| b.len() == 8) {
+        out.push_str(&format!(
+            " def_mode={:#x} def_value={}",
+            le_u32(d, 0)?,
+            le_u32(d, 4)?
+        ));
+    }
+    if let Some(lo) = min.filter(|b| b.len() == 8) {
+        out.push_str(&format!(" min={}", le_u32(lo, 4)?));
+    }
+    if let Some(hi) = max.filter(|b| b.len() == 8) {
+        out.push_str(&format!(
+            " max_modes={:#x} max={}",
+            le_u32(hi, 0)?,
+            le_u32(hi, 4)?
+        ));
+    }
+    Some(out)
+}
+
+fn format_exposure_wire_summary(
+    cur: &[u8],
+    def: Option<&[u8]>,
+    min: Option<&[u8]>,
+    max: Option<&[u8]>,
+) -> Option<String> {
+    if cur.len() != 16 {
+        return None;
+    }
+    let cur_flags = le_u64(cur, 0)?;
+    let cur_val = le_u64(cur, 8)?;
+    let mut out = format!("wire_flags={cur_flags:#x} value={cur_val}");
+    if let Some(d) = def.filter(|b| b.len() == 16) {
+        out.push_str(&format!(
+            " def_flags={:#x} def_value={}",
+            le_u64(d, 0)?,
+            le_u64(d, 8)?
+        ));
+    }
+    if let Some(lo) = min.filter(|b| b.len() == 16) {
+        out.push_str(&format!(" min={}", le_u64(lo, 8)?));
+    }
+    if let Some(hi) = max.filter(|b| b.len() == 16) {
+        out.push_str(&format!(
+            " max_flags={:#x} max={}",
+            le_u64(hi, 0)?,
+            le_u64(hi, 8)?
+        ));
+    }
+    Some(out)
+}
+
 trait XuReportIo {
     fn get_info(&mut self, unit: u8, selector: u8) -> XuResult<u8>;
     fn get_len(&mut self, unit: u8, selector: u8) -> XuResult<usize>;
     fn get_def(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
     fn get_cur(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn get_min(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
     fn get_max(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
 }
 
@@ -1972,12 +2200,19 @@ fn append_microsoft_xu_selector_report(
     ms: &crate::uvc_descriptor::ExtensionUnit,
     io: &mut impl XuReportIo,
 ) {
+    use crate::uvc_descriptor::{
+        MSXU_CAMERA_EXTRINSICS, MSXU_CAMERA_INTRINSICS, MSXU_EXPOSURE, MSXU_FACE_AUTHENTICATION,
+        MSXU_IR_TORCH, MSXU_METADATA,
+    };
+
     let mut unresponsive: Option<XuError> = None;
     for (name, selector) in [
-        ("exposure", 0x02_u8),
-        ("face-auth", crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
-        ("metadata", crate::uvc_descriptor::MSXU_METADATA),
-        ("ir-torch", crate::uvc_descriptor::MSXU_IR_TORCH),
+        ("exposure", MSXU_EXPOSURE),
+        ("face-auth", MSXU_FACE_AUTHENTICATION),
+        ("extrinsics", MSXU_CAMERA_EXTRINSICS),
+        ("intrinsics", MSXU_CAMERA_INTRINSICS),
+        ("metadata", MSXU_METADATA),
+        ("ir-torch", MSXU_IR_TORCH),
     ] {
         if !ms.advertises(selector) {
             out.push_str(&format!("  {name} (sel {selector:02x}): not advertised\n"));
@@ -2010,40 +2245,60 @@ fn append_microsoft_xu_selector_report(
             .map(|n| n.to_string())
             .unwrap_or_else(|e| format!("refused ({e})"));
 
-        let def_res = match (unresponsive, len_res) {
-            (Some(err), _) | (None, Err(err)) => Err(err),
-            (None, Ok(n)) => {
-                let res = io.get_def(unit, selector, n);
-                if let Err(err @ XuError::Unresponsive(_)) = res {
-                    unresponsive = Some(err);
-                }
-                res
+        let read_gate = match (unresponsive, info_res, len_res) {
+            (Some(err), _, _) => Err(format!("refused ({err})")),
+            (None, Ok(info_byte), _) if !info_allows_get(info_byte) => {
+                Err("skipped (GET unsupported)".to_string())
             }
-        };
-        let def = def_res
-            .map(|v| format!("{v:02x?}"))
-            .unwrap_or_else(|e| format!("refused ({e})"));
-
-        let cur_res = match (unresponsive, len_res) {
-            (Some(err), _) | (None, Err(err)) => Err(err),
-            (None, Ok(n)) => {
-                let res = io.get_cur(unit, selector, n);
-                if let Err(err @ XuError::Unresponsive(_)) = res {
-                    unresponsive = Some(err);
-                }
-                res
+            (None, Err(err), _) => Err(format!("skipped (GET_INFO {err})")),
+            (None, Ok(_), Err(err)) => Err(format!("refused ({err})")),
+            (None, Ok(_), Ok(n)) if n == 0 || n > MAX_MSXU_REPORT_BYTES => {
+                Err("skipped (len out of bounds)".to_string())
             }
+            (None, Ok(_), Ok(n)) => Ok(n),
         };
-        let cur = cur_res
-            .map(|v| format!("{v:02x?}"))
-            .unwrap_or_else(|e| format!("refused ({e})"));
 
-        let extra = if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
-            || selector == crate::uvc_descriptor::MSXU_METADATA
-        {
-            let max_res = match (unresponsive, len_res) {
-                (Some(err), _) | (None, Err(err)) => Err(err),
-                (None, Ok(n)) => {
+        let is_legacy_hex_selector =
+            selector == MSXU_FACE_AUTHENTICATION || selector == MSXU_METADATA;
+        if is_legacy_hex_selector {
+            let Ok(n) = read_gate else {
+                let reason = read_gate.unwrap_err();
+                out.push_str(&format!(
+                    "  {name} (sel {selector:02x}): info={info} len={len} def={reason} cur={reason} max={reason}\n"
+                ));
+                continue;
+            };
+            let def_res = match unresponsive {
+                Some(err) => Err(err),
+                None => {
+                    let res = io.get_def(unit, selector, n);
+                    if let Err(err @ XuError::Unresponsive(_)) = res {
+                        unresponsive = Some(err);
+                    }
+                    res
+                }
+            };
+            let def = def_res
+                .map(|v| format!("{v:02x?}"))
+                .unwrap_or_else(|e| format!("refused ({e})"));
+
+            let cur_res = match unresponsive {
+                Some(err) => Err(err),
+                None => {
+                    let res = io.get_cur(unit, selector, n);
+                    if let Err(err @ XuError::Unresponsive(_)) = res {
+                        unresponsive = Some(err);
+                    }
+                    res
+                }
+            };
+            let cur = cur_res
+                .map(|v| format!("{v:02x?}"))
+                .unwrap_or_else(|e| format!("refused ({e})"));
+
+            let max_res = match unresponsive {
+                Some(err) => Err(err),
+                None => {
                     let res = io.get_max(unit, selector, n);
                     if let Err(err @ XuError::Unresponsive(_)) = res {
                         unresponsive = Some(err);
@@ -2051,10 +2306,10 @@ fn append_microsoft_xu_selector_report(
                     res
                 }
             };
-            match max_res {
+            let extra = match max_res {
                 Ok(max_bytes) => {
                     let mut suffix = format!(" max={max_bytes:02x?}");
-                    if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION {
+                    if selector == MSXU_FACE_AUTHENTICATION {
                         if let Some(ifaces) = parse_face_auth_get_max_interfaces(&max_bytes) {
                             let formatted: Vec<String> = ifaces
                                 .into_iter()
@@ -2078,12 +2333,126 @@ fn append_microsoft_xu_selector_report(
                     suffix
                 }
                 Err(e) => format!(" max=refused ({e})"),
-            }
-        } else {
-            String::new()
+            };
+            out.push_str(&format!(
+                "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}{extra}\n"
+            ));
+            continue;
+        }
+
+        // Structured, share-safe read-only reporting (no raw byte dumps) for
+        // 0x02 (exposure), 0x07 (extrinsics), 0x08 (intrinsics), and 0x0A
+        // (ir-torch).
+        let Ok(n) = read_gate else {
+            let reason = read_gate.unwrap_err();
+            out.push_str(&format!(
+                "  {name} (sel {selector:02x}): info={info} len={len} {reason}\n"
+            ));
+            continue;
         };
+
+        let def_res = match unresponsive {
+            Some(err) => Err(err),
+            None => {
+                let res = io.get_def(unit, selector, n);
+                if let Err(err @ XuError::Unresponsive(_)) = res {
+                    unresponsive = Some(err);
+                }
+                res
+            }
+        };
+        let cur_res = match unresponsive {
+            Some(err) => Err(err),
+            None => {
+                let res = io.get_cur(unit, selector, n);
+                if let Err(err @ XuError::Unresponsive(_)) = res {
+                    unresponsive = Some(err);
+                }
+                res
+            }
+        };
+
+        let summary = match selector {
+            MSXU_CAMERA_EXTRINSICS => match (&cur_res, &def_res) {
+                (Ok(cur), _) => match parse_extrinsics_header(cur) {
+                    Some(hdr) => format!("transform_count={}", hdr.transform_count),
+                    None => format!("cur=unparsed ({} bytes)", cur.len()),
+                },
+                (Err(err), Ok(def)) => match parse_extrinsics_header(def) {
+                    Some(hdr) => format!(
+                        "cur=refused ({err}) def_transform_count={}",
+                        hdr.transform_count
+                    ),
+                    None => format!("cur=refused ({err}) def=unparsed ({} bytes)", def.len()),
+                },
+                (Err(err), Err(_)) => format!("cur=refused ({err})"),
+            },
+            MSXU_CAMERA_INTRINSICS => match (&cur_res, &def_res) {
+                (Ok(cur), _) => match parse_intrinsics_header(cur) {
+                    Some(hdr) => format!("intrinsic_model_count={}", hdr.intrinsic_model_count),
+                    None => format!("cur=unparsed ({} bytes)", cur.len()),
+                },
+                (Err(err), Ok(def)) => match parse_intrinsics_header(def) {
+                    Some(hdr) => format!(
+                        "cur=refused ({err}) def_intrinsic_model_count={}",
+                        hdr.intrinsic_model_count
+                    ),
+                    None => format!("cur=refused ({err}) def=unparsed ({} bytes)", def.len()),
+                },
+                (Err(err), Err(_)) => format!("cur=refused ({err})"),
+            },
+            MSXU_EXPOSURE | MSXU_IR_TORCH => {
+                let min_res = match unresponsive {
+                    Some(err) => Err(err),
+                    None => {
+                        let res = io.get_min(unit, selector, n);
+                        if let Err(err @ XuError::Unresponsive(_)) = res {
+                            unresponsive = Some(err);
+                        }
+                        res
+                    }
+                };
+                let max_res = match unresponsive {
+                    Some(err) => Err(err),
+                    None => {
+                        let res = io.get_max(unit, selector, n);
+                        if let Err(err @ XuError::Unresponsive(_)) = res {
+                            unresponsive = Some(err);
+                        }
+                        res
+                    }
+                };
+                let primary = cur_res.as_ref().or(def_res.as_ref());
+                match primary {
+                    Ok(bytes) => {
+                        if let Some(hdr) = parse_extended_prop_header(bytes) {
+                            format_extended_prop_summary(&hdr)
+                        } else if selector == MSXU_IR_TORCH {
+                            format_ir_torch_wire_summary(
+                                bytes,
+                                def_res.as_deref().ok(),
+                                min_res.as_deref().ok(),
+                                max_res.as_deref().ok(),
+                            )
+                            .unwrap_or_else(|| format!("unparsed ({} bytes)", bytes.len()))
+                        } else {
+                            format_exposure_wire_summary(
+                                bytes,
+                                def_res.as_deref().ok(),
+                                min_res.as_deref().ok(),
+                                max_res.as_deref().ok(),
+                            )
+                            .unwrap_or_else(|| format!("unparsed ({} bytes)", bytes.len()))
+                        }
+                    }
+                    Err(err) => format!("cur=refused ({err})"),
+                }
+            }
+            _ => String::new(),
+        };
+
         out.push_str(&format!(
-            "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}{extra}\n"
+            "  {name} (sel {selector:02x}): info={info} len={len} {summary}\n"
         ));
     }
 }
@@ -14058,6 +14427,10 @@ mod tests {
                 }
                 Ok(vec![0, 0, 0, 0])
             }
+            fn get_min(&mut self, _unit: u8, selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MIN"));
+                Ok(vec![0, 0, 0, 0])
+            }
             fn get_max(&mut self, _unit: u8, selector: u8, _len: usize) -> XuResult<Vec<u8>> {
                 self.calls.push((selector, "GET_MAX"));
                 Ok(vec![0, 0, 0, 0])
@@ -14120,6 +14493,388 @@ mod tests {
                 (0x09, "GET_MAX"),
             ],
             "Unsupported must continue reporting remaining queries and selectors"
+        );
+    }
+
+    #[test]
+    fn info_allows_get_and_extended_prop_and_geometry_decoders_enforce_bounds() {
+        assert!(info_allows_get(0x01));
+        assert!(info_allows_get(0x03));
+        assert!(info_allows_get(0x13));
+        assert!(!info_allows_get(0x00));
+        assert!(!info_allows_get(0x02));
+        assert!(!info_allows_get(0xfe));
+        assert_eq!(MAX_MSXU_REPORT_BYTES, 256);
+
+        // Truncated header (< 32 bytes) or version == 0 or size out of bounds rejected.
+        assert_eq!(parse_extended_prop_header(&[0u8; 24]), None);
+        assert_eq!(parse_extended_prop_header(&[0u8; 31]), None);
+        let mut hdr = vec![0u8; 32];
+        // Version = 0 rejected.
+        hdr[8..12].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(parse_extended_prop_header(&hdr), None);
+        // Declared size larger than buffer rejected.
+        hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(parse_extended_prop_header(&hdr), None);
+        // Declared size smaller than header (32) rejected.
+        hdr[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(parse_extended_prop_header(&hdr), None);
+
+        // Valid 32-byte header only.
+        hdr[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&32u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        hdr[16..24].copy_from_slice(&0x07u64.to_le_bytes());
+        hdr[24..32].copy_from_slice(&0x04u64.to_le_bytes());
+        assert_eq!(
+            parse_extended_prop_header(&hdr),
+            Some(ExtendedPropHeaderSummary {
+                version: 1,
+                pin_id: 0xffff_ffff,
+                size: 32,
+                result: 0,
+                capability: 0x07,
+                flags: 0x04,
+                value: None,
+                video_proc: None,
+            })
+        );
+
+        // Valid 40-byte header + Value.
+        let mut hdr_val = vec![0u8; 40];
+        hdr_val[0..4].copy_from_slice(&1u32.to_le_bytes());
+        hdr_val[8..12].copy_from_slice(&40u32.to_le_bytes());
+        hdr_val[16..24].copy_from_slice(&0x05u64.to_le_bytes());
+        hdr_val[24..32].copy_from_slice(&0x01u64.to_le_bytes());
+        hdr_val[32..40].copy_from_slice(&120u64.to_le_bytes());
+        let parsed = parse_extended_prop_header(&hdr_val).expect("40-byte payload");
+        assert_eq!(parsed.value, Some(120));
+        assert_eq!(parsed.video_proc, None);
+
+        // Valid 64-byte header + VideoProcSetting (Mode, Min, Max, Step, Current).
+        let mut hdr_vp = vec![0u8; 64];
+        hdr_vp[0..4].copy_from_slice(&1u32.to_le_bytes());
+        hdr_vp[8..12].copy_from_slice(&64u32.to_le_bytes());
+        hdr_vp[16..24].copy_from_slice(&0x07u64.to_le_bytes());
+        hdr_vp[24..32].copy_from_slice(&0x04u64.to_le_bytes());
+        hdr_vp[32..36].copy_from_slice(&2u32.to_le_bytes());
+        hdr_vp[36..40].copy_from_slice(&10i32.to_le_bytes());
+        hdr_vp[40..44].copy_from_slice(&200i32.to_le_bytes());
+        hdr_vp[44..48].copy_from_slice(&5i32.to_le_bytes());
+        hdr_vp[48..56].copy_from_slice(&120i64.to_le_bytes());
+        let parsed = parse_extended_prop_header(&hdr_vp).expect("64-byte payload");
+        assert_eq!(
+            parsed.video_proc,
+            Some(ExtendedPropVideoProc {
+                mode: 2,
+                min: 10,
+                max: 200,
+                step: 5,
+                current: 120,
+            })
+        );
+        assert_eq!(parsed.value, Some(120));
+
+        // Extrinsics (0x07) and Intrinsics (0x08) headers require >= 4 bytes.
+        assert_eq!(parse_extrinsics_header(&[]), None);
+        assert_eq!(parse_extrinsics_header(&[1, 2, 3]), None);
+        assert_eq!(
+            parse_extrinsics_header(&[2, 0, 0, 0, 0xff]),
+            Some(ExtrinsicsHeaderSummary { transform_count: 2 })
+        );
+        assert_eq!(parse_intrinsics_header(&[]), None);
+        assert_eq!(parse_intrinsics_header(&[1, 2, 3]), None);
+        assert_eq!(
+            parse_intrinsics_header(&[3, 0, 0, 0]),
+            Some(IntrinsicsHeaderSummary {
+                intrinsic_model_count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn microsoft_xu_report_gates_new_selectors_and_skips_unreadable_or_oversized_controls() {
+        use crate::uvc_descriptor::{
+            ExtensionUnit, MSXU_CAMERA_EXTRINSICS, MSXU_CAMERA_INTRINSICS, MSXU_EXPOSURE,
+            MSXU_FACE_AUTHENTICATION, MSXU_IR_TORCH, MSXU_METADATA, MS_CAMERA_CONTROL_XU,
+        };
+
+        // Advertise 0x02 (bit 1), 0x07 (bit 6), 0x08 (bit 7), 0x0A (bit 9);
+        // intentionally omit 0x06 and 0x09 to confirm bmControls gating.
+        let ms = ExtensionUnit {
+            unit_id: 14,
+            guid: MS_CAMERA_CONTROL_XU,
+            num_controls: 4,
+            bm_controls: vec![(1 << 1) | (1 << 6) | (1 << 7), 1 << 1],
+        };
+        assert!(ms.advertises(MSXU_EXPOSURE));
+        assert!(!ms.advertises(MSXU_FACE_AUTHENTICATION));
+        assert!(ms.advertises(MSXU_CAMERA_EXTRINSICS));
+        assert!(ms.advertises(MSXU_CAMERA_INTRINSICS));
+        assert!(!ms.advertises(MSXU_METADATA));
+        assert!(ms.advertises(MSXU_IR_TORCH));
+
+        struct FullMockIo {
+            calls: Vec<(u8, &'static str)>,
+            info_override: std::collections::HashMap<u8, u8>,
+            len_override: std::collections::HashMap<u8, usize>,
+        }
+        impl XuReportIo for FullMockIo {
+            fn get_info(&mut self, _unit: u8, selector: u8) -> XuResult<u8> {
+                self.calls.push((selector, "GET_INFO"));
+                Ok(*self.info_override.get(&selector).unwrap_or(&0x03))
+            }
+            fn get_len(&mut self, _unit: u8, selector: u8) -> XuResult<usize> {
+                self.calls.push((selector, "GET_LEN"));
+                if let Some(&n) = self.len_override.get(&selector) {
+                    return Ok(n);
+                }
+                Ok(match selector {
+                    MSXU_EXPOSURE => 40,
+                    MSXU_CAMERA_EXTRINSICS | MSXU_CAMERA_INTRINSICS => 16,
+                    MSXU_IR_TORCH => 64,
+                    _ => 4,
+                })
+            }
+            fn get_def(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_DEF"));
+                let mut buf = vec![0u8; len];
+                match selector {
+                    MSXU_EXPOSURE if len >= 40 => {
+                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        buf[8..12].copy_from_slice(&40u32.to_le_bytes());
+                        buf[16..24].copy_from_slice(&0x03u64.to_le_bytes());
+                        buf[24..32].copy_from_slice(&0x01u64.to_le_bytes());
+                        buf[32..40].copy_from_slice(&0u64.to_le_bytes());
+                    }
+                    MSXU_CAMERA_EXTRINSICS if len >= 4 => {
+                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    MSXU_CAMERA_INTRINSICS if len >= 4 => {
+                        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+                    }
+                    MSXU_IR_TORCH if len >= 64 => {
+                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        buf[8..12].copy_from_slice(&64u32.to_le_bytes());
+                        buf[16..24].copy_from_slice(&0x07u64.to_le_bytes());
+                        buf[24..32].copy_from_slice(&0x04u64.to_le_bytes());
+                        buf[32..36].copy_from_slice(&4u32.to_le_bytes());
+                        buf[36..40].copy_from_slice(&10i32.to_le_bytes());
+                        buf[40..44].copy_from_slice(&250i32.to_le_bytes());
+                        buf[44..48].copy_from_slice(&5i32.to_le_bytes());
+                        buf[48..56].copy_from_slice(&100i64.to_le_bytes());
+                    }
+                    _ => {}
+                }
+                Ok(buf)
+            }
+            fn get_cur(&mut self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                let mut buf = self.get_def(unit, selector, len)?;
+                self.calls.pop();
+                self.calls.push((selector, "GET_CUR"));
+                if selector == MSXU_CAMERA_EXTRINSICS && len >= 4 {
+                    buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+                }
+                Ok(buf)
+            }
+            fn get_min(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MIN"));
+                Ok(vec![0u8; len])
+            }
+            fn get_max(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MAX"));
+                Ok(vec![0u8; len])
+            }
+        }
+
+        // 1. Happy path decodes structured summaries for 0x02, 0x07, 0x08, 0x0A
+        //    without querying unadvertised 0x06 or 0x09.
+        let mut io = FullMockIo {
+            calls: Vec::new(),
+            info_override: std::collections::HashMap::new(),
+            len_override: std::collections::HashMap::new(),
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut io);
+        assert!(
+            io.calls
+                .iter()
+                .all(|&(sel, _)| sel != MSXU_FACE_AUTHENTICATION && sel != MSXU_METADATA),
+            "unadvertised 0x06/0x09 must never be queried: {:?}",
+            io.calls
+        );
+        assert!(out.contains("face-auth (sel 06): not advertised"), "{out}");
+        assert!(out.contains("metadata (sel 09): not advertised"), "{out}");
+        assert!(out.contains("exposure (sel 02):"), "{out}");
+        assert!(out.contains("cap=0x3"), "{out}");
+        assert!(out.contains("extrinsics (sel 07):"), "{out}");
+        assert!(out.contains("transform_count=2"), "{out}");
+        assert!(out.contains("intrinsics (sel 08):"), "{out}");
+        assert!(out.contains("intrinsic_model_count=2"), "{out}");
+        assert!(out.contains("ir-torch (sel 0a):"), "{out}");
+        assert!(out.contains("min=10 max=250 step=5 cur=100"), "{out}");
+
+        // 2. GET bit clear (0x02 = SET-only) skips GET_DEF/GET_CUR/GET_MIN/GET_MAX;
+        //    len == 0 or len > MAX_MSXU_REPORT_BYTES (257) skips value reads too.
+        let mut io = FullMockIo {
+            calls: Vec::new(),
+            info_override: [(MSXU_EXPOSURE, 0x02)].into_iter().collect(),
+            len_override: [
+                (MSXU_CAMERA_EXTRINSICS, 0),
+                (MSXU_CAMERA_INTRINSICS, MAX_MSXU_REPORT_BYTES + 1),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut io);
+        for (sel, label) in [
+            (MSXU_EXPOSURE, "GET bit clear"),
+            (MSXU_CAMERA_EXTRINSICS, "len == 0"),
+            (MSXU_CAMERA_INTRINSICS, "len > 256"),
+        ] {
+            let value_calls: Vec<_> = io
+                .calls
+                .iter()
+                .filter(|&&(s, op)| s == sel && op != "GET_INFO" && op != "GET_LEN")
+                .collect();
+            assert!(
+                value_calls.is_empty(),
+                "{label} must skip all value queries, got {value_calls:?}"
+            );
+        }
+        assert!(out.contains("skipped (GET unsupported)"), "{out}");
+        assert!(out.contains("skipped (len out of bounds)"), "{out}");
+
+        // 3. Native UVC 1.5 wire payloads (16-byte exposure, 8-byte ir-torch)
+        //    decode into share-safe summaries with zero raw byte dumps.
+        struct WireMockIo {
+            calls: Vec<(u8, &'static str)>,
+            fail_min_unresponsive: bool,
+        }
+        impl XuReportIo for WireMockIo {
+            fn get_info(&mut self, _unit: u8, selector: u8) -> XuResult<u8> {
+                self.calls.push((selector, "GET_INFO"));
+                Ok(0x03)
+            }
+            fn get_len(&mut self, _unit: u8, selector: u8) -> XuResult<usize> {
+                self.calls.push((selector, "GET_LEN"));
+                Ok(match selector {
+                    MSXU_EXPOSURE => 16,
+                    MSXU_IR_TORCH => 8,
+                    _ => 4,
+                })
+            }
+            fn get_def(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_DEF"));
+                let mut buf = vec![0u8; len];
+                if selector == MSXU_EXPOSURE && len == 16 {
+                    buf[0..8].copy_from_slice(&0x01u64.to_le_bytes());
+                } else if selector == MSXU_IR_TORCH && len == 8 {
+                    buf[0..4].copy_from_slice(&4u32.to_le_bytes());
+                    buf[4..8].copy_from_slice(&120u32.to_le_bytes());
+                }
+                Ok(buf)
+            }
+            fn get_cur(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_CUR"));
+                let mut buf = vec![0u8; len];
+                if selector == MSXU_EXPOSURE && len == 16 {
+                    buf[0..8].copy_from_slice(&0x02u64.to_le_bytes());
+                    buf[8..16].copy_from_slice(&500u64.to_le_bytes());
+                } else if selector == MSXU_IR_TORCH && len == 8 {
+                    buf[0..4].copy_from_slice(&4u32.to_le_bytes());
+                    buf[4..8].copy_from_slice(&150u32.to_le_bytes());
+                }
+                Ok(buf)
+            }
+            fn get_min(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MIN"));
+                if self.fail_min_unresponsive && selector == MSXU_EXPOSURE {
+                    return Err(XuError::Unresponsive(libc::ETIMEDOUT));
+                }
+                let mut buf = vec![0u8; len];
+                if selector == MSXU_EXPOSURE && len == 16 {
+                    buf[8..16].copy_from_slice(&10u64.to_le_bytes());
+                } else if selector == MSXU_IR_TORCH && len == 8 {
+                    buf[4..8].copy_from_slice(&20u32.to_le_bytes());
+                }
+                Ok(buf)
+            }
+            fn get_max(&mut self, _unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+                self.calls.push((selector, "GET_MAX"));
+                let mut buf = vec![0u8; len];
+                if selector == MSXU_EXPOSURE && len == 16 {
+                    buf[0..8].copy_from_slice(&0x07u64.to_le_bytes());
+                    buf[8..16].copy_from_slice(&1000u64.to_le_bytes());
+                } else if selector == MSXU_IR_TORCH && len == 8 {
+                    buf[0..4].copy_from_slice(&7u32.to_le_bytes());
+                    buf[4..8].copy_from_slice(&250u32.to_le_bytes());
+                }
+                Ok(buf)
+            }
+        }
+
+        let mut wire_io = WireMockIo {
+            calls: Vec::new(),
+            fail_min_unresponsive: false,
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut wire_io);
+        assert!(
+            out.contains(
+                "wire_flags=0x2 value=500 def_flags=0x1 def_value=0 min=10 max_flags=0x7 max=1000"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "wire_mode=0x4 value=150 def_mode=0x4 def_value=120 min=20 max_modes=0x7 max=250"
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains('['),
+            "structured summaries must not dump raw byte arrays: {out}"
+        );
+
+        // 4. Unresponsive on 0x02 GET_MIN halts before GET_MAX and skips 0x07/0x08/0x0A.
+        let mut stop_io = WireMockIo {
+            calls: Vec::new(),
+            fail_min_unresponsive: true,
+        };
+        let mut out = String::new();
+        append_microsoft_xu_selector_report(&mut out, &ms, &mut stop_io);
+        assert_eq!(
+            stop_io.calls,
+            vec![
+                (MSXU_EXPOSURE, "GET_INFO"),
+                (MSXU_EXPOSURE, "GET_LEN"),
+                (MSXU_EXPOSURE, "GET_DEF"),
+                (MSXU_EXPOSURE, "GET_CUR"),
+                (MSXU_EXPOSURE, "GET_MIN"),
+            ],
+            "Unresponsive on GET_MIN must stop immediately"
+        );
+        assert!(out.contains("extrinsics (sel 07): skipped"), "{out}");
+        assert!(out.contains("intrinsics (sel 08): skipped"), "{out}");
+        assert!(out.contains("ir-torch (sel 0a): skipped"), "{out}");
+    }
+
+    #[test]
+    fn microsoft_xu_report_performs_zero_set_cur_writes() {
+        let src = include_str!("ir_emitter.rs");
+        let start = src
+            .find("pub fn microsoft_xu_report(")
+            .expect("microsoft_xu_report");
+        let end = src
+            .find("fn enable_guarded(")
+            .expect("enable_guarded after microsoft_xu_report");
+        let region = &src[start..end];
+        assert!(
+            !region.contains("UVC_SET_CUR") && !region.contains("set_cur("),
+            "microsoft_xu_report region must remain strictly read-only (#159)"
         );
     }
 }

@@ -960,6 +960,248 @@ fn rgb_exposure_auto_priority_write_checks_lease_and_rolls_back_on_unconfirmed_w
     drop(guard);
 }
 
+fn zoom_capability(minimum: i64, maximum: i64) -> v4l::v4l_sys::v4l2_query_ext_ctrl {
+    use v4l::v4l_sys as raw;
+
+    // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+    let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+    query.id = crate::V4L2_CID_ZOOM_ABSOLUTE;
+    query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+    query.minimum = minimum;
+    query.maximum = maximum;
+    query.step = 1;
+    query
+}
+
+#[test]
+fn rgb_zoom_reset_checks_lease_undoes_clamp_and_gates_restore_on_quiescence_and_fd() {
+    use std::os::unix::fs::symlink;
+
+    let (guard, expected) = fixture();
+    let operation = acquire(&expected);
+
+    // Lease invalidated during capability query must never enter the setter.
+    let armed = crate::apply_zoom_reset_with(
+        operation.lease(),
+        RGB,
+        -1,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(200),
+            })
+        },
+        || {
+            guard.endpoint_invalidation_observer(IR)();
+            Ok(zoom_capability(100, 500))
+        },
+        |_| panic!("invalidated lease must not write zoom"),
+    );
+    assert!(armed.is_none());
+    drop(operation);
+    drop(guard);
+
+    // Real fd backed by matching fixture sysfs identity for restore fd checks.
+    let _roots = crate::hostfs::test::fixture_with(|_, sys| {
+        let hub = sys.join("devices/pci0000:00/0000:00:14.0/usb2");
+        let usb = hub.join("2-1");
+        let iface = usb.join("2-1:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        symlink(&iface, sys.join("dev/char/1:3")).unwrap();
+        std::fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "0001\n").unwrap();
+        std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
+        std::fs::write(
+            usb.join("descriptors"),
+            [
+                18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 1, 0, 0, 1, 0, 0, 0, 1, 9, 2, 18, 0, 1, 1, 0,
+                0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0,
+            ],
+        )
+        .unwrap();
+    });
+    let camera = |port, path: &str, format| Camera {
+        topology: format!("/devices/pci0000:00/0000:00:14.0/usb2/2-{port}"),
+        identity: format!("1234:000{port}"),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: irlume_common::split_key::SplitDomain::Usb2,
+        ports: vec![port],
+        endpoints: vec![Endpoint {
+            path: path.into(),
+            formats: vec![format],
+        }],
+    };
+    let guard =
+        Guard::install(&[camera(1, "/dev/null", *b"YUYV"), camera(2, IR, *b"GREY")]).unwrap();
+    let (snapshot, sides) = camera_inventory_publication();
+    let side = |role| {
+        let e = sides.iter().find(|e| e.role == role).unwrap();
+        SplitSideExpectation {
+            instance_id: e.instance_id.clone(),
+            generation: e.generation,
+            endpoint: e.endpoint.clone(),
+            identity: e.identity.clone(),
+            controller: e.controller.clone(),
+            domain: e.domain.clone(),
+            ports: e.ports.clone(),
+        }
+    };
+    let expected = SplitLeaseRequest {
+        supervisor_id: snapshot.supervisor_id.unwrap(),
+        revision: snapshot.revision,
+        rgb: side(Role::Rgb),
+        ir: side(Role::Ir),
+    };
+    let operation = acquire(&expected);
+    let dev = v4l::Device::with_path("/dev/null").unwrap();
+
+    // Already at minimum: no-op, zero writes.
+    let noop = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(100),
+            })
+        },
+        || Ok(zoom_capability(100, 500)),
+        |_| panic!("already-at-min zoom must not write"),
+    );
+    assert_eq!(noop, None);
+
+    // Happy path: 200 -> 100 confirmed, returns (target=100, displaced=200).
+    let current = Cell::new(200_i64);
+    let writes = std::cell::RefCell::new(Vec::new());
+    let armed = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(zoom_capability(100, 500)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    );
+    assert_eq!(armed, Some((100, 200)));
+    assert_eq!(*writes.borrow(), vec![100]);
+
+    // Active (non-quiescent) producer must withhold restore.
+    let producer = crate::capture_shutdown::Producer::for_test();
+    producer.begin().unwrap();
+    writes.borrow_mut().clear();
+    let restored = crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 200),
+        || panic!("non-quiescent producer must withhold before reading"),
+        |_| panic!("non-quiescent producer must withhold before writing"),
+    );
+    assert!(!restored);
+
+    // Once quiescent, concurrent writer moving zoom to 350 prevents restore.
+    producer.stopped();
+    current.set(350);
+    let restored = crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 200),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |_| panic!("concurrent writer value must not be overwritten"),
+    );
+    assert!(!restored);
+
+    // When read-back still equals target 100, quiescent restore puts back 200.
+    current.set(100);
+    writes.borrow_mut().clear();
+    let restored = crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 200),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    );
+    assert!(restored);
+    assert_eq!(*writes.borrow(), vec![200]);
+    assert_eq!(current.get(), 200);
+
+    // Driver clamps 100 to 120 -> immediate undo to 200 and returns None.
+    current.set(200);
+    writes.borrow_mut().clear();
+    let clamped = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(zoom_capability(100, 500)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(if value == 100 { 120 } else { value });
+            Ok(())
+        },
+    );
+    assert_eq!(clamped, None);
+    assert_eq!(*writes.borrow(), vec![100, 200]);
+    assert_eq!(current.get(), 200);
+
+    // Lost own incarnation invalidates restore fd check and withholds restore.
+    current.set(100);
+    guard.endpoint_invalidation_observer("/dev/null")();
+    let restored = crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 200),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |_| panic!("lost incarnation must not restore"),
+    );
+    assert!(!restored);
+    drop(guard);
+}
+
 /// `count` RGB frames then `count` IR frames, each role ordered and disjoint,
 /// every IR frame after the last RGB frame (ADR-0032, amendment 2026-10-13,
 /// section 8).

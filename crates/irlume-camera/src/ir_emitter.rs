@@ -3071,7 +3071,7 @@ fn enable_metadata_opt_in_with_io(
     id: &crate::uvc_descriptor::CameraIdentity,
     proc_root: &std::path::Path,
 ) -> Option<MetadataOptInGuard> {
-    const UVC_INFO_GET_SET: u8 = 0x03;
+    const UVC_INFO_GET_SUPPORTED: u8 = 1 << 0;
     const METADATA_CTRL_LEN: usize = 4;
     let selector = crate::uvc_descriptor::MSXU_METADATA;
 
@@ -3102,7 +3102,7 @@ fn enable_metadata_opt_in_with_io(
             return None;
         }
     };
-    if info & UVC_INFO_GET_SET != UVC_INFO_GET_SET {
+    if info & UVC_INFO_GET_SUPPORTED == 0 || !info_allows_set(info) {
         return None;
     }
     let len = match io.get_len(unit, selector) {
@@ -13062,13 +13062,16 @@ mod tests {
             serial: None,
             usb_devpath: "/devices/synthetic-msxu09".into(),
         };
-        let record_path = dir.join("ir-emitter-stream").join(format!(
-            "{}.json",
-            crate::stream_record::filing_key_for_selector(
-                &id,
-                crate::uvc_descriptor::MSXU_METADATA
-            )
-        ));
+        let record_path = dir
+            .join("ir-emitter-stream")
+            .join("selectors")
+            .join(format!(
+                "{}.json",
+                crate::stream_record::filing_key_for_selector(
+                    &id,
+                    crate::uvc_descriptor::MSXU_METADATA
+                )
+            ));
 
         struct MockState {
             info: u8,
@@ -13188,8 +13191,17 @@ mod tests {
             assert!(state.lock().unwrap().writes.is_empty());
         }
 
-        // (b2) Read-only GET_INFO (0x01), GET_LEN != 4, or GET_MAX == 0 perform zero writes.
-        for (info, len, max) in [(0x01u8, 4usize, 4096u32), (0x03, 8, 4096), (0x03, 4, 0)] {
+        // (b2) Read-only GET_INFO (0x01), SET-only (0x02), D2 disabled by
+        // automatic mode (0x07), D5 disabled by commit state (0x23),
+        // GET_LEN != 4, or GET_MAX == 0 all perform zero writes.
+        for (info, len, max) in [
+            (0x01u8, 4usize, 4096u32),
+            (0x02, 4, 4096),
+            (0x03 | (1 << 2), 4, 4096),
+            (0x03 | (1 << 5), 4, 4096),
+            (0x03, 8, 4096),
+            (0x03, 4, 0),
+        ] {
             let state = make_state(0, max);
             {
                 let mut s = state.lock().unwrap();

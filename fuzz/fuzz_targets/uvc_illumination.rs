@@ -12,7 +12,10 @@
 //! against authentication. The parser must answer or return None on every
 //! byte string, and burst selection must stay inside the burst and never let
 //! a camera-flagged-dark frame beat a flagged-lit one while a lit one exists.
-use irlume_camera::ir_metadata::{brightest_lit, parse_illumination, Illumination};
+use irlume_camera::ir_metadata::{
+    brightest_lit, parse_frame_metadata, parse_illumination, FrameCaptureStats, Illumination,
+    ParsedFrameMetadata,
+};
 use irlume_camera::uvc_descriptor::{
     active_descriptor_view, extension_units_for_interface, ir_format_guids_for_function,
     video_control_function, CameraIdentity, MS_CAMERA_CONTROL_XU,
@@ -46,7 +49,12 @@ fn usb_configuration(value: u8, unit: u8, total: [u8; 2]) -> Vec<u8> {
 fuzz_target!(|data: &[u8]| {
     // Parsing is deterministic: identical bytes must classify identically,
     // whatever the ring state around them.
-    assert_eq!(parse_illumination(data), parse_illumination(data));
+    let parsed = parse_frame_metadata(data);
+    assert_eq!(parsed, parse_frame_metadata(data));
+    assert_eq!(
+        parse_illumination(data),
+        parsed.and_then(|meta| meta.illumination)
+    );
 
     if data.is_empty() {
         return;
@@ -60,7 +68,10 @@ fuzz_target!(|data: &[u8]| {
     // unit parsing and must never disagree with it about units: whenever it
     // answers at all, its units are exactly the emitter parser's. It is also
     // deterministic, like every parser here.
-    for view in [Some(data), arbitrary_view.as_deref()].into_iter().flatten() {
+    for view in [Some(data), arbitrary_view.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         for interface in [data[0], 0, 1, 2] {
             let function = video_control_function(view, interface);
             assert_eq!(function, video_control_function(view, interface));
@@ -136,6 +147,10 @@ fuzz_target!(|data: &[u8]| {
     // Limit transport expansion when the fuzzer chooses one-byte fragments.
     let items = &data[..data.len().min(4096)];
     assert_eq!(
+        parse_frame_metadata(&frame_bytes(items, 243, 0x8c)),
+        parse_frame_metadata(&frame_bytes(items, chunk, flags)),
+    );
+    assert_eq!(
         parse_illumination(&frame_bytes(items, 243, 0x8c)),
         parse_illumination(&frame_bytes(items, chunk, flags)),
     );
@@ -160,6 +175,32 @@ fuzz_target!(|data: &[u8]| {
         expected
     );
 
+    // CaptureStats (id = 3, 80 B) combined with FrameIllumination must also
+    // decode identically across arbitrary USB payload boundaries.
+    let exposure = u64::from(data[0]) + 1;
+    let iso = u32::from(data[data.len() - 1]) + 1;
+    let mut stats_item = vec![0u8; 80];
+    stats_item[0..4].copy_from_slice(&3u32.to_le_bytes());
+    stats_item[4..8].copy_from_slice(&80u32.to_le_bytes());
+    stats_item[8..12].copy_from_slice(&0x0000_0405u32.to_le_bytes());
+    stats_item[16..24].copy_from_slice(&exposure.to_le_bytes());
+    stats_item[36..40].copy_from_slice(&iso.to_le_bytes());
+    stats_item[72..80].copy_from_slice(&((30u64 << 32) | 1u64).to_le_bytes());
+    let mut with_stats = stats_item;
+    with_stats.extend_from_slice(&valid);
+    assert_eq!(
+        parse_frame_metadata(&frame_bytes(&with_stats, chunk, flags)),
+        Some(ParsedFrameMetadata {
+            illumination: expected,
+            capture_stats: Some(FrameCaptureStats {
+                exposure_time_100ns: Some(exposure),
+                iso_speed: Some(iso),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+        })
+    );
+
     // A complete record does not authorize crossing a retained frame boundary.
     let mut framed = frame_bytes(&valid, chunk, flags);
     let mut at = 0;
@@ -173,7 +214,11 @@ fuzz_target!(|data: &[u8]| {
     let mut empty = vec![0; 10];
     empty.extend_from_slice(&[2, 0x80 | (flags & 1)]);
     framed.extend_from_slice(&empty);
-    assert_eq!(parse_illumination(&framed), None, "no header after observed EOF");
+    assert_eq!(
+        parse_illumination(&framed),
+        None,
+        "no header after observed EOF"
+    );
     let mut crossed = frame_bytes(&valid, chunk, flags);
     empty[11] ^= 1;
     crossed.extend_from_slice(&empty);

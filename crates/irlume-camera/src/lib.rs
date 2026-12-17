@@ -10731,9 +10731,10 @@ fn illumination_provenance(
 ///
 /// Refuses to short-circuit when strobe inversion is already established or
 /// when an early partial burst (such as 3 frames `[Lit(dim), Dark(bright),
-/// Lit(dim)]`) has a `Dark`-flagged frame at least [`ir_metadata::INVERSION_MIN_DELTA`]
-/// brighter than the brightest `Lit`-flagged frame, ensuring enough samples
-/// accumulate to confirm or refute inversion after the burst.
+/// Lit(dim)]` or `[Lit(dim), None(bright), Lit(dim)]`) has a non-`Lit` frame at
+/// least [`ir_metadata::INVERSION_MIN_DELTA`] brighter than the brightest
+/// `Lit`-flagged frame, ensuring enough samples accumulate to confirm or refute
+/// inversion after the burst.
 fn burst_plateau_guard(
     means: &[f64],
     flags: &[Option<ir_metadata::Illumination>],
@@ -10748,15 +10749,15 @@ fn burst_plateau_guard(
         .filter(|(m, f)| m.is_finite() && matches!(f, Some(ir_metadata::Illumination::Lit)))
         .map(|(&m, _)| m)
         .fold(f64::NEG_INFINITY, f64::max);
-    let dark_max = means
+    let non_lit_max = means
         .iter()
         .zip(flags)
-        .filter(|(m, f)| m.is_finite() && matches!(f, Some(ir_metadata::Illumination::Dark)))
+        .filter(|(m, f)| m.is_finite() && !matches!(f, Some(ir_metadata::Illumination::Lit)))
         .map(|(&m, _)| m)
         .fold(f64::NEG_INFINITY, f64::max);
     if lit_max.is_finite()
-        && dark_max.is_finite()
-        && dark_max - lit_max >= ir_metadata::INVERSION_MIN_DELTA
+        && non_lit_max.is_finite()
+        && non_lit_max - lit_max >= ir_metadata::INVERSION_MIN_DELTA
     {
         return false;
     }
@@ -16207,6 +16208,14 @@ mod tests {
         assert!(!burst_plateau_guard(
             &[20.0, 80.0, 20.0],
             &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Partial 3-frame burst where the bright middle frame dropped its
+        // illumination flag (`None`) must also not early-exit before 2 Dark
+        // frames can accumulate.
+        assert!(!burst_plateau_guard(
+            &[20.0, 85.0, 20.0],
+            &[Some(Lit), None, Some(Lit)],
             Some(&[0.0, 0.0, 0.0]),
         ));
     }

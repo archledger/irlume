@@ -727,6 +727,7 @@ impl Engine {
                                 held_sessions: false,
                                 ir_ms: None,
                                 rgb_pad_score,
+                                ir_to_rgb_registration: enr.ir_to_rgb_registration.clone(),
                                 diagnostics,
                             },
                         )
@@ -841,6 +842,7 @@ impl Engine {
                                 held_sessions: false,
                                 ir_ms: None,
                                 rgb_pad_score: None,
+                                ir_to_rgb_registration: enr.ir_to_rgb_registration.clone(),
                                 diagnostics,
                             },
                         )

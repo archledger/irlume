@@ -679,6 +679,7 @@ fn check_ordinary_group_publication_cancellation(use_stop: bool) {
                 pair: &pair,
                 group_id: "cam-046d-desk",
                 profile: &desk_profile_payload(),
+                ir_to_rgb_registration: None,
                 start_enr: &enrollment,
                 start_primary_sha256: &irlume_common::sha256_hex(&before),
                 authorization: &authorization,
@@ -779,6 +780,68 @@ fn publish_camera_group_publishes_under_the_exact_authorized_scope() {
     // publication would refuse at its boundary on the generation bump
     // (proven by the removal test below); this test pins nothing.
     drop(s);
+}
+
+#[test]
+fn publish_camera_group_persists_ir_to_rgb_registration_strictly_on_secondary_group() {
+    let _g = env_guard();
+    let _s = shared();
+    let sandbox = Sandbox::new("publish-add-reg");
+    let primary_reg = irlume_core::calib::IrToRgbRegistration {
+        matrix: [1.0, 0.0, 0.05, 0.0, 1.0, -0.02],
+        point_pairs: 15,
+        rms_error: 0.01,
+    };
+    let desk_reg = irlume_core::calib::IrToRgbRegistration {
+        matrix: [0.96, 0.02, -0.04, -0.02, 0.96, 0.03],
+        point_pairs: 20,
+        rms_error: 0.015,
+    };
+    let (mut enr, _) = pad_matching_fixture(0.2, false);
+    enr.camera_binding = Some(CameraBinding::Ordinary {
+        rgb: laptop_pair().0,
+        ir: laptop_pair().1,
+    });
+    enr.ir_to_rgb_registration = Some(primary_reg.clone());
+    let bytes = sandbox.write_primary("pad-contract", &enr);
+    let primary_digest = irlume_common::sha256_hex(&bytes);
+    let authz = mint("pad-contract", add_desk_operation());
+    let pair = GroupPair::Ordinary {
+        rgb: Some("046d:desk".into()),
+        ir: Some("046d:desk".into()),
+    };
+
+    let published = publish_camera_group_with(
+        CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+            user: "pad-contract",
+            pair: &pair,
+            group_id: "cam-046d-desk",
+            profile: &desk_profile_payload(),
+            ir_to_rgb_registration: Some(desk_reg.clone()),
+            start_enr: &enr,
+            start_primary_sha256: &primary_digest,
+            authorization: &authz,
+            now_unix: 1_000_300,
+        },
+        |prepared| prepared.publish(),
+        || 1_000_300,
+    )
+    .expect("publishes secondary group with registration");
+    assert_eq!(published, "cam-046d-desk");
+
+    let store = irlume_core::multi_camera::load_secondary(&secondary_store_path("pad-contract"))
+        .expect("load")
+        .expect("present");
+    let group = store
+        .group_for_pair(Some("046d:desk"), Some("046d:desk"))
+        .expect("group");
+    assert_eq!(group.ir_to_rgb_registration, Some(desk_reg));
+
+    let primary_after = irlume_core::storage::load("pad-contract")
+        .expect("load primary")
+        .expect("primary present");
+    assert_eq!(primary_after.ir_to_rgb_registration, Some(primary_reg));
 }
 
 #[test]
@@ -935,6 +998,7 @@ fn guarded_group_publication_refuses_exact_primary_bytes_or_authorization_drift_
                 pair: &pair,
                 group_id: "cam-046d-desk",
                 profile: &payload,
+                ir_to_rgb_registration: None,
                 start_enr: &enr,
                 start_primary_sha256: &irlume_common::sha256_hex(&before),
                 authorization: &authorization,
@@ -1006,6 +1070,7 @@ fn guarded_group_publication_preserves_a_concurrent_secondary_write_after_prepar
             pair: &pair,
             group_id: "cam-046d-desk",
             profile: &desk_profile_payload(),
+            ir_to_rgb_registration: None,
             start_enr: &enr,
             start_primary_sha256: &irlume_common::sha256_hex(&primary),
             authorization: &authorization,
@@ -1071,6 +1136,7 @@ fn guarded_group_publication_holds_account_lock_through_consuming_callback() {
             pair: &pair,
             group_id: "cam-046d-desk",
             profile: &desk_profile_payload(),
+            ir_to_rgb_registration: None,
             start_enr: &enr,
             start_primary_sha256: &irlume_common::sha256_hex(&primary),
             authorization: &authorization,
@@ -1114,6 +1180,7 @@ fn guarded_group_publication_refuses_account_drift_after_preparation() {
             pair: &pair,
             group_id: "cam-046d-desk",
             profile: &desk_profile_payload(),
+            ir_to_rgb_registration: None,
             start_enr: &enr,
             start_primary_sha256: &irlume_common::sha256_hex(&primary),
             authorization: &authorization,

@@ -591,10 +591,11 @@ pub struct IrCaptureStats {
     pub saturation_frame: Option<Vec<u8>>,
     /// The adjacent metadata-flagged emitter-off (`Dark`) frame paired with a
     /// metadata-flagged `Lit` gate frame, when both were explicitly classified
-    /// by the camera, share the same decoded length, and debug tracing
-    /// (`irlume_common::dbglog::on()`) is enabled. Retained for diagnostic
-    /// active-strobe differential telemetry (`lit - dark` spatial contrast
-    /// against emissive NIR displays); `None` when debug tracing is off or D1
+    /// by the camera, share the same decoded length, and either debug tracing
+    /// (`irlume_common::dbglog::on()`) or opt-in ambient subtraction
+    /// (`IRLUME_IR_AMBIENT_SUBTRACT=1`) is enabled. Retained for diagnostic
+    /// active-strobe differential telemetry and opt-in motion-compensated
+    /// ambient subtraction; `None` in default mode when both are off or D1
     /// metadata did not confirm an adjacent dark partner.
     pub ambient_partner_frame: Option<Vec<u8>>,
     /// Per-frame sensor capture statistics (`MetadataId_CaptureStats`, `id = 3`)
@@ -611,6 +612,10 @@ struct PairedSaturationEvidence {
     lit_saturated_frac: Option<f32>,
     ambient_saturated_frac: Option<f32>,
     persistent_saturated_frac: Option<f32>,
+}
+
+fn should_retain_ambient_partner(dbglog_on: bool, subtract_enabled: bool) -> bool {
+    dbglog_on || subtract_enabled
 }
 
 fn adjacent_dark_partner(
@@ -9289,33 +9294,9 @@ const IR_H: u32 = 400;
 // the old 24-frame (~1.6s) cost. Bump back up if dark-mode genuine scores drop.
 const IR_BURST: usize = 10;
 
-/// Ambient-subtraction gates (used only when `IRLUME_IR_AMBIENT_SUBTRACT=1`).
-///
-/// `STROBE_MIN_GAP`: the lit frame must clear its off-frame neighbor by at
-/// least this much (mean) for a genuine emitter-off exposure to exist to pair
-/// against; a steady emitter has no such neighbor. Set to the sensor-noise
-/// floor (8), NOT a large absolute gap: under strong ambient IR (direct sun)
-/// the sensor saturates and a real strobe compresses to a gap of ~8-10, so the
-/// old value of 20 blocked subtraction in exactly the sunlit bursts that need
-/// it most (dataset `~/irlume-suncal`: bursts 06-08, gap 8-9, raw center/edge
-/// 0.96-0.97, subtracted 1.37-1.46).
-///
-/// `LOW_AMBIENT_SKIP`: if the off-frame mean is below this, there is
-/// essentially no ambient IR to remove (indoors the off-frame is near-black),
-/// so subtracting it would only inject sensor noise; skip and keep the raw
-/// lit frame.
-///
-/// `SUBTRACT_MIN_RESULT`: after subtracting, the result must retain at least
-/// this much mean signal. When lit approx-equals ambient (the emitter added
-/// little over a bright pedestal) the subtracted frame collapses to noise and
-/// the face becomes undetectable (dataset bursts 09/14: subtracted face
-/// vanished). Below this floor we revert to the raw lit frame rather than hand
-/// downstream a blank frame.
-/// Public so offline tools (`irlume suncal`) simulate the same gate instead of
-/// retyping the values.
-pub const STROBE_MIN_GAP: f64 = 8.0;
-pub const LOW_AMBIENT_SKIP: f64 = 5.0;
-pub const SUBTRACT_MIN_RESULT: f64 = 12.0;
+/// Ambient-subtraction gate thresholds, defined in [`ir_probe`] as a single
+/// source of truth and re-exported here for callers such as `irlume suncal`.
+pub use ir_probe::{LOW_AMBIENT_SKIP, STROBE_MIN_GAP, SUBTRACT_MIN_RESULT};
 
 /// Capture one IR frame (GREY 8-bit) from the IR companion node. The active-IR
 /// emitter must be illuminating for a usable image; on integrated Hello modules
@@ -10462,11 +10443,13 @@ impl IrSession<'_> {
                 .unwrap_or(0);
         let paired_saturation =
             paired_saturation_evidence(&frames, &means, &effective_flags, best_i, white_level);
-        let ambient_partner_frame = if irlume_common::dbglog::on() {
-            adjacent_dark_partner(&frames, &means, &effective_flags, best_i)
-        } else {
-            None
-        };
+        let subtract = std::env::var("IRLUME_IR_AMBIENT_SUBTRACT").is_ok_and(|v| v.trim() == "1");
+        let ambient_partner_frame =
+            if should_retain_ambient_partner(irlume_common::dbglog::on(), subtract) {
+                adjacent_dark_partner(&frames, &means, &effective_flags, best_i)
+            } else {
+                None
+            };
         let capture_stats = meta
             .as_deref()
             .and_then(|log| stamps.get(best_i).and_then(|&t| log.capture_stats_at(t)));
@@ -10497,7 +10480,6 @@ impl IrSession<'_> {
         //   2. The IR frame also feeds dark-mode IR matching, so enrollment and
         //      auth must use the SAME setting; toggling it requires a re-enroll.
         // Both are moot while the flag is unset (the shipped default).
-        let subtract = std::env::var("IRLUME_IR_AMBIENT_SUBTRACT").is_ok_and(|v| v.trim() == "1");
         let debug_ir = std::env::var("IRLUME_DEBUG_IR").is_ok();
         // Stays None unless the returned pixels stop being the raw gate frame.
         let mut saturation_frame: Option<Vec<u8>> = None;
@@ -10513,7 +10495,8 @@ impl IrSession<'_> {
                 // Subtract only when there is a real strobe gap (a genuine off-frame,
                 // never a steady emitter) AND enough ambient IR to be worth removing.
                 if lit_mean - amb_mean > STROBE_MIN_GAP && amb_mean >= LOW_AMBIENT_SKIP {
-                    let sub = ir_probe::subtract(&frames[best_i], &frames[ai]);
+                    let (sub, _shift) =
+                        ir_probe::subtract_aligned(&frames[best_i], &frames[ai], w, h);
                     let sub_mean = ir_probe::mean(&sub);
                     // Revert when subtraction collapses the signal: if the emitter
                     // barely cleared a bright pedestal, the result is noise and the
@@ -11279,6 +11262,34 @@ pub mod ir_probe {
     pub use super::StartupRecheckReport;
     use super::{map_io, verify_pinned, Error, Frame, Spectrum};
 
+    /// Ambient-subtraction gates (used only when `IRLUME_IR_AMBIENT_SUBTRACT=1`).
+    ///
+    /// `STROBE_MIN_GAP`: the lit frame must clear its off-frame neighbor by at
+    /// least this much (mean) for a genuine emitter-off exposure to exist to pair
+    /// against; a steady emitter has no such neighbor. Set to the sensor-noise
+    /// floor (8), NOT a large absolute gap: under strong ambient IR (direct sun)
+    /// the sensor saturates and a real strobe compresses to a gap of ~8-10, so the
+    /// old value of 20 blocked subtraction in exactly the sunlit bursts that need
+    /// it most (dataset `~/irlume-suncal`: bursts 06-08, gap 8-9, raw center/edge
+    /// 0.96-0.97, subtracted 1.37-1.46).
+    ///
+    /// `LOW_AMBIENT_SKIP`: if the off-frame mean is below this, there is
+    /// essentially no ambient IR to remove (indoors the off-frame is near-black),
+    /// so subtracting it would only inject sensor noise; skip and keep the raw
+    /// lit frame.
+    ///
+    /// `SUBTRACT_MIN_RESULT`: after subtracting, the result must retain at least
+    /// this much mean signal. When lit approx-equals ambient (the emitter added
+    /// little over a bright pedestal) the subtracted frame collapses to noise and
+    /// the face becomes undetectable (dataset bursts 09/14: subtracted face
+    /// vanished). Below this floor we revert to the raw lit frame rather than hand
+    /// downstream a blank frame.
+    /// Shared across `irlume-camera`, `irlume-auth`, and `irlume suncal` as a
+    /// single source of truth.
+    pub const STROBE_MIN_GAP: f64 = 8.0;
+    pub const LOW_AMBIENT_SKIP: f64 = 5.0;
+    pub const SUBTRACT_MIN_RESULT: f64 = 12.0;
+
     /// Mean brightness of an 8-bit greyscale buffer.
     pub fn mean(data: &[u8]) -> f64 {
         if data.is_empty() {
@@ -11302,6 +11313,108 @@ pub mod ir_probe {
             .zip(ambient)
             .map(|(&l, &a)| l.saturating_sub(a))
             .collect()
+    }
+
+    /// Bounded translation-aligned saturating subtraction `lit - shift(ambient)`.
+    ///
+    /// Searches integer shifts `(dx, dy)` in `-8..=8` on a 4x-strided center 50%
+    /// crop, minimizing mean absolute difference of horizontal and vertical
+    /// intensity gradients (robust against the additive emitter-lit brightness
+    /// offset). Applies the best shift only when gradient error improves on
+    /// `(0, 0)` by at least 10%, clamping border coordinates during subtraction.
+    /// Falls back to `(subtract(lit, ambient), (0, 0))` on invalid dimensions,
+    /// small frames, or negligible improvement.
+    #[must_use]
+    pub fn subtract_aligned(lit: &[u8], ambient: &[u8], w: u32, h: u32) -> (Vec<u8>, (i32, i32)) {
+        const RADIUS: i32 = 8;
+        const STRIDE: usize = 4;
+
+        let Some(w_us) = usize::try_from(w).ok().filter(|&v| v > 0) else {
+            return (subtract(lit, ambient), (0, 0));
+        };
+        let Some(h_us) = usize::try_from(h).ok().filter(|&v| v > 0) else {
+            return (subtract(lit, ambient), (0, 0));
+        };
+        let Some(len) = w_us.checked_mul(h_us) else {
+            return (subtract(lit, ambient), (0, 0));
+        };
+        if lit.len() != len || ambient.len() != len {
+            return (subtract(lit, ambient), (0, 0));
+        }
+
+        let r_us = RADIUS as usize;
+        let x_start = (w_us / 4).max(r_us);
+        let x_end = (w_us * 3 / 4).min(w_us.saturating_sub(r_us + 1));
+        let y_start = (h_us / 4).max(r_us);
+        let y_end = (h_us * 3 / 4).min(h_us.saturating_sub(r_us + 1));
+        if x_start >= x_end || y_start >= y_end {
+            return (subtract(lit, ambient), (0, 0));
+        }
+
+        let grad_mad = |dx: i32, dy: i32| -> u64 {
+            let mut sum = 0u64;
+            let mut y = y_start;
+            while y < y_end {
+                let ay = (y as isize - dy as isize) as usize;
+                let row_l = y * w_us;
+                let row_l_next = (y + 1) * w_us;
+                let row_a = ay * w_us;
+                let row_a_next = (ay + 1) * w_us;
+                let mut x = x_start;
+                while x < x_end {
+                    let ax = (x as isize - dx as isize) as usize;
+                    let l0 = i32::from(lit[row_l + x]);
+                    let lgx = i32::from(lit[row_l + x + 1]) - l0;
+                    let lgy = i32::from(lit[row_l_next + x]) - l0;
+                    let a0 = i32::from(ambient[row_a + ax]);
+                    let agx = i32::from(ambient[row_a + ax + 1]) - a0;
+                    let agy = i32::from(ambient[row_a_next + ax]) - a0;
+                    sum += u64::from((lgx - agx).unsigned_abs());
+                    sum += u64::from((lgy - agy).unsigned_abs());
+                    x += STRIDE;
+                }
+                y += STRIDE;
+            }
+            sum
+        };
+
+        let zero_err = grad_mad(0, 0);
+        let mut best_err = zero_err;
+        let mut best_shift = (0i32, 0i32);
+        for dy in -RADIUS..=RADIUS {
+            for dx in -RADIUS..=RADIUS {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let err = grad_mad(dx, dy);
+                if err < best_err
+                    || (err == best_err
+                        && dx.abs() + dy.abs() < best_shift.0.abs() + best_shift.1.abs())
+                {
+                    best_err = err;
+                    best_shift = (dx, dy);
+                }
+            }
+        }
+
+        if best_shift == (0, 0) || u128::from(best_err) * 10 > u128::from(zero_err) * 9 {
+            return (subtract(lit, ambient), (0, 0));
+        }
+
+        let (dx, dy) = best_shift;
+        let max_x = (w_us - 1) as isize;
+        let max_y = (h_us - 1) as isize;
+        let mut out = vec![0u8; len];
+        for y in 0..h_us {
+            let ay = (y as isize - dy as isize).clamp(0, max_y) as usize;
+            let row_l = y * w_us;
+            let row_a = ay * w_us;
+            for x in 0..w_us {
+                let ax = (x as isize - dx as isize).clamp(0, max_x) as usize;
+                out[row_l + x] = lit[row_l + x].saturating_sub(ambient[row_a + ax]);
+            }
+        }
+        (out, best_shift)
     }
 
     /// Fraction of pixels at or above `white`, the ceiling the negotiated format
@@ -15758,6 +15871,119 @@ mod tests {
             !block.contains("white_level.map"),
             "raw lit preservation must not be gated on white_level"
         );
+    }
+
+    #[test]
+    fn ir_probe_exposes_shared_ambient_subtract_thresholds() {
+        assert_eq!(ir_probe::LOW_AMBIENT_SKIP, 5.0);
+        assert_eq!(ir_probe::STROBE_MIN_GAP, 8.0);
+        assert_eq!(ir_probe::SUBTRACT_MIN_RESULT, 12.0);
+        assert_eq!(LOW_AMBIENT_SKIP, ir_probe::LOW_AMBIENT_SKIP);
+        assert_eq!(STROBE_MIN_GAP, ir_probe::STROBE_MIN_GAP);
+        assert_eq!(SUBTRACT_MIN_RESULT, ir_probe::SUBTRACT_MIN_RESULT);
+    }
+
+    #[test]
+    fn subtract_aligned_recovers_translation_and_improves_over_unaligned() {
+        let (w, h) = (64u32, 64u32);
+        // Smooth multi-frequency textured ambient background with continuous
+        // horizontal and vertical gradients everywhere.
+        let amb_at = |x: i32, y: i32| -> u8 {
+            let xf = x.clamp(0, w as i32 - 1) as f32;
+            let yf = y.clamp(0, h as i32 - 1) as f32;
+            let val = 85.0
+                + (xf * 0.27).sin() * 32.0
+                + (yf * 0.23).cos() * 28.0
+                + ((xf * 0.15) + (yf * 0.19)).sin() * 18.0;
+            val.round().clamp(10.0, 175.0) as u8
+        };
+        let mut ambient = vec![0u8; (w * h) as usize];
+        let mut lit = vec![0u8; (w * h) as usize];
+        let (shift_x, shift_y) = (4i32, -3i32);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let idx = (y as u32 * w + x as u32) as usize;
+                ambient[idx] = amb_at(x, y);
+                let base = amb_at(x - shift_x, y - shift_y);
+                let glow = if (22..42).contains(&x) && (22..42).contains(&y) {
+                    70u8
+                } else {
+                    0u8
+                };
+                lit[idx] = base.saturating_add(glow);
+            }
+        }
+
+        let (aligned, shift) = ir_probe::subtract_aligned(&lit, &ambient, w, h);
+        assert_eq!(shift, (shift_x, shift_y));
+
+        let unaligned = ir_probe::subtract(&lit, &ambient);
+        // Outside the emitter-lit glow region (away from border clamping),
+        // aligned subtraction cancels the shifted ambient pattern completely.
+        let mut aligned_bg_sum = 0u64;
+        let mut unaligned_bg_sum = 0u64;
+        let mut bg_n = 0u64;
+        let mut aligned_glow_sum = 0u64;
+        let mut glow_n = 0u64;
+        for y in 8..(h - 8) {
+            for x in 8..(w - 8) {
+                let idx = (y * w + x) as usize;
+                if (22..42).contains(&x) && (22..42).contains(&y) {
+                    aligned_glow_sum += u64::from(aligned[idx]);
+                    glow_n += 1;
+                } else {
+                    aligned_bg_sum += u64::from(aligned[idx]);
+                    unaligned_bg_sum += u64::from(unaligned[idx]);
+                    bg_n += 1;
+                }
+            }
+        }
+        let aligned_bg = aligned_bg_sum as f64 / bg_n as f64;
+        let unaligned_bg = unaligned_bg_sum as f64 / bg_n as f64;
+        let aligned_glow = aligned_glow_sum as f64 / glow_n as f64;
+        assert!(
+            aligned_bg < 1.0,
+            "aligned background should cancel cleanly, got {aligned_bg}"
+        );
+        assert!(
+            unaligned_bg > 10.0,
+            "unaligned background should leave shift residual, got {unaligned_bg}"
+        );
+        assert!(
+            aligned_glow >= 65.0,
+            "emitter-lit face signal should survive, got {aligned_glow}"
+        );
+
+        // Zero-shift frames keep (0, 0) and match ir_probe::subtract byte-for-byte.
+        let lit_zero: Vec<u8> = ambient.iter().map(|&p| p.saturating_add(40)).collect();
+        let (zero_sub, zero_shift) = ir_probe::subtract_aligned(&lit_zero, &ambient, w, h);
+        assert_eq!(zero_shift, (0, 0));
+        assert_eq!(zero_sub, ir_probe::subtract(&lit_zero, &ambient));
+
+        // Flat / small / mismatched buffers fall back safely without panicking.
+        let flat_amb = vec![40u8; (w * h) as usize];
+        let flat_lit = vec![100u8; (w * h) as usize];
+        let (flat_sub, flat_shift) = ir_probe::subtract_aligned(&flat_lit, &flat_amb, w, h);
+        assert_eq!(flat_shift, (0, 0));
+        assert_eq!(flat_sub, ir_probe::subtract(&flat_lit, &flat_amb));
+
+        let tiny = vec![50u8; 4 * 4];
+        assert_eq!(
+            ir_probe::subtract_aligned(&tiny, &tiny, 4, 4),
+            (vec![0u8; 16], (0, 0))
+        );
+        assert_eq!(
+            ir_probe::subtract_aligned(&tiny[..5], &tiny, 4, 4),
+            (tiny[..5].to_vec(), (0, 0))
+        );
+    }
+
+    #[test]
+    fn ambient_partner_frame_populates_only_for_dbglog_or_ambient_subtract() {
+        assert!(!should_retain_ambient_partner(false, false));
+        assert!(should_retain_ambient_partner(true, false));
+        assert!(should_retain_ambient_partner(false, true));
+        assert!(should_retain_ambient_partner(true, true));
     }
 
     #[test]

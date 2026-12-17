@@ -552,6 +552,7 @@ impl Engine {
                                 mode,
                                 operation,
                                 &mut windows,
+                                enrollment.ir_to_rgb_registration.clone(),
                                 diagnostics,
                                 diagnostics.wants_verification_guidance().then_some(
                                     guidance::GuidanceSlot {
@@ -621,6 +622,7 @@ impl Engine {
         mode: &CaptureModeSelection,
         operation: &irlume_camera::lease::CameraOperationSession,
         windows: &mut PairWindows,
+        ir_to_rgb_registration: Option<irlume_core::calib::IrToRgbRegistration>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
@@ -753,6 +755,7 @@ impl Engine {
                     held_sessions: true,
                     ir_ms: Some(ir_ms),
                     rgb_pad_score: None,
+                    ir_to_rgb_registration,
                     diagnostics,
                 },
                 hint,

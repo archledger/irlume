@@ -7,6 +7,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Persist camera-scoped 6-float IR-to-RGB affine registration (`IrToRgbRegistration`)
+  per camera group under ADR-0024 (`Enrollment` for primary and `SecondaryGroup`
+  through `CameraGroupView::matching_enrollment`), fit it from paired enrollment
+  landmarks with multi-profile overwrite protection, and verify calibrated
+  cross-spectrum bounding-box overlap (`GetAreaOfOverlap`) via
+  `LivenessGate::evaluate_calibrated` while returning `Verdict::Uncertain` on
+  mismatches (ADR-0034).
+- Add translation-aligned `ir_probe::subtract_aligned` and landmark-aligned
+  affine motion-compensated D1 ambient IR subtraction behind the opt-in
+  `IRLUME_IR_AMBIENT_SUBTRACT=1` gate (off by default), sharing single-source
+  `ir_probe::{LOW_AMBIENT_SKIP, STROBE_MIN_GAP, SUBTRACT_MIN_RESULT}` thresholds
+  across `irlume-camera` and `irlume-auth` while keeping `saturation_frame`
+  strictly raw lit.
 - Retain validated post-flush probe frames during paired rate establishment
   (`IR_BURST = 10` raw payloads for IR with bounded 32-entry `IlluminationLog`
   metadata draining; `RGB_BURST = 5` strictly post-AE-warmup payloads for RGB)

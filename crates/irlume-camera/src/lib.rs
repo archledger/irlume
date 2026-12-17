@@ -6263,6 +6263,18 @@ fn illumination_state(
         frames_classified: stats.map(|stats| stats.camera_classified_frames),
         frames_lit: stats.map(|stats| stats.camera_lit_frames),
         ambient_observed: stats.map(|stats| stats.ambient_observed),
+        capture_stats: stats.and_then(|stats| {
+            stats
+                .capture_stats
+                .map(|cs| irlume_common::CameraCaptureStats {
+                    exposure_time_100ns: cs.exposure_time_100ns,
+                    iso_speed: cs.iso_speed,
+                    sensor_framerate_num: cs.sensor_framerate_num,
+                    sensor_framerate_den: cs.sensor_framerate_den,
+                })
+        }),
+        metadata_inverted: stats
+            .and_then(|stats| stats.illumination_metadata_inverted.then_some(true)),
     }
 }
 
@@ -14604,12 +14616,39 @@ mod tests {
         assert_eq!(state.frames_classified, Some(12));
         assert_eq!(state.frames_lit, Some(5));
         assert_eq!(state.ambient_observed, Some(true));
+        assert_eq!(state.capture_stats, None);
+        assert_eq!(state.metadata_inverted, None);
+
+        let inverted_stats = IrCaptureStats {
+            capture_stats: Some(ir_metadata::FrameCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            illumination_metadata_inverted: true,
+            ambient_observed: false,
+            ..stats
+        };
+        let inverted_state = illumination_state(Present, Some(&inverted_stats));
+        assert_eq!(
+            inverted_state.capture_stats,
+            Some(irlume_common::CameraCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            })
+        );
+        assert_eq!(inverted_state.metadata_inverted, Some(true));
 
         let bare = illumination_state(Absent, None);
         assert_eq!(bare.node, irlume_common::CameraIlluminationNode::Absent);
         assert_eq!(bare.frames_classified, None);
         assert_eq!(bare.frames_lit, None);
         assert_eq!(bare.ambient_observed, None);
+        assert_eq!(bare.capture_stats, None);
+        assert_eq!(bare.metadata_inverted, None);
     }
 
     #[test]

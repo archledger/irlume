@@ -584,7 +584,7 @@ no camera is opened. Both carry `known: true`.
 | `rgb.evidence` / `ir.evidence` | Exact requested/accepted/delivered rationals, floor, tolerance, window count/span, sequence gap, cumulative drops, timestamp clock and source, latest timestamp, plus optional additive `fourcc`, `width`, `height`, and `parked_startup_buffers` (omitted when zero or on sequential bursts) |
 | `skew_us` | Same-domain RGB/IR skew in microseconds. `null` means unknown (the two latest timestamps do not share clock and source, or a role is missing) |
 | `capture_strategy` | The strategy the diagnostic used (`"burst"` or `"concurrent"`) |
-| `illumination` | The MS-XU illumination metadata stream state (#568): `node` (`"present"`/`"absent"`), `frames_classified`, `frames_lit`, `ambient_observed`. `null` on an RGB-only pair (no IR node to probe). Reports written before #568 deserialize this as `null` |
+| `illumination` | The MS-XU illumination metadata stream state (#568): `node` (`"present"`/`"absent"`), `frames_classified`, `frames_lit`, `ambient_observed`, plus optional additive `capture_stats` (`exposure_time_100ns`, `iso_speed`, `sensor_framerate_num`, `sensor_framerate_den`, omitted when absent) and `metadata_inverted` (`true` only when firmware illumination flags were detected inverted, omitted otherwise). `null` on an RGB-only pair (no IR node to probe). Reports written before #568 deserialize this as `null` |
 | `comparisons` | Optional additive array of per-format passes (`rgb_format`, `rgb`, `ir`, `skew_us`, `capture_strategy`, `illumination`) in `DECODABLE_RGB` order when `--compare-formats` was requested; omitted on single-run reports. Top-level fields mirror `comparisons[0]` |
 
 The `illumination` section: `node` is whether the IR node's metadata sibling
@@ -592,7 +592,12 @@ accepted the UVCM probe; `frames_classified` is how many burst frames the
 camera's own illumination metadata classified; `frames_lit` the subset it
 flagged lit; `ambient_observed` is true only when the camera flagged both a
 lit and a dark frame, meaning the counts reflect a real emitter-off
-observation rather than absent records.
+observation rather than absent records; `capture_stats` carries optional
+per-frame sensor exposure time (100 ns units), ISO speed, and sensor readout
+rate decoded from UVC 1.5 `MetadataId_CaptureStats` (`id = 3`) on the selected
+IR gate frame; `metadata_inverted` is emitted as `true` when firmware
+illumination flags were detected inverted against measured burst brightness and
+ignored for frame selection and provenance.
 
 ### `irlume support-report --json [--since N]`
 

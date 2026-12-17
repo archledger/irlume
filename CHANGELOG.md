@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Parse Microsoft UVC 1.5 `MetadataId_CaptureStats` (`id = 3`, 80 bytes) in a
+  single pass alongside `MetadataId_FrameIllumination` (`id = 6`), add
+  descriptor-gated, selector-isolated `MSXU_CONTROL_METADATA` (`0x09`) opt-in
+  under its own `{filing_key}-msxu09` lock and recovery record, decode
+  read-only `MSXU_CONTROL_FACE_AUTHENTICATION` (`0x06`) `GET_MAX` IR streaming
+  interfaces in `microsoft_xu_report`, detect and contain strobe-inverted
+  firmware illumination flags across burst plateau exit, gate-frame selection,
+  provenance, and split capture, and surface optional share-safe
+  `capture_stats` and `metadata_inverted` fields on `CameraIlluminationState`
+  and `irlume camera diagnostics`.
+
 - Extend `irlume camera diagnostics` with a share-safe human summary alongside
   Contract 1 `--json`, additive `fourcc`, `width`, `height`, and
   `parked_startup_buffers` fields on `CameraStreamRateEvidence`, and opt-in

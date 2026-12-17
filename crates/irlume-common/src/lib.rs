@@ -2657,6 +2657,24 @@ pub enum CameraIlluminationNode {
     Absent,
 }
 
+/// Share-safe per-frame IR sensor capture statistics decoded from UVC 1.5
+/// `MetadataId_CaptureStats` (`id = 3`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CameraCaptureStats {
+    /// Sensor exposure time in 100 ns units, when reported and nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_time_100ns: Option<u64>,
+    /// Unitless sensor ISO speed, when reported and nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso_speed: Option<u32>,
+    /// Measured sensor readout rate numerator in Hz, when reported and nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_framerate_num: Option<u32>,
+    /// Measured sensor readout rate denominator, when reported and nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_framerate_den: Option<u32>,
+}
+
 /// MS-XU illumination metadata stream state for one diagnostics run (#568).
 ///
 /// The per-frame counts come from the same bounded gated capture that
@@ -2677,6 +2695,14 @@ pub struct CameraIlluminationState {
     /// `frames_lit < frames_classified` is a real emitter-off observation
     /// rather than absent records.
     pub ambient_observed: Option<bool>,
+    /// Per-frame sensor capture statistics (`MetadataId_CaptureStats`, `id = 3`)
+    /// from the selected IR gate frame; omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_stats: Option<CameraCaptureStats>,
+    /// `Some(true)` only when firmware illumination flags were detected
+    /// inverted against measured burst brightness; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_inverted: Option<bool>,
 }
 
 /// One RGB format pass inside [`CameraDiagnosticsReport::comparisons`] when
@@ -3766,6 +3792,8 @@ mod tests {
                 frames_classified: Some(12),
                 frames_lit: Some(5),
                 ambient_observed: Some(true),
+                capture_stats: None,
+                metadata_inverted: None,
             }),
             comparisons: Vec::new(),
         };
@@ -5275,6 +5303,8 @@ mod live_status_request_tests {
                 frames_classified: Some(10),
                 frames_lit: Some(5),
                 ambient_observed: Some(true),
+                capture_stats: None,
+                metadata_inverted: None,
             }),
         };
         let multi = CameraDiagnosticsReport {
@@ -5293,5 +5323,50 @@ mod live_status_request_tests {
         assert_eq!(decoded.comparisons[0].skew_us, Some(14_200));
         assert_eq!(decoded.comparisons[0].capture_strategy, "concurrent");
         assert_eq!(decoded.comparisons[0].illumination, multi.illumination);
+    }
+
+    #[test]
+    fn camera_illumination_state_capture_stats_and_inversion_round_trip_and_omit_when_absent() {
+        use super::{CameraCaptureStats, CameraIlluminationNode, CameraIlluminationState};
+
+        // Pre-Wave-1A JSON without capture_stats or metadata_inverted deserializes
+        // to None and re-serializes without emitting those keys.
+        let legacy = serde_json::json!({
+            "node": "present",
+            "frames_classified": 10,
+            "frames_lit": 5,
+            "ambient_observed": true,
+        });
+        let decoded: CameraIlluminationState =
+            serde_json::from_value(legacy).expect("legacy illumination state decodes");
+        assert_eq!(decoded.capture_stats, None);
+        assert_eq!(decoded.metadata_inverted, None);
+        let reencoded = serde_json::to_value(decoded).expect("re-serialize legacy");
+        assert!(reencoded.get("capture_stats").is_none());
+        assert!(reencoded.get("metadata_inverted").is_none());
+
+        // Populated capture_stats and metadata_inverted serialize and round-trip cleanly.
+        let populated = CameraIlluminationState {
+            node: CameraIlluminationNode::Present,
+            frames_classified: Some(10),
+            frames_lit: Some(5),
+            ambient_observed: Some(false),
+            capture_stats: Some(CameraCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            metadata_inverted: Some(true),
+        };
+        let encoded = serde_json::to_value(populated).expect("serialize populated");
+        assert_eq!(encoded["capture_stats"]["exposure_time_100ns"], 40_000);
+        assert_eq!(encoded["capture_stats"]["iso_speed"], 400);
+        assert_eq!(encoded["capture_stats"]["sensor_framerate_num"], 30);
+        assert_eq!(encoded["capture_stats"]["sensor_framerate_den"], 1);
+        assert_eq!(encoded["metadata_inverted"], true);
+        let back: CameraIlluminationState =
+            serde_json::from_value(encoded).expect("decode populated");
+        assert_eq!(back, populated);
     }
 }

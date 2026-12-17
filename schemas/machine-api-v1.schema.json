@@ -1840,11 +1840,38 @@
         }
       }
     },
+    "cameraCaptureStats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exposure_time_100ns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "IR sensor exposure time in 100 ns units from UVC MetadataId_CaptureStats; omitted when absent."
+        },
+        "iso_speed": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Unitless IR sensor ISO speed from UVC MetadataId_CaptureStats; omitted when absent."
+        },
+        "sensor_framerate_num": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Measured IR sensor readout rate numerator in Hz from UVC MetadataId_CaptureStats; omitted when absent."
+        },
+        "sensor_framerate_den": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Measured IR sensor readout rate denominator from UVC MetadataId_CaptureStats; omitted when absent."
+        }
+      }
+    },
     "cameraIlluminationState": {
       "type": "object",
       "required": [
         "node"
       ],
+      "additionalProperties": false,
       "properties": {
         "node": {
           "enum": [
@@ -1871,6 +1898,14 @@
             "boolean",
             "null"
           ]
+        },
+        "capture_stats": {
+          "$ref": "#/$defs/cameraCaptureStats",
+          "description": "Per-frame IR sensor capture statistics from UVC MetadataId_CaptureStats on the selected gate frame; omitted when absent."
+        },
+        "metadata_inverted": {
+          "type": "boolean",
+          "description": "True when firmware illumination flags were detected inverted against measured burst brightness; omitted otherwise."
         }
       }
     },

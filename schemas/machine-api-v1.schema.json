@@ -1842,7 +1842,6 @@
     },
     "cameraCaptureStats": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "exposure_time_100ns": {
           "type": "integer",
@@ -1871,7 +1870,6 @@
       "required": [
         "node"
       ],
-      "additionalProperties": false,
       "properties": {
         "node": {
           "enum": [

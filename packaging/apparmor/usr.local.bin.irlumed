@@ -225,6 +225,7 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /run/lock/irlume/tpm-raw-conversation rw,
   /run/lock/irlume-emitter-*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/*.lock rwk,
+  /var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,
   # The capture-qualification store serializes every save behind a lock file
   # of its own; flock needs `k` on top of rw, or camera-tune (which runs the
   # probe through the daemon) cannot persist any qualification on an

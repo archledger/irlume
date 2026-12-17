@@ -415,6 +415,25 @@ impl StreamRecord {
         Ok(self)
     }
 
+    /// Rewrite the record as `applied` with the post-write value read back
+    /// from the device (e.g. when firmware clamps a write to a smaller nonzero
+    /// value). On failure, restores the prior `state` and `applied` payload in
+    /// memory while retaining the stream lock.
+    pub(crate) fn mark_applied_with_value(
+        mut self,
+        applied: &[u8],
+    ) -> Result<Self, Box<(Self, String)>> {
+        let previous_applied = std::mem::replace(&mut self.record.applied, to_hex(applied));
+        self.record.state = WriteState::Applied;
+        if let Err(why) = publish(&self.path, &self.record) {
+            self.record.state = WriteState::Prepared;
+            self.record.applied = previous_applied;
+            return Err(Box::new((self, why)));
+        }
+        trace("confirmed applied");
+        Ok(self)
+    }
+
     /// Rewrite the record as `prepared`, BEFORE the effect it covers is
     /// undone, so it can no longer authorise a restore.
     ///

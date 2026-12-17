@@ -319,6 +319,17 @@ class ContractTests(unittest.TestCase):
         with_capture_stats["illumination"]["metadata_inverted"] = True
         self.assertEqual(validate(envelope(with_capture_stats)), [])
 
+        # 4c. Published (non-strict) schema must keep both cameraIlluminationState
+        # and cameraCaptureStats open to additive contract-1 fields.
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_open, open_note)
+        open_additive = copy.deepcopy(with_capture_stats)
+        open_additive["illumination"]["unknown_flag"] = True
+        open_additive["illumination"]["capture_stats"]["future_metric"] = 1
+        self.assertEqual(validate_open(envelope(open_additive)), [])
+
         # 5. Strict schema must reject extra/privacy-leaking fields and malformed types.
         invalid_cases = [
             {**rgb_only, "device": "/dev/video0"},

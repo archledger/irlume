@@ -18,7 +18,8 @@ use irlume_camera::ir_metadata::{
 };
 use irlume_camera::uvc_descriptor::{
     active_descriptor_view, extension_units_for_interface, ir_format_guids_for_function,
-    video_control_function, CameraIdentity, MS_CAMERA_CONTROL_XU,
+    unmapped_ir_streams_in_descriptors, video_control_function, CameraIdentity,
+    MS_CAMERA_CONTROL_XU,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -97,6 +98,33 @@ fuzz_target!(|data: &[u8]| {
                     );
                 }
             }
+        }
+    }
+    for cfg in [data[0], 1] {
+        let streams = unmapped_ir_streams_in_descriptors(data, cfg, &[0, 1, 2, 3]);
+        assert_eq!(
+            streams,
+            unmapped_ir_streams_in_descriptors(data, cfg, &[0, 1, 2, 3])
+        );
+        assert!(
+            streams
+                .windows(2)
+                .all(|pair| pair[0].vs_interface < pair[1].vs_interface),
+            "unmapped IR streams must be strictly ascending by vs_interface"
+        );
+        for stream in &streams {
+            assert!(
+                !stream.guids.is_empty(),
+                "unmapped IR stream must carry at least one GUID"
+            );
+            assert!(
+                stream.guids.windows(2).all(|pair| pair[0] < pair[1]),
+                "unmapped IR stream GUIDs must be sorted and deduplicated"
+            );
+            assert!(
+                stream.guids.iter().all(|g| g.kernel_drops_guid()),
+                "unmapped IR stream must only report kernel-dropped GUIDs"
+            );
         }
     }
     if let Some(view) = arbitrary_view {

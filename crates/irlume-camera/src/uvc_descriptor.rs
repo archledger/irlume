@@ -1310,6 +1310,9 @@ fn resolve_unbound_interface_number(
     {
         return None;
     }
+    if dev_dir.file_name().and_then(|name| name.to_str()) != Some(dev_part) {
+        return None;
+    }
     let (cfg_str, if_str) = cfg_if.split_once('.')?;
     let cfg = parse_decimal_u8(cfg_str)?;
     if cfg != active_configuration {
@@ -1326,13 +1329,11 @@ fn resolve_unbound_interface_number(
     if let Some(hex_if) = from_child {
         return (hex_if == parsed_if).then_some(hex_if);
     }
-    if dev_dir.file_name().and_then(|name| name.to_str()) == Some(dev_part) {
-        if let Some(parent) = dev_dir.parent() {
-            let from_sibling =
-                read_optional_hex_u8(&parent.join(iface_name).join("bInterfaceNumber")).ok()?;
-            if let Some(hex_if) = from_sibling {
-                return (hex_if == parsed_if).then_some(hex_if);
-            }
+    if let Some(parent) = dev_dir.parent() {
+        let from_sibling =
+            read_optional_hex_u8(&parent.join(iface_name).join("bInterfaceNumber")).ok()?;
+        if let Some(hex_if) = from_sibling {
+            return (hex_if == parsed_if).then_some(hex_if);
         }
     }
     Some(parsed_if)
@@ -5317,6 +5318,11 @@ mod tests {
         // Wrong configuration in interface name is ignored.
         assert_eq!(
             unmapped_ir_streams_for_usb_device(&dev, &["2-1:2.10".into()]),
+            Vec::new()
+        );
+        // Foreign device prefix is rejected even without bInterfaceNumber files.
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["3-9:1.10".into()]),
             Vec::new()
         );
         // Device-level entry (no :cfg.ifnum) returns empty.

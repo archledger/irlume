@@ -1039,3 +1039,233 @@ fn legacy_fallback_never_selects_an_unbound_split_pair_but_complete_groups_can_r
         );
     }
 }
+
+#[test]
+fn closed_lid_skips_built_in_primary_and_selects_enrolled_external_secondary() {
+    let built_in_ordinary = ordinary("3277:0059", "3277:0059");
+    let built_in_split = CompletePairKey::Split(split());
+    let external = ordinary("046d:085e:dock", "046d:085e:dock");
+    let allow_all = ExternalCameraPolicy {
+        forbid_external: false,
+        split_built_in_only: false,
+    };
+
+    for primary in [built_in_ordinary, built_in_split] {
+        let account = account(Some(primary.clone()), std::slice::from_ref(&external));
+        for (rgb_fixed, ir_fixed) in [(false, false), (true, false), (false, true)] {
+            let connected = [
+                cam("built-in", primary.clone(), true, true),
+                cam("external", external.clone(), rgb_fixed, ir_fixed),
+            ];
+            for connected in permutations(&connected) {
+                let mut asked = Vec::new();
+                let outcome = select_bound_for_account_with_lid(
+                    &connected,
+                    &account,
+                    |scope| {
+                        asked.push(scope);
+                        true
+                    },
+                    allow_all,
+                    LidState::Closed,
+                );
+                assert_eq!(
+                    outcome,
+                    selected(
+                        "external",
+                        secondary(0),
+                        vec![skip(CandidateScope::Primary, SkipReason::LidClosed)],
+                    )
+                );
+                assert_eq!(asked, vec![secondary(0)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_lid_with_only_built_in_primary_refuses_with_lid_closed() {
+    let primary = ordinary("3277:0059", "3277:0059");
+    let account = account(Some(primary.clone()), &[]);
+    let connected = [cam("built-in", primary, true, true)];
+    let allow_all = ExternalCameraPolicy {
+        forbid_external: false,
+        split_built_in_only: false,
+    };
+    let mut asked = Vec::new();
+    let outcome = select_bound_for_account_with_lid(
+        &connected,
+        &account,
+        |scope| {
+            asked.push(scope);
+            true
+        },
+        allow_all,
+        LidState::Closed,
+    );
+    assert_eq!(
+        outcome,
+        refused(
+            RefusalCause::Skipped(SkipReason::LidClosed),
+            vec![skip(CandidateScope::Primary, SkipReason::LidClosed)],
+        )
+    );
+    assert!(asked.is_empty());
+}
+
+#[test]
+fn closed_lid_with_forbid_external_fails_closed_preserving_skip_reasons() {
+    let built_in = ordinary("3277:0059", "3277:0059");
+    let external = ordinary("046d:085e:dock", "046d:085e:dock");
+    let forbid = ExternalCameraPolicy {
+        forbid_external: true,
+        split_built_in_only: true,
+    };
+    let connected = [
+        cam("built-in", built_in.clone(), true, true),
+        cam("external", external.clone(), false, false),
+    ];
+
+    // Built-in primary, external secondary -> built-in skipped for LidClosed,
+    // external skipped for ExternalForbidden, overall refusal is LidClosed.
+    let acct_built_in_primary = account(Some(built_in.clone()), std::slice::from_ref(&external));
+    let mut asked = Vec::new();
+    assert_eq!(
+        select_bound_for_account_with_lid(
+            &connected,
+            &acct_built_in_primary,
+            |scope| {
+                asked.push(scope);
+                true
+            },
+            forbid,
+            LidState::Closed,
+        ),
+        refused(
+            RefusalCause::Skipped(SkipReason::LidClosed),
+            vec![
+                skip(CandidateScope::Primary, SkipReason::LidClosed),
+                skip(secondary(0), SkipReason::ExternalForbidden),
+            ],
+        )
+    );
+    assert!(asked.is_empty());
+
+    // External primary, built-in secondary -> primary skipped for
+    // ExternalForbidden, secondary skipped for LidClosed.
+    let acct_external_primary = account(Some(external), &[built_in]);
+    assert_eq!(
+        select_bound_for_account_with_lid(
+            &connected,
+            &acct_external_primary,
+            |_| true,
+            forbid,
+            LidState::Closed,
+        ),
+        refused(
+            RefusalCause::Skipped(SkipReason::ExternalForbidden),
+            vec![
+                skip(CandidateScope::Primary, SkipReason::ExternalForbidden),
+                skip(secondary(0), SkipReason::LidClosed),
+            ],
+        )
+    );
+}
+
+#[test]
+fn closed_lid_preserves_skip_precedence_and_open_or_unknown_matches_default() {
+    let dup = ordinary("1000:0001:dup", "1000:0001:dup");
+    let ext_only = ordinary("2000:0002:ext", "2000:0002:ext");
+    let built_in = ordinary("3000:0003:int", "3000:0003:int");
+    let chosen_ext = ordinary("0500:0000:dock", "0500:0000:dock");
+    let connected = [
+        cam("dock", chosen_ext.clone(), false, false),
+        cam("dup", dup.clone(), true, true),
+        cam("ext", ext_only.clone(), false, false),
+        cam("int", built_in.clone(), true, true),
+    ];
+
+    // AmbiguousGroups and SecondaryInactive take precedence over LidClosed
+    // and ExternalForbidden.
+    let mut acct = account(
+        Some(chosen_ext.clone()),
+        &[dup.clone(), ext_only.clone(), built_in.clone(), dup.clone()],
+    );
+    let allow_all = ExternalCameraPolicy {
+        forbid_external: false,
+        split_built_in_only: false,
+    };
+    let forbid = ExternalCameraPolicy {
+        forbid_external: true,
+        split_built_in_only: true,
+    };
+
+    acct.secondary_active = false;
+    assert_eq!(
+        select_bound_for_account_with_lid(&connected, &acct, |_| true, allow_all, LidState::Closed),
+        selected(
+            "dock",
+            CandidateScope::Primary,
+            vec![
+                skip(secondary(0), SkipReason::AmbiguousGroups),
+                skip(secondary(3), SkipReason::AmbiguousGroups),
+                skip(secondary(1), SkipReason::SecondaryInactive),
+                skip(secondary(2), SkipReason::SecondaryInactive),
+            ],
+        )
+    );
+
+    acct.secondary_active = true;
+    assert_eq!(
+        select_bound_for_account_with_lid(&connected, &acct, |_| true, forbid, LidState::Closed),
+        refused(
+            RefusalCause::Skipped(SkipReason::ExternalForbidden),
+            vec![
+                skip(CandidateScope::Primary, SkipReason::ExternalForbidden),
+                skip(secondary(0), SkipReason::AmbiguousGroups),
+                skip(secondary(3), SkipReason::AmbiguousGroups),
+                skip(secondary(1), SkipReason::ExternalForbidden),
+                skip(secondary(2), SkipReason::LidClosed),
+            ],
+        )
+    );
+
+    // Built-in twin is excluded before indistinguishability when lid is closed,
+    // leaving a lone external candidate carrying the same key selectable.
+    let shared = ordinary("4000:0004:shared", "4000:0004:shared");
+    let twin_connected = [
+        cam("built-in", shared.clone(), true, true),
+        cam("external", shared.clone(), false, false),
+    ];
+    let twin_acct = account(Some(shared), &[]);
+    for twin_connected in permutations(&twin_connected) {
+        assert_eq!(
+            select_bound_for_account_with_lid(
+                &twin_connected,
+                &twin_acct,
+                |_| true,
+                allow_all,
+                LidState::Closed,
+            ),
+            selected("external", CandidateScope::Primary, vec![])
+        );
+    }
+
+    // OpenOrUnknown produces identical outcomes to select_bound_for_account_with.
+    for policy in [allow_all, forbid] {
+        for active in [false, true] {
+            acct.secondary_active = active;
+            assert_eq!(
+                select_bound_for_account_with_lid(
+                    &connected,
+                    &acct,
+                    |_| true,
+                    policy,
+                    LidState::OpenOrUnknown,
+                ),
+                select_bound_for_account_with(&connected, &acct, |_| true, policy)
+            );
+        }
+    }
+    assert_eq!(LidState::default(), LidState::OpenOrUnknown);
+}

@@ -47,21 +47,58 @@ pub(crate) fn enabled() -> bool {
     !matches!(std::env::var("IRLUME_RATE_AMORTIZATION"), Ok(v) if v == "0")
 }
 
-/// Identity of one physical capture stream role on one node, within this
-/// process. The node path plus role is sufficient here because camera
-/// identity is re-pinned by `verify_pinned` at every open; a swapped device
-/// on the same node fails the open before any cache question arises.
+/// Negotiated stream contract used to scope rate-evidence amortization so a
+/// completion recorded for one format, geometry, or interval (for example YUYV
+/// after fallback) never authorizes short-probe admission for a different
+/// stream contract (for example MJPG) on the same device node (ADR-0023 §5).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct StreamContract {
+    pub(crate) fourcc: [u8; 4],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) interval: (u32, u32),
+}
+
+impl StreamContract {
+    pub(crate) fn from_negotiated(
+        fmt: &v4l::Format,
+        interval: crate::frame_interval::FrameInterval,
+    ) -> Self {
+        Self {
+            fourcc: fmt.fourcc.repr,
+            width: fmt.width,
+            height: fmt.height,
+            interval: interval.parts(),
+        }
+    }
+}
+
+/// Identity of one physical capture stream role (and negotiated contract, when
+/// bound to a V4L2 open) on one node, within this process. Camera identity is
+/// re-pinned by `verify_pinned` at every open; a swapped device on the same
+/// node fails the open before any cache question arises.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Key {
     node: String,
     role: StreamRole,
+    contract: Option<StreamContract>,
 }
 
 impl Key {
+    #[cfg(test)]
     pub(crate) fn new(node: &str, role: StreamRole) -> Self {
         Self {
             node: node.to_owned(),
             role,
+            contract: None,
+        }
+    }
+
+    pub(crate) fn for_stream(node: &str, role: StreamRole, contract: StreamContract) -> Self {
+        Self {
+            node: node.to_owned(),
+            role,
+            contract: Some(contract),
         }
     }
 }
@@ -396,5 +433,54 @@ mod tests {
         let _on = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
         assert!(amortizable(&key()));
         force_completion(key(), None);
+    }
+
+    #[test]
+    fn stream_contract_scopes_rate_evidence_per_format_geometry_and_interval() {
+        let _g = env_lock();
+        let _env = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let node = "/dev/video-contract-scope";
+        let yuyv = StreamContract {
+            fourcc: *b"YUYV",
+            width: 640,
+            height: 480,
+            interval: (1, 30),
+        };
+        let mjpg = StreamContract {
+            fourcc: *b"MJPG",
+            ..yuyv
+        };
+        let big = StreamContract {
+            width: 800,
+            height: 600,
+            ..yuyv
+        };
+        let slow = StreamContract {
+            interval: (1, 15),
+            ..yuyv
+        };
+
+        let yuyv_key = Key::for_stream(node, StreamRole::Rgb, yuyv);
+        let mjpg_key = Key::for_stream(node, StreamRole::Rgb, mjpg);
+        let big_key = Key::for_stream(node, StreamRole::Rgb, big);
+        let slow_key = Key::for_stream(node, StreamRole::Rgb, slow);
+
+        record_completion(yuyv_key.clone());
+        assert_eq!(Reuse::for_key(Some(&yuyv_key)), Reuse::Recent);
+        assert_eq!(
+            Reuse::for_key(Some(&mjpg_key)),
+            Reuse::Unrecorded,
+            "YUYV completion must not authorize short-probe admission for MJPG"
+        );
+        assert_eq!(Reuse::for_key(Some(&big_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&slow_key)), Reuse::Unrecorded);
+
+        record_completion(mjpg_key.clone());
+        assert_eq!(Reuse::for_key(Some(&mjpg_key)), Reuse::Recent);
+        invalidate(&mjpg_key);
+        assert_eq!(Reuse::for_key(Some(&mjpg_key)), Reuse::Unrecorded);
+        assert_eq!(Reuse::for_key(Some(&yuyv_key)), Reuse::Recent);
+
+        invalidate(&yuyv_key);
     }
 }

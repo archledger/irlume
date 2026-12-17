@@ -1092,7 +1092,7 @@ fn rgb_zoom_reset_checks_lease_undoes_clamp_and_gates_restore_on_quiescence_and_
         |value| {
             writes.borrow_mut().push(value);
             current.set(value);
-            Ok(())
+            Ok(value)
         },
     );
     assert_eq!(armed, Some((100, 200)));
@@ -1157,7 +1157,8 @@ fn rgb_zoom_reset_checks_lease_undoes_clamp_and_gates_restore_on_quiescence_and_
     assert_eq!(*writes.borrow(), vec![200]);
     assert_eq!(current.get(), 200);
 
-    // Driver clamps 100 to 120 -> immediate undo to 200 and returns None.
+    // Driver clamps 100 to 120 -> setter returns effective 120, readback still
+    // matches 120 -> immediate undo to 200 and returns None.
     current.set(200);
     writes.borrow_mut().clear();
     let clamped = crate::apply_zoom_reset_with(
@@ -1173,13 +1174,45 @@ fn rgb_zoom_reset_checks_lease_undoes_clamp_and_gates_restore_on_quiescence_and_
         || Ok(zoom_capability(100, 500)),
         |value| {
             writes.borrow_mut().push(value);
-            current.set(if value == 100 { 120 } else { value });
-            Ok(())
+            let effective = if value == 100 { 120 } else { value };
+            current.set(effective);
+            Ok(effective)
         },
     );
     assert_eq!(clamped, None);
     assert_eq!(*writes.borrow(), vec![100, 200]);
     assert_eq!(current.get(), 200);
+
+    // Concurrent application writes 350 after our setter applied 100 (or even
+    // after a driver clamp to 120): confirmation read observes 350 != applied,
+    // so mismatch path must NOT roll back 200 over the concurrent writer's 350.
+    current.set(200);
+    writes.borrow_mut().clear();
+    let raced = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(zoom_capability(100, 500)),
+        |value| {
+            writes.borrow_mut().push(value);
+            // Setter succeeded at 100, then another app set zoom to 350 before readback.
+            current.set(350);
+            Ok(value)
+        },
+    );
+    assert_eq!(raced, None);
+    assert_eq!(
+        *writes.borrow(),
+        vec![100],
+        "mismatch rollback must never overwrite a concurrent writer's newer zoom setting"
+    );
+    assert_eq!(current.get(), 350);
 
     // Lost own incarnation invalidates restore fd check and withholds restore.
     current.set(100);

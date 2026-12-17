@@ -2240,7 +2240,14 @@ fn format_extended_prop_summary(summary: &ExtendedPropHeaderSummary) -> String {
     out
 }
 
-fn format_geometry_payload(bytes: &[u8], count_label: &str) -> String {
+/// Minimum UVC 1.5 `MFCameraExtrinsic_CalibratedTransform` record size in
+/// bytes: 16-byte GUID + 3*f32 position + 4*f32 rotation quaternion = 44 bytes.
+const MSXU_EXTRINSICS_TRANSFORM_BYTES: usize = 44;
+/// Minimum UVC 1.5 `MFCameraIntrinsic_PinholeCameraModel` record size in bytes:
+/// 2*u32 resolution + 2*f32 focal length + 2*f32 principal point = 24 bytes.
+const MSXU_INTRINSICS_MIN_MODEL_BYTES: usize = 24;
+
+fn format_geometry_payload(bytes: &[u8], count_label: &str, min_record_bytes: usize) -> String {
     match parse_uvc_geometry_entries(bytes) {
         Some(entries) if entries.is_empty() => "entries(0)".to_string(),
         Some(entries) => {
@@ -2254,7 +2261,16 @@ fn format_geometry_payload(bytes: &[u8], count_label: &str) -> String {
                         entry.data_size
                     );
                     if let Some(n) = entry.header_count {
-                        item.push_str(&format!(" {count_label}={n}"));
+                        let payload_after_count = usize::from(entry.data_size).saturating_sub(4);
+                        let complete = usize::try_from(n)
+                            .ok()
+                            .and_then(|c| c.checked_mul(min_record_bytes))
+                            .is_some_and(|need| payload_after_count >= need);
+                        if complete {
+                            item.push_str(&format!(" {count_label}={n}"));
+                        } else {
+                            item.push_str(&format!(" declared_{count_label}={n} (incomplete)"));
+                        }
                     }
                     item
                 })
@@ -2266,9 +2282,6 @@ fn format_geometry_payload(bytes: &[u8], count_label: &str) -> String {
 }
 
 fn format_control_payload(selector: u8, bytes: &[u8]) -> String {
-    if let Some(hdr) = parse_extended_prop_header(bytes) {
-        return format!("({})", format_extended_prop_summary(&hdr));
-    }
     if selector == crate::uvc_descriptor::MSXU_EXPOSURE {
         if let Some(exp) = parse_exposure_wire(bytes) {
             return format!("(flags={:#x} value={})", exp.control_flags, exp.value_100ns);
@@ -2277,6 +2290,8 @@ fn format_control_payload(selector: u8, bytes: &[u8]) -> String {
         if let Some(torch) = parse_ir_torch_wire(bytes) {
             return format!("(mode={:#x} value={})", torch.mode, torch.value);
         }
+    } else if let Some(hdr) = parse_extended_prop_header(bytes) {
+        return format!("({})", format_extended_prop_summary(&hdr));
     }
     format!("unparsed ({} bytes)", bytes.len())
 }
@@ -2476,20 +2491,26 @@ fn append_microsoft_xu_selector_report(
 
         let summary = match selector {
             MSXU_CAMERA_EXTRINSICS | MSXU_CAMERA_INTRINSICS => {
-                let count_label = if selector == MSXU_CAMERA_EXTRINSICS {
-                    "transform_count"
+                let (count_label, min_record_bytes) = if selector == MSXU_CAMERA_EXTRINSICS {
+                    ("transform_count", MSXU_EXTRINSICS_TRANSFORM_BYTES)
                 } else {
-                    "intrinsic_model_count"
+                    ("intrinsic_model_count", MSXU_INTRINSICS_MIN_MODEL_BYTES)
                 };
                 // Per UVC 1.5 §2.2.2.7 / §2.2.2.8, GET_DEF carries all endpoint
                 // entries while GET_CUR reports bNumEntries=0. Decode GET_DEF
                 // first and report GET_CUR beside it without masking GET_DEF.
                 let def_part = match &def_res {
-                    Ok(def) => format!("def={}", format_geometry_payload(def, count_label)),
+                    Ok(def) => format!(
+                        "def={}",
+                        format_geometry_payload(def, count_label, min_record_bytes)
+                    ),
                     Err(err) => format!("def=refused ({err})"),
                 };
                 let cur_part = match &cur_res {
-                    Ok(cur) => format!("cur={}", format_geometry_payload(cur, count_label)),
+                    Ok(cur) => format!(
+                        "cur={}",
+                        format_geometry_payload(cur, count_label, min_record_bytes)
+                    ),
                     Err(err) => format!("cur=refused ({err})"),
                 };
                 format!("{def_part} {cur_part}")
@@ -14795,12 +14816,12 @@ mod tests {
                     return Ok(n);
                 }
                 Ok(match selector {
-                    MSXU_EXPOSURE => 40,
+                    MSXU_EXPOSURE => 15,
                     // Critical #2: > 64 bytes (e.g. 128 bytes) must be accepted
                     // for read-only extrinsics/intrinsics tables up to 256 bytes.
                     MSXU_CAMERA_EXTRINSICS => 128,
                     MSXU_CAMERA_INTRINSICS => 256,
-                    MSXU_IR_TORCH => 64,
+                    MSXU_IR_TORCH => 8,
                     _ => 4,
                 })
             }
@@ -14808,39 +14829,37 @@ mod tests {
                 self.calls.push((selector, "GET_DEF"));
                 let mut buf = vec![0u8; len];
                 match selector {
-                    MSXU_EXPOSURE if len >= 40 => {
-                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-                        buf[8..12].copy_from_slice(&40u32.to_le_bytes());
-                        // Flags at +16, Capability at +24
-                        buf[16..24].copy_from_slice(&0x01u64.to_le_bytes());
-                        buf[24..32].copy_from_slice(&0x03u64.to_le_bytes());
-                        buf[32..40].copy_from_slice(&0u64.to_le_bytes());
+                    MSXU_EXPOSURE if len == 15 => {
+                        // UVC 1.5 15-byte Exposure Control: u56 flags + u64 value_100ns.
+                        buf[0..7].copy_from_slice(&0x01u64.to_le_bytes()[..7]);
+                        buf[7..15].copy_from_slice(&100_000u64.to_le_bytes());
                     }
-                    MSXU_CAMERA_EXTRINSICS if len >= 18 => {
-                        // bNumEntries = 2 (iface 0x00 video transform_count=1, iface 0x02 still transform_count=2)
+                    MSXU_CAMERA_EXTRINSICS if len >= 62 => {
+                        // bNumEntries = 2:
+                        // - iface 0x00 video: complete 48-byte entry (4 + 1*44) -> transform_count=1
+                        // - iface 0x02 still: 4-byte header-only entry declaring 2 -> incomplete
                         buf[0] = 2;
-                        buf[1..5].copy_from_slice(&[0x00, 0x00, 0x04, 0x00]);
+                        buf[1..5].copy_from_slice(&[0x00, 0x00, 48, 0x00]);
                         buf[5..9].copy_from_slice(&1u32.to_le_bytes());
-                        buf[9..13].copy_from_slice(&[0x02, 0x01, 0x04, 0x00]);
-                        buf[13..17].copy_from_slice(&2u32.to_le_bytes());
+                        let second = 5 + 48;
+                        buf[second..second + 4].copy_from_slice(&[0x02, 0x01, 0x04, 0x00]);
+                        buf[second + 4..second + 8].copy_from_slice(&2u32.to_le_bytes());
                     }
-                    MSXU_CAMERA_INTRINSICS if len >= 9 => {
-                        // bNumEntries = 1 (iface 0x02 video intrinsic_model_count=3)
-                        buf[0] = 1;
-                        buf[1..5].copy_from_slice(&[0x02, 0x00, 0x04, 0x00]);
-                        buf[5..9].copy_from_slice(&3u32.to_le_bytes());
+                    MSXU_CAMERA_INTRINSICS if len >= 42 => {
+                        // bNumEntries = 2:
+                        // - iface 0x00 video: complete 28-byte entry (4 + 1*24) -> intrinsic_model_count=1
+                        // - iface 0x02 video: 4-byte header-only entry declaring 3 -> incomplete
+                        buf[0] = 2;
+                        buf[1..5].copy_from_slice(&[0x00, 0x00, 28, 0x00]);
+                        buf[5..9].copy_from_slice(&1u32.to_le_bytes());
+                        let second = 5 + 28;
+                        buf[second..second + 4].copy_from_slice(&[0x02, 0x00, 0x04, 0x00]);
+                        buf[second + 4..second + 8].copy_from_slice(&3u32.to_le_bytes());
                     }
-                    MSXU_IR_TORCH if len >= 64 => {
-                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-                        buf[8..12].copy_from_slice(&64u32.to_le_bytes());
-                        // Flags at +16, Capability at +24
-                        buf[16..24].copy_from_slice(&0x04u64.to_le_bytes());
-                        buf[24..32].copy_from_slice(&0x07u64.to_le_bytes());
-                        buf[32..36].copy_from_slice(&4u32.to_le_bytes());
-                        buf[36..40].copy_from_slice(&10i32.to_le_bytes());
-                        buf[40..44].copy_from_slice(&250i32.to_le_bytes());
-                        buf[44..48].copy_from_slice(&5i32.to_le_bytes());
-                        buf[48..56].copy_from_slice(&100i64.to_le_bytes());
+                    MSXU_IR_TORCH if len == 8 => {
+                        // UVC 1.5 8-byte IR Torch Control: u32 mode + u32 value.
+                        buf[0..4].copy_from_slice(&0x04u32.to_le_bytes());
+                        buf[4..8].copy_from_slice(&100u32.to_le_bytes());
                     }
                     _ => {}
                 }
@@ -14887,21 +14906,46 @@ mod tests {
         assert!(out.contains("face-auth (sel 06): not advertised"), "{out}");
         assert!(out.contains("metadata (sel 09): not advertised"), "{out}");
         assert!(out.contains("exposure (sel 02):"), "{out}");
-        assert!(out.contains("flags=0x1 cap=0x3"), "{out}");
+        assert!(out.contains("def=(flags=0x1 value=100000)"), "{out}");
         assert!(
-            out.contains("extrinsics (sel 07): info=0x03 len=128 def=entries(2: iface=0x00 video size=4 transform_count=1, iface=0x02 still size=4 transform_count=2) cur=entries(0)"),
+            out.contains("extrinsics (sel 07): info=0x03 len=128 def=entries(2: iface=0x00 video size=48 transform_count=1, iface=0x02 still size=4 declared_transform_count=2 (incomplete)) cur=entries(0)"),
             "{out}"
         );
         assert!(
-            out.contains("intrinsics (sel 08): info=0x03 len=256 def=entries(1: iface=0x02 video size=4 intrinsic_model_count=3) cur=entries(0)"),
+            out.contains("intrinsics (sel 08): info=0x03 len=256 def=entries(2: iface=0x00 video size=28 intrinsic_model_count=1, iface=0x02 video size=4 declared_intrinsic_model_count=3 (incomplete)) cur=entries(0)"),
             "{out}"
         );
         assert!(out.contains("ir-torch (sel 0a):"), "{out}");
-        assert!(out.contains("flags=0x4 cap=0x7"), "{out}");
-        assert!(out.contains("min=10 max=250 step=5 cur=100"), "{out}");
+        assert!(out.contains("def=(mode=0x4 value=100)"), "{out}");
         assert!(
             !out.contains('['),
             "structured summaries must not dump raw byte arrays: {out}"
+        );
+
+        // Oversized KSCAMERA_EXTENDEDPROP_HEADER-shaped payloads returned on
+        // MSXU_EXPOSURE (0x02) or MSXU_IR_TORCH (0x0A) must NOT be misreported
+        // as extended-property headers; other selectors still use the header parser.
+        let mut ks_hdr_64 = vec![0u8; 64];
+        ks_hdr_64[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ks_hdr_64[8..12].copy_from_slice(&64u32.to_le_bytes());
+        ks_hdr_64[16..24].copy_from_slice(&0x04u64.to_le_bytes());
+        ks_hdr_64[24..32].copy_from_slice(&0x07u64.to_le_bytes());
+        ks_hdr_64[32..36].copy_from_slice(&4u32.to_le_bytes());
+        ks_hdr_64[36..40].copy_from_slice(&10i32.to_le_bytes());
+        ks_hdr_64[40..44].copy_from_slice(&250i32.to_le_bytes());
+        ks_hdr_64[44..48].copy_from_slice(&5i32.to_le_bytes());
+        ks_hdr_64[48..56].copy_from_slice(&100i64.to_le_bytes());
+        assert_eq!(
+            format_control_payload(MSXU_EXPOSURE, &ks_hdr_64),
+            "unparsed (64 bytes)"
+        );
+        assert_eq!(
+            format_control_payload(MSXU_IR_TORCH, &ks_hdr_64),
+            "unparsed (64 bytes)"
+        );
+        assert!(
+            format_control_payload(0x1f, &ks_hdr_64).contains("min=10 max=250 step=5 cur=100"),
+            "non-0x02/0x0A selectors still decode extended-property headers"
         );
 
         // 2. GET bit clear (0x02 = SET-only) skips GET_DEF/GET_CUR/GET_MIN/GET_MAX;

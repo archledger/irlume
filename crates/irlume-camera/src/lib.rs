@@ -1277,6 +1277,36 @@ impl Drop for ZoomRestore<'_> {
     }
 }
 
+fn set_v4l2_ext_ctrl_int(dev: &v4l::Device, id: u32, value: i64) -> std::io::Result<i64> {
+    let raw_val = i32::try_from(value).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "V4L2 integer control value out of i32 range",
+        )
+    })?;
+    // SAFETY: `v4l2_ext_control` is a C POD struct whose reserved fields must
+    // be zeroed per the Linux V4L2 ioctl contract.
+    let mut control: v4l::v4l_sys::v4l2_ext_control = unsafe { std::mem::zeroed() };
+    control.id = id;
+    control.__bindgen_anon_1.value = raw_val;
+    // SAFETY: `v4l2_ext_controls` is a C POD struct whose reserved fields must
+    // be zeroed before setting `which`, `count`, and `controls`.
+    let mut controls: v4l::v4l_sys::v4l2_ext_controls = unsafe { std::mem::zeroed() };
+    controls.__bindgen_anon_1.which = id & 0xFFFF_0000;
+    controls.count = 1;
+    controls.controls = std::ptr::from_mut(&mut control);
+    // SAFETY: `dev` owns this fd through the call, and `controls` points to a
+    // single initialized `v4l2_ext_control` for the duration of the ioctl.
+    unsafe {
+        v4l::v4l2::ioctl(
+            dev.handle().fd(),
+            v4l::v4l2::vidioc::VIDIOC_S_EXT_CTRLS,
+            std::ptr::from_mut(&mut controls).cast(),
+        )?;
+        Ok(i64::from(control.__bindgen_anon_1.value))
+    }
+}
+
 fn apply_zoom_reset(cam: &RgbCamera) -> Option<ZoomRestore<'_>> {
     if !rgb_zoom_reset_enabled() {
         return None;
@@ -1287,12 +1317,7 @@ fn apply_zoom_reset(cam: &RgbCamera) -> Option<ZoomRestore<'_>> {
         cam.dev.handle().fd(),
         || cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
-        |value| {
-            cam.dev.set_control(v4l::control::Control {
-                id: V4L2_CID_ZOOM_ABSOLUTE,
-                value: v4l::control::Value::Integer(value),
-            })
-        },
+        |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE, value),
     )
     .map(|(target, displaced)| ZoomRestore {
         cam,
@@ -1308,19 +1333,29 @@ fn apply_zoom_reset_with(
     fd: std::os::fd::RawFd,
     mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
-    mut write: impl FnMut(i64) -> std::io::Result<()>,
+    mut write: impl FnMut(i64) -> std::io::Result<i64>,
 ) -> Option<(i64, i64)> {
     lease.require_endpoint(endpoint).ok()?;
     let target = zoom_capability_target(&query().ok()?)?;
     let displaced = zoom_write_decision(target, read())?;
     lease.require_endpoint(endpoint).ok()?;
-    write(target).ok()?;
+    let applied = write(target).ok()?;
     let confirm = read();
-    if zoom_restore_decision(target, displaced, confirm).is_some() {
+    let confirmed_val = match confirm.as_ref().ok().map(|c| &c.value) {
+        Some(v4l::control::Value::Integer(now)) => Some(*now),
+        _ => None,
+    };
+    if confirmed_val == Some(target) {
         Some((target, displaced))
-    } else {
+    } else if applied != target && confirmed_val == Some(applied) {
+        // The driver clamped our requested write (for example 100 -> 120) and
+        // the control still holds that driver-applied value: roll back to
+        // `displaced`. If another writer already moved the control (for
+        // example to 350), leave their newer setting untouched.
         lease.require_restore_fd(endpoint, fd).ok()?;
         let _ = write(displaced);
+        None
+    } else {
         None
     }
 }
@@ -2735,8 +2770,26 @@ impl<S> TrackedStream<S> {
     }
 
     /// Enable ADR-0021 rate-evidence amortization for this stream session.
+    #[cfg(test)]
     fn with_rate_amortization(mut self, node: &str) -> Self {
         self.amort_key = Some(rate_amortization::Key::new(node, self.rate_config.role()));
+        self
+    }
+
+    /// Enable ADR-0021 rate-evidence amortization scoped to the negotiated
+    /// stream contract (fourcc, geometry, interval) so incompatible formats
+    /// (for example YUYV fallback vs preferred MJPG) cannot share completions
+    /// on the same device node (ADR-0023 §5).
+    fn with_stream_rate_amortization(
+        mut self,
+        node: &str,
+        contract: rate_amortization::StreamContract,
+    ) -> Self {
+        self.amort_key = Some(rate_amortization::Key::for_stream(
+            node,
+            self.rate_config.role(),
+            contract,
+        ));
         self
     }
 
@@ -7666,6 +7719,22 @@ pub struct RgbCamera {
     accepted_interval: frame_interval::FrameInterval,
     /// USB video-streaming interface number from fd descriptor inspection, if known.
     interface_number: Option<u8>,
+    /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
+    profile_parallel: Option<bool>,
+}
+
+fn profile_parallel_for_context(
+    fd_context: Option<&uvc_descriptor::FdCameraContext>,
+    profiles: &[profiles::CameraProfile],
+) -> Option<bool> {
+    let ctx = fd_context?;
+    profiles::resolve_capture_preferences(
+        profiles,
+        ctx.identity.vid,
+        ctx.identity.pid,
+        ctx.connection.speed_millimbps,
+    )
+    .parallel_stream_start
 }
 
 impl RgbCamera {
@@ -7734,12 +7803,13 @@ impl RgbCamera {
         // applicable schema v2 profile preference with automatic fallback), or
         // validate an explicit diagnostic override without silently falling back.
         let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+        let runtime_profiles = profiles::runtime_profiles();
         let negotiation = negotiate_rgb_stream_via(
             device,
             &dev,
             forced_format,
             fd_context.as_ref(),
-            profiles::runtime_profiles(),
+            runtime_profiles,
             |fmt| state.set_format(&dev, fmt),
         )?;
         let chosen = negotiation.chosen;
@@ -7747,6 +7817,7 @@ impl RgbCamera {
         let fmt = negotiation.format;
         let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
         let preferred_interval = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt);
+        let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let interval = negotiate_interval_after_format_with_preference(
             &state,
             device,
@@ -7768,6 +7839,7 @@ impl RgbCamera {
             requested_interval: interval.requested,
             accepted_interval: interval.accepted,
             interface_number: fd_context.as_ref().map(|ctx| ctx.identity.interface_number),
+            profile_parallel,
         })
     }
 
@@ -7871,7 +7943,13 @@ impl RgbCamera {
             ),
         );
         if amortize_rate {
-            tracked = tracked.with_rate_amortization(&self.device);
+            tracked = tracked.with_stream_rate_amortization(
+                &self.device,
+                rate_amortization::StreamContract::from_negotiated(
+                    &self.negotiated,
+                    self.accepted_interval,
+                ),
+            );
         }
         Ok(RgbSession {
             cam: self,
@@ -8086,6 +8164,20 @@ fn try_format(dev: &Device, fmt: &Format) -> std::io::Result<Format> {
     Ok(Format::from(unsafe { wire.fmt.pix }))
 }
 
+fn probed_stream_fps(
+    preferred_fps: Option<f64>,
+    current: Option<&Format>,
+    probed: &Format,
+    current_driver_fps: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    preferred_fps.or_else(|| {
+        let matches_current = current.is_some_and(|cur| {
+            cur.fourcc == probed.fourcc && cur.width == probed.width && cur.height == probed.height
+        });
+        matches_current.then(current_driver_fps).flatten()
+    })
+}
+
 /// What the capture path would negotiate on `device`, observed read-only: the
 /// same verify + privacy checks and the same candidate walks as
 /// [`RgbCamera::open`] / [`IrCamera::open`], applied through `VIDIOC_TRY_FMT`
@@ -8108,6 +8200,7 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
         )));
     }
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    let current_fmt = dev.format().ok();
     let (fmt, fourcc, preferred_fps) = match role {
         Role::Rgb => {
             let fd_context =
@@ -8154,7 +8247,9 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
         width: fmt.width,
         height: fmt.height,
         fourcc,
-        fps: preferred_fps.or_else(|| driver_fps(&dev)),
+        fps: probed_stream_fps(preferred_fps, current_fmt.as_ref(), &fmt, || {
+            driver_fps(&dev)
+        }),
     })
 }
 
@@ -10107,7 +10202,13 @@ impl IrCamera {
                 ),
             );
             if amortize_rate {
-                tracked = tracked.with_rate_amortization(&self.device);
+                tracked = tracked.with_stream_rate_amortization(
+                    &self.device,
+                    rate_amortization::StreamContract::from_negotiated(
+                        &self.negotiated,
+                        self.accepted_interval,
+                    ),
+                );
             }
             tracked
         };
@@ -11450,7 +11551,7 @@ pub fn establish_pair_rate(
         rgb.cam.interface_number,
         ir.cam.interface_number,
         is_split,
-        None,
+        rgb.cam.profile_parallel,
         env_override.as_deref(),
         blocklisted,
     );
@@ -12298,7 +12399,10 @@ pub fn capture_ir_streaming<B>(
             interval.accepted,
         ),
     )
-    .with_rate_amortization(device);
+    .with_stream_rate_amortization(
+        device,
+        rate_amortization::StreamContract::from_negotiated(&fmt, interval.accepted),
+    );
     // Metadata must STREAMON before the image queue's first dequeue.
     let producer = stream.producer();
     let meta =
@@ -12450,7 +12554,10 @@ pub fn capture_ir_sequence(
             interval.accepted,
         ),
     )
-    .with_rate_amortization(device);
+    .with_stream_rate_amortization(
+        device,
+        rate_amortization::StreamContract::from_negotiated(&fmt, interval.accepted),
+    );
     // Metadata must STREAMON before the image queue's first dequeue.
     let producer = stream.producer();
     let meta =
@@ -30104,6 +30211,102 @@ mod tests {
             .expect_err("both members fail, but privacy is the safety authority");
 
         assert!(error.to_string().contains("IR privacy refusal"), "{error}");
+    }
+
+    #[test]
+    fn profile_parallel_preference_wires_into_pair_startup_order_resolution() {
+        let profiles = vec![profiles::CameraProfile {
+            schema_version: profiles::PROFILE_SCHEMA_VERSION_V2,
+            identity: profiles::ProfileIdentity {
+                vid: "1234".into(),
+                pid: "5678".into(),
+                model: "Dual-VC Test".into(),
+            },
+            evidence: profiles::ProfileEvidence {
+                measured_at_unix: 1,
+                method: "test".into(),
+                artifact_sha256: "a".repeat(64),
+            },
+            capture: Some(profiles::ProfileCapturePreferences {
+                preferred_rgb_format: None,
+                preferred_rgb_bus_speed: None,
+                parallel_stream_start: Some(true),
+            }),
+        }];
+        let fd_ctx = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x1234,
+                pid: 0x5678,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: None,
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let pref = profile_parallel_for_context(Some(&fd_ctx), &profiles);
+        assert_eq!(pref, Some(true));
+        // Distinct non-split interfaces with profile opt-in choose ParallelWithRgbFallback.
+        assert_eq!(
+            resolve_pair_startup_order(Some(0), Some(2), false, pref, None, false),
+            PairStartupOrder::ParallelWithRgbFallback
+        );
+        // Split pairs, env=0, blocklisted pairs, and same-interface stay RgbBeforeIr.
+        assert_eq!(
+            resolve_pair_startup_order(Some(0), Some(2), true, pref, None, false),
+            PairStartupOrder::RgbBeforeIr
+        );
+        assert_eq!(
+            resolve_pair_startup_order(Some(0), Some(2), false, pref, Some("0"), false),
+            PairStartupOrder::RgbBeforeIr
+        );
+        assert_eq!(
+            resolve_pair_startup_order(Some(0), Some(2), false, pref, None, true),
+            PairStartupOrder::RgbBeforeIr
+        );
+        assert_eq!(
+            resolve_pair_startup_order(Some(0), Some(0), false, pref, None, false),
+            PairStartupOrder::RgbBeforeIr
+        );
+        assert_eq!(profile_parallel_for_context(None, &profiles), None);
+    }
+
+    #[test]
+    fn probed_stream_fps_withholds_current_mode_rate_when_probed_mode_differs() {
+        let cur_yuyv = Format::new(640, 480, FourCC::new(b"YUYV"));
+        let probed_mjpg = Format::new(640, 480, FourCC::new(b"MJPG"));
+        let probed_big = Format::new(800, 600, FourCC::new(b"YUYV"));
+
+        // Matching current mode reports driver_fps.
+        assert_eq!(
+            probed_stream_fps(None, Some(&cur_yuyv), &cur_yuyv, || Some(30.0)),
+            Some(30.0)
+        );
+        // Different format (TRY_FMT probed MJPG while current is YUYV) reports None
+        // rather than attributing YUYV's 30 fps to MJPG.
+        assert_eq!(
+            probed_stream_fps(None, Some(&cur_yuyv), &probed_mjpg, || {
+                panic!("driver_fps must not be attributed to a different probed format")
+            }),
+            None
+        );
+        // Different geometry reports None too.
+        assert_eq!(
+            probed_stream_fps(None, Some(&cur_yuyv), &probed_big, || Some(30.0)),
+            None
+        );
+        // Explicit capability-verified preferred_fps still reports cleanly even if current differs.
+        assert_eq!(
+            probed_stream_fps(Some(30.0), Some(&cur_yuyv), &probed_big, || {
+                panic!("preferred_fps already established for the probed mode")
+            }),
+            Some(30.0)
+        );
     }
 }
 

@@ -381,6 +381,48 @@ fn split_ir_frames_no_record_named_are_typed_for_a_retry() {
     }
 }
 
+/// Inverted firmware illumination metadata fails closed in `split_capture`:
+/// containment zeroes provenance to `Unknown` while preserving raw
+/// `camera_classified_frames > 0`, so validation returns `Error::Hardware`
+/// rather than triggering `Error::IrIlluminationUnreported` retries.
+#[test]
+fn split_ir_inversion_fails_closed_as_hardware_not_unreported() {
+    let (_guard, expected) = fixture();
+    let operation = acquire(&expected);
+    let (rgb, ir, mut stats) = frames(&operation);
+    stats.camera_classified_frames = 4;
+    stats.camera_lit_frames = 2;
+    stats.ambient_observed = false;
+    stats.illumination_metadata_inverted = true;
+    let ir_unknown = bound_uniform_frame_with(
+        operation
+            .lease()
+            .frame_binding(IR, contracts::StreamRole::Ir)
+            .unwrap(),
+        ir.captured.start,
+        contracts::IlluminationProvenance::Unknown,
+        true,
+        false,
+    );
+    let error = validate_split_pair_in_operation(
+        RGB,
+        IR,
+        &operation,
+        &rgb,
+        &ir_unknown,
+        stats.camera_classified_frames,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::Hardware(_)),
+        "expected Error::Hardware for inverted burst, got {error:?}"
+    );
+    assert!(
+        !matches!(error, Error::IrIlluminationUnreported(_)),
+        "inverted burst must not trigger IrIlluminationUnreported retries"
+    );
+}
+
 /// The contract refusal names the role and the first failed condition
 /// (#1144), after the unchanged message.
 #[test]

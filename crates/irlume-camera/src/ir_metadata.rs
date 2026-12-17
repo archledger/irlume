@@ -71,6 +71,18 @@ const UVCM: u32 = fourcc(b"UVCM");
 #[cfg(test)]
 const UVCH: u32 = fourcc(b"UVCH");
 
+/// `MetadataId_CaptureStats` from Microsoft's UVC 1.5 extensions (section 2.2.3.4.1).
+const METADATA_ID_CAPTURE_STATS: u32 = 3;
+/// Minimum byte length of `KSCAMERA_METADATA_CAPTURESTATS` (8-byte item header
+/// plus 72-byte body ending with `SensorFramerate` at bytes 72..80).
+const CAPTURE_STATS_MIN_SIZE: usize = 80;
+/// `KSCAMERA_METADATA_CAPTURESTATS_FLAG_EXPOSURETIME`.
+const CAPTURESTATS_FLAG_EXPOSURE_TIME: u32 = 0x0000_0001;
+/// `KSCAMERA_METADATA_CAPTURESTATS_FLAG_ISOSPEED`.
+const CAPTURESTATS_FLAG_ISO_SPEED: u32 = 0x0000_0004;
+/// `KSCAMERA_METADATA_CAPTURESTATS_FLAG_SENSORFRAMERATE`.
+const CAPTURESTATS_FLAG_SENSOR_FRAMERATE: u32 = 0x0000_0400;
+
 /// `MetadataId_FrameIllumination` from Microsoft's UVC extensions.
 const METADATA_ID_FRAME_ILLUMINATION: u32 = 6;
 
@@ -237,7 +249,32 @@ pub enum Illumination {
     Dark,
 }
 
-/// Read the illumination flag out of one metadata buffer.
+/// Per-frame sensor capture statistics from `MetadataId_CaptureStats` (`id = 3`),
+/// Microsoft Extensions to UVC 1.5 section 2.2.3.4.1 (`KSCAMERA_METADATA_CAPTURESTATS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FrameCaptureStats {
+    /// Sensor exposure time in 100 ns units (`ExposureTime`), when flagged and nonzero.
+    pub exposure_time_100ns: Option<u64>,
+    /// Unitless sensor ISO speed (`IsoSpeed`), when flagged and nonzero.
+    pub iso_speed: Option<u32>,
+    /// Measured sensor readout rate numerator in Hz (`SensorFramerate >> 32`),
+    /// when flagged with both numerator and denominator nonzero.
+    pub sensor_framerate_num: Option<u32>,
+    /// Measured sensor readout rate denominator (`SensorFramerate & 0xFFFF_FFFF`),
+    /// when flagged with both numerator and denominator nonzero.
+    pub sensor_framerate_den: Option<u32>,
+}
+
+/// Standard Microsoft UVC 1.5 metadata decoded from one frame buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ParsedFrameMetadata {
+    /// Per-frame active illumination state (`MetadataId_FrameIllumination`, `id = 6`).
+    pub illumination: Option<Illumination>,
+    /// Per-frame capture statistics (`MetadataId_CaptureStats`, `id = 3`).
+    pub capture_stats: Option<FrameCaptureStats>,
+}
+
+/// Read Microsoft UVC 1.5 metadata items out of one metadata buffer in a single pass.
 ///
 /// uvcvideo hands each buffer as `struct uvc_meta_buf`, packed:
 ///
@@ -254,20 +291,16 @@ pub enum Illumination {
 /// `{id, size}` followed by its body (Microsoft UVC extensions, section 2.2.3.2).
 ///
 /// A record may cross any payload boundary. Unknown items are skipped by their
-/// whole size, including opaque bytes that resemble an illumination item.
-/// Validate the entire stream before returning evidence: malformed tails, UVC
-/// errors, conflicting frame IDs, continuation after EOF and contradictory
-/// illumination records make the frame unknown. EOF itself is optional.
-/// Assembly is local to this call, never shared across V4L2 frame buffers.
+/// whole size, including opaque bytes that resemble a known item. Validate the
+/// entire stream before returning evidence: malformed tails, UVC errors,
+/// conflicting frame IDs, continuation after EOF, truncated standard items, and
+/// contradictory duplicate items make the whole frame `None`. EOF itself is
+/// optional. Assembly is local to this call, never shared across V4L2 frame
+/// buffers.
 ///
-/// Returns `None` when the buffer carries no illumination record, which is
-/// normal for the first frame after `STREAMON` and must not be read as "dark".
-///
-/// Public for the fuzz harness only (#568): uvcvideo permits partial first
-/// metadata buffers (fixed only in the 6.12.97-era "Avoid partial metadata
-/// buffers" series), and a camera is external hardware, so this parses
-/// attacker-reachable bytes for a root daemon and must never panic.
-pub fn parse_illumination(buf: &[u8]) -> Option<Illumination> {
+/// Returns `Some(ParsedFrameMetadata { illumination: None, capture_stats: None })`
+/// for a well-formed frame carrying no recognized standard items.
+pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
     const FID: u8 = 1;
     const EOF: u8 = 1 << 1;
     const PTS: u8 = 1 << 2;
@@ -305,21 +338,90 @@ pub fn parse_illumination(buf: &[u8]) -> Option<Illumination> {
         extra.extend_from_slice(body.get(standard..)?);
         at = body_end;
     }
-    illumination_in_frame(&extra)
+    metadata_in_frame(&extra)
+}
+
+/// Read the illumination flag out of one metadata buffer.
+///
+/// Delegates to [`parse_frame_metadata`] so both standard items share one
+/// strict framing and TLV pass.
+///
+/// Returns `None` when the buffer is invalid or carries no illumination record,
+/// which is normal for the first frame after `STREAMON` and must not be read as
+/// "dark".
+///
+/// Public for the fuzz harness only (#568): uvcvideo permits partial first
+/// metadata buffers (fixed only in the 6.12.97-era "Avoid partial metadata
+/// buffers" series), and a camera is external hardware, so this parses
+/// attacker-reachable bytes for a root daemon and must never panic.
+pub fn parse_illumination(buf: &[u8]) -> Option<Illumination> {
+    parse_frame_metadata(buf).and_then(|meta| meta.illumination)
 }
 
 /// Size of uvcvideo's own per-buffer header, before the UVC payload header's
 /// third byte.
 const UVC_META_BUF_HEADER: usize = 12;
 
+/// Decode a `KSCAMERA_METADATA_CAPTURESTATS` item (`id = 3`).
+///
+/// Returns `None` if the item is shorter than [`CAPTURE_STATS_MIN_SIZE`] (80
+/// bytes), failing closed for the enclosing TLV stream. Returns `Some(None)` if
+/// the item is structurally valid but carries no supported nonzero fields.
+fn parse_capture_stats_item(item: &[u8]) -> Option<Option<FrameCaptureStats>> {
+    if item.len() < CAPTURE_STATS_MIN_SIZE {
+        return None;
+    }
+    let flags = u32::from_le_bytes(item[8..12].try_into().ok()?);
+    let exposure_time_100ns = if flags & CAPTURESTATS_FLAG_EXPOSURE_TIME != 0 {
+        let raw = u64::from_le_bytes(item[16..24].try_into().ok()?);
+        (raw > 0).then_some(raw)
+    } else {
+        None
+    };
+    let iso_speed = if flags & CAPTURESTATS_FLAG_ISO_SPEED != 0 {
+        let raw = u32::from_le_bytes(item[36..40].try_into().ok()?);
+        (raw > 0).then_some(raw)
+    } else {
+        None
+    };
+    let (sensor_framerate_num, sensor_framerate_den) =
+        if flags & CAPTURESTATS_FLAG_SENSOR_FRAMERATE != 0 {
+            let raw = u64::from_le_bytes(item[72..80].try_into().ok()?);
+            let num = (raw >> 32) as u32;
+            let den = (raw & 0xFFFF_FFFF) as u32;
+            if num > 0 && den > 0 {
+                (Some(num), Some(den))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+    let stats = FrameCaptureStats {
+        exposure_time_100ns,
+        iso_speed,
+        sensor_framerate_num,
+        sensor_framerate_den,
+    };
+    if stats.exposure_time_100ns.is_some()
+        || stats.iso_speed.is_some()
+        || stats.sensor_framerate_num.is_some()
+    {
+        Some(Some(stats))
+    } else {
+        Some(None)
+    }
+}
+
 /// Walk the assembled Microsoft metadata item stream for one frame.
 ///
-/// Require the complete 16-byte FrameIllumination structure. Preserve
-/// compatibility with extensions and unknown flag/reserved bits: only the
-/// defined illumination bit is interpreted.
-fn illumination_in_frame(extra: &[u8]) -> Option<Illumination> {
+/// Require complete standard item structures (16 bytes for `FrameIllumination`,
+/// 80 bytes for `CaptureStats`). Preserve compatibility with extensions and
+/// unknown flag/reserved bits: only defined bits are interpreted.
+fn metadata_in_frame(extra: &[u8]) -> Option<ParsedFrameMetadata> {
     let mut at = 0usize;
-    let mut found = None;
+    let mut illumination = None;
+    let mut capture_stats: Option<Option<FrameCaptureStats>> = None;
     while at < extra.len() {
         let header = extra.get(at..at.checked_add(8)?)?;
         let id = u32::from_le_bytes(header[..4].try_into().ok()?);
@@ -341,27 +443,127 @@ fn illumination_in_frame(extra: &[u8]) -> Option<Illumination> {
                 return None;
             }
             let raw = u32::from_le_bytes(item[8..12].try_into().ok()?);
-            let illumination = if raw & 1 != 0 {
+            let parsed = if raw & 1 != 0 {
                 Illumination::Lit
             } else {
                 Illumination::Dark
             };
-            if found.is_some_and(|previous| previous != illumination) {
+            if illumination.is_some_and(|previous| previous != parsed) {
                 return None;
             }
-            found = Some(illumination);
+            illumination = Some(parsed);
+        } else if id == METADATA_ID_CAPTURE_STATS {
+            let parsed = parse_capture_stats_item(item)?;
+            if capture_stats.is_some_and(|previous| previous != parsed) {
+                return None;
+            }
+            capture_stats = Some(parsed);
         }
         at = end;
     }
-    found
+    Some(ParsedFrameMetadata {
+        illumination,
+        capture_stats: capture_stats.flatten(),
+    })
 }
 
-fn illumination_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<Illumination> {
+fn metadata_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<ParsedFrameMetadata> {
     const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
     if flags & V4L2_BUF_FLAG_ERROR != 0 {
         return None;
     }
-    parse_illumination(bytes)
+    parse_frame_metadata(bytes)
+}
+
+#[cfg(test)]
+fn illumination_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<Illumination> {
+    metadata_in_dequeued_buffer(bytes, flags).and_then(|meta| meta.illumination)
+}
+
+/// Minimum classified samples per class (`Lit` and `Dark`) before declaring
+/// firmware illumination metadata inverted.
+pub(crate) const INVERSION_MIN_SAMPLES_PER_CLASS: usize = 2;
+/// Minimum median brightness inversion (`median(dark) - median(lit)`) required
+/// to classify illumination flags as inverted; matches `ir_emitter::AUTOCONF_MIN_LIFT`.
+pub(crate) const INVERSION_MIN_DELTA: f64 = 20.0;
+/// Blown-out sensor threshold: if both `Lit` and `Dark` classes have median
+/// clipped pixel fraction strictly above this cutoff, inversion is not claimed.
+const INVERSION_SATURATED_MEDIAN_MAX: f64 = 0.50;
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 0 {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    } else {
+        Some(values[mid])
+    }
+}
+
+/// Detect buggy camera firmware that emits inverted `MetadataId_FrameIllumination`
+/// flags (marking bright emitter-on frames as `Dark` and dim emitter-off frames
+/// as `Lit`).
+///
+/// Requires at least [`INVERSION_MIN_SAMPLES_PER_CLASS`] finite-mean frames in
+/// each class, excludes blown-out bursts where both classes have median clipped
+/// fraction above 50%, and fires only when `median(dark) - median(lit) >= 20.0`.
+pub(crate) fn illumination_metadata_inverted(
+    means: &[f64],
+    flags: &[Option<Illumination>],
+    clipped: Option<&[f64]>,
+) -> bool {
+    let mut lit_means = Vec::new();
+    let mut dark_means = Vec::new();
+    let mut lit_clipped = Vec::new();
+    let mut dark_clipped = Vec::new();
+
+    for (i, (&mean, flag)) in means.iter().zip(flags.iter()).enumerate() {
+        if !mean.is_finite() {
+            continue;
+        }
+        let clipped_val =
+            clipped.map(|c| c.get(i).copied().filter(|v| v.is_finite()).unwrap_or(1.0));
+        match flag {
+            Some(Illumination::Lit) => {
+                lit_means.push(mean);
+                if let Some(c) = clipped_val {
+                    lit_clipped.push(c);
+                }
+            }
+            Some(Illumination::Dark) => {
+                dark_means.push(mean);
+                if let Some(c) = clipped_val {
+                    dark_clipped.push(c);
+                }
+            }
+            None => {}
+        }
+    }
+
+    if lit_means.len() < INVERSION_MIN_SAMPLES_PER_CLASS
+        || dark_means.len() < INVERSION_MIN_SAMPLES_PER_CLASS
+    {
+        return false;
+    }
+
+    if clipped.is_some() {
+        let lit_clip_med = median_f64(&mut lit_clipped).unwrap_or(1.0);
+        let dark_clip_med = median_f64(&mut dark_clipped).unwrap_or(1.0);
+        if lit_clip_med > INVERSION_SATURATED_MEDIAN_MAX
+            && dark_clip_med > INVERSION_SATURATED_MEDIAN_MAX
+        {
+            return false;
+        }
+    }
+
+    let (Some(lit_med), Some(dark_med)) = (median_f64(&mut lit_means), median_f64(&mut dark_means))
+    else {
+        return false;
+    };
+    dark_med - lit_med >= INVERSION_MIN_DELTA
 }
 
 /// Pick the frame to hand downstream, given what the camera said about each.
@@ -586,10 +788,11 @@ pub(crate) struct IlluminationLog {
     /// only ever printed, never opened.
     device: String,
     buffers: Vec<MappedBuffer>,
-    /// Illumination by image-buffer timestamp in microseconds. Timestamp
-    /// rather than dequeue order or sequence: it was measured identical across
-    /// both queues for every frame, and it survives a dropped metadata buffer.
-    by_timestamp: std::collections::HashMap<i64, Illumination>,
+    /// Parsed standard metadata by image-buffer timestamp in microseconds.
+    /// Timestamp rather than dequeue order or sequence: it was measured
+    /// identical across both queues for every frame, and it survives a dropped
+    /// metadata buffer.
+    by_timestamp: std::collections::HashMap<i64, ParsedFrameMetadata>,
     /// What the metadata node was set to before we changed it, so it can be
     /// put back; the format persists across close and would otherwise be left
     /// changed for the next process to open this camera.
@@ -1001,12 +1204,13 @@ impl IlluminationLog {
                 // not touch it until it is re-queued below; `used` is within
                 // the mapping.
                 let bytes = unsafe { std::slice::from_raw_parts(mapped.ptr as *const u8, used) };
-                if let Some(illum) = (buf.bytesused as usize <= mapped.len)
-                    .then(|| illumination_in_dequeued_buffer(bytes, buf.flags))
+                if let Some(parsed) = (buf.bytesused as usize <= mapped.len)
+                    .then(|| metadata_in_dequeued_buffer(bytes, buf.flags))
                     .flatten()
+                    .filter(|meta| meta.illumination.is_some() || meta.capture_stats.is_some())
                 {
                     let us = buf.timestamp.sec * 1_000_000 + buf.timestamp.usec;
-                    self.by_timestamp.insert(us, illum);
+                    self.by_timestamp.insert(us, parsed);
                 }
             }
             let mut again = zeroed_buffer(buf.index);
@@ -1027,7 +1231,16 @@ impl IlluminationLog {
 
     /// What the camera said about the image frame captured at `timestamp`.
     pub(crate) fn illumination_at(&self, timestamp_us: i64) -> Option<Illumination> {
-        self.by_timestamp.get(&timestamp_us).copied()
+        self.by_timestamp
+            .get(&timestamp_us)
+            .and_then(|meta| meta.illumination)
+    }
+
+    /// Capture statistics reported for the image frame captured at `timestamp_us`.
+    pub(crate) fn capture_stats_at(&self, timestamp_us: i64) -> Option<FrameCaptureStats> {
+        self.by_timestamp
+            .get(&timestamp_us)
+            .and_then(|meta| meta.capture_stats)
     }
 
     fn dequeue_buffer(&self, buf: &mut V4l2Buffer) -> bool {
@@ -1173,10 +1386,15 @@ impl Drop for IlluminationLog {
                 device.lock().unwrap().closed();
             }
         }
+        let classified = self
+            .by_timestamp
+            .values()
+            .filter(|meta| meta.illumination.is_some())
+            .count();
         irlume_common::dlog!(
             "{}: illumination metadata closed after {} classified frames",
             self.device,
-            self.by_timestamp.len()
+            classified
         );
     }
 }
@@ -2381,5 +2599,215 @@ mod tests {
         // here would silently request a format no driver has.
         assert_eq!(UVCH, u32::from_le_bytes(*b"UVCH"));
         assert_eq!(UVCM, u32::from_le_bytes(*b"UVCM"));
+    }
+
+    /// Build a Microsoft UVC 1.5 `KSCAMERA_METADATA_CAPTURESTATS` item
+    /// (`MetadataId_CaptureStats = 3`, 80 bytes, section 2.2.3.4.1).
+    fn capture_stats_item(
+        size: u32,
+        flags: u32,
+        exposure_time_100ns: u64,
+        iso_speed: u32,
+        sensor_framerate: u64,
+    ) -> Vec<u8> {
+        let mut item = vec![0u8; 80];
+        item[0..4].copy_from_slice(&3u32.to_le_bytes());
+        item[4..8].copy_from_slice(&size.to_le_bytes());
+        item[8..12].copy_from_slice(&flags.to_le_bytes());
+        item[16..24].copy_from_slice(&exposure_time_100ns.to_le_bytes());
+        item[36..40].copy_from_slice(&iso_speed.to_le_bytes());
+        item[72..80].copy_from_slice(&sensor_framerate.to_le_bytes());
+        item.truncate(size as usize);
+        item
+    }
+
+    #[test]
+    fn parse_frame_metadata_decodes_capture_stats_and_illumination_across_payload_split() {
+        // Flags: EXPOSURETIME (0x1) | ISOSPEED (0x4) | SENSORFRAMERATE (0x400) = 0x405.
+        let mut items = capture_stats_item(
+            80,
+            0x0000_0405,
+            40_000, // 4.0 ms in 100 ns units
+            400,
+            (30u64 << 32) | 1u64,
+        );
+        items.extend(illumination_item(true));
+
+        let expected = ParsedFrameMetadata {
+            illumination: Some(Illumination::Lit),
+            capture_stats: Some(FrameCaptureStats {
+                exposure_time_100ns: Some(40_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+        };
+
+        // Single fragment and split across two uvc_meta_buf packets at multiple
+        // boundaries inside the 80-byte CaptureStats body and across the item seam.
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&items, 0x8c)),
+            Some(expected)
+        );
+        for split in [1, 7, 19, 39, 75, 80, 84] {
+            let mut split_buf = metadata_fragment(&items[..split], 0x8c);
+            split_buf.extend(metadata_fragment(&items[split..], 0x8e));
+            assert_eq!(
+                parse_frame_metadata(&split_buf),
+                Some(expected),
+                "split {split}"
+            );
+            assert_eq!(
+                parse_illumination(&split_buf),
+                Some(Illumination::Lit),
+                "split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_frame_metadata_rejects_truncated_capture_stats_and_ignores_unset_or_zero_fields() {
+        // Truncated 79-byte CaptureStats record fails closed to None even when a
+        // valid FrameIllumination follows or precedes it.
+        let mut truncated = capture_stats_item(79, 0x0000_0405, 40_000, 400, (30u64 << 32) | 1);
+        truncated.extend(illumination_item(true));
+        let truncated_buf = metadata_fragment(&truncated, 0x8c);
+        assert_eq!(parse_frame_metadata(&truncated_buf), None);
+        assert_eq!(parse_illumination(&truncated_buf), None);
+
+        // Flags = 0 with non-zero body bytes leaves capture_stats None while
+        // preserving valid FrameIllumination.
+        let mut unset_flags = capture_stats_item(80, 0, 40_000, 400, (30u64 << 32) | 1);
+        unset_flags.extend(illumination_item(true));
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&unset_flags, 0x8c)),
+            Some(ParsedFrameMetadata {
+                illumination: Some(Illumination::Lit),
+                capture_stats: None,
+            })
+        );
+
+        // All flagged values zero (or SensorFramerate denominator zero) yields
+        // capture_stats None while keeping valid Illumination.
+        let mut zero_fields = capture_stats_item(80, 0x0000_0405, 0, 0, 30u64 << 32);
+        zero_fields.extend(illumination_item(false));
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&zero_fields, 0x8c)),
+            Some(ParsedFrameMetadata {
+                illumination: Some(Illumination::Dark),
+                capture_stats: None,
+            })
+        );
+
+        // SensorFramerate numerator zero is ignored while valid ISO survives.
+        let mut zero_num = capture_stats_item(80, 0x0000_0404, 0, 200, 1u64);
+        zero_num.extend(illumination_item(true));
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&zero_num, 0x8c)),
+            Some(ParsedFrameMetadata {
+                illumination: Some(Illumination::Lit),
+                capture_stats: Some(FrameCaptureStats {
+                    exposure_time_100ns: None,
+                    iso_speed: Some(200),
+                    sensor_framerate_num: None,
+                    sensor_framerate_den: None,
+                }),
+            })
+        );
+
+        // Conflicting duplicate CaptureStats items in one frame fail closed.
+        let mut conflicting = capture_stats_item(80, 0x0000_0001, 40_000, 0, 0);
+        conflicting.extend(capture_stats_item(80, 0x0000_0001, 50_000, 0, 0));
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&conflicting, 0x8c)),
+            None
+        );
+
+        // Identical duplicate CaptureStats items agree cleanly.
+        let identical = capture_stats_item(80, 0x0000_0001, 40_000, 0, 0).repeat(2);
+        assert_eq!(
+            parse_frame_metadata(&metadata_fragment(&identical, 0x8c)),
+            Some(ParsedFrameMetadata {
+                illumination: None,
+                capture_stats: Some(FrameCaptureStats {
+                    exposure_time_100ns: Some(40_000),
+                    iso_speed: None,
+                    sensor_framerate_num: None,
+                    sensor_framerate_den: None,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn illumination_metadata_inverted_requires_two_per_class_20_delta_and_unsaturated() {
+        use Illumination::{Dark, Lit};
+
+        // Classic inverted strobe: 2 Lit dim (20, 22), 2 Dark bright (75, 78).
+        assert!(illumination_metadata_inverted(
+            &[20.0, 22.0, 75.0, 78.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+
+        // Exact 20.0 delta boundary counts as inverted.
+        assert!(illumination_metadata_inverted(
+            &[20.0, 20.0, 40.0, 40.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            Some(&[0.0, 0.0, 0.0, 0.0]),
+        ));
+
+        // Normal strobe (Lit brighter than Dark) is not inverted.
+        assert!(!illumination_metadata_inverted(
+            &[80.0, 82.0, 15.0, 18.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+
+        // Fewer than 2 samples in either class is insufficient.
+        assert!(!illumination_metadata_inverted(
+            &[20.0, 75.0, 78.0],
+            &[Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+        assert!(!illumination_metadata_inverted(
+            &[20.0, 22.0, 78.0],
+            &[Some(Lit), Some(Lit), Some(Dark)],
+            None,
+        ));
+
+        // Delta below 20.0 does not trigger inversion.
+        assert!(!illumination_metadata_inverted(
+            &[20.0, 20.0, 39.9, 39.9],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+
+        // Non-finite means do not trigger inversion or panic.
+        assert!(!illumination_metadata_inverted(
+            &[f64::NAN, 22.0, 75.0, 78.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+        assert!(!illumination_metadata_inverted(
+            &[20.0, 22.0, f64::INFINITY, 78.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            None,
+        ));
+
+        // Blown-out sensor (both classes have median clipped > 0.50) returns false.
+        assert!(!illumination_metadata_inverted(
+            &[20.0, 22.0, 75.0, 78.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            Some(&[0.60, 0.70, 0.55, 0.80]),
+        ));
+
+        // Only the misflagged bright (Dark) class clipped while dark (Lit) is
+        // unclipped is still a real strobe inversion.
+        assert!(illumination_metadata_inverted(
+            &[20.0, 22.0, 240.0, 245.0],
+            &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
+            Some(&[0.0, 0.0, 0.80, 0.90]),
+        ));
     }
 }

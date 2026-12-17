@@ -171,6 +171,9 @@ pub enum SkipReason {
     /// Every connected pair carrying this key has an external side, and
     /// external cameras are forbidden (ADR-0029 §6).
     ExternalForbidden,
+    /// Every connected pair carrying this key is built into a laptop whose lid
+    /// is closed (docked closed-lid selection, ROADMAP).
+    LidClosed,
     /// Two or more connected pairs carry this complete key, so the enrolled
     /// unit cannot be told apart from another of its model (ADR-0024 §6).
     Indistinguishable,
@@ -220,7 +223,8 @@ pub enum RefusalCause {
 ///
 /// Every variant lists the connected enrolled pairs that were passed over,
 /// in rank order: each one skipped for a reason that does not depend on the
-/// requested mode (ambiguous, inactive, external, indistinguishable), and
+/// requested mode (ambiguous, inactive, external, lid closed,
+/// indistinguishable), and
 /// each one ranked above the choice that `eligible` turned down. An
 /// enrolled pair that is not connected is not listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +359,19 @@ impl ExternalCameraPolicy {
     }
 }
 
+/// Observed laptop lid posture used to skip built-in cameras while docked
+/// with the lid closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LidState {
+    /// Lid is open, state is unavailable, or host has no laptop lid (desktop).
+    #[default]
+    OpenOrUnknown,
+    /// Laptop lid is closed: built-in pairs (`rgb_fixed && ir_fixed`) are
+    /// skipped before any camera opens so enrolled external pairs can be
+    /// selected cleanly.
+    Closed,
+}
+
 /// [`select_bound_for_account`] with a per-class external-camera policy:
 /// the split built-in rule can exclude an external split candidate while
 /// external ordinary cameras stay allowed. Its skip reason is the same
@@ -363,8 +380,33 @@ impl ExternalCameraPolicy {
 pub fn select_bound_for_account_with<K: Clone>(
     connected: &[BoundCandidatePair<K>],
     account: &AccountCameras,
+    eligible: impl FnMut(CandidateScope) -> bool,
+    external: ExternalCameraPolicy,
+) -> SelectionOutcome<K> {
+    select_bound_for_account_with_lid(
+        connected,
+        account,
+        eligible,
+        external,
+        LidState::OpenOrUnknown,
+    )
+}
+
+/// [`select_bound_for_account_with`] with laptop lid posture.
+///
+/// When `lid` is [`LidState::Closed`], built-in candidates
+/// (`rgb_fixed && ir_fixed`) are excluded after the external-camera policy and
+/// before connected-twin indistinguishability. An enrolled key carried only by
+/// built-in candidates is reported as [`SkipReason::LidClosed`] and selection
+/// continues to later enrolled external candidates; when none is usable, the
+/// first ranked skip supplies the refusal cause.
+#[must_use]
+pub fn select_bound_for_account_with_lid<K: Clone>(
+    connected: &[BoundCandidatePair<K>],
+    account: &AccountCameras,
     mut eligible: impl FnMut(CandidateScope) -> bool,
     external: ExternalCameraPolicy,
+    lid: LidState,
 ) -> SelectionOutcome<K> {
     let primary = account.primary.as_ref().and_then(GroupPair::complete_key);
     if primary.is_none() && matches!(account.primary.as_ref(), Some(GroupPair::Split(_))) {
@@ -419,9 +461,19 @@ pub fn select_bound_for_account_with<K: Clone>(
             Some(SkipReason::AmbiguousGroups)
         } else if secondary && !account.secondary_active {
             Some(SkipReason::SecondaryInactive)
+        } else if allowed.is_empty() {
+            Some(SkipReason::ExternalForbidden)
         } else {
-            match allowed.as_slice() {
-                [] => Some(SkipReason::ExternalForbidden),
+            let usable: Vec<&BoundCandidatePair<K>> = if lid == LidState::Closed {
+                allowed
+                    .into_iter()
+                    .filter(|pair| !(pair.rgb_fixed && pair.ir_fixed))
+                    .collect()
+            } else {
+                allowed
+            };
+            match usable.as_slice() {
+                [] => Some(SkipReason::LidClosed),
                 [pair] if chosen.is_none() => {
                     if eligible(scope) {
                         chosen = Some((pair.key.clone(), scope));

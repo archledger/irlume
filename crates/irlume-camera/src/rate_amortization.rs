@@ -180,6 +180,13 @@ pub(crate) fn invalidate(key: &Key) {
         .remove(key);
 }
 
+/// Remove every cached completion record in this process. Called after a
+/// detected suspend-resume gap so post-resume sessions re-establish
+/// delivered-rate evidence cleanly.
+pub(crate) fn invalidate_all() {
+    cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// One held stream's evidence at its own startup decision, before peer drains.
 pub(super) struct Admission {
     reference: Option<Arc<Instant>>,
@@ -482,5 +489,20 @@ mod tests {
         assert_eq!(Reuse::for_key(Some(&yuyv_key)), Reuse::Recent);
 
         invalidate(&yuyv_key);
+    }
+
+    #[test]
+    fn invalidate_all_clears_every_cached_completion() {
+        let _g = env_lock();
+        let _env = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let rgb = Key::new("/dev/video-suspend-rgb", StreamRole::Rgb);
+        let ir = Key::new("/dev/video-suspend-ir", StreamRole::Ir);
+        force_completion(rgb.clone(), Some(Instant::now()));
+        force_completion(ir.clone(), Some(Instant::now()));
+        assert!(amortizable(&rgb));
+        assert!(amortizable(&ir));
+        invalidate_all();
+        assert!(!amortizable(&rgb));
+        assert!(!amortizable(&ir));
     }
 }

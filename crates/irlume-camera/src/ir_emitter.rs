@@ -4385,6 +4385,58 @@ fn override_memo() -> &'static OverrideMemo {
     MEMO.get_or_init(Default::default)
 }
 
+/// Clear remembered successful `IRLUME_IR_EMITTER` override decisions after a
+/// suspend-resume gap so post-resume USB re-enumeration re-validates emitter
+/// state cleanly. Preserves failed/refused (`applied == false`) entries so
+/// suspend never weakens the per-device write limiter, and leaves a poisoned
+/// mutex untouched (fail-closed write-limiter invariant).
+pub(crate) fn clear_override_memo() {
+    if let Ok(mut memo) = override_memo().lock() {
+        memo.retain(|_, decision| !decision.applied);
+    }
+}
+
+#[cfg(test)]
+fn suspend_test_override_key(applied: bool) -> OverrideKey {
+    OverrideKey {
+        rdev: 0xfeed_cafe,
+        configuration: 1,
+        interface_number: 0,
+        vid: 0x3277,
+        pid: 0x0059,
+        unit: 99,
+        selector: if applied { 1 } else { 2 },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_override_memo_for_test(applied: bool) {
+    if let Ok(mut memo) = override_memo().lock() {
+        memo.insert(
+            suspend_test_override_key(applied),
+            OverrideDecision {
+                payload: vec![1, 3, 2],
+                applied,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_memo_contains_for_test(applied: bool) -> bool {
+    override_memo()
+        .lock()
+        .is_ok_and(|memo| memo.contains_key(&suspend_test_override_key(applied)))
+}
+
+#[cfg(test)]
+pub(crate) fn remove_suspend_test_override_keys_for_test() {
+    if let Ok(mut memo) = override_memo().lock() {
+        memo.remove(&suspend_test_override_key(true));
+        memo.remove(&suspend_test_override_key(false));
+    }
+}
+
 /// What an apply path DID to the control, which is not the same question as
 /// whether the payload was accepted.
 ///
@@ -12915,6 +12967,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clear_override_memo_removes_cached_decisions() {
+        use std::os::fd::AsRawFd;
+
+        let _g = env_guard();
+        let f = non_uvc_fd();
+        let id = identity(0x3277, 0x0059);
+        let c = ctrl(24, 25, vec![1, 3, 2]);
+        let key = override_key(f.as_raw_fd(), &id, &c).unwrap();
+        override_memo().lock().unwrap().insert(
+            key,
+            OverrideDecision {
+                payload: c.payload.clone(),
+                applied: true,
+            },
+        );
+        assert!(override_memo().lock().unwrap().contains_key(&key));
+        clear_override_memo();
+        assert!(!override_memo().lock().unwrap().contains_key(&key));
+    }
+
     /// A variable that is SET but unusable must not read as "not set".
     ///
     /// Found in review of this PR, and it is defect pattern 3: `.ok()` and a
@@ -13054,6 +13127,7 @@ mod tests {
     #[test]
     fn the_write_record_is_locked_across_the_device_access() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _env = crate::testenv::env_lock();
 
         let f = non_uvc_fd();
         let fd = {

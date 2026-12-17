@@ -101,6 +101,11 @@ impl std::error::Error for IrTargetError {}
 
 impl IrCaptureTarget {
     #[must_use]
+    pub fn rgb_endpoint(&self) -> &str {
+        &self.rgb_endpoint
+    }
+
+    #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }

@@ -93,12 +93,21 @@ pub(crate) fn video_class_entry(node: &str) -> PathBuf {
             // Existing readers strip /dev/ before calling us, which also
             // strips a fixture prefix when TMPDIR is beneath /dev/shm.
             let with_dev = std::path::Path::new("/dev").join(node);
-            if let Ok(relative) = std::path::Path::new(node)
+            let resolved_dev = std::fs::canonicalize(&roots.dev).ok();
+            let relative = std::path::Path::new(node)
                 .strip_prefix(&roots.dev)
-                .or_else(|_| with_dev.strip_prefix(&roots.dev))
-            {
-                if let Some(name) = relative.file_name() {
-                    return video_class_root().join(name);
+                .ok()
+                .or_else(|| with_dev.strip_prefix(&roots.dev).ok())
+                .or_else(|| {
+                    resolved_dev
+                        .as_deref()
+                        .and_then(|root| std::path::Path::new(node).strip_prefix(root).ok())
+                });
+            if let Some(relative) = relative {
+                if relative.components().count() == 1 {
+                    if let Some(name) = relative.file_name() {
+                        return video_class_root().join(name);
+                    }
                 }
             }
         }

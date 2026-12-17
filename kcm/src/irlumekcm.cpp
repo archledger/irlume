@@ -8,6 +8,9 @@
 #include <KPluginMetaData>
 #include <KService>
 
+#include <QClipboard>
+#include <QGuiApplication>
+
 K_PLUGIN_CLASS_WITH_JSON(IrlumeKcm, "kcm_irlume.json")
 
 IrlumeKcm::IrlumeKcm(QObject *parent, const KPluginMetaData &data)
@@ -49,6 +52,16 @@ void IrlumeKcm::launchTui(const QString &page, const QString &origin)
     m_bridge.showTuiPage(page, 5000, [this](const QString &target) {
         openTerminal(target, m_launchOrigin);
     });
+}
+
+void IrlumeKcm::copyToClipboard(const QString &text)
+{
+    if (text.isEmpty()) {
+        return;
+    }
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        clipboard->setText(text);
+    }
 }
 
 void IrlumeKcm::openTerminal(const QString &page, const QString &origin)

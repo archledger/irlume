@@ -239,6 +239,20 @@ impl GuidanceReaderState {
             }
         }
     }
+
+    fn finish_detailed(&mut self, progress: &mut impl FnMut(AuthGuidance)) {
+        if let Self::Detailed {
+            active,
+            unknown_active,
+            ..
+        } = self
+        {
+            *unknown_active = false;
+            if active.take().is_some() {
+                progress(AuthGuidance::Clear);
+            }
+        }
+    }
 }
 
 fn read_guided_with_flag(
@@ -259,7 +273,7 @@ fn read_guided_with_flag(
     let (mut start, mut end) = (0, 0);
     let mut state = GuidanceReaderState::new(detailed);
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid verification stream");
-    loop {
+    let result = (|| loop {
         let n = reader.read(&mut bytes[end..])?;
         if n == 0 {
             return Err(invalid());
@@ -287,5 +301,7 @@ fn read_guided_with_flag(
         if end == bytes.len() {
             return Err(invalid());
         }
-    }
+    })();
+    state.finish_detailed(&mut progress);
+    result
 }

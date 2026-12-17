@@ -382,6 +382,77 @@ fn detailed_guidance_streams_multi_transitions_deduplicates_and_bounds_events() 
 }
 
 #[test]
+fn detailed_guidance_retires_active_hint_on_terminal_reply_and_error() {
+    use super::guidance::read_detailed_guided;
+    use crate::AuthGuidance::MoveCloser;
+
+    const MOVE_CLOSER: &[u8] = b"{\"AuthGuidance\":\"MoveCloser\"}\n";
+    const UNKNOWN: &[u8] = b"{\"AuthGuidance\":\"FutureHint\"}\n";
+    const ERR_REPLY: &[u8] = b"{\"Error\":\"busy\"}\n";
+
+    // Terminal replies without a preceding Clear retire an active known hint
+    // once; explicit Clear is not duplicated and unknown-only hints emit nothing.
+    for (bytes, want) in [
+        ([MOVE_CLOSER, RESULT].concat(), vec![MoveCloser, Clear]),
+        ([MOVE_CLOSER, ERR_REPLY].concat(), vec![MoveCloser, Clear]),
+        (
+            [MOVE_CLOSER, CLEAR, RESULT].concat(),
+            vec![MoveCloser, Clear],
+        ),
+        ([UNKNOWN, RESULT].concat(), vec![]),
+    ] {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&bytes).unwrap();
+        let mut events = vec![];
+        let reply =
+            read_detailed_guided(&client, Instant::now() + Duration::from_secs(2), |hint| {
+                events.push(hint)
+            })
+            .unwrap();
+        assert!(matches!(
+            reply,
+            Response::AuthResult { .. } | Response::Error(_)
+        ));
+        assert_eq!(events, want);
+    }
+
+    // Stream errors (EOF before terminal reply) also retire an active hint.
+    {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(MOVE_CLOSER).unwrap();
+        drop(peer);
+        let mut events = vec![];
+        let err = read_detailed_guided(&client, Instant::now() + Duration::from_secs(2), |hint| {
+            events.push(hint)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(events, vec![MoveCloser, Clear]);
+    }
+}
+
+fn accept_within(listener: &UnixListener, timeout: Duration) -> UnixStream {
+    let deadline = Instant::now() + timeout;
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for client connection"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream
+}
+
+#[test]
 fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
     let _guard = crate::testenv::lock();
     let path = std::env::temp_dir().join(format!(
@@ -390,10 +461,12 @@ fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
     ));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let prev = std::env::var_os("IRLUME_SOCKET");
     std::env::set_var("IRLUME_SOCKET", &path);
     let server = std::thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut first = accept_within(&listener, timeout);
         let mut line1 = String::new();
         BufReader::new(&first).read_line(&mut line1).unwrap();
         assert!(matches!(
@@ -407,7 +480,7 @@ fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
         ));
         first.write_all(b"{\"Error\":\"bad request\"}\n").unwrap();
 
-        let (mut second, _) = listener.accept().unwrap();
+        let mut second = accept_within(&listener, timeout);
         let mut line2 = String::new();
         BufReader::new(&second).read_line(&mut line2).unwrap();
         assert!(matches!(

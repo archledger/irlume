@@ -16,14 +16,17 @@
 // Usage: kcm_pagetest [<stand-in module> <host.qml> <fixtures dir>]
 // (the build supplies the defaults).
 
+#include <KPluginFactory>
 #include <KPluginMetaData>
 #include <KQuickConfigModule>
 #include <KQuickConfigModuleLoader>
 
 #include <QAbstractItemModel>
 #include <QApplication>
+#include <QClipboard>
 #include <QDir>
 #include <QEventLoop>
+#include <QGuiApplication>
 #include <QMap>
 #include <QMutex>
 #include <QMutexLocker>
@@ -899,6 +902,35 @@ int main(int argc, char **argv)
             const QString arrSummary = probe->property("summaryFromArray").toString();
             check(arrSummary == QLatin1String("irlume diagnostics summary\n[WARN] install-hygiene: extra binary\nPassing: 0, Informational: 0"),
                   QStringLiteral("formatDiagnosticsSummary skips null/invalid array items and trims blank version"));
+        }
+    }
+    // Exercise the production IrlumeKcm::copyToClipboard() directly on the real
+    // plugin without instantiating QML (so no external irlume process is run).
+    {
+        g_context = QStringLiteral("irlumekcm.copyToClipboard");
+        const KPluginMetaData realMeta(QStringLiteral(IRLUME_REAL_MODULE));
+        auto realResult = KPluginFactory::instantiatePlugin<KQuickConfigModule>(realMeta);
+        check(realResult && realResult.plugin != nullptr,
+              QStringLiteral("production kcm_irlume plugin instantiates: %1").arg(realResult.errorString));
+        std::unique_ptr<KQuickConfigModule> realModule(realResult.plugin);
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        check(clipboard != nullptr, QStringLiteral("offscreen QGuiApplication exposes a clipboard"));
+        if (realModule != nullptr && clipboard != nullptr) {
+            check(QLatin1String(realModule->metaObject()->className()) == QLatin1String("IrlumeKcm"),
+                  QStringLiteral("loaded plugin is production IrlumeKcm"));
+            clipboard->setText(QStringLiteral("seed-before-copy"));
+            const bool setOk = QMetaObject::invokeMethod(
+                realModule.get(), "copyToClipboard", Qt::DirectConnection,
+                Q_ARG(QString, QStringLiteral("model-cache")));
+            check(setOk, QStringLiteral("production IrlumeKcm::copyToClipboard invokes cleanly"));
+            check(clipboard->text() == QLatin1String("model-cache"),
+                  QStringLiteral("production copyToClipboard writes non-empty text to clipboard"));
+            const bool emptyOk = QMetaObject::invokeMethod(
+                realModule.get(), "copyToClipboard", Qt::DirectConnection,
+                Q_ARG(QString, QString()));
+            check(emptyOk, QStringLiteral("production IrlumeKcm::copyToClipboard accepts empty text cleanly"));
+            check(clipboard->text() == QLatin1String("model-cache"),
+                  QStringLiteral("production copyToClipboard ignores empty text and leaves clipboard unchanged"));
         }
     }
     g_context = QStringLiteral("all");

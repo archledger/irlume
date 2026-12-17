@@ -87,7 +87,8 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
     let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
 
     // Warm IR 5-delta continuity probe (twin already ready): 5 flush + 1 seed + 5 deltas = 11.
-    // Must retain the 6 post-flush raw YUYV frames (sequences 6..=11) verbatim.
+    // Must retain the 5 measured floor-passing post-flush raw YUYV frames (sequences 7..=11),
+    // excluding the unmeasured zero-delta seed (sequence 6).
     rate_amortization::test_support::force_completion(
         ir_key.clone(),
         Some(std::time::Instant::now()),
@@ -110,11 +111,11 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
     let retained = ir.take_retained_probe_frames(std::time::Instant::now());
     assert_eq!(
         retained.len(),
-        6,
-        "1 seed + 5 probe deltas after 5-frame IR flush"
+        5,
+        "5 measured probe deltas after 5-frame IR flush (zero-delta seed excluded)"
     );
     for (offset, frame) in retained.iter().enumerate() {
-        let seq = 6 + offset as u32;
+        let seq = 7 + offset as u32;
         assert_eq!(frame.sequence.raw(), seq);
         assert_eq!(frame.facts.sequence_raw(), seq);
         let y = (seq % 200) as u8;
@@ -123,6 +124,8 @@ fn probe_retention_enforces_capacity_and_ae_warmup_floor_with_raw_payloads() {
             frame.rate_evidence.latest_timestamp_us(),
             frame.timestamp.micros()
         );
+        assert!(frame.rate_evidence.window_count() > 0);
+        assert!(frame.rate_evidence.meets_floor());
     }
     assert!(retained.back().unwrap().rate_evidence.meets_floor());
     // Taking clears the ring so a second take yields nothing.
@@ -226,7 +229,7 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
         for _ in 0..6 {
             s.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
         }
-        assert_eq!(s.retained_probe_timestamps().len(), 6);
+        assert_eq!(s.retained_probe_timestamps().len(), 5);
         s
     };
 
@@ -421,7 +424,7 @@ fn test_yuyv_2x1_format() -> frame_provenance::ValidatedFormatIdentity {
 }
 
 #[test]
-fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all_ten_metadata() {
+fn ir_burst_reuses_retained_raw_yuyv_frames_through_latch_and_correlates_all_ten_metadata() {
     let _lock = crate::testenv::env_lock();
     let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
     let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
@@ -448,13 +451,13 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     drain_until_both_ready_with_hook(&mut ir, &ready, &cancelled, &mut 0, None, true, &mut |_| {})
         .expect("warm IR probe admission");
-    // 5 flush + 6 probe = 11 observations, 6 retained (sequences 6..=11).
+    // 5 flush + 1 seed + 5 measured deltas = 11 observations, 5 measured retained (seqs 7..=11).
     assert_eq!(ir.observations, 11);
     let retained_ts = ir.retained_probe_timestamps();
-    assert_eq!(retained_ts.len(), 6);
+    assert_eq!(retained_ts.len(), 5);
 
-    // Populate metadata for all 10 burst timestamps (6 retained + 4 fresh, seqs 6..=15).
-    let all_records = (6u32..=15).map(|seq| {
+    // Populate metadata for all 10 burst timestamps (5 retained + 5 fresh, seqs 7..=16).
+    let all_records = (7u32..=16).map(|seq| {
         let ts = 1_000_000 + i64::from(seq) * 66_667;
         let lit = seq % 2 == 0;
         (
@@ -480,22 +483,17 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
     ));
     let mut dec = IrDecoder::new(IrPixel::YuyvLuma, Quantization::LimitedRange);
     let mut retained = ir.take_retained_probe_frames(std::time::Instant::now());
-    assert_eq!(retained.len(), 6);
-    if let Some(log) = meta.as_mut() {
-        if retained.is_empty() {
-            log.begin_burst();
-        } else {
-            log.begin_burst_preserving_retained();
-        }
-    }
+    assert_eq!(retained.len(), 5);
+    begin_ir_burst_metadata(&mut meta, !retained.is_empty());
 
     let binding = test_frame_binding(contracts::StreamRole::Ir);
     let format = test_yuyv_2x1_format();
     let mut sequences = Vec::with_capacity(IR_BURST);
-    let mut stamps = Vec::with_capacity(IR_BURST);
     let mut contributors = Vec::with_capacity(IR_BURST);
     for _ in 0..IR_BURST {
-        let retained_frame = retained.pop_front();
+        let retained_frame = ir
+            .pop_retained_probe_frame(&mut retained)
+            .expect("retained boundary check passes");
         let (buf, bmeta, sequence, timestamp, frame_taken, rate_evidence) =
             if let Some(frame) = retained_frame.as_ref() {
                 (
@@ -523,8 +521,11 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
         );
         let decoded = dec.decode(buf, 2, 1);
         assert_eq!(decoded.len(), 2);
+        if retained_frame.is_some() {
+            ir.check_dequeue_boundary()
+                .expect("post-decode retained boundary check passes");
+        }
         sequences.push(sequence.raw());
-        stamps.push(bmeta.timestamp_micros());
         let illum = meta
             .as_ref()
             .and_then(|log| log.illumination_at(bmeta.timestamp_micros()));
@@ -554,9 +555,9 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
             .expect("valid single evidence"),
         );
     }
-    // Only 4 fresh frames were dequeued (11 + 4 = 15 total instead of 21).
-    assert_eq!(ir.observations, 15);
-    assert_eq!(sequences, (6..=15).collect::<Vec<u32>>());
+    // Only 5 fresh frames were dequeued (11 + 5 = 16 total instead of 21).
+    assert_eq!(ir.observations, 16);
+    assert_eq!(sequences, (7..=16).collect::<Vec<u32>>());
     assert_eq!(latch.as_ref().unwrap().inspected(), IR_BURST as u64);
     let agg = checked_aggregate_provenance(
         contributors,
@@ -592,17 +593,17 @@ fn ir_burst_reuses_six_retained_raw_yuyv_frames_through_latch_and_correlates_all
     )
     .expect("warm IR probe admission");
     let mut bad_retained = ir_bad.take_retained_probe_frames(std::time::Instant::now());
-    assert_eq!(bad_retained.len(), 6);
+    assert_eq!(bad_retained.len(), 5);
     let mut bad_latch =
         yuyv_exposure::YuyvContentLatch::new(yuyv_exposure::tests_support::limited_2x1());
-    let mut latched = false;
-    while let Some(frame) = bad_retained.pop_front() {
-        if bad_latch.observe(frame.payload.as_slice()).is_some() {
-            latched = true;
-        }
+    while let Some(frame) = ir_bad
+        .pop_retained_probe_frame(&mut bad_retained)
+        .expect("boundary check")
+    {
+        let _ = bad_latch.observe(frame.payload.as_slice());
     }
     assert!(
-        latched,
+        bad_latch.refusal().is_some(),
         "raw YUYV chroma violation in a retained frame must trip YuyvContentLatch before decode"
     );
 
@@ -687,7 +688,7 @@ fn rgb_burst_reuses_five_retained_post_warmup_frames_and_clears_on_warmup_discar
     // Case C: warm_up_ae_discards executing >= 1 discard clears retained frames first.
     let mut rgb3 = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 40, 66_667);
     rgb3.enable_probe_retention(RGB_BURST, 1);
-    for _ in 0..5 {
+    for _ in 0..6 {
         rgb3.next_discarded_tracking_parks_inner(&mut 0, true)
             .unwrap();
     }
@@ -752,7 +753,7 @@ fn retained_probe_frames_discarded_when_stale_or_epoch_mismatched() {
         exact
             .take_retained_probe_frames(newest_at + MAX_RETAINED_FRAME_AGE)
             .len(),
-        6
+        5
     );
 
     // Epoch mismatch is rejected and cleared even when frames were not cleared.
@@ -765,7 +766,6 @@ fn retained_probe_frames_discarded_when_stale_or_epoch_mismatched() {
 
     rate_amortization::test_support::force_completion(key, None);
 }
-
 #[test]
 fn capture_pair_with_skew_guard_protects_brio_parallel_and_preserves_15fps_laptops() {
     let _lock = crate::testenv::env_lock();
@@ -782,7 +782,7 @@ fn capture_pair_with_skew_guard_protects_brio_parallel_and_preserves_15fps_lapto
             ir.next_discarded_tracking_parks_inner(&mut 0, true)
                 .unwrap();
         }
-        assert_eq!(ir.retained_probe_timestamps().len(), 6);
+        assert_eq!(ir.retained_probe_timestamps().len(), 5);
         ir
     };
 
@@ -795,7 +795,7 @@ fn capture_pair_with_skew_guard_protects_brio_parallel_and_preserves_15fps_lapto
         laptop_ir
             .take_retained_probe_frames(std::time::Instant::now())
             .len(),
-        6
+        5
     );
 
     // BRIO parallel (BRIO_RGB_AE_WARMUP = 14): RGB observed 9 < 15 -> warmup unsatisfied -> clear IR.
@@ -809,7 +809,6 @@ fn capture_pair_with_skew_guard_protects_brio_parallel_and_preserves_15fps_lapto
 
     rate_amortization::test_support::force_completion(key, None);
 }
-
 #[test]
 fn diagnostics_keep_probe_retention_disabled() {
     let lib = include_str!("lib.rs");
@@ -863,7 +862,7 @@ fn rate_amortization_disable_prevents_probe_retention_and_consumption() {
         for _ in 0..6 {
             s.next_discarded_tracking_parks_inner(&mut 0, true).unwrap();
         }
-        assert_eq!(s.retained_probe_timestamps().len(), 6);
+        assert_eq!(s.retained_probe_timestamps().len(), 5);
         s
     };
 
@@ -886,6 +885,245 @@ fn rate_amortization_disable_prevents_probe_retention_and_consumption() {
         ir.next_discarded_tracking_parks_inner(&mut 0, true)
             .unwrap();
         assert!(ir.retained_probe_timestamps().is_empty());
+    }
+
+    rate_amortization::test_support::force_completion(key, None);
+}
+#[test]
+fn probe_retention_keeps_only_contiguous_measured_passing_suffix_and_stays_off_after_corruption() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let node = "/dev/video-probe-suffix-and-corrupt";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    rate_amortization::test_support::force_completion(key.clone(), Some(std::time::Instant::now()));
+
+    let make_delta_stream = |deltas_us: Vec<i64>| {
+        let mut frames = std::collections::VecDeque::with_capacity(deltas_us.len());
+        let mut micros = 1_000_000i64;
+        for (idx, dt) in deltas_us.into_iter().enumerate() {
+            let sequence = (idx + 1) as u32;
+            micros += dt;
+            let payload = vec![(sequence % 200) as u8, 128, (sequence % 200) as u8, 128];
+            let metadata = v4l::buffer::Metadata {
+                bytesused: payload.len() as u32,
+                sequence,
+                flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                timestamp: v4l::timestamp::Timestamp::new(micros / 1_000_000, micros % 1_000_000),
+                ..v4l::buffer::Metadata::default()
+            };
+            frames.push_back((payload, metadata));
+        }
+        let fixture = RawPayloadContinuityFixture {
+            fourcc: *b"YUYV",
+            width: 2,
+            height: 1,
+            stride: 4,
+            current_payload: Vec::new(),
+            frames,
+        };
+        TrackedStream::new(fixture, role_config(contracts::StreamRole::Ir))
+            .with_rate_amortization(node)
+    };
+
+    // 1a. Warm IR probe with 5 flush frames, 1 zero-delta seed (seq 6), then
+    // deltas [100ms, 60ms, 60ms, 60ms, 60ms]: cumulative rates are 10.00,
+    // 12.50, 13.64, 14.29 (all below the 15 fps * 96% = 14.40 fps floor) and
+    // 14.71 fps (PASS at seq 11). Only seq 11 may be reused.
+    let mut ir = make_delta_stream(vec![
+        66_667, 66_667, 66_667, 66_667, 66_667, // 5 flush (seqs 1..=5)
+        66_667, // seed (seq 6)
+        100_000, // delta 1 -> 10.00 fps (FAIL, seq 7)
+        60_000,  // delta 2 -> 12.50 fps (FAIL, seq 8)
+        60_000,  // delta 3 -> 13.64 fps (FAIL, seq 9)
+        60_000,  // delta 4 -> 14.29 fps (FAIL, seq 10)
+        60_000,  // delta 5 -> 14.71 fps (PASS, seq 11)
+        66_667, 66_667, 66_667, 66_667, 66_667,
+    ]);
+    ir.enable_probe_retention(IR_BURST, 1);
+    let ready = std::sync::atomic::AtomicUsize::new(1);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    drain_until_both_ready_with_hook(&mut ir, &ready, &cancelled, &mut 0, None, true, &mut |_| {})
+        .expect("overall 14.71 fps warm probe passes");
+    let retained = ir.take_retained_probe_frames(std::time::Instant::now());
+    let seqs: Vec<u32> = retained.iter().map(|f| f.sequence.raw()).collect();
+    assert_eq!(
+        seqs,
+        vec![11],
+        "only the contiguous suffix passing the per-frame IR floor (14.40 fps) may be reused"
+    );
+    assert!(retained
+        .iter()
+        .all(|f| f.rate_evidence.window_count() > 0 && f.rate_evidence.meets_floor()));
+
+    // 1b. Deltas [100ms (10.00 FAIL), 40ms (14.29 FAIL), 60ms (15.00 PASS),
+    // 60ms (15.38 PASS), 60ms (15.63 PASS)] keep the 3-frame passing suffix [9, 10, 11].
+    let mut ir_suffix = make_delta_stream(vec![
+        66_667, 66_667, 66_667, 66_667, 66_667, // 5 flush (seqs 1..=5)
+        66_667, // seed (seq 6)
+        100_000, // delta 1 -> 10.00 fps (FAIL, seq 7)
+        40_000,  // delta 2 -> 14.29 fps (FAIL, seq 8)
+        60_000,  // delta 3 -> 15.00 fps (PASS, seq 9)
+        60_000,  // delta 4 -> 15.38 fps (PASS, seq 10)
+        60_000,  // delta 5 -> 15.63 fps (PASS, seq 11)
+        66_667, 66_667,
+    ]);
+    ir_suffix.enable_probe_retention(IR_BURST, 1);
+    let ready_suffix = std::sync::atomic::AtomicUsize::new(1);
+    drain_until_both_ready_with_hook(
+        &mut ir_suffix,
+        &ready_suffix,
+        &cancelled,
+        &mut 0,
+        None,
+        true,
+        &mut |_| {},
+    )
+    .expect("overall 15.63 fps warm probe passes");
+    let suffix_retained = ir_suffix.take_retained_probe_frames(std::time::Instant::now());
+    let suffix_seqs: Vec<u32> = suffix_retained.iter().map(|f| f.sequence.raw()).collect();
+    assert_eq!(suffix_seqs, vec![9, 10, 11]);
+    assert!(suffix_retained
+        .iter()
+        .all(|f| f.rate_evidence.window_count() > 0 && f.rate_evidence.meets_floor()));
+
+    // 2. Driver-marked corruption taints the fill: subsequent sound frames may
+    // still establish rate evidence (enough to roll past the corrupt gap and
+    // pass the floor), but must not repopulate the retained ring.
+    let mut ir_corrupt = raw_yuyv_stream(contracts::StreamRole::Ir, node, 60, 66_667);
+    ir_corrupt.enable_probe_retention(IR_BURST, 1);
+    for _ in 0..3 {
+        ir_corrupt
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    ir_corrupt
+        .stream_mut()
+        .unwrap()
+        .frames
+        .front_mut()
+        .unwrap()
+        .1
+        .flags |= v4l::buffer::Flags::ERROR;
+    ir_corrupt
+        .next_discarded_tracking_parks_inner(&mut 0, true)
+        .unwrap();
+    assert!(ir_corrupt.retained_probe_timestamps().is_empty());
+    for _ in 0..32 {
+        ir_corrupt
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    assert!(
+        ir_corrupt.current_window_meets_floor(),
+        "sound frames after corruption still establish rate evidence"
+    );
+    assert!(
+        ir_corrupt.retained_probe_timestamps().is_empty(),
+        "corruption must keep retention disabled for the remainder of the fill"
+    );
+    assert!(
+        ir_corrupt
+            .take_retained_probe_frames(std::time::Instant::now())
+            .is_empty(),
+        "Sample 1 must capture fresh after driver-marked corruption during the fill"
+    );
+
+    rate_amortization::test_support::force_completion(key, None);
+}
+
+#[test]
+fn retained_ir_frames_recheck_live_privacy_boundary_before_delivery() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let node = "/dev/video-probe-privacy-boundary";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    rate_amortization::test_support::force_completion(key.clone(), Some(std::time::Instant::now()));
+
+    // Helper: produce 10 valid retained frames (full IR_BURST) from a software
+    // fixture so zero fresh dequeues would occur if privacy were not rechecked.
+    let mut donor = raw_yuyv_stream(contracts::StreamRole::Ir, node, 40, 66_667);
+    donor.enable_probe_retention(IR_BURST, 1);
+    for _ in 0..(1 + IR_BURST) {
+        donor
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    let donor_frames = donor.take_retained_probe_frames(std::time::Instant::now());
+    assert_eq!(donor_frames.len(), IR_BURST);
+
+    // Test both pre-delivery (call 1) and post-delivery (call 2) privacy
+    // transitions while consuming a full 10-frame retained IR burst.
+    for fail_at in [1usize, 2usize] {
+        let format = fake_format(b"YUYV");
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.fail_dequeue_boundary_at = Some(fail_at);
+        let cam_stream = CameraStateStream::open(state, node, &(), &format)
+            .expect("stream opens before simulated privacy transition");
+        let mut tracked =
+            TrackedStream::new(cam_stream, role_config(contracts::StreamRole::Ir))
+                .with_rate_amortization(node);
+        for step in 0..=5i64 {
+            tracked
+                .rate_window
+                .observe_success(1_000_000 + step * 66_667)
+                .unwrap();
+        }
+        tracked.probe_retention = ProbeRetention::Enabled {
+            capacity: IR_BURST,
+            min_sound_observation: 1,
+            frames: donor_frames
+                .iter()
+                .map(|f| RetainedFrame {
+                    payload: f.payload.clone(),
+                    facts: f.facts.clone(),
+                    sequence: f.sequence,
+                    timestamp: f.timestamp,
+                    observed_at: std::time::Instant::now(),
+                    rate_evidence: f.rate_evidence,
+                })
+                .collect(),
+            epoch: tracked.retention_epoch,
+            tainted_by_corruption: false,
+        };
+
+        let mut retained = tracked.take_retained_probe_frames(std::time::Instant::now());
+        assert_eq!(retained.len(), IR_BURST);
+        let result: std::io::Result<()> = (|| {
+            let popped = tracked.pop_retained_probe_frame(&mut retained)?;
+            assert!(popped.is_some());
+            tracked.check_dequeue_boundary()?;
+            Ok(())
+        })();
+        let err = result.expect_err("live privacy transition must refuse retained IR delivery");
+        assert!(
+            err.to_string().contains("privacy boundary failure"),
+            "fail_at={fail_at}: {err}"
+        );
+        assert!(
+            tracked.stream_mut().unwrap().take_privacy_refusal(),
+            "fail_at={fail_at}: privacy_refused must be recorded so capture_with_stats runs teardown"
+        );
+        assert!(
+            tracked.retained_probe_timestamps().is_empty(),
+            "fail_at={fail_at}: remaining retained frames must be cleared on refusal"
+        );
+        if fail_at == 1 {
+            assert!(
+                retained.is_empty(),
+                "pre-delivery refusal must clear the local retained queue"
+            );
+        }
+        let log = calls.borrow();
+        assert!(
+            log.contains(&"privacy_refusal"),
+            "fail_at={fail_at}: require_dequeue_boundary must run: {log:?}"
+        );
+        assert!(
+            !log.contains(&"dequeue"),
+            "fail_at={fail_at}: refused retained delivery must not fall through to fresh dequeue: {log:?}"
+        );
     }
 
     rate_amortization::test_support::force_completion(key, None);

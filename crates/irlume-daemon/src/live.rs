@@ -553,9 +553,11 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
         ListSplitAuthorizations | SplitStatus => return None,
         SetupIrEmitter { dry_run } => (K::CameraSetup, !dry_run),
         TuneCaptureMode { .. } => (K::CaptureQualification, true),
-        CaptureModeStatus | CameraDiagnostics | SelfTest { .. } | SupportProbe { .. } => {
-            (K::CameraDiagnostics, false)
-        }
+        CaptureModeStatus
+        | CameraDiagnostics
+        | CameraDiagnosticsWithOptions(_)
+        | SelfTest { .. }
+        | SupportProbe { .. } => (K::CameraDiagnostics, false),
         ListProfiles { .. } => (K::ProfileRead, false),
         DeleteProfile { .. }
         | DeleteAllFaceData { .. }

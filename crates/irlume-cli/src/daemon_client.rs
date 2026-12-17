@@ -136,8 +136,46 @@ pub(crate) fn daemon_request_observed(
         req
     };
     // Trust changes allow OS approval, queue admission and the worker budget.
+    // Parameterized camera diagnostics (especially multi-format comparison)
+    // run under a 240 s daemon budget and need headroom above the 120 s default.
     // Other operations keep their existing timeout, including authentication.
-    let seconds = if matches!(
+    let seconds = request_timeout_secs(req);
+    irlume_common::client::request_with_timeout(req, std::time::Duration::from_secs(seconds))
+        .map(|reply| match reply {
+            Response::Error(message)
+                if message == "bad request"
+                    && matches!(req, Request::BackendProfileMutation { .. }) =>
+            {
+                Response::Error(
+                    "this operation needs a newer irlumed; restart it after the upgrade and list profiles again"
+                        .into(),
+                )
+            }
+            Response::Error(message)
+                if message == "bad request"
+                    && matches!(req, Request::CameraDiagnosticsWithOptions(_)) =>
+            {
+                Response::Error(
+                    "running irlumed does not support --concurrent / --rgb-format / --compare-formats yet; restart or upgrade irlumed"
+                        .into(),
+                )
+            }
+            reply => reply,
+        })
+        .map_err(|e| {
+            // The connect-failure message already names irlumed and the exact
+            // fix (client.rs); only append the hint where it adds information.
+            let m = e.to_string();
+            if m.contains("irlumed") {
+                m
+            } else {
+                format!("{m} (is irlumed running?)")
+            }
+        })
+}
+
+pub(crate) fn request_timeout_secs(req: &irlume_common::Request) -> u64 {
+    if matches!(
         req,
         irlume_common::Request::Enroll { .. }
             | irlume_common::Request::EnrollOn { .. }
@@ -153,28 +191,12 @@ pub(crate) fn daemon_request_observed(
             | irlume_common::Request::DeleteAllFaceData { .. }
             | irlume_common::Request::BackendProfileMutation { .. }
             | irlume_common::Request::ForgetRecognizer { .. }
+            | irlume_common::Request::CameraDiagnosticsWithOptions(_)
     ) {
         380
     } else {
         120
-    };
-    irlume_common::client::request_with_timeout(req, std::time::Duration::from_secs(seconds))
-        .map(|reply| match reply {
-            Response::Error(message) if message == "bad request" && matches!(req, Request::BackendProfileMutation { .. }) => {
-                Response::Error("this operation needs a newer irlumed; restart it after the upgrade and list profiles again".into())
-            }
-            reply => reply,
-        })
-        .map_err(|e| {
-            // The connect-failure message already names irlumed and the exact
-            // fix (client.rs); only append the hint where it adds information.
-            let m = e.to_string();
-            if m.contains("irlumed") {
-                m
-            } else {
-                format!("{m} (is irlumed running?)")
-            }
-        })
+    }
 }
 
 /// A short-budget status poll (TUI periodic refresh): a busy/wedged daemon fails

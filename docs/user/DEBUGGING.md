@@ -88,7 +88,15 @@ Most camera misbehavior has a kernel-level explanation in `uvcvideo`'s per-USB-I
 
 Link any matching quirk entry when filing a hardware report.
 
-**After a major kernel upgrade:** Upstream `uvcvideo` timestamping and metadata delivery changes (such as the 6.12.97 partial-metadata fix) affect pairing skew. Re-run `sudo irlume camera-tune` and inspect `irlume camera diagnostics --json` for drift.
+**After a major kernel upgrade:** Upstream `uvcvideo` timestamping and metadata delivery changes (such as the 6.12.97 partial-metadata fix) affect pairing skew. Re-run `sudo irlume camera-tune` and inspect `irlume camera diagnostics` (or `irlume camera diagnostics --json`) for drift.
+
+**Testing concurrent USB/ISP bandwidth and RGB pixel formats:** Some USB 2.0 or composite laptops deliver 30 fps RGB solo in `YUYV` but drop below the 15 fps floor once IR streams simultaneously. Compare every advertised decodable RGB format (`YUYV`, `NV12`, `MJPG`) under live concurrent streaming without altering your saved capture schedule or qualifications:
+
+```sh
+irlume camera diagnostics --concurrent --compare-formats
+```
+
+Pass `--rgb-format mjpg` (or `yuyv` / `nv12` / `auto`) to test a single format, or add `--json` for Contract 1 machine output suitable for bug reports.
 
 ## Fingerprint reader stopped responding
 

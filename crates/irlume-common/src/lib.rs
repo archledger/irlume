@@ -1007,6 +1007,12 @@ pub enum Request {
     /// per present role and reports the measured evidence; a below-floor stream
     /// is returned as a measured `fail`, never degraded to English.
     CameraDiagnostics,
+    /// Parameterized delivered-rate diagnostics for the configured camera pair
+    /// (concurrent streaming, explicit decodable RGB format override, or
+    /// multi-format comparison). Same privilege posture as
+    /// [`Request::CameraDiagnostics`] (`AnyPeer` at the active seat for
+    /// non-root callers); an older daemon answers `Response::Error("bad request")`.
+    CameraDiagnosticsWithOptions(CameraDiagnosticsOptions),
     /// Read the daemon's bounded, structurally share-safe diagnostic snapshot.
     SupportSnapshot { since_ms: u64 },
     /// Copy current daemon worker metadata and passive camera inventory.
@@ -2502,6 +2508,74 @@ pub enum Response {
     },
 }
 
+/// Explicit decodable RGB pixel format override for `camera diagnostics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticRgbFormat {
+    /// Uncompressed YUYV 4:2:2.
+    Yuyv,
+    /// Uncompressed NV12 4:2:0.
+    Nv12,
+    /// Motion-JPEG.
+    Mjpg,
+}
+
+impl DiagnosticRgbFormat {
+    /// Four-character V4L2 pixel format code.
+    #[must_use]
+    pub const fn as_fourcc(self) -> [u8; 4] {
+        match self {
+            Self::Yuyv => *b"YUYV",
+            Self::Nv12 => *b"NV12",
+            Self::Mjpg => *b"MJPG",
+        }
+    }
+
+    /// Uppercase printable V4L2 fourcc label (`"YUYV"`, `"NV12"`, or `"MJPG"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuyv => "YUYV",
+            Self::Nv12 => "NV12",
+            Self::Mjpg => "MJPG",
+        }
+    }
+
+    /// Parse a CLI format value (`"yuyv"`, `"nv12"`, or `"mjpg"`, ASCII case-insensitive).
+    #[must_use]
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("yuyv") {
+            Some(Self::Yuyv)
+        } else if raw.eq_ignore_ascii_case("nv12") {
+            Some(Self::Nv12)
+        } else if raw.eq_ignore_ascii_case("mjpg") {
+            Some(Self::Mjpg)
+        } else {
+            None
+        }
+    }
+}
+
+/// Options for [`Request::CameraDiagnosticsWithOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CameraDiagnosticsOptions {
+    /// Stream RGB and IR simultaneously under one paired Diagnostics lease.
+    #[serde(default)]
+    pub concurrent: bool,
+    /// Test one explicit decodable RGB format. Mutually exclusive with `compare_formats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb_format: Option<DiagnosticRgbFormat>,
+    /// Measure every advertised decodable RGB format in `DECODABLE_RGB` order
+    /// (at most 3 passes). Mutually exclusive with `rgb_format: Some(_)`.
+    #[serde(default)]
+    pub compare_formats: bool,
+    /// Opt into structured [`Response::OperationError`] replies for `--json`
+    /// consumers so `camera-busy`, `not-authorized`, `deadline-expired`, and
+    /// `retryable: true` preemption errors stay distinct.
+    #[serde(default)]
+    pub structured_errors: bool,
+}
+
 /// One logical stream role's delivered-rate measurement, as a plain serializable
 /// DTO with no camera-crate dependency. Carried by [`Error::DeliveredRate`] and
 /// embedded in [`Response::CameraDiagnostics`] so a caller can act on an
@@ -2542,6 +2616,20 @@ pub struct CameraStreamRateEvidence {
     pub latest_timestamp_us: i64,
     /// Stream epoch the evidence belongs to.
     pub stream_epoch: u64,
+    /// Negotiated V4L2 pixel format fourcc (e.g. `"YUYV"`, `"MJPG"`, `"NV12"`, `"GREY"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourcc: Option<String>,
+    /// Negotiated frame width in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Negotiated frame height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Faulty startup V4L2 buffers parked during paired concurrent rate
+    /// establishment before the delivered-rate window began (omitted when zero
+    /// or on sequential bursts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_startup_buffers: Option<u32>,
 }
 
 /// One role's diagnostic result: whether it is known, its state, and the exact
@@ -2591,6 +2679,20 @@ pub struct CameraIlluminationState {
     pub ambient_observed: Option<bool>,
 }
 
+/// One RGB format pass inside [`CameraDiagnosticsReport::comparisons`] when
+/// `--compare-formats` was requested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraFormatDiagnostic {
+    /// Requested RGB pixel format fourcc for this pass (`"YUYV"`, `"NV12"`, or `"MJPG"`).
+    pub rgb_format: String,
+    pub rgb: CameraRoleDiagnostic,
+    pub ir: CameraRoleDiagnostic,
+    pub skew_us: Option<i64>,
+    pub capture_strategy: String,
+    #[serde(default)]
+    pub illumination: Option<CameraIlluminationState>,
+}
+
 /// Complete machine diagnostic report for [`Response::CameraDiagnostics`].
 ///
 /// Deliberately free of device paths, account identity, and template data.
@@ -2601,13 +2703,18 @@ pub struct CameraDiagnosticsReport {
     /// Same-domain RGB/IR skew in microseconds. `None` means unknown (the two
     /// latest timestamps do not share clock and source, or a role is missing).
     pub skew_us: Option<i64>,
-    /// Capture strategy used by the diagnostic (`"burst"`, `"streaming"`, …).
+    /// Capture strategy used by the diagnostic (`"burst"`, `"concurrent"`, ...).
     pub capture_strategy: String,
     /// MS-XU illumination metadata stream state for the IR node. `None` on an
     /// RGB-only pair (there is no IR node to probe). Reports written before
     /// #568 deserialize this as `None`.
     #[serde(default)]
     pub illumination: Option<CameraIlluminationState>,
+    /// Per-format comparison passes in `DECODABLE_RGB` order when
+    /// `--compare-formats` was requested; empty and omitted on single-run
+    /// diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<CameraFormatDiagnostic>,
 }
 
 /// Crate-wide error type.
@@ -3592,6 +3699,10 @@ mod tests {
             source: "end_of_frame".to_string(),
             latest_timestamp_us: 123_456_789,
             stream_epoch: 1,
+            fourcc: None,
+            width: None,
+            height: None,
+            parked_startup_buffers: None,
         };
 
         // snake_case JSON round-trips every field exactly.
@@ -3656,6 +3767,7 @@ mod tests {
                 frames_lit: Some(5),
                 ambient_observed: Some(true),
             }),
+            comparisons: Vec::new(),
         };
         let json = serde_json::to_value(&report).expect("serialize");
         assert_eq!(json["illumination"]["node"], "present");
@@ -4996,5 +5108,190 @@ mod live_status_request_tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn diagnostic_rgb_format_parse_and_fourcc() {
+        use super::DiagnosticRgbFormat;
+
+        for (raw, want, fourcc, text) in [
+            ("yuyv", DiagnosticRgbFormat::Yuyv, *b"YUYV", "YUYV"),
+            ("YUYV", DiagnosticRgbFormat::Yuyv, *b"YUYV", "YUYV"),
+            ("Nv12", DiagnosticRgbFormat::Nv12, *b"NV12", "NV12"),
+            ("mjpg", DiagnosticRgbFormat::Mjpg, *b"MJPG", "MJPG"),
+            ("MJPG", DiagnosticRgbFormat::Mjpg, *b"MJPG", "MJPG"),
+        ] {
+            let parsed = DiagnosticRgbFormat::parse_cli(raw).expect("valid rgb format");
+            assert_eq!(parsed, want);
+            assert_eq!(parsed.as_fourcc(), fourcc);
+            assert_eq!(parsed.as_str(), text);
+        }
+
+        for invalid in ["", "auto", "rgb3", "grey", "mjpeg", "yuy2", " yuyv "] {
+            assert_eq!(
+                DiagnosticRgbFormat::parse_cli(invalid),
+                None,
+                "unexpectedly accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_diagnostics_options_defaults_and_request_wire_compat() {
+        use super::{CameraDiagnosticsOptions, DiagnosticRgbFormat, Request};
+
+        let defaulted: CameraDiagnosticsOptions =
+            serde_json::from_str("{}").expect("empty object defaults");
+        assert_eq!(defaulted, CameraDiagnosticsOptions::default());
+        assert!(!defaulted.concurrent);
+        assert_eq!(defaulted.rgb_format, None);
+        assert!(!defaulted.compare_formats);
+        assert!(!defaulted.structured_errors);
+
+        // Plain CameraDiagnostics remains an unchanged unit variant for older daemons.
+        assert_eq!(
+            serde_json::to_string(&Request::CameraDiagnostics).expect("serialize legacy"),
+            r#""CameraDiagnostics""#
+        );
+
+        let req = Request::CameraDiagnosticsWithOptions(CameraDiagnosticsOptions {
+            concurrent: true,
+            rgb_format: Some(DiagnosticRgbFormat::Mjpg),
+            compare_formats: false,
+            structured_errors: true,
+        });
+        let encoded = serde_json::to_string(&req).expect("serialize options request");
+        assert!(
+            encoded.contains("\"CameraDiagnosticsWithOptions\""),
+            "{encoded}"
+        );
+        assert!(encoded.contains("\"rgb_format\":\"mjpg\""), "{encoded}");
+        let decoded: Request = serde_json::from_str(&encoded).expect("decode options request");
+        match decoded {
+            Request::CameraDiagnosticsWithOptions(opts) => {
+                assert!(opts.concurrent);
+                assert_eq!(opts.rgb_format, Some(DiagnosticRgbFormat::Mjpg));
+                assert!(!opts.compare_formats);
+                assert!(opts.structured_errors);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // An older daemon without CameraDiagnosticsWithOptions rejects the new variant.
+        #[derive(serde::Deserialize)]
+        enum OlderRequest {
+            CameraDiagnostics,
+        }
+        assert!(serde_json::from_str::<OlderRequest>(&encoded).is_err());
+        assert!(serde_json::from_str::<OlderRequest>(r#""CameraDiagnostics""#).is_ok());
+    }
+
+    #[test]
+    fn camera_stream_rate_evidence_legacy_json_and_additive_fields() {
+        use super::CameraStreamRateEvidence;
+
+        let legacy = r#"{
+            "role":"rgb",
+            "requested_num":1,"requested_den":30,
+            "accepted_num":1,"accepted_den":30,
+            "floor_num":15,"floor_den":1,
+            "tolerance_percent":98,
+            "window_count":30,"window_span_us":1001000,
+            "delivered_num":30000,"delivered_den":1001,
+            "meets_floor":true,
+            "sequence_gap":0,"cumulative_drops":0,
+            "clock":"monotonic","source":"end_of_frame",
+            "latest_timestamp_us":4200000,"stream_epoch":1
+        }"#;
+        let decoded: CameraStreamRateEvidence =
+            serde_json::from_str(legacy).expect("legacy evidence decodes");
+        assert_eq!(decoded.fourcc, None);
+        assert_eq!(decoded.width, None);
+        assert_eq!(decoded.height, None);
+        assert_eq!(decoded.parked_startup_buffers, None);
+
+        let reencoded = serde_json::to_value(&decoded).expect("reencode legacy");
+        assert!(reencoded.get("fourcc").is_none());
+        assert!(reencoded.get("width").is_none());
+        assert!(reencoded.get("height").is_none());
+        assert!(reencoded.get("parked_startup_buffers").is_none());
+
+        let mut enriched = decoded;
+        enriched.fourcc = Some("MJPG".into());
+        enriched.width = Some(640);
+        enriched.height = Some(480);
+        enriched.parked_startup_buffers = Some(1);
+        let round_trip: CameraStreamRateEvidence =
+            serde_json::from_value(serde_json::to_value(&enriched).expect("serialize enriched"))
+                .expect("round-trip enriched");
+        assert_eq!(round_trip, enriched);
+    }
+
+    #[test]
+    fn camera_diagnostics_report_omits_empty_comparisons_and_round_trips_populated() {
+        use super::{
+            CameraDiagnosticsReport, CameraFormatDiagnostic, CameraIlluminationNode,
+            CameraIlluminationState, CameraRoleDiagnostic,
+        };
+
+        let missing = CameraRoleDiagnostic {
+            known: false,
+            state: "missing".into(),
+            evidence: None,
+        };
+        let single = CameraDiagnosticsReport {
+            rgb: missing.clone(),
+            ir: missing.clone(),
+            skew_us: None,
+            capture_strategy: "burst".into(),
+            illumination: None,
+            comparisons: Vec::new(),
+        };
+        let single_val = serde_json::to_value(&single).expect("serialize single");
+        assert!(
+            single_val.get("comparisons").is_none(),
+            "empty comparisons must be omitted: {single_val}"
+        );
+
+        let legacy = r#"{
+            "rgb":{"known":true,"state":"unknown"},
+            "ir":{"known":false,"state":"missing"},
+            "skew_us":null,
+            "capture_strategy":"burst",
+            "illumination":null
+        }"#;
+        let legacy_decoded: CameraDiagnosticsReport =
+            serde_json::from_str(legacy).expect("legacy report decodes");
+        assert!(legacy_decoded.comparisons.is_empty());
+
+        let pass = CameraFormatDiagnostic {
+            rgb_format: "MJPG".into(),
+            rgb: missing.clone(),
+            ir: missing.clone(),
+            skew_us: Some(14_200),
+            capture_strategy: "concurrent".into(),
+            illumination: Some(CameraIlluminationState {
+                node: CameraIlluminationNode::Present,
+                frames_classified: Some(10),
+                frames_lit: Some(5),
+                ambient_observed: Some(true),
+            }),
+        };
+        let multi = CameraDiagnosticsReport {
+            rgb: missing.clone(),
+            ir: missing,
+            skew_us: Some(14_200),
+            capture_strategy: "concurrent".into(),
+            illumination: pass.illumination,
+            comparisons: vec![pass],
+        };
+        let encoded = serde_json::to_string(&multi).expect("serialize multi");
+        let decoded: CameraDiagnosticsReport =
+            serde_json::from_str(&encoded).expect("decode multi");
+        assert_eq!(decoded.comparisons.len(), 1);
+        assert_eq!(decoded.comparisons[0].rgb_format, "MJPG");
+        assert_eq!(decoded.comparisons[0].skew_us, Some(14_200));
+        assert_eq!(decoded.comparisons[0].capture_strategy, "concurrent");
+        assert_eq!(decoded.comparisons[0].illumination, multi.illumination);
     }
 }

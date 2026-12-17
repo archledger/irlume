@@ -21,6 +21,7 @@
 mod backend_control;
 mod backend_systemd;
 mod bitwarden;
+mod camera_diagnostics;
 mod commands;
 mod consent;
 mod daemon_client;
@@ -274,6 +275,7 @@ fn main() -> std::process::ExitCode {
         (Some("update"), _) => commands::update(&args),
         (Some("uninstall"), _) => uninstall::run(&args),
         (Some("camera"), Some("census")) => camera_census(&args),
+        (Some("camera"), Some("diagnostics")) => camera_diagnostics::run_human(&args),
         (Some("version"), _) | (Some("--version"), _) | (Some("-V"), _) => {
             println!("irlume {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS

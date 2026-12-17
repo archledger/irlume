@@ -335,4 +335,96 @@ mod split_diagnostics {
         assert!(report.rgb.known, "{report:?}");
         engine.set_devices(NO_RGB, NO_IR);
     }
+
+    #[test]
+    fn camera_diagnostics_with_options_refuses_concurrent_split_without_lease_and_runs_compare_formats_in_one_split_operation() {
+        let _guard = env_lock();
+        let mut engine = engine();
+        let _sb = sandbox("split-diag-options");
+        let _environment = Environment::clear();
+        let recorder = Guard::install(&[
+            Camera {
+                topology: "/devices/split-diag/rgb".into(),
+                identity: "1234:0001:rgb".into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![8],
+                endpoints: vec![Endpoint {
+                    path: RGB.into(),
+                    formats: vec![*b"YUYV", *b"MJPG"],
+                }],
+            },
+            Camera {
+                topology: "/devices/split-diag/ir".into(),
+                identity: "1234:0002:ir".into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![5],
+                endpoints: vec![Endpoint {
+                    path: IR.into(),
+                    formats: vec![*b"GREY"],
+                }],
+            },
+        ])
+        .unwrap();
+        authorize(true);
+        standing_fallback(&mut engine);
+
+        let concurrent_reply = dispatch(
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                concurrent: true,
+                structured_errors: true,
+                ..Default::default()
+            }),
+            &peer(0),
+            &mut engine,
+        );
+        assert!(
+            matches!(
+                concurrent_reply,
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: false,
+                    cause: Some(irlume_common::OutcomeCause::Policy),
+                }
+            ),
+            "concurrent split refusal must return typed Policy OperationError: {concurrent_reply:?}"
+        );
+        assert!(
+            recorder.calls().is_empty(),
+            "concurrent split refusal must not lease or open any camera: {:?}",
+            recorder.calls()
+        );
+
+        let compare_reply = dispatch(
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                compare_formats: true,
+                structured_errors: true,
+                ..Default::default()
+            }),
+            &peer(0),
+            &mut engine,
+        );
+        let report = match compare_reply {
+            Response::CameraDiagnostics(report) => *report,
+            other => panic!("expected compare-formats split report, got {other:?}"),
+        };
+        assert_eq!(report.comparisons.len(), 2);
+        assert_eq!(report.comparisons[0].rgb_format, "YUYV");
+        assert_eq!(report.comparisons[1].rgb_format, "MJPG");
+        assert_eq!(
+            recorder.calls(),
+            vec![
+                split_diagnostics_lease(),
+                Call::OpenRgb(RGB.into()),
+                Call::OpenIr(IR.into()),
+                Call::OpenRgb(RGB.into()),
+                Call::OpenIr(IR.into()),
+            ],
+            "sequential compare-formats must stay inside one split Diagnostics operation"
+        );
+        engine.set_devices(NO_RGB, NO_IR);
+    }
 }

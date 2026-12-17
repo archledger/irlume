@@ -87,6 +87,11 @@ STREAMING_CAPABILITY_REFUSALS = {
         # start a camera capture where the consumer asked for a stream.
         (["camera", "diagnostics", "--json", "--contract", "9"], "unsupported-contract"),
         (["camera", "diagnostics", "--json", "--events=jsonl"], "usage-error"),
+        (["camera", "diagnostics", "--json", "--compare-formats", "--rgb-format", "mjpg"], "usage-error"),
+        (["camera", "diagnostics", "--json", "--rgb-format=bogus"], "usage-error"),
+        (["camera", "diagnostics", "--json", "--concurrent", "--concurrent"], "usage-error"),
+        (["camera", "diagnostics", "--json", "--json"], "usage-error"),
+        (["camera", "diagnostics", "--json", "--rgb-format", "--json"], "usage-error"),
     ],
 }
 

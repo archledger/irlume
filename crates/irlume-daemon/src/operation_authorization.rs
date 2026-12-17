@@ -100,6 +100,7 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         | Request::SelfTest { .. }
         | Request::ListCameras
         | Request::CameraDiagnostics
+        | Request::CameraDiagnosticsWithOptions(_)
         | Request::SupportSnapshot { .. }
         | Request::LiveStatus
         | Request::SupportProbe { .. }

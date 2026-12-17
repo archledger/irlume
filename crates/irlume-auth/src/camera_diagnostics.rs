@@ -46,16 +46,100 @@ pub fn camera_diagnostics(
     rgb: &str,
     ir: Option<&str>,
 ) -> irlume_common::Result<CameraDiagnosticsReport> {
+    camera_diagnostics_with_options(
+        rgb,
+        ir,
+        &irlume_common::CameraDiagnosticsOptions::default(),
+        &irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress()),
+    )
+}
+
+/// Parameterized [`camera_diagnostics`] with explicit options and cooperative
+/// cancellation/deadline control.
+///
+/// # Errors
+/// Returns [`irlume_common::Error::Protocol`] when mutually exclusive options
+/// are combined, [`irlume_common::Error::Policy`] when `concurrent: true` is
+/// requested without a standing RGB+IR pair or an explicit `--rgb-format` is
+/// not advertised, and [`irlume_common::Error::Preempted`] or
+/// [`irlume_common::Error::DeadlineExpired`] on cancellation or budget expiry.
+pub fn camera_diagnostics_with_options(
+    rgb: &str,
+    ir: Option<&str>,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &irlume_camera::CaptureControl,
+) -> irlume_common::Result<CameraDiagnosticsReport> {
+    if options.compare_formats && options.rgb_format.is_some() {
+        return Err(irlume_common::Error::Protocol(
+            "camera diagnostics cannot combine --compare-formats and --rgb-format".into(),
+        ));
+    }
+    camera_diagnostics_for_target(target(), rgb, ir, options, control)
+}
+
+fn camera_diagnostics_for_target(
+    selected: Target,
+    rgb: &str,
+    ir: Option<&str>,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &irlume_camera::CaptureControl,
+) -> irlume_common::Result<CameraDiagnosticsReport> {
     let role = |state: &str| CameraRoleDiagnostic {
         known: true,
         state: state.into(),
         evidence: None,
     };
-    match target() {
-        Target::Standing => irlume_camera::camera_rate_diagnostics(rgb, ir),
-        Target::Split(pair) => Ok(irlume_camera::split_camera_rate_diagnostics(&pair)),
-        Target::NotConnected(_) => Ok(irlume_camera::unmeasured_pair_report(role("missing"))),
-        Target::Unverified => Ok(irlume_camera::unmeasured_pair_report(role("unknown"))),
+    match selected {
+        Target::Standing => {
+            if options.concurrent && ir.is_none() {
+                return Err(irlume_common::Error::Policy(
+                    "concurrent camera diagnostics require an RGB+IR camera pair; no IR camera is configured"
+                        .into(),
+                ));
+            }
+            irlume_camera::camera_rate_diagnostics_with_options(rgb, ir, options, control)
+        }
+        Target::Split(pair) => {
+            if options.concurrent {
+                return Err(irlume_common::Error::Policy(
+                    "concurrent camera diagnostics are not supported on split camera pairs (ADR-0032 requires sequential capture)"
+                        .into(),
+                ));
+            }
+            irlume_camera::split_camera_rate_diagnostics_with_options(&pair, options, control)
+        }
+        Target::NotConnected(_) => {
+            if options.concurrent {
+                return Err(irlume_common::Error::Policy(
+                    "concurrent camera diagnostics are not supported on split camera pairs (ADR-0032 requires sequential capture)"
+                        .into(),
+                ));
+            }
+            control.check()?;
+            if options.compare_formats {
+                return Err(irlume_common::Error::CameraUnavailable(
+                    "camera format comparison could not run because the selected split camera pair is not connected"
+                        .into(),
+                ));
+            }
+            Ok(irlume_camera::unmeasured_pair_report(role("missing")))
+        }
+        Target::Unverified => {
+            if options.concurrent {
+                return Err(irlume_common::Error::Policy(
+                    "concurrent camera diagnostics are not supported on split camera pairs (ADR-0032 requires sequential capture)"
+                        .into(),
+                ));
+            }
+            control.check()?;
+            if options.compare_formats {
+                return Err(irlume_common::Error::CameraUnavailable(
+                    "camera format comparison could not run because the split camera selection could not be verified"
+                        .into(),
+                ));
+            }
+            Ok(irlume_camera::unmeasured_pair_report(role("unknown")))
+        }
     }
 }
 
@@ -129,6 +213,107 @@ pub(crate) fn unresolved_split(reason: Option<&irlume_camera::PinRefusal>) -> ir
         ),
         _ => {
             irlume_common::Error::Hardware("the selected split camera pair is not connected".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irlume_common::{CameraDiagnosticsOptions, DiagnosticRgbFormat, Error};
+
+    #[test]
+    fn camera_diagnostics_with_options_refuses_mutually_exclusive_flags() {
+        let _guard = crate::tests::env_guard();
+        let control = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress());
+        let err = camera_diagnostics_with_options(
+            "/dev/nonexistent-rgb",
+            Some("/dev/nonexistent-ir"),
+            &CameraDiagnosticsOptions {
+                compare_formats: true,
+                rgb_format: Some(DiagnosticRgbFormat::Mjpg),
+                ..Default::default()
+            },
+            &control,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn camera_diagnostics_with_options_refuses_concurrent_without_ir() {
+        let _guard = crate::tests::env_guard();
+        let control = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress());
+        let err = camera_diagnostics_with_options(
+            "/dev/nonexistent-rgb",
+            None,
+            &CameraDiagnosticsOptions {
+                concurrent: true,
+                ..Default::default()
+            },
+            &control,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Policy(_)), "{err:?}");
+    }
+
+    #[test]
+    fn camera_diagnostics_for_target_honors_cancelled_and_expired_control_on_unmeasured_split_targets(
+    ) {
+        let cancelled = irlume_camera::CaptureControl::new(
+            irlume_camera::no_progress(),
+            std::sync::Arc::new(|| true),
+        );
+        let expired = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress())
+            .with_deadline(Some(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            ));
+        let opts = CameraDiagnosticsOptions::default();
+
+        for make_target in [|| Target::NotConnected(None), || Target::Unverified] {
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &opts,
+                &cancelled,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Preempted(_)), "{err:?}");
+
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &opts,
+                &expired,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::DeadlineExpired), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn camera_diagnostics_for_target_fails_compare_formats_explicitly_on_unmeasured_split_targets()
+    {
+        let control = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress());
+        let compare = CameraDiagnosticsOptions {
+            compare_formats: true,
+            ..Default::default()
+        };
+        for make_target in [|| Target::NotConnected(None), || Target::Unverified] {
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &compare,
+                &control,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::CameraUnavailable(_)),
+                "compare-formats must fail explicitly on unmeasured split target, got {err:?}"
+            );
         }
     }
 }

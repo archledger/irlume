@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Extend `irlume camera diagnostics` with a share-safe human summary alongside
+  Contract 1 `--json`, additive `fourcc`, `width`, `height`, and
+  `parked_startup_buffers` fields on `CameraStreamRateEvidence`, and opt-in
+  `--concurrent`, `--rgb-format <auto|yuyv|nv12|mjpg>`, and
+  `--compare-formats` flags over `Request::CameraDiagnosticsWithOptions`
+  (keeping default `irlume camera diagnostics --json` on legacy
+  `Request::CameraDiagnostics`). Diagnostic sessions opt out of ADR-0021 rate
+  amortization, enforce ADR-0032 sequential-only split-pair leases, honor
+  cooperative cancellation and bounded deadlines, and specify
+  `camera.diagnostics` in `schemas/machine-api-v1.schema.json`.
+
 - Add trace schema 7 with per-stream `parked_startup_buffers` on concurrent
   `RateEvidence` records, projecting back to schema 6 for schema-6 subscribers
   without losing rate evidence and rendering `, parked N` in `irlume trace

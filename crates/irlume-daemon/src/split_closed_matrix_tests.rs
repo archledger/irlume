@@ -213,6 +213,22 @@ mod split_closed_matrix {
                 Request::CameraDiagnostics,
             ),
             (
+                "diagnostics with options (sequential)",
+                Expect::SplitDiagnostics,
+                Request::CameraDiagnosticsWithOptions(
+                    irlume_common::CameraDiagnosticsOptions::default(),
+                ),
+            ),
+            (
+                "diagnostics with options (concurrent refused)",
+                Expect::Nothing,
+                Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                    concurrent: true,
+                    structured_errors: true,
+                    ..Default::default()
+                }),
+            ),
+            (
                 "alignment self-test",
                 Expect::Standing,
                 self_test(irlume_common::SelfTestKind::AlignmentIdentity),

@@ -1116,6 +1116,10 @@ fn held_pair_failures_reach_the_pair_owner_with_the_side_error_payload() {
         source: "end_of_frame".into(),
         latest_timestamp_us: 42,
         stream_epoch: 3,
+        fourcc: None,
+        width: None,
+        height: None,
+        parked_startup_buffers: None,
     };
     let mut held_pair_failed = false;
     let result = engine.finish_pair_authentication(

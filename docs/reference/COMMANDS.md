@@ -106,7 +106,7 @@ On a standard installation with no activation receipt, profile edits use the sto
 | `irlume camera-tune [--rounds N] [--emit-record FILE] [--verify-record FILE]` | yes | Qualify the daemon's exact RGB+IR pair, stream contracts, USB link, delivered rates, continuity, illumination provenance, and concurrent signal retention; clears generation-scoped runtime degradation on success. `--emit-record` writes share-safe measurement evidence ([ADR-0023](../architecture/adr/0023-camera-profile-layer.md)); `--verify-record` checks a record against the machine. |
 | `irlume camera-mode` | no | Query the daemon's active capture schedule (`qualified_concurrent`, `measured_sequential` + reason, no authority, changed/unreadable context, env override, or runtime degradation) and exact v2 stream/USB context. RGB-only hosts report `no_ir_pair` without opening IR; never reads legacy `capture_mode.*` keys or opens cameras directly. |
 | `irlume camera census [--json]` | no | Classify all camera-like nodes (UVC RGB/IR pairs, metadata-only, Y8-only, dummies, MIPI/IPU pipelines, unreadable nodes, driverless USB cameras) with classification evidence (`#575`). `--json` is used in hardware reports. |
-| `irlume camera diagnostics --json` | no | Machine-readable delivered-rate evidence for the configured pair: requested/accepted/delivered rationals, sequence gaps/drops, clock source, RGB/IR skew, and MS-XU illumination state. Under-rate streams return a measured `fail` object ([MACHINE-API.md](MACHINE-API.md)). |
+| `irlume camera diagnostics [--concurrent] [--rgb-format <auto\|yuyv\|nv12\|mjpg>] [--compare-formats] [--json]` | no | Delivered-rate, negotiated format/geometry, skew, and MS-XU illumination diagnostics for the configured pair (human summary by default, or Contract 1 JSON with `--json`). `--concurrent` streams RGB and IR simultaneously under one paired Diagnostics lease (refused on RGB-only or ADR-0032 split pairs); `--rgb-format` tests one explicit advertised decodable RGB format; `--compare-formats` measures every advertised decodable RGB format (`YUYV`, `NV12`, `MJPG`) in order without altering saved ADR-0007 qualifications or ADR-0021 amortization caches. Under-rate streams return a measured `fail` object ([MACHINE-API.md](MACHINE-API.md)). |
 | `irlume models list --json` | no | Surviving machine model listing ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)); other `models` subcommands print a removal notice. Check installed weights with `irlume doctor`. |
 | `irlume update [--check]` | for install | Update via the detected install channel (Copr/PPA runs directly; `.deb`/AUR/source prints steps); nightly lanes ([ADR-0037](../architecture/adr/0037-nightly-channel.md)) stay on nightly and show how to return to releases. `--check` reports only. |
 | `irlume uninstall [--keep-data] [--yes]` | yes | Unwire PAM first (lockout-safe order), stop daemon, remove socket/units/timer/AppArmor profile/per-user XDG state, wipe data unless `--keep-data`, evict eligible TPM SRK and DA-exempt keys via `irlumed`'s `IRLUME_TCTI` and `IRLUME_SRK_HANDLE` (reporting any remaining persisted original, DA-exempt, or superseded keys with handle, TPM name, and manual `tpm2_evictcontrol` commands, including `-T` when an explicit `IRLUME_TCTI` transport is set, [ADR-0034](../architecture/adr/0034-attempt-limiting-stays-in-software.md)), note any Bitwarden polkit file, and remove the package ([UNINSTALL-RECOVERY.md](UNINSTALL-RECOVERY.md)). |
@@ -217,7 +217,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 60156b78f06c6d9d8bb88b161d37fc00e87828fe4c31a6708b10cb3bc7e8eaf2 -->
+<!-- parser option inventory sha256: 5b8b1db4303c3b85395a4b1acf275e570cc0241785e1a79d2d98e2616d211e20 -->
 
 ```text
 irlume - local face authentication
@@ -306,6 +306,10 @@ SYSTEM INTEGRATION
   camera census [--json]          classify every camera-like device on the
                         machine, printing the evidence each classification
                         keyed on (#575; the hardware-report attachment)
+  camera diagnostics [--concurrent] [--rgb-format <auto|yuyv|nv12|mjpg>] [--compare-formats] [--json]
+                        measure delivered RGB/IR frame rates, pixel format,
+                        and skew; optionally stream concurrently or compare
+                        advertised decodable RGB formats
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy

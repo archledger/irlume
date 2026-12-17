@@ -946,6 +946,82 @@ fn paired_rate_evidence_records_parked_startup_buffers_per_role() {
 }
 
 #[test]
+fn paired_rate_evidence_counts_startup_buffers_parked_during_rgb_priming() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    // Case 1: RGB parks 2 during priming before IR starts, then paired fill sees 0 parks.
+    // Must report 2 parked on RGB without triggering a second paired-fill retry pass.
+    let mut rgb = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(400)),
+            parks_remaining: 2,
+        },
+        role_config(contracts::StreamRole::Rgb),
+    );
+    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(400));
+    start_rgb_before_ir("rgb", &mut rgb, &ir, &no_progress()).expect("prime rgb");
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("paired fill after primed parks");
+    assert_eq!(rgb.parked_startup_buffers(), 2);
+    assert_eq!(ir.parked_startup_buffers(), 0);
+    assert_eq!(recorded_parked_startup_buffers(&rgb), Some(2));
+    assert_eq!(recorded_parked_startup_buffers(&ir), None);
+    assert!(
+        rgb.observations.min(ir.observations) <= 40,
+        "priming parks must not trigger an extra paired-fill retry pass: rgb={}, ir={}",
+        rgb.observations,
+        ir.observations
+    );
+
+    // Case 2: RGB parks 1 during priming and IR parks 2 during paired fill.
+    // Both priming and paired-fill counts must be preserved across the paired retry pass.
+    let mut rgb = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(400)),
+            parks_remaining: 1,
+        },
+        role_config(contracts::StreamRole::Rgb),
+    );
+    let mut ir = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(400)),
+            parks_remaining: 2,
+        },
+        role_config(contracts::StreamRole::Ir),
+    );
+    start_rgb_before_ir("rgb", &mut rgb, &ir, &no_progress()).expect("prime rgb");
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("paired retry after IR parks");
+    assert_eq!(rgb.parked_startup_buffers(), 1);
+    assert_eq!(ir.parked_startup_buffers(), 2);
+    assert_eq!(recorded_parked_startup_buffers(&rgb), Some(1));
+    assert_eq!(recorded_parked_startup_buffers(&ir), Some(2));
+
+    // Case 3: Neither priming nor paired fill parks -> both stay 0 / omitted.
+    let mut rgb = stream_with_deltas(contracts::StreamRole::Rgb, &floor_deltas(400));
+    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(400));
+    start_rgb_before_ir("rgb", &mut rgb, &ir, &no_progress()).expect("clean prime");
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("clean paired fill");
+    assert_eq!(rgb.parked_startup_buffers(), 0);
+    assert_eq!(ir.parked_startup_buffers(), 0);
+    assert_eq!(recorded_parked_startup_buffers(&rgb), None);
+    assert_eq!(recorded_parked_startup_buffers(&ir), None);
+
+    // Case 4: RGB parks 1 during priming, then paired fill fails with 0 paired parks -> cleared.
+    let mut rgb = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(4)),
+            parks_remaining: 1,
+        },
+        role_config(contracts::StreamRole::Rgb),
+    );
+    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(4));
+    start_rgb_before_ir("rgb", &mut rgb, &ir, &no_progress()).expect("prime rgb before failure");
+    assert!(establish_concurrent_rate(&mut rgb, &mut ir).is_err());
+    assert_eq!(rgb.parked_startup_buffers(), 0);
+    assert_eq!(ir.parked_startup_buffers(), 0);
+}
+
+#[test]
 fn failed_pass_after_parked_startup_clears_parked_buffer_count() {
     let _lock = crate::testenv::env_lock();
     let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
@@ -979,4 +1055,61 @@ fn failed_pass_after_parked_startup_clears_parked_buffer_count() {
     establish_concurrent_rate(&mut rgb, &mut ir).expect("clean fill after recovery");
     assert_eq!(recorded_parked_startup_buffers(&rgb), None);
     assert_eq!(recorded_parked_startup_buffers(&ir), None);
+}
+
+#[test]
+fn diagnostic_stream_without_rate_amortization_never_reads_writes_or_invalidates_cache() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let node = "/dev/video-diag-unamortized";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+
+    // Pre-seed a fresh authentication completion in ADR-0021's cache.
+    rate_amortization::test_support::force_completion(key.clone(), Some(std::time::Instant::now()));
+    assert!(rate_amortization::amortizable(&key));
+
+    // A diagnostic stream built without an amortization key must ignore the cached
+    // completion, collect a genuine full 30-delta window, and leave the cache intact.
+    let mut diag = TrackedStream::new(
+        delta_queue(&floor_deltas(40)),
+        role_config(contracts::StreamRole::Rgb),
+    );
+    diag.amort_key = Some(key.clone());
+    diag.disable_rate_amortization();
+    assert!(diag.amort_key.is_none());
+    diag.fill_rate_evidence().expect("full diagnostic fill");
+    assert!(matches!(
+        diag.rate_evidence,
+        Some(TraceEventKind::RateEvidence {
+            role: CameraRoleLabel::Rgb,
+            decision: RateEvidenceDecision::FullWindow,
+            deltas: 30,
+            probe_deltas: None,
+            ..
+        })
+    ));
+    assert!(
+        rate_amortization::amortizable(&key),
+        "diagnostic fill must not invalidate authentication's amortization cache"
+    );
+
+    // Even invalidation on a diagnostic stream fault must leave authentication's entry intact.
+    diag.invalidate_rate_evidence();
+    assert!(
+        rate_amortization::amortizable(&key),
+        "diagnostic fault invalidation must not evict authentication's amortization cache"
+    );
+
+    // And with an empty cache, a diagnostic fill must never insert a new completion.
+    rate_amortization::test_support::force_completion(key.clone(), None);
+    assert!(!rate_amortization::amortizable(&key));
+    let mut cold_diag = TrackedStream::new(
+        delta_queue(&floor_deltas(40)),
+        role_config(contracts::StreamRole::Rgb),
+    );
+    cold_diag.fill_rate_evidence().expect("cold diagnostic fill");
+    assert!(
+        !rate_amortization::amortizable(&key),
+        "diagnostic fill must never populate authentication's amortization cache"
+    );
 }

@@ -4433,6 +4433,14 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
                 "irlumed is still starting (loading models); retry, or use your password".into(),
             )
         }
+        Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+            structured_errors: true,
+            ..
+        }) => Response::OperationError {
+            code: irlume_common::OperationErrorCode::OperationFailed,
+            retryable: true,
+            cause: Some(EarlyRefusal::DaemonStarting.cause()),
+        },
         _ => Response::Error(
             "irlumed is still starting (loading models); retry, or use your password".into(),
         ),
@@ -4700,6 +4708,13 @@ fn serve_peer_until(
                     ..
                 }
             );
+            let structured_diagnostics = matches!(
+                &req,
+                Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                    structured_errors: true,
+                    ..
+                })
+            );
             let (reply, answer, mut wake) = worker_wait::channel(verification);
             if let Some(notification) = &mut wake {
                 if matches!(
@@ -4779,6 +4794,12 @@ fn serve_peer_until(
                 let reply = if structured_verify_test {
                     Response::OperationError {
                         code: irlume_common::OperationErrorCode::OperationFailed,
+                        retryable: true,
+                        cause: Some(irlume_common::OutcomeCause::CameraUnavailable),
+                    }
+                } else if structured_diagnostics {
+                    Response::OperationError {
+                        code: irlume_common::OperationErrorCode::CameraBusy,
                         retryable: true,
                         cause: Some(irlume_common::OutcomeCause::CameraUnavailable),
                     }
@@ -5353,8 +5374,9 @@ fn posture(req: &Request) -> RequestPosture<'_> {
         },
         // Any peer may ask, and the seat rule decides whether its camera
         // turns on: `Identify` captures RGB and IR for the peer's own
-        // account, `CameraDiagnostics` streams every present role.
-        Identify | CameraDiagnostics => RequestPosture {
+        // account, `CameraDiagnostics` and `CameraDiagnosticsWithOptions`
+        // stream every present role.
+        Identify | CameraDiagnostics | CameraDiagnosticsWithOptions(_) => RequestPosture {
             privilege: AnyPeer,
             user: None,
             enrollment: Reads,
@@ -6432,7 +6454,11 @@ fn not_authorized(req: &Request, verb: &str, user: &str) -> Response {
         | Request::VerifyTest {
             structured_errors: true,
             ..
-        } => Response::OperationError {
+        }
+        | Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+            structured_errors: true,
+            ..
+        }) => Response::OperationError {
             code: irlume_common::OperationErrorCode::NotAuthorized,
             retryable: false,
             cause: Some(irlume_common::OutcomeCause::Policy),
@@ -6654,7 +6680,11 @@ fn camera_seat_gate(req: &Request, camera: CameraUse, peer: &Peer) -> Option<Res
         | Request::VerifyTest {
             structured_errors: true,
             ..
-        } => Response::OperationError {
+        }
+        | Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+            structured_errors: true,
+            ..
+        }) => Response::OperationError {
             code: irlume_common::OperationErrorCode::NotAuthorized,
             retryable: false,
             cause: Some(irlume_common::OutcomeCause::Policy),
@@ -8059,7 +8089,8 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | CaptureModeStatus
         | SelfTest { .. }
         | ListCameras
-        | CameraDiagnostics => OperationClass::CameraDiagnostics,
+        | CameraDiagnostics
+        | CameraDiagnosticsWithOptions(_) => OperationClass::CameraDiagnostics,
         SetCameras { .. }
         | SetCamerasIfCurrent { .. }
         | FaceSensorStatus { .. }
@@ -9415,6 +9446,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::SelfTest { .. } => "SelfTest",
         Request::ListCameras => "ListCameras",
         Request::CameraDiagnostics => "CameraDiagnostics",
+        Request::CameraDiagnosticsWithOptions(_) => "CameraDiagnosticsWithOptions",
         Request::SupportSnapshot { .. } => "SupportSnapshot",
         Request::LiveStatus => "LiveStatus",
         Request::SupportProbe { .. } => "SupportProbe",
@@ -11517,11 +11549,17 @@ fn dispatch_after_authorization(
             // The configured pair: the selected split when one is saved
             // (both sides under one split Diagnostics operation, never the
             // standing fallback camera), else the standing devices.
-            let rgb = engine.rgb_device();
-            let ir = engine.ir_available().then(|| engine.ir_device());
-            match irlume_auth::camera_diagnostics(rgb, ir) {
+            let options = irlume_common::CameraDiagnosticsOptions::default();
+            match engine.camera_diagnostics_with_options(&options) {
                 Ok(report) => Response::CameraDiagnostics(Box::new(report)),
-                Err(error) => Response::Error(error.to_string()),
+                Err(error) => authentication_error(error, false),
+            }
+        }
+        Request::CameraDiagnosticsWithOptions(options) => {
+            let structured = options.structured_errors;
+            match engine.camera_diagnostics_with_options(&options) {
+                Ok(report) => Response::CameraDiagnostics(Box::new(report)),
+                Err(error) => authentication_error(error, structured),
             }
         }
         Request::CaptureModeStatus => {
@@ -15933,6 +15971,9 @@ mod tests {
         Ping => Request::Ping,
         Health => Request::Health,
         CameraDiagnostics => Request::CameraDiagnostics,
+        CameraDiagnosticsWithOptions => Request::CameraDiagnosticsWithOptions(
+            irlume_common::CameraDiagnosticsOptions::default(),
+        ),
         SupportSnapshot => Request::SupportSnapshot { since_ms: 60_000 },
         LiveStatus => Request::LiveStatus,
         SupportProbe => Request::SupportProbe { since_ms: 60_000 },
@@ -16071,7 +16112,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 68, "one sample per Request variant");
+        assert_eq!(samples.len(), 69, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }
@@ -17444,6 +17485,7 @@ mod tests {
                 "AddSplitCameraGroupOn",
                 "Authenticate",
                 "CameraDiagnostics",
+                "CameraDiagnosticsWithOptions",
                 "Enroll",
                 "EnrollOn",
                 "EnrollSplitOn",
@@ -17676,6 +17718,96 @@ mod tests {
     /// the seat, or when the seat state cannot be read, the same requests
     /// are refused before any camera and charge nothing. Root reaches the
     /// camera whatever the seats say.
+    #[test]
+    fn camera_diagnostics_with_options_structured_errors_cover_seat_startup_and_dispatch() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("diag-options-structured");
+
+        let structured_req =
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                concurrent: true,
+                structured_errors: true,
+                ..Default::default()
+            });
+        let plain_req =
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                concurrent: true,
+                structured_errors: false,
+                ..Default::default()
+            });
+
+        // Startup refusal: structured_errors gets retryable OperationError(DaemonStarting);
+        // legacy/human gets Response::Error.
+        assert!(matches!(
+            dispatch_before_engine(structured_req.clone(), &peer(0)),
+            Response::OperationError {
+                code: irlume_common::OperationErrorCode::OperationFailed,
+                retryable: true,
+                cause: Some(irlume_common::OutcomeCause::DaemonStarting),
+            }
+        ));
+        assert!(matches!(
+            dispatch_before_engine(plain_req.clone(), &peer(0)),
+            Response::Error(_)
+        ));
+
+        // Seat gate refusal for non-root away from active seat.
+        let away = peer(uid_of("nobody").expect("nobody exists"));
+        let seat_reply = {
+            let _no_seat = seat_fixture("diag-options-away", None);
+            camera_seat_gate(&structured_req, CameraUse::Captures, &away)
+        };
+        assert!(
+            matches!(
+                seat_reply,
+                Some(Response::OperationError {
+                    code: irlume_common::OperationErrorCode::NotAuthorized,
+                    retryable: false,
+                    cause: Some(irlume_common::OutcomeCause::Policy),
+                })
+            ),
+            "structured diagnostics seat refusal must be NotAuthorized: {seat_reply:?}"
+        );
+
+        // Engine has no IR (IRLUME_FORCE_NO_IR=1): concurrent request refuses cleanly.
+        assert!(matches!(
+            dispatch(structured_req, &peer(0), &mut e),
+            Response::OperationError {
+                code: irlume_common::OperationErrorCode::OperationFailed,
+                retryable: false,
+                cause: Some(irlume_common::OutcomeCause::Policy),
+            }
+        ));
+        assert!(matches!(
+            dispatch(plain_req, &peer(0), &mut e),
+            Response::Error(_)
+        ));
+
+        // Preemption propagates as retryable OperationFailed(Cancelled) with structured_errors.
+        e.set_request_cancel_signal(std::sync::Arc::new(|| true));
+        let cancelled = dispatch(
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
+                structured_errors: true,
+                ..Default::default()
+            }),
+            &peer(0),
+            &mut e,
+        );
+        e.set_request_cancel_signal(std::sync::Arc::new(|| false));
+        assert!(
+            matches!(
+                cancelled,
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(irlume_common::OutcomeCause::Cancelled),
+                }
+            ),
+            "preempted structured diagnostics must preserve retryable Cancelled: {cancelled:?}"
+        );
+    }
+
     #[test]
     fn a_seat_holder_reaches_the_camera_and_a_refused_peer_never_does() {
         let _g = env_lock();

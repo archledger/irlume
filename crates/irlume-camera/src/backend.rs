@@ -40,6 +40,23 @@ trait CameraBackend: Send + Sync + 'static {
     /// once `stop` answers true.
     fn endpoint_scan(&self, endpoints: &[&str], stop: &dyn Fn() -> bool) -> NodeScan;
     fn open_rgb(&self, device: &str, lease: CameraLease) -> irlume_common::Result<RgbCamera>;
+    fn open_rgb_with_format(
+        &self,
+        device: &str,
+        lease: CameraLease,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<RgbCamera> {
+        match forced_format {
+            None => self.open_rgb(device, lease),
+            Some(fourcc) => Err(irlume_common::Error::Hardware(format!(
+                "{device}: explicit RGB format {} is unsupported on this backend",
+                crate::fourcc_str(&fourcc)
+            ))),
+        }
+    }
+    fn rgb_capture_formats(&self, _device: &str, _lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+        None
+    }
     fn open_ir(&self, device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera>;
 
     #[cfg(test)]
@@ -443,6 +460,20 @@ impl CameraSupervisor {
         self.backend.open_rgb(device, lease)
     }
 
+    fn open_rgb_with_format(
+        &self,
+        device: &str,
+        lease: CameraLease,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<RgbCamera> {
+        self.backend
+            .open_rgb_with_format(device, lease, forced_format)
+    }
+
+    fn rgb_capture_formats(&self, device: &str, lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+        self.backend.rgb_capture_formats(device, lease)
+    }
+
     fn open_ir(&self, device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera> {
         self.backend.open_ir(device, lease)
     }
@@ -457,6 +488,8 @@ type DiscoveryScan = fn() -> NodeScan;
 type PairingScan = fn() -> (NodeScan, Vec<CameraPair>);
 type EndpointScan = fn(&[&str], &dyn Fn() -> bool) -> NodeScan;
 type OpenRgb = fn(&str, CameraLease) -> irlume_common::Result<RgbCamera>;
+type OpenRgbWithFormat = fn(&str, CameraLease, Option<[u8; 4]>) -> irlume_common::Result<RgbCamera>;
+type RgbCaptureFormats = fn(&str, &CameraLease) -> Option<Vec<[u8; 4]>>;
 type OpenIr = fn(&str, CameraLease) -> irlume_common::Result<IrCamera>;
 
 fn production_scan_nodes() -> NodeScan {
@@ -479,6 +512,18 @@ fn production_open_rgb(device: &str, lease: CameraLease) -> irlume_common::Resul
     RgbCamera::open_uvc(device, lease)
 }
 
+fn production_open_rgb_with_format(
+    device: &str,
+    lease: CameraLease,
+    forced_format: Option<[u8; 4]>,
+) -> irlume_common::Result<RgbCamera> {
+    RgbCamera::open_uvc_with_format(device, lease, forced_format)
+}
+
+fn production_rgb_capture_formats(device: &str, lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+    crate::uvc_rgb_capture_formats(device, lease)
+}
+
 fn production_open_ir(device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera> {
     IrCamera::open_uvc(device, lease)
 }
@@ -490,6 +535,8 @@ struct UvcV4l2Backend {
     pairing_scan: PairingScan,
     endpoint_scan: EndpointScan,
     open_rgb: OpenRgb,
+    open_rgb_with_format: OpenRgbWithFormat,
+    rgb_capture_formats: RgbCaptureFormats,
     open_ir: OpenIr,
 }
 
@@ -501,6 +548,8 @@ impl Default for UvcV4l2Backend {
             pairing_scan: production_pairing_scan,
             endpoint_scan: production_endpoint_scan,
             open_rgb: production_open_rgb,
+            open_rgb_with_format: production_open_rgb_with_format,
+            rgb_capture_formats: production_rgb_capture_formats,
             open_ir: production_open_ir,
         }
     }
@@ -527,6 +576,19 @@ impl CameraBackend for UvcV4l2Backend {
         (self.open_rgb)(device, lease)
     }
 
+    fn open_rgb_with_format(
+        &self,
+        device: &str,
+        lease: CameraLease,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<RgbCamera> {
+        (self.open_rgb_with_format)(device, lease, forced_format)
+    }
+
+    fn rgb_capture_formats(&self, device: &str, lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+        (self.rgb_capture_formats)(device, lease)
+    }
+
     fn open_ir(&self, device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera> {
         (self.open_ir)(device, lease)
     }
@@ -541,6 +603,14 @@ impl CameraBackend for UvcV4l2Backend {
             && std::ptr::fn_addr_eq(self.pairing_scan, production_pairing_scan as PairingScan)
             && std::ptr::fn_addr_eq(self.endpoint_scan, production_endpoint_scan as EndpointScan)
             && std::ptr::fn_addr_eq(self.open_rgb, production_open_rgb as OpenRgb)
+            && std::ptr::fn_addr_eq(
+                self.open_rgb_with_format,
+                production_open_rgb_with_format as OpenRgbWithFormat,
+            )
+            && std::ptr::fn_addr_eq(
+                self.rgb_capture_formats,
+                production_rgb_capture_formats as RgbCaptureFormats,
+            )
             && std::ptr::fn_addr_eq(self.open_ir, production_open_ir as OpenIr)
     }
 }
@@ -848,6 +918,32 @@ pub(crate) fn open_rgb(device: &str, lease: CameraLease) -> irlume_common::Resul
         .require_stream_role(device, crate::contracts::StreamRole::Rgb)
         .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?;
     with_camera_supervisor(|supervisor| supervisor.open_rgb(device, lease))
+}
+
+pub(crate) fn open_rgb_with_format(
+    device: &str,
+    lease: CameraLease,
+    forced_format: Option<[u8; 4]>,
+) -> irlume_common::Result<RgbCamera> {
+    if forced_format.is_none() {
+        return open_rgb(device, lease);
+    }
+    lease
+        .require_stream_role(device, crate::contracts::StreamRole::Rgb)
+        .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?;
+    with_camera_supervisor(|supervisor| {
+        supervisor.open_rgb_with_format(device, lease, forced_format)
+    })
+}
+
+pub(crate) fn rgb_capture_formats(device: &str, lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+    if lease
+        .require_stream_role(device, crate::contracts::StreamRole::Rgb)
+        .is_err()
+    {
+        return None;
+    }
+    with_camera_supervisor(|supervisor| supervisor.rgb_capture_formats(device, lease))
 }
 
 pub(crate) fn open_ir(device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera> {
@@ -1511,6 +1607,8 @@ pub(crate) mod tests {
             pairing_scan: fixture_pairing_scan,
             endpoint_scan: |_, _| NodeScan::default(),
             open_rgb: fixture_open_rgb,
+            open_rgb_with_format: |device, lease, _| fixture_open_rgb(device, lease),
+            rgb_capture_formats: |_, _| None,
             open_ir: fixture_open_ir,
         };
 

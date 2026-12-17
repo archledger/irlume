@@ -14,7 +14,7 @@ mod request_preparation;
 pub use request_preparation::CameraRequestScope;
 mod account_selection;
 mod camera_diagnostics;
-pub use camera_diagnostics::camera_diagnostics;
+pub use camera_diagnostics::{camera_diagnostics, camera_diagnostics_with_options};
 mod split_runtime;
 
 /// Current-thread assessment fixtures for downstream tests; absent by default.
@@ -3969,6 +3969,10 @@ mod capture_mode_switch_tests {
                 source: "end_of_frame".into(),
                 latest_timestamp_us: 7,
                 stream_epoch: 1,
+                fourcc: None,
+                width: None,
+                height: None,
+                parked_startup_buffers: None,
             })
         };
         // One side failed: that side's ORIGINAL error object is returned
@@ -4727,6 +4731,28 @@ impl Engine {
             None => irlume_camera::CaptureControl::with_progress(progress),
         };
         control.with_deadline(self.authentication_deadline)
+    }
+
+    /// Run delivered-rate camera diagnostics under the engine's configured
+    /// devices, cooperative cancellation/preemption signals, watchdog progress
+    /// heartbeat, and bounded total budget (90 s single-pass, 240 s compare).
+    ///
+    /// # Errors
+    /// Propagates option validation, policy, cancellation, and deadline errors
+    /// from [`camera_diagnostics_with_options`].
+    pub fn camera_diagnostics_with_options(
+        &self,
+        options: &irlume_common::CameraDiagnosticsOptions,
+    ) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+        let rgb = self.rgb_device();
+        let ir = self.ir_available().then(|| self.ir_device());
+        let control = build_diagnostics_capture_control(
+            self.capture_progress(),
+            self.request_cancelled.clone(),
+            self.stop_requested.clone(),
+            options.compare_formats,
+        );
+        camera_diagnostics_with_options(rgb, ir, options, &control)
     }
 
     /// Assurance tier from the hardware: `Secure` with a real RGB+IR camera,
@@ -12264,6 +12290,40 @@ pub fn eye_glint_of(
     }
 }
 
+/// Bounded total budget for a single `camera diagnostics` run, strictly under
+/// the daemon's 300 s worker reply timeout.
+const fn diagnostics_budget(compare_formats: bool) -> std::time::Duration {
+    if compare_formats {
+        std::time::Duration::from_secs(240)
+    } else {
+        std::time::Duration::from_secs(90)
+    }
+}
+
+/// Build a diagnostics [`irlume_camera::CaptureControl`] combining both
+/// `request_cancelled` (client disconnect) and `stop_requested` (scheduler
+/// preemption / shutdown), preserving `progress` watchdog heartbeats and
+/// attaching [`diagnostics_budget`].
+fn build_diagnostics_capture_control(
+    progress: irlume_camera::Progress,
+    request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    compare_formats: bool,
+) -> irlume_camera::CaptureControl {
+    let control = match (request_cancelled, stop_requested) {
+        (None, None) => irlume_camera::CaptureControl::with_progress(progress),
+        (Some(req), None) => irlume_camera::CaptureControl::new(progress, req),
+        (None, Some(stop)) => irlume_camera::CaptureControl::new(progress, stop),
+        (Some(req), Some(stop)) => irlume_camera::CaptureControl::new(
+            progress,
+            std::sync::Arc::new(move || req() || stop()),
+        ),
+    };
+    control.with_deadline(Some(
+        std::time::Instant::now() + diagnostics_budget(compare_formats),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19209,5 +19269,67 @@ mod engine_tests {
             2,
             "the concurrent branch reports RGB and IR at their endpoints"
         );
+    }
+
+    #[test]
+    fn diagnostics_capture_control_triggers_on_both_request_cancelled_and_stop_requested_and_keeps_progress_heartbeat(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        assert_eq!(
+            diagnostics_budget(false),
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(
+            diagnostics_budget(true),
+            std::time::Duration::from_secs(240)
+        );
+
+        let req_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let heartbeats = Arc::new(AtomicUsize::new(0));
+
+        let req_sig: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let f = Arc::clone(&req_flag);
+            Arc::new(move || f.load(Ordering::Acquire))
+        };
+        let stop_sig: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let f = Arc::clone(&stop_flag);
+            let hb = Arc::clone(&heartbeats);
+            Arc::new(move || {
+                hb.fetch_add(1, Ordering::AcqRel);
+                f.load(Ordering::Acquire)
+            })
+        };
+
+        let progress: irlume_camera::Progress = {
+            let stop = Arc::clone(&stop_sig);
+            Arc::new(move || {
+                let _ = stop();
+            })
+        };
+        let control =
+            build_diagnostics_capture_control(progress, Some(req_sig), Some(stop_sig), false);
+        assert!(control.check().is_ok());
+        assert!(
+            heartbeats.load(Ordering::Acquire) >= 1,
+            "combined check exercises stop_requested"
+        );
+
+        // Request cancellation alone triggers Preempted.
+        req_flag.store(true, Ordering::Release);
+        assert!(matches!(
+            control.check(),
+            Err(irlume_common::Error::Preempted(_))
+        ));
+
+        // Reset request_cancelled; stop_requested alone also triggers Preempted.
+        req_flag.store(false, Ordering::Release);
+        stop_flag.store(true, Ordering::Release);
+        assert!(matches!(
+            control.check(),
+            Err(irlume_common::Error::Preempted(_))
+        ));
     }
 }

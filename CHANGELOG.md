@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add `cameras.d/` schema v2 optional `[capture]` preferences
+  (`preferred_rgb_format`, `preferred_rgb_bus_speed`, and
+  `parallel_stream_start`) shared between `irlumed` and `irlume doctor` through
+  one `negotiate_rgb_stream_via` path with automatic fallback to compiled
+  `DECODABLE_RGB` order while preserving explicit `--rgb-format` overrides and
+  the Logitech BRIO `800x600 YUYV` quirk (ADR-0023 amendment 2026-12-16,
+  ADR-0045 Phase 2 wiring), add RAII wide-angle reset and restore for
+  `V4L2_CID_ZOOM_ABSOLUTE` during RGB sessions (with `IRLUME_RGB_ZOOM_RESET=0`
+  rollback), and extend explicit privileged `ir_emitter::microsoft_xu_report`
+  with strictly read-only, descriptor- and `GET_INFO`-gated structured
+  capability decoding for MSXU selectors `0x02`, `0x07`, `0x08`, and `0x0A`
+  (`#159`).
 - Persist camera-scoped 6-float IR-to-RGB affine registration (`IrToRgbRegistration`)
   per camera group under ADR-0024 (`Enrollment` for primary and `SecondaryGroup`
   through `CameraGroupView::matching_enrollment`), fit it from paired enrollment

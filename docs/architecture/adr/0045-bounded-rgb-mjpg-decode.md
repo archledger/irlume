@@ -173,3 +173,30 @@ target with checked-in seeds under `fuzz/seeds/mjpg_decode/`, registered in
 - `census::tests::an_mjpg_only_rgb_node_is_supported_under_bounded_mjpg_decode`
 - `census::tests::an_rgb_node_without_decodable_formats_is_supported_with_limits`
 - `scripts/ci/test-fuzz-targets-contract.py` covering `mjpg_decode`
+
+## Amendment 2026-12-16: Phase 2 per-camera schema v2 preference wiring
+
+Phase 2 runtime preference wiring is implemented through ADR-0023 schema v2
+profiles without changing default `[YUYV, NV12, MJPG]` precedence for
+unprofiled cameras or shipping speculative `cameras.d/*.toml` files ahead of
+device measurements:
+
+1. **Bus-speed-scoped RGB format preference:** A schema v2 profile may declare
+   `[capture].preferred_rgb_format` (`"YUYV"`, `"NV12"`, or `"MJPG"`) with an
+   optional `preferred_rgb_bus_speed` (`"any"`, `"usb2"`, or `"usb3"`).
+   `choose_rgb_format_with_preference` promotes the preferred fourcc ahead of
+   `DECODABLE_RGB` only when both decodable and advertised by the node.
+2. **Single shared negotiation and fallback path:** Both
+   `RgbCamera::open_uvc_with_format` (`VIDIOC_S_FMT`) and `negotiated_stream`
+   (`VIDIOC_TRY_FMT`, used by `irlume doctor`) route through
+   `negotiate_rgb_stream_via` and `profiles::runtime_profiles()`. Explicit
+   diagnostic `--rgb-format` overrides always take precedence without silent
+   fallback, the hardware-verified Logitech BRIO `800x600 YUYV` concurrent
+   endpoint stays preserved unless explicitly overridden, and any driver error
+   or fourcc mismatch on a profile-preferred format logs and falls back cleanly
+   to the compiled `DECODABLE_RGB` order.
+3. **Qualification and evidence gates unchanged:** Every negotiated format
+   still passes ADR-0007 context-bound capture qualification,
+   `RuntimePairContract` validation, and delivered-rate floors. Per-camera
+   `cameras.d/` entries remain gated on recorded `--concurrent --compare-formats`
+   and RGB PAD stability evidence per section 4 above.

@@ -131,6 +131,11 @@ pub(crate) struct NodeFacts {
     /// unreadable, or multi-stream (where sysfs cannot attribute one VS
     /// interface to a single `/dev/videoN` node).
     pub ir_format_guids: Option<Vec<crate::uvc_descriptor::IrFormatGuid>>,
+    /// Ordinary (non-IR) V4L2 fourccs (`MJPG`, `Y16 `, `GREY`) also advertised
+    /// on the same single VideoStreaming interface. Used to avoid suppressing a
+    /// kernel-dropped IR GUID warning when an ordinary format independently
+    /// accounts for the observed V4L2 fourcc.
+    pub non_ir_overlapping_fourccs: Option<Vec<[u8; 4]>>,
     /// Passive UVC descriptor metadata (`bcdDevice`, `bcdUVC`, MS-XU summary)
     /// read from sysfs on USB `uvcvideo` nodes. `None` when non-USB, non-UVC,
     /// or unreadable.
@@ -247,10 +252,33 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
                     };
                     evidence.push(format!("UVC descriptor IR {noun}: {}", labels.join(", ")));
                 }
+                let is_dropped = |g: crate::uvc_descriptor::IrFormatGuid| match &facts.fourccs {
+                    Some(list) if !list.is_empty() && facts.role != Role::Other => {
+                        let fourcc = g.expected_v4l2_fourcc();
+                        if !list.contains(&fourcc) {
+                            true
+                        } else if g.kernel_drops_guid() {
+                            // Suppress a known kernel-dropped IR GUID warning only
+                            // when descriptor inspection confirms no ordinary (non-IR)
+                            // format on this VS interface can independently expose
+                            // the observed fourcc (for example ordinary VS_FORMAT_MJPEG
+                            // alongside KSMEDIA_MJPG_IR, or ordinary Y16 alongside
+                            // KSMEDIA_L16_IR).
+                            facts
+                                .non_ir_overlapping_fourccs
+                                .as_deref()
+                                .is_none_or(|ordinary| ordinary.contains(&fourcc))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => g.kernel_drops_guid(),
+                };
                 let dropped: Vec<&str> = guids
                     .iter()
-                    .filter(|g| g.kernel_drops_guid())
-                    .map(|g| g.label())
+                    .copied()
+                    .filter(|g| is_dropped(*g))
+                    .map(crate::uvc_descriptor::IrFormatGuid::label)
                     .collect();
                 if !dropped.is_empty() {
                     let noun = if dropped.len() == 1 {
@@ -539,14 +567,20 @@ fn facts_for(
         .as_deref()
         .filter(|list| crate::offers_only_luma_ir_container(list))
         .map(|_| crate::uvc_descriptor::ir_function_evidence_for_node(path));
-    let (ir_format_guids, uvc_descriptor) = if on_usb && driver == "uvcvideo" {
-        (
-            crate::uvc_descriptor::ir_format_guids_for_node(path),
-            crate::uvc_descriptor::uvc_descriptor_summary_for_node(path),
-        )
-    } else {
-        (None, None)
-    };
+    let (ir_format_guids, non_ir_overlapping_fourccs, uvc_descriptor) =
+        if on_usb && driver == "uvcvideo" {
+            let (guids, overlapping) = match crate::uvc_descriptor::ir_format_scan_for_node(path) {
+                Some((guids, overlapping)) => (Some(guids), Some(overlapping)),
+                None => (None, None),
+            };
+            (
+                guids,
+                overlapping,
+                crate::uvc_descriptor::uvc_descriptor_summary_for_node(path),
+            )
+        } else {
+            (None, None, None)
+        };
     NodeFacts {
         node: path.to_string(),
         role,
@@ -563,6 +597,7 @@ fn facts_for(
         paired: paired.contains(path),
         luma_ir_check,
         ir_format_guids,
+        non_ir_overlapping_fourccs,
         uvc_descriptor,
     }
 }
@@ -597,6 +632,10 @@ pub struct UnboundCamera {
     pub deauthorized: Vec<String>,
     /// The other unbound camera-class interfaces, by sysfs name.
     pub unbound: Vec<String>,
+    /// Unbound VideoStreaming interfaces on this device whose UVC format
+    /// descriptors advertise exclusively kernel-unmapped Microsoft IR GUIDs
+    /// (`KSMEDIA_L16_IR` / `KSMEDIA_MJPG_IR`), read passively from sysfs.
+    pub unmapped_ir_streams: Vec<crate::uvc_descriptor::UnmappedIrStream>,
 }
 
 /// USB camera-class devices with no driver bound.
@@ -666,6 +705,7 @@ fn unbound_camera_class_in(devices_root: &Path) -> Vec<UnboundCamera> {
                     name: name.clone(),
                     deauthorized: vec![name.clone()],
                     unbound: Vec::new(),
+                    unmapped_ir_streams: Vec::new(),
                 });
             }
             continue;
@@ -680,6 +720,7 @@ fn unbound_camera_class_in(devices_root: &Path) -> Vec<UnboundCamera> {
                     name: name.clone(),
                     deauthorized: Vec::new(),
                     unbound: vec![name.clone()],
+                    unmapped_ir_streams: Vec::new(),
                 });
                 continue;
             }
@@ -706,12 +747,18 @@ fn unbound_camera_class_in(devices_root: &Path) -> Vec<UnboundCamera> {
         if deauthorized_ifaces.is_empty() && unbound_ifaces.is_empty() {
             continue;
         }
+        let unmapped_ir_streams = if unbound_ifaces.is_empty() {
+            Vec::new()
+        } else {
+            crate::uvc_descriptor::unmapped_ir_streams_for_usb_device(&dir, &unbound_ifaces)
+        };
         if let Some(usb_id) = id(&vendor, &product) {
             out.push(UnboundCamera {
                 usb_id,
                 name: name.clone(),
                 deauthorized: deauthorized_ifaces,
                 unbound: unbound_ifaces,
+                unmapped_ir_streams,
             });
         }
     }
@@ -774,6 +821,7 @@ fn unbound_camera_entry(camera: &UnboundCamera) -> CensusEntry {
         name,
         deauthorized,
         unbound,
+        unmapped_ir_streams,
     } = camera;
     let mut evidence = vec![
         format!("USB {usb_id} carries camera class 0x0e with nothing bound"),
@@ -790,7 +838,35 @@ fn unbound_camera_entry(camera: &UnboundCamera) -> CensusEntry {
     if !deauthorized.is_empty() && !unbound.is_empty() {
         evidence.push(format!("also unbound: {}", unbound.join(", ")));
     }
+    let mut has_unmapped_ir = false;
+    for stream in unmapped_ir_streams {
+        if stream.guids.is_empty() {
+            continue;
+        }
+        has_unmapped_ir = true;
+        let labels: Vec<&str> = stream.guids.iter().map(|g| g.label()).collect();
+        let noun = if labels.len() == 1 {
+            "format"
+        } else {
+            "formats"
+        };
+        evidence.push(format!(
+            "UVC streaming interface {} advertises IR {noun} not mapped by upstream Linux \
+             uvcvideo: {} (uvcvideo creates no capture node when all formats on a stream are \
+             unmapped)",
+            stream.vs_interface,
+            labels.join(", ")
+        ));
+    }
     let verdict = CensusVerdict::Broken(match (deauthorized.is_empty(), unbound.is_empty()) {
+        (true, _) if has_unmapped_ir => {
+            "USB camera-class hardware enumerated with no driver bound and advertises IR format \
+             GUID(s) that upstream Linux uvcvideo does not map, which can prevent uvcvideo from \
+             creating a V4L2 video node for an IR-only function. Check `dmesg | grep -iE \
+             \"uvc|usb\"` and that the uvcvideo module is loaded to rule out a missing driver or \
+             other probe failure; if uvcvideo is running, report the USB identity and descriptor \
+             evidence with `irlume support-report`"
+        }
         (true, _) => {
             "USB camera-class hardware enumerated with no driver bound: a kernel or firmware \
              problem, not irlume. Check `dmesg | grep -iE \"uvc|usb\"` and that the uvcvideo \
@@ -937,6 +1013,7 @@ mod tests {
             paired: true,
             luma_ir_check: None,
             ir_format_guids: None,
+            non_ir_overlapping_fourccs: Some(Vec::new()),
             uvc_descriptor: None,
         }
     }
@@ -1339,6 +1416,7 @@ mod tests {
             name: name.into(),
             deauthorized: Vec::new(),
             unbound: ifaces.iter().map(|iface| (*iface).to_string()).collect(),
+            unmapped_ir_streams: Vec::new(),
         };
         assert_eq!(
             found,
@@ -1416,24 +1494,28 @@ mod tests {
                     name: "1-1".into(),
                     deauthorized: names(&["1-1:1.2"]),
                     unbound: Vec::new(),
+                    unmapped_ir_streams: Vec::new(),
                 },
                 UnboundCamera {
                     usb_id: "3443:c803".into(),
                     name: "1-2".into(),
                     deauthorized: names(&["1-2:1.0", "1-2:1.1"]),
                     unbound: Vec::new(),
+                    unmapped_ir_streams: Vec::new(),
                 },
                 UnboundCamera {
                     usb_id: "04f2:b74f".into(),
                     name: "1-3".into(),
                     deauthorized: names(&["1-3:1.0"]),
                     unbound: names(&["1-3:1.2"]),
+                    unmapped_ir_streams: Vec::new(),
                 },
                 UnboundCamera {
                     usb_id: "05a3:9331".into(),
                     name: "1-4".into(),
                     deauthorized: names(&["1-4"]),
                     unbound: Vec::new(),
+                    unmapped_ir_streams: Vec::new(),
                 },
             ]
         );
@@ -1512,6 +1594,7 @@ mod tests {
             name: "2-1".into(),
             deauthorized: Vec::new(),
             unbound: vec!["2-1".into()],
+            unmapped_ir_streams: Vec::new(),
         });
         assert_eq!(
             unbound.class,
@@ -2078,5 +2161,479 @@ mod tests {
             .expect("virtual unreadable entry");
         assert_eq!(virt_entry.class, CensusClass::UnreadableNode);
         assert_eq!(virt_entry.evidence, vec![scan.unreadable[1].cause()]);
+    }
+
+    fn test_usb_uvc_blob(body: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0u8; 18];
+        raw[0] = 18;
+        raw[1] = 0x01; // DEVICE
+        raw[17] = 1; // bNumConfigurations
+        let total = (9 + body.len()) as u16;
+        let [lo, hi] = total.to_le_bytes();
+        raw.extend_from_slice(&[9, 0x02, lo, hi, 0, 1, 0, 0x80, 50]);
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    fn test_vc_if(vc: u8, streams: &[u8]) -> Vec<u8> {
+        let mut out = vec![9, 0x04, vc, 0, 0, 0x0e, 0x01, 0, 0];
+        let hdr_len = (12 + streams.len()) as u8;
+        out.extend_from_slice(&[
+            hdr_len,
+            0x24,
+            0x01,
+            0x50,
+            0x01,
+            hdr_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+            streams.len() as u8,
+        ]);
+        out.extend_from_slice(streams);
+        out
+    }
+
+    fn test_vs_uncompressed(vs: u8, guids: &[[u8; 16]]) -> Vec<u8> {
+        let mut out = vec![9, 0x04, vs, 0, 0, 0x0e, 0x02, 0, 0];
+        for (idx, guid) in guids.iter().enumerate() {
+            out.extend_from_slice(&[27, 0x24, 0x04, (idx + 1) as u8, 1]);
+            out.extend_from_slice(guid);
+            out.extend_from_slice(&[0; 6]);
+        }
+        out
+    }
+
+    fn test_vs_frame_based(vs: u8, guids: &[[u8; 16]]) -> Vec<u8> {
+        let mut out = vec![9, 0x04, vs, 0, 0, 0x0e, 0x02, 0, 0];
+        for (idx, guid) in guids.iter().enumerate() {
+            out.extend_from_slice(&[28, 0x24, 0x10, (idx + 1) as u8, 1]);
+            out.extend_from_slice(guid);
+            out.extend_from_slice(&[0; 7]);
+        }
+        out
+    }
+
+    const TEST_YUY2_GUID: [u8; 16] = [
+        0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
+    fn assert_no_dev_path_in_entry_text(entry: &CensusEntry) {
+        assert!(
+            entry.evidence.iter().all(|e| !e.contains("/dev/")),
+            "census evidence must never contain /dev/: {:?}",
+            entry.evidence
+        );
+        let verdict_text = render_verdict(&entry.verdict);
+        assert!(
+            !verdict_text.contains("/dev/"),
+            "census verdict must never contain /dev/: {verdict_text}"
+        );
+        if entry.node.is_none() {
+            let line = render_line(entry);
+            assert!(
+                !line.contains("/dev/"),
+                "machine-level census line must never contain /dev/: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn ghost_ir_case_a_separate_vc_l16_and_mjpg_only_enrich_unbound_camera() {
+        let root =
+            std::env::temp_dir().join(format!("irlume-census-ghost-case-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Device 2-1: RGB VC 0/VS 1 bound to uvcvideo, separate IR VC 2/VS 3 unbound
+        // because VS 3 advertises only KSMEDIA_L16_IR.
+        let mut body_l16 = test_vc_if(0, &[1]);
+        body_l16.extend_from_slice(&test_vs_uncompressed(1, &[TEST_YUY2_GUID]));
+        body_l16.extend_from_slice(&test_vc_if(2, &[3]));
+        body_l16.extend_from_slice(&test_vs_uncompressed(
+            3,
+            &[crate::uvc_descriptor::KSMEDIA_L16_IR],
+        ));
+        let dev_l16 = root.join("2-1");
+        std::fs::create_dir_all(&dev_l16).unwrap();
+        std::fs::write(dev_l16.join("bDeviceClass"), "ef\n").unwrap();
+        std::fs::write(dev_l16.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(dev_l16.join("idProduct"), "5678\n").unwrap();
+        std::fs::write(dev_l16.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(dev_l16.join("descriptors"), test_usb_uvc_blob(&body_l16)).unwrap();
+        for (iface, hex_num, bound) in [
+            ("2-1:1.0", "00", true),
+            ("2-1:1.1", "01", true),
+            ("2-1:1.2", "02", false),
+            ("2-1:1.3", "03", false),
+        ] {
+            let dir = root.join(iface);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bInterfaceClass"), "0e\n").unwrap();
+            std::fs::write(dir.join("bInterfaceNumber"), format!("{hex_num}\n")).unwrap();
+            if bound {
+                std::fs::create_dir(dir.join("driver")).unwrap();
+            }
+        }
+
+        // Device 2-2: separate IR VC 2/VS 3 unbound because VS 3 advertises only KSMEDIA_MJPG_IR.
+        let mut body_mjpg = test_vc_if(0, &[1]);
+        body_mjpg.extend_from_slice(&test_vs_uncompressed(1, &[TEST_YUY2_GUID]));
+        body_mjpg.extend_from_slice(&test_vc_if(2, &[3]));
+        body_mjpg.extend_from_slice(&test_vs_frame_based(
+            3,
+            &[crate::uvc_descriptor::KSMEDIA_MJPG_IR],
+        ));
+        let dev_mjpg = root.join("2-2");
+        std::fs::create_dir_all(&dev_mjpg).unwrap();
+        std::fs::write(dev_mjpg.join("bDeviceClass"), "ef\n").unwrap();
+        std::fs::write(dev_mjpg.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(dev_mjpg.join("idProduct"), "9abc\n").unwrap();
+        std::fs::write(dev_mjpg.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(dev_mjpg.join("descriptors"), test_usb_uvc_blob(&body_mjpg)).unwrap();
+        for (iface, bound) in [
+            ("2-2:1.0", true),
+            ("2-2:1.1", true),
+            ("2-2:1.2", false),
+            ("2-2:1.3", false),
+        ] {
+            let dir = root.join(iface);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bInterfaceClass"), "0e\n").unwrap();
+            if bound {
+                std::fs::create_dir(dir.join("driver")).unwrap();
+            }
+        }
+
+        let found = unbound_camera_class_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 2);
+
+        let entry_l16 = unbound_camera_entry(&found[0]);
+        assert_eq!(
+            entry_l16.class,
+            CensusClass::UsbCameraWithoutDriver {
+                usb_id: "1234:5678".into()
+            }
+        );
+        assert!(
+            entry_l16.evidence.iter().any(|e| {
+                e == "UVC streaming interface 3 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_L16_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
+            }),
+            "{:?}",
+            entry_l16.evidence
+        );
+        let CensusVerdict::Broken(note) = entry_l16.verdict else {
+            panic!("expected Broken verdict, got {:?}", entry_l16.verdict);
+        };
+        assert!(
+            note.contains("uvcvideo") && note.contains("does not map"),
+            "verdict must explain unmapped IR GUIDs: {note}"
+        );
+        assert!(
+            note.contains("module is loaded")
+                && note.contains("dmesg")
+                && !note.contains("not a missing module"),
+            "verdict must keep missing-module and probe-failure checks open: {note}"
+        );
+        assert_no_dev_path_in_entry_text(&entry_l16);
+
+        let entry_mjpg = unbound_camera_entry(&found[1]);
+        assert_eq!(
+            entry_mjpg.class,
+            CensusClass::UsbCameraWithoutDriver {
+                usb_id: "1234:9abc".into()
+            }
+        );
+        assert!(
+            entry_mjpg.evidence.iter().any(|e| {
+                e == "UVC streaming interface 3 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_MJPG_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
+            }),
+            "{:?}",
+            entry_mjpg.evidence
+        );
+        assert_no_dev_path_in_entry_text(&entry_mjpg);
+    }
+
+    #[test]
+    fn ghost_ir_case_b_composite_single_vc_abort_names_only_unmapped_ir_vs() {
+        let root =
+            std::env::temp_dir().join(format!("irlume-census-ghost-case-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Composite single-VC device: shared VC 0 owns RGB VS 1 (YUY2) + IR VS 2 (MJPG_IR only).
+        // uvc_probe unwound every interface, leaving 1-2:1.0, 1-2:1.1, and 1-2:1.2 unbound.
+        let mut body = test_vc_if(0, &[1, 2]);
+        body.extend_from_slice(&test_vs_uncompressed(1, &[TEST_YUY2_GUID]));
+        body.extend_from_slice(&test_vs_frame_based(
+            2,
+            &[crate::uvc_descriptor::KSMEDIA_MJPG_IR],
+        ));
+        let dev = root.join("1-2");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("bDeviceClass"), "ef\n").unwrap();
+        std::fs::write(dev.join("idVendor"), "046d\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "0999\n").unwrap();
+        std::fs::write(dev.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(dev.join("descriptors"), test_usb_uvc_blob(&body)).unwrap();
+        for (iface, hex_num) in [("1-2:1.0", "00"), ("1-2:1.1", "01"), ("1-2:1.2", "02")] {
+            let dir = root.join(iface);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bInterfaceClass"), "0e\n").unwrap();
+            std::fs::write(dir.join("bInterfaceNumber"), format!("{hex_num}\n")).unwrap();
+        }
+
+        let found = unbound_camera_class_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].unmapped_ir_streams,
+            vec![crate::uvc_descriptor::UnmappedIrStream {
+                vs_interface: 2,
+                guids: vec![crate::uvc_descriptor::IrFormatGuid::MjpgIr],
+            }]
+        );
+
+        let entry = unbound_camera_entry(&found[0]);
+        assert_eq!(
+            entry.class,
+            CensusClass::UsbCameraWithoutDriver {
+                usb_id: "046d:0999".into()
+            }
+        );
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC streaming interface 2 advertises IR format not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_MJPG_IR (uvcvideo creates no capture node when all formats \
+                      on a stream are unmapped)"
+            }),
+            "{:?}",
+            entry.evidence
+        );
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|e| e.contains("UVC streaming interface 1")),
+            "RGB VS 1 must not be flagged as unmapped IR: {:?}",
+            entry.evidence
+        );
+        let CensusVerdict::Broken(note) = entry.verdict else {
+            panic!("expected Broken verdict, got {:?}", entry.verdict);
+        };
+        assert!(
+            note.contains("uvcvideo")
+                && note.contains("does not map")
+                && note.contains("module is loaded")
+                && note.contains("dmesg"),
+            "{note}"
+        );
+        assert_no_dev_path_in_entry_text(&entry);
+    }
+
+    #[test]
+    fn live_fourccs_cross_check_suppresses_mapped_guids_and_preserves_metadata_only() {
+        use crate::uvc_descriptor::IrFormatGuid;
+
+        // Patched kernel mapping L16_IR -> Y16 suppresses the dropped-GUID warning.
+        let mut l16_patched = facts("/dev/video2", Role::Ir, &[b"Y16 "]);
+        l16_patched.ir_format_guids = Some(vec![IrFormatGuid::L16Ir]);
+        let entry = node_entry_from_facts(&l16_patched);
+        assert!(entry
+            .evidence
+            .iter()
+            .any(|e| e == "UVC descriptor IR format: KSMEDIA_L16_IR"));
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|e| e.contains("not mapped by Linux uvcvideo")),
+            "patched kernel exposing Y16 must suppress false L16_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Patched kernel mapping MJPG_IR -> MJPG (with no ordinary MJPEG on the
+        // same VS interface) suppresses the dropped-GUID warning.
+        let mut mjpg_patched = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
+        mjpg_patched.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
+        let entry = node_entry_from_facts(&mjpg_patched);
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|e| e.contains("not mapped by Linux uvcvideo")),
+            "patched kernel exposing unambiguous MJPG must suppress false MJPG_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Mixed ordinary MJPEG + KSMEDIA_MJPG_IR on one VS interface must NOT
+        // suppress the warning on an unpatched kernel merely because ordinary
+        // MJPEG exposes MJPG.
+        let mut mjpg_ambiguous = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
+        mjpg_ambiguous.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
+        mjpg_ambiguous.non_ir_overlapping_fourccs = Some(vec![*b"MJPG"]);
+        let entry = node_entry_from_facts(&mjpg_ambiguous);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_MJPG_IR"
+            }),
+            "overlapping ordinary MJPEG must preserve KSMEDIA_MJPG_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Same disambiguation for ordinary Y16 alongside KSMEDIA_L16_IR.
+        let mut y16_ambiguous = facts("/dev/video2", Role::Ir, &[b"Y16 "]);
+        y16_ambiguous.ir_format_guids = Some(vec![IrFormatGuid::L16Ir]);
+        y16_ambiguous.non_ir_overlapping_fourccs = Some(vec![*b"Y16 "]);
+        let entry = node_entry_from_facts(&y16_ambiguous);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_L16_IR"
+            }),
+            "overlapping ordinary Y16 must preserve KSMEDIA_L16_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Missing disambiguation (None) fails safe and preserves the warning.
+        let mut unknown_overlap = facts("/dev/video2", Role::Rgb, &[b"MJPG"]);
+        unknown_overlap.ir_format_guids = Some(vec![IrFormatGuid::MjpgIr]);
+        unknown_overlap.non_ir_overlapping_fourccs = None;
+        let entry = node_entry_from_facts(&unknown_overlap);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_MJPG_IR"
+            }),
+            "missing overlap disambiguation must preserve KSMEDIA_MJPG_IR warning: {:?}",
+            entry.evidence
+        );
+
+        // Partial kernel mapping (Y16 present, MJPG absent) flags only the still-unmapped GUID.
+        let mut partial = facts("/dev/video2", Role::Ir, &[b"Y16 "]);
+        partial.ir_format_guids = Some(vec![IrFormatGuid::L16Ir, IrFormatGuid::MjpgIr]);
+        let entry = node_entry_from_facts(&partial);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_MJPG_IR"
+            }),
+            "{:?}",
+            entry.evidence
+        );
+
+        // Unprobed node (fourccs == None) retains kernel_drops_guid() fallback.
+        let mut unprobed = facts("/dev/video2", Role::Ir, &[]);
+        unprobed.fourccs = None;
+        unprobed.ir_format_guids = Some(vec![IrFormatGuid::L8Ir, IrFormatGuid::L16Ir]);
+        let entry = node_entry_from_facts(&unprobed);
+        assert!(
+            entry.evidence.iter().any(|e| {
+                e == "UVC descriptor IR format not mapped by Linux uvcvideo: KSMEDIA_L16_IR"
+            }),
+            "{:?}",
+            entry.evidence
+        );
+
+        // MetadataOnly node (Role::Other, fourccs == Some([])) retains kernel_drops_guid() fallback.
+        let mut meta = facts("/dev/video3", Role::Other, &[]);
+        meta.paired = false;
+        meta.ir_format_guids = Some(vec![IrFormatGuid::L8Ir]);
+        let entry = node_entry_from_facts(&meta);
+        assert_eq!(entry.class, CensusClass::MetadataOnly);
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("UVC descriptor IR")));
+    }
+
+    #[test]
+    fn ghost_ir_plural_formats_partly_deauthorized_and_mixed_mapped_behavior() {
+        use crate::uvc_descriptor::{IrFormatGuid, UnmappedIrStream};
+
+        // Multiple unmapped IR GUIDs on one VS interface use plural "formats".
+        let plural = unbound_camera_entry(&UnboundCamera {
+            usb_id: "1234:5678".into(),
+            name: "2-1".into(),
+            deauthorized: Vec::new(),
+            unbound: vec!["2-1:1.2".into(), "2-1:1.3".into()],
+            unmapped_ir_streams: vec![UnmappedIrStream {
+                vs_interface: 3,
+                guids: vec![IrFormatGuid::L16Ir, IrFormatGuid::MjpgIr],
+            }],
+        });
+        assert!(
+            plural.evidence.iter().any(|e| {
+                e == "UVC streaming interface 3 advertises IR formats not mapped by upstream Linux \
+                      uvcvideo: KSMEDIA_L16_IR, KSMEDIA_MJPG_IR (uvcvideo creates no capture node \
+                      when all formats on a stream are unmapped)"
+            }),
+            "{:?}",
+            plural.evidence
+        );
+        assert_no_dev_path_in_entry_text(&plural);
+
+        // Partly deauthorized device retains the partly-deauthorized verdict while
+        // still surfacing unmapped IR evidence for its authorized-but-unbound stream.
+        let partly = unbound_camera_entry(&UnboundCamera {
+            usb_id: "1234:5678".into(),
+            name: "2-1".into(),
+            deauthorized: vec!["2-1:1.0".into()],
+            unbound: vec!["2-1:1.2".into(), "2-1:1.3".into()],
+            unmapped_ir_streams: vec![UnmappedIrStream {
+                vs_interface: 3,
+                guids: vec![IrFormatGuid::L16Ir],
+            }],
+        });
+        let CensusVerdict::Broken(note) = partly.verdict else {
+            panic!("expected Broken verdict, got {:?}", partly.verdict);
+        };
+        assert!(note.contains("partly deauthorized"), "{note}");
+        assert!(
+            partly
+                .evidence
+                .iter()
+                .any(|e| e.contains("UVC streaming interface 3 advertises IR format not mapped by upstream Linux uvcvideo:")),
+            "{:?}",
+            partly.evidence
+        );
+        assert_no_dev_path_in_entry_text(&partly);
+
+        // Mixed L8_IR + L16_IR on an unbound VS interface is NOT flagged as ghost-IR.
+        let root =
+            std::env::temp_dir().join(format!("irlume-census-ghost-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut body = test_vc_if(2, &[3]);
+        body.extend_from_slice(&test_vs_uncompressed(
+            3,
+            &[
+                crate::uvc_descriptor::KSMEDIA_L8_IR,
+                crate::uvc_descriptor::KSMEDIA_L16_IR,
+            ],
+        ));
+        let dev = root.join("3-1");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("bDeviceClass"), "ef\n").unwrap();
+        std::fs::write(dev.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(dev.join("idProduct"), "0001\n").unwrap();
+        std::fs::write(dev.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(dev.join("descriptors"), test_usb_uvc_blob(&body)).unwrap();
+        for iface in ["3-1:1.2", "3-1:1.3"] {
+            let dir = root.join(iface);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bInterfaceClass"), "0e\n").unwrap();
+        }
+        let found = unbound_camera_class_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].unmapped_ir_streams.is_empty());
+        let entry = unbound_camera_entry(&found[0]);
+        let CensusVerdict::Broken(note) = entry.verdict else {
+            panic!("expected Broken verdict, got {:?}", entry.verdict);
+        };
+        assert!(note.contains("a kernel or firmware problem"), "{note}");
     }
 }

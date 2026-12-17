@@ -93,7 +93,6 @@ pub const KSMEDIA_MJPG_IR: [u8; 16] = [
 /// Microsoft `ksmedia.h` infrared format GUIDs observed in a VideoStreaming
 /// interface's raw USB descriptors (`VS_FORMAT_UNCOMPRESSED` or
 /// `VS_FORMAT_FRAME_BASED`).
-#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrFormatGuid {
     /// `KSDATAFORMAT_SUBTYPE_L8_IR` (mapped to `GREY` by Linux `uvcvideo`).
@@ -122,6 +121,17 @@ impl IrFormatGuid {
         matches!(self, Self::L16Ir | Self::MjpgIr)
     }
 
+    /// V4L2 pixel format fourcc that a supporting Linux `uvcvideo` driver maps
+    /// this GUID to (`L8Ir -> GREY`, `L16Ir -> Y16 `, `MjpgIr -> MJPG`).
+    #[must_use]
+    pub fn expected_v4l2_fourcc(self) -> [u8; 4] {
+        match self {
+            Self::L8Ir => *b"GREY",
+            Self::L16Ir => *b"Y16 ",
+            Self::MjpgIr => *b"MJPG",
+        }
+    }
+
     fn from_bytes(guid: &[u8]) -> Option<Self> {
         if guid == KSMEDIA_L8_IR {
             Some(Self::L8Ir)
@@ -133,6 +143,18 @@ impl IrFormatGuid {
             None
         }
     }
+}
+
+/// One VideoStreaming interface (`0e:02`, alt-setting 0) whose advertised UVC
+/// format descriptors are exclusively kernel-unmapped Microsoft IR GUIDs
+/// (`KSMEDIA_L16_IR` and/or `KSMEDIA_MJPG_IR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmappedIrStream {
+    /// USB `bInterfaceNumber` of the VideoStreaming interface.
+    pub vs_interface: u8,
+    /// Distinct kernel-unmapped IR format GUIDs advertised on this interface,
+    /// in deterministic order.
+    pub guids: Vec<IrFormatGuid>,
 }
 
 /// The descriptor-attested YUYV IR cameras that supply no per-frame
@@ -157,7 +179,16 @@ const SUBTYPE_VC_HEADER: u8 = 0x01;
 const SUBTYPE_PROCESSING_UNIT: u8 = 0x05;
 const SUBTYPE_EXTENSION_UNIT: u8 = 0x06;
 const SUBTYPE_VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
+const SUBTYPE_VS_FORMAT_MJPEG: u8 = 0x06;
+const SUBTYPE_VS_FORMAT_MPEG2TS: u8 = 0x0A;
+const SUBTYPE_VS_FORMAT_DV: u8 = 0x0C;
 const SUBTYPE_VS_FORMAT_FRAME_BASED: u8 = 0x10;
+const SUBTYPE_VS_FORMAT_STREAM_BASED: u8 = 0x12;
+// UVC 1.5 Table A-6: 0x14 is VS_FRAME_H264 and 0x17 is VS_FRAME_VP8.
+const SUBTYPE_VS_FORMAT_H264: u8 = 0x13;
+const SUBTYPE_VS_FORMAT_H264_SIMULCAST: u8 = 0x15;
+const SUBTYPE_VS_FORMAT_VP8: u8 = 0x16;
+const SUBTYPE_VS_FORMAT_VP8_SIMULCAST: u8 = 0x18;
 const CLASS_VIDEO: u8 = 0x0E;
 const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
 const SUBCLASS_VIDEOSTREAMING: u8 = 0x02;
@@ -934,8 +965,35 @@ fn ir_function_evidence_from_dirs(
 /// `/dev/videoN` node from sysfs alone, so this returns `None` rather than
 /// risking cross-stream misattribution. Malformed or truncated VS format
 /// descriptors also return `None`.
+/// Map an ordinary (non-IR) UVC format GUID to the V4L2 fourcc it can expose
+/// when that fourcc overlaps an [`IrFormatGuid::expected_v4l2_fourcc`].
+fn non_ir_overlapping_fourcc(guid: &[u8]) -> Option<[u8; 4]> {
+    if guid.len() != 16 || IrFormatGuid::from_bytes(guid).is_some() {
+        return None;
+    }
+    match &guid[0..4] {
+        b"MJPG" => Some(*b"MJPG"),
+        b"Y16 " | b"INVZ" => Some(*b"Y16 "),
+        b"GREY" | b"Y800" | b"Y8  " | b"INVI" => Some(*b"GREY"),
+        _ => None,
+    }
+}
+
+/// Microsoft `ksmedia.h` IR format GUIDs AND any overlapping ordinary (non-IR)
+/// V4L2 fourccs (`MJPG`, `Y16 `, `GREY`) advertised on the single
+/// VideoStreaming interface owned by VideoControl interface `vc_interface`.
+///
+/// Follows the same attribution boundary as ADR-0031 §1: a VideoControl
+/// function with more than one streaming interface (such as a composite RGB+IR
+/// function sharing one VideoControl interface) cannot be attributed to one
+/// `/dev/videoN` node from sysfs alone, so this returns `None` rather than
+/// risking cross-stream misattribution. Malformed or truncated VS format
+/// descriptors also return `None`.
 #[doc(hidden)]
-pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec<IrFormatGuid>> {
+pub fn ir_format_scan_for_function(
+    desc: &[u8],
+    vc_interface: u8,
+) -> Option<(Vec<IrFormatGuid>, Vec<[u8; 4]>)> {
     let function = video_control_function(desc, vc_interface)?;
     let [streaming_interface] = function.streaming_interfaces.as_slice() else {
         return None;
@@ -943,6 +1001,7 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
     let mut in_target_vs = false;
     let mut vs_block_closed = false;
     let mut found = std::collections::BTreeSet::new();
+    let mut overlapping_non_ir = std::collections::BTreeSet::new();
     let mut i = 0usize;
     while i < desc.len() {
         let len = usize::from(desc[i]);
@@ -970,6 +1029,8 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
                         }
                         if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
                             found.insert(guid);
+                        } else if let Some(fourcc) = non_ir_overlapping_fourcc(&d[5..21]) {
+                            overlapping_non_ir.insert(fourcc);
                         }
                     }
                     SUBTYPE_VS_FORMAT_FRAME_BASED => {
@@ -978,7 +1039,15 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
                         }
                         if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
                             found.insert(guid);
+                        } else if let Some(fourcc) = non_ir_overlapping_fourcc(&d[5..21]) {
+                            overlapping_non_ir.insert(fourcc);
                         }
+                    }
+                    SUBTYPE_VS_FORMAT_MJPEG => {
+                        if len < 11 {
+                            return None;
+                        }
+                        overlapping_non_ir.insert(*b"MJPG");
                     }
                     _ => {}
                 }
@@ -988,7 +1057,334 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
         }
         i = end;
     }
-    Some(found.into_iter().collect())
+    Some((
+        found.into_iter().collect(),
+        overlapping_non_ir.into_iter().collect(),
+    ))
+}
+
+/// Microsoft `ksmedia.h` IR format GUIDs advertised on the single
+/// VideoStreaming interface owned by VideoControl interface `vc_interface`.
+#[doc(hidden)]
+pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec<IrFormatGuid>> {
+    ir_format_scan_for_function(desc, vc_interface).map(|(guids, _)| guids)
+}
+
+/// Passively scan a raw USB `descriptors` blob for VideoStreaming interfaces
+/// whose format descriptors are exclusively kernel-unmapped Microsoft IR GUIDs
+/// (`KSMEDIA_L16_IR` / `KSMEDIA_MJPG_IR`).
+///
+/// Selects the active configuration via [`active_descriptor_view`] and inspects
+/// every VideoStreaming interface (`0e:02`, alt-setting 0) whose interface
+/// number is listed in `target_interfaces` or owned by a VideoControl interface
+/// (`0e:01`, alt-setting 0, via its `VC_HEADER` `baInterfaceNr` array) listed
+/// in `target_interfaces`. Handles both single-stream VideoControl functions
+/// and multi-stream composite functions where `uvc_probe` unwound every
+/// interface.
+///
+/// Emits an [`UnmappedIrStream`] only when the VideoStreaming interface
+/// advertises at least one UVC format descriptor and every advertised format
+/// descriptor on that interface is a kernel-unmapped IR GUID. Malformed or
+/// truncated descriptors fail closed returning an empty list.
+#[must_use]
+pub fn unmapped_ir_streams_in_descriptors(
+    raw: &[u8],
+    configuration: u8,
+    target_interfaces: &[u8],
+) -> Vec<UnmappedIrStream> {
+    if target_interfaces.is_empty() {
+        return Vec::new();
+    }
+    let Some(view) = active_descriptor_view(raw, configuration) else {
+        return Vec::new();
+    };
+    if view.len() < 18 || view[0] != 18 || view[1] != DESC_DEVICE {
+        return Vec::new();
+    }
+
+    let mut target_set = [false; 256];
+    let mut targeted_vs = [false; 256];
+    for &iface in target_interfaces {
+        target_set[usize::from(iface)] = true;
+        targeted_vs[usize::from(iface)] = true;
+    }
+
+    #[derive(Default)]
+    struct VsFormatScan {
+        total_formats: usize,
+        unmapped_ir_formats: usize,
+        unmapped_guids: std::collections::BTreeSet<IrFormatGuid>,
+    }
+
+    let mut configurations = 0usize;
+    let mut seen_iface_alt = std::collections::BTreeSet::new();
+    let mut current_vc: Option<u8> = None;
+    let mut vc_saw_header = false;
+    let mut vc_block_closed = false;
+    let mut current_vs: Option<u8> = None;
+    let mut vs_block_closed = false;
+    let mut vs_scans: std::collections::BTreeMap<u8, VsFormatScan> =
+        std::collections::BTreeMap::new();
+
+    let mut i = 18usize;
+    while i < view.len() {
+        let Some(header_end) = i.checked_add(2) else {
+            return Vec::new();
+        };
+        let Some(header) = view.get(i..header_end) else {
+            return Vec::new();
+        };
+        let len = usize::from(header[0]);
+        let Some(end) = i.checked_add(len) else {
+            return Vec::new();
+        };
+        if len < 2 || end > view.len() {
+            return Vec::new();
+        }
+        let d = &view[i..end];
+
+        match d[1] {
+            DESC_DEVICE => return Vec::new(),
+            DESC_CONFIGURATION => {
+                configurations += 1;
+                if configurations != 1 || len < 9 || d[5] != configuration || d[5] == 0 {
+                    return Vec::new();
+                }
+                current_vc = None;
+                vc_saw_header = false;
+                vc_block_closed = false;
+                current_vs = None;
+                vs_block_closed = false;
+            }
+            DESC_INTERFACE => {
+                if len < 9 || configurations != 1 || !seen_iface_alt.insert((d[2], d[3])) {
+                    return Vec::new();
+                }
+                current_vc = None;
+                vc_saw_header = false;
+                vc_block_closed = false;
+                current_vs = None;
+                vs_block_closed = false;
+                if d[5] == CLASS_VIDEO && d[3] == 0 {
+                    if d[6] == SUBCLASS_VIDEOCONTROL {
+                        current_vc = Some(d[2]);
+                    } else if d[6] == SUBCLASS_VIDEOSTREAMING {
+                        current_vs = Some(d[2]);
+                        vs_scans.entry(d[2]).or_default();
+                    }
+                }
+            }
+            DESC_CS_INTERFACE if current_vc.is_some() => {
+                if len < 3 || vc_block_closed {
+                    return Vec::new();
+                }
+                if d[2] == SUBTYPE_VC_HEADER {
+                    if vc_saw_header || len < 12 {
+                        return Vec::new();
+                    }
+                    vc_saw_header = true;
+                    let count = usize::from(d[11]);
+                    let Some(streams) = d.get(12..12 + count) else {
+                        return Vec::new();
+                    };
+                    if let Some(vc_iface) = current_vc {
+                        if target_set[usize::from(vc_iface)] {
+                            for &vs in streams {
+                                targeted_vs[usize::from(vs)] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            DESC_CS_INTERFACE if current_vs.is_some() => {
+                if len < 3 || vs_block_closed {
+                    return Vec::new();
+                }
+                let Some(vs_iface) = current_vs else {
+                    return Vec::new();
+                };
+                let Some(scan) = vs_scans.get_mut(&vs_iface) else {
+                    return Vec::new();
+                };
+                match d[2] {
+                    SUBTYPE_VS_FORMAT_UNCOMPRESSED => {
+                        if len < 27 {
+                            return Vec::new();
+                        }
+                        scan.total_formats += 1;
+                        if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
+                            if guid.kernel_drops_guid() {
+                                scan.unmapped_ir_formats += 1;
+                                scan.unmapped_guids.insert(guid);
+                            }
+                        }
+                    }
+                    SUBTYPE_VS_FORMAT_FRAME_BASED => {
+                        if len < 28 {
+                            return Vec::new();
+                        }
+                        scan.total_formats += 1;
+                        if let Some(guid) = IrFormatGuid::from_bytes(&d[5..21]) {
+                            if guid.kernel_drops_guid() {
+                                scan.unmapped_ir_formats += 1;
+                                scan.unmapped_guids.insert(guid);
+                            }
+                        }
+                    }
+                    SUBTYPE_VS_FORMAT_MJPEG => {
+                        if len < 11 {
+                            return Vec::new();
+                        }
+                        scan.total_formats += 1;
+                    }
+                    SUBTYPE_VS_FORMAT_MPEG2TS
+                    | SUBTYPE_VS_FORMAT_DV
+                    | SUBTYPE_VS_FORMAT_STREAM_BASED
+                    | SUBTYPE_VS_FORMAT_H264
+                    | SUBTYPE_VS_FORMAT_H264_SIMULCAST
+                    | SUBTYPE_VS_FORMAT_VP8
+                    | SUBTYPE_VS_FORMAT_VP8_SIMULCAST => {
+                        scan.total_formats += 1;
+                    }
+                    _ => {}
+                }
+            }
+            _ if current_vc.is_some() => vc_block_closed = true,
+            _ if current_vs.is_some() => vs_block_closed = true,
+            _ => {}
+        }
+        i = end;
+    }
+
+    if configurations != 1 {
+        return Vec::new();
+    }
+
+    vs_scans
+        .into_iter()
+        .filter(|(vs_iface, scan)| {
+            targeted_vs[usize::from(*vs_iface)]
+                && scan.total_formats > 0
+                && scan.unmapped_ir_formats == scan.total_formats
+        })
+        .map(|(vs_interface, scan)| UnmappedIrStream {
+            vs_interface,
+            guids: scan.unmapped_guids.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// Passively inspect a USB device's sysfs `descriptors` file for unbound
+/// VideoStreaming interfaces that advertise exclusively kernel-unmapped
+/// Microsoft IR GUIDs (`KSMEDIA_L16_IR` / `KSMEDIA_MJPG_IR`).
+///
+/// Reads only `<dev_dir>/bConfigurationValue`, `<dev_dir>/descriptors`, and
+/// optional `<iface>/bInterfaceNumber` attributes from sysfs; never opens
+/// any video device node or issues USB control transfers. Fails closed
+/// returning an empty list on missing, unreadable, inconsistent, or
+/// malformed sysfs files.
+#[must_use]
+pub fn unmapped_ir_streams_for_usb_device(
+    dev_dir: &Path,
+    unbound_iface_names: &[String],
+) -> Vec<UnmappedIrStream> {
+    if unbound_iface_names.is_empty() {
+        return Vec::new();
+    }
+    let Some(configuration) =
+        read_decimal_u8(&dev_dir.join("bConfigurationValue")).filter(|value| *value != 0)
+    else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read(dev_dir.join("descriptors")) else {
+        return Vec::new();
+    };
+    if read_decimal_u8(&dev_dir.join("bConfigurationValue")) != Some(configuration) {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    for iface_name in unbound_iface_names {
+        if let Some(iface_num) =
+            resolve_unbound_interface_number(dev_dir, configuration, iface_name)
+        {
+            targets.push(iface_num);
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    unmapped_ir_streams_in_descriptors(&raw, configuration, &targets)
+}
+
+fn parse_decimal_u8(raw: &str) -> Option<u8> {
+    let raw = raw.trim();
+    (!raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| raw.parse().ok())
+        .flatten()
+}
+
+fn read_decimal_u8(path: &Path) -> Option<u8> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_decimal_u8(&raw)
+}
+
+fn read_optional_hex_u8(path: &Path) -> Result<Option<u8>, ()> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(());
+            }
+            u8::from_str_radix(trimmed, 16).map(Some).map_err(|_| ())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn resolve_unbound_interface_number(
+    dev_dir: &Path,
+    active_configuration: u8,
+    iface_name: &str,
+) -> Option<u8> {
+    let (dev_part, cfg_if) = iface_name.split_once(':')?;
+    if dev_part.is_empty()
+        || dev_part.starts_with('.')
+        || dev_part.ends_with('.')
+        || dev_part.contains("..")
+        || !dev_part
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == '.')
+    {
+        return None;
+    }
+    if dev_dir.file_name().and_then(|name| name.to_str()) != Some(dev_part) {
+        return None;
+    }
+    let (cfg_str, if_str) = cfg_if.split_once('.')?;
+    let cfg = parse_decimal_u8(cfg_str)?;
+    if cfg != active_configuration {
+        return None;
+    }
+    let parsed_if = parse_decimal_u8(if_str)?;
+
+    // Prefer sysfs `bInterfaceNumber` (hex) when present under either the
+    // device directory (real `/sys/devices/...` hierarchy) or its parent
+    // directory (`/sys/bus/usb/devices` sibling layout), falling back to
+    // the decimal `<ifnum>` suffix for minimal synthetic fixtures.
+    let from_child =
+        read_optional_hex_u8(&dev_dir.join(iface_name).join("bInterfaceNumber")).ok()?;
+    if let Some(hex_if) = from_child {
+        return (hex_if == parsed_if).then_some(hex_if);
+    }
+    if let Some(parent) = dev_dir.parent() {
+        let from_sibling =
+            read_optional_hex_u8(&parent.join(iface_name).join("bInterfaceNumber")).ok()?;
+        if let Some(hex_if) = from_sibling {
+            return (hex_if == parsed_if).then_some(hex_if);
+        }
+    }
+    Some(parsed_if)
 }
 
 /// Summary of the documented Microsoft `MS_CAMERA_CONTROL_XU` extension unit
@@ -1206,16 +1602,15 @@ pub(crate) fn uvc_descriptor_summary_for_node(video_device: &str) -> Option<UvcD
 
 /// [`ir_format_guids_for_function`] for the USB device behind `video_device`,
 /// read passively from sysfs alone (never opens `/dev/video*`).
-pub(crate) fn ir_format_guids_for_node(video_device: &str) -> Option<Vec<IrFormatGuid>> {
+pub(crate) fn ir_format_scan_for_node(
+    video_device: &str,
+) -> Option<(Vec<IrFormatGuid>, Vec<[u8; 4]>)> {
     let iface_dir = interface_dir(video_device).ok()?;
     let dev_dir = ancestor_with(&iface_dir, "descriptors")?;
-    ir_format_guids_from_dirs(&iface_dir, &dev_dir)
-}
-
-fn ir_format_guids_from_dirs(iface_dir: &Path, dev_dir: &Path) -> Option<Vec<IrFormatGuid>> {
-    let (raw, configuration, vc_interface) = raw_descriptors_from_dirs(iface_dir, dev_dir).ok()?;
+    let (raw, configuration, vc_interface) =
+        raw_descriptors_from_dirs(&iface_dir, &dev_dir).ok()?;
     let view = active_descriptor_view(&raw, configuration)?;
-    ir_format_guids_for_function(&view, vc_interface)
+    ir_format_scan_for_function(&view, vc_interface)
 }
 
 /// The USB `idVendor:idProduct` behind `video_device`.
@@ -4270,5 +4665,858 @@ mod tests {
         assert!(parse_uvc_descriptor_summary(&xu_two_pins_ok, 0)
             .and_then(|s| s.ms_xu)
             .is_some());
+    }
+
+    const YUY2_GUID: [u8; 16] = [
+        0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
+    fn vs_format_uncompressed(index: u8, guid: &[u8; 16]) -> Vec<u8> {
+        let mut d = vec![
+            27,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_UNCOMPRESSED,
+            index,
+            1,
+        ];
+        d.extend_from_slice(guid);
+        d.extend_from_slice(&[0; 6]);
+        d
+    }
+
+    fn vs_format_frame_based(index: u8, guid: &[u8; 16]) -> Vec<u8> {
+        let mut d = vec![
+            28,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_FRAME_BASED,
+            index,
+            1,
+        ];
+        d.extend_from_slice(guid);
+        d.extend_from_slice(&[0; 7]);
+        d
+    }
+
+    fn vs_format_mjpeg(index: u8) -> Vec<u8> {
+        vec![
+            11,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_MJPEG,
+            index,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+
+    fn build_uvc_config_blob(configs: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut raw = vec![0u8; 18];
+        raw[0] = 18;
+        raw[1] = DESC_DEVICE;
+        raw[17] = configs.len() as u8;
+        for &(cfg_value, body) in configs {
+            let total = (9 + body.len()) as u16;
+            let [lo, hi] = total.to_le_bytes();
+            raw.extend_from_slice(&[9, DESC_CONFIGURATION, lo, hi, 0, cfg_value, 0, 0x80, 50]);
+            raw.extend_from_slice(body);
+        }
+        raw
+    }
+
+    fn vc_interface_with_streams(vc_iface: u8, vs_ifaces: &[u8]) -> Vec<u8> {
+        let mut out = vec![
+            9,
+            DESC_INTERFACE,
+            vc_iface,
+            0,
+            0,
+            CLASS_VIDEO,
+            SUBCLASS_VIDEOCONTROL,
+            0,
+            0,
+        ];
+        let hdr_len = (12 + vs_ifaces.len()) as u8;
+        out.extend_from_slice(&[
+            hdr_len,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VC_HEADER,
+            0x50,
+            0x01,
+            hdr_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+            vs_ifaces.len() as u8,
+        ]);
+        out.extend_from_slice(vs_ifaces);
+        out
+    }
+
+    fn vs_interface_with_cs(vs_iface: u8, alt: u8, cs_bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![
+            9,
+            DESC_INTERFACE,
+            vs_iface,
+            alt,
+            0,
+            CLASS_VIDEO,
+            SUBCLASS_VIDEOSTREAMING,
+            0,
+            0,
+        ];
+        out.extend_from_slice(cs_bytes);
+        out
+    }
+
+    #[test]
+    fn expected_v4l2_fourcc_matches_each_ir_guid() {
+        assert_eq!(IrFormatGuid::L8Ir.expected_v4l2_fourcc(), *b"GREY");
+        assert_eq!(IrFormatGuid::L16Ir.expected_v4l2_fourcc(), *b"Y16 ");
+        assert_eq!(IrFormatGuid::MjpgIr.expected_v4l2_fourcc(), *b"MJPG");
+    }
+
+    #[test]
+    fn unmapped_ir_streams_detects_case_a_separate_vc_l16_and_mjpg_only() {
+        // Case A: RGB VC 0 -> VS 1 (YUY2 + MJPEG), separate IR VC 2 -> VS 3 (L16_IR only,
+        // surrounded by standard non-format VS descriptors: INPUT_HEADER, FRAME, COLORFORMAT).
+        let mut body = vc_interface_with_streams(0, &[1]);
+        let mut rgb_cs = vs_format_uncompressed(1, &YUY2_GUID);
+        rgb_cs.extend_from_slice(&vs_format_mjpeg(2));
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &rgb_cs));
+        body.extend_from_slice(&vc_interface_with_streams(2, &[3]));
+        let mut ir_cs = vec![
+            14,
+            DESC_CS_INTERFACE,
+            0x01,
+            1,
+            0,
+            0,
+            0x82,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            0,
+        ];
+        ir_cs.extend_from_slice(&vs_format_uncompressed(1, &KSMEDIA_L16_IR));
+        ir_cs.extend_from_slice(&[
+            30,
+            DESC_CS_INTERFACE,
+            0x05,
+            1,
+            0,
+            0x80,
+            0x02,
+            0x90,
+            0x01,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        ir_cs.extend_from_slice(&[6, DESC_CS_INTERFACE, 0x0D, 1, 1, 4]);
+        body.extend_from_slice(&vs_interface_with_cs(3, 0, &ir_cs));
+        // Standard alt-setting 1 with isochronous endpoint must not break alt-0 scan.
+        body.extend_from_slice(&[
+            9,
+            DESC_INTERFACE,
+            3,
+            1,
+            1,
+            CLASS_VIDEO,
+            SUBCLASS_VIDEOSTREAMING,
+            0,
+            0,
+            7,
+            0x05,
+            0x82,
+            0x05,
+            0x00,
+            0x04,
+            0x01,
+        ]);
+        let raw_l16 = build_uvc_config_blob(&[(1, &body)]);
+
+        let expected_l16 = vec![UnmappedIrStream {
+            vs_interface: 3,
+            guids: vec![IrFormatGuid::L16Ir],
+        }];
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_l16, 1, &[2, 3]),
+            expected_l16
+        );
+        // Targeting only VC 2 resolves VS 3 via baInterfaceNr.
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_l16, 1, &[2]),
+            expected_l16
+        );
+        // Targeting only VS 3 directly also works.
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_l16, 1, &[3]),
+            expected_l16
+        );
+        // Targeting only the RGB function does not blame the IR stream.
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_l16, 1, &[0, 1]),
+            Vec::new()
+        );
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_l16, 1, &[]),
+            Vec::new()
+        );
+
+        // Separate IR VC 2 -> VS 3 advertising only MJPG_IR (FRAME_BASED 0x10).
+        let mut body_mjpg = vc_interface_with_streams(0, &[1]);
+        body_mjpg.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &YUY2_GUID),
+        ));
+        body_mjpg.extend_from_slice(&vc_interface_with_streams(2, &[3]));
+        body_mjpg.extend_from_slice(&vs_interface_with_cs(
+            3,
+            0,
+            &vs_format_frame_based(1, &KSMEDIA_MJPG_IR),
+        ));
+        let raw_mjpg = build_uvc_config_blob(&[(1, &body_mjpg)]);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_mjpg, 1, &[2, 3]),
+            vec![UnmappedIrStream {
+                vs_interface: 3,
+                guids: vec![IrFormatGuid::MjpgIr],
+            }]
+        );
+
+        // Both L16_IR and MJPG_IR on the same IR VS interface (and zero mapped formats).
+        let mut both_cs = vs_format_frame_based(1, &KSMEDIA_MJPG_IR);
+        both_cs.extend_from_slice(&vs_format_uncompressed(2, &KSMEDIA_L16_IR));
+        let mut body_both = vc_interface_with_streams(2, &[3]);
+        body_both.extend_from_slice(&vs_interface_with_cs(3, 0, &both_cs));
+        let raw_both = build_uvc_config_blob(&[(1, &body_both)]);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw_both, 1, &[2, 3]),
+            vec![UnmappedIrStream {
+                vs_interface: 3,
+                guids: vec![IrFormatGuid::L16Ir, IrFormatGuid::MjpgIr],
+            }]
+        );
+    }
+
+    #[test]
+    fn unmapped_ir_streams_detects_case_b_composite_vc_and_flags_only_ir_vs() {
+        // Case B: shared VC 0 owns RGB VS 1 (YUY2) and IR VS 2 (MJPG_IR-only).
+        // When uvc_probe unwinds all interfaces (0, 1, 2), only VS 2 is reported.
+        let mut body = vc_interface_with_streams(0, &[1, 2]);
+        body.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &YUY2_GUID),
+        ));
+        body.extend_from_slice(&vs_interface_with_cs(
+            2,
+            0,
+            &vs_format_frame_based(1, &KSMEDIA_MJPG_IR),
+        ));
+        let raw = build_uvc_config_blob(&[(1, &body)]);
+
+        let expected = vec![UnmappedIrStream {
+            vs_interface: 2,
+            guids: vec![IrFormatGuid::MjpgIr],
+        }];
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw, 1, &[0, 1, 2]),
+            expected
+        );
+        assert_eq!(unmapped_ir_streams_in_descriptors(&raw, 1, &[0]), expected);
+        assert_eq!(unmapped_ir_streams_in_descriptors(&raw, 1, &[2]), expected);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&raw, 1, &[1]),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn unmapped_ir_streams_skips_mixed_mapped_formats_empty_vs_and_real_hardware() {
+        // Mixed L8_IR + L16_IR on one VS interface is NOT ghost-IR (L8_IR creates a capture node).
+        let mixed_cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "L8_IR + L16_IR",
+                [
+                    vs_format_uncompressed(1, &KSMEDIA_L8_IR),
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "YUY2 + L16_IR",
+                [
+                    vs_format_uncompressed(1, &YUY2_GUID),
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "VS_FORMAT_MJPEG + MJPG_IR",
+                [
+                    vs_format_mjpeg(1),
+                    vs_format_frame_based(2, &KSMEDIA_MJPG_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "MPEG2TS + L16_IR",
+                [
+                    vec![7, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_MPEG2TS, 1, 0, 0, 0],
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "DV + L16_IR",
+                [
+                    vec![9, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_DV, 1, 0, 0, 0, 0, 0],
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "STREAM_BASED + L16_IR",
+                [
+                    vec![
+                        24,
+                        DESC_CS_INTERFACE,
+                        SUBTYPE_VS_FORMAT_STREAM_BASED,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "H264 + MJPG_IR",
+                [
+                    vec![8, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_H264, 1, 0, 0, 0, 0],
+                    vs_format_frame_based(2, &KSMEDIA_MJPG_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "H264_SIMULCAST + MJPG_IR",
+                [
+                    vec![
+                        8,
+                        DESC_CS_INTERFACE,
+                        SUBTYPE_VS_FORMAT_H264_SIMULCAST,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    vs_format_frame_based(2, &KSMEDIA_MJPG_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "VP8 + L16_IR",
+                [
+                    vec![8, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_VP8, 1, 0, 0, 0, 0],
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            (
+                "VP8_SIMULCAST + L16_IR",
+                [
+                    vec![
+                        8,
+                        DESC_CS_INTERFACE,
+                        SUBTYPE_VS_FORMAT_VP8_SIMULCAST,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    vs_format_uncompressed(2, &KSMEDIA_L16_IR),
+                ]
+                .concat(),
+            ),
+            ("L8_IR only", vs_format_uncompressed(1, &KSMEDIA_L8_IR)),
+            ("zero formats", Vec::new()),
+        ];
+
+        for (label, cs) in mixed_cases {
+            let mut body = vc_interface_with_streams(0, &[1]);
+            body.extend_from_slice(&vs_interface_with_cs(1, 0, &cs));
+            let raw = build_uvc_config_blob(&[(1, &body)]);
+            assert_eq!(
+                unmapped_ir_streams_in_descriptors(&raw, 1, &[0, 1]),
+                Vec::new(),
+                "case {label} must not be flagged as ghost-IR"
+            );
+        }
+
+        // Format smuggled only on non-zero alt-setting is ignored.
+        let mut alt1_body = vc_interface_with_streams(0, &[1]);
+        alt1_body.extend_from_slice(&vs_interface_with_cs(1, 0, &[]));
+        alt1_body.extend_from_slice(&vs_interface_with_cs(
+            1,
+            1,
+            &vs_format_uncompressed(1, &KSMEDIA_L16_IR),
+        ));
+        let alt1_raw = build_uvc_config_blob(&[(1, &alt1_body)]);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&alt1_raw, 1, &[0, 1]),
+            Vec::new()
+        );
+
+        // Multi-configuration device: only the active configuration is inspected.
+        let mut cfg1 = vc_interface_with_streams(0, &[1]);
+        cfg1.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &YUY2_GUID),
+        ));
+        let mut cfg2 = vc_interface_with_streams(0, &[1]);
+        cfg2.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &KSMEDIA_L16_IR),
+        ));
+        let multi = build_uvc_config_blob(&[(1, &cfg1), (2, &cfg2)]);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&multi, 1, &[0, 1]),
+            Vec::new()
+        );
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&multi, 2, &[0, 1]),
+            vec![UnmappedIrStream {
+                vs_interface: 1,
+                guids: vec![IrFormatGuid::L16Ir],
+            }]
+        );
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&multi, 0, &[0, 1]),
+            Vec::new()
+        );
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&multi, 3, &[0, 1]),
+            Vec::new()
+        );
+
+        // Real committed hardware descriptors produce zero false positives.
+        for (name, raw) in [
+            ("ASUS", ASUS),
+            ("NEXIGO", NEXIGO),
+            ("NEXIGO_930D", NEXIGO_930D),
+            ("T480_IR", T480_IR),
+            ("T480_RGB", T480_RGB),
+            ("BRIO", BRIO),
+        ] {
+            assert_eq!(
+                unmapped_ir_streams_in_descriptors(raw, 1, &[0, 1, 2, 3]),
+                Vec::new(),
+                "real hardware fixture {name} must report no unmapped-only IR streams"
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_ir_streams_fails_closed_on_malformed_or_truncated_descriptors() {
+        let mut valid_body = vc_interface_with_streams(0, &[1]);
+        valid_body.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &KSMEDIA_L16_IR),
+        ));
+        let valid = build_uvc_config_blob(&[(1, &valid_body)]);
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(&valid, 1, &[0, 1]).len(),
+            1
+        );
+
+        // Empty and truncated blobs.
+        assert!(unmapped_ir_streams_in_descriptors(&[], 1, &[0, 1]).is_empty());
+        assert!(unmapped_ir_streams_in_descriptors(&valid[..17], 1, &[0, 1]).is_empty());
+        assert!(
+            unmapped_ir_streams_in_descriptors(&valid[..valid.len() - 1], 1, &[0, 1]).is_empty()
+        );
+
+        // Zero-length trailing descriptor.
+        let mut zero_len = valid.clone();
+        zero_len.extend_from_slice(&[0, DESC_INTERFACE]);
+        assert!(unmapped_ir_streams_in_descriptors(&zero_len, 1, &[0, 1]).is_empty());
+
+        // Short VS_FORMAT_UNCOMPRESSED (< 27).
+        let mut short_uncomp = vec![26, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_UNCOMPRESSED, 1, 1];
+        short_uncomp.extend_from_slice(&KSMEDIA_L16_IR);
+        short_uncomp.extend_from_slice(&[0; 5]);
+        let mut body = vc_interface_with_streams(0, &[1]);
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &short_uncomp));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &body)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // Short VS_FORMAT_FRAME_BASED (< 28).
+        let mut short_fb = vec![27, DESC_CS_INTERFACE, SUBTYPE_VS_FORMAT_FRAME_BASED, 1, 1];
+        short_fb.extend_from_slice(&KSMEDIA_MJPG_IR);
+        short_fb.extend_from_slice(&[0; 6]);
+        let mut body = vc_interface_with_streams(0, &[1]);
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &short_fb));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &body)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // Short VS_FORMAT_MJPEG (< 11).
+        let short_mjpeg = [
+            10,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_MJPEG,
+            1,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+        ];
+        let mut body = vc_interface_with_streams(0, &[1]);
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &short_mjpeg));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &body)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // Truncated CS_INTERFACE (< 3 bytes).
+        let mut body = vc_interface_with_streams(0, &[1]);
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &[2, DESC_CS_INTERFACE]));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &body)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // CS_INTERFACE smuggled after an endpoint inside VS alt 0.
+        let mut smuggled = vec![7, 0x05, 0x81, 0x02, 0x00, 0x02, 0x00];
+        smuggled.extend_from_slice(&vs_format_uncompressed(1, &KSMEDIA_L16_IR));
+        let mut body = vc_interface_with_streams(0, &[1]);
+        body.extend_from_slice(&vs_interface_with_cs(1, 0, &smuggled));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &body)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // Duplicate VC_HEADER on one VC interface.
+        let mut dup_vc = vc_interface_with_streams(0, &[1]);
+        dup_vc.extend_from_slice(&[
+            13,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VC_HEADER,
+            0x50,
+            0x01,
+            13,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        ]);
+        dup_vc.extend_from_slice(&vs_interface_with_cs(
+            1,
+            0,
+            &vs_format_uncompressed(1, &KSMEDIA_L16_IR),
+        ));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &dup_vc)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+
+        // Duplicate (interface, alt) pair.
+        let mut dup_vs = valid_body.clone();
+        dup_vs.extend_from_slice(&vs_interface_with_cs(1, 0, &[]));
+        assert!(unmapped_ir_streams_in_descriptors(
+            &build_uvc_config_blob(&[(1, &dup_vs)]),
+            1,
+            &[0, 1]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn unmapped_ir_streams_for_usb_device_reads_hex_interface_number_or_falls_back_to_name() {
+        let root =
+            std::env::temp_dir().join(format!("irlume-ghost-ir-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Device 2-1: VC 9 -> VS 10 (0x0a hex), testing hex bInterfaceNumber vs decimal name.
+        let dev = root.join("2-1");
+        let child_vc = dev.join("2-1:1.9");
+        let child_vs = dev.join("2-1:1.10");
+        std::fs::create_dir_all(&child_vc).unwrap();
+        std::fs::create_dir_all(&child_vs).unwrap();
+
+        let mut body = vc_interface_with_streams(9, &[10]);
+        body.extend_from_slice(&vs_interface_with_cs(
+            10,
+            0,
+            &vs_format_uncompressed(1, &KSMEDIA_L16_IR),
+        ));
+        let raw = build_uvc_config_blob(&[(1, &body)]);
+        std::fs::write(dev.join("descriptors"), &raw).unwrap();
+        std::fs::write(dev.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(child_vc.join("bInterfaceNumber"), "09\n").unwrap();
+        std::fs::write(child_vs.join("bInterfaceNumber"), "0a\n").unwrap();
+
+        let expected = vec![UnmappedIrStream {
+            vs_interface: 10,
+            guids: vec![IrFormatGuid::L16Ir],
+        }];
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1:1.9".into(), "2-1:1.10".into()]),
+            expected
+        );
+
+        // Mismatched bInterfaceNumber vs sysfs name fails closed.
+        std::fs::write(child_vs.join("bInterfaceNumber"), "0b\n").unwrap();
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1:1.10".into()]),
+            Vec::new()
+        );
+
+        // Remove bInterfaceNumber files -> fallback to :<cfg>.<ifnum> works.
+        std::fs::remove_file(child_vc.join("bInterfaceNumber")).unwrap();
+        std::fs::remove_file(child_vs.join("bInterfaceNumber")).unwrap();
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1:1.10".into()]),
+            expected
+        );
+
+        // Sibling interface directory (census.rs layout: root/2-1 + root/2-1:1.10).
+        let sib_vs = root.join("2-1:1.10");
+        std::fs::create_dir_all(&sib_vs).unwrap();
+        std::fs::write(sib_vs.join("bInterfaceNumber"), "0a\n").unwrap();
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1:1.10".into()]),
+            expected
+        );
+
+        // Wrong configuration in interface name is ignored.
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1:2.10".into()]),
+            Vec::new()
+        );
+        // Foreign device prefix is rejected even without bInterfaceNumber files.
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["3-9:1.10".into()]),
+            Vec::new()
+        );
+        // Device-level entry (no :cfg.ifnum) returns empty.
+        assert_eq!(
+            unmapped_ir_streams_for_usb_device(&dev, &["2-1".into()]),
+            Vec::new()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuzz_seed_raw_unmapped_ir_stream_exercises_positive_path() {
+        let seed =
+            include_bytes!("../../../fuzz/seeds/uvc_illumination/uvc-raw-unmapped-ir-stream.bin");
+        assert_eq!(
+            unmapped_ir_streams_in_descriptors(seed, 1, &[0, 1]),
+            vec![UnmappedIrStream {
+                vs_interface: 1,
+                guids: vec![IrFormatGuid::L16Ir, IrFormatGuid::MjpgIr],
+            }]
+        );
+    }
+
+    #[test]
+    fn ir_format_scan_reports_overlapping_ordinary_mjpg_and_y16_formats() {
+        let build_complete = |extra_vs: &[u8]| {
+            let mut vc_block = Vec::new();
+            let header = [
+                13u8,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x00,
+                0x01,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ];
+            let it = [
+                18,
+                DESC_CS_INTERFACE,
+                2,
+                1,
+                0x01,
+                0x02,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                0,
+                0,
+                0,
+            ];
+            let ot = [9, DESC_CS_INTERFACE, 3, 2, 0x01, 0x01, 0, 1, 0];
+            let total = (header.len() + it.len() + ot.len()) as u16;
+            vc_block.extend_from_slice(&header);
+            vc_block[5..7].copy_from_slice(&total.to_le_bytes());
+            vc_block.extend_from_slice(&it);
+            vc_block.extend_from_slice(&ot);
+
+            let mut out = vec![9, DESC_CONFIGURATION, 0, 0, 2, 1, 0, 0x80, 50];
+            out.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                0,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOCONTROL,
+                0,
+                0,
+            ]);
+            out.extend_from_slice(&vc_block);
+            out.extend_from_slice(&[
+                9,
+                DESC_INTERFACE,
+                1,
+                0,
+                0,
+                CLASS_VIDEO,
+                SUBCLASS_VIDEOSTREAMING,
+                0,
+                0,
+            ]);
+            out.extend_from_slice(extra_vs);
+            let cfg_len = out.len() as u16;
+            out[2..4].copy_from_slice(&cfg_len.to_le_bytes());
+            out
+        };
+
+        let y16_ordinary: [u8; 16] = [
+            0x59, 0x31, 0x36, 0x20, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let yuy2_ordinary: [u8; 16] = [
+            0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let vs_mjpeg_desc = [
+            11u8,
+            DESC_CS_INTERFACE,
+            SUBTYPE_VS_FORMAT_MJPEG,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        // Mixed ordinary MJPEG + KSMEDIA_MJPG_IR flags overlapping MJPG.
+        let mut mixed_mjpg_cs = Vec::new();
+        mixed_mjpg_cs.extend_from_slice(&vs_mjpeg_desc);
+        mixed_mjpg_cs.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&mixed_mjpg_cs), 0),
+            Some((vec![IrFormatGuid::MjpgIr], vec![*b"MJPG"]))
+        );
+
+        // Mixed ordinary Y16 + KSMEDIA_L16_IR flags overlapping Y16.
+        let mut mixed_y16_cs = Vec::new();
+        mixed_y16_cs.extend_from_slice(&vs_format_uncompressed(1, &y16_ordinary));
+        mixed_y16_cs.extend_from_slice(&vs_format_uncompressed(2, &KSMEDIA_L16_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&mixed_y16_cs), 0),
+            Some((vec![IrFormatGuid::L16Ir], vec![*b"Y16 "]))
+        );
+
+        // Ordinary YUY2 + KSMEDIA_MJPG_IR has no overlapping fourcc for MJPG.
+        let mut non_overlap_cs = Vec::new();
+        non_overlap_cs.extend_from_slice(&vs_format_uncompressed(1, &yuy2_ordinary));
+        non_overlap_cs.extend_from_slice(&vs_format_frame_based(2, &KSMEDIA_MJPG_IR));
+        assert_eq!(
+            ir_format_scan_for_function(&build_complete(&non_overlap_cs), 0),
+            Some((vec![IrFormatGuid::MjpgIr], Vec::new()))
+        );
     }
 }

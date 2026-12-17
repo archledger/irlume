@@ -9,7 +9,8 @@ use irlume_core::{
         self,
         coordinator::{SecondaryAuthContext, StrictPinStores},
         selection::{
-            AccountCameras, BoundCandidatePair, CandidateScope, SecondaryFacts, SelectionOutcome,
+            AccountCameras, BoundCandidatePair, CandidateScope, LidState, RefusalCause,
+            SecondaryFacts, SelectionOutcome, SkipReason,
         },
         views::CameraScopedViews,
     },
@@ -65,7 +66,47 @@ impl SplitRouting<'_> {
     }
 }
 
-/// The class-aware account choice over one prepared request (plan C4, C7).
+/// Refusal message returned when the laptop lid is closed and no eligible
+/// external enrolled camera is connected.
+pub(crate) const CLOSED_LID_REFUSAL: &str =
+    "laptop lid is closed and no eligible external enrolled camera is connected; use your password";
+
+/// Password-fallback refusal when the laptop lid is closed and no eligible
+/// external camera is available.
+pub(crate) fn closed_lid_refusal() -> Outcome {
+    Outcome::deny_because(
+        OutcomeKind::SetupUnavailable,
+        OutcomeCause::NotEnrolledOnThisCamera,
+        CLOSED_LID_REFUSAL,
+    )
+}
+
+/// Test convenience wrapper over [`select_account_classified_with_lid`] using
+/// [`LidState::OpenOrUnknown`].
+#[cfg(test)]
+pub(super) fn select_account_classified(
+    namespace: irlume_core::backend_enrollment::EnrollmentStore,
+    user: &str,
+    primary: PrimarySnapshot,
+    selection: &PreparedSelection,
+    eligible: impl Fn(&irlume_core::storage::Enrollment) -> bool,
+    keys: &mut dyn TemplateKeySource,
+    read_only: bool,
+) -> Result<ClassifiedChoice, Outcome> {
+    select_account_classified_with_lid(
+        namespace,
+        user,
+        primary,
+        selection,
+        eligible,
+        keys,
+        read_only,
+        LidState::OpenOrUnknown,
+    )
+}
+
+/// The class-aware account choice over one prepared request with explicit
+/// laptop lid posture (plan C4, C7).
 ///
 /// An automatic split primary keeps the activation refusal before any
 /// secondary load while Authentication is not admitted. A request that does
@@ -75,7 +116,11 @@ impl SplitRouting<'_> {
 /// only from the request's retained snapshot, and a pending pin ranks only
 /// its own key: an unenrolled or absent pin denies, with no legacy or
 /// standing fallback. Nothing is reranked after a refusal.
-pub(super) fn select_account_classified(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection passes request context and lid posture explicitly"
+)]
+pub(super) fn select_account_classified_with_lid(
     namespace: irlume_core::backend_enrollment::EnrollmentStore,
     user: &str,
     primary: PrimarySnapshot,
@@ -83,6 +128,7 @@ pub(super) fn select_account_classified(
     eligible: impl Fn(&irlume_core::storage::Enrollment) -> bool,
     keys: &mut dyn TemplateKeySource,
     read_only: bool,
+    lid: LidState,
 ) -> Result<ClassifiedChoice, Outcome> {
     let pin = selection.pending_pin();
     let routing = if !selection.routes_accounts() {
@@ -104,10 +150,14 @@ pub(super) fn select_account_classified(
         eligible,
         keys,
         read_only,
+        lid,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "classification passes request context and lid posture explicitly"
+)]
 fn classify(
     namespace: irlume_core::backend_enrollment::EnrollmentStore,
     user: &str,
@@ -117,6 +167,7 @@ fn classify(
     eligible: impl Fn(&irlume_core::storage::Enrollment) -> bool,
     keys: &mut dyn TemplateKeySource,
     read_only: bool,
+    lid: LidState,
 ) -> Result<ClassifiedChoice, Outcome> {
     if let Err(reason) = legacy_eye_policy(&primary.enrollment) {
         return Err(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
@@ -198,7 +249,7 @@ fn classify(
     let forbid_external = irlume_common::PreferencesState::observe()
         .forbid_external_cameras
         .unwrap_or(true);
-    let selection = multi_camera::selection::select_bound_for_account_with(
+    let selection = multi_camera::selection::select_bound_for_account_with_lid(
         &candidates,
         &account,
         |scope| match scope {
@@ -219,6 +270,7 @@ fn classify(
             split_built_in_only: forbid_external
                 || !irlume_common::config::allow_external_split_cameras(),
         },
+        lid,
     );
     let selected = match selection {
         // A pinned split has no legacy or standing fallback.
@@ -230,6 +282,10 @@ fn classify(
             ))
         }
         SelectionOutcome::NotApplicable { .. } => return Ok(ClassifiedChoice::Legacy(primary)),
+        SelectionOutcome::Refused {
+            cause: RefusalCause::Skipped(SkipReason::LidClosed),
+            ..
+        } => return Err(closed_lid_refusal()),
         SelectionOutcome::Refused { cause, .. } => {
             return Err(Outcome::deny_because(
                 OutcomeKind::SetupUnavailable,

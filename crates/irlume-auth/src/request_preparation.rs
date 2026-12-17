@@ -1468,6 +1468,7 @@ impl Engine {
     /// ordinary override or retained device/inventory drift. This is not a
     /// camera lease or an account authorization.
     pub fn prepare_camera_request(&mut self) -> irlume_common::Result<CameraRequestScope<'_>> {
+        let _ = crate::handle_suspend_resume_if_needed();
         if let Some(selection) = &self.camera_selection {
             // No nested generic entry runs on a pending pin's standing
             // devices or on a routed split's halves (plan D3, D8). A pin and a
@@ -1516,6 +1517,7 @@ impl Engine {
     pub fn prepare_authentication_camera_request(
         &mut self,
     ) -> irlume_common::Result<CameraRequestScope<'_>> {
+        let _ = crate::handle_suspend_resume_if_needed();
         let Some(selection) = &self.camera_selection else {
             let scope = self.prepare_observed(SelectionRoute::Authentication)?;
             if let Some(selection) = scope

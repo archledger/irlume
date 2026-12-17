@@ -96,6 +96,8 @@ pub use irlume_camera::{
 };
 /// Resolve explicitly configured devices without camera discovery or image opens.
 pub use irlume_camera::{configured_ir_target, configured_pair_no_probe};
+/// Observed laptop lid posture scoped onto [`Engine`] via [`Engine::with_lid_state`].
+pub use irlume_core::multi_camera::selection::LidState;
 /// Whether a split preparation failed on an external-camera rule the owner
 /// can act on (ADR-0032, amendment 2026-10-13, section 3).
 pub use request_preparation::is_split_external_refusal;
@@ -212,6 +214,46 @@ pub struct Engine {
     active_registration: Option<irlume_core::calib::IrToRgbRegistration>,
     #[cfg(test)]
     test_binding_override: Option<irlume_core::storage::CameraBinding>,
+    /// Observed laptop lid posture for the active request (`OpenOrUnknown` by
+    /// default; scoped via [`Engine::with_lid_state`]).
+    lid_state: LidState,
+    #[cfg(test)]
+    standing_built_in_override: Option<bool>,
+}
+
+/// RAII guard scoping [`LidState`] on an [`Engine`] for a single request.
+/// Restores the prior lid posture on drop, including across panic unwinds.
+pub struct LidStateScope<'a> {
+    engine: &'a mut Engine,
+    previous: LidState,
+}
+
+impl std::ops::Deref for LidStateScope<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for LidStateScope<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.engine
+    }
+}
+
+impl Drop for LidStateScope<'_> {
+    fn drop(&mut self) {
+        self.engine.lid_state = self.previous;
+    }
+}
+
+/// Pure classification of whether a standing camera configuration is built in.
+///
+/// Returns `true` iff every active side's `node_removable_class` reports
+/// `"fixed"`. `"removable"` or `"unknown"` returns `false` so desktops and
+/// untagged USB bridges never suffer false refusals.
+fn standing_nodes_are_built_in(rgb_class: &str, ir_class: Option<&str>) -> bool {
+    rgb_class == "fixed" && ir_class.is_none_or(|class| class == "fixed")
 }
 
 /// The rescue-slot detector (cascade stage 2): the shipped short-range
@@ -3106,6 +3148,12 @@ impl RuntimeCaptureHealth {
     fn reset(&mut self, context_key: &str) -> bool {
         self.demoted.remove(context_key).is_some()
     }
+
+    fn clear(&mut self) -> usize {
+        let cleared = self.demoted.len();
+        self.demoted.clear();
+        cleared
+    }
 }
 
 impl RuntimeDegradation {
@@ -3193,6 +3241,51 @@ pub fn reset_runtime_capture_health(context_key: &str) {
     if health.reset(context_key) {
         RUNTIME_CAPTURE_HEALTH_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Clear every process-local runtime capture degradation entry.
+///
+/// Returns the number of entries cleared and bumps
+/// [`runtime_capture_health_changes`] whenever at least one entry was cleared
+/// so `irlumed` refreshes cached capture schedules.
+pub fn clear_runtime_capture_health() -> usize {
+    let cleared = {
+        let mut health = RUNTIME_CAPTURE_HEALTH
+            .get_or_init(|| std::sync::Mutex::new(RuntimeCaptureHealth::default()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        health.clear()
+    };
+    if cleared > 0 {
+        RUNTIME_CAPTURE_HEALTH_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    cleared
+}
+
+fn handle_suspend_resume_with(
+    detect: impl FnOnce() -> Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let slept = detect()?;
+    let cleared = clear_runtime_capture_health();
+    irlume_common::dlog!(
+        "suspend: detected {} s sleep gap; cleared camera caches and {} runtime capture health entry(s)",
+        slept.as_secs(),
+        cleared
+    );
+    Some(slept)
+}
+
+/// Lazily detect a host suspend-resume clock gap and invalidate stale
+/// process-local camera and runtime capture-health caches.
+pub fn handle_suspend_resume_if_needed() -> Option<std::time::Duration> {
+    handle_suspend_resume_with(irlume_camera::check_suspend_and_invalidate)
+}
+
+#[cfg(test)]
+pub(crate) fn runtime_capture_health_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether a SUCCESSFUL concurrent capture's provenance evidence carries
@@ -3806,6 +3899,7 @@ mod capture_mode_switch_tests {
 
     #[test]
     fn capture_cancellation_does_not_emit_or_record_camera_degradation() {
+        let _health_lock = runtime_capture_health_test_lock();
         let sink = RecordingSink::default();
         let mut mode = unavailable_capture_mode_selection();
         mode.sequential = false;
@@ -3857,6 +3951,7 @@ mod capture_mode_switch_tests {
     /// contexts meanwhile, so only the least it moved by is checked.)
     #[test]
     fn a_trip_and_a_clearing_reset_each_count_as_a_capture_health_change() {
+        let _health_lock = runtime_capture_health_test_lock();
         let key = "counted-capture-health-context";
         reset_runtime_capture_health(key);
         let before = runtime_capture_health_changes();
@@ -4709,6 +4804,9 @@ impl Engine {
             active_registration: None,
             #[cfg(test)]
             test_binding_override: None,
+            lid_state: LidState::OpenOrUnknown,
+            #[cfg(test)]
+            standing_built_in_override: None,
             last_attempt_facts: AttemptFacts::default(),
             last_attempt_situation: None,
             last_release_cost: None,
@@ -4752,6 +4850,40 @@ impl Engine {
     #[must_use]
     pub fn enrollment_store(&self) -> irlume_core::backend_enrollment::EnrollmentStore {
         self.enrollment_store
+    }
+
+    /// Scope the observed laptop lid posture for one request and restore the
+    /// prior posture when the returned guard drops.
+    pub fn with_lid_state(&mut self, state: LidState) -> LidStateScope<'_> {
+        let previous = std::mem::replace(&mut self.lid_state, state);
+        LidStateScope {
+            engine: self,
+            previous,
+        }
+    }
+
+    /// The active laptop lid posture on this engine.
+    #[must_use]
+    pub fn lid_state(&self) -> LidState {
+        self.lid_state
+    }
+
+    /// Whether the standing camera devices (`self.rgb_dev`, plus `self.ir_dev`
+    /// when IR is available) all report `removable=fixed`.
+    ///
+    /// Returns `false` when any active side reports `"removable"` or
+    /// `"unknown"`, so desktops and untagged USB bridges never suffer false
+    /// closed-lid refusals.
+    pub(crate) fn standing_camera_is_built_in(&self) -> bool {
+        #[cfg(test)]
+        if let Some(override_val) = self.standing_built_in_override {
+            return override_val;
+        }
+        standing_nodes_are_built_in(
+            irlume_camera::node_removable_class(&self.rgb_dev),
+            self.ir_available
+                .then(|| irlume_camera::node_removable_class(&self.ir_dev)),
+        )
     }
 
     /// The selection attached to this engine's lifetime, not a client choice.
@@ -8215,7 +8347,7 @@ impl Engine {
         let enr = if routes_accounts {
             let selected = {
                 let mut keys = self.request_key();
-                account_selection::select_account_classified(
+                account_selection::select_account_classified_with_lid(
                     self.enrollment_store,
                     user,
                     snapshot,
@@ -8228,11 +8360,15 @@ impl Engine {
                     },
                     &mut *keys,
                     false,
+                    self.lid_state,
                 )
             };
             let (enrollment, scope) = match selected {
                 Err(outcome) => return Ok(outcome),
                 Ok(account_selection::ClassifiedChoice::Legacy(snapshot)) => {
+                    if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+                        return Ok(account_selection::closed_lid_refusal());
+                    }
                     match self.enrollment_policy_refusal_for(user, &snapshot.enrollment, &live_pair)
                     {
                         Some(refusal) => return Ok(refusal),
@@ -8270,6 +8406,12 @@ impl Engine {
             }
             enrollment
         } else {
+            if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
+                return Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
+            }
+            if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+                return Ok(account_selection::closed_lid_refusal());
+            }
             match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
                 Ok(enrollment) => enrollment,
                 Err(outcome) => return Ok(outcome),
@@ -9582,6 +9724,16 @@ impl Engine {
                 live: false,
                 reason: "face disabled (fingerprint mode)".into(),
                 cause: Some(OutcomeCause::MethodNotAvailable),
+            });
+        }
+        if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+            return Ok(IdentifyOutcome {
+                user: None,
+                profile: None,
+                score: 0.0,
+                live: false,
+                reason: account_selection::CLOSED_LID_REFUSAL.into(),
+                cause: Some(OutcomeCause::NotEnrolledOnThisCamera),
             });
         }
         let (a, preloaded_single) = {
@@ -16161,6 +16313,7 @@ mod engine_tests {
     mod grouped_tests;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     mod identity_characterization_tests;
+    mod lid_and_suspend_tests;
     mod managed_pad_tests;
     mod managed_timing_tests;
     mod pad_failure_precedence_tests;

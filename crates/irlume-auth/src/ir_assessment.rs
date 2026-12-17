@@ -2515,6 +2515,11 @@ impl Engine {
         if routes_ir_only_accounts(selection) {
             return self.ir_only_routed_preflight(user, selection);
         }
+        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+            && self.standing_camera_is_built_in()
+        {
+            return IrOnlyPreflight::unscoped(Ready::BindingMismatch);
+        }
         let window = AuthenticationWindow::new(GRACE_WINDOW_MS);
         let target = match irlume_camera::configured_ir_target() {
             Ok(target) => target,
@@ -2588,6 +2593,11 @@ impl Engine {
         {
             return self.authenticate_ir_routed(user, window, diagnostics, admission);
         }
+        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+            && self.standing_camera_is_built_in()
+        {
+            return Ok(crate::account_selection::closed_lid_refusal());
+        }
         let target = match irlume_camera::configured_ir_target() {
             Ok(target) => target,
             // No camera was opened: a missing or unsupported configuration
@@ -2655,7 +2665,7 @@ impl Engine {
         let mut keys =
             irlume_core::template_key::RequestTemplateKey::for_store(self.enrollment_store);
         keys.adopt(user, snapshot.key.take());
-        let choice = crate::account_selection::select_account_classified(
+        let choice = crate::account_selection::select_account_classified_with_lid(
             self.enrollment_store,
             user,
             snapshot,
@@ -2663,6 +2673,7 @@ impl Engine {
             |enrollment| self.compatible_ir_templates(enrollment) != 0,
             &mut keys,
             true,
+            self.lid_state,
         );
         let (target, resolution, chosen) = match choice {
             Err(_) | Ok(crate::account_selection::ClassifiedChoice::Split { .. }) => {
@@ -2688,6 +2699,11 @@ impl Engine {
                 (target, IrOnlyResolution { enrollment, scope }, Some(pair))
             }
             Ok(crate::account_selection::ClassifiedChoice::Legacy(snapshot)) => {
+                if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+                    && self.standing_camera_is_built_in()
+                {
+                    return IrOnlyPreflight::unscoped(Ready::BindingMismatch);
+                }
                 let target = match irlume_camera::ir_target_for_pair(&self.rgb_dev, &self.ir_dev) {
                     Ok(target) => target,
                     Err(error) => {
@@ -2772,7 +2788,7 @@ impl Engine {
         self.request_key().adopt(user, snapshot.key.take());
         let selected = {
             let mut keys = self.request_key();
-            crate::account_selection::select_account_classified(
+            crate::account_selection::select_account_classified_with_lid(
                 self.enrollment_store,
                 user,
                 snapshot,
@@ -2780,6 +2796,7 @@ impl Engine {
                 |enrollment| self.compatible_ir_templates(enrollment) != 0,
                 &mut *keys,
                 false,
+                self.lid_state,
             )
         };
         let (target, resolution) = match selected {
@@ -2800,6 +2817,11 @@ impl Engine {
                 (target, IrOnlyResolution { enrollment, scope })
             }
             Ok(crate::account_selection::ClassifiedChoice::Legacy(snapshot)) => {
+                if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+                    && self.standing_camera_is_built_in()
+                {
+                    return Ok(crate::account_selection::closed_lid_refusal());
+                }
                 let target = match irlume_camera::ir_target_for_pair(&self.rgb_dev, &self.ir_dev) {
                     Ok(target) => target,
                     Err(_) => return Ok(readiness_refusal(Ready::TargetUnavailable)),

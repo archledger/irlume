@@ -131,7 +131,7 @@ pub(super) const WALLET_FORGET: Action = Action { label: "Forget wallet secret s
 pub(super) const WALLET_RESEAL: Action = Action { label: "Reseal wallet secret", description: "Uses the existing seal type to choose the safe recovery path after boot measurements change; may ask for your password privately.", args: &["reseal"], root: false, per_user: true, fields: &[] };
 
 pub(super) static ACTIONS: &[Action] = &[
-    Action { label: "Test authentication for this account", description: "Engages the camera. Verifies this account without releasing a password; shows whether this account was recognized. This does not test a system approval dialog.", args: &["auth", "test", "--events=jsonl"], root: false, per_user: true, fields: &[] },
+    Action { label: "Test authentication for this account", description: "Engages the camera. Verifies this account without releasing a password; shows whether this account was recognized. This does not test a system approval dialog.", args: &["auth", "test", "--events=jsonl", "--guidance=detailed"], root: false, per_user: true, fields: &[] },
     Action { label: "Enroll with a chosen scan count", description: "Captures a face profile. Approve the OS authorization prompt when asked.", args: &["enroll"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Replace face enrollment", description: "Captures a replacement, then replaces existing profiles and camera binding only after success. Keeps the template key and recovery setup. Requires OS authorization.", args: &["enroll", "--reset"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Add a chosen number of scans", description: "Captures additional scans for an existing profile. Requires OS authorization.", args: &["profiles", "add-scan"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
@@ -199,8 +199,50 @@ pub(super) struct AuthTestOutcome {
     pub message: &'static str,
 }
 
+/// Map one NDJSON `guidance` line from `irlume auth test --events=jsonl` to a
+/// concise live coaching message. Returns `None` for clears (`null`), unknown
+/// coaching codes, non-guidance events, or invalid JSON.
+pub(super) fn guidance_line_for_event(line: &str) -> Option<&'static str> {
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    if event["command"] != "auth.test" || event["event"] != "guidance" {
+        return None;
+    }
+    let data = event.get("data")?;
+    if let Some(coaching) = data.get("coaching") {
+        return match coaching.as_str() {
+            Some("single-face-only") => Some("Only one face in frame."),
+            Some("too-bright") => Some("Too bright or backlit."),
+            Some("too-dark") => Some("Too dark."),
+            Some("move-farther") => Some("Move slightly farther back."),
+            Some("move-closer") => Some("Move a little closer."),
+            Some("center-face") => Some("Center your face."),
+            Some("look-toward-camera") => Some("Look toward the camera."),
+            Some("hold-still") => Some("Hold still."),
+            _ => None,
+        };
+    }
+    match data.get("hint").and_then(serde_json::Value::as_str) {
+        Some("look-toward-camera") => Some("Look toward the camera."),
+        _ => None,
+    }
+}
+
+/// True when `line` is an explicit `guidance` clear event (`hint: null`).
+pub(super) fn is_guidance_clear_event(line: &str) -> bool {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    event["command"] == "auth.test"
+        && event["event"] == "guidance"
+        && event
+            .get("data")
+            .and_then(|d| d.get("hint"))
+            .is_some_and(serde_json::Value::is_null)
+}
+
 /// Summarize the current CLI's terminal event. Keep its session lock, request
 /// validation and single-capture semantics; never display arbitrary error prose.
+#[cfg(test)]
 pub(super) fn auth_test_feedback(
     output: std::io::Result<std::process::Output>,
 ) -> Result<AuthTestOutcome, &'static str> {
@@ -208,13 +250,22 @@ pub(super) fn auth_test_feedback(
     let last = std::str::from_utf8(&output.stdout)
         .ok()
         .and_then(|text| text.lines().last());
+    auth_test_feedback_from_stream(output.status, last)
+}
+
+/// Summarize a streamed `irlume auth test --events=jsonl` child process from
+/// its exit status and last non-empty JSON event line.
+pub(super) fn auth_test_feedback_from_stream(
+    status: std::process::ExitStatus,
+    last: Option<&str>,
+) -> Result<AuthTestOutcome, &'static str> {
     let event: serde_json::Value = last
         .and_then(|line| serde_json::from_str(line).ok())
         .ok_or("Authentication test returned an unreadable result.")?;
     if event["command"] != "auth.test" {
         return Err("Authentication test returned an unexpected result.");
     }
-    if output.status.success() && event["terminal"] == true && event["event"] == "result" {
+    if status.success() && event["terminal"] == true && event["event"] == "result" {
         let granted = event["data"]["granted"]
             .as_bool()
             .ok_or("Authentication test returned an incomplete result.")?;
@@ -241,7 +292,7 @@ pub(super) fn auth_test_feedback(
         };
         return Ok(AuthTestOutcome { granted, message });
     }
-    if !output.status.success() && (event["terminal"] == true || event["ok"] == false) {
+    if !status.success() && (event["terminal"] == true || event["ok"] == false) {
         return Err(match event["error"]["code"].as_str() {
             Some("camera-busy") => crate::machine::CAMERA_BUSY_MESSAGE,
             Some("session-busy") => {
@@ -406,5 +457,77 @@ mod auth_feedback_tests {
         assert!(auth_test_feedback(output(1, err_event("deadline-expired")))
             .unwrap_err()
             .contains("timed out"));
+    }
+
+    #[test]
+    fn guidance_line_for_event_maps_all_coaching_codes_and_ignores_clears_or_unknown() {
+        let guidance_line = |data: serde_json::Value| {
+            serde_json::json!({
+                "command": "auth.test",
+                "event": "guidance",
+                "terminal": false,
+                "data": data
+            })
+            .to_string()
+        };
+        for (code, expected) in [
+            ("single-face-only", "Only one face in frame."),
+            ("too-bright", "Too bright or backlit."),
+            ("too-dark", "Too dark."),
+            ("move-farther", "Move slightly farther back."),
+            ("move-closer", "Move a little closer."),
+            ("center-face", "Center your face."),
+            ("look-toward-camera", "Look toward the camera."),
+            ("hold-still", "Hold still."),
+        ] {
+            let line = guidance_line(serde_json::json!({
+                "hint": "look-toward-camera",
+                "coaching": code
+            }));
+            assert_eq!(super::guidance_line_for_event(&line), Some(expected));
+        }
+
+        // Legacy plain --guidance event without "coaching" maps look-toward-camera cleanly.
+        let legacy = guidance_line(serde_json::json!({"hint": "look-toward-camera"}));
+        assert_eq!(
+            super::guidance_line_for_event(&legacy),
+            Some("Look toward the camera.")
+        );
+
+        // Clear, unknown coaching codes, non-guidance events, and invalid JSON return None.
+        let clear_detailed = guidance_line(serde_json::json!({"hint": null, "coaching": null}));
+        let clear_plain = guidance_line(serde_json::json!({"hint": null}));
+        assert!(super::is_guidance_clear_event(&clear_detailed));
+        assert!(super::is_guidance_clear_event(&clear_plain));
+        assert!(!super::is_guidance_clear_event(&legacy));
+        assert!(!super::is_guidance_clear_event("not-json"));
+        for ignored in [
+            clear_detailed,
+            clear_plain,
+            guidance_line(serde_json::json!({"hint": "look-toward-camera", "coaching": "future-code"})),
+            serde_json::json!({"command": "auth.test", "event": "capturing", "terminal": false, "data": {}}).to_string(),
+            "not-json".to_string(),
+        ] {
+            assert_eq!(super::guidance_line_for_event(&ignored), None, "{ignored}");
+        }
+
+        // Multi-event NDJSON stream with guidance events parses terminal result cleanly.
+        let ndjson = [
+            serde_json::json!({"command":"auth.test","event":"started","terminal":false,"data":{"operation":"auth-test"}}).to_string(),
+            serde_json::json!({"command":"auth.test","event":"capturing","terminal":false,"data":{}}).to_string(),
+            guidance_line(serde_json::json!({"hint":"look-toward-camera","coaching":"move-closer"})),
+            guidance_line(serde_json::json!({"hint":null,"coaching":null})),
+            serde_json::json!({"command":"auth.test","event":"result","terminal":true,"data":{"granted":true,"live":true,"reason":"granted","tier":"secure"}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let outcome = auth_test_feedback(Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: ndjson.into_bytes(),
+            stderr: Vec::new(),
+        }))
+        .unwrap();
+        assert!(outcome.granted);
+        assert_eq!(outcome.message, "Face authentication succeeded.");
     }
 }

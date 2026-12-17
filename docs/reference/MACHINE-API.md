@@ -665,8 +665,8 @@ promise that a retry will succeed, and it carries no suggested delay.
 Capability: `auth-test-events`.
 
 For live positioning advice, check for the `auth-test-guidance` CLI
-capability and run `irlume auth test --events=jsonl --guidance`. Only this
-opt-in stream can include `guidance` events between `capturing` and the
+capability and run `irlume auth test --events=jsonl --guidance`. Only an
+opt-in guidance stream can include `guidance` events between `capturing` and the
 terminal event. They use the same envelope and sequence as other events.
 The following examples show just the event name and data:
 
@@ -681,10 +681,37 @@ one suggestion and one clear. A fast result, an older daemon, or a capture
 outside the managed concurrent RGB+IR path may produce neither. Do not retry
 verification just because a hint was absent.
 
+For prioritized multi-hint coaching during live verification, check for the
+`auth-test-detailed-guidance` capability and run
+`irlume auth test --events=jsonl --guidance=detailed` (combining `--guidance`
+with `--guidance=detailed` or omitting `--events=jsonl` returns exit 2
+`usage-error`). Each `guidance` event keeps the Contract 1 `hint` field
+(`"look-toward-camera"` when active, `null` on clear) and adds a `coaching`
+field (`null` on clear, or one of `single-face-only`, `too-bright`, `too-dark`,
+`move-farther`, `move-closer`, `center-face`, `look-toward-camera`, or
+`hold-still`):
+
+```json
+{"event":"guidance","data":{"hint":"look-toward-camera","coaching":"move-closer"}}
+{"event":"guidance","data":{"hint":"look-toward-camera","coaching":"center-face"}}
+{"event":"guidance","data":{"hint":null,"coaching":null}}
+```
+
+Plain `--guidance` omits `coaching` and keeps its single-show, single-clear
+contract unchanged. Detailed coaching streams up to 32 bounded transitions per
+verification, debounces initial hints at 100 ms, holds equal-or-lower priority
+hints for 300 ms to avoid flicker, preempts immediately for higher-priority
+causes, and clears immediately on a `Live` or `Spoof` verdict or terminal reply.
+Coaching is derived strictly from face geometry and frame lighting, never from
+PAD scores or match scores. Against an older daemon that only emits coarse
+guidance, `--guidance=detailed` maps it to `"coaching": "look-toward-camera"`
+and `null`.
+
 The verifier uses its existing detections. Advice can appear when consecutive
 retries for the same framing issue span at least 100 ms, measured from the
-first retry in that sequence. A brief glance away need not trigger it. The
-hint adds no centering requirement and carries no measurements or refusal details.
+first retry in that sequence. A brief glance away need not trigger it. Plain
+`--guidance` adds no centering requirement, and neither guidance mode carries
+measurements or refusal details.
 
 Camera-busy authentication errors are typed at the camera I/O boundary; text
 containing "camera busy" is never treated as a code. The diagnostic client opts

@@ -31,6 +31,7 @@ fn version_json_is_one_machine_document() {
             "login-status-json",
             "auth-test-events",
             "auth-test-guidance",
+            "auth-test-detailed-guidance",
             "login-plan-json",
             "login-transactions",
             "models-list-json",
@@ -1223,8 +1224,10 @@ fn auth_guidance_stream_accepts_legacy_and_guided_daemons() {
                 lines[2]["data"],
                 serde_json::json!({"hint":"look-toward-camera"})
             );
+            assert!(lines[2]["data"].get("coaching").is_none());
             assert_eq!(lines[3]["event"], "guidance");
             assert_eq!(lines[3]["data"], serde_json::json!({"hint":null}));
+            assert!(lines[3]["data"].get("coaching").is_none());
         }
         let last = lines.last().unwrap();
         if unexpected.is_some() {
@@ -1235,6 +1238,156 @@ fn auth_guidance_stream_accepts_legacy_and_guided_daemons() {
             assert_eq!(last["event"], "result");
             assert_eq!(last["data"]["granted"], true);
         }
+    }
+}
+
+#[test]
+fn auth_detailed_guidance_streams_coaching_and_refuses_bad_flags() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+
+    for bad in [
+        &["auth", "test", "--guidance=detailed"][..],
+        &["auth", "test", "--events=jsonl", "--guidance=bogus"][..],
+        &[
+            "auth",
+            "test",
+            "--events=jsonl",
+            "--guidance",
+            "--guidance=detailed",
+        ][..],
+        &[
+            "auth",
+            "test",
+            "--events=jsonl",
+            "--guidance=detailed",
+            "--guidance",
+        ][..],
+        &[
+            "auth",
+            "test",
+            "--events=jsonl",
+            "--guidance=detailed",
+            "--guidance=detailed",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(bad)
+            .output()
+            .expect("run irlume");
+        assert_eq!(output.status.code(), Some(2), "{bad:?} must exit 2");
+        assert!(output.stderr.is_empty());
+        let doc: Value = serde_json::from_slice(&output.stdout).expect("single JSON doc");
+        assert_eq!(doc["command"], "auth.test");
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "usage-error", "{bad:?}");
+        assert!(doc.get("sequence").is_none());
+    }
+
+    for (index, (frames, expected_data)) in [
+        (
+            vec![
+                "{\"AuthGuidance\":\"MoveCloser\"}\n",
+                "{\"AuthGuidance\":\"CenterFace\"}\n",
+                "{\"AuthGuidance\":\"Clear\"}\n",
+            ],
+            vec![
+                serde_json::json!({"hint": "look-toward-camera", "coaching": "move-closer"}),
+                serde_json::json!({"hint": "look-toward-camera", "coaching": "center-face"}),
+                serde_json::json!({"hint": null, "coaching": null}),
+            ],
+        ),
+        (
+            vec![
+                "{\"AuthGuidance\":\"LookTowardCamera\"}\n",
+                "{\"AuthGuidance\":\"Clear\"}\n",
+            ],
+            vec![
+                serde_json::json!({"hint": "look-toward-camera", "coaching": "look-toward-camera"}),
+                serde_json::json!({"hint": null, "coaching": null}),
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-detailed-guidance-{}-{index}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_irlume"));
+        cmd.args([
+            "auth",
+            "test",
+            "--events=jsonl",
+            "--guidance=detailed",
+            "--user",
+            "fixture-user",
+        ])
+        .env("IRLUME_SOCKET", &socket)
+        .env("XDG_RUNTIME_DIR", &dir);
+        let output = std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                listener.set_nonblocking(true).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < until =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => return None,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                for frame in &frames {
+                    stream.write_all(frame.as_bytes()).unwrap();
+                }
+                let result = serde_json::json!({"AuthResult": {
+                    "granted": true, "live": true, "reason": "private-detail", "score": 0.9123
+                }});
+                writeln!(stream, "{result}").unwrap();
+                Some(serde_json::from_str::<Value>(&line).unwrap())
+            });
+            let output = cmd.output().unwrap();
+            let req = server.join().unwrap().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(req["VerifyTest"].get("guidance"), Some(&Value::Bool(true)));
+            assert_eq!(
+                req["VerifyTest"].get("extended_guidance"),
+                Some(&Value::Bool(true))
+            );
+            output
+        });
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3 + expected_data.len());
+        for (i, want) in expected_data.iter().enumerate() {
+            assert_eq!(lines[2 + i]["event"], "guidance");
+            assert_eq!(lines[2 + i]["terminal"], false);
+            assert_eq!(lines[2 + i]["data"], *want);
+        }
+        let last = lines.last().unwrap();
+        assert_eq!(last["event"], "result");
+        assert_eq!(last["terminal"], true);
+        assert_eq!(last["data"]["granted"], true);
     }
 }
 

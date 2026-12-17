@@ -36,6 +36,7 @@ const CAPABILITIES: &[&str] = &[
     "login-status-json",
     "auth-test-events",
     "auth-test-guidance",
+    "auth-test-detailed-guidance",
     "login-plan-json",
     "login-transactions",
     "models-list-json",
@@ -2434,7 +2435,49 @@ pub fn auth_test(args: &[String]) -> ExitCode {
     stream.progress("started", json!({ "operation": "auth-test" }));
     stream.progress("capturing", json!({}));
 
-    let response = if args.iter().any(|arg| arg == "--guidance") {
+    let response = if args.iter().any(|arg| arg == "--guidance=detailed") {
+        let guided = irlume_common::client::verify_with_detailed_guidance(
+            user,
+            Duration::from_secs(120),
+            |state| {
+                let (hint, coaching) = match state {
+                    irlume_common::AuthGuidance::LookTowardCamera => {
+                        (Some("look-toward-camera"), Some("look-toward-camera"))
+                    }
+                    irlume_common::AuthGuidance::MoveCloser => {
+                        (Some("look-toward-camera"), Some("move-closer"))
+                    }
+                    irlume_common::AuthGuidance::MoveFarther => {
+                        (Some("look-toward-camera"), Some("move-farther"))
+                    }
+                    irlume_common::AuthGuidance::CenterFace => {
+                        (Some("look-toward-camera"), Some("center-face"))
+                    }
+                    irlume_common::AuthGuidance::TooBright => {
+                        (Some("look-toward-camera"), Some("too-bright"))
+                    }
+                    irlume_common::AuthGuidance::TooDark => {
+                        (Some("look-toward-camera"), Some("too-dark"))
+                    }
+                    irlume_common::AuthGuidance::SingleFaceOnly => {
+                        (Some("look-toward-camera"), Some("single-face-only"))
+                    }
+                    irlume_common::AuthGuidance::HoldStill => {
+                        (Some("look-toward-camera"), Some("hold-still"))
+                    }
+                    irlume_common::AuthGuidance::Clear => (None, None),
+                    irlume_common::AuthGuidance::Unknown => return,
+                };
+                stream.progress("guidance", json!({ "hint": hint, "coaching": coaching }));
+            },
+        );
+        match guided {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return stream.fail("protocol-error", false)
+            }
+            other => other.map_err(|e| e.to_string()),
+        }
+    } else if args.iter().any(|arg| arg == "--guidance") {
         let guided =
             irlume_common::client::verify_with_guidance(user, Duration::from_secs(120), |state| {
                 let hint = match state {
@@ -2570,7 +2613,7 @@ fn valid_auth_test_args(args: &[String]) -> bool {
                 saw_events = true;
                 index += 1;
             }
-            "--guidance" if !saw_guidance => {
+            "--guidance" | "--guidance=detailed" if !saw_guidance => {
                 saw_guidance = true;
                 index += 1;
             }
@@ -3232,6 +3275,7 @@ mod tests {
                 "login-status-json",
                 "auth-test-events",
                 "auth-test-guidance",
+                "auth-test-detailed-guidance",
                 "login-plan-json",
                 "login-transactions",
                 "models-list-json",
@@ -4042,21 +4086,47 @@ mod tests {
 
     #[test]
     fn auth_test_rejects_repeats_and_unknown_flags() {
-        let cases: [&[&str]; 4] = [
+        let cases: [&[&str]; 9] = [
             &["auth", "test", "--events=jsonl", "--events=jsonl"],
             &["auth", "test", "--events=jsonl", "--user"],
             &["auth", "test", "--events=jsonl", "--user", "-bad"],
             &["auth", "test", "--events=jsonl", "--wat"],
+            &["auth", "test", "--guidance=detailed"],
+            &["auth", "test", "--events=jsonl", "--guidance=bogus"],
+            &[
+                "auth",
+                "test",
+                "--events=jsonl",
+                "--guidance",
+                "--guidance=detailed",
+            ],
+            &[
+                "auth",
+                "test",
+                "--events=jsonl",
+                "--guidance=detailed",
+                "--guidance",
+            ],
+            &[
+                "auth",
+                "test",
+                "--events=jsonl",
+                "--guidance=detailed",
+                "--guidance=detailed",
+            ],
         ];
         for case in cases {
             let args: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
             assert!(!valid_auth_test_args(&args), "{case:?} must be refused");
         }
-        let ok: Vec<String> = ["auth", "test", "--events=jsonl", "--user", "someone"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        assert!(valid_auth_test_args(&ok));
+        for ok_case in [
+            &["auth", "test", "--events=jsonl", "--user", "someone"][..],
+            &["auth", "test", "--events=jsonl", "--guidance"][..],
+            &["auth", "test", "--events=jsonl", "--guidance=detailed"][..],
+        ] {
+            let ok: Vec<String> = ok_case.iter().map(|s| (*s).to_string()).collect();
+            assert!(valid_auth_test_args(&ok), "{ok_case:?} must be accepted");
+        }
     }
 
     #[test]

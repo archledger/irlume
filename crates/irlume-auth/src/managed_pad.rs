@@ -551,9 +551,12 @@ impl Engine {
                                 operation,
                                 &mut windows,
                                 diagnostics,
-                                diagnostics
-                                    .wants_verification_guidance()
-                                    .then_some((hint, &mut prev_face_center)),
+                                diagnostics.wants_verification_guidance().then_some(
+                                    guidance::GuidanceSlot {
+                                        hint,
+                                        prev_center: &mut prev_face_center,
+                                    },
+                                ),
                             )
                         },
                         diagnostics,
@@ -617,7 +620,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         windows: &mut PairWindows,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-        hint: Option<(&mut Option<guidance::RetryHint>, &mut Option<(f32, f32)>)>,
+        hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let (mut rgb_ms, mut ir_ms) = (0, 0);
         // No recovery within an evidence transaction: either side failing

@@ -6702,7 +6702,7 @@ impl Engine {
         capture: PairCapture,
         (mut rgb_faces, mut rgb_top): (Vec<Detection>, Option<Detection>),
         context: PairAssessmentContext<'_>,
-        hint: Option<(&mut Option<guidance::RetryHint>, &mut Option<(f32, f32)>)>,
+        hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<DeferredAssessment<PairIdentity>, CapturePathError> {
         self.check_request_active()?;
         let PairAssessmentContext {
@@ -7144,7 +7144,7 @@ impl Engine {
         let (verdict, reason, deny_cause) =
             self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
-        if let Some((hint, prev_center)) = hint {
+        if let Some(guidance::GuidanceSlot { hint, prev_center }) = hint {
             if skew <= pairing_limit {
                 let ir_brightness_for_guidance = if ir_top.is_some() {
                     ir_brightness

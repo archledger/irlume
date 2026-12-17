@@ -83,6 +83,13 @@ pub(super) enum RetryHint {
     Detailed(CoachingReason),
 }
 
+/// Mutable guidance output and previous-frame face center passed into
+/// `assess_pair_with_guidance` when live verification guidance is opted in.
+pub(super) struct GuidanceSlot<'a> {
+    pub hint: &'a mut Option<RetryHint>,
+    pub prev_center: &'a mut Option<(f32, f32)>,
+}
+
 /// Frame geometry and lighting inputs for coaching classification.
 /// Deliberately carries no PAD scores, `p_spoof`, FLIR scores, or match scores.
 pub(super) struct GuidanceFrameContext<'a> {

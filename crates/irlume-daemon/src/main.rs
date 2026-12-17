@@ -540,6 +540,22 @@ struct EngineBuildConfig {
     ir_dev: String,
 }
 
+/// Return freed glibc heap arena pages to the kernel after model loading.
+///
+/// Protobuf deserialization, dropped [`HashedModel`] buffers and ONNX Runtime
+/// graph optimization leave large free arenas retained by glibc's allocator
+/// (about 200 to 227 MiB across the five-model stack). Trimming once after all
+/// sessions are built releases those pages with no effect on live allocations
+/// or inference outputs. No-op on non-glibc targets.
+fn trim_glibc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` takes an integer padding size, touches no
+        // caller pointers or ownership, and is thread-safe in glibc.
+        let _ = unsafe { libc::malloc_trim(0) };
+    }
+}
+
 fn build_engine_from_config(
     config: &EngineBuildConfig,
     models: CoreModels,
@@ -584,7 +600,9 @@ fn build_engine_from_config(
     if let Some(blaze) = blaze {
         engine = engine.with_blaze_rescue_weights(blaze.bytes())?;
     }
-    Ok(load_pad_models(engine, &config.vit_pad, &config.pad_ir))
+    let built = load_pad_models(engine, &config.vit_pad, &config.pad_ir);
+    trim_glibc_arenas();
+    Ok(built)
 }
 
 fn rebuild_engine_from_config(
@@ -1603,6 +1621,9 @@ fn main() {
                                              with the existing engine"
                                         ),
                                     }
+                                    // Reclaim arenas freed when replacing the previous
+                                    // engine or unwinding a failed rebuild.
+                                    trim_glibc_arenas();
                                     diagnostic_state.live().set_stage(irlume_common::live::LiveStage::Ready);
                                     Response::Error("request failed".into()).into()
                                 }
@@ -14002,6 +14023,84 @@ mod tests {
         for auxiliary in ["with_mesh", "with_blaze_rescue", "load_pad_models"] {
             assert!(drop < body.find(auxiliary).expect(auxiliary));
         }
+    }
+
+    #[test]
+    fn glibc_arenas_are_trimmed_after_pad_models_load() {
+        let strip_comments = |snippet: &str| {
+            snippet
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or("").trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let source = include_str!("main.rs");
+        let body = strip_comments(
+            source
+                .split("fn build_engine_from_config(")
+                .nth(1)
+                .and_then(|rest| rest.split("\nfn ").next())
+                .expect("build_engine_from_config"),
+        );
+        let pad = body
+            .find("load_pad_models(")
+            .expect("build_engine_from_config loads PAD models");
+        let trim = body
+            .find("trim_glibc_arenas();")
+            .expect("build_engine_from_config trims glibc arenas after loading models");
+        assert!(
+            pad < trim,
+            "trim_glibc_arenas must run after load_pad_models"
+        );
+        let between = &body[pad..trim];
+        assert!(
+            !between.contains('?') && !between.contains("return"),
+            "no early exit between load_pad_models and trim_glibc_arenas: {between}"
+        );
+
+        let rebuild_start = source
+            .find(concat!("match backend_payload::", "rebuild_after_panic("))
+            .expect("panic recovery rebuild");
+        let rebuild_end = source[rebuild_start..]
+            .find("Response::Error(\"request failed\"")
+            .map(|offset| rebuild_start + offset)
+            .expect("panic recovery response");
+        let rebuild = strip_comments(&source[rebuild_start..rebuild_end]);
+        let rebuild_call = rebuild
+            .find("rebuild_after_panic(")
+            .expect("rebuild_after_panic call");
+        let attach = rebuild
+            .find("WorkerEngine::attach(fresh")
+            .expect("old engine replacement");
+        let err_arm = rebuild.find("Err(e) =>").expect("failed rebuild arm");
+        let match_close = rebuild[err_arm..]
+            .find("\n}")
+            .map(|offset| err_arm + offset)
+            .expect("closing brace of rebuild_after_panic match");
+        let rebuild_trim = rebuild
+            .find("trim_glibc_arenas();")
+            .expect("panic recovery trims glibc arenas after rebuild_after_panic");
+        assert!(
+            rebuild_call < attach
+                && attach < err_arm
+                && err_arm < match_close
+                && match_close < rebuild_trim,
+            "trim_glibc_arenas must run after both arms of rebuild_after_panic"
+        );
+    }
+
+    #[test]
+    fn trim_glibc_arenas_runs_cleanly_after_heap_release() {
+        let scratch: Vec<Vec<u8>> = (0..16)
+            .map(|_| std::hint::black_box(vec![0xA5u8; 64 * 1024]))
+            .collect();
+        assert_eq!(scratch.iter().map(Vec::len).sum::<usize>(), 1024 * 1024);
+        drop(std::hint::black_box(scratch));
+        trim_glibc_arenas();
+        let after = std::hint::black_box(vec![0x5Au8; 4096]);
+        assert_eq!(after[0], 0x5A);
+        assert_eq!(after[after.len() - 1], 0x5A);
     }
 
     #[test]

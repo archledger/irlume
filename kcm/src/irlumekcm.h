@@ -49,6 +49,10 @@ public:
     /// and the origin any failure is reported to.
     Q_INVOKABLE void launchTui(const QString &page, const QString &origin);
 
+    /// Copy plain text (such as a diagnostics check id or share-safe
+    /// summary) to the session clipboard. No-op if no clipboard exists.
+    Q_INVOKABLE void copyToClipboard(const QString &text);
+
 Q_SIGNALS:
     /// `doc` is the parsed machine-API envelope, including ok/data/error.
     void documentReady(const QString &name, const QVariantMap &doc);

@@ -138,8 +138,17 @@ var checkTitles = {
     "platform": "Distribution family",
     "install-origin": "Where this build came from",
     "tpm": "TPM 2.0 device",
+    "tpm-firmware": "TPM 2.0 firmware",
+    "tpm-pcr-bank": "TPM PCR hash bank",
+    "tpm-lockout": "TPM dictionary-attack lockout",
+    "tpm-storage-keys": "TPM storage keys",
+    "tpm-endorsement": "TPM endorsement key",
     "secure-boot": "Secure Boot",
+    "secure-boot-certificates": "Secure Boot certificates",
+    "pcr7-binding": "PCR-7 Secure Boot binding",
+    "shim-validation": "Bootloader shim validation",
     "boot-mode": "Boot chain",
+    "debug-tracing": "Debug tracing override",
     "emitter-undo-pending": "IR emitter changes left by an interrupted setup",
     "emitter-stream-pending": "IR emitter stream records",
     "capture-mode": "Capture schedule for this camera pair",
@@ -148,9 +157,11 @@ var checkTitles = {
     // Titles name what is checked, never the outcome: the same title sits
     // beside a failing or undetermined state.
     "camera-nodes": "RGB and IR cameras",
+    "ir-node-access": "IR camera node permissions",
     "ir-stream-hello-minimum": "IR stream against the Windows Hello minimum",
     "rgb-stream-hello-minimum": "RGB stream against the Windows Hello minimum",
     "models": "Face models",
+    "model-cache": "Pre-packed ONNX model cache",
     "stage-detection-model": "Face detection model",
     "stage-landmarks-model": "Face landmarks model",
     "stage-recognition-model": "Face recognition model",
@@ -165,6 +176,7 @@ var checkTitles = {
     "polkit-helper-sandbox": "polkit helper sandbox",
     "ir-calibration": "IR liveness calibration",
     "login-wiring": "Face login wiring",
+    "login-overrides": "Login PAM overrides",
     "display-manager": "Login manager support",
     "pam-regeneration-guard": "Protection against PAM regeneration",
     "install-hygiene": "Leftover and hand-installed files",
@@ -290,6 +302,96 @@ var pairedText = "part of an RGB + IR pair";
 // into one line.
 function censusIsAside(entry) {
     return entry.verdict === "informational" || entry.verdict === "not_hardware";
+}
+
+// Passive USB identity ("USB 3277:0059") when published on the entry or
+// inside its evidence array; empty string otherwise.
+function censusUsbId(entry) {
+    if (!entry || typeof entry !== "object") {
+        return "";
+    }
+    const direct = text(entry.usb_id).trim();
+    const directMatch = /^(?:USB\s+)?([0-9a-fA-F]{4}:[0-9a-fA-F]{4})$/i.exec(direct);
+    if (directMatch) {
+        return "USB " + directMatch[1].toLowerCase();
+    }
+    const ev = list(entry.evidence);
+    for (let i = 0; i < ev.length; ++i) {
+        const s = text(ev[i]).trim();
+        const evMatch = /^USB\s+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})$/i.exec(s);
+        if (evMatch) {
+            return "USB " + evMatch[1].toLowerCase();
+        }
+    }
+    return "";
+}
+
+// Internal/external camera hint from census evidence, or empty string.
+function censusLocation(entry) {
+    if (!entry || typeof entry !== "object") {
+        return "";
+    }
+    const ev = list(entry.evidence);
+    for (let i = 0; i < ev.length; ++i) {
+        const s = text(ev[i]).trim();
+        if (s === "internal") {
+            return "Internal camera";
+        }
+        if (s === "external") {
+            return "External camera";
+        }
+    }
+    return "";
+}
+
+function singleLine(value) {
+    return text(value).replace(/[\r\n]+/g, " ").trim();
+}
+
+// Concise share-safe plain-text summary built from Diagnostics rows (accepts
+// either a JS array / QVariantList sequence or a QtQuick ListModel). Enforces
+// root-only redaction as defense in depth and collapses newlines so every row
+// stays on one line.
+function formatDiagnosticsSummary(engineVersion, rows) {
+    const ver = singleLine(engineVersion);
+    const lines = [ver.length > 0 ? ("irlume " + ver + " diagnostics summary") : "irlume diagnostics summary"];
+    let passCount = 0;
+    let infoCount = 0;
+    let items = [];
+    if (rows && typeof rows === "object" && typeof rows.count === "number" && typeof rows.get === "function") {
+        for (let i = 0; i < rows.count; ++i) {
+            items.push(rows.get(i));
+        }
+    } else {
+        items = list(rows);
+    }
+    for (let i = 0; i < items.length; ++i) {
+        const row = items[i];
+        if (!row || typeof row !== "object") {
+            continue;
+        }
+        const id = singleLine(row.checkId !== undefined ? row.checkId : row.id);
+        const state = singleLine(row.checkState !== undefined ? row.checkState : row.state).toLowerCase();
+        if (id.length === 0 && state.length === 0) {
+            continue;
+        }
+        if (state === "pass") {
+            passCount += 1;
+            continue;
+        }
+        if (state === "info") {
+            infoCount += 1;
+            continue;
+        }
+        const tag = state.length > 0 ? state.toUpperCase() : "UNKNOWN";
+        let detail = singleLine(row.shown !== undefined ? row.shown : row.detail);
+        if (checkNeedsAdmin({id: id, state: state})) {
+            detail = "Checked only with administrator rights (run: sudo irlume doctor).";
+        }
+        lines.push("[" + tag + "] " + (id.length > 0 ? id : "unknown") + (detail.length > 0 ? (": " + detail) : ""));
+    }
+    lines.push("Passing: " + passCount + ", Informational: " + infoCount);
+    return lines.join("\n");
 }
 
 // Login wiring (MACHINE-API.md "irlume login status --json").

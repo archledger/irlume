@@ -16,15 +16,20 @@
 // Usage: kcm_pagetest [<stand-in module> <host.qml> <fixtures dir>]
 // (the build supplies the defaults).
 
+#include <KPluginFactory>
 #include <KPluginMetaData>
 #include <KQuickConfigModule>
 #include <KQuickConfigModuleLoader>
 
 #include <QAbstractItemModel>
 #include <QApplication>
+#include <QClipboard>
 #include <QDir>
 #include <QEventLoop>
+#include <QGuiApplication>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlListReference>
@@ -61,13 +66,33 @@ const QStringList kAllowedMessages = {
     QStringLiteral("This plugin does not support propagateSizeHints()"),
 };
 
+QMutex g_messageMutex;
+
 void messageHandler(QtMsgType type, const QMessageLogContext &, const QString &message)
 {
     if (type == QtDebugMsg || type == QtInfoMsg) {
         return;
     }
+    QMutexLocker locker(&g_messageMutex);
+    // Upstream Kirigami (6.33+ with Qt 6.12+) emits a multi-line non-bindable
+    // QQuickRectangle::gradient warning inside PageRow.qml's transition
+    // helper. Allow only that exact upstream QtWarningMsg and its immediate
+    // continuation lines so any warning from kcm_irlume or any critical/fatal
+    // message still fails.
+    static bool skipKirigamiGradientContinuation = false;
+    if (type == QtWarningMsg
+        && message.contains(QLatin1String("org/kde/kirigami/controls/PageRow.qml:"))
+        && message.contains(QLatin1String("depends on non-bindable properties:"))) {
+        skipKirigamiGradientContinuation = true;
+        return;
+    }
+    if (type == QtWarningMsg && skipKirigamiGradientContinuation
+        && message.trimmed() == QLatin1String("QQuickRectangle::gradient")) {
+        return;
+    }
+    skipKirigamiGradientContinuation = false;
     for (const QString &allowed : kAllowedMessages) {
-        if (message.contains(allowed)) {
+        if (type == QtWarningMsg && message.contains(allowed)) {
             return;
         }
     }
@@ -504,12 +529,38 @@ void checkDiagnostics(const Ctx &c)
     } else if (c.set == QLatin1String("edge")) {
         check(sections.first() == QLatin1String("Failing (1)") && sections.last() == QLatin1String("Other (1)"),
               QStringLiteral("failing first, unknown states last (%1)").arg(sections.join(QStringLiteral(", "))));
+        static const QStringList newerMappedIds = {
+            QStringLiteral("secure-boot-certificates"), QStringLiteral("pcr7-binding"),
+            QStringLiteral("shim-validation"), QStringLiteral("tpm-firmware"),
+            QStringLiteral("tpm-pcr-bank"), QStringLiteral("tpm-lockout"),
+            QStringLiteral("tpm-storage-keys"), QStringLiteral("tpm-endorsement"),
+            QStringLiteral("debug-tracing"), QStringLiteral("ir-node-access"),
+            QStringLiteral("model-cache"), QStringLiteral("login-overrides"),
+        };
+        int newerFound = 0;
         for (const QVariantMap &row : rows) {
-            if (row.value(QStringLiteral("checkId")).toString() == QLatin1String("ir-calibration")) {
+            const QString id = row.value(QStringLiteral("checkId")).toString();
+            if (id == QLatin1String("ir-calibration")) {
                 check(row.value(QStringLiteral("shown")).toString() == QLatin1String("This check could not be carried out."),
                       QStringLiteral("an undetermined check without detail says it could not be carried out"));
             }
+            if (newerMappedIds.contains(id)) {
+                ++newerFound;
+                check(row.value(QStringLiteral("title")).toString() != id,
+                      QStringLiteral("newer doctor check %1 has a plain-language title").arg(id));
+            }
         }
+        check(newerFound == newerMappedIds.size(),
+              QStringLiteral("all %1 newer doctor check ids are exercised (%2 found)")
+                  .arg(newerMappedIds.size())
+                  .arg(newerFound));
+        // Verify the clipboard invokable exists on the KCM surface and ignores empty text.
+        QMetaObject::invokeMethod(c.module, "copyToClipboard", Q_ARG(QString, QStringLiteral("model-cache")));
+        check(c.module->property("lastCopied").toString() == QLatin1String("model-cache"),
+              QStringLiteral("copyToClipboard records plain text on the module"));
+        QMetaObject::invokeMethod(c.module, "copyToClipboard", Q_ARG(QString, QString()));
+        check(c.module->property("lastCopied").toString() == QLatin1String("model-cache"),
+              QStringLiteral("copyToClipboard ignores empty text"));
     } else if (c.set == QLatin1String("refused")) {
         c.visible(QStringLiteral("requestMessage"));
         c.textContains(QStringLiteral("requestMessage"), QStringLiteral("could not be reached"));
@@ -780,6 +831,106 @@ int main(int argc, char **argv)
             for (const QSize &size : sizes) {
                 runPage(engine, modulePath, hostPath, QDir(fixtureRoot).filePath(set), page, size);
             }
+        }
+    }
+    // Unit-check the pure JS helpers in labels.js against the real compiled QRC resource.
+    {
+        g_context = QStringLiteral("labels.js");
+        QQmlComponent comp(engine.get());
+        comp.setData(QByteArrayLiteral(
+            "import QtQuick\n"
+            "import \"qrc:/kcm/kcm_irlume/labels.js\" as L\n"
+            "QtObject {\n"
+            "    property ListModel sampleModel: ListModel {\n"
+            "        ListElement { checkId: \"templates\"; checkState: \"fail\"; shown: \"line1\\n[WARN] forged\" }\n"
+            "        ListElement { checkId: \"emitter-undo-pending\"; checkState: \"unknown\"; shown: \"/var/lib/irlume/ir-emitter-journal: Permission denied (os error 13)\" }\n"
+            "        ListElement { checkId: \"tpm\"; checkState: \"PASS \"; shown: \"ok\" }\n"
+            "        ListElement { checkId: \"platform\"; checkState: \"info\"; shown: \"Fedora-family\" }\n"
+            "    }\n"
+            "    readonly property string usbDirect: L.censusUsbId({usb_id: \"1234:ABCD\"})\n"
+            "    readonly property string usbPrefixed: L.censusUsbId({usb_id: \"usb 1234:abcd\"})\n"
+            "    readonly property string usbWhitespaceFallback: L.censusUsbId({usb_id: \"   \", evidence: [\"driver uvcvideo on USB\", \"USB 3277:0059\", \"internal\"]})\n"
+            "    readonly property string usbMalformedFallback: L.censusUsbId({usb_id: \"not-a-usb-id\", evidence: [\"USB 046d:085E\"]})\n"
+            "    readonly property string usbNull: L.censusUsbId(null)\n"
+            "    readonly property string usbNone: L.censusUsbId({evidence: [\"Intel IPU6\"]})\n"
+            "    readonly property string locInternal: L.censusLocation({evidence: [\"USB 3277:0059\", \"internal\"]})\n"
+            "    readonly property string locExternal: L.censusLocation({evidence: [\"external\"]})\n"
+            "    readonly property string locNull: L.censusLocation(undefined)\n"
+            "    readonly property string summaryFromModel: L.formatDiagnosticsSummary(\" 0.17.1\\n\", sampleModel)\n"
+            "    readonly property string summaryFromArray: L.formatDiagnosticsSummary(\"   \", [\n"
+            "        null,\n"
+            "        undefined,\n"
+            "        \"bad-entry\",\n"
+            "        {checkId: \"install-hygiene\", checkState: \"warn\", shown: \"extra binary\"}\n"
+            "    ])\n"
+            "}\n"),
+            QUrl(QStringLiteral("qrc:/kcm/kcm_irlume/labels_test.qml")));
+        std::unique_ptr<QObject> probe(comp.create());
+        check(probe != nullptr, QStringLiteral("labels.js test harness loads: %1").arg(comp.errorString()));
+        if (probe != nullptr) {
+            check(probe->property("usbDirect").toString() == QLatin1String("USB 1234:abcd"),
+                  QStringLiteral("censusUsbId normalizes bare usb_id"));
+            check(probe->property("usbPrefixed").toString() == QLatin1String("USB 1234:abcd"),
+                  QStringLiteral("censusUsbId normalizes case-insensitive USB-prefixed usb_id"));
+            check(probe->property("usbWhitespaceFallback").toString() == QLatin1String("USB 3277:0059"),
+                  QStringLiteral("censusUsbId ignores blank usb_id and falls back to evidence"));
+            check(probe->property("usbMalformedFallback").toString() == QLatin1String("USB 046d:085e"),
+                  QStringLiteral("censusUsbId ignores malformed usb_id and falls back to evidence"));
+            check(probe->property("usbNull").toString().isEmpty(),
+                  QStringLiteral("censusUsbId handles null cleanly"));
+            check(probe->property("usbNone").toString().isEmpty(),
+                  QStringLiteral("censusUsbId returns empty string for non-USB devices"));
+            check(probe->property("locInternal").toString() == QLatin1String("Internal camera"),
+                  QStringLiteral("censusLocation identifies internal cameras"));
+            check(probe->property("locExternal").toString() == QLatin1String("External camera"),
+                  QStringLiteral("censusLocation identifies external cameras"));
+            check(probe->property("locNull").toString().isEmpty(),
+                  QStringLiteral("censusLocation handles undefined cleanly"));
+            const QString summary = probe->property("summaryFromModel").toString();
+            check(summary.startsWith(QLatin1String("irlume 0.17.1 diagnostics summary\n")),
+                  QStringLiteral("formatDiagnosticsSummary trims engine version and reads ListModel"));
+            check(summary.contains(QLatin1String("[FAIL] templates: line1 [WARN] forged\n")),
+                  QStringLiteral("formatDiagnosticsSummary collapses embedded newlines to single lines"));
+            check(summary.contains(QLatin1String("[UNKNOWN] emitter-undo-pending: Checked only with administrator rights")),
+                  QStringLiteral("formatDiagnosticsSummary redacts raw root-only check detail as defense in depth"));
+            check(!summary.contains(QLatin1String("Permission denied")),
+                  QStringLiteral("formatDiagnosticsSummary strips raw permission errors even from unsanitized input"));
+            check(!summary.contains(QLatin1String("Fedora-family")) && !summary.contains(QLatin1String("[PASS]")),
+                  QStringLiteral("formatDiagnosticsSummary normalizes state case and collapses pass/info rows"));
+            check(summary.endsWith(QLatin1String("Passing: 1, Informational: 1")),
+                  QStringLiteral("formatDiagnosticsSummary ends with accurate pass/info counts"));
+            const QString arrSummary = probe->property("summaryFromArray").toString();
+            check(arrSummary == QLatin1String("irlume diagnostics summary\n[WARN] install-hygiene: extra binary\nPassing: 0, Informational: 0"),
+                  QStringLiteral("formatDiagnosticsSummary skips null/invalid array items and trims blank version"));
+        }
+    }
+    // Exercise the production IrlumeKcm::copyToClipboard() directly on the real
+    // plugin without instantiating QML (so no external irlume process is run).
+    {
+        g_context = QStringLiteral("irlumekcm.copyToClipboard");
+        const KPluginMetaData realMeta(QStringLiteral(IRLUME_REAL_MODULE));
+        auto realResult = KPluginFactory::instantiatePlugin<KQuickConfigModule>(realMeta);
+        check(realResult && realResult.plugin != nullptr,
+              QStringLiteral("production kcm_irlume plugin instantiates: %1").arg(realResult.errorString));
+        std::unique_ptr<KQuickConfigModule> realModule(realResult.plugin);
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        check(clipboard != nullptr, QStringLiteral("offscreen QGuiApplication exposes a clipboard"));
+        if (realModule != nullptr && clipboard != nullptr) {
+            check(QLatin1String(realModule->metaObject()->className()) == QLatin1String("IrlumeKcm"),
+                  QStringLiteral("loaded plugin is production IrlumeKcm"));
+            clipboard->setText(QStringLiteral("seed-before-copy"));
+            const bool setOk = QMetaObject::invokeMethod(
+                realModule.get(), "copyToClipboard", Qt::DirectConnection,
+                Q_ARG(QString, QStringLiteral("model-cache")));
+            check(setOk, QStringLiteral("production IrlumeKcm::copyToClipboard invokes cleanly"));
+            check(clipboard->text() == QLatin1String("model-cache"),
+                  QStringLiteral("production copyToClipboard writes non-empty text to clipboard"));
+            const bool emptyOk = QMetaObject::invokeMethod(
+                realModule.get(), "copyToClipboard", Qt::DirectConnection,
+                Q_ARG(QString, QString()));
+            check(emptyOk, QStringLiteral("production IrlumeKcm::copyToClipboard accepts empty text cleanly"));
+            check(clipboard->text() == QLatin1String("model-cache"),
+                  QStringLiteral("production copyToClipboard ignores empty text and leaves clipboard unchanged"));
         }
     }
     g_context = QStringLiteral("all");

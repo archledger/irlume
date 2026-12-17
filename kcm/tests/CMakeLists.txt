@@ -36,6 +36,7 @@ target_link_libraries(kcm_pagetest PRIVATE
     KF6::CoreAddons KF6::KCMUtilsQuick)
 target_compile_definitions(kcm_pagetest PRIVATE
     IRLUME_STANDIN_MODULE="$<TARGET_FILE:kcm_irlume_standin>"
+    IRLUME_REAL_MODULE="$<TARGET_FILE:kcm_irlume>"
     IRLUME_TEST_HOST="${CMAKE_CURRENT_SOURCE_DIR}/host.qml"
     IRLUME_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_dependencies(kcm_pagetest kcm_irlume_standin)
+add_dependencies(kcm_pagetest kcm_irlume_standin kcm_irlume)

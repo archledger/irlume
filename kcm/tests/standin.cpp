@@ -52,6 +52,11 @@ QStringList IrlumeFixtureKcm::launches() const
     return m_launches;
 }
 
+QString IrlumeFixtureKcm::lastCopied() const
+{
+    return m_lastCopied;
+}
+
 void IrlumeFixtureKcm::request(const QString &name)
 {
     if (!kKnown.contains(name)) {
@@ -98,6 +103,15 @@ void IrlumeFixtureKcm::launchTui(const QString &page, const QString &)
 {
     m_launches << page;
     Q_EMIT launchesChanged();
+}
+
+void IrlumeFixtureKcm::copyToClipboard(const QString &text)
+{
+    if (text.isEmpty()) {
+        return;
+    }
+    m_lastCopied = text;
+    Q_EMIT lastCopiedChanged();
 }
 
 void IrlumeFixtureKcm::failLaunch(const QString &origin, const QString &reason)

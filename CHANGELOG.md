@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add plain-language Diagnostics titles in `irlume-kcm` (`kcm/src/ui/labels.js`)
+  for all 12 newer `irlume doctor` checks (`secure-boot-certificates`,
+  `pcr7-binding`, `shim-validation`, `tpm-firmware`, `tpm-pcr-bank`,
+  `tpm-lockout`, `tpm-storage-keys`, `tpm-endorsement`, `debug-tracing`,
+  `ir-node-access`, `model-cache`, and `login-overrides`), along with
+  client-side camera USB/location and share-safe diagnostics summary helpers and
+  a `copyToClipboard` invokable on `IrlumeKcm`.
+
 - Add a zero-TOCTOU host-local prepacked ONNX model cache under
   `/var/cache/irlume` for the heavy manifest models (`glintr100.onnx` and
   `liveness_vit.onnx`) with trusted component-wise `openat` root verification,

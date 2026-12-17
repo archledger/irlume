@@ -13,8 +13,11 @@ All notable changes to irlume are documented here. This project adheres to
   protobuf `external_data` location validation, opportunistic Linux
   `fs-verity` integrity, `IRLUME_MODEL_CACHE=0` / `model_cache=0` kill switch,
   conditional `model-cache` reporting in `irlume doctor`, tmpfiles.d/AppArmor
-  provisioning, and cache cleanup on `irlume uninstall` and package removal
-  while leaving `irlumed.service` unchanged (ADR-0047).
+  provisioning, and cache cleanup on `irlume uninstall` and Debian, Ubuntu PPA,
+  Arch, and Fedora package removal (on NixOS, remove `/var/cache/irlume`
+  manually or via `irlume uninstall` after disabling the module, since its
+  tmpfiles rule creates the directory without an expiry age) while leaving
+  `irlumed.service` unchanged (ADR-0047).
 - Add bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) infrared luma
   decoding (`IrPixel::MjpgLuma`) behind the default-off `IRLUME_IR_MJPG=1`
   IR Phase A lab gate, attested passively from sysfs and fd-bound USB

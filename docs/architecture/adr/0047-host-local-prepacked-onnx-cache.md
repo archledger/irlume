@@ -204,7 +204,12 @@ Arch, Arch-git, and Fedora packaging.
   for `glintr100` + `651.4 MiB` for `liveness_vit`), bounded to one generation
   per heavy role by stale-key pruning, guarded by the `1,536 MiB` free-space
   floor, toggleable via `IRLUME_MODEL_CACHE=0` / `model_cache=0`, and removed
-  automatically on package uninstall/purge.
+  automatically on `irlume uninstall` and Debian, Ubuntu PPA, Arch, and Fedora
+  package removal/purge. On NixOS, `nix/module.nix` provisions
+  `/var/cache/irlume` via a `tmpfiles.d` `d` rule with no expiry age, so
+  disabling the NixOS module does not delete the cache automatically; remove
+  `/var/cache/irlume` manually (or run `irlume uninstall`) after disabling the
+  module if desired.
 - Live root remains the trust boundary (a live root attacker could modify
   `receipt.json` to set `fsverity: null`); opportunistic `fs-verity` adds
   defense-in-depth by making verified weight inodes kernel-immutable and

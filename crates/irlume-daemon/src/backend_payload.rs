@@ -290,6 +290,17 @@ mod tests {
     #[test]
     fn backend_default_factory_unchanged_without_optional_payload() {
         let _guard = crate::tests::env_lock();
+        struct CacheEnvReset(Option<std::ffi::OsString>);
+        impl Drop for CacheEnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("IRLUME_MODEL_CACHE", v),
+                    None => std::env::remove_var("IRLUME_MODEL_CACHE"),
+                }
+            }
+        }
+        let _cache_off = CacheEnvReset(std::env::var_os("IRLUME_MODEL_CACHE"));
+        std::env::set_var("IRLUME_MODEL_CACHE", "0");
         let model = |name| format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"));
         let config = EngineBuildConfig {
             det: model("face_detection_yunet_2023mar.onnx"),

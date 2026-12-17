@@ -22,9 +22,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Default system cache root provisioned by `tmpfiles.d` (`0700 root:root`).
 pub(crate) const DEFAULT_CACHE_ROOT: &str = "/var/cache/irlume";
+
+/// Maximum time a daemon waits for a contended `.build.lock` before falling
+/// back to in-memory model loading (well below `WatchdogSec=90s`).
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 const ONNX_SUBDIR: &str = "onnx";
 const BUILD_LOCK_NAME: &str = ".build.lock";
@@ -386,7 +392,7 @@ pub(crate) fn load_or_build_cached<T>(
 
     // Fast path: hold LOCK_SH across verification AND ORT's commit_from_file
     // so no concurrent rebuild or stale-key pruner can unlink `<cache_key>`.
-    let mut lock = FlockGuard::lock_shared(lock_file)?;
+    let lock = FlockGuard::lock_shared(lock_file, heartbeat)?;
     if let Ok(verified) = verify_cached_entry(
         &onnx_fd,
         &cache_key,
@@ -405,11 +411,11 @@ pub(crate) fn load_or_build_cached<T>(
                 });
             }
             Err(load_err) => {
-                // Quarantine the unbootable cache key under LOCK_EX so the next
-                // startup rebuilds cleanly instead of failing repeatedly on the
-                // same artifact.
+                // Best-effort nonblocking quarantine of the unbootable cache key
+                // under LOCK_EX so the next startup rebuilds cleanly without
+                // stalling this fallback path behind another builder.
                 let lock_file = lock.unlock_into_file();
-                if let Ok(_ex_lock) = FlockGuard::lock_exclusive(lock_file) {
+                if let Ok(_ex_lock) = FlockGuard::try_lock_exclusive(lock_file) {
                     let _ = remove_entry_at(&onnx_fd, &cache_key);
                     let _ = onnx_fd.sync_all();
                 }
@@ -419,8 +425,11 @@ pub(crate) fn load_or_build_cached<T>(
     }
 
     // Slow path: release LOCK_SH, acquire LOCK_EX, double-check, then derive.
+    // Keep LOCK_EX held across slow-path load_prepacked calls instead of
+    // downgrading to LOCK_SH (Linux flock(2) downgrade is not atomic and can
+    // expose a window for another builder to prune `<cache_key>`).
     let lock_file = lock.unlock_into_file();
-    lock = FlockGuard::lock_exclusive(lock_file)?;
+    let _lock = FlockGuard::lock_exclusive(lock_file, heartbeat)?;
 
     // Re-verify in case a concurrent startup populated `<cache_key>` while we
     // waited for LOCK_EX.
@@ -431,7 +440,6 @@ pub(crate) fn load_or_build_cached<T>(
         role,
         source_sha256,
     ) {
-        lock.downgrade_shared()?;
         let model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
         match load_prepacked(&model_path) {
             Ok(session) => {
@@ -443,18 +451,20 @@ pub(crate) fn load_or_build_cached<T>(
                 });
             }
             Err(load_err) => {
-                let lock_file = lock.unlock_into_file();
-                if let Ok(_ex_lock) = FlockGuard::lock_exclusive(lock_file) {
-                    let _ = remove_entry_at(&onnx_fd, &cache_key);
-                    let _ = onnx_fd.sync_all();
-                }
+                // Already holding LOCK_EX: quarantine the unbootable key directly.
+                let _ = remove_entry_at(&onnx_fd, &cache_key);
+                let _ = onnx_fd.sync_all();
                 return Err(CacheError::Load(load_err));
             }
         }
     }
 
-    // Remove any corrupt or partial `<cache_key>` directory under LOCK_EX.
+    // Remove any corrupt or partial `<cache_key>` directory and reclaim any
+    // abandoned `.tmp-*` staging directories under LOCK_EX BEFORE checking
+    // free space so a killed prior export cannot wedge future starts in
+    // InsufficientSpace.
     let _ = remove_entry_at(&onnx_fd, &cache_key);
+    prune_abandoned_staging_dirs(&onnx_fd);
 
     // Ensure enough free disk space before staging a new entry.
     let (avail_bytes, fs_block_size) = query_fs_stats(&onnx_fd)?;
@@ -535,17 +545,18 @@ pub(crate) fn load_or_build_cached<T>(
     staging_fd.sync_all()?;
     drop(staging_fd);
 
+    // Load the staged artifact while still under LOCK_EX and BEFORE publishing
+    // or pruning any previous same-role key: if ORT rejects the export,
+    // `staging_guard` cleans `.tmp-*` and the previous key stays intact.
+    // On POSIX/Linux, ORT's mmap holds the open inode of `model.onnx.data`, so
+    // the subsequent same-filesystem `rename_at` preserves the live mapping.
+    let session = load_prepacked(&staging_model_path).map_err(CacheError::Load)?;
+
     rename_at(&onnx_fd, &staging_name, &cache_key)?;
     staging_guard.defuse();
     onnx_fd.sync_all()?;
 
     prune_stale_entries(&onnx_fd, role, &cache_key, config.expected_uid);
-
-    // Hold shared lock across ORT's commit_from_file so the newly published
-    // directory stays pinned while mapped.
-    lock.downgrade_shared()?;
-    let final_model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
-    let session = load_prepacked(&final_model_path).map_err(CacheError::Load)?;
 
     Ok(CacheLoadOutcome {
         session,
@@ -888,21 +899,45 @@ struct FlockGuard {
 }
 
 impl FlockGuard {
-    fn lock_shared(file: File) -> io::Result<Self> {
-        flock_retry(file.as_raw_fd(), libc::LOCK_SH)?;
+    fn lock_shared(file: File, heartbeat: &dyn Fn()) -> io::Result<Self> {
+        Self::lock_with_timeout(file, libc::LOCK_SH, LOCK_ACQUIRE_TIMEOUT, heartbeat)
+    }
+
+    fn lock_exclusive(file: File, heartbeat: &dyn Fn()) -> io::Result<Self> {
+        Self::lock_with_timeout(file, libc::LOCK_EX, LOCK_ACQUIRE_TIMEOUT, heartbeat)
+    }
+
+    fn try_lock_exclusive(file: File) -> io::Result<Self> {
+        flock_retry(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)?;
         Ok(Self { file: Some(file) })
     }
 
-    fn lock_exclusive(file: File) -> io::Result<Self> {
-        flock_retry(file.as_raw_fd(), libc::LOCK_EX)?;
-        Ok(Self { file: Some(file) })
-    }
-
-    fn downgrade_shared(&self) -> io::Result<()> {
-        if let Some(file) = &self.file {
-            flock_retry(file.as_raw_fd(), libc::LOCK_SH)?;
+    fn lock_with_timeout(
+        file: File,
+        op: libc::c_int,
+        timeout: Duration,
+        heartbeat: &dyn Fn(),
+    ) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        let fd = file.as_raw_fd();
+        loop {
+            match flock_retry(fd, op | libc::LOCK_NB) {
+                Ok(()) => return Ok(Self { file: Some(file) }),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    heartbeat();
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for ONNX model cache lock",
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(LOCK_RETRY_INTERVAL));
+                }
+                Err(err) => return Err(err),
+            }
         }
-        Ok(())
     }
 
     fn unlock_into_file(mut self) -> File {
@@ -1330,6 +1365,23 @@ fn rename_at(dir_fd: &File, old_name: &str, new_name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Reclaim abandoned `.tmp-*` staging directories left behind by a previously
+/// killed export. Caller must hold `LOCK_EX` on `.build.lock`.
+fn prune_abandoned_staging_dirs(onnx_fd: &File) {
+    let Ok(names) = list_dir_names(onnx_fd) else {
+        return;
+    };
+    let mut removed = false;
+    for name in names {
+        if name.starts_with(".tmp-") && remove_entry_at(onnx_fd, &name).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = onnx_fd.sync_all();
+    }
+}
+
 /// Prune leftover `.tmp-*` staging directories and obsolete `<cache_key>`
 /// sibling entries for the same `role` while preserving `active_key` and
 /// entries belonging to other roles. Caller must hold `LOCK_EX`.
@@ -1579,13 +1631,15 @@ fn scan_model_proto(
                 state.graph_seen = true;
                 scan_graph_proto(msg, expected_location, state, depth + 1)?;
             }
+            // ONNX ModelProto.training_info = 20 (repeated TrainingInfoProto).
             (20, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
-                scan_function_proto(msg, expected_location, state, depth + 1)?;
-            }
-            (21, 2) => {
-                let msg = read_len_delimited(&mut buf)?;
                 scan_training_info_proto(msg, expected_location, state, depth + 1)?;
+            }
+            // ONNX ModelProto.functions = 25 (repeated FunctionProto).
+            (25, 2) => {
+                let msg = read_len_delimited(&mut buf)?;
+                scan_function_proto(msg, expected_location, state, depth + 1)?;
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -1623,9 +1677,15 @@ fn scan_function_proto(
     while !buf.is_empty() {
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
-            (5, 2) => {
+            // ONNX FunctionProto.node = 7 (repeated NodeProto).
+            (7, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
                 scan_node_proto(msg, expected_location, state, depth + 1)?;
+            }
+            // ONNX FunctionProto.attribute_proto = 11 (repeated AttributeProto).
+            (11, 2) => {
+                let msg = read_len_delimited(&mut buf)?;
+                scan_attribute_proto(msg, expected_location, state, depth + 1)?;
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -2184,7 +2244,7 @@ mod tests {
             Err(CacheError::InvalidArtifact(_))
         ));
 
-        // Path traversal hidden inside ModelProto.training_info (field 21 ->
+        // Path traversal hidden inside ModelProto.training_info (field 20 ->
         // initialization field 1 / algorithm field 2) must also be rejected.
         for training_field in [1u32, 2u32] {
             let mut hidden_tensor = Vec::new();
@@ -2195,7 +2255,7 @@ mod tests {
             let mut training_info = Vec::new();
             pb_bytes_field(training_field, &hidden_graph, &mut training_info);
             let mut model_with_training = valid.clone();
-            pb_bytes_field(21, &training_info, &mut model_with_training);
+            pb_bytes_field(20, &training_info, &mut model_with_training);
             assert!(
                 matches!(
                     validate_prepacked_onnx_proto(&model_with_training, DATA_FILENAME),
@@ -2204,6 +2264,52 @@ mod tests {
                 "must reject traversal inside training_info field {training_field}"
             );
         }
+
+        // Valid FunctionProto with output string (field 5) must NOT be misparsed
+        // as a NodeProto, while traversal inside ModelProto.functions (field 25 ->
+        // FunctionProto.node field 7 or FunctionProto.attribute_proto field 11)
+        // must be rejected.
+        let mut clean_fn = Vec::new();
+        pb_bytes_field(1, b"custom_fn", &mut clean_fn);
+        pb_bytes_field(5, b"y_out", &mut clean_fn);
+        let mut model_with_clean_fn = valid.clone();
+        pb_bytes_field(25, &clean_fn, &mut model_with_clean_fn);
+        validate_prepacked_onnx_proto(&model_with_clean_fn, DATA_FILENAME)
+            .expect("valid FunctionProto with output string field 5 must be accepted");
+
+        let mut bad_tensor = Vec::new();
+        pb_bytes_field(13, &pb_kv("location", "../fn_escape.data"), &mut bad_tensor);
+        pb_varint_field(14, 1, &mut bad_tensor);
+        let mut bad_attr = Vec::new();
+        pb_bytes_field(5, &bad_tensor, &mut bad_attr);
+
+        // FunctionProto.node (field 7) -> NodeProto.attribute (field 5) -> AttributeProto.t (field 5).
+        let mut bad_node = Vec::new();
+        pb_bytes_field(5, &bad_attr, &mut bad_node);
+        let mut fn_with_bad_node = clean_fn.clone();
+        pb_bytes_field(7, &bad_node, &mut fn_with_bad_node);
+        let mut model_with_bad_fn_node = valid.clone();
+        pb_bytes_field(25, &fn_with_bad_node, &mut model_with_bad_fn_node);
+        assert!(
+            matches!(
+                validate_prepacked_onnx_proto(&model_with_bad_fn_node, DATA_FILENAME),
+                Err(CacheError::InvalidArtifact(_))
+            ),
+            "must reject traversal inside FunctionProto.node (field 7)"
+        );
+
+        // FunctionProto.attribute_proto (field 11) -> AttributeProto.t (field 5).
+        let mut fn_with_bad_attr = clean_fn.clone();
+        pb_bytes_field(11, &bad_attr, &mut fn_with_bad_attr);
+        let mut model_with_bad_fn_attr = valid.clone();
+        pb_bytes_field(25, &fn_with_bad_attr, &mut model_with_bad_fn_attr);
+        assert!(
+            matches!(
+                validate_prepacked_onnx_proto(&model_with_bad_fn_attr, DATA_FILENAME),
+                Err(CacheError::InvalidArtifact(_))
+            ),
+            "must reject traversal inside FunctionProto.attribute_proto (field 11)"
+        );
     }
 
     #[test]
@@ -2469,6 +2575,145 @@ mod tests {
         assert_eq!(cold_emb.embed(&chip).unwrap().map(f32::to_bits), ref_bits);
         assert_eq!(warm_emb.embed(&chip).unwrap().map(f32::to_bits), ref_bits);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn abandoned_staging_dirs_are_reclaimed_before_free_space_check() {
+        let (base, mut cfg) = make_trusted_tree("reclaim-staging");
+        let onnx_dir = cfg.cache_root.join(ONNX_SUBDIR);
+        fs::create_dir_all(&onnx_dir).unwrap();
+        fs::set_permissions(&onnx_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let abandoned = onnx_dir.join(".tmp-recognizer-99999-0");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("model.onnx.data"), b"abandoned-bytes").unwrap();
+
+        cfg.min_free_bytes = u64::MAX;
+        let err = load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            "a".repeat(64).as_str(),
+            "1.29.0",
+            "b1",
+            &|| {},
+            || panic!("must fail before reading source"),
+            |_, _, _| panic!("must fail before exporting"),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CacheError::InsufficientSpace { .. }));
+        assert!(
+            !abandoned.exists(),
+            "abandoned .tmp-* staging dir must be reclaimed before rejecting InsufficientSpace"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cold_load_failure_leaves_previous_key_intact_and_cleans_staging() {
+        let (base, cfg) = make_trusted_tree("cold-load-fail");
+        let proto = synthetic_model_proto(
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "Gemm+77|0;16;0"),
+            ],
+            Some(1),
+        );
+        let src = b"cold-load-fail-source";
+        let sha = hex_lower(&Sha256::digest(src));
+        let cpu = cpu_isa_fingerprint();
+        let prev_key = compute_cache_key(HeavyRole::Recognizer, &sha, "1.28.0", "b1", &cpu);
+        let next_key = compute_cache_key(HeavyRole::Recognizer, &sha, "1.29.0", "b1", &cpu);
+
+        load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.28.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights-v1").unwrap();
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("initial key build succeeds");
+        let onnx_dir = cfg.cache_root.join(ONNX_SUBDIR);
+        assert!(onnx_dir.join(&prev_key).is_dir());
+
+        let err = load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                Ok(())
+            },
+            |_| -> irlume_common::Result<()> {
+                Err(irlume_common::Error::Io(
+                    "simulated cold load reject".into(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CacheError::Load(_)));
+        assert!(
+            onnx_dir.join(&prev_key).is_dir(),
+            "previous published same-role key must remain intact when new staged load fails"
+        );
+        assert!(
+            !onnx_dir.join(&next_key).exists(),
+            "unbootable staged export must never be published"
+        );
+        let remaining_tmp: Vec<_> = fs::read_dir(&onnx_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(
+            remaining_tmp.is_empty(),
+            "staging dir must be cleaned up when staged load fails"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn contended_cache_lock_times_out_with_heartbeats_for_clean_fallback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (base, cfg) = make_trusted_tree("lock-timeout");
+        let root_fd = open_cache_root(&cfg).unwrap();
+        let onnx_fd = ensure_private_subdir(&root_fd, ONNX_SUBDIR, cfg.expected_uid, true).unwrap();
+        let holder_file = open_build_lock(&onnx_fd, cfg.expected_uid).unwrap();
+        let _holder = FlockGuard::lock_exclusive(holder_file, &|| {}).unwrap();
+
+        let waiter_file = open_build_lock(&onnx_fd, cfg.expected_uid).unwrap();
+        let beats = AtomicUsize::new(0);
+        let beat = || {
+            beats.fetch_add(1, Ordering::Relaxed);
+        };
+        let err = match FlockGuard::lock_with_timeout(
+            waiter_file,
+            libc::LOCK_SH,
+            Duration::from_millis(120),
+            &beat,
+        ) {
+            Ok(_) => panic!("contended lock must time out instead of blocking indefinitely"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            beats.load(Ordering::Relaxed) >= 1,
+            "lock retry loop must heartbeat watchdog while contended"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

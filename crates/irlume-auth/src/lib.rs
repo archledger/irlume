@@ -22053,6 +22053,8 @@ mod engine_tests {
 
     #[test]
     fn load_with_embedder_and_with_vit_pad_session_preserve_space_and_pad() {
+        let _g = env_guard();
+        ort_init();
         let det_path = model_path("face_detection_yunet_2023mar.onnx");
         let rec_path = model_path("glintr100.onnx");
         let vit_path = model_path("liveness_vit.onnx");

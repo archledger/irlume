@@ -142,13 +142,188 @@ fn query_on_channel(channel: &Channel, deadline: Instant) -> Result<bool, &'stat
     }
 }
 
-fn query_system_bus_at(address: &str, deadline: Instant) -> Result<bool, &'static str> {
+fn query_system_bus_blocking(address: &str, deadline: Instant) -> Result<bool, &'static str> {
+    if Instant::now() >= deadline {
+        return Err("lid query timed out");
+    }
     // Never honor DBUS_SYSTEM_BUS_ADDRESS or a client-selected bus.
     let channel = Channel::open_private(address).map_err(|_| "open system bus failed")?;
+    if Instant::now() >= deadline {
+        return Err("lid query timed out");
+    }
     let hello = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "Hello")
         .map_err(|_| "build Hello message failed")?;
     let _ = bus_call(&channel, hello, deadline)?;
     query_on_channel(&channel, deadline)
+}
+
+struct ProbeJob {
+    address: String,
+    deadline: Instant,
+    reply: std::sync::mpsc::SyncSender<Result<bool, &'static str>>,
+}
+
+struct ProbeState {
+    busy: bool,
+    pending: Option<ProbeJob>,
+    shutdown: bool,
+}
+
+struct BusyReset<'a>(&'a (std::sync::Mutex<ProbeState>, std::sync::Condvar));
+
+impl Drop for BusyReset<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.busy = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Single fixed worker thread isolating libdbus's blocking `connect(2)` inside
+/// `Channel::open_private` from the daemon's serialized engine worker.
+///
+/// At most one probe thread runs for the process: if the system bus stalls past
+/// the caller's deadline, callers return `Err` at `deadline` without spawning
+/// extra threads, and subsequent queries recover automatically once the bus
+/// unblocks.
+struct ProbeWorker {
+    shared: std::sync::Arc<(std::sync::Mutex<ProbeState>, std::sync::Condvar)>,
+    #[cfg(test)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbeWorker {
+    fn spawn() -> Result<Self, &'static str> {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(ProbeState {
+                busy: false,
+                pending: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("irlume-lid-probe".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*worker_shared;
+                    let Ok(mut state) = lock.lock() else {
+                        return;
+                    };
+                    while state.pending.is_none() && !state.shutdown {
+                        let Ok(guard) = cvar.wait(state) else {
+                            return;
+                        };
+                        state = guard;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    state.pending.take()
+                };
+                if let Some(job) = job {
+                    let _reset = BusyReset(&worker_shared);
+                    let result = query_system_bus_blocking(&job.address, job.deadline);
+                    let _ = job.reply.try_send(result);
+                }
+            })
+            .map_err(|_| "spawn lid probe worker failed")?;
+        #[cfg(not(test))]
+        let _ = handle;
+        Ok(Self {
+            shared,
+            #[cfg(test)]
+            handle: Some(handle),
+        })
+    }
+
+    fn query_shared(
+        shared: &(std::sync::Mutex<ProbeState>, std::sync::Condvar),
+        address: &str,
+        deadline: Instant,
+    ) -> Result<bool, &'static str> {
+        let (lock, cvar) = shared;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut state = lock.lock().map_err(|_| "lid probe worker poisoned")?;
+            while state.busy {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or("lid query timed out")?;
+                if remaining.is_zero() {
+                    return Err("lid query timed out");
+                }
+                let (guard, timeout) = cvar
+                    .wait_timeout(state, remaining)
+                    .map_err(|_| "lid probe worker poisoned")?;
+                state = guard;
+                if timeout.timed_out() && state.busy {
+                    return Err("lid query timed out");
+                }
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("lid query timed out")?;
+            if remaining.is_zero() {
+                return Err("lid query timed out");
+            }
+            state.busy = true;
+            state.pending = Some(ProbeJob {
+                address: address.to_owned(),
+                deadline,
+                reply: reply_tx,
+            });
+            cvar.notify_one();
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        match reply_rx.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("lid query timed out"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("lid probe worker stopped"),
+        }
+    }
+
+    #[cfg(test)]
+    fn query(&self, address: &str, deadline: Instant) -> Result<bool, &'static str> {
+        Self::query_shared(&self.shared, address, deadline)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProbeWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn shared_probe_worker(
+) -> Result<std::sync::Arc<(std::sync::Mutex<ProbeState>, std::sync::Condvar)>, &'static str> {
+    static WORKER: std::sync::Mutex<Option<ProbeWorker>> = std::sync::Mutex::new(None);
+    let mut guard = WORKER.lock().map_err(|_| "lid probe worker poisoned")?;
+    if let Some(worker) = guard.as_ref() {
+        return Ok(std::sync::Arc::clone(&worker.shared));
+    }
+    let worker = ProbeWorker::spawn()?;
+    let shared = std::sync::Arc::clone(&worker.shared);
+    *guard = Some(worker);
+    Ok(shared)
+}
+
+fn query_system_bus_at(address: &str, deadline: Instant) -> Result<bool, &'static str> {
+    let shared = shared_probe_worker()?;
+    ProbeWorker::query_shared(&shared, address, deadline)
 }
 
 /// Observe the current laptop lid posture from systemd-logind over the fixed
@@ -653,5 +828,177 @@ mod tests {
         let result = query_system_bus_at(&address, Instant::now() + Duration::from_secs(1));
         worker.join().unwrap();
         assert_eq!(result, Ok(true));
+    }
+
+    /// Create an `AF_UNIX` listening socket whose listen backlog is saturated
+    /// and never `accept()`ed, so any subsequent blocking `connect()` (such as
+    /// `libdbus`'s `Channel::open_private`) stalls in kernel `connect(2)` until
+    /// this guard is dropped.
+    struct StalledUnixSocket {
+        path: std::path::PathBuf,
+        _listener: std::os::unix::net::UnixListener,
+        _backlog_fillers: Vec<std::os::fd::OwnedFd>,
+    }
+
+    impl StalledUnixSocket {
+        fn new() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::net::UnixListener;
+
+            let path = std::env::temp_dir().join(format!(
+                "irlume-lid-stall-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind stalled unix socket");
+            // SAFETY: `listener` owns a valid bound AF_UNIX stream socket fd;
+            // lowering its listen backlog to 1 is a standard POSIX listen(2).
+            let rc = unsafe { libc::listen(listener.as_raw_fd(), 1) };
+            assert_eq!(rc, 0, "listen(fd, 1) failed");
+
+            let path_bytes = path.as_os_str().as_bytes();
+            let mut sun: libc::sockaddr_un =
+                // SAFETY: `sockaddr_un` is a C POD struct where all-zero is valid.
+                unsafe { std::mem::zeroed() };
+            sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            assert!(
+                path_bytes.len() < sun.sun_path.len(),
+                "socket path too long for sockaddr_un"
+            );
+            for (dst, &byte) in sun.sun_path.iter_mut().zip(path_bytes.iter()) {
+                *dst = byte as libc::c_char;
+            }
+            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+                + path_bytes.len()
+                + 1) as libc::socklen_t;
+
+            let mut fillers = Vec::new();
+            let mut saturated = false;
+            for _ in 0..64 {
+                // SAFETY: creates a fresh non-blocking AF_UNIX client socket.
+                let fd = unsafe {
+                    libc::socket(
+                        libc::AF_UNIX,
+                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        0,
+                    )
+                };
+                assert!(fd >= 0, "socket() failed");
+                // SAFETY: `fd` is a newly created valid fd owned exclusively here.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: `owned` is a valid socket fd and `sun` is initialized
+                // for `addr_len` bytes.
+                let rc = unsafe {
+                    libc::connect(
+                        owned.as_raw_fd(),
+                        (&raw const sun).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                };
+                if rc == 0 {
+                    fillers.push(owned);
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EAGAIN)
+                        || err.raw_os_error() == Some(libc::EINPROGRESS)
+                    {
+                        saturated = true;
+                        break;
+                    }
+                    panic!("unexpected connect() error while saturating backlog: {err}");
+                }
+            }
+            assert!(saturated, "failed to saturate AF_UNIX listen backlog");
+            Self {
+                path,
+                _listener: listener,
+                _backlog_fillers: fillers,
+            }
+        }
+
+        fn dbus_address(&self) -> String {
+            format!("unix:path={}", self.path.display())
+        }
+    }
+
+    impl Drop for StalledUnixSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn stalled_system_bus_connect_is_bounded_by_deadline_and_recovers() {
+        let worker = ProbeWorker::spawn().expect("spawn isolated lid probe worker");
+        let stalled = StalledUnixSocket::new();
+        let stalled_addr = stalled.dbus_address();
+
+        // First query stalls in libdbus connect(2) on the saturated backlog and
+        // must fail open at its deadline.
+        let started = Instant::now();
+        let first = worker.query(&stalled_addr, started + Duration::from_millis(80));
+        let first_elapsed = started.elapsed();
+        assert!(first.is_err(), "stalled connect must fail open");
+        assert!(
+            first_elapsed < Duration::from_millis(300),
+            "stalled connect must stay bounded by the deadline (elapsed {first_elapsed:?})"
+        );
+
+        // Second query while the worker is still wedged must also fail open
+        // within its own deadline without spawning another thread.
+        let started_second = Instant::now();
+        let second = worker.query(&stalled_addr, started_second + Duration::from_millis(50));
+        let second_elapsed = started_second.elapsed();
+        assert!(second.is_err(), "busy stalled worker must fail open");
+        assert!(
+            second_elapsed < Duration::from_millis(250),
+            "busy stalled worker must stay bounded by deadline (elapsed {second_elapsed:?})"
+        );
+
+        // Releasing the saturated socket unblocks the stalled connect(2), and
+        // the same worker recovers automatically for subsequent live queries.
+        drop(stalled);
+
+        let (_bus, live_addr) = bus();
+        let server = dbus::blocking::Connection::new_address(&live_addr).unwrap();
+        server
+            .request_name(LOGIND_SERVICE, false, true, false)
+            .unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                server
+                    .channel()
+                    .read_write(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let Some(msg) = server.channel().pop_message() else {
+                    continue;
+                };
+                if msg.member().as_deref() != Some(PROPERTIES_GET_MEMBER) {
+                    continue;
+                }
+                let reply = msg.method_return().append1(Variant(true));
+                server.channel().send(reply).unwrap();
+                server
+                    .channel()
+                    .read_write(Some(Duration::from_millis(10)))
+                    .unwrap();
+                return;
+            }
+            panic!("recovery server never received Properties.Get");
+        });
+
+        let recovered = worker.query(&live_addr, Instant::now() + Duration::from_secs(2));
+        server_thread.join().unwrap();
+        assert_eq!(
+            recovered,
+            Ok(true),
+            "probe worker must recover after stalled connect clears"
+        );
     }
 }

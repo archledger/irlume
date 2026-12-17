@@ -189,9 +189,11 @@ mod tests {
 
         let key = Key::new("/dev/video-suspend-test", StreamRole::Rgb);
         rate_amortization::test_support::force_completion(key.clone(), Some(Instant::now()));
-        crate::ir_emitter::seed_override_memo_for_test();
+        crate::ir_emitter::seed_override_memo_for_test(true);
+        crate::ir_emitter::seed_override_memo_for_test(false);
         assert!(rate_amortization::amortizable(&key));
-        assert!(crate::ir_emitter::override_memo_len_for_test() > 0);
+        assert!(crate::ir_emitter::override_memo_contains_for_test(true));
+        assert!(crate::ir_emitter::override_memo_contains_for_test(false));
 
         // Initial baseline sample does not clear caches.
         assert_eq!(
@@ -199,7 +201,8 @@ mod tests {
             None
         );
         assert!(rate_amortization::amortizable(&key));
-        assert!(crate::ir_emitter::override_memo_len_for_test() > 0);
+        assert!(crate::ir_emitter::override_memo_contains_for_test(true));
+        assert!(crate::ir_emitter::override_memo_contains_for_test(false));
 
         // Jitter below threshold does not clear caches.
         assert_eq!(
@@ -207,15 +210,25 @@ mod tests {
             None
         );
         assert!(rate_amortization::amortizable(&key));
-        assert!(crate::ir_emitter::override_memo_len_for_test() > 0);
+        assert!(crate::ir_emitter::override_memo_contains_for_test(true));
+        assert!(crate::ir_emitter::override_memo_contains_for_test(false));
 
-        // A 60 s sleep jump clears both process-local caches.
+        // A 60 s sleep jump clears rate amortization and successful override
+        // memos, while preserving failed/refused write-limiter decisions.
         assert_eq!(
             check_suspend_with(|| Some((Duration::from_secs(115), Duration::from_secs(51)))),
             Some(Duration::from_secs(60))
         );
         assert!(!rate_amortization::amortizable(&key));
-        assert_eq!(crate::ir_emitter::override_memo_len_for_test(), 0);
+        assert!(
+            !crate::ir_emitter::override_memo_contains_for_test(true),
+            "successful override memo must clear across suspend"
+        );
+        assert!(
+            crate::ir_emitter::override_memo_contains_for_test(false),
+            "failed/refused override memo must be preserved across suspend"
+        );
+        crate::ir_emitter::remove_suspend_test_override_keys_for_test();
 
         // Immediate follow-up sample is a no-op.
         assert_eq!(

@@ -4920,14 +4920,29 @@ impl Engine {
     /// `"removable"` or `"unknown"`, so desktops and untagged USB bridges never
     /// suffer false closed-lid refusals.
     pub(crate) fn standing_camera_is_built_in(&self) -> bool {
+        self.pair_nodes_are_built_in(
+            &self.rgb_dev,
+            self.ir_available.then_some(self.ir_dev.as_str()),
+        )
+    }
+
+    /// Whether the specified camera endpoints all report `removable=fixed`.
+    ///
+    /// Used both for standing engine endpoints and for resolved
+    /// `configured_ir_target()` endpoints so external `IRLUME_RGB_DEVICE` /
+    /// `IRLUME_IR_DEVICE` overrides are classified by their own endpoints
+    /// rather than stale built-in standing engine state.
+    pub(crate) fn pair_nodes_are_built_in(&self, rgb_dev: &str, ir_dev: Option<&str>) -> bool {
         #[cfg(test)]
         if let Some(override_val) = self.standing_built_in_override {
-            return override_val;
+            let standing_ir = self.ir_available.then_some(self.ir_dev.as_str());
+            if rgb_dev == self.rgb_dev && ir_dev == standing_ir {
+                return override_val;
+            }
         }
         standing_nodes_are_built_in(
-            irlume_camera::node_removable_class(&self.rgb_dev),
-            self.ir_available
-                .then(|| irlume_camera::node_removable_class(&self.ir_dev)),
+            irlume_camera::node_removable_class(rgb_dev),
+            ir_dev.map(irlume_camera::node_removable_class),
         )
     }
 

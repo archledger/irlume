@@ -2515,11 +2515,6 @@ impl Engine {
         if routes_ir_only_accounts(selection) {
             return self.ir_only_routed_preflight(user, selection);
         }
-        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
-            && self.standing_camera_is_built_in()
-        {
-            return IrOnlyPreflight::unscoped(Ready::BindingMismatch);
-        }
         let window = AuthenticationWindow::new(GRACE_WINDOW_MS);
         let target = match irlume_camera::configured_ir_target() {
             Ok(target) => target,
@@ -2527,6 +2522,11 @@ impl Engine {
                 return IrOnlyPreflight::target(Ready::TargetUnavailable, target_issue(&error))
             }
         };
+        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+            && self.pair_nodes_are_built_in(target.rgb_endpoint(), Some(target.endpoint()))
+        {
+            return IrOnlyPreflight::unscoped(Ready::BindingMismatch);
+        }
         if !selected_ir_available(target.endpoint()) {
             return IrOnlyPreflight::target(Ready::TargetUnavailable, Issue::Unavailable);
         }
@@ -2593,11 +2593,6 @@ impl Engine {
         {
             return self.authenticate_ir_routed(user, window, diagnostics, admission);
         }
-        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
-            && self.standing_camera_is_built_in()
-        {
-            return Ok(crate::account_selection::closed_lid_refusal());
-        }
         let target = match irlume_camera::configured_ir_target() {
             Ok(target) => target,
             // No camera was opened: a missing or unsupported configuration
@@ -2615,6 +2610,11 @@ impl Engine {
                 return Ok(refusal);
             }
         };
+        if self.lid_state == irlume_core::multi_camera::selection::LidState::Closed
+            && self.pair_nodes_are_built_in(target.rgb_endpoint(), Some(target.endpoint()))
+        {
+            return Ok(crate::account_selection::closed_lid_refusal());
+        }
         if let Some(refusal) = self.ir_model_readiness(&target) {
             return Ok(readiness_refusal(refusal));
         }

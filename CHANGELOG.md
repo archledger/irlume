@@ -14,9 +14,10 @@ All notable changes to irlume are documented here. This project adheres to
   before opening any device (`SkipReason::LidClosed`) to select enrolled
   external pairs or fail closed to password, and lazily detects
   `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend gaps on explicit camera requests
-  to clear stale ADR-0021 rate completions, IR emitter override memos, and
-  process-local runtime capture-schedule degradations without background wake
-  listeners (#603).
+  to clear stale ADR-0021 rate completions, successful IR emitter override
+  memos (while preserving failed write-limiter refusals), and process-local
+  runtime capture-schedule degradations without background wake listeners
+  (#603).
 - Add shared face bounding-box sharpness, contrast, and inter-ocular quality
   metrics in `irlume-vision::quality` (deduplicating `irlume-cli` calibration
   tooling), log RGB face sharpness and contrast as debug telemetry on

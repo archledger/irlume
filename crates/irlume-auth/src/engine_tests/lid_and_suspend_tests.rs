@@ -509,6 +509,49 @@ fn closed_lid_refuses_legacy_pinned_identify_and_ir_only_before_opening_camera()
         assert_eq!(outcome.reason, CLOSED_LID_REFUSAL);
     }
     assert!(recorder_ir.calls().is_empty());
+
+    // 6. Explicit external IRLUME_RGB_DEVICE/IRLUME_IR_DEVICE overrides bypass
+    //    account routing and must NOT be refused as BindingMismatch/closed-lid
+    //    merely because the engine's standing pair was previously built-in.
+    {
+        struct ClearEnvOnDrop;
+        impl Drop for ClearEnvOnDrop {
+            fn drop(&mut self) {
+                std::env::remove_var("IRLUME_RGB_DEVICE");
+                std::env::remove_var("IRLUME_IR_DEVICE");
+            }
+        }
+        std::env::set_var("IRLUME_RGB_DEVICE", EXTERNAL_RGB);
+        std::env::set_var("IRLUME_IR_DEVICE", EXTERNAL_IR);
+        let _clear_env = ClearEnvOnDrop;
+        let restore = StandingRestore::new(&mut shared.engine);
+        restore.engine.set_devices(BUILT_IN_RGB, BUILT_IN_IR);
+        restore.engine.standing_built_in_override = Some(true);
+        let mut scoped = restore.engine.with_lid_state(LidState::Closed);
+
+        let preflight = scoped.ir_only_preflight_details(user);
+        assert_ne!(
+            preflight.readiness,
+            irlume_common::IrOnlyReadiness::BindingMismatch,
+            "external IR override must not be refused using built-in standing engine state"
+        );
+
+        let mut req = scoped.prepare_authentication_camera_request().unwrap();
+        let outcome = req
+            .authenticate_for_in_window_with_policy(
+                user,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::IrOnlyExperimental,
+                &(),
+            )
+            .unwrap();
+        assert_ne!(
+            outcome.reason, CLOSED_LID_REFUSAL,
+            "external IR override must not trigger closed-lid refusal for built-in standing engine"
+        );
+    }
 }
 
 #[test]
@@ -549,7 +592,8 @@ fn clear_runtime_capture_health_and_suspend_hook_bump_changes_and_skip_jout() {
     assert!(with_runtime_capture_health(|h| h.degradation("suspend-ctx-c")).is_some());
 
     // Suspend hook with Some(slept) clears tripped state, bumps counter, and
-    // emits zero journal_out lines (dlog! only, never jout_info!).
+    // logs via dlog! only (0 journal_out lines when debug logging is off, 1
+    // debug line when IRLUME_LOG=debug is enabled; never jout_info!).
     let jout_before = irlume_common::journal_out::emitted_lines();
     let changes_before = runtime_capture_health_changes();
     assert_eq!(
@@ -558,9 +602,10 @@ fn clear_runtime_capture_health_and_suspend_hook_bump_changes_and_skip_jout() {
     );
     assert_eq!(runtime_capture_health_changes(), changes_before + 1);
     assert!(with_runtime_capture_health(|h| h.degradation("suspend-ctx-c")).is_none());
+    let expected_lines = u64::from(irlume_common::dbglog::on());
     assert_eq!(
-        irlume_common::journal_out::emitted_lines(),
-        jout_before,
+        irlume_common::journal_out::emitted_lines() - jout_before,
+        expected_lines,
         "handle_suspend_resume_if_needed must log via dlog! only, never jout_info!"
     );
 }

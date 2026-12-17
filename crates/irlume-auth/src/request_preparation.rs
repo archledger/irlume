@@ -932,6 +932,7 @@ impl Engine {
         expected: &irlume_common::split_wire::SplitMutationGuard,
         authorization: &irlume_common::split_publish::Published,
     ) -> irlume_common::Result<CameraRequestScope<'_>> {
+        let _ = crate::handle_suspend_resume_if_needed();
         expected
             .validate()
             .map_err(|reason| Error::Policy(reason.into()))?;
@@ -1147,6 +1148,7 @@ impl Engine {
         &mut self,
         choice: &irlume_common::live_camera::EnrollmentCameraChoice,
     ) -> irlume_common::Result<CameraRequestScope<'_>> {
+        let _ = crate::handle_suspend_resume_if_needed();
         choice
             .validate()
             .map_err(|reason| Error::Policy(reason.into()))?;

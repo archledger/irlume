@@ -3257,7 +3257,7 @@ pub fn clear_runtime_capture_health() -> usize {
         health.clear()
     };
     if cleared > 0 {
-        RUNTIME_CAPTURE_HEALTH_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        RUNTIME_CAPTURE_HEALTH_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     cleared
 }
@@ -3278,7 +3278,50 @@ fn handle_suspend_resume_with(
 /// Lazily detect a host suspend-resume clock gap and invalidate stale
 /// process-local camera and runtime capture-health caches.
 pub fn handle_suspend_resume_if_needed() -> Option<std::time::Duration> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(slept) = TEST_SUSPEND_GAP.with(std::cell::Cell::take) {
+        return handle_suspend_resume_with(|| Some(slept));
+    }
     handle_suspend_resume_with(irlume_camera::check_suspend_and_invalidate)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SUSPEND_GAP: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard that arms a single synthetic suspend-resume gap on the current
+/// thread and clears it on drop if unconsumed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct SyntheticSuspendGapGuard {
+    previous: Option<std::time::Duration>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for SyntheticSuspendGapGuard {
+    fn drop(&mut self) {
+        TEST_SUSPEND_GAP.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Arm a one-shot synthetic suspend-resume gap on the current thread for tests
+/// verifying that camera entrypoints trigger [`handle_suspend_resume_if_needed`].
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn arm_synthetic_suspend_gap_for_test(slept: std::time::Duration) -> SyntheticSuspendGapGuard {
+    let previous = TEST_SUSPEND_GAP.with(|cell| cell.replace(Some(slept)));
+    SyntheticSuspendGapGuard { previous }
+}
+
+/// Trip a synthetic runtime capture degradation entry for downstream tests
+/// verifying post-suspend cache invalidation.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn trip_runtime_capture_health_for_test(context_key: &str) {
+    trip_runtime_capture_health(context_key, RuntimeDegradation::PairArmFailure);
 }
 
 #[cfg(test)]

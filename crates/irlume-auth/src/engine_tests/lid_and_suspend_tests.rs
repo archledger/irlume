@@ -333,6 +333,7 @@ fn select_account_classified_with_lid_maps_lid_closed_and_selects_external() {
 
 #[test]
 fn with_lid_state_restores_prior_state_on_drop_and_panic_unwind() {
+    let _env = env_guard();
     let mut shared = shared();
     assert_eq!(shared.engine.lid_state(), LidState::OpenOrUnknown);
 
@@ -562,4 +563,67 @@ fn clear_runtime_capture_health_and_suspend_hook_bump_changes_and_skip_jout() {
         jout_before,
         "handle_suspend_resume_if_needed must log via dlog! only, never jout_info!"
     );
+}
+
+#[test]
+fn enrollment_camera_preparation_paths_trigger_suspend_invalidation() {
+    let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
+    let mut shared = shared();
+
+    // 1. prepare_enrollment_camera triggers suspend invalidation at entry.
+    let _ = clear_runtime_capture_health();
+    trip_runtime_capture_health("prep-enroll-ctx", RuntimeDegradation::PairArmFailure);
+    let before_ordinary = runtime_capture_health_changes();
+    {
+        let _gap = arm_synthetic_suspend_gap_for_test(Duration::from_secs(30));
+        let invalid_choice = irlume_common::live_camera::EnrollmentCameraChoice {
+            rgb: String::new(),
+            ir: String::new(),
+            expected: irlume_common::live_camera::CameraSelection {
+                supervisor_id: String::new(),
+                candidate: irlume_common::live_camera::CameraCandidate {
+                    instance_id: String::new(),
+                    generation: 0,
+                    endpoint_paths: Vec::new(),
+                },
+            },
+        };
+        let _ = shared.engine.prepare_enrollment_camera(&invalid_choice);
+    }
+    assert!(
+        runtime_capture_health_changes() > before_ordinary,
+        "prepare_enrollment_camera must run suspend-resume invalidation"
+    );
+    assert!(with_runtime_capture_health(|h| h.degradation("prep-enroll-ctx")).is_none());
+
+    // 2. prepare_split_enrollment_camera triggers suspend invalidation at entry.
+    trip_runtime_capture_health("prep-split-ctx", RuntimeDegradation::ContinuityLoss);
+    let before_split = runtime_capture_health_changes();
+    {
+        let _gap = arm_synthetic_suspend_gap_for_test(Duration::from_secs(45));
+        let empty_side = irlume_common::split_wire::SplitSideGuard {
+            instance_id: String::new(),
+            generation: 0,
+            endpoint: String::new(),
+        };
+        let invalid_guard = irlume_common::split_wire::SplitMutationGuard {
+            supervisor_id: String::new(),
+            revision: 0,
+            rgb: empty_side.clone(),
+            ir: empty_side,
+        };
+        let published = irlume_common::split_publish::Published {
+            generation: 0,
+            digest: String::new(),
+        };
+        let _ = shared
+            .engine
+            .prepare_split_enrollment_camera(&invalid_guard, &published);
+    }
+    assert!(
+        runtime_capture_health_changes() > before_split,
+        "prepare_split_enrollment_camera must run suspend-resume invalidation"
+    );
+    assert!(with_runtime_capture_health(|h| h.degradation("prep-split-ctx")).is_none());
 }

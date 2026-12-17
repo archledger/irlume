@@ -126,10 +126,17 @@ fn query_on_channel(channel: &Channel, deadline: Instant) -> Result<bool, &'stat
             return Err("system bus read_write failed");
         }
         while let Some(reply) = channel.pop_message() {
-            if reply.get_reply_serial() == Some(serial)
-                && reply.sender().as_deref() == Some(owner.as_str())
-            {
+            if reply.get_reply_serial() != Some(serial) {
+                continue;
+            }
+            let sender = reply.sender();
+            if sender.as_deref() == Some(owner.as_str()) {
                 return decode_lid_closed(reply);
+            }
+            if reply.msg_type() == dbus::message::MessageType::Error
+                && sender.as_deref() == Some(DBUS_SERVICE)
+            {
+                return Err("system bus rejected Properties.Get");
             }
         }
     }
@@ -521,5 +528,130 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn bus_generated_access_denied_fails_open_immediately_without_waiting_budget() {
+        let conf_path = std::env::temp_dir().join(format!(
+            "irlume-lid-dbus-deny-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conf = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+    <deny send_destination="org.freedesktop.login1"
+          send_interface="org.freedesktop.DBus.Properties"
+          send_member="Get"/>
+  </policy>
+</busconfig>
+"#;
+        std::fs::write(&conf_path, conf).expect("write private dbus deny config");
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = RemoveOnDrop(conf_path.clone());
+
+        let mut child = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", conf_path.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn policy-restricted private dbus-daemon");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .expect("read dbus-daemon address");
+        let _bus = Bus(child);
+        let address = address.trim().to_owned();
+
+        // Claim org.freedesktop.login1 so GetNameOwner succeeds, then
+        // Properties.Get is rejected directly by org.freedesktop.DBus with
+        // AccessDenied.
+        let server = dbus::blocking::Connection::new_address(&address).unwrap();
+        server
+            .request_name(LOGIND_SERVICE, false, true, false)
+            .unwrap();
+
+        let started = Instant::now();
+        let result = query_system_bus_at(&address, started + Duration::from_secs(2));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "bus-generated AccessDenied must fail open");
+        assert_eq!(
+            lid_state_from_dbus_value(result.ok(), false),
+            LidState::OpenOrUnknown
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "bus-generated AccessDenied must fail fast without waiting out the budget (elapsed {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn forged_non_bus_error_does_not_short_circuit_real_owner_reply() {
+        let (_bus, address) = bus();
+        let server = dbus::blocking::Connection::new_address(&address).unwrap();
+        server
+            .request_name(LOGIND_SERVICE, false, true, false)
+            .unwrap();
+        let intruder = dbus::blocking::Connection::new_address(&address).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                server
+                    .channel()
+                    .read_write(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let Some(msg) = server.channel().pop_message() else {
+                    continue;
+                };
+                if msg.member().as_deref() != Some(PROPERTIES_GET_MEMBER) {
+                    continue;
+                }
+                // Intruder injects a forged Error with matching serial first.
+                let mut forged_call = msg.duplicate().unwrap();
+                forged_call.set_serial(msg.get_serial().unwrap());
+                let forged_err = forged_call.error(
+                    &"org.freedesktop.DBus.Error.AccessDenied".into(),
+                    &std::ffi::CString::new("forged denial").unwrap(),
+                );
+                intruder.channel().send(forged_err).unwrap();
+                let barrier =
+                    Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetId")
+                        .unwrap();
+                intruder
+                    .channel()
+                    .send_with_reply_and_block(barrier, Duration::from_secs(1))
+                    .unwrap();
+                // Real owner replies true; client must ignore the forged non-bus error.
+                let real = msg.method_return().append1(Variant(true));
+                server.channel().send(real).unwrap();
+                server
+                    .channel()
+                    .read_write(Some(Duration::from_millis(10)))
+                    .unwrap();
+                return;
+            }
+            panic!("worker never received Properties.Get");
+        });
+
+        let result = query_system_bus_at(&address, Instant::now() + Duration::from_secs(1));
+        worker.join().unwrap();
+        assert_eq!(result, Ok(true));
     }
 }

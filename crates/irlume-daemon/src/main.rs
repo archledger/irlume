@@ -11577,6 +11577,7 @@ fn dispatch_after_authorization(
             }
         }
         Request::CameraDiagnostics => {
+            let _ = irlume_auth::handle_suspend_resume_if_needed();
             // The configured pair: the selected split when one is saved
             // (both sides under one split Diagnostics operation, never the
             // standing fallback camera), else the standing devices.
@@ -11587,6 +11588,7 @@ fn dispatch_after_authorization(
             }
         }
         Request::CameraDiagnosticsWithOptions(options) => {
+            let _ = irlume_auth::handle_suspend_resume_if_needed();
             let structured = options.structured_errors;
             match engine.camera_diagnostics_with_options(&options) {
                 Ok(report) => Response::CameraDiagnostics(Box::new(report)),
@@ -11594,6 +11596,7 @@ fn dispatch_after_authorization(
             }
         }
         Request::CaptureModeStatus => {
+            let _ = irlume_auth::handle_suspend_resume_if_needed();
             let rgb_dev = engine.rgb_device().to_string();
             let ir_dev = engine.ir_device().to_string();
             if !engine.ir_available() {
@@ -33247,6 +33250,40 @@ mod tests {
         }
         assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
         assert!(recorder.calls().is_empty());
+    }
+
+    #[test]
+    fn diagnostics_and_capture_mode_status_trigger_suspend_invalidation() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("suspend-diag-status");
+
+        for (tag, req) in [
+            ("capture-mode-status", Request::CaptureModeStatus),
+            ("camera-diagnostics", Request::CameraDiagnostics),
+            (
+                "camera-diagnostics-opts",
+                Request::CameraDiagnosticsWithOptions(
+                    irlume_common::CameraDiagnosticsOptions::default(),
+                ),
+            ),
+        ] {
+            let _ = irlume_auth::clear_runtime_capture_health();
+            irlume_auth::trip_runtime_capture_health_for_test(tag);
+            let before = irlume_auth::runtime_capture_health_changes();
+            let _gap =
+                irlume_auth::arm_synthetic_suspend_gap_for_test(std::time::Duration::from_secs(30));
+            let _ = dispatch(req, &peer(0), &mut e);
+            assert!(
+                irlume_auth::runtime_capture_health_changes() > before,
+                "{tag} must run suspend-resume invalidation before operating"
+            );
+            assert_eq!(
+                irlume_auth::clear_runtime_capture_health(),
+                0,
+                "{tag} must have cleared stale runtime capture health"
+            );
+        }
     }
 }
 

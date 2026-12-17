@@ -732,6 +732,9 @@ APPARMOR_RUNTIME_RULES=(
   "/sys/bus/pci/devices/ r,"
   "/proc/sys/kernel/random/boot_id r,"
 )
+APPARMOR_DBUS_RULES=(
+  "dbus (send) bus=system path=/org/freedesktop/login1 interface=org.freedesktop.DBus.Properties member=Get peer=(name=org.freedesktop.login1),"
+)
 for profile in "${APPARMOR_PROFILES[@]}"; do
   executable="${profile##*/}"
   executable="/${executable//./\/}"
@@ -744,6 +747,15 @@ for profile in "${APPARMOR_PROFILES[@]}"; do
       printf '  ok    %-48s %s\n' "$rule" "$profile"
     else
       printf '  MISS  %-48s %s\n' "$rule" "$profile"
+      fail=1
+    fi
+  done
+  normalized="$(uncommented "$profile" | tr -s '[:space:]' ' ')"
+  for dbus_rule in "${APPARMOR_DBUS_RULES[@]}"; do
+    if printf '%s' "$normalized" | grep -Fq -- "$dbus_rule"; then
+      printf '  ok    %-48s %s\n' "dbus login1 Properties.Get" "$profile"
+    else
+      printf '  MISS  %-48s %s\n' "$dbus_rule" "$profile"
       fail=1
     fi
   done

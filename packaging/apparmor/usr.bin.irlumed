@@ -328,6 +328,11 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
        interface=org.freedesktop.DBus.Properties member=GetAll
        peer=(name=org.freedesktop.login1),
 
+  # Read-only laptop lid state for docked closed-lid camera selection.
+  dbus (send) bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.DBus.Properties member=Get
+       peer=(name=org.freedesktop.login1),
+
   # The daemon reads its OWN confinement label + whether AppArmor is live so it
   # can report real confinement in Health (the TUI shows enforce/complain/
   # unconfined instead of guessing from the on-disk profile file). Under enforce

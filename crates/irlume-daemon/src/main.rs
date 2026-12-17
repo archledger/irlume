@@ -116,6 +116,7 @@ mod backend_runtime;
 mod connection_slots;
 mod diagnostics;
 mod enrollment_session;
+mod lid_state;
 #[cfg(test)]
 mod listener_tests;
 mod live;
@@ -7488,6 +7489,7 @@ fn run_capture_mode_probe_selected(
     emit_record_path: Option<&str>,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
 ) -> Result<String, String> {
+    let _ = irlume_auth::handle_suspend_resume_if_needed();
     let operation = expected
         .map(|expected| {
             irlume_auth::lease::acquire_selected_camera_operation(
@@ -8001,6 +8003,7 @@ fn prepare_enrollment_ir_selected(
     det: &mut irlume_auth::Detector,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
 ) -> bool {
+    let _ = irlume_auth::handle_suspend_resume_if_needed();
     let emitter = if let Some(expected) = expected {
         irlume_auth::lease::acquire_selected_camera_operation(
             expected,
@@ -9929,7 +9932,9 @@ fn authenticate_for_dispatch(
     // The account-routed authentication scope: identical to the generic one
     // while split activation is closed, and once admitted the scope in which
     // a saved selected split routes, as it does for `UnsealPassword`.
-    let mut camera_request = engine.prepare_authentication_camera_request()?;
+    let lid = lid_state::observe();
+    let mut lid_scope = engine.with_lid_state(lid);
+    let mut camera_request = lid_scope.prepare_authentication_camera_request()?;
     let engine = &mut *camera_request;
     // Only the test binary can replace the biometric result. Request policy,
     // completion checks and socket delivery remain the production code path.
@@ -10397,9 +10402,11 @@ fn dispatch_after_authorization(
         }
         Request::FaceSensorStatus { user: Some(user) } => {
             let policy = irlume_common::config::observe_face_sensor_policy();
+            let lid = lid_state::observe();
+            let lid_scope = engine.with_lid_state(lid);
             face_sensor_status(
                 policy,
-                sensor_preflight_with(policy, || engine.ir_only_preflight_details(&user)),
+                sensor_preflight_with(policy, || lid_scope.ir_only_preflight_details(&user)),
             )
         }
         Request::TpmReadiness => tpm_readiness_report(),
@@ -11903,9 +11910,11 @@ fn identify_reply(
     // account lookup. Only the two identify requests reach here; anything
     // else would search no one.
     let target = identify_target(req, peer).unwrap_or(IdentifyScope::NoAccount);
+    let lid = lid_state::observe();
+    let mut lid_scope = engine.with_lid_state(lid);
     let scoped = match target {
-        IdentifyScope::Full => engine.identify_with_diagnostics(scope),
-        IdentifyScope::Account(name) => engine.identify_within_with_diagnostics(&name, scope),
+        IdentifyScope::Full => lid_scope.identify_with_diagnostics(scope),
+        IdentifyScope::Account(name) => lid_scope.identify_within_with_diagnostics(&name, scope),
         IdentifyScope::NoAccount => Ok(irlume_auth::IdentifyOutcome {
             user: None,
             profile: None,
@@ -12517,6 +12526,8 @@ fn do_unseal_password_scoped(
     let automatic = engine.may_select_account_camera();
     let mut early: Option<Response> = None;
     let engine_result = {
+        let lid = lid_state::observe();
+        let mut lid_scope = engine.with_lid_state(lid);
         let mut deliver = |engine: &irlume_auth::Engine, outcome: &irlume_auth::Outcome| {
             let Some(attempt) = retry_attempt.take() else {
                 return;
@@ -12542,7 +12553,7 @@ fn do_unseal_password_scoped(
                 Ok(())
             }
         };
-        engine.authenticate_for_in_window_with_policy_preparing_delivering(
+        lid_scope.authenticate_for_in_window_with_policy_preparing_delivering(
             user,
             service,
             credential_release_purpose(),
@@ -14910,6 +14921,7 @@ mod tests {
         ("main.rs", include_str!("main.rs")),
         ("backend_payload.rs", include_str!("backend_payload.rs")),
         ("backend_runtime.rs", include_str!("backend_runtime.rs")),
+        ("lid_state.rs", include_str!("lid_state.rs")),
         ("listener_tests.rs", include_str!("listener_tests.rs")),
         (
             "request_preparation_tests.rs",
@@ -33067,6 +33079,174 @@ mod tests {
             }
             other => panic!("expected a cache hit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn closed_lid_dispatch_covers_authenticate_verify_unseal_and_sensor_status() {
+        use irlume_camera::test_support::{Camera, Endpoint, Guard};
+        use irlume_common::split_key::SplitDomain;
+        use irlume_core::multi_camera::selection::LidState;
+        use irlume_core::storage::{CameraBinding, Enrollment, FaceProfile, FaceScan};
+
+        let _g = env_lock();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let mut e = engine();
+        let sb = sandbox("closed-lid-dispatch");
+        struct RestoreEnv {
+            prev_no_ir: Option<std::ffi::OsString>,
+            prev_ignore_lid: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.prev_no_ir {
+                    Some(v) => std::env::set_var("IRLUME_FORCE_NO_IR", v),
+                    None => std::env::remove_var("IRLUME_FORCE_NO_IR"),
+                }
+                match &self.prev_ignore_lid {
+                    Some(v) => std::env::set_var("IRLUME_IGNORE_LID_STATE", v),
+                    None => std::env::remove_var("IRLUME_IGNORE_LID_STATE"),
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            prev_no_ir: std::env::var_os("IRLUME_FORCE_NO_IR"),
+            prev_ignore_lid: std::env::var_os("IRLUME_IGNORE_LID_STATE"),
+        };
+        std::env::remove_var("IRLUME_FORCE_NO_IR");
+        std::env::remove_var("IRLUME_IGNORE_LID_STATE");
+
+        let built_in_id = "3277:0059:builtin";
+        let recorder = Guard::install(&[Camera {
+            topology: "/devices/daemon-lid/builtin".into(),
+            identity: built_in_id.into(),
+            fixed: true,
+            controller: "0000:00:14.0".into(),
+            domain: SplitDomain::Usb2,
+            ports: vec![1],
+            endpoints: vec![
+                Endpoint {
+                    path: "/dev/irlume-daemon-lid-rgb".into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: "/dev/irlume-daemon-lid-ir".into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .unwrap();
+
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut emb = vec![0.0f32; 512];
+        emb[0] = 1.0;
+        let mut enr = Enrollment::new(&user);
+        enr.camera_binding = Some(CameraBinding::Ordinary {
+            rgb: Some(built_in_id.into()),
+            ir: Some(built_in_id.into()),
+        });
+        enr.profiles.push(FaceProfile {
+            name: "default".into(),
+            scans: vec![FaceScan {
+                name: "front".into(),
+                rgb: emb.clone(),
+                ir: Some(emb),
+                embed_space: Some(e.embed_space().to_owned()),
+                ir_space: Some(e.ir_space().to_owned()),
+                ir_center_edge_ratio: 1.5,
+                ir_brightness: 120.0,
+                pitch: 0.0,
+                captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
+            }],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        write_enrollment(&sb.dir, &enr);
+        std::fs::create_dir_all(sb.dir.join("keyring")).unwrap();
+        std::fs::write(sb.dir.join("keyring").join(format!("{user}.json")), b"{}").unwrap();
+
+        let _closed = lid_state::LidOverrideGuard::set(LidState::Closed);
+
+        match dispatch(
+            Request::VerifyTest {
+                user: user.clone(),
+                structured_errors: false,
+                guidance: false,
+                extended_guidance: false,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::AuthResult {
+                granted: false,
+                reason,
+                ..
+            } => assert!(reason.contains("laptop lid is closed"), "{reason}"),
+            other => panic!("expected closed-lid AuthResult for VerifyTest, got {other:?}"),
+        }
+        assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
+
+        match dispatch(
+            Request::Authenticate {
+                user: user.clone(),
+                service: Some("login".into()),
+                intent_confirmation: None,
+                structured_errors: false,
+                guidance: false,
+                extended_guidance: false,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::AuthResult {
+                granted: false,
+                reason,
+                ..
+            } => assert!(reason.contains("laptop lid is closed"), "{reason}"),
+            other => panic!("expected closed-lid AuthResult for Authenticate, got {other:?}"),
+        }
+        assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
+
+        match dispatch(
+            Request::UnsealPassword {
+                user: user.clone(),
+                service: Some("login".into()),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(reason) => {
+                assert!(reason.contains("laptop lid is closed"), "{reason}");
+            }
+            other => panic!("expected closed-lid refusal for UnsealPassword, got {other:?}"),
+        }
+        assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
+
+        irlume_common::config::write_kv(
+            "settings.conf",
+            "face_sensor_policy",
+            "ir-only-experimental",
+        )
+        .unwrap();
+        match dispatch(
+            Request::FaceSensorStatus {
+                user: Some(user.clone()),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::FaceSensorStatus { ir_readiness, .. } => {
+                assert_eq!(
+                    ir_readiness,
+                    Some(irlume_common::IrOnlyReadiness::BindingMismatch)
+                );
+            }
+            other => panic!("expected FaceSensorStatus, got {other:?}"),
+        }
+        assert_eq!(e.lid_state(), LidState::OpenOrUnknown);
+        assert!(recorder.calls().is_empty());
     }
 }
 

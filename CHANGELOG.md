@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add deterministic closed-lid docking camera selection and lazy post-suspend
+  cache invalidation: `irlumed` reads systemd-logind `LidClosed` over the fixed
+  system bus with AppArmor destination alignment and unique-owner sender
+  pinning (opt-out via `IRLUME_IGNORE_LID_STATE=1`), skips built-in cameras
+  before opening any device (`SkipReason::LidClosed`) to select enrolled
+  external pairs or fail closed to password, and lazily detects
+  `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend gaps on explicit camera requests
+  to clear stale ADR-0021 rate completions, IR emitter override memos, and
+  process-local runtime capture-schedule degradations without background wake
+  listeners (#603).
 - Add shared face bounding-box sharpness, contrast, and inter-ocular quality
   metrics in `irlume-vision::quality` (deduplicating `irlume-cli` calibration
   tooling), log RGB face sharpness and contrast as debug telemetry on

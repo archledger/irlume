@@ -7380,6 +7380,8 @@ pub struct RgbCamera {
     /// Immutable negotiation evidence published by the delivered-rate slice.
     requested_interval: frame_interval::FrameInterval,
     accepted_interval: frame_interval::FrameInterval,
+    /// USB video-streaming interface number from fd descriptor inspection, if known.
+    interface_number: Option<u8>,
 }
 
 impl RgbCamera {
@@ -7484,6 +7486,7 @@ impl RgbCamera {
             negotiated: fmt,
             requested_interval: interval.requested,
             accepted_interval: interval.accepted,
+            interface_number: fd_context.as_ref().map(|ctx| ctx.identity.interface_number),
         })
     }
 
@@ -9367,6 +9370,8 @@ pub struct IrCamera {
     width: u32,
     height: u32,
     card: String,
+    /// USB video-streaming interface number from fd descriptor inspection, if known.
+    interface_number: Option<u8>,
 }
 
 fn nexigo_ir_recheck_contract(
@@ -9451,6 +9456,9 @@ impl IrCamera {
             None
         };
         let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
+        let interface_number = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd())
+            .ok()
+            .map(|ctx| ctx.identity.interface_number);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -9467,6 +9475,7 @@ impl IrCamera {
             width: fmt.width,
             height: fmt.height,
             card,
+            interface_number,
         })
     }
 
@@ -10681,6 +10690,318 @@ impl IrSession<'_> {
     }
 }
 
+/// Stream activation ordering for paired RGB+IR rate establishment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairStartupOrder {
+    /// Prime RGB (`STREAMON` + first frame) before IR starts streaming.
+    /// Default for all unprofiled, single-interface, and split pairs.
+    #[default]
+    RgbBeforeIr,
+    /// Start RGB and IR concurrently during paired rate establishment,
+    /// automatically falling back once to [`Self::RgbBeforeIr`] and
+    /// process-blocklisting the pair on a recoverable UVC startup error
+    /// before both streams observe a sound frame.
+    ParallelWithRgbFallback,
+}
+
+fn distinct_interfaces(rgb_iface: Option<u8>, ir_iface: Option<u8>) -> bool {
+    matches!((rgb_iface, ir_iface), (Some(rgb), Some(ir)) if rgb != ir)
+}
+
+/// Resolve the startup activation ordering for a paired RGB+IR session.
+///
+/// Split pairs (ADR-0032), `IRLUME_PARALLEL_STREAM_START=0`, and pairs
+/// already blocklisted after a prior parallel startup failure in this process
+/// always use [`PairStartupOrder::RgbBeforeIr`]. Explicit
+/// `IRLUME_PARALLEL_STREAM_START=1` or a profile opt-in on distinct USB
+/// streaming interfaces selects [`PairStartupOrder::ParallelWithRgbFallback`].
+fn resolve_pair_startup_order(
+    rgb_iface: Option<u8>,
+    ir_iface: Option<u8>,
+    is_split: bool,
+    profile_parallel: Option<bool>,
+    env_override: Option<&str>,
+    fallback_blocklisted: bool,
+) -> PairStartupOrder {
+    if is_split {
+        return PairStartupOrder::RgbBeforeIr;
+    }
+    let env_trimmed = env_override.map(str::trim);
+    if env_trimmed == Some("0") {
+        return PairStartupOrder::RgbBeforeIr;
+    }
+    if fallback_blocklisted {
+        return PairStartupOrder::RgbBeforeIr;
+    }
+    if env_trimmed == Some("1") {
+        return PairStartupOrder::ParallelWithRgbFallback;
+    }
+    if profile_parallel == Some(true) && distinct_interfaces(rgb_iface, ir_iface) {
+        return PairStartupOrder::ParallelWithRgbFallback;
+    }
+    PairStartupOrder::RgbBeforeIr
+}
+
+static PARALLEL_STARTUP_BLOCKLIST: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+fn parallel_startup_blocklist(
+) -> &'static std::sync::Mutex<std::collections::HashSet<(String, String)>> {
+    PARALLEL_STARTUP_BLOCKLIST
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn is_parallel_startup_blocklisted(rgb_node: &str, ir_node: &str) -> bool {
+    parallel_startup_blocklist()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(rgb_node.to_owned(), ir_node.to_owned()))
+}
+
+fn blocklist_parallel_startup(rgb_node: &str, ir_node: &str) {
+    parallel_startup_blocklist()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((rgb_node.to_owned(), ir_node.to_owned()));
+}
+
+#[cfg(test)]
+fn clear_parallel_startup_blocklist() {
+    parallel_startup_blocklist()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn is_recoverable_parallel_startup_error(error: &std::io::Error) -> bool {
+    if is_privacy_boundary_error(error)
+        || capture_control::is_cancelled(error)
+        || capture_control::is_expired(error)
+        || capture_shutdown::is_fault(error)
+        || error.get_ref().is_some_and(|inner| {
+            inner.is::<lease::CameraLeaseError>()
+                || inner.is::<CaptureEvidenceError>()
+                || inner.is::<StreamBoundaryRefusal>()
+        })
+    {
+        return false;
+    }
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSPC | libc::EIO | libc::EBUSY | libc::EPIPE | libc::ETIMEDOUT | libc::EAGAIN)
+    ) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::StorageFull
+    )
+}
+
+fn should_fallback_parallel_startup(
+    result: &std::io::Result<()>,
+    both_observed_sound: bool,
+    privacy_refused: bool,
+) -> bool {
+    let Err(error) = result else {
+        return false;
+    };
+    !both_observed_sound && !privacy_refused && is_recoverable_parallel_startup_error(error)
+}
+
+trait PairRateTarget {
+    type RgbStream: ValidatedStream + Send;
+    type IrStream: ValidatedStream + Send;
+
+    fn rgb_device(&self) -> &str;
+    fn ir_device(&self) -> &str;
+    fn rgb_progress(&self) -> Progress;
+    fn streams_and_meta(
+        &mut self,
+    ) -> (
+        &mut TrackedStream<Self::RgbStream>,
+        &mut TrackedStream<Self::IrStream>,
+        &mut Option<ir_metadata::IlluminationLog>,
+    );
+    fn privacy_refused(&self) -> bool;
+    fn take_ir_privacy_refusal(&mut self) -> bool {
+        false
+    }
+    fn stop_ir_after_privacy_refusal(&mut self, _error: Option<std::io::Error>) -> Error {
+        unreachable!("only called when take_ir_privacy_refusal returned true")
+    }
+    fn recover_both(&mut self) -> irlume_common::Result<()>;
+}
+
+struct LivePairRateTarget<'a, 'b, 'r, 'i> {
+    rgb: &'a mut RgbSession<'r>,
+    ir: &'b mut IrSession<'i>,
+}
+
+impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
+    type RgbStream = SafeStream<'r>;
+    type IrStream = SafeStream<'i>;
+
+    fn rgb_device(&self) -> &str {
+        &self.rgb.cam.device
+    }
+
+    fn ir_device(&self) -> &str {
+        &self.ir.cam.device
+    }
+
+    fn rgb_progress(&self) -> Progress {
+        self.rgb.progress.clone()
+    }
+
+    fn streams_and_meta(
+        &mut self,
+    ) -> (
+        &mut TrackedStream<Self::RgbStream>,
+        &mut TrackedStream<Self::IrStream>,
+        &mut Option<ir_metadata::IlluminationLog>,
+    ) {
+        (&mut self.rgb.stream, &mut self.ir.stream, &mut self.ir.meta)
+    }
+
+    fn privacy_refused(&self) -> bool {
+        self.rgb.stream.privacy_refused() || self.ir.stream.privacy_refused()
+    }
+
+    fn take_ir_privacy_refusal(&mut self) -> bool {
+        self.ir.stream.take_privacy_refusal()
+    }
+
+    fn stop_ir_after_privacy_refusal(&mut self, error: Option<std::io::Error>) -> Error {
+        self.rgb.stream.clear_retained_probe_frames();
+        self.ir.stream.clear_retained_probe_frames();
+        let refusal = error
+            .map(|err| map_io(&self.ir.cam.device, err))
+            .unwrap_or_else(|| {
+                Error::Hardware(format!(
+                    "{}: privacy boundary refused paired rate establishment",
+                    self.ir.cam.device
+                ))
+            });
+        self.ir.stop_after_privacy_refusal(refusal)
+    }
+
+    fn recover_both(&mut self) -> irlume_common::Result<()> {
+        self.rgb.recover()?;
+        self.ir.recover()?;
+        Ok(())
+    }
+}
+
+fn establish_pair_rate_target<T: PairRateTarget>(
+    target: &mut T,
+    order: PairStartupOrder,
+) -> irlume_common::Result<()> {
+    let rgb_device = target.rgb_device().to_owned();
+    let ir_device = target.ir_device().to_owned();
+    let progress = target.rgb_progress();
+
+    let (fresh_pair, rgb_sound_before, ir_sound_before) = {
+        let (rgb, ir, _) = target.streams_and_meta();
+        let fresh = (rgb.observations == 0 || rgb.recovery_epoch_pending)
+            && (ir.observations == 0 || ir.recovery_epoch_pending);
+        (fresh, rgb.sound_observations, ir.sound_observations)
+    };
+    let try_parallel = order == PairStartupOrder::ParallelWithRgbFallback
+        && fresh_pair
+        && !is_parallel_startup_blocklisted(&rgb_device, &ir_device);
+
+    if !try_parallel {
+        let (rgb, ir, _) = target.streams_and_meta();
+        start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
+    }
+
+    let run_concurrent = |target: &mut T| -> std::io::Result<()> {
+        let (rgb, ir, ir_meta) = target.streams_and_meta();
+        if rgb.rate_window.ready() && ir.rate_window.ready() {
+            return Ok(());
+        }
+        let ir_retaining = ir.probe_retention_enabled();
+        let mut ir_meta_ref = ir_meta.as_mut();
+        let mut rgb_hook = |_phase: DequeuePhase| {};
+        let mut ir_hook = |phase: DequeuePhase| {
+            if !ir_retaining {
+                return;
+            }
+            if let Some(log) = ir_meta_ref.as_mut() {
+                match phase {
+                    DequeuePhase::StartupFlush => log.drain_bounded(0),
+                    DequeuePhase::PostFlushRetaining => {
+                        log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+                    }
+                }
+            }
+        };
+        establish_concurrent_rate_with_hooks(
+            rgb,
+            ir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut rgb_hook,
+            &mut ir_hook,
+        )
+    };
+
+    let mut result = run_concurrent(target);
+
+    if try_parallel {
+        let both_observed_sound = {
+            let (rgb, ir, _) = target.streams_and_meta();
+            rgb.sound_observations > rgb_sound_before && ir.sound_observations > ir_sound_before
+        };
+        let privacy_refused = target.privacy_refused();
+        if should_fallback_parallel_startup(&result, both_observed_sound, privacy_refused) {
+            blocklist_parallel_startup(&rgb_device, &ir_device);
+            {
+                let (rgb, ir, ir_meta) = target.streams_and_meta();
+                rgb.clear_retained_probe_frames();
+                ir.clear_retained_probe_frames();
+                if let Some(log) = ir_meta.as_mut() {
+                    log.drain();
+                }
+            }
+            irlume_common::dlog!(
+                "[rate-fill] parallel startup failed before both streams observed a sound frame \
+                 ({}, {}); blocklisting pair and falling back once to RGB-first startup",
+                camera_text(&rgb_device),
+                camera_text(&ir_device),
+            );
+            target.recover_both()?;
+            {
+                let (rgb, ir, _) = target.streams_and_meta();
+                start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
+            }
+            result = run_concurrent(target);
+        }
+    }
+
+    let privacy_refused = target.privacy_refused();
+    let result = {
+        let (rgb, ir, ir_meta) = target.streams_and_meta();
+        let retained_timestamps = if !privacy_refused && result.is_ok() {
+            ir.retained_probe_timestamps()
+        } else {
+            rgb.clear_retained_probe_frames();
+            ir.clear_retained_probe_frames();
+            Vec::new()
+        };
+        finish_paired_rate_metadata(result, privacy_refused, &retained_timestamps, ir_meta)
+    };
+    if target.take_ir_privacy_refusal() {
+        return Err(target.stop_ir_after_privacy_refusal(result.err()));
+    }
+    result.map_err(|error| map_io(&rgb_device, error))
+}
+
 /// Establish the delivered-rate evidence for a held RGB+IR pair by draining
 /// both streams concurrently until each holds a full window. See the
 /// module-level concurrent fill for why the fill must not be serial.
@@ -10695,60 +11016,35 @@ pub fn establish_pair_rate(
     rgb: &mut RgbSession<'_>,
     ir: &mut IrSession<'_>,
 ) -> irlume_common::Result<()> {
-    let device = rgb.cam.device.clone();
-    start_rgb_before_ir(&device, &mut rgb.stream, &ir.stream, &rgb.progress)?;
-    let result = if rgb.stream.rate_window.ready() && ir.stream.rate_window.ready() {
-        Ok(())
-    } else {
-        let ir_retaining = ir.stream.probe_retention_enabled();
-        let mut ir_meta = ir.meta.as_mut();
-        let mut rgb_hook = |_phase: DequeuePhase| {};
-        let mut ir_hook = |phase: DequeuePhase| {
-            if !ir_retaining {
-                return;
-            }
-            if let Some(log) = ir_meta.as_mut() {
-                match phase {
-                    DequeuePhase::StartupFlush => log.drain_bounded(0),
-                    DequeuePhase::PostFlushRetaining => {
-                        log.drain_bounded(ir_metadata::MAX_RETAINED_META);
-                    }
-                }
-            }
-        };
-        establish_concurrent_rate_with_hooks(
-            &mut rgb.stream,
-            &mut ir.stream,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            &mut rgb_hook,
-            &mut ir_hook,
-        )
-    };
-    let privacy_refused = ir.stream.privacy_refused();
-    let retained_timestamps = if !privacy_refused && result.is_ok() {
-        ir.stream.retained_probe_timestamps()
-    } else {
-        rgb.stream.clear_retained_probe_frames();
-        ir.stream.clear_retained_probe_frames();
-        Vec::new()
-    };
-    let result =
-        finish_paired_rate_metadata(result, privacy_refused, &retained_timestamps, &mut ir.meta);
-    if ir.stream.take_privacy_refusal() {
-        rgb.stream.clear_retained_probe_frames();
-        ir.stream.clear_retained_probe_frames();
-        let refusal = result
-            .err()
-            .map(|error| map_io(&ir.cam.device, error))
-            .unwrap_or_else(|| {
-                Error::Hardware(format!(
-                    "{}: privacy boundary refused paired rate establishment",
-                    ir.cam.device
-                ))
-            });
-        return Err(ir.stop_after_privacy_refusal(refusal));
-    }
-    result.map_err(|error| map_io(&device, error))
+    let is_split = rgb.cam.lease.is_split_pair() || ir.cam.lease.is_split_pair();
+    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
+    let blocklisted = is_parallel_startup_blocklisted(&rgb.cam.device, &ir.cam.device);
+    let order = resolve_pair_startup_order(
+        rgb.cam.interface_number,
+        ir.cam.interface_number,
+        is_split,
+        None,
+        env_override.as_deref(),
+        blocklisted,
+    );
+    establish_pair_rate_with_order(rgb, ir, order)
+}
+
+/// Establish paired delivered-rate evidence using an explicit
+/// [`PairStartupOrder`].
+///
+/// # Errors
+///
+/// Returns hardware, lease, privacy, cancellation, or deadline errors if rate
+/// establishment (or a one-shot RGB-first fallback after a recoverable parallel
+/// startup failure) cannot complete.
+pub fn establish_pair_rate_with_order(
+    rgb: &mut RgbSession<'_>,
+    ir: &mut IrSession<'_>,
+    order: PairStartupOrder,
+) -> irlume_common::Result<()> {
+    let mut pair = LivePairRateTarget { rgb, ir };
+    establish_pair_rate_target(&mut pair, order)
 }
 
 /// Capture a held pair while draining the finished side until both captures end.
@@ -14588,6 +14884,7 @@ mod tests {
     include!("raw_burst_startup_tests.rs");
     include!("rate_evidence_tests.rs");
     include!("probe_retention_tests.rs");
+    include!("parallel_startup_tests.rs");
     mod ir_rate_renewal {
         include!("ir_rate_renewal_tests.rs");
     }

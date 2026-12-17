@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Retain validated post-flush probe frames during paired rate establishment
+  (`IR_BURST = 10` raw payloads for IR with bounded 32-entry `IlluminationLog`
+  metadata draining; `RGB_BURST = 5` strictly post-AE-warmup payloads for RGB)
+  and reuse them in Sample 1 on paired authentication, enrollment, and
+  verify-test sessions while preserving ADR-0021 floor arithmetic, ADR-0031
+  `YuyvContentLatch` raw-YUYV inspection, cross-spectrum skew alignment, and
+  unamortized diagnostics (`IRLUME_RETAINED_PROBE_BURST=0` rollback). Add
+  opt-in parallel RGB and IR stream activation (`PairStartupOrder`,
+  `IRLUME_PARALLEL_STREAM_START=1`) with automatic one-shot recovery,
+  RGB-first fallback, and process-local blocklisting on recoverable UVC
+  startup errors before both streams deliver a sound frame (ADR-0021 amendment
+  2026-12-16).
 - Add explicit pose and lighting coverage telemetry (`ProfileCoverage`) and
   guided `irlume enroll --improve [--profile P] [--scans N]` (default `5` scans
   over `Request::AddScan`). Newly committed enrollment and add-scan captures

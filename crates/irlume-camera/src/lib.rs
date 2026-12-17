@@ -9284,7 +9284,17 @@ impl IrCamera {
                 "before Face Authentication D1",
             )?
             .with_timing(capture_timing::Recorder::from_control(control))
-            .with_producer(producer)
+            .with_producer(producer.clone())
+        };
+        let metadata_opt_in = if meta.is_some() {
+            ir_emitter::enable_metadata_opt_in(
+                self.dev.handle(),
+                &self.device,
+                Some(self.lease.clone()),
+            )
+            .map(|guard| guard.with_producer(producer))
+        } else {
+            None
         };
         let emitter_ms = emitter_started.elapsed().as_millis();
         // Install the producer-first owner before any operation can STREAMON.
@@ -9298,6 +9308,7 @@ impl IrCamera {
                 .as_ref()
                 .map(|evidence| yuyv_exposure::YuyvContentLatch::new(*evidence.raw())),
             lit: mode.lit(),
+            _metadata_opt_in: metadata_opt_in,
             _mode: mode,
             meta,
             _session_slot: session_slot,
@@ -9365,6 +9376,9 @@ pub struct IrSession<'a> {
     /// The camera's own per-frame illumination reporting, when it has any.
     /// `None` means this camera cannot say, and brightness decides as before.
     meta: Option<ir_metadata::IlluminationLog>,
+    /// Best-effort opt-in guard for `MSXU_CONTROL_METADATA` (`0x09`), restored
+    /// after acknowledged producer shutdown and isolated from `_mode` (`0x06`).
+    _metadata_opt_in: Option<ir_emitter::MetadataOptInGuard>,
     /// Restores the face-auth control after acknowledged producer shutdown.
     /// The session's explicit Drop stops image production while holding its
     /// allocation, closes metadata, then releases the image ring. This field
@@ -9448,6 +9462,7 @@ impl IrSession<'_> {
                 let _ = stream.quiesce();
             },
         );
+        self._metadata_opt_in = None;
         self._mode = ir_emitter::StreamMode::inert();
         self.lit = false;
         finish_privacy_teardown(refusal, restore)
@@ -10025,6 +10040,7 @@ impl IrSession<'_> {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         close_ir_stream(&mut self.stream, &mut self.meta)
             .map_err(|error| map_io(&self.cam.device, error))?;
+        self._metadata_opt_in = None;
         // A restore failure PROPAGATES before any replacement write:
         // the guard is spent after one attempt, and an unrecorded write whose
         // restore failed would otherwise become permanently unowned.
@@ -10061,7 +10077,7 @@ impl IrSession<'_> {
             self.cam.format_evidence.is_some(),
             "before recovered Face Authentication D1",
         )?
-        .with_producer(producer);
+        .with_producer(producer.clone());
         let lit = mode.lit();
         let (meta, mode) = install_recovered_resources(
             stream,
@@ -10083,6 +10099,16 @@ impl IrSession<'_> {
                 let _ = stream.quiesce();
             },
         )?;
+        self._metadata_opt_in = if meta.is_some() {
+            ir_emitter::enable_metadata_opt_in(
+                self.cam.dev.handle(),
+                &self.cam.device,
+                Some(self.cam.lease.clone()),
+            )
+            .map(|guard| guard.with_producer(producer))
+        } else {
+            None
+        };
         self.meta = meta;
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);

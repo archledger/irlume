@@ -225,6 +225,17 @@ fn record_path(id: &CameraIdentity) -> PathBuf {
     store_dir().join(format!("{}.json", filing_key(id)))
 }
 
+/// Selector-scoped filing key (`{filing_key}-msxu{selector:02x}`), isolating
+/// auxiliary UVC controls (such as `MSXU_METADATA`, `0x09`) from the primary
+/// emitter record at `{filing_key}`.
+pub(crate) fn filing_key_for_selector(id: &CameraIdentity, selector: u8) -> String {
+    format!("{}-msxu{selector:02x}", filing_key(id))
+}
+
+fn record_path_for_selector(id: &CameraIdentity, selector: u8) -> PathBuf {
+    store_dir().join(format!("{}.json", filing_key_for_selector(id, selector)))
+}
+
 /// This camera's lock path: the stable inode every writer and claimer locks.
 ///
 /// Beside the record, one per camera, created on first use and never renamed
@@ -238,6 +249,10 @@ fn lock_path(id: &CameraIdentity) -> PathBuf {
         "{}.lock",
         crate::emitter_journal::legacy_filing_key(id)
     ))
+}
+
+fn lock_path_for_selector(id: &CameraIdentity, selector: u8) -> PathBuf {
+    store_dir().join(format!("{}.lock", filing_key_for_selector(id, selector)))
 }
 
 fn protect_legacy_records(id: &CameraIdentity) -> Result<(), String> {
@@ -291,6 +306,19 @@ pub(crate) enum AcquireError {
 /// (`flock` excludes per open file description, so a second open in the same
 /// process is refused too).
 pub(crate) fn acquire(id: &CameraIdentity) -> Result<StreamLock, AcquireError> {
+    acquire_at(id, lock_path(id))
+}
+
+/// Take this camera's selector-isolated stream lock (`{key}-msxu{selector:02x}.lock`),
+/// completely independent of the primary emitter lock.
+pub(crate) fn acquire_for_selector(
+    id: &CameraIdentity,
+    selector: u8,
+) -> Result<StreamLock, AcquireError> {
+    acquire_at(id, lock_path_for_selector(id, selector))
+}
+
+fn acquire_at(id: &CameraIdentity, path: PathBuf) -> Result<StreamLock, AcquireError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -301,7 +329,6 @@ pub(crate) fn acquire(id: &CameraIdentity) -> Result<StreamLock, AcquireError> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| AcquireError::Unavailable(format!("create {}: {e}", dir.display())))?;
     irlume_common::restrict(&dir, 0o700).map_err(AcquireError::Unavailable)?;
-    let path = lock_path(id);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -526,8 +553,48 @@ pub(crate) fn save(
     applied: &[u8],
     displaced: &[u8],
 ) -> Result<StreamRecord, SaveError> {
+    save_at(
+        lock,
+        record_path(id),
+        id,
+        unit,
+        selector,
+        applied,
+        displaced,
+    )
+}
+
+/// Put a `prepared` record on disk at this camera's selector-isolated path
+/// (`{filing_key}-msxu{selector:02x}.json`) under its own lock.
+pub(crate) fn save_for_selector(
+    lock: StreamLock,
+    id: &CameraIdentity,
+    unit: u8,
+    selector: u8,
+    applied: &[u8],
+    displaced: &[u8],
+) -> Result<StreamRecord, SaveError> {
+    save_at(
+        lock,
+        record_path_for_selector(id, selector),
+        id,
+        unit,
+        selector,
+        applied,
+        displaced,
+    )
+}
+
+fn save_at(
+    lock: StreamLock,
+    path: PathBuf,
+    id: &CameraIdentity,
+    unit: u8,
+    selector: u8,
+    applied: &[u8],
+    displaced: &[u8],
+) -> Result<StreamRecord, SaveError> {
     protect_legacy_records(id).map_err(|why| SaveError::Protected { why })?;
-    let path = record_path(id);
     // What already sits at this camera's path decides whether writing is
     // allowed at all. The ONLY record that may be replaced is one that is
     // demonstrably superseded: same schema, same control, and its applied
@@ -744,11 +811,40 @@ pub(crate) fn claim(
     selector: u8,
     current: &[u8],
 ) -> Option<(Vec<u8>, StreamRecord)> {
+    claim_at(lock, record_path(id), id, unit, selector, current)
+}
+
+/// Try to claim a selector-isolated crash leftover at
+/// `{filing_key}-msxu{selector:02x}.json` under its own lock.
+pub(crate) fn claim_for_selector(
+    lock: StreamLock,
+    id: &CameraIdentity,
+    unit: u8,
+    selector: u8,
+    current: &[u8],
+) -> Option<(Vec<u8>, StreamRecord)> {
+    claim_at(
+        lock,
+        record_path_for_selector(id, selector),
+        id,
+        unit,
+        selector,
+        current,
+    )
+}
+
+fn claim_at(
+    lock: StreamLock,
+    path: PathBuf,
+    id: &CameraIdentity,
+    unit: u8,
+    selector: u8,
+    current: &[u8],
+) -> Option<(Vec<u8>, StreamRecord)> {
     if let Err(why) = protect_legacy_records(id) {
         eprintln!("irlume: not claiming the stream record: {why}");
         return None;
     }
-    let path = record_path(id);
     let body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1201,5 +1297,103 @@ mod tests {
                 attempts: MAX_RESTORE_ATTEMPTS
             })
         );
+    }
+
+    #[test]
+    fn stream_record_selector_key_isolates_msxu09_from_emitter_record() {
+        let _guard = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-stream-msxu09-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _env = crate::testenv::EnvGuard::set("IRLUME_STATE_DIR", &dir);
+
+        let id = identity();
+        let sel09 = crate::uvc_descriptor::MSXU_METADATA;
+        assert_eq!(
+            filing_key_for_selector(&id, sel09),
+            format!("{}-msxu09", filing_key(&id))
+        );
+
+        // Hold an active 0x06 emitter lock and Applied record.
+        let lock06 = acquire(&id).expect("0x06 lock free");
+        let rec06 = save(lock06, &id, 4, 6, &[1, 3, 2], &[1, 3, 1])
+            .expect("0x06 prepared")
+            .mark_applied()
+            .expect("0x06 applied");
+
+        // While 0x06 is actively held, 0x09 acquires its own lock and saves
+        // at `{filing_key}-msxu09.json` without colliding with 0x06.
+        let lock09 =
+            acquire_for_selector(&id, sel09).expect("0x09 lock must not collide with 0x06");
+        let rec09 = save_for_selector(
+            lock09,
+            &id,
+            4,
+            sel09,
+            &4096u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        )
+        .expect("0x09 prepared")
+        .mark_applied()
+        .expect("0x09 applied");
+
+        let path06 = dir
+            .join("ir-emitter-stream")
+            .join(format!("{}.json", filing_key(&id)));
+        let path09 = dir
+            .join("ir-emitter-stream")
+            .join(format!("{}-msxu09.json", filing_key(&id)));
+        let lock_path09 = dir
+            .join("ir-emitter-stream")
+            .join(format!("{}-msxu09.lock", filing_key(&id)));
+        assert!(path06.exists(), "0x06 record exists");
+        assert!(path09.exists(), "0x09 record exists");
+        assert!(lock_path09.exists(), "0x09 lock exists");
+
+        // Simulating a 0x09 crash while 0x06 stays live: 0x09 can be claimed
+        // and resolved independently while 0x06 remains untouched.
+        drop(rec09);
+        let lock09_again = acquire_for_selector(&id, sel09).expect("0x09 lock released after drop");
+        let (displaced09, claimed09) =
+            claim_for_selector(lock09_again, &id, 4, sel09, &4096u32.to_le_bytes())
+                .expect("0x09 applied leftover must claim cleanly");
+        assert_eq!(displaced09, 0u32.to_le_bytes());
+        claimed09
+            .retire()
+            .expect("0x09 retire")
+            .resolve()
+            .expect("0x09 resolve");
+        assert!(!path09.exists(), "0x09 record removed after resolve");
+        assert!(path06.exists(), "0x06 record must stay untouched");
+
+        // A Prepared 0x09 record also never blocks claiming/resolving 0x06.
+        let lock09_prep = acquire_for_selector(&id, sel09).expect("0x09 lock");
+        let rec09_prep = save_for_selector(
+            lock09_prep,
+            &id,
+            4,
+            sel09,
+            &4096u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        )
+        .expect("0x09 prepared");
+        drop(rec09_prep);
+
+        drop(rec06);
+        let lock06_again = acquire(&id).expect("0x06 lock free after drop");
+        let (displaced06, claimed06) =
+            claim(lock06_again, &id, 4, 6, &[1, 3, 2]).expect("0x06 must still claim");
+        assert_eq!(displaced06, vec![1, 3, 1]);
+        claimed06
+            .retire()
+            .expect("0x06 retire")
+            .resolve()
+            .expect("0x06 resolve");
+        assert!(!path06.exists(), "0x06 record removed");
+        assert!(path09.exists(), "0x09 prepared record stays isolated");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1871,6 +1871,7 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
     for (name, selector) in [
         ("exposure", 0x02_u8),
         ("face-auth", crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+        ("metadata", crate::uvc_descriptor::MSXU_METADATA),
         ("ir-torch", crate::uvc_descriptor::MSXU_IR_TORCH),
     ] {
         if !ms.advertises(selector) {
@@ -1881,19 +1882,54 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
         let info = get_info(fd, unit, selector)
             .map(|b| format!("{b:#04x}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let len = get_len(fd, unit, selector)
+        let len_res = get_len(fd, unit, selector);
+        let len = len_res
             .map(|n| n.to_string())
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let def = get_len(fd, unit, selector)
+        let def = len_res
             .and_then(|n| get_of(fd, unit, selector, UVC_GET_DEF, n))
             .map(|v| format!("{v:02x?}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
-        let cur = get_len(fd, unit, selector)
+        let cur = len_res
             .and_then(|n| get_cur(fd, unit, selector, n))
             .map(|v| format!("{v:02x?}"))
             .unwrap_or_else(|e| format!("refused ({e})"));
+        let extra = if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
+            || selector == crate::uvc_descriptor::MSXU_METADATA
+        {
+            match len_res.and_then(|n| get_of(fd, unit, selector, UVC_GET_MAX, n)) {
+                Ok(max_bytes) => {
+                    let mut suffix = format!(" max={max_bytes:02x?}");
+                    if selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION {
+                        if let Some(ifaces) = parse_face_auth_get_max_interfaces(&max_bytes) {
+                            let formatted: Vec<String> = ifaces
+                                .into_iter()
+                                .map(|(iface, mode_bits)| {
+                                    format!(
+                                        "iface 0x{iface:02x} ({})",
+                                        format_face_auth_mode_bits(mode_bits)
+                                    )
+                                })
+                                .collect();
+                            if formatted.is_empty() {
+                                suffix.push_str(" ir_interfaces=[none]");
+                            } else {
+                                suffix.push_str(&format!(
+                                    " ir_interfaces=[{}]",
+                                    formatted.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                    suffix
+                }
+                Err(e) => format!(" max=refused ({e})"),
+            }
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}\n"
+            "  {name} (sel {selector:02x}): info={info} len={len} def={def} cur={cur}{extra}\n"
         ));
     }
     Ok(out)
@@ -2797,6 +2833,375 @@ impl Drop for StreamMode {
             );
         }
     }
+}
+
+/// Low-level UVC XU I/O seam for best-effort `MSXU_CONTROL_METADATA` (`0x09`)
+/// opt-in, so unit tests can exercise every stand-down, write, crash-claim,
+/// and restore path without hardware.
+trait MetadataXuIo: Send + Sync {
+    fn get_info(&self, unit: u8, selector: u8) -> XuResult<u8>;
+    fn get_len(&self, unit: u8, selector: u8) -> XuResult<usize>;
+    fn get_max(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn get_cur(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>>;
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()>;
+    fn set_cur_restore(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.set_cur(unit, selector, data)
+    }
+}
+
+struct V4lMetadataXuIo {
+    handle: std::sync::Arc<v4l::device::Handle>,
+    lease: Option<crate::lease::CameraLease>,
+}
+
+impl V4lMetadataXuIo {
+    fn with_lease<T>(&self, f: impl FnOnce() -> XuResult<T>) -> XuResult<T> {
+        if let Some(lease) = &self.lease {
+            lease.run_active(f)
+        } else {
+            f()
+        }
+    }
+}
+
+impl MetadataXuIo for V4lMetadataXuIo {
+    fn get_info(&self, unit: u8, selector: u8) -> XuResult<u8> {
+        self.with_lease(|| get_info(self.handle.fd(), unit, selector))
+    }
+    fn get_len(&self, unit: u8, selector: u8) -> XuResult<usize> {
+        self.with_lease(|| get_len(self.handle.fd(), unit, selector))
+    }
+    fn get_max(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+        self.with_lease(|| get_of(self.handle.fd(), unit, selector, UVC_GET_MAX, len))
+    }
+    fn get_cur(&self, unit: u8, selector: u8, len: usize) -> XuResult<Vec<u8>> {
+        self.with_lease(|| get_cur(self.handle.fd(), unit, selector, len))
+    }
+    fn set_cur(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.with_lease(|| set_cur(self.handle.fd(), unit, selector, data))
+    }
+    fn set_cur_restore(&self, unit: u8, selector: u8, data: &[u8]) -> XuResult<()> {
+        self.with_lease(|| {
+            let fd = self.handle.fd();
+            if let Some(lease) = self.lease.as_ref().filter(|l| l.is_split_pair()) {
+                let endpoint = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                    .map_err(|_| XuError::Unresponsive(libc::ESTALE))?;
+                let endpoint = endpoint
+                    .to_str()
+                    .ok_or(XuError::Unresponsive(libc::ESTALE))?;
+                lease
+                    .require_restore_fd(endpoint, fd)
+                    .map_err(|_| XuError::Unresponsive(libc::ESTALE))?;
+                set_cur_admitted(fd, unit, selector, data)
+            } else {
+                set_cur(fd, unit, selector, data)
+            }
+        })
+    }
+}
+
+/// Best-effort RAII guard holding an opt-in `MSXU_CONTROL_METADATA` (`0x09`)
+/// enable for one IR session and restoring the displaced value (`0`) after
+/// stream shutdown.
+///
+/// Completely isolated from [`StreamMode`] (`0x06`/`0x0A`): uses its own
+/// `{filing_key}-msxu09` record and lock so a failure or leftover here never
+/// collides with or blocks emitter activation or authentication.
+pub(crate) struct MetadataOptInGuard {
+    io: std::sync::Arc<dyn MetadataXuIo>,
+    unit: u8,
+    applied: Vec<u8>,
+    restore: Vec<u8>,
+    armed: bool,
+    record: Option<crate::stream_record::StreamRecord>,
+    producer: Option<crate::capture_shutdown::Producer>,
+}
+
+impl MetadataOptInGuard {
+    fn armed(
+        io: std::sync::Arc<dyn MetadataXuIo>,
+        unit: u8,
+        applied: Vec<u8>,
+        restore: Vec<u8>,
+        record: crate::stream_record::StreamRecord,
+    ) -> Self {
+        Self {
+            io,
+            unit,
+            applied,
+            restore,
+            armed: true,
+            record: Some(record),
+            producer: None,
+        }
+    }
+
+    pub(crate) fn with_producer(mut self, producer: crate::capture_shutdown::Producer) -> Self {
+        self.producer = Some(producer);
+        self
+    }
+
+    fn restore_best_effort(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let selector = crate::uvc_descriptor::MSXU_METADATA;
+        let record = match self.record.take() {
+            Some(record) => match record.retire() {
+                Ok(record) => Some(record),
+                Err(boxed) => {
+                    let (record, why) = *boxed;
+                    drop(record);
+                    irlume_common::dlog!(
+                        "[ir_metadata] MSXU 0x09 restore skipped: cannot retire record ({why})"
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
+        let outcome = match self.io.get_cur(self.unit, selector, self.applied.len()) {
+            Ok(now) if now != self.applied => {
+                irlume_common::dlog!(
+                    "[ir_metadata] leaving unit{}/sel{selector} at {:02x?}: value changed externally",
+                    self.unit,
+                    now
+                );
+                Ok(())
+            }
+            Ok(_) => self
+                .io
+                .set_cur_restore(self.unit, selector, &self.restore)
+                .and_then(|()| {
+                    let restored = self.io.get_cur(self.unit, selector, self.restore.len())?;
+                    if restored == self.restore {
+                        Ok(())
+                    } else {
+                        Err(XuError::Unresponsive(libc::EIO))
+                    }
+                }),
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(()) => {
+                if let Some(record) = record {
+                    if let Err(why) = record.resolve() {
+                        irlume_common::dlog!(
+                            "[ir_metadata] MSXU 0x09 record cleanup failed: {why}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                irlume_common::dlog!(
+                    "[ir_metadata] MSXU 0x09 restore on unit{} failed: {err}",
+                    self.unit
+                );
+                if let Some(record) = record {
+                    if let Err(boxed) = record.mark_applied() {
+                        let why = boxed.1;
+                        irlume_common::dlog!(
+                            "[ir_metadata] MSXU 0x09 record re-promotion failed: {why}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MetadataOptInGuard {
+    fn drop(&mut self) {
+        if let Some(producer) = self.producer.take() {
+            if !producer.is_quiescent() {
+                let owner = Self {
+                    io: std::sync::Arc::clone(&self.io),
+                    unit: self.unit,
+                    applied: std::mem::take(&mut self.applied),
+                    restore: std::mem::take(&mut self.restore),
+                    armed: self.armed,
+                    record: self.record.take(),
+                    producer: None,
+                };
+                self.armed = false;
+                producer.after_stop(owner);
+                return;
+            }
+        }
+        self.restore_best_effort();
+    }
+}
+
+/// Best-effort opt-in for `MSXU_CONTROL_METADATA` (`0x09`) on an already-leased
+/// IR file descriptor before `STREAMON`.
+///
+/// Strictly gated by USB descriptor advertisement (`MSXU_METADATA`), read-write
+/// `GET_INFO` (`GET | SET`), `GET_LEN == 4`, `GET_MAX > 0`, `GET_CUR == 0`,
+/// `IRLUME_IR_EMITTER != off/none`, `IRLUME_NO_ILLUM_META != 1`, and zero
+/// foreign consumers on `device`. Any failure is logged via `dlog!` and
+/// returns `None` without ever blocking camera open or emitter control.
+pub(crate) fn enable_metadata_opt_in(
+    handle: std::sync::Arc<v4l::device::Handle>,
+    device: &str,
+    lease: Option<crate::lease::CameraLease>,
+) -> Option<MetadataOptInGuard> {
+    if emitter_explicitly_disabled()
+        || std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1")
+    {
+        return None;
+    }
+    let id = match crate::uvc_descriptor::identity_from_fd(handle.fd()) {
+        Ok(id) => id,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (identity unreadable: {err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let io = std::sync::Arc::new(V4lMetadataXuIo { handle, lease });
+    enable_metadata_opt_in_with_io(io, device, &id, std::path::Path::new("/proc"))
+}
+
+fn enable_metadata_opt_in_with_io(
+    io: std::sync::Arc<dyn MetadataXuIo>,
+    device: &str,
+    id: &crate::uvc_descriptor::CameraIdentity,
+    proc_root: &std::path::Path,
+) -> Option<MetadataOptInGuard> {
+    const UVC_INFO_GET_SET: u8 = 0x03;
+    const METADATA_CTRL_LEN: usize = 4;
+    let selector = crate::uvc_descriptor::MSXU_METADATA;
+
+    if emitter_explicitly_disabled()
+        || std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1")
+    {
+        return None;
+    }
+    if foreign_consumers(proc_root, device, std::process::id()).stands_down() {
+        irlume_common::dlog!(
+            "[ir_metadata] {}: skipping MSXU 0x09 opt-in (foreign consumer holds node)",
+            crate::camera_text(device)
+        );
+        return None;
+    }
+    let ms = id.microsoft_xu()?;
+    if !ms.advertises(selector) {
+        return None;
+    }
+    let unit = ms.unit_id;
+    let info = match io.get_info(unit, selector) {
+        Ok(info) => info,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_INFO refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if info & UVC_INFO_GET_SET != UVC_INFO_GET_SET {
+        return None;
+    }
+    let len = match io.get_len(unit, selector) {
+        Ok(len) => len,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_LEN refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if len != METADATA_CTRL_LEN {
+        return None;
+    }
+    let max_bytes = match io.get_max(unit, selector, METADATA_CTRL_LEN) {
+        Ok(bytes) if bytes.len() == METADATA_CTRL_LEN => bytes,
+        Ok(_) => return None,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_MAX refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let max_val = u32::from_le_bytes(max_bytes.as_slice().try_into().ok()?);
+    if max_val == 0 {
+        return None;
+    }
+    let lock = match crate::stream_record::acquire_for_selector(id, selector) {
+        Ok(lock) => lock,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (lock unavailable: {err:?})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let cur_bytes = match io.get_cur(unit, selector, METADATA_CTRL_LEN) {
+        Ok(bytes) if bytes.len() == METADATA_CTRL_LEN => bytes,
+        Ok(_) => return None,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 GET_CUR refused ({err})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    let cur_val = u32::from_le_bytes(cur_bytes.as_slice().try_into().ok()?);
+    if cur_val > 0 {
+        // Metadata is already enabled: never issue a forward SET_CUR. Only
+        // claim if a confirmed irlume crash record matches these exact bytes.
+        return crate::stream_record::claim_for_selector(lock, id, unit, selector, &cur_bytes).map(
+            |(displaced, record)| MetadataOptInGuard::armed(io, unit, cur_bytes, displaced, record),
+        );
+    }
+    let record = match crate::stream_record::save_for_selector(
+        lock, id, unit, selector, &max_bytes, &cur_bytes,
+    ) {
+        Ok(record) => record,
+        Err(err) => {
+            irlume_common::dlog!(
+                "[ir_metadata] {}: skipping MSXU 0x09 opt-in (cannot record write: {err:?})",
+                crate::camera_text(device)
+            );
+            return None;
+        }
+    };
+    if let Err(err) = io.set_cur(unit, selector, &max_bytes) {
+        irlume_common::dlog!(
+            "[ir_metadata] {}: MSXU 0x09 SET_CUR({max_val}) failed ({err})",
+            crate::camera_text(device)
+        );
+        if let Err(why) = record.resolve() {
+            irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+        }
+        return None;
+    }
+    let record = match record.mark_applied() {
+        Ok(record) => record,
+        Err(boxed) => {
+            let (record, why) = *boxed;
+            irlume_common::dlog!(
+                "[ir_metadata] {}: MSXU 0x09 enabled ({max_val} B) but confirmation failed ({why})",
+                crate::camera_text(device)
+            );
+            record
+        }
+    };
+    irlume_common::dlog!(
+        "[ir_metadata] {}: enabled MSXU 0x09 metadata (dwValue={max_val})",
+        crate::camera_text(device)
+    );
+    Some(MetadataOptInGuard::armed(
+        io, unit, max_bytes, cur_bytes, record,
+    ))
 }
 
 #[cfg(test)]
@@ -5496,6 +5901,62 @@ pub(crate) fn face_auth_payload(def: &[u8], max: &[u8]) -> std::result::Result<V
     }
 
     Ok(out)
+}
+
+/// Decode a read-only `MSXU_CONTROL_FACE_AUTHENTICATION` (`0x06`) `GET_MAX`
+/// payload into `(bInterfaceNumber, mode_bits)` pairs (Microsoft Extensions to
+/// UVC 1.5 section 2.2.2.6).
+///
+/// Layout: 1-byte `bNumEntries`, followed by `bNumEntries` 8-byte entries
+/// (`bInterfaceNumber` + 7-byte little-endian `bmControlFlags` where only
+/// `D0..D2` are defined and `D3..D55` are reserved zero), followed by optional
+/// zero-valued vendor padding. Returns `None` on empty, truncated, duplicate-
+/// interface, nonzero-reserved, or nonzero-padding payloads.
+pub(crate) fn parse_face_auth_get_max_interfaces(payload: &[u8]) -> Option<Vec<(u8, u8)>> {
+    const DEFINED_MODES: u8 = 0x07;
+    let entries = usize::from(*payload.first()?);
+    let tail = 1usize.checked_add(entries.checked_mul(8)?)?;
+    if payload.len() < tail {
+        return None;
+    }
+    if payload[tail..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries);
+    for i in 0..entries {
+        let at = 1 + i * 8;
+        let interface = payload[at];
+        if out.iter().any(|&(seen, _)| seen == interface) {
+            return None;
+        }
+        let flags = payload[at + 1];
+        if flags & !DEFINED_MODES != 0 {
+            return None;
+        }
+        if payload[at + 2..at + 8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.push((interface, flags & DEFINED_MODES));
+    }
+    Some(out)
+}
+
+fn format_face_auth_mode_bits(mode_bits: u8) -> String {
+    let mut labels = Vec::with_capacity(3);
+    if mode_bits & (1 << 0) != 0 {
+        labels.push("D0");
+    }
+    if mode_bits & (1 << 1) != 0 {
+        labels.push("D1");
+    }
+    if mode_bits & (1 << 2) != 0 {
+        labels.push("D2");
+    }
+    if labels.is_empty() {
+        "none".into()
+    } else {
+        labels.join("|")
+    }
 }
 
 /// Read a Face Authentication `SET_CUR` payload back as promotion evidence.
@@ -12524,5 +12985,321 @@ mod tests {
             already, wanted,
             "the state a working camera is already in is what setup would write"
         );
+    }
+
+    #[test]
+    fn parse_face_auth_get_max_interfaces_decodes_valid_and_rejects_malformed() {
+        // Microsoft UVC 1.5 section 2.2.2.6 example: interface 0x03 (D0|D1 = 3)
+        // and interface 0x0b (D1 = 2).
+        let valid = [2, 3, 3, 0, 0, 0, 0, 0, 0, 11, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&valid),
+            Some(vec![(3, 3), (11, 2)])
+        );
+        // Zero entries (with or without zero trailing padding).
+        assert_eq!(parse_face_auth_get_max_interfaces(&[0]), Some(vec![]));
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[0, 0, 0, 0]),
+            Some(vec![])
+        );
+        // Empty, truncated, nonzero reserved bits D3..D55, nonzero trailing
+        // padding, and duplicate interface numbers are all rejected.
+        assert_eq!(parse_face_auth_get_max_interfaces(&[]), None);
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 0x08, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0, 0, 0, 1]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[1, 3, 2, 0, 0, 0, 0, 0, 0, 1]),
+            None
+        );
+        assert_eq!(
+            parse_face_auth_get_max_interfaces(&[
+                2, 3, 2, 0, 0, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn metadata_opt_in_stands_down_on_env_disable_or_nonzero_cur_or_foreign_consumers() {
+        use std::sync::{Arc, Mutex};
+
+        let _env = crate::testenv::env_lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-msxu09-opt-in-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _state = crate::testenv::EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let _emitter_unset = crate::testenv::EnvGuard::unset("IRLUME_IR_EMITTER");
+        let _meta_unset = crate::testenv::EnvGuard::unset("IRLUME_NO_ILLUM_META");
+
+        // Build a valid single-configuration CameraIdentity advertising MSXU
+        // unit 14 with selector 0x06 (D5) and selector 0x09 (D8).
+        let mut desc = vec![
+            18, 1, 0, 2, 0, 0, 0, 64, 0x77, 0x32, 0x59, 0, 0, 1, 0, 0, 0, 1,
+        ];
+        desc.extend_from_slice(&[9, 2, 0, 0, 1, 1, 0, 0x80, 50]);
+        desc.extend_from_slice(&[9, 4, 2, 0, 0, 0x0e, 1, 0, 0]);
+        desc.extend_from_slice(&[27, 0x24, 6, 14]);
+        desc.extend_from_slice(&crate::uvc_descriptor::MS_CAMERA_CONTROL_XU);
+        // bNumControls = 2, bNrInPins = 1, baSourceID = [1], bControlSize = 2,
+        // bmControls = [0x20 (sel 6), 0x01 (sel 9)], iExtension = 0.
+        desc.extend_from_slice(&[2, 1, 1, 2, 0x20, 0x01, 0]);
+        let id = crate::uvc_descriptor::CameraIdentity {
+            descriptors: desc,
+            active_configuration: 1,
+            interface_number: 2,
+            vid: 0x3277,
+            pid: 0x0059,
+            serial: None,
+            usb_devpath: "/devices/synthetic-msxu09".into(),
+        };
+        let record_path = dir.join("ir-emitter-stream").join(format!(
+            "{}.json",
+            crate::stream_record::filing_key_for_selector(
+                &id,
+                crate::uvc_descriptor::MSXU_METADATA
+            )
+        ));
+
+        struct MockState {
+            info: u8,
+            len: usize,
+            max: Vec<u8>,
+            cur: Vec<u8>,
+            fail_set: bool,
+            writes: Vec<Vec<u8>>,
+            prepared_observed_before_write: bool,
+            record_path: std::path::PathBuf,
+        }
+        struct MockIo(Arc<Mutex<MockState>>);
+        impl MetadataXuIo for MockIo {
+            fn get_info(&self, _unit: u8, _selector: u8) -> XuResult<u8> {
+                Ok(self.0.lock().unwrap().info)
+            }
+            fn get_len(&self, _unit: u8, _selector: u8) -> XuResult<usize> {
+                Ok(self.0.lock().unwrap().len)
+            }
+            fn get_max(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                Ok(self.0.lock().unwrap().max.clone())
+            }
+            fn get_cur(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                Ok(self.0.lock().unwrap().cur.clone())
+            }
+            fn set_cur(&self, _unit: u8, _selector: u8, data: &[u8]) -> XuResult<()> {
+                let mut state = self.0.lock().unwrap();
+                if let Ok(body) = std::fs::read_to_string(&state.record_path) {
+                    if let Ok(rec) =
+                        serde_json::from_str::<crate::stream_record::StreamWrite>(&body)
+                    {
+                        if rec.state == crate::stream_record::WriteState::Prepared {
+                            state.prepared_observed_before_write = true;
+                        }
+                    }
+                }
+                state.writes.push(data.to_vec());
+                if state.fail_set {
+                    return Err(XuError::Unsupported);
+                }
+                state.cur = data.to_vec();
+                Ok(())
+            }
+        }
+
+        let empty_proc = dir.join("proc-empty");
+        std::fs::create_dir_all(&empty_proc).unwrap();
+        let foreign_proc = dir.join("proc-foreign");
+        std::fs::create_dir_all(foreign_proc.join("4242/fd")).unwrap();
+        std::fs::write(foreign_proc.join("4242/comm"), "cheese\n").unwrap();
+        std::os::unix::fs::symlink("/dev/video2", foreign_proc.join("4242/fd/3")).unwrap();
+
+        let make_state = |cur: u32, max: u32| {
+            Arc::new(Mutex::new(MockState {
+                info: 0x03,
+                len: 4,
+                max: max.to_le_bytes().to_vec(),
+                cur: cur.to_le_bytes().to_vec(),
+                fail_set: false,
+                writes: Vec::new(),
+                prepared_observed_before_write: false,
+                record_path: record_path.clone(),
+            }))
+        };
+
+        // (a1) IRLUME_IR_EMITTER=off performs zero writes.
+        {
+            let _off = crate::testenv::EnvGuard::set("IRLUME_IR_EMITTER", "off");
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (a2) IRLUME_NO_ILLUM_META=1 performs zero writes.
+        {
+            let _no_meta = crate::testenv::EnvGuard::set("IRLUME_NO_ILLUM_META", "1");
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (a3) Foreign consumer holding /dev/video2 performs zero writes.
+        {
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &foreign_proc,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (b) Non-zero GET_CUR (> 0) with no leftover record performs zero writes.
+        {
+            let state = make_state(4096, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (b2) Read-only GET_INFO (0x01), GET_LEN != 4, or GET_MAX == 0 perform zero writes.
+        for (info, len, max) in [(0x01u8, 4usize, 4096u32), (0x03, 8, 4096), (0x03, 4, 0)] {
+            let state = make_state(0, max);
+            {
+                let mut s = state.lock().unwrap();
+                s.info = info;
+                s.len = len;
+            }
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+        }
+
+        // (c) cur == 0 && max > 0 writes Prepared -> SET_CUR(max) -> Applied,
+        // then restores 0 and removes record on drop.
+        {
+            let state = make_state(0, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            )
+            .expect("opt-in guard must arm when cur == 0 && max > 0");
+            assert!(
+                state.lock().unwrap().prepared_observed_before_write,
+                "Prepared record must be on disk before SET_CUR"
+            );
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![4096u32.to_le_bytes().to_vec()]
+            );
+            let stored: crate::stream_record::StreamWrite =
+                serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+            assert_eq!(stored.state, crate::stream_record::WriteState::Applied);
+            assert_eq!(stored.selector, crate::uvc_descriptor::MSXU_METADATA);
+
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![4096u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()]
+            );
+            assert_eq!(state.lock().unwrap().cur, 0u32.to_le_bytes().to_vec());
+            assert!(!record_path.exists(), "record removed after clean restore");
+        }
+
+        // (d) ioctl SET_CUR failure cleans up Prepared record and returns None cleanly.
+        {
+            let state = make_state(0, 4096);
+            state.lock().unwrap().fail_set = true;
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            );
+            assert!(guard.is_none());
+            assert!(
+                !record_path.exists(),
+                "failed SET_CUR removes prepared record"
+            );
+        }
+
+        // (e) Crash leftover claim: cur == max with Applied record on disk
+        // performs zero forward write, arms restore, and restores 0 on drop.
+        {
+            let lock = crate::stream_record::acquire_for_selector(
+                &id,
+                crate::uvc_descriptor::MSXU_METADATA,
+            )
+            .unwrap();
+            drop(
+                crate::stream_record::save_for_selector(
+                    lock,
+                    &id,
+                    14,
+                    crate::uvc_descriptor::MSXU_METADATA,
+                    &4096u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                )
+                .unwrap()
+                .mark_applied()
+                .unwrap(),
+            );
+            let state = make_state(4096, 4096);
+            let guard = enable_metadata_opt_in_with_io(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+            )
+            .expect("applied 0x09 leftover must be claimed");
+            assert!(
+                state.lock().unwrap().writes.is_empty(),
+                "claiming already-applied 0x09 leftover must not issue a forward write"
+            );
+            drop(guard);
+            assert_eq!(
+                state.lock().unwrap().writes,
+                vec![0u32.to_le_bytes().to_vec()]
+            );
+            assert!(
+                !record_path.exists(),
+                "claimed leftover removed after restore"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

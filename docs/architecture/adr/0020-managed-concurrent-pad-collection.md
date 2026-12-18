@@ -125,9 +125,10 @@ screen's, and every other rule of this ADR applies unchanged.
 ## Amendment 2026-11-17: required execution failure stops retry
 
 Ordinary eager identity materialization and its error precedence remain.
-Managed non-Live/dark preparation also stays eager. The managed collector's
-visible-Live optimization, pending-evidence collection and stopping rules
-do not change.
+Managed non-Live/dark preparation also stays eager (amended 2026-12-18 below
+for pure presence-retryable refusals with no recorded PAD execution failure).
+The managed collector's visible-Live optimization, pending-evidence collection
+and stopping rules do not change.
 
 Final shared admission first selects the existing decision, including
 authority checks and terminal refusals. Only an otherwise-presence-retryable
@@ -173,3 +174,29 @@ sample (`remaining >= costliest_sample`, capped by a defensive upper bound):
 - Every retried sample still passes `process_pair_while_draining`, live
   runtime-contract checks, and strictly advancing disjoint `PairWindows`.
   No threshold, vote count, retry ceiling, or teardown ordering changes.
+
+## Amendment 2026-12-18: presence retries defer identity materialization
+
+In `v0.18.0` field traces (#1399), pure presence-retryable `Uncertain` samples
+inside the managed concurrent collector still ran eager ArcFace identity
+inference (`904.8 ms` cold on the first attempt and `568.8 ms` across two warm
+retries on the second) even though those embeddings were discarded immediately
+on retry or final liveness refusal.
+
+The managed concurrent collector now skips identity materialization for samples
+that satisfy the tightened held-pair presence-retry predicate (framing, washout,
+or missing-face `Uncertain`, or lit `SpoofNoIrFace`, with no recorded PAD
+execution failure including non-finite scores, and not a dark-IR candidate):
+
+- Partial RGB PAD votes still clear (`vit_scores.clear()`) and attempt facts
+  still update before retrying or settling.
+- If the collector settles on a deferred presence refusal (budget or retry
+  ceiling reached), final admission still checks pinned enrollment and split
+  boundaries (`attempt_boundary_refusal`) before returning the exact liveness
+  refusal without running identity inference.
+- Dark-IR candidates (`!has_rgb && has_ir`), terminal `Spoof` verdicts,
+  faceless `SpoofNoIrFace`, `ExposureUnmeasurable`, any sample carrying a
+  recorded PAD execution failure (`Unavailable`, `InferenceFailed`, or
+  non-finite score), and all ordinary attempts outside the managed concurrent
+  collector retain eager identity materialization and its existing error
+  precedence.

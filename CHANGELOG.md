@@ -5,6 +5,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Defer ArcFace identity inference on pure presence-retryable non-Live samples
+  (framing, washout, or missing-face `Uncertain`, and lit `SpoofNoIrFace`, with
+  no recorded PAD execution failure) inside the managed concurrent PAD
+  collector, avoiding wasted identity work on discarded retries while preserving
+  dark-IR, PAD-failure, enrollment-boundary, and ordinary eager precedence
+  (ADR-0020 amendment 2026-12-18, #1399).
+
 ### Added
 
 - Add a zero-dependency static GitHub Pages landing site (`site/`) with dark

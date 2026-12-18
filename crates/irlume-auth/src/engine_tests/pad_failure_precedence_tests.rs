@@ -226,7 +226,12 @@ fn framing_with_produced_ir_evidence_remains_retryable_in_both_routes() {
 
     for (managed, scene, result, identities) in results {
         let outcome = result.unwrap();
-        assert_eq!(identities, 1);
+        let expected_identities =
+            usize::from(!managed || matches!(scene, Scene::DarkLit | Scene::DarkClipped));
+        assert_eq!(
+            identities, expected_identities,
+            "managed visible presence retries defer identity; ordinary and dark-IR stay eager: managed={managed}, {scene:?}"
+        );
         assert_eq!(
             outcome.kind,
             if matches!(scene, Scene::VisibleLowConfidenceIr) {
@@ -325,7 +330,13 @@ fn outer_grace_stops_on_required_ir_failure_but_still_retries_framing() {
     for (managed, scene, should_retry, observed) in results {
         let outcome = observed.result.unwrap();
         assert!(!observed.fallback && !observed.deferred);
-        assert_eq!(observed.identities, 1);
+        let expected_identities = usize::from(
+            !managed || !should_retry || matches!(scene, Scene::DarkLit | Scene::DarkClipped),
+        );
+        assert_eq!(
+            observed.identities, expected_identities,
+            "managed visible framing retry defers identity while failures and dark-IR stay eager: managed={managed}, {scene:?}, retry={should_retry}"
+        );
         assert_eq!(
             observed.captures,
             if should_retry { 2 } else { 1 },
@@ -372,6 +383,7 @@ fn rescued_low_confidence_ir_failure_stops_missing_face_grace_retry() {
             (PadEvidence::InferenceFailed, false),
         ] {
             results.push((
+                managed,
                 should_retry,
                 outer_case(
                     &mut state.engine,
@@ -384,10 +396,14 @@ fn rescued_low_confidence_ir_failure_stops_missing_face_grace_retry() {
     }
     drop(state);
 
-    for (should_retry, observed) in results {
+    for (managed, should_retry, observed) in results {
         let outcome = observed.result.unwrap();
         assert!(!observed.fallback && !observed.deferred);
-        assert_eq!(observed.identities, 1);
+        let expected_identities = usize::from(!managed || !should_retry);
+        assert_eq!(
+            observed.identities, expected_identities,
+            "managed SpoofNoIrFace retry defers identity while failures and ordinary stay eager: managed={managed}, retry={should_retry}"
+        );
         assert_eq!(
             observed.captures,
             if should_retry { 2 } else { 1 },
@@ -628,14 +644,18 @@ fn absence_inapplicability_and_finite_scores_do_not_invent_execution_failure() {
                 &identities,
                 &paired_enrollment(),
             );
-            results.push((kind, result, identities.get()));
+            results.push((managed, kind, result, identities.get()));
         }
     }
     drop(state);
 
-    for (kind, result, identities) in results {
+    for (managed, kind, result, identities) in results {
         let outcome = result.unwrap();
-        assert_eq!(identities, 1);
+        assert_eq!(
+            identities,
+            usize::from(!managed),
+            "managed non-failure presence retries defer identity while ordinary stays eager: managed={managed}, {kind:?}"
+        );
         assert_eq!(outcome.kind, kind);
         assert!(presence_retryable(&outcome));
         assert!(!outcome.granted && !outcome.live);

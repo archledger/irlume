@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Open paired RGB and IR endpoints concurrently under the held
+  `CameraOperationSession` lease (`open_pair`) during authentication,
+  assessment, verification self-tests, and enrollment, overlapping per-node
+  device pinning, privacy checks, and V4L2 negotiation on slower USB 2.0
+  cameras with one-shot sequential fallback on transient USB/V4L2 open
+  contention and without weakening ADR-0029 selection order (#1399).
+
 - Retain validated post-flush and post-AE-warmup frames from a clean paired
   rate-establishment pass after a bounded priming or Pass 1 parked startup
   buffer is isolated and discarded, while keeping in-pass parks, session

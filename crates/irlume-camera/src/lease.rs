@@ -1073,6 +1073,62 @@ impl CameraOperationSession {
             .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
     }
 
+    /// Open an RGB and IR endpoint pair concurrently under this operation lease.
+    ///
+    /// Each side still enforces endpoint coverage, lease validation, device
+    /// pinning, and privacy boundaries under its own thread-local active
+    /// operation scope (ADR-0029). If the endpoints alias, OS thread creation
+    /// fails, or concurrent open hits a transient USB/V4L2 open contention
+    /// error (`EIO`/`EAGAIN`/`ENOSPC`/`EPIPE`/`EPROTO`/`ETIMEDOUT`) while
+    /// neither side hit a privacy, lease, busy, shutdown, or pinning refusal,
+    /// drops both handles and falls back once to sequential RGB-then-IR open.
+    /// Returns `(rgb_result, ir_result)` in the same order as
+    /// `(self.open_rgb(rgb_endpoint), self.open_ir(ir_endpoint))`.
+    ///
+    /// # Panics
+    ///
+    /// Propagates a panic from either endpoint open after joining the scoped
+    /// companion worker.
+    pub fn open_pair(
+        &self,
+        rgb_endpoint: &str,
+        ir_endpoint: &str,
+    ) -> (
+        irlume_common::Result<crate::RgbCamera>,
+        irlume_common::Result<crate::IrCamera>,
+    ) {
+        if rgb_endpoint == ir_endpoint {
+            return (self.open_rgb(rgb_endpoint), self.open_ir(ir_endpoint));
+        }
+        let pair = std::thread::scope(|scope| {
+            let spawn_result = std::thread::Builder::new()
+                .name("irlume-open-ir".into())
+                .spawn_scoped(
+                    scope,
+                    crate::hostfs::inherit(crate::backend::inherit_test_supervisor(|| {
+                        self.open_ir(ir_endpoint)
+                    })),
+                );
+            let Ok(ir_thread) = spawn_result else {
+                return None;
+            };
+            let rgb = self.open_rgb(rgb_endpoint);
+            let ir = ir_thread
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            Some((rgb, ir))
+        });
+        let Some((rgb, ir)) = pair else {
+            return (self.open_rgb(rgb_endpoint), self.open_ir(ir_endpoint));
+        };
+        if should_retry_pair_open_sequentially(&rgb, &ir) {
+            drop(rgb);
+            drop(ir);
+            return (self.open_rgb(rgb_endpoint), self.open_ir(ir_endpoint));
+        }
+        (rgb, ir)
+    }
+
     pub fn state(&self) -> CameraSessionState {
         self.lease.state()
     }
@@ -1158,6 +1214,38 @@ impl Drop for CameraOperationSession {
                 | CameraSessionState::Released
         ) {
             self.lease.set_state(CameraSessionState::Released);
+        }
+    }
+}
+
+pub(crate) fn is_recoverable_pair_open_contention(error: &irlume_common::Error) -> bool {
+    let irlume_common::Error::CameraUnavailable(msg) = error else {
+        return false;
+    };
+    const RECOVERABLE_ERRNOS: [i32; 6] = [
+        libc::EIO,
+        libc::EAGAIN,
+        libc::ENOSPC,
+        libc::EPIPE,
+        libc::EPROTO,
+        libc::ETIMEDOUT,
+    ];
+    msg.split("(os error ")
+        .skip(1)
+        .filter_map(|rest| rest.split(')').next()?.parse::<i32>().ok())
+        .any(|code| RECOVERABLE_ERRNOS.contains(&code))
+}
+
+pub(crate) fn should_retry_pair_open_sequentially<R, I>(
+    rgb: &irlume_common::Result<R>,
+    ir: &irlume_common::Result<I>,
+) -> bool {
+    match (rgb, ir) {
+        (Ok(_), Ok(_)) => false,
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => is_recoverable_pair_open_contention(err),
+        (Err(rgb_err), Err(ir_err)) => {
+            is_recoverable_pair_open_contention(rgb_err)
+                && is_recoverable_pair_open_contention(ir_err)
         }
     }
 }

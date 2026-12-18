@@ -1371,6 +1371,7 @@ fn split_runtime_keeps_the_split_route_off_every_ordinary_lowering() {
         "assess_with_fresh_pair",
         ".open_rgb(",
         ".open_ir(",
+        ".open_pair(",
         "dispatch_after_authorization",
         "EnrollmentRoute::Ordinary",
         "split_pair:",

@@ -124,7 +124,10 @@ fn split_dispatch_order(call: &str) -> Result<(), &'static str> {
         .find(ACQUIRE)
         .ok_or("the call acquires its camera operation")?;
     let open = call
-        .find(OPEN_RGB)
+        .find("camera_operation.open_pair")
+        .into_iter()
+        .chain(call.find(OPEN_RGB))
+        .min()
         .ok_or("the call opens its leased RGB side")?;
     let dispatch = call[acquire..]
         .find(DISPATCH)

@@ -5815,10 +5815,7 @@ impl Engine {
                     return self.assess_rgb_only_with_diagnostics(diagnostics);
                 }
                 if !selection.is_sequential() {
-                    let held_cams = match (
-                        operation.open_rgb(&self.rgb_dev),
-                        operation.open_ir(&self.ir_dev),
-                    ) {
+                    let held_cams = match operation.open_pair(&self.rgb_dev, &self.ir_dev) {
                         (Ok(rgb), Ok(ir)) => Some((rgb, ir)),
                         _ => None,
                     };
@@ -6057,7 +6054,7 @@ impl Engine {
             ));
         }
 
-        let resolved_cams = match (operation.open_rgb(&rgb_dev), operation.open_ir(&ir_dev)) {
+        let resolved_cams = match operation.open_pair(&rgb_dev, &ir_dev) {
             (Ok(rgb), Ok(ir)) => Some((rgb, ir)),
             _ => None,
         };
@@ -8594,10 +8591,7 @@ impl Engine {
         // keep the negotiated RGB handle for the grouped convenience
         // collector; otherwise the pair semantics are unchanged.
         let (resolved_cams, rgb_only_cam) = if self.ir_available {
-            match (
-                camera_operation.open_rgb(&rgb_dev),
-                camera_operation.open_ir(&ir_dev),
-            ) {
+            match camera_operation.open_pair(&rgb_dev, &ir_dev) {
                 (Ok(rgb), Ok(ir)) => (Some((rgb, ir)), None),
                 _ => (None, None),
             }
@@ -10152,7 +10146,7 @@ impl Engine {
             .map_err(lease_unavailable)?;
         self.validate_camera_request()?;
         let cams = if use_ir {
-            match (operation.open_rgb(&rgb_dev), operation.open_ir(&ir_dev)) {
+            match operation.open_pair(&rgb_dev, &ir_dev) {
                 (Ok(r), Ok(i)) => Some((r, i)),
                 _ => None,
             }
@@ -10538,7 +10532,7 @@ impl Engine {
             Ok(operation) => operation,
             Err(_) => return false,
         };
-        let cams = match (operation.open_rgb(&rgb_dev), operation.open_ir(&ir_dev)) {
+        let cams = match operation.open_pair(&rgb_dev, &ir_dev) {
             (Ok(r), Ok(i)) => (r, i),
             _ => return false,
         };

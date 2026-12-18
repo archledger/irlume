@@ -1,16 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Overview: the machine's face-auth status as a native Kirigami form, the
-// launch actions that delegate to the TUI, and the deeper pages. Mirrors
-// the Quick Settings / Mouse page idiom: FormLayout rows with right-aligned
-// labels, section separators, footer actions, no cards.
-//
-// Every FormLayout child here is static. Kirigami's FormLayout reads
-// FormData only from its direct children and orders rows by child order,
-// which a Repeater does not keep; so the forms have no Repeater. The form
-// is split in two twinned halves only so that the "no status" message can
-// sit between the version and the navigation buttons.
+// Overview: the machine's face-auth readiness card, grouped Plasma 6 status
+// cards with inline TUI handoff buttons, and navigation rows for deeper
+// read-only pages. Strictly read-only over Machine API contract 1 with one
+// status query per view render and zero background polling.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -36,15 +30,12 @@ KCMUtils.SimpleKCM {
     // The module looks for the irlume command once; without it, asking
     // again cannot help.
     readonly property bool cliFound: kcm.irlumePath().length > 0
-    // Room for a row of buttons beside the form labels. Taken from the page
-    // width, which the page stack sets, and never from the form's own size
-    // (the rows' column count feeds that size, so it would loop).
-    readonly property real buttonRoom: root.width - Kirigami.Units.gridUnit * 12
-    // The widest a wrapping text may be. The form is never narrower than
-    // its widest row, so on a narrow window the cap leaves room for the
-    // margins and the scroll bar. From the page width, as above.
-    readonly property real textCap: Math.min(Kirigami.Units.gridUnit * 22,
-                                             root.width - Kirigami.Units.gridUnit * 3)
+    // Top-down card width budget derived strictly from the page width so
+    // nested wrapping checks never feed back into layout sizing.
+    readonly property real cardMaxWidth: Kirigami.Units.gridUnit * 38
+    readonly property real cardWidth: Math.min(root.cardMaxWidth,
+        Math.max(Kirigami.Units.gridUnit * 14,
+            root.width - root.leftPadding - root.rightPadding - Kirigami.Units.gridUnit * 2))
     readonly property bool contractOk: root.versionDoc !== null && root.versionDoc.ok === true
         && root.versionDoc.contract_version === 1
     readonly property var caps: root.contractOk && root.versionDoc.data
@@ -59,19 +50,22 @@ KCMUtils.SimpleKCM {
         const d = root.status ? root.status.daemon : undefined;
         switch (d) {
         case "running":
-            return {level: L.GOOD, value: "running", hint: ""};
+            return {level: L.GOOD, value: "running", hint: "", badge: "Active"};
         case "starting":
             return {level: L.ATTENTION, value: "starting",
-                    hint: "Loading its models; refresh in a few seconds."};
+                    hint: "Loading its models; refresh in a few seconds.", badge: "Starting"};
         case "access-denied":
-            return {level: L.PROBLEM, value: "this account cannot reach irlumed", hint: ""};
+            return {level: L.PROBLEM, value: "this account cannot reach irlumed", hint: "", badge: "Denied"};
         case "unreachable":
             return {level: L.PROBLEM, value: "not reachable",
-                    hint: "Face login is unavailable; the password still works."};
+                    hint: "Face login is unavailable; the password still works.", badge: "Unavailable"};
         default:
-            return {level: L.UNKNOWN, value: d === undefined ? "not determined" : String(d), hint: ""};
+            return {level: L.UNKNOWN, value: d === undefined ? "not determined" : String(d), hint: "", badge: ""};
         }
     }
+    readonly property bool faceEnrolled: !!root.status && !!root.status.enrollment
+        && root.status.enrollment.known === true && typeof root.status.enrollment.profiles === "number"
+        && root.status.enrollment.profiles > 0
     readonly property var enrollmentRow: {
         const e = (root.status && root.status.enrollment) || {};
         if (e.known !== true || typeof e.profiles !== "number") {
@@ -81,7 +75,6 @@ KCMUtils.SimpleKCM {
             const scans = typeof e.scans === "number" ? (", " + L.plural(e.scans, "scan", "scans")) : "";
             return {level: L.GOOD, value: L.plural(e.profiles, "profile", "profiles") + scans};
         }
-        // Nothing to do when the sign-in method does not use face at all.
         if (root.status.face_disabled === true) {
             return {level: L.NEUTRAL, value: "no face enrolled"};
         }
@@ -91,8 +84,6 @@ KCMUtils.SimpleKCM {
         && root.status.keyring.armed === true
     readonly property var keyringRow: {
         const k = (root.status && root.status.keyring) || {};
-        // The tier in words, as the TUI shows it; the policy text also
-        // carries identifiers (the pcrlock NV index) that stay off the page.
         const policy = k.policy ? ("Sealing: " + L.sealTier(k.policy)) : "";
         if (k.armed === true) {
             return {level: L.GOOD, value: "armed", hint: policy};
@@ -104,13 +95,13 @@ KCMUtils.SimpleKCM {
     }
     readonly property bool passphraseSet: !!root.status && !!root.status.recovery
         && root.status.recovery.passphrase_set === true
+    readonly property bool templateKeyMissing: !!root.status && root.status.templates === "encrypted"
+        && !!root.status.recovery && root.status.recovery.key_present === false
     readonly property var templatesRow: {
         const s = root.status || {};
         const r = s.recovery || {};
         switch (s.templates) {
         case "encrypted":
-            // An absent key_present reads as true (older daemons never
-            // send it); false means the templates cannot be opened.
             if (r.key_present === false) {
                 return {level: L.PROBLEM, value: "encrypted, key missing",
                         hint: r.passphrase_set === true
@@ -154,18 +145,25 @@ KCMUtils.SimpleKCM {
             }
             return {level: L.PROBLEM, value: "none classified", hint: ""};
         }
-        // Without a daemon observation the booleans only say which
-        // configured camera paths exist.
         const configured = cam.rgb === true && cam.ir === true ? "RGB + IR configured"
             : cam.ir === true ? "IR configured"
             : cam.rgb === true ? "RGB configured"
             : "none configured";
-        // Why it was not checked, when the daemon state says why.
         const why = s.daemon === "starting" ? " (daemon still starting)"
             : s.daemon === "access-denied" ? " (daemon not reachable from this account)"
             : s.daemon === "unreachable" ? " (daemon not reachable)"
             : "";
         return {level: L.UNKNOWN, value: configured + ", not checked" + why, hint: ""};
+    }
+    readonly property bool showFingerprintRow: {
+        const s = root.status;
+        if (!s) {
+            return false;
+        }
+        // Hide the quiet "none found" row on face-enabled hosts without a reader,
+        // while keeping it visible whenever a reader exists, is required, or is unknown.
+        return s.fingerprint === true || s.fingerprint_known !== true
+            || s.auth_method === "fingerprint" || s.face_disabled === true;
     }
     readonly property var fingerprintRow: {
         const s = root.status || {};
@@ -175,11 +173,196 @@ KCMUtils.SimpleKCM {
         if (s.fingerprint === true) {
             return {level: L.GOOD, value: "found"};
         }
-        // No reader is only information while face can still sign in.
         return s.auth_method === "fingerprint" || s.face_disabled === true
             ? {level: L.ATTENTION, value: "none found (the sign-in method is fingerprint)"}
             : {level: L.NEUTRAL, value: "none found"};
     }
+
+    // Derived solely from `statusDoc` (zero extra CLI subprocesses).
+    readonly property var readiness: {
+        const s = root.status;
+        if (!s) {
+            return {level: L.UNKNOWN, title: "", detail: "",
+                    primaryText: "", primaryTarget: "", primaryNav: "",
+                    secondaryText: "", secondaryTarget: "", secondaryNav: ""};
+        }
+        const hasDiag = root.caps.indexOf("doctor-json") >= 0;
+        const hasLogin = root.caps.indexOf("login-status-json") >= 0;
+        if (s.daemon === "unreachable" || s.daemon === "access-denied") {
+            return {
+                level: L.PROBLEM,
+                title: s.daemon === "access-denied"
+                    ? "This account cannot reach the irlume daemon"
+                    : "The irlume daemon is not reachable",
+                detail: s.daemon === "access-denied"
+                    ? "This account was denied access to the daemon status socket; daemon health was not determined. Your password still works."
+                    : "Face login is unavailable; your password still works.",
+                primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                primaryTarget: hasDiag ? "" : "diagnostics",
+                primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                secondaryText: hasDiag ? "Open irlume" : "",
+                secondaryTarget: hasDiag ? "diagnostics" : "",
+                secondaryNav: ""
+            };
+        }
+        if (s.daemon === "starting") {
+            return {
+                level: L.ATTENTION,
+                title: "The irlume daemon is starting",
+                detail: "Models are still loading. Refresh in a few seconds for full status.",
+                primaryText: "Open irlume",
+                primaryTarget: "overview",
+                primaryNav: "",
+                secondaryText: "",
+                secondaryTarget: "",
+                secondaryNav: ""
+            };
+        }
+        if (s.face_disabled === true) {
+            if (root.fingerprintRow.level === L.UNKNOWN || root.daemonRow.level === L.UNKNOWN) {
+                return {
+                    level: L.UNKNOWN,
+                    title: "Sign-in status could not be determined",
+                    detail: "Some status details were not reported. Refresh or inspect diagnostics. Your password always remains available.",
+                    primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                    primaryTarget: hasDiag ? "" : "overview",
+                    primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                    secondaryText: "",
+                    secondaryTarget: "",
+                    secondaryNav: ""
+                };
+            }
+            if (root.fingerprintRow.level === L.ATTENTION) {
+                return {
+                    level: L.ATTENTION,
+                    title: "Fingerprint sign-in needs a reader",
+                    detail: "No fingerprint reader was found while the sign-in method is set to fingerprint only.",
+                    primaryText: "Open preferences",
+                    primaryTarget: "settings",
+                    primaryNav: "",
+                    secondaryText: "",
+                    secondaryTarget: "",
+                    secondaryNav: ""
+                };
+            }
+            if (root.templateKeyMissing) {
+                return {
+                    level: L.PROBLEM,
+                    title: "Stored face templates cannot be unlocked",
+                    detail: root.passphraseSet
+                        ? "Fingerprint sign-in is active, but the sealed face template key is missing. Restore it with your recovery passphrase or open preferences. Your password still works."
+                        : "Fingerprint sign-in is active, but the sealed face template key is missing and no recovery passphrase is set. Open preferences or enroll again if you switch back to face login. Your password still works.",
+                    primaryText: root.passphraseSet ? "Restore in irlume" : "Open preferences",
+                    primaryTarget: root.passphraseSet ? "recovery" : "settings",
+                    primaryNav: "",
+                    secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                    secondaryTarget: "",
+                    secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+                };
+            }
+            return {
+                level: L.GOOD,
+                title: "Fingerprint sign-in configured",
+                detail: "Face sensors are disabled by the active sign-in method. Check Login & apps to verify login wiring. Your password always remains available.",
+                primaryText: "Open irlume",
+                primaryTarget: "overview",
+                primaryNav: "",
+                secondaryText: "Login & apps",
+                secondaryTarget: hasLogin ? "" : "login",
+                secondaryNav: hasLogin ? "LoginPage.qml" : ""
+            };
+        }
+        if (root.templateKeyMissing) {
+            return {
+                level: L.PROBLEM,
+                title: "Face templates cannot be unlocked",
+                detail: root.passphraseSet
+                    ? "The sealed template key is missing. Restore it with your recovery passphrase. Your password still works."
+                    : "The sealed template key is missing and no recovery passphrase is set. Enroll again in irlume. Your password still works.",
+                primaryText: root.passphraseSet ? "Restore in irlume" : "Enroll face",
+                primaryTarget: root.passphraseSet ? "recovery" : "faces",
+                primaryNav: "",
+                secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                secondaryTarget: "",
+                secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+            };
+        }
+        if (root.sensorsRow.level === L.PROBLEM) {
+            return {
+                level: L.PROBLEM,
+                title: "No supported face camera classified",
+                detail: "Pick or inspect cameras in irlume. Your password still works.",
+                primaryText: "Choose cameras",
+                primaryTarget: "cameras",
+                primaryNav: "",
+                secondaryText: root.caps.indexOf("camera-census") >= 0 ? "Inspect cameras" : "",
+                secondaryTarget: "",
+                secondaryNav: root.caps.indexOf("camera-census") >= 0 ? "CamerasPage.qml" : ""
+            };
+        }
+        if (root.enrollmentRow.level === L.ATTENTION) {
+            return {
+                level: L.ATTENTION,
+                title: "Finish setup: enroll your face",
+                detail: "Enroll your face in irlume, then wire your login and lock screens. Your password always remains available.",
+                primaryText: "Enroll face in irlume",
+                primaryTarget: "faces",
+                primaryNav: "",
+                secondaryText: "Open setup",
+                secondaryTarget: "overview",
+                secondaryNav: ""
+            };
+        }
+        if (root.daemonRow.level === L.UNKNOWN || root.enrollmentRow.level === L.UNKNOWN
+                || root.sensorsRow.level === L.UNKNOWN || root.templatesRow.level === L.UNKNOWN
+                || root.recoveryRow.level === L.UNKNOWN) {
+            return {
+                level: L.UNKNOWN,
+                title: "Face authentication status is incomplete",
+                detail: "Some status details could not be determined. Refresh or inspect diagnostics. Your password always remains available.",
+                primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                primaryTarget: hasDiag ? "" : "overview",
+                primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                secondaryText: hasDiag ? "Open irlume" : "",
+                secondaryTarget: hasDiag ? "overview" : "",
+                secondaryNav: ""
+            };
+        }
+        if (root.templatesRow.level === L.ATTENTION || root.recoveryRow.level === L.ATTENTION
+                || root.sensorsRow.level === L.ATTENTION) {
+            const detail = root.recoveryRow.level === L.ATTENTION
+                ? "Set a recovery passphrase so templates stay recoverable after a TPM or firmware reset."
+                : (root.sensorsRow.level === L.ATTENTION
+                    ? "Running on RGB only (standard tier without IR anti-spoofing). Your password always remains available."
+                    : "Face templates are not encrypted yet. Open irlume to review encryption and recovery.");
+            return {
+                level: L.ATTENTION,
+                title: "Face authentication needs attention",
+                detail: detail,
+                primaryText: root.recoveryRow.level === L.ATTENTION ? "Set recovery passphrase" : "Open irlume",
+                primaryTarget: root.recoveryRow.level === L.ATTENTION ? "recovery" : "overview",
+                primaryNav: "",
+                secondaryText: "Login & apps",
+                secondaryTarget: hasLogin ? "" : "login",
+                secondaryNav: hasLogin ? "LoginPage.qml" : ""
+            };
+        }
+        return {
+            level: L.GOOD,
+            title: "Face sensors are ready",
+            detail: root.sensorsRow.value + " active. Check Login & apps to verify login wiring. Your password always remains available.",
+            primaryText: "Open irlume",
+            primaryTarget: "overview",
+            primaryNav: "",
+            secondaryText: "Login & apps",
+            secondaryTarget: hasLogin ? "" : "login",
+            secondaryNav: hasLogin ? "LoginPage.qml" : ""
+        };
+    }
+
+    readonly property bool hasDetailsCard: root.caps.indexOf("login-status-json") >= 0
+        || root.caps.indexOf("camera-census") >= 0
+        || root.caps.indexOf("doctor-json") >= 0
 
     function refresh() {
         root.versionFailure = "";
@@ -212,8 +395,6 @@ KCMUtils.SimpleKCM {
             }
         }
         function onRequestFailed(name, reason) {
-            // A failed request leaves no document: the page shows why,
-            // not the previous answer as if it were current.
             if (name === "version") {
                 root.versionDoc = null;
                 root.versionFailure = reason;
@@ -225,8 +406,6 @@ KCMUtils.SimpleKCM {
             }
         }
         function onLaunchFailed(origin, reason) {
-            // Only this page's own clicks: a launch that fails after the
-            // user moved to another page is not that page's error.
             if (origin === "overview") {
                 root.launchFailure = reason;
             }
@@ -264,6 +443,7 @@ KCMUtils.SimpleKCM {
 
     ColumnLayout {
         spacing: Kirigami.Units.largeSpacing
+        Layout.fillWidth: true
 
         Kirigami.LoadingPlaceholder {
             objectName: "loading"
@@ -273,172 +453,212 @@ KCMUtils.SimpleKCM {
             text: "Reading status…"
         }
 
-        Kirigami.FormLayout {
-            id: form
-            objectName: "overviewForm"
-            Layout.fillWidth: true
-            visible: !(root.statusDoc === null && root.statusPending)
-            twinFormLayouts: [detailsForm]
+        // Top Readiness Hero Card
+        SectionCard {
+            id: readinessCard
+            objectName: "readinessCard"
+            maxWidth: root.cardMaxWidth
+            cardWidth: root.cardWidth
+            tintLevel: root.readiness.level
+            visible: root.status !== null && !(root.statusDoc === null && root.statusPending)
 
-            SecondaryLabel {
-                objectName: "versionRow"
-                Kirigami.FormData.label: "Version:"
+            property string level: root.readiness.level
+
+            Item {
+                id: heroBody
                 Layout.fillWidth: true
-                Layout.maximumWidth: root.textCap
-                wrapMode: Text.Wrap
-                text: root.contractOk
-                      ? ("irlume " + root.versionDoc.engine_version
-                         + "  ·  Machine API contract " + root.versionDoc.contract_version)
-                      : (root.versionPending ? "" : "not determined")
-            }
+                implicitHeight: heroGrid.implicitHeight + 2 * (Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing)
 
-            Kirigami.Separator {
-                objectName: "statusSection"
-                Layout.fillWidth: true
-                visible: root.status !== null
-                Kirigami.FormData.isSection: true
-                Kirigami.FormData.label: "Status"
-            }
+                readonly property real heroInner: Math.max(Kirigami.Units.gridUnit * 12,
+                    root.cardWidth - 2 * (Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing))
+                readonly property real buttonsNeed:
+                    (heroPrimary.visible ? heroPrimary.implicitWidth : 0)
+                    + (heroSecondary.visible ? heroSecondary.implicitWidth + Kirigami.Units.smallSpacing : 0)
+                readonly property bool heroWide: heroInner - buttonsNeed - Kirigami.Units.largeSpacing
+                    >= Kirigami.Units.gridUnit * 14
 
-            StateValue {
+                GridLayout {
+                    id: heroGrid
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                    columns: heroBody.heroWide ? 2 : 1
+                    columnSpacing: Kirigami.Units.largeSpacing
+                    rowSpacing: Kirigami.Units.largeSpacing
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: Kirigami.Units.largeSpacing
+
+                        Kirigami.Icon {
+                            Layout.alignment: Qt.AlignTop
+                            implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                            implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                            source: L.levelIcon(root.readiness.level)
+                            Accessible.ignored: true
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: Kirigami.Units.smallSpacing / 2
+
+                            Controls.Label {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.readiness.title
+                                textFormat: Text.PlainText
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                            }
+                            SecondaryLabel {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: root.readiness.detail
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                    }
+
+                    Flow {
+                        Layout.alignment: heroBody.heroWide ? (Qt.AlignRight | Qt.AlignVCenter) : Qt.AlignLeft
+                        Layout.fillWidth: !heroBody.heroWide
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Controls.Button {
+                            id: heroPrimary
+                            objectName: "readinessPrimaryButton"
+                            visible: root.readiness.primaryText.length > 0
+                            highlighted: true
+                            text: root.readiness.primaryText
+                            icon.name: root.readiness.primaryNav.length > 0 ? "tools-report-bug" : "utilities-terminal"
+                            onClicked: {
+                                if (root.readiness.primaryNav.length > 0) {
+                                    kcm.push(root.readiness.primaryNav);
+                                } else {
+                                    root.launch(root.readiness.primaryTarget);
+                                }
+                            }
+                        }
+                        Controls.Button {
+                            id: heroSecondary
+                            objectName: "readinessSecondaryButton"
+                            visible: root.readiness.secondaryText.length > 0
+                            text: root.readiness.secondaryText
+                            icon.name: root.readiness.secondaryNav === "CamerasPage.qml" ? "camera-video"
+                                : (root.readiness.secondaryNav === "LoginPage.qml" ? "preferences-system-users"
+                                    : (root.readiness.secondaryNav.length > 0 ? "tools-report-bug" : "utilities-terminal"))
+                            onClicked: {
+                                if (root.readiness.secondaryNav.length > 0) {
+                                    kcm.push(root.readiness.secondaryNav);
+                                } else {
+                                    root.launch(root.readiness.secondaryTarget);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Grouped Status & Inline Actions Card
+        SectionCard {
+            id: statusCard
+            objectName: "statusCard"
+            headerObjectName: "statusSection"
+            title: "Face & Security"
+            caption: "Read-only · edits open in irlume"
+            maxWidth: root.cardMaxWidth
+            cardWidth: root.cardWidth
+            visible: root.status !== null && !(root.statusDoc === null && root.statusPending)
+
+            StatusRow {
                 objectName: "daemonRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Daemon:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                rowWidth: root.cardWidth
+                showDivider: false
                 label: "Daemon"
                 level: root.daemonRow.level
                 value: root.daemonRow.value
                 hint: root.daemonRow.hint
+                badgeText: root.daemonRow.badge
+                badgeLevel: root.daemonRow.level
             }
-            StateValue {
+            StatusRow {
                 objectName: "enrollmentRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Enrollment:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                rowWidth: root.cardWidth
+                showDivider: true
                 label: "Enrollment"
                 level: root.enrollmentRow.level
                 value: root.enrollmentRow.value
+                actionText: root.faceEnrolled ? "Manage faces" : "Enroll face"
+                onActionTriggered: root.launch("faces")
             }
-            StateValue {
+            StatusRow {
+                objectName: "sensorsRow"
+                rowWidth: root.cardWidth
+                showDivider: true
+                label: "Face sensors"
+                level: root.sensorsRow.level
+                value: root.sensorsRow.value
+                hint: root.sensorsRow.hint
+                actionText: "Choose cameras"
+                onActionTriggered: root.launch("cameras")
+            }
+            StatusRow {
                 objectName: "keyringRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Keyring unlock:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                rowWidth: root.cardWidth
+                showDivider: true
                 label: "Keyring unlock"
                 level: root.keyringRow.level
                 value: root.keyringRow.value
                 hint: root.keyringRow.hint
+                actionObjectName: "walletButton"
+                actionText: root.keyringArmed ? "Manage wallet unlock" : "Arm wallet unlock"
+                onActionTriggered: root.launch("wallet")
             }
-            StateValue {
+            StatusRow {
                 objectName: "templatesRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Templates at rest:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                rowWidth: root.cardWidth
+                showDivider: true
                 label: "Templates at rest"
                 level: root.templatesRow.level
                 value: root.templatesRow.value
                 hint: root.templatesRow.hint
+                actionText: root.templateKeyMissing ? (root.passphraseSet ? "Restore key" : "Enroll again") : ""
+                actionHighlighted: root.templateKeyMissing
+                onActionTriggered: root.launch(root.passphraseSet ? "recovery" : "faces")
             }
-            StateValue {
+            StatusRow {
                 objectName: "recoveryRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Recovery passphrase:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                rowWidth: root.cardWidth
+                showDivider: true
                 label: "Recovery passphrase"
                 level: root.recoveryRow.level
                 value: root.recoveryRow.value
+                actionObjectName: "recoveryButton"
+                actionText: root.passphraseSet ? "Change recovery passphrase" : "Set recovery passphrase"
+                onActionTriggered: root.launch("recovery")
             }
-            StateValue {
-                objectName: "sensorsRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Face sensors:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
-                label: "Face sensors"
-                level: root.sensorsRow.level
-                value: root.sensorsRow.value
-            }
-            StateValue {
+            StatusRow {
                 objectName: "fingerprintRow"
-                widthCap: root.textCap
-                visible: root.status !== null
-                Kirigami.FormData.label: "Fingerprint reader:"
-                Kirigami.FormData.labelAlignment: Qt.AlignTop
+                visible: root.showFingerprintRow
+                rowWidth: root.cardWidth
+                showDivider: true
                 label: "Fingerprint reader"
                 level: root.fingerprintRow.level
                 value: root.fingerprintRow.value
-            }
-
-            Kirigami.Separator {
-                objectName: "changesSection"
-                Layout.fillWidth: true
-                visible: root.status !== null
-                Kirigami.FormData.isSection: true
-                Kirigami.FormData.label: "Make changes"
-            }
-
-            SecondaryLabel {
-                objectName: "changesNote"
-                visible: root.status !== null
-                Layout.fillWidth: true
-                Layout.maximumWidth: root.textCap
-                text: "Every change happens in the irlume terminal interface, with its own confirmation and authorization. Nothing is changed from this panel."
-                wrapMode: Text.Wrap
-            }
-
-            // Button rows put their buttons side by side when they fit and
-            // stack them when they do not (narrow windows, large fonts).
-            GridLayout {
-                objectName: "enrollmentActions"
-                visible: root.status !== null
-                Kirigami.FormData.label: "Enrollment:"
-                columns: enrollButton.implicitWidth + camerasButton.implicitWidth + columnSpacing
-                         <= root.buttonRoom ? 2 : 1
-                Controls.Button {
-                    id: enrollButton
-                    text: "Enroll face / add scans"
-                    icon.name: "utilities-terminal"
-                    onClicked: root.launch("faces")
-                }
-                Controls.Button {
-                    id: camerasButton
-                    text: "Choose cameras"
-                    icon.name: "utilities-terminal"
-                    onClicked: root.launch("cameras")
-                }
-            }
-
-            GridLayout {
-                objectName: "secretsActions"
-                visible: root.status !== null
-                Kirigami.FormData.label: "Secrets:"
-                columns: walletButton.implicitWidth + recoveryButton.implicitWidth + columnSpacing
-                         <= root.buttonRoom ? 2 : 1
-                Controls.Button {
-                    id: walletButton
-                    objectName: "walletButton"
-                    text: root.keyringArmed ? "Manage wallet unlock" : "Arm wallet unlock"
-                    icon.name: "utilities-terminal"
-                    onClicked: root.launch("wallet")
-                }
-                Controls.Button {
-                    id: recoveryButton
-                    objectName: "recoveryButton"
-                    text: root.passphraseSet ? "Change recovery passphrase" : "Set recovery passphrase"
-                    icon.name: "utilities-terminal"
-                    onClicked: root.launch("recovery")
-                }
+                actionText: root.status && root.status.fingerprint === true ? "Manage fingerprint" : ""
+                onActionTriggered: root.launch("fingerprint")
             }
         }
 
         Kirigami.PlaceholderMessage {
             objectName: "noStatus"
+            Layout.alignment: Qt.AlignHCenter
             Layout.fillWidth: true
+            Layout.maximumWidth: root.cardMaxWidth
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             visible: root.status === null && !root.statusPending
@@ -447,61 +667,90 @@ KCMUtils.SimpleKCM {
             explanation: "The message at the top says why. Refresh to ask again."
         }
 
-        Kirigami.FormLayout {
-            id: detailsForm
-            objectName: "detailsForm"
-            Layout.fillWidth: true
-            visible: form.visible && root.caps.length > 0
+        // Navigation & Deeper Inspection Card
+        SectionCard {
+            id: detailsCard
+            objectName: "detailsCard"
+            headerObjectName: "detailsSection"
+            bodyObjectName: "detailsActions"
+            title: "Inspect & Configure"
+            maxWidth: root.cardMaxWidth
+            cardWidth: root.cardWidth
+            visible: !(root.statusDoc === null && root.statusPending) && root.hasDetailsCard
 
-            Kirigami.Separator {
-                objectName: "detailsSection"
-                Layout.fillWidth: true
-                Kirigami.FormData.isSection: true
-                Kirigami.FormData.label: "More details"
+            NavRow {
+                id: navLogin
+                objectName: "navLogin"
+                rowWidth: root.cardWidth
+                showDivider: false
+                visible: root.caps.indexOf("login-status-json") >= 0
+                leadingIcon: "preferences-system-users"
+                title: "Login wiring"
+                subtitle: "Display manager, lock screen, sudo, and app prompts"
+                onClicked: kcm.push("LoginPage.qml")
             }
+            NavRow {
+                id: navCameras
+                objectName: "navCameras"
+                rowWidth: root.cardWidth
+                showDivider: navLogin.visible
+                visible: root.caps.indexOf("camera-census") >= 0
+                leadingIcon: "camera-video"
+                title: "Cameras"
+                subtitle: root.status !== null ? root.sensorsRow.value : "Inspect detected cameras and sensor pairing"
+                onClicked: kcm.push("CamerasPage.qml")
+            }
+            NavRow {
+                id: navDiagnostics
+                objectName: "navDiagnostics"
+                rowWidth: root.cardWidth
+                showDivider: navLogin.visible || navCameras.visible
+                visible: root.caps.indexOf("doctor-json") >= 0
+                leadingIcon: "tools-report-bug"
+                title: "Diagnostics"
+                subtitle: "Hardware, TPM, model, and PAM health checks"
+                onClicked: kcm.push("DiagnosticsPage.qml")
+            }
+            NavRow {
+                id: navSettings
+                objectName: "navSettings"
+                rowWidth: root.cardWidth
+                showDivider: navLogin.visible || navCameras.visible || navDiagnostics.visible
+                visible: root.cliFound
+                leadingIcon: "configure"
+                title: "Preferences in irlume"
+                subtitle: "Auth method, timeouts, and advanced settings"
+                trailingBadge: "Terminal"
+                onClicked: root.launch("settings")
+            }
+        }
 
-            GridLayout {
-                objectName: "detailsActions"
-                readonly property real oneRow: {
-                    let width = 0;
-                    let shown = 0;
-                    for (const button of [diagnosticsButton, camerasPageButton, loginPageButton]) {
-                        if (button.visible) {
-                            width += button.implicitWidth;
-                            shown += 1;
-                        }
-                    }
-                    return width + Math.max(0, shown - 1) * columnSpacing;
-                }
-                columns: oneRow <= root.buttonRoom ? 3 : 1
-                Controls.Button {
-                    id: diagnosticsButton
-                    text: "Diagnostics"
-                    icon.name: "tools-report-bug"
-                    visible: root.caps.indexOf("doctor-json") >= 0
-                    onClicked: kcm.push("DiagnosticsPage.qml")
-                }
-                Controls.Button {
-                    id: camerasPageButton
-                    text: "Cameras"
-                    icon.name: "camera-video"
-                    visible: root.caps.indexOf("camera-census") >= 0
-                    onClicked: kcm.push("CamerasPage.qml")
-                }
-                Controls.Button {
-                    id: loginPageButton
-                    text: "Login wiring"
-                    icon.name: "preferences-system-users"
-                    visible: root.caps.indexOf("login-status-json") >= 0
-                    onClicked: kcm.push("LoginPage.qml")
-                }
+        // Quiet version & read-only footer caption
+        SecondaryLabel {
+            objectName: "versionRow"
+            Layout.alignment: Qt.AlignHCenter
+            Layout.fillWidth: true
+            Layout.maximumWidth: root.cardMaxWidth
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            Layout.bottomMargin: Kirigami.Units.smallSpacing
+            visible: !(root.statusDoc === null && root.statusPending)
+            horizontalAlignment: Text.AlignHCenter
+            font: Kirigami.Theme.smallFont
+            wrapMode: Text.Wrap
+            text: {
+                const ver = root.contractOk
+                    ? ("irlume " + root.versionDoc.engine_version
+                       + " · Machine API contract " + root.versionDoc.contract_version)
+                    : (root.versionPending ? "" : "irlume version: not determined");
+                const note = "Changes open in the irlume terminal interface with confirmation.";
+                return ver.length > 0 ? (ver + " · " + note) : note;
             }
         }
     }
 
     footer: PageFooter {
         busy: root.pending
-        // While nothing is on screen the loading placeholder says it.
         busyText: root.statusDoc === null ? "" : "Reading status…"
         active: root.isCurrentPage
         onRefreshRequested: root.refresh()

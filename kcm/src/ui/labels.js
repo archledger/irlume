@@ -344,14 +344,80 @@ function censusLocation(entry) {
     return "";
 }
 
+// Group paired USB camera nodes into one card only when a single unambiguous
+// RGB + IR pair shares that passive USB VID:PID and location. Contract 1 does
+// not expose a per-instance USB bus/port key, so if multiple devices share a
+// VID:PID (for example two cameras of the same model) every entry stays on its
+// own card rather than merging distinct hardware and verdicts.
+function groupCensusDevices(devices) {
+    const entries = list(devices);
+    const stats = {};
+    for (let i = 0; i < entries.length; ++i) {
+        const entry = entries[i] || {};
+        const usbId = censusUsbId(entry);
+        if (usbId.length === 0) {
+            continue;
+        }
+        if (!(usbId in stats)) {
+            stats[usbId] = {total: 0, pairedRgb: 0, pairedIr: 0, loc: null, locMismatch: false};
+        }
+        const st = stats[usbId];
+        st.total += 1;
+        const loc = censusLocation(entry);
+        if (st.loc === null) {
+            st.loc = loc;
+        } else if (st.loc !== loc) {
+            st.locMismatch = true;
+        }
+        if (entry.paired === true) {
+            if (entry["class"] === "uvc_rgb") {
+                st.pairedRgb += 1;
+            } else if (entry["class"] === "uvc_ir") {
+                st.pairedIr += 1;
+            }
+        }
+    }
+
+    const groups = [];
+    const byUsb = {};
+    for (let i = 0; i < entries.length; ++i) {
+        const entry = entries[i] || {};
+        const usbId = censusUsbId(entry);
+        const st = usbId.length > 0 ? stats[usbId] : null;
+        const canPair = st !== null && st.total === 2 && st.pairedRgb === 1
+            && st.pairedIr === 1 && !st.locMismatch;
+        if (canPair) {
+            if (!(usbId in byUsb)) {
+                const g = {
+                    title: censusLocation(entry) || "Camera device",
+                    usbId: usbId,
+                    paired: true,
+                    items: []
+                };
+                byUsb[usbId] = g;
+                groups.push(g);
+            }
+            byUsb[usbId].items.push(entry);
+        } else {
+            groups.push({
+                title: censusLocation(entry) || (text(entry.node).length > 0 ? "Camera device" : "Camera hardware"),
+                usbId: usbId,
+                paired: false,
+                items: [entry]
+            });
+        }
+    }
+    return groups;
+}
+
 function singleLine(value) {
     return text(value).replace(/[\r\n]+/g, " ").trim();
 }
 
 // Concise share-safe plain-text summary built from Diagnostics rows (accepts
-// either a JS array / QVariantList sequence or a QtQuick ListModel). Enforces
-// root-only redaction as defense in depth and collapses newlines so every row
-// stays on one line.
+// either a JS array / QVariantList sequence or a QtQuick ListModel). Exports
+// only check states, check IDs, and pass/info counts so arbitrary check detail
+// strings (such as local override paths or permission errors) stay local.
 function formatDiagnosticsSummary(engineVersion, rows) {
     const ver = singleLine(engineVersion);
     const lines = [ver.length > 0 ? ("irlume " + ver + " diagnostics summary") : "irlume diagnostics summary"];
@@ -384,11 +450,7 @@ function formatDiagnosticsSummary(engineVersion, rows) {
             continue;
         }
         const tag = state.length > 0 ? state.toUpperCase() : "UNKNOWN";
-        let detail = singleLine(row.shown !== undefined ? row.shown : row.detail);
-        if (checkNeedsAdmin({id: id, state: state})) {
-            detail = "Checked only with administrator rights (run: sudo irlume doctor).";
-        }
-        lines.push("[" + tag + "] " + (id.length > 0 ? id : "unknown") + (detail.length > 0 ? (": " + detail) : ""));
+        lines.push("[" + tag + "] " + (id.length > 0 ? id : "unknown"));
     }
     lines.push("Passing: " + passCount + ", Informational: " + infoCount);
     return lines.join("\n");

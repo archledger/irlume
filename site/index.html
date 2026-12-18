@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>irlume | Local face unlock for Linux</title>
+  <meta name="description" content="Windows Hello class local face authentication for Linux. Native Rust, RGB + IR anti-spoofing on by default, TPM 2.0 sealed templates and keyring unlock, and password fallback always ready.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://archledger.github.io/irlume/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="irlume | Local face unlock for Linux">
+  <meta property="og:description" content="Unlock Linux with your face, even in the dark. Native Rust, RGB + IR anti-spoofing on by default, TPM 2.0 sealed templates and keyring unlock, and password fallback always ready.">
+  <meta property="og:url" content="https://archledger.github.io/irlume/">
+  <meta property="og:image" content="https://archledger.github.io/irlume/assets/tui-step-overview.png">
+  <meta property="og:image:width" content="968">
+  <meta property="og:image:height" content="632">
+  <meta property="og:image:alt" content="irlume TUI Simple Mode overview showing face unlock status on Linux">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="irlume | Local face unlock for Linux">
+  <meta name="twitter:description" content="Native Rust face authentication for Linux with RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and password fallback always ready.">
+  <meta name="twitter:image" content="https://archledger.github.io/irlume/assets/tui-step-overview.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><link rel="stylesheet" href="noscript.css"></noscript>
+  <script src="theme-init.js"></script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="#top" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.18.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#compatibility">Compatibility</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#install">Install &amp; setup</a>
+        <a href="#proof">Proof &amp; FAQ</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">
+          GitHub
+        </a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">
+          Menu
+        </button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="#compatibility">Compatibility</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#install">Install &amp; setup</a>
+      <a href="#proof">Proof &amp; FAQ</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- BAND 1: HERO -->
+    <section id="top" class="hero-section">
+      <div class="wrap hero-grid">
+        <div>
+          <h1 class="hero-title">Unlock Linux with your face. Even in the dark.</h1>
+          <p class="hero-lead">
+            Login, lock screen, <code class="inline-code">sudo</code>, and your keyring, with RGB + IR anti-spoofing on by default and password fallback always ready.
+          </p>
+
+          <div class="hero-ctas">
+            <a href="#install" class="btn-primary">Install &amp; set up</a>
+            <a href="#compatibility" class="btn-secondary">Check your hardware</a>
+          </div>
+
+          <ul class="trust-list">
+            <li><span class="trust-check" aria-hidden="true">&#10003;</span><span><strong>Password always works</strong> (package install never edits <code class="inline-code">/etc/pam.d</code>)</span></li>
+            <li><span class="trust-check" aria-hidden="true">&#10003;</span><span><strong>Zero photos saved</strong> (TPM 2.0 sealed embeddings on TPM hosts; root-only <code class="inline-code">0600</code> otherwise)</span></li>
+            <li><span class="trust-check" aria-hidden="true">&#10003;</span><span><strong>Native Rust, zero telemetry</strong> (no Python, pip, or outbound network calls)</span></li>
+          </ul>
+
+          <p class="hero-audit-row">
+            <span>Reviewing security first?</span>
+            <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit irlume in 30 minutes &rarr;</a>
+          </p>
+        </div>
+
+        <div>
+          <figure>
+            <div class="showcase-frame">
+              <div id="hero-stage" role="tabpanel" aria-labelledby="hero-tab-demo" class="showcase-viewport">
+                <picture id="tour-picture">
+                  <source id="tour-rm-source" media="(prefers-reduced-motion: reduce)" srcset="assets/tui-step-overview.png">
+                  <img id="tour-img" src="assets/irlume-demo.gif" alt="irlume TUI animated walkthrough: Simple Mode Overview, Faces, pixel-free framing guide, Login and Apps with TPM Password Wallet, and Advanced Mode Diagnostics" width="968" height="632">
+                </picture>
+              </div>
+              <div class="showcase-dock js-only">
+                <div class="dock-tabs" role="tablist" aria-label="irlume interface views">
+                  <button id="hero-tab-demo" type="button" role="tab" class="dock-tab" data-shot="demo" aria-selected="true" aria-controls="hero-stage" tabindex="0">Walkthrough</button>
+                  <button id="hero-tab-adv" type="button" role="tab" class="dock-tab" data-shot="advanced" aria-selected="false" aria-controls="hero-stage" tabindex="-1">Advanced Mode</button>
+                </div>
+                <button id="gif-pause" type="button" class="dock-action">Pause GIF</button>
+                <div id="adv-controls" class="dock-nav-group hidden" role="group" aria-label="Browse Advanced Mode screens">
+                  <button id="adv-prev" type="button" class="dock-arrow" aria-label="Previous Advanced Mode screen" title="Previous screen">&lsaquo;</button>
+                  <span id="adv-counter" class="dock-slide-label tabular" aria-live="polite">Diagnostics &middot; 1/6</span>
+                  <button id="adv-next" type="button" class="dock-arrow" aria-label="Next Advanced Mode screen" title="Next screen">&rsaquo;</button>
+                </div>
+              </div>
+            </div>
+            <figcaption id="tour-caption" class="showcase-caption">
+              Real capture of <code class="inline-code">irlume tui</code> (mouse + keyboard): Simple Mode for quick setup, plus an Advanced Mode cockpit for camera diagnostics and settings.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- BAND 2: HARDWARE COMPATIBILITY -->
+    <section id="compatibility" class="section section-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-title">What unlocks on your hardware?</h2>
+            <p class="sec-sub">Pick your sensor to see exact unlock surfaces. Not sure what your laptop has? Run <code class="inline-code">irlume doctor</code> after install, or check if it supported Windows Hello Face.</p>
+          </div>
+          <span id="compat-badge" class="pill-status pill-ok">RGB + IR anti-spoof active</span>
+        </div>
+
+        <div class="sensor-grid js-only" role="tablist" aria-label="Select your sensor hardware">
+          <button id="sensor-tab-dual" type="button" role="tab" class="sensor-btn" data-sensor="dual" aria-selected="true" aria-controls="compat-panel" tabindex="0">
+            <svg class="sensor-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="1" fill="currentColor"/>
+            </svg>
+            <span>
+              <span class="sensor-name">Paired RGB + IR camera</span>
+              <span class="sensor-sub">Windows Hello IR laptops &amp; USB</span>
+            </span>
+          </button>
+
+          <button id="sensor-tab-rgb" type="button" role="tab" class="sensor-btn" data-sensor="rgb" aria-selected="false" aria-controls="compat-panel" tabindex="-1">
+            <svg class="sensor-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="6" width="18" height="12" rx="2.5"/><circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span>
+              <span class="sensor-name">Standard RGB webcam</span>
+              <span class="sensor-sub">Any regular UVC webcam</span>
+            </span>
+          </button>
+
+          <button id="sensor-tab-fp" type="button" role="tab" class="sensor-btn" data-sensor="fp" aria-selected="false" aria-controls="compat-panel" tabindex="-1">
+            <svg class="sensor-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="M12 11v4"/><path d="M8.5 11.5a3.5 3.5 0 0 1 7 0c0 2.5-.5 4.5-1.5 6.5"/><path d="M5.5 11a6.5 6.5 0 0 1 13 0c0 3-.8 6-2 8"/><path d="M8 16.5c.3-1.2.5-2.5.5-5"/>
+            </svg>
+            <span>
+              <span class="sensor-name">Fingerprint reader</span>
+              <span class="sensor-sub">Companion factor via fprintd</span>
+            </span>
+          </button>
+        </div>
+
+        <div id="compat-panel" role="tabpanel" aria-labelledby="sensor-tab-dual">
+          <div id="compat-tiles" class="surface-grid" aria-live="polite">
+            <div class="surface-tile is-ok"><div class="surface-label">Cold login</div><div class="surface-state is-ok">Unlocked</div></div>
+            <div class="surface-tile is-ok"><div class="surface-label">Lock screen</div><div class="surface-state is-ok">Unlocked</div></div>
+            <div class="surface-tile is-ok"><div class="surface-label">sudo</div><div class="surface-state is-ok">Unlocked</div></div>
+            <div class="surface-tile is-ok"><div class="surface-label">App prompts (Polkit)</div><div class="surface-state is-ok">Unlocked</div></div>
+            <div class="surface-tile is-ok"><div class="surface-label">Keyring / KWallet</div><div class="surface-state is-ok">Unlocked</div></div>
+            <div class="surface-tile is-ok"><div class="surface-label">Pitch dark</div><div class="surface-state is-ok">Unlocked</div></div>
+          </div>
+
+          <p id="compat-note" class="compat-note">
+            Full Windows Hello class unlock on Wayland &amp; X11: GNOME (GDM), KDE Plasma 6 (<code class="inline-code">plasmalogin</code> / SDDM + <code class="inline-code">irlume-kcm</code>), Cinnamon, and Omarchy. On TPM 2.0 hosts, embeddings stay sealed and GNOME Keyring / KWallet unseals automatically.
+          </p>
+          <p class="compat-note noscript-note">
+            <strong>Standard RGB-only webcams:</strong> convenience lock-screen unlock on dedicated lockers (KDE, Cinnamon, Swaylock) in lit rooms; GDM screen unlock, COSMIC lock, cold login, <code class="inline-code">sudo</code>, and Polkit stay password-only. <strong>Fingerprint readers:</strong> work alongside face via <code class="inline-code">fprintd</code> with TPM keyring unseal.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- BAND 3: HOW IT WORKS LOCALLY -->
+    <section id="how-it-works" class="section">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-title">How it works locally</h2>
+            <p class="sec-sub">Every frame stays inside an isolated Rust daemon and is discarded right after verification.</p>
+          </div>
+          <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/security/THREAT_MODEL.md" target="_blank" rel="noopener noreferrer">Read threat model &rarr;</a>
+        </div>
+
+        <div class="pipeline">
+          <article class="pipe-step">
+            <div class="pipe-top">
+              <span class="pipe-num tabular">01 &middot; CAPTURE</span>
+              <svg class="pipe-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>
+              </svg>
+            </div>
+            <h3 class="pipe-title">Dual RGB + IR capture</h3>
+            <p class="pipe-desc">Opens UVC camera streams directly and pulses the IR emitter via standard USB control (MS-XU), restoring camera state on exit.</p>
+            <div class="pipe-tag">V4L2 + built-in MS-XU</div>
+          </article>
+
+          <article class="pipe-step">
+            <div class="pipe-top">
+              <span class="pipe-num tabular">02 &middot; ANTI-SPOOF</span>
+              <svg class="pipe-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/>
+              </svg>
+            </div>
+            <h3 class="pipe-title">Fail-closed anti-spoof gate</h3>
+            <p class="pipe-desc">Runs bundled RGB ViT and FLIR IR presentation-attack (PAD) models offline with a host-local prepacked ONNX cache for fast, low-RAM startup. Glossy prints and phone screens are refused.</p>
+            <div class="pipe-tag">Default-on ONNX + TFLite</div>
+          </article>
+
+          <article class="pipe-step">
+            <div class="pipe-top">
+              <span class="pipe-num tabular">03 &middot; MATCH</span>
+              <svg class="pipe-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <rect x="4" y="6" width="16" height="12" rx="2"/><path d="M8 10h8M8 14h5"/>
+              </svg>
+            </div>
+            <h3 class="pipe-title">Sealed embedding match</h3>
+            <p class="pipe-desc">Matches a transient face vector against templates sealed to your TPM 2.0 (root-only <code class="inline-code">0600</code> on hosts without TPM; use disk encryption). Zero photos hit disk.</p>
+            <div class="pipe-tag">TPM 2.0 / 0600 embeddings</div>
+          </article>
+
+          <article class="pipe-step">
+            <div class="pipe-top">
+              <span class="pipe-num tabular">04 &middot; UNLOCK</span>
+              <svg class="pipe-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>
+              </svg>
+            </div>
+            <h3 class="pipe-title">Login + Keyring unseal</h3>
+            <p class="pipe-desc">Completes Linux PAM login, lock screen, <code class="inline-code">sudo</code>, or desktop app prompts (Polkit) and unseals GNOME Keyring or KWallet in one step.</p>
+            <div class="pipe-tag">Password always ready</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- BAND 4: INSTALL + VISUAL SIMPLE-MODE TUI SETUP WALKTHROUGH -->
+    <section id="install" class="section section-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-title">Install &amp; set up in minutes</h2>
+            <p class="sec-sub">Install a signed distro package, check your camera, and finish setup in Simple Mode without editing PAM files by hand.</p>
+          </div>
+          <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/user/SETUP.md" target="_blank" rel="noopener noreferrer">Full setup guide &rarr;</a>
+        </div>
+
+        <!-- Part A: Install package -->
+        <div class="install-grid">
+          <div>
+            <div class="tabs-bar js-only" role="tablist" aria-label="Linux distribution">
+              <button id="distro-tab-fedora" type="button" role="tab" class="tab-btn distro-tab" data-distro="fedora" aria-selected="true" aria-controls="distro-panel" tabindex="0">Fedora</button>
+              <button id="distro-tab-ubuntu26" type="button" role="tab" class="tab-btn distro-tab" data-distro="ubuntu26" aria-selected="false" aria-controls="distro-panel" tabindex="-1">Ubuntu 26.04</button>
+              <button id="distro-tab-debian" type="button" role="tab" class="tab-btn distro-tab" data-distro="debian" aria-selected="false" aria-controls="distro-panel" tabindex="-1">Debian / .deb</button>
+              <button id="distro-tab-arch" type="button" role="tab" class="tab-btn distro-tab" data-distro="arch" aria-selected="false" aria-controls="distro-panel" tabindex="-1">Arch (AUR)</button>
+              <button id="distro-tab-nixos" type="button" role="tab" class="tab-btn distro-tab" data-distro="nixos" aria-selected="false" aria-controls="distro-panel" tabindex="-1">NixOS</button>
+              <button id="distro-tab-script" type="button" role="tab" class="tab-btn distro-tab" data-distro="script" aria-selected="false" aria-controls="distro-panel" tabindex="-1">Script</button>
+            </div>
+
+            <div id="distro-panel" role="tabpanel" aria-labelledby="distro-tab-fedora" class="install-box">
+              <div class="install-box-head">
+                <span id="distro-title" class="install-label">Fedora (Copr)</span>
+                <button id="copy-cmd" type="button" class="btn-secondary btn-sm js-only">Copy command</button>
+              </div>
+              <pre class="cmd-pre"><code id="distro-cmd">sudo dnf copr enable archledger/irlume &amp;&amp; sudo dnf install irlume</code></pre>
+              <p id="distro-note" class="install-foot">Native RPM packages via Copr (Fedora 44, 45, Rawhide). Package installation never touches /etc/pam.d.</p>
+            </div>
+
+            <!-- Static fallback for NoScript / JS-disabled browsers -->
+            <div class="noscript-distros">
+              <div class="install-box">
+                <div class="install-label noscript-label">Ubuntu 26.04 LTS (PPA)</div>
+                <pre class="cmd-pre"><code>sudo add-apt-repository ppa:archledger/irlume &amp;&amp; sudo apt install irlume</code></pre>
+                <p class="install-foot">Signed native .deb packages for Ubuntu 26.04 LTS.</p>
+              </div>
+              <div class="install-box">
+                <div class="install-label noscript-label">Debian 12+ / Ubuntu 22.04, 24.04 / Mint / Pop!_OS (.deb)</div>
+                <pre class="cmd-pre"><code>curl -LO https://github.com/archledger/irlume/releases/download/v0.18.0/irlume_0.18.0_amd64.deb
+sudo apt install ./irlume_0.18.0_amd64.deb</code></pre>
+                <p class="install-foot">Verify SHA256SUMS.asc GPG signatures and SLSA provenance via <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">docs/security/VERIFY.md</a> before installing.</p>
+              </div>
+              <div class="install-box">
+                <div class="install-label noscript-label">Arch Linux &amp; Omarchy (AUR)</div>
+                <pre class="cmd-pre"><code>yay -S irlume</code></pre>
+                <p class="install-foot">Builds the signed release tag from AUR (optional irlume-kcm split package for KDE Plasma 6); verified .pkg.tar.zst packages are also on Releases.</p>
+              </div>
+              <div class="install-box">
+                <div class="install-label noscript-label">NixOS (Flake module)</div>
+                <pre class="cmd-pre"><code># flake.nix: modules = [ irlume.nixosModules.irlume ./configuration.nix ];
+services.irlume = { enable = true; pam.services = { sddm = {}; kde = {}; }; };</code></pre>
+                <p class="install-foot">PAM wiring on NixOS is declarative: edit services.irlume.pam.services and rebuild (irlume login enable/disable refuse on NixOS).</p>
+              </div>
+              <div class="install-box">
+                <div class="install-label noscript-label">Inspect-first installer script</div>
+                <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.18.0/scripts/install.sh -o install.sh
+less install.sh &amp;&amp; sh install.sh</code></pre>
+                <p class="install-foot">Inspect first, then run as your normal user (never pipe into sudo sh). Routes to Copr, PPA, AUR, or GPG-verified .deb without editing /etc/pam.d.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="side-stack">
+            <div class="side-card">
+              <h3>Check hardware &amp; open TUI</h3>
+              <pre class="cmd-pre"><code>irlume doctor
+irlume tui</code></pre>
+              <p class="side-note">Checks camera, IR emitter, model cache, and TPM, then opens Simple Mode (clickable with mouse or keyboard).</p>
+            </div>
+
+            <div class="side-card">
+              <h3>Turn off anytime</h3>
+              <pre class="cmd-pre"><code>sudo irlume login disable --apply</code></pre>
+              <p class="side-note">Restores your original PAM stack; password always stays active. On NixOS, remove <code class="inline-code">pam.services</code> and rebuild. On GNOME with a token-armed keyring, keep the token envelope and PAM wiring intact (token disarm is unavailable; <code class="inline-code">login disable</code> refuses to protect keyring access).</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Part B: Visual Simple-Mode TUI Setup Stepper -->
+        <div id="tui-setup" class="setup-divider">
+          <div class="setup-head">
+            <div>
+              <h3 class="setup-title">Inside <code class="inline-code">irlume tui</code>: Simple Mode in 4 steps</h3>
+              <p class="sec-sub">Click any step (or use Up/Down arrows) to preview the exact screen for enrolling your face, wiring login, arming your keyring, and testing unlock.</p>
+            </div>
+            <span class="pill-status pill-neutral">Mouse + keyboard &middot; Zero config files</span>
+          </div>
+
+          <div class="setup-grid">
+            <div>
+              <div class="step-list" role="tablist" aria-label="Simple Mode TUI setup steps" aria-orientation="vertical">
+                <button id="setup-tab-0" type="button" role="tab" class="setup-step-btn" data-step="0" aria-selected="true" aria-controls="setup-stage" tabindex="0">
+                  <span class="step-num-badge tabular">01</span>
+                  <span>
+                    <span class="step-heading">Enroll your face (auto-tunes camera once)</span>
+                    <span class="step-copy">Open <strong>Faces</strong> and click <strong>Enroll Face</strong>. First enrollment measures your camera pair's capture schedule automatically (~1 min), then saves 10 encrypted embeddings (zero photos).</span>
+                    <span class="kbd-row"><span class="kbd-chip">e &middot; Enroll Face</span></span>
+                  </span>
+                </button>
+
+                <button id="setup-tab-1" type="button" role="tab" class="setup-step-btn" data-step="1" aria-selected="false" aria-controls="setup-stage" tabindex="-1">
+                  <span class="step-num-badge tabular">02</span>
+                  <span>
+                    <span class="step-heading">Wire login, lock screen &amp; optional sudo / apps</span>
+                    <span class="step-copy">Open <strong>Login &amp; Apps</strong> to connect your greeter and lock screen, plus opt-in face-<code class="inline-code">sudo</code> or desktop app prompts (Polkit). Press <code class="inline-code">x</code> to un-wire everything (blocked while a GNOME token-backed wallet is armed to protect keyring access).</span>
+                    <span class="kbd-row"><span class="kbd-chip">w &middot; Login + lock</span><span class="kbd-chip">u &middot; sudo (opt-in)</span><span class="kbd-chip">p &middot; Polkit (opt-in)</span></span>
+                  </span>
+                </button>
+
+                <button id="setup-tab-2" type="button" role="tab" class="setup-step-btn" data-step="2" aria-selected="false" aria-controls="setup-stage" tabindex="-1">
+                  <span class="step-num-badge tabular">03</span>
+                  <span>
+                    <span class="step-heading">Arm Password Wallet &amp; Recovery (recommended)</span>
+                    <span class="step-copy">Scroll to <strong>Wallet &amp; recovery</strong> inside <strong>Login &amp; Apps</strong>. Arm TPM Password Wallet (IR + TPM) so GNOME Keyring / KWallet unseals on face login, and set a 12+ char recovery passphrase for TPM clears or BIOS updates.</span>
+                    <span class="kbd-row"><span class="kbd-chip">a &middot; Connect Wallet</span><span class="kbd-chip">c &middot; Set passphrase</span></span>
+                  </span>
+                </button>
+
+                <button id="setup-tab-3" type="button" role="tab" class="setup-step-btn" data-step="3" aria-selected="false" aria-controls="setup-stage" tabindex="-1">
+                  <span class="step-num-badge tabular">04</span>
+                  <span>
+                    <span class="step-heading">Test live recognition &amp; start unlocking</span>
+                    <span class="step-copy">Press <code class="inline-code">i</code> from any screen (or run <code class="inline-code">irlume identify</code>) to confirm live unlock (~1 to 2.5 s on integrated IR; longer on some external USB cams). Daily use: leave the login password empty and press Enter (for <code class="inline-code">sudo</code>, Polkit, or COSMIC, type <code class="inline-code">yes</code>).</span>
+                    <span class="kbd-row"><span class="kbd-chip">i &middot; Test Recognition</span></span>
+                  </span>
+                </button>
+              </div>
+
+              <p class="setup-kcm-note noscript-note">
+                JavaScript is off: the Step 1 preview is shown statically alongside the four steps above.
+              </p>
+
+              <p class="setup-kcm-note">
+                Re-tuning after a major kernel upgrade or moving a USB camera? Run <code class="inline-code">sudo irlume camera-tune</code> or <code class="inline-code">irlume camera census</code> (or open <strong>Advanced &rarr; Cameras</strong>). On KDE Plasma 6, the refreshed <code class="inline-code">irlume-kcm</code> module displays status, diagnostics, cameras, and login wiring inside System Settings and launches <code class="inline-code">irlume tui</code> for changes.
+              </p>
+            </div>
+
+            <div class="setup-sticky">
+              <figure>
+                <div class="showcase-frame">
+                  <div id="setup-stage" role="tabpanel" aria-labelledby="setup-tab-0" class="showcase-viewport">
+                    <img id="setup-img" src="assets/tui-step-enroll.png" alt="irlume tui Simple Mode step 1: pixel-free framing guide capturing 6 of 10 encrypted face embeddings locally with no photos saved" width="968" height="632" loading="lazy">
+                  </div>
+                  <div class="showcase-dock js-only">
+                    <span id="setup-dock-meta" class="dock-meta tabular" aria-live="polite">Step 1/4 &middot; Simple Mode: 2 Faces</span>
+                    <div class="dock-nav-group">
+                      <button id="setup-prev" type="button" class="dock-action" disabled>Prev</button>
+                      <button id="setup-next" type="button" class="dock-action">Next step &rarr;</button>
+                    </div>
+                  </div>
+                </div>
+                <figcaption id="setup-caption" class="showcase-caption">
+                  Step 1 of 4: camera frames stay inside <code class="inline-code">irlumed</code>; first enrollment measures your camera pair's capture schedule once and seals embeddings to your TPM.
+                </figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BAND 5: EVIDENCE, COMPARISON & FAQ -->
+    <section id="proof" class="section">
+      <div class="wrap">
+        <div class="metrics-grid">
+          <div>
+            <div class="metric-kicker">Glossy prints beating IR-only</div>
+            <div class="metric-val is-ir tabular">69 / 70</div>
+            <p class="metric-sub">Why RGB + IR PAD stays on by default</p>
+            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/pad-results/2026-06-30-ir-liveness-selftest.md" target="_blank" rel="noopener noreferrer">Measured report &rarr;</a>
+          </div>
+          <div>
+            <div class="metric-kicker">Python / dlib dependencies</div>
+            <div class="metric-val tabular">0</div>
+            <p class="metric-sub">Native Rust daemon &amp; PAM module</p>
+            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture &rarr;</a>
+          </div>
+          <div>
+            <div class="metric-kicker">Template &amp; keyring sealing</div>
+            <div class="metric-val">TPM 2.0</div>
+            <p class="metric-sub">Sealed embeddings (0600 without TPM)</p>
+            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/user/KEYRING.md" target="_blank" rel="noopener noreferrer">Keyring &amp; TPM guide &rarr;</a>
+          </div>
+          <div>
+            <div class="metric-kicker">Release verification</div>
+            <div class="metric-val">GPG + SLSA</div>
+            <p class="metric-sub">SBOM, OpenVEX, telemetry-free ORT</p>
+            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">Verify a release &rarr;</a>
+          </div>
+        </div>
+
+        <div class="tabs-bar js-only" role="tablist" aria-label="Technical evidence and FAQ">
+          <button id="proof-tab-compare" type="button" role="tab" class="tab-btn proof-tab" data-proof="compare" aria-selected="true" aria-controls="proof-compare" tabindex="0">vs Howdy</button>
+          <button id="proof-tab-cameras" type="button" role="tab" class="tab-btn proof-tab" data-proof="cameras" aria-selected="false" aria-controls="proof-cameras" tabindex="-1">Validated cameras</button>
+          <button id="proof-tab-security" type="button" role="tab" class="tab-btn proof-tab" data-proof="security" aria-selected="false" aria-controls="proof-security" tabindex="-1">Supply chain &amp; limits</button>
+          <button id="proof-tab-faq" type="button" role="tab" class="tab-btn proof-tab" data-proof="faq" aria-selected="false" aria-controls="proof-faq" tabindex="-1">FAQ</button>
+        </div>
+
+        <!-- Tab 1: vs Howdy -->
+        <div id="proof-compare" role="tabpanel" aria-labelledby="proof-tab-compare" class="proof-panel">
+          <h3 class="noscript-heading">irlume vs Howdy-class PAM face tools</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Area</th>
+                  <th>irlume</th>
+                  <th>Howdy-class PAM face tools</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="td-strong">Runtime</td>
+                  <td>Native Rust binaries, signed distro packages</td>
+                  <td class="td-muted">Python + dlib + OpenCV loaded inside PAM</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Anti-spoofing</td>
+                  <td>ViT RGB + FLIR IR PAD on by default (fail-closed)</td>
+                  <td class="td-muted">No PAD models; glossy prints pass IR-only checks</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Keyring / KWallet</td>
+                  <td>TPM 2.0 auto-unseal on face match</td>
+                  <td class="td-muted">Second password popup after desktop unlock</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">IR emitter control</td>
+                  <td>Built-in MS-XU probe &amp; clean state restore</td>
+                  <td class="td-muted">Separate external emitter scripts</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Setup &amp; recovery</td>
+                  <td>Interactive TUI + KDE module; guided rollback (protected while a GNOME token wallet is armed)</td>
+                  <td class="td-muted">Manual config files &amp; PAM editing</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="table-footnote">
+            <span><strong>Migrating from Howdy?</strong> Remove <code class="inline-code">pam_howdy.so</code> from <code class="inline-code">/etc/pam.d</code> and disable external emitter scripts (such as <code class="inline-code">linux-enable-ir-emitter</code>) before wiring irlume so nothing competes for your IR camera.</span>
+          </p>
+        </div>
+
+        <!-- Tab 2: Validated cameras (pre-rendered for NoScript + live filterable via JS) -->
+        <div id="proof-cameras" role="tabpanel" aria-labelledby="proof-tab-cameras" class="proof-panel hidden">
+          <h3 class="noscript-heading">Validated cameras (from docs/hardware/fleet-evidence.json)</h3>
+          <div class="search-bar js-only">
+            <label for="cam-filter" class="sr-only">Filter validated cameras</label>
+            <input id="cam-filter" type="search" class="search-input" placeholder="Filter model, USB ID, or tier (Brio, 3277, T480)...">
+            <span id="cam-count" class="search-meta tabular" aria-live="polite">6 of 6 measured hosts (fleet-evidence.json)</span>
+          </div>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Hardware / Module</th>
+                  <th>USB ID</th>
+                  <th>IR / RGB Stream</th>
+                  <th>Tier &amp; Evidence</th>
+                </tr>
+              </thead>
+              <tbody id="cam-tbody">
+                <tr>
+                  <td><div class="td-strong">Logitech BRIO 4K</div><div class="td-muted cam-host">Arch desktop (USB 3.x required for IR emitter strobe)</div></td>
+                  <td class="mono tabular">046d:085e</td>
+                  <td class="td-muted">YUYV 640x480 + GREY 340x340</td>
+                  <td><span class="tier-badge is-ok">Full RGB+IR</span></td>
+                </tr>
+                <tr>
+                  <td><div class="td-strong">ASUS Zenbook S 14 (Shinetech FHD + IR)</div><div class="td-muted cam-host">UX5406S / Fedora (watch firmware privacy shutter)</div></td>
+                  <td class="mono tabular">3277:0059</td>
+                  <td class="td-muted">MJPG 1280x720 + GREY 640x400</td>
+                  <td><span class="tier-badge is-ok">Full RGB+IR</span></td>
+                </tr>
+                <tr>
+                  <td><div class="td-strong">NexiGo HelloCam N930W</div><div class="td-muted cam-host">Minihost N100</div></td>
+                  <td class="mono tabular">3443:c803</td>
+                  <td class="td-muted">MJPG 1280x720 + GREY 640x360</td>
+                  <td><span class="tier-badge is-ok">Full RGB+IR</span></td>
+                </tr>
+                <tr>
+                  <td><div class="td-strong">NexiGo HelloCam N930W 60fps</div><div class="td-muted cam-host">Community report (CachyOS; some 3443:930d units are RGB-only)</div></td>
+                  <td class="mono tabular">3443:930d</td>
+                  <td class="td-muted">GREY 640x360 (MS-XU emitter checked; live auth untested)</td>
+                  <td><span class="tier-badge is-warn">Emitter only</span></td>
+                </tr>
+                <tr>
+                  <td><div class="td-strong">ThinkPad T480 Bison IR + RGB</div><div class="td-muted cam-host">Community report (Ubuntu 26.04; split USB pair)</div></td>
+                  <td class="mono tabular">5986:1141 / 5986:2113</td>
+                  <td class="td-muted">Split YUYV 340x340 luma IR</td>
+                  <td><span class="tier-badge is-warn">Split IR*</span></td>
+                </tr>
+                <tr>
+                  <td><div class="td-strong">ThinkPad X13 Yoga Gen 4 (Chicony)</div><div class="td-muted cam-host">RGB-only laptop (dedicated lockers only)</div></td>
+                  <td class="mono tabular">04f2:b7bf</td>
+                  <td class="td-muted">MJPG 1080p/720p (no IR)</td>
+                  <td><span class="tier-badge is-warn">RGB lock only</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-footnote">
+            <span>*Split-pair cameras (separate RGB and IR USB devices, like T480) require <code class="inline-code">sudo irlume split experimental on --yes</code> (<code class="inline-code">split_camera_pairs=experimental</code>) and admin pair authorization.</span>
+            <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/HARDWARE.md" target="_blank" rel="noopener noreferrer">Full hardware matrix &amp; emitter list &rarr;</a>
+          </div>
+        </div>
+
+        <!-- Tab 3: Supply chain & honest limits -->
+        <div id="proof-security" role="tabpanel" aria-labelledby="proof-tab-security" class="proof-panel hidden">
+          <h3 class="noscript-heading">Supply chain &amp; honest limitations</h3>
+          <div class="two-col-info">
+            <div class="info-card">
+              <h3>Supply chain &amp; engineering posture</h3>
+              <ul class="clean-list">
+                <li><strong>Signed releases:</strong> GPG-signed tags, SLSA provenance, CycloneDX SBOM, and OpenVEX advisories on every release.</li>
+                <li><strong>Small audit-ready core:</strong> Pre-1.0 (awaiting independent third-party audit); &lt;2k LOC Critical-tier PAM crate (5 <code class="inline-code">unsafe</code> blocks), 0 library <code class="inline-code">unsafe</code> in auth/liveness crates, and 6,000+ automated tests.</li>
+                <li><strong>Telemetry-free offline inference:</strong> Bundled telemetry-free ONNX Runtime + TFLite hybrid backend with host-local prepacked ONNX cache; zero outbound network calls during auth.</li>
+                <li><strong>Transparent development:</strong> AI-assisted, human-directed engineering with self-tested ISO/IEC 30107-3 PAD benchmarks on real hardware.</li>
+              </ul>
+            </div>
+            <div class="info-card">
+              <h3>Honest limitations</h3>
+              <ul class="clean-list">
+                <li><strong>RGB-only webcams:</strong> Restricted to dedicated lock screens (KDE, Cinnamon, Swaylock) in lit rooms; GDM screen unlock, COSMIC lock, cold login, <code class="inline-code">sudo</code>, and Polkit require paired IR or password.</li>
+                <li><strong>Hosts without TPM 2.0:</strong> Embeddings fall back to root-only <code class="inline-code">0600</code> plaintext storage; full-disk encryption is recommended for offline disk protection.</li>
+                <li><strong>Hardware quirks:</strong> Logitech BRIO requires USB 3.x for its IR emitter strobe, and some laptops enforce firmware privacy shutters; <code class="inline-code">irlume doctor</code> and <code class="inline-code">irlume camera census</code> flag both clearly.</li>
+                <li><strong>No cloud sync:</strong> Templates stay local to one machine and never leave your device.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: FAQ -->
+        <div id="proof-faq" role="tabpanel" aria-labelledby="proof-tab-faq" class="proof-panel hidden">
+          <h3 class="noscript-heading">Frequently asked questions</h3>
+          <div class="faq-list">
+            <details open>
+              <summary>Can irlume lock me out of my Linux machine?</summary>
+              <div class="faq-body">No. Package installation never touches <code class="inline-code">/etc/pam.d</code>. Even after enabling login in <code class="inline-code">irlume tui</code>, password login remains active everywhere. Run <code class="inline-code">sudo irlume login disable --apply</code> to restore PAM cleanly (on NixOS, remove <code class="inline-code">services.irlume.pam.services</code> and rebuild). On GNOME with a token-armed keyring, keep the token envelope and PAM wiring intact: token disarm is currently unavailable, and <code class="inline-code">login disable</code> refuses to protect keyring access.</div>
+            </details>
+            <details>
+              <summary>Does it work with GNOME Keyring and KDE KWallet?</summary>
+              <div class="faq-body">Yes. On supported TPM 2.0 systems, irlume seals your wallet unlock secret in the hardware TPM and unseals it on face match so apps do not nag you with a second password prompt. On Fedora 43/44 GNOME, wire Login &amp; Apps before arming Password Wallet, and review <code class="inline-code">docs/user/KEYRING.md</code> before upgrading to Fedora 45 (<code class="inline-code">oo7</code>).</div>
+            </details>
+            <details>
+              <summary>What if I wear glasses, use a dock, or have an unlisted IR camera?</summary>
+              <div class="faq-body">Press <code class="inline-code">a</code> in <strong>Faces</strong> to add extra scans for glasses or different lighting under the same profile. Docked external cameras can be added alongside your laptop camera via <code class="inline-code">irlume enroll --add-camera</code> (closed-lid docking selects the external camera automatically, added in <code class="inline-code">v0.18.0</code>). For unlisted IR cameras, run <code class="inline-code">irlume camera census</code>, <code class="inline-code">irlume doctor</code>, and <code class="inline-code">sudo irlume ir-setup --dry-run</code> (read-only) to inspect emitter controls safely.</div>
+            </details>
+            <details>
+              <summary>How fast is unlock, and why is RGB + IR anti-spoofing on by default?</summary>
+              <div class="faq-body">Typical unlock takes about 1 to 2.5 seconds on integrated IR cameras (longer on some external USB cameras depending on startup and auto-exposure). In measured hardware testing, a life-size glossy vinyl print bypassed pre-PAD IR-only checks 69 out of 70 times (matte paper prints scored 0 of 20). Bundled ViT RGB + FLIR IR PAD models refuse both glossy prints and phone screens by default.</div>
+            </details>
+            <details>
+              <summary>How do I migrate cleanly from Howdy?</summary>
+              <div class="faq-body">Remove <code class="inline-code">pam_howdy.so</code> from your <code class="inline-code">/etc/pam.d</code> files and disable external IR emitter scripts (such as <code class="inline-code">linux-enable-ir-emitter</code>) before wiring irlume so nothing competes for your camera or emitter state.</div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">
+          GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.
+        </p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/user/SETUP.md" target="_blank" rel="noopener noreferrer">Setup</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit in 30 min</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/reference/HARDWARE.md" target="_blank" rel="noopener noreferrer">Hardware</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">Verify</a>
+        <a href="https://github.com/archledger/irlume/discussions" target="_blank" rel="noopener noreferrer">Discussions</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

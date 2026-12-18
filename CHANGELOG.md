@@ -5,6 +5,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add a zero-dependency static GitHub Pages landing site (`site/`) with dark
+  mode (`Night IR`) default and opt-in light mode (`Optical Paper`), strict
+  `'self'`-only CSP hygiene, de-inlined TUI walkthrough captures, interactive
+  hardware/distro/Simple-Mode setup views, automated CI parity and workflow
+  contract checks (`scripts/ci/check-site.py`, `scripts/ci/test-check-site.py`),
+  and a SHA-pinned Pages deployment workflow (`.github/workflows/pages.yml`).
+
 ## [0.18.0] - 2026-12-17
 
 ### Added

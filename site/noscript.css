@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright the irlume contributors. */
+
+.js-only { display: none !important; }
+.proof-panel.hidden { display: block !important; margin-top: 2rem; }
+.noscript-heading { display: block !important; }
+.noscript-distros { display: grid !important; }
+.noscript-note { display: block !important; }
+
+@media (max-width: 859px) {
+  .site-header { position: static !important; }
+  .header-inner { flex-wrap: wrap; padding-block: 0.45rem; }
+  .nav-links {
+    display: flex !important;
+    flex-wrap: wrap;
+    order: 3;
+    width: 100%;
+    gap: 0.15rem 0.65rem;
+    padding-top: 0.25rem;
+    border-top: 1px solid var(--border);
+  }
+  .nav-links a {
+    min-width: 44px;
+    justify-content: center;
+    padding-inline: 0.45rem;
+  }
+  .header-actions .desktop-only { display: inline-flex !important; }
+}

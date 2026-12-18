@@ -290,3 +290,22 @@ trigger, the event workflow on the default branch's code, only the sweep
 scheduled, least-privilege permissions, and no expression inside `run:`.
 The step and shape cases need PyYAML: they skip locally without it and fail
 under Actions.
+
+## GitHub Pages site
+
+`check-site.py` validates `site/` and stages the deployable output for
+`.github/workflows/pages.yml`. `--check` verifies that `site/index.html` and
+`site/app.js` match `Cargo.toml`'s version and release download paths, list
+every measured USB ID in `docs/hardware/fleet-evidence.json`, reference only
+existing local assets and existing repository docs, carry a strict `'self'`-only
+Content Security Policy without inline scripts/styles or external CDNs, and
+contain no Unicode em dashes. `--build <dir>` copies `site/` plus the shared
+`docs/assets/irlume-demo.gif` into `<dir>` and verifies every referenced asset
+is present in the staged tree.
+
+`python3 -B scripts/ci/test-check-site.py` runs `check-site.py` against the
+real repository and mutation fixtures (stale version, missing camera ID,
+external script, inline script/style, broken doc link, em dash) and pins
+`.github/workflows/pages.yml`'s triggers, SHA-pinned actions, concurrency,
+`persist-credentials: false`, and least-privilege permissions. The workflow
+contract test needs PyYAML: it skips locally without it and fails under Actions.

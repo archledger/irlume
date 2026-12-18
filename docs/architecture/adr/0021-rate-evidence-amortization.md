@@ -296,3 +296,37 @@ admission barrier, floor arithmetic, parked-buffer rules, or ADR-0031 checks:
    Privacy refusals, deadline expiration, cancellation, unconfirmed shutdowns,
    and lease errors never trigger fallback. `IRLUME_PARALLEL_STREAM_START=0`
    forces RGB-first startup unconditionally.
+
+## Amendment 2026-12-18: retain validated frames from a clean post-park pass
+
+Amends the 2026-12-16 retention amendment for cameras whose driver consistently
+parks a bounded `V4L2_BUF_FLAG_ERROR` startup buffer before the first sound
+frame (for example `04f2:b6bf` in #1399, which parks 1 IR startup buffer on
+every concurrent start).
+
+When a bounded startup park happens during RGB priming (`start_rgb_before_ir`)
+or during Pass 1 of paired rate establishment, the parked buffer is isolated
+before any completed window is admitted, Pass 1's windows, admissions, and
+retained frames are cleared, and the fresh paired pass starts from a clean
+flush (`startup_flush`) with fresh continuity and rate windows. Requiring zero
+historical parks across earlier passes disabled probe retention permanently on
+these cameras even though the completed pass itself had zero parked buffers,
+forcing Sample 1 to pay a full fresh RGB and IR burst after Pass 2 (about
+671 ms cold and 268-402 ms warm on `04f2:b6bf` at 7.45 fps concurrent RGB).
+
+1. **Completed-pass park gate:** Probe-frame retention is now gated on zero
+   parked startup buffers inside the completed paired pass itself (`parked == 0`
+   on both streams during that pass), rather than on `parked_startup_buffers == 0`
+   across earlier priming or discarded Pass 1 preparation. Priming never retains
+   frames, any park during Pass 1 clears both streams' retained rings before
+   Pass 2 starts, and Pass 2 runs its fresh IR startup flush (draining metadata
+   to zero) before retaining any post-flush Pass 2 frames.
+2. **Preserved fail-closed invariants and telemetry:** Every other 2026-12-16
+   clearing rule stays unchanged: any park inside Pass 2 fails closed and clears
+   both rings, any corrupt observation in priming, Pass 1, or Pass 2 leaves
+   `tainted_by_corruption` set for the session, both streams re-check
+   `current_window_meets_floor()` at Pass 2 exit before metadata retention and
+   again in `take_retained_probe_frames`, `AE_WARMUP` discards, `YuyvContentLatch`,
+   `MAX_RETAINED_FRAME_AGE` (500 ms), live privacy boundary checks, and
+   `IRLUME_RETAINED_PROBE_BURST=0` all continue to apply, and `RateEvidence`
+   continues to report the priming and Pass 1 `parked_startup_buffers` count.

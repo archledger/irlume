@@ -7,6 +7,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Retain validated post-flush and post-AE-warmup frames from a clean paired
+  rate-establishment pass after a bounded priming or Pass 1 parked startup
+  buffer is isolated and discarded, while keeping in-pass parks, session
+  corruption, floor misses, and `parked_startup_buffers` telemetry fail-closed
+  (ADR-0021 amendment 2026-12-18, #1399).
+
 - Defer ArcFace identity inference on pure presence-retryable non-Live samples
   (framing, washout, or missing-face `Uncertain`, and lit `SpoofNoIrFace`, with
   no recorded PAD execution failure) inside the managed concurrent PAD

@@ -2,9 +2,9 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.3",
   "version": 1,
-  "serialNumber": "urn:uuid:673bd428-626b-47c3-be23-26070589b67c",
+  "serialNumber": "urn:uuid:36cf226b-8b0e-4e5c-b6db-f2ee62bed3d7",
   "metadata": {
-    "timestamp": "2026-12-11T12:51:28.200868786Z",
+    "timestamp": "2026-12-18T01:01:42.984828709Z",
     "tools": [
       {
         "vendor": "CycloneDX",
@@ -14,23 +14,23 @@
     ],
     "component": {
       "type": "library",
-      "bom-ref": "pkg:cargo/irlume-core@0.17.1",
+      "bom-ref": "pkg:cargo/irlume-core@0.18.0",
       "name": "irlume-core",
-      "version": "0.17.1",
+      "version": "0.18.0",
       "scope": "required",
       "licenses": [
         {
           "expression": "GPL-3.0-or-later"
         }
       ],
-      "purl": "pkg:cargo/irlume-core@0.17.1",
+      "purl": "pkg:cargo/irlume-core@0.18.0",
       "components": [
         {
           "type": "library",
-          "bom-ref": "pkg:cargo/irlume-core@0.17.1#src/lib.rs",
+          "bom-ref": "pkg:cargo/irlume-core@0.18.0#src/lib.rs",
           "name": "irlume_core",
-          "version": "0.17.1",
-          "purl": "pkg:cargo/irlume-core@0.17.1#src/lib.rs"
+          "version": "0.18.0",
+          "purl": "pkg:cargo/irlume-core@0.18.0#src/lib.rs"
         }
       ]
     },
@@ -98,16 +98,16 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/irlume-common@0.17.1",
+      "bom-ref": "pkg:cargo/irlume-common@0.18.0",
       "name": "irlume-common",
-      "version": "0.17.1",
+      "version": "0.18.0",
       "scope": "required",
       "licenses": [
         {
           "expression": "GPL-3.0-or-later"
         }
       ],
-      "purl": "pkg:cargo/irlume-common@0.17.1"
+      "purl": "pkg:cargo/irlume-common@0.18.0"
     },
     {
       "type": "library",
@@ -2806,16 +2806,16 @@
     },
     {
       "type": "library",
-      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1",
+      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
       "author": "RustCrypto Developers",
       "name": "sha2",
-      "version": "0.11.1",
+      "version": "0.11.3",
       "description": "Pure Rust implementation of the SHA-2 hash function family including SHA-224, SHA-256, SHA-384, and SHA-512. ",
       "scope": "required",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+          "content": "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
         }
       ],
       "licenses": [
@@ -2823,7 +2823,7 @@
           "expression": "MIT OR Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/sha2@0.11.1",
+      "purl": "pkg:cargo/sha2@0.11.3",
       "externalReferences": [
         {
           "type": "documentation",
@@ -3452,19 +3452,19 @@
       ]
     },
     {
-      "ref": "pkg:cargo/irlume-common@0.17.1",
+      "ref": "pkg:cargo/irlume-common@0.18.0",
       "dependsOn": [
         "registry+https://github.com/rust-lang/crates.io-index#flate2@1.1.11",
         "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
         "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
         "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1",
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
         "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
         "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2"
       ]
     },
     {
-      "ref": "pkg:cargo/irlume-core@0.17.1",
+      "ref": "pkg:cargo/irlume-core@0.18.0",
       "dependsOn": [
         "registry+https://github.com/rust-lang/crates.io-index#aes@0.9.2",
         "registry+https://github.com/rust-lang/crates.io-index#aes-gcm@0.11.1",
@@ -3473,7 +3473,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#cfb-mode@0.9.1",
         "registry+https://github.com/rust-lang/crates.io-index#der@0.8.3",
         "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
-        "pkg:cargo/irlume-common@0.17.1",
+        "pkg:cargo/irlume-common@0.18.0",
         "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
         "registry+https://github.com/rust-lang/crates.io-index#p256@0.14.0",
         "registry+https://github.com/rust-lang/crates.io-index#p384@0.14.0",
@@ -3483,7 +3483,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#rsa@0.10.0",
         "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
         "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1",
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
         "registry+https://github.com/rust-lang/crates.io-index#spki@0.8.1",
         "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
         "git+https://github.com/archledger/rust-tss-esapi?rev=7567f6048d2bcb42779e80c0dad90e7eacf6185c#tss-esapi@7.7.0",
@@ -3850,7 +3850,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#elliptic-curve@0.14.3",
         "registry+https://github.com/rust-lang/crates.io-index#primefield@0.14.0",
         "registry+https://github.com/rust-lang/crates.io-index#primeorder@0.14.0",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1"
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
       ]
     },
     {
@@ -3860,7 +3860,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#elliptic-curve@0.14.3",
         "registry+https://github.com/rust-lang/crates.io-index#primefield@0.14.0",
         "registry+https://github.com/rust-lang/crates.io-index#primeorder@0.14.0",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1"
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
       ]
     },
     {
@@ -3871,7 +3871,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#elliptic-curve@0.14.3",
         "registry+https://github.com/rust-lang/crates.io-index#primefield@0.14.0",
         "registry+https://github.com/rust-lang/crates.io-index#primeorder@0.14.0",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1"
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
       ]
     },
     {
@@ -4018,7 +4018,7 @@
         "registry+https://github.com/rust-lang/crates.io-index#digest@0.11.3",
         "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
         "registry+https://github.com/rust-lang/crates.io-index#rand_core@0.10.1",
-        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1",
+        "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
         "registry+https://github.com/rust-lang/crates.io-index#signature@3.0.0",
         "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2"
       ]
@@ -4075,7 +4075,7 @@
       ]
     },
     {
-      "ref": "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.1",
+      "ref": "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
       "dependsOn": [
         "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
         "registry+https://github.com/rust-lang/crates.io-index#cpufeatures@0.3.1",

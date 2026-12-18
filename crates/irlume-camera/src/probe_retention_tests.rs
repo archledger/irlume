@@ -290,16 +290,23 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
         .is_empty());
 
     // 8. Parked startup buffer during paired fill yields zero retained frames on both streams.
+    // Give both two-pass concurrent streams 400 deltas (matching
+    // `rate_evidence_tests.rs`: 2 passes * (startup_flush + 2 * MAX_RATE_FILL_ATTEMPTS))
+    // so scheduling skew cannot exhaust either in-memory queue.
+    const TWO_PASS_CONCURRENT_DELTAS: usize = 400;
     let mut rgb = TrackedStream::new(
         MultiParkQueue {
-            inner: delta_queue(&floor_deltas(200)),
+            inner: delta_queue(&floor_deltas(TWO_PASS_CONCURRENT_DELTAS)),
             parks_remaining: 1,
         },
         role_config(contracts::StreamRole::Rgb),
     )
     .with_rate_amortization(node);
-    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(200))
-        .with_rate_amortization(node);
+    let mut ir = stream_with_deltas(
+        contracts::StreamRole::Ir,
+        &floor_deltas(TWO_PASS_CONCURRENT_DELTAS),
+    )
+    .with_rate_amortization(node);
     rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     ir.enable_probe_retention(IR_BURST, 1);
     establish_concurrent_rate(&mut rgb, &mut ir).expect("paired retry after park succeeds");
@@ -326,6 +333,12 @@ fn probe_retention_clears_on_park_corrupt_error_reset_recovery_disable_and_env()
     rate_amortization::test_support::force_completion(rgb_key, None);
 }
 
+// Worst-case frames for one concurrent warm-probe pass: IR startup flush (5),
+// seed plus continuity probe deltas (6), and the trailing drain budget
+// (`2 * MAX_RATE_FILL_ATTEMPTS` = 128) total 139 frames. Match the `260`-frame
+// headroom in `lib.rs` so thread scheduling skew cannot exhaust the fixture.
+const SINGLE_PASS_CONCURRENT_PROBE_FRAMES: u32 = 260;
+
 #[test]
 fn probe_retention_dequeue_phase_hook_drives_flush_and_post_flush_metadata_retention() {
     let _lock = crate::testenv::env_lock();
@@ -343,8 +356,18 @@ fn probe_retention_dequeue_phase_hook_drives_flush_and_post_flush_metadata_reten
         Some(std::time::Instant::now()),
     );
 
-    let mut rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, node, 120, 66_667);
-    let mut ir = raw_yuyv_stream(contracts::StreamRole::Ir, node, 120, 66_667);
+    let mut rgb = raw_yuyv_stream(
+        contracts::StreamRole::Rgb,
+        node,
+        SINGLE_PASS_CONCURRENT_PROBE_FRAMES,
+        66_667,
+    );
+    let mut ir = raw_yuyv_stream(
+        contracts::StreamRole::Ir,
+        node,
+        SINGLE_PASS_CONCURRENT_PROBE_FRAMES,
+        66_667,
+    );
     rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     ir.enable_probe_retention(IR_BURST, 1);
 
@@ -397,6 +420,104 @@ fn probe_retention_dequeue_phase_hook_drives_flush_and_post_flush_metadata_reten
 
     rate_amortization::test_support::force_completion(ir_key, None);
     rate_amortization::test_support::force_completion(rgb_key, None);
+}
+
+#[test]
+fn probe_retention_hook_survives_full_trailing_drain_under_scheduling_skew() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let node = "/dev/video-probe-hook-skew";
+    let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    rate_amortization::test_support::force_completion(
+        ir_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    rate_amortization::test_support::force_completion(
+        rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+
+    let mut rgb = raw_yuyv_stream(
+        contracts::StreamRole::Rgb,
+        node,
+        SINGLE_PASS_CONCURRENT_PROBE_FRAMES,
+        66_667,
+    );
+    let mut ir = raw_yuyv_stream(
+        contracts::StreamRole::Ir,
+        node,
+        SINGLE_PASS_CONCURRENT_PROBE_FRAMES,
+        66_667,
+    );
+    rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
+    ir.enable_probe_retention(IR_BURST, 1);
+
+    // Hold IR on its first flush callback until RGB completes its warm probe
+    // plus the entire `2 * MAX_RATE_FILL_ATTEMPTS` trailing drain budget so
+    // worst-case OS scheduling skew is exercised deterministically.
+    let expected_rgb_full_drain =
+        1 + rate_amortization::CONTINUITY_PROBE_DELTAS + 2 * MAX_RATE_FILL_ATTEMPTS;
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_for_ir = std::sync::Arc::clone(&cancelled);
+    let (rgb_drained_tx, rgb_drained_rx) = std::sync::mpsc::channel();
+    let rgb_drained_rx = std::sync::Mutex::new(rgb_drained_rx);
+    let mut rgb_phases = Vec::new();
+    let mut ir_phases = Vec::new();
+    let mut ir_waited = false;
+    let result = establish_concurrent_rate_with_hooks(
+        &mut rgb,
+        &mut ir,
+        cancelled,
+        &mut |phase| {
+            rgb_phases.push(phase);
+            if rgb_phases.len() == expected_rgb_full_drain {
+                let _ = rgb_drained_tx.send(());
+            }
+        },
+        &mut |phase| {
+            ir_phases.push(phase);
+            if !ir_waited {
+                ir_waited = true;
+                let rx = rgb_drained_rx.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !cancelled_for_ir.load(std::sync::atomic::Ordering::Acquire) {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        break;
+                    };
+                    match rx.recv_timeout(rem.min(Duration::from_millis(5))) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            }
+        },
+    );
+    rate_amortization::test_support::force_completion(ir_key, None);
+    rate_amortization::test_support::force_completion(rgb_key, None);
+
+    result.expect("paired warm probe survives full trailing drain under scheduling skew");
+    assert_eq!(rgb_phases.len(), expected_rgb_full_drain);
+    assert!(rgb_phases
+        .iter()
+        .all(|&p| p == DequeuePhase::PostFlushRetaining));
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+    assert!(
+        (SINGLE_PASS_CONCURRENT_PROBE_FRAMES as usize)
+            >= ir_flush + 1 + rate_amortization::CONTINUITY_PROBE_DELTAS + 2 * MAX_RATE_FILL_ATTEMPTS,
+        "fixture must exceed IR worst-case flush + probe + trailing drain budget"
+    );
+    assert_eq!(
+        ir_phases.len(),
+        ir_flush + 1 + rate_amortization::CONTINUITY_PROBE_DELTAS
+    );
+    assert!(ir_phases[..ir_flush]
+        .iter()
+        .all(|&p| p == DequeuePhase::StartupFlush));
+    assert!(ir_phases[ir_flush..]
+        .iter()
+        .all(|&p| p == DequeuePhase::PostFlushRetaining));
 }
 
 fn test_frame_binding(role: contracts::StreamRole) -> frame_provenance::FrameBinding {

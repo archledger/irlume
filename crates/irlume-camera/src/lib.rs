@@ -2852,8 +2852,11 @@ impl<S> TrackedStream<S> {
 
     /// Consume the contiguous suffix of retained post-flush frames whose own
     /// measured rate evidence passes the floor, if the ring is fresh,
-    /// same-epoch, park-free, corruption-free, and currently floor-passing;
-    /// otherwise clear the ring and return empty.
+    /// same-epoch, corruption-free, and currently floor-passing; otherwise
+    /// clear the ring and return empty. (Frames are only buffered during a
+    /// completed paired pass that itself observed zero parked startup buffers;
+    /// `self.parked_startup_buffers` carries priming and Pass 1 telemetry per
+    /// ADR-0021 amendment 2026-12-18.)
     fn take_retained_probe_frames(
         &mut self,
         now: std::time::Instant,
@@ -2872,7 +2875,6 @@ impl<S> TrackedStream<S> {
             || self.amort_key.is_none()
             || *epoch != self.retention_epoch
             || self.recovery_epoch_pending
-            || self.parked_startup_buffers != 0
             || *tainted_by_corruption
             || frames.is_empty()
             || !current_meets_floor
@@ -3307,7 +3309,6 @@ impl<S: ValidatedStream> TrackedStream<S> {
             retention_epoch,
             probe_retention,
             amort_key,
-            parked_startup_buffers,
             ..
         } = self;
         let clear_retained = |retention: &mut ProbeRetention| {
@@ -3386,7 +3387,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 return Err(error);
             }
             *sound_observations += 1;
-            if retain && *parked == 0 && *parked_startup_buffers == 0 {
+            if retain && *parked == 0 {
                 if let ProbeRetention::Enabled {
                     capacity,
                     min_sound_observation,
@@ -4231,18 +4232,17 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
     let secondary_primed_parked = std::mem::take(&mut secondary.primed_parked_startup_buffers);
     primary.parked_startup_buffers = primary_primed_parked;
     secondary.parked_startup_buffers = secondary_primed_parked;
-    let allow_retention_pass1 = primary_primed_parked == 0 && secondary_primed_parked == 0;
-    if !allow_retention_pass1 {
-        primary.clear_retained_probe_frames();
-        secondary.clear_retained_probe_frames();
-    }
+    // Clear any pre-pass retained buffers so only frames captured inside the
+    // clean completed paired pass can reach Sample 1 (ADR-0021 amendment 2026-12-18).
+    primary.clear_retained_probe_frames();
+    secondary.clear_retained_probe_frames();
     let (preparation, primary_parked, secondary_parked) = establish_paired_rate_pass(
         primary,
         secondary,
         &cancelled,
         started,
         true,
-        allow_retention_pass1,
+        true,
         on_primary_dequeue,
         on_secondary_dequeue,
     );
@@ -4265,7 +4265,11 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
 
     // Carry each stream's priming and preparation-pass parked count into the
     // fresh pass's rate evidence. Only a full completion from before this pair
-    // started can qualify a fresh probe.
+    // started can qualify a fresh probe. Pass 1's windows, admissions, and any
+    // retained frames are discarded before Pass 2 starts, so a clean Pass 2
+    // (zero parks and zero corruption) may retain its own validated post-flush
+    // frames for Sample 1 while preserving Pass 1 parked-buffer telemetry
+    // (ADR-0021 amendment 2026-12-18).
     let result = preparation.and_then(|()| {
         primary.parked_startup_buffers = primary_primed_parked.saturating_add(primary_parked);
         secondary.parked_startup_buffers = secondary_primed_parked.saturating_add(secondary_parked);
@@ -4277,7 +4281,7 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
             &cancelled,
             started,
             false,
-            false,
+            true,
             on_primary_dequeue,
             on_secondary_dequeue,
         );
@@ -4286,6 +4290,12 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
             return Err(std::io::Error::other(
                 "paired startup remained pending after the bounded preparation phase",
             ));
+        }
+        if !primary.current_window_meets_floor() {
+            primary.clear_retained_probe_frames();
+        }
+        if !secondary.current_window_meets_floor() {
+            secondary.clear_retained_probe_frames();
         }
         Ok(())
     });

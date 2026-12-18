@@ -1749,11 +1749,19 @@ fn probe_retention_pass2_park_pass1_corrupt_and_pass2_floor_miss_still_clear_ret
     );
 
     let use_slow_deltas = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ir_pass2_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let slow_trailing_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let slow_rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 134_130));
+    let ir_pass1_sound = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut slow_rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 134_130));
+    // Hold RGB's first Pass 1 dequeue until IR has parked (call 1), completed
+    // its Pass 1 StartupFlush frame (sound #1, setting pair_parked and
+    // ready_count=1), and entered Pass 1's trailing loop (sound #2). RGB then
+    // observes pair_parked=true and ready_count=1 on its very first Pass 1
+    // PostFlushRetaining callback, bringing ready_count to 2 and exiting
+    // Pass 1 after exactly one PostFlushRetaining callback.
+    slow_rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_pass1_sound), 2));
     let mut slow_ir_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 66_667));
     slow_ir_fixture.park_on_calls.push_back(1);
+    slow_ir_fixture.notify_count = Some(std::sync::Arc::clone(&ir_pass1_sound));
     slow_ir_fixture.slow_delta_when = Some((std::sync::Arc::clone(&use_slow_deltas), 250_000));
 
     let mut slow_rgb = TrackedStream::new(slow_rgb_fixture, role_config(contracts::StreamRole::Rgb))
@@ -1763,37 +1771,50 @@ fn probe_retention_pass2_park_pass1_corrupt_and_pass2_floor_miss_still_clear_ret
     slow_rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
     slow_ir.enable_probe_retention(IR_BURST, 1);
 
-    let pass2_started_for_rgb = std::sync::Arc::clone(&ir_pass2_started);
+    let ir_sound_for_rgb = std::sync::Arc::clone(&ir_pass1_sound);
     let slow_seen_for_rgb = std::sync::Arc::clone(&slow_trailing_seen);
+    let mut rgb_post_flush = 0usize;
     let mut rgb_waited_in_pass2 = false;
     let mut ir_flushes = 0usize;
     let mut ir_pass2_post_flush = 0usize;
     let slow_flag_for_ir = std::sync::Arc::clone(&use_slow_deltas);
-    let pass2_started_for_ir = std::sync::Arc::clone(&ir_pass2_started);
     let slow_seen_for_ir = std::sync::Arc::clone(&slow_trailing_seen);
     establish_concurrent_rate_with_hooks(
         &mut slow_rgb,
         &mut slow_ir,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        &mut |_phase| {
-            if !rgb_waited_in_pass2
-                && pass2_started_for_rgb.load(std::sync::atomic::Ordering::Acquire)
-            {
-                rgb_waited_in_pass2 = true;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while slow_seen_for_rgb.load(std::sync::atomic::Ordering::Acquire) < 3
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::yield_now();
+        &mut |phase| {
+            if matches!(phase, DequeuePhase::PostFlushRetaining) {
+                rgb_post_flush += 1;
+                if rgb_post_flush == 1 {
+                    assert!(
+                        ir_sound_for_rgb.load(std::sync::atomic::Ordering::Acquire) >= 2,
+                        "test precondition: Pass 1 handshake timed out before IR reached trailing drain"
+                    );
+                } else if rgb_post_flush == 2 {
+                    // Because RGB has zero startup flushes and exits Pass 1
+                    // after exactly 1 PostFlushRetaining callback (handshake
+                    // via ir_pass1_sound >= 2), callback #2 is unconditionally
+                    // RGB's first Pass 2 frame, well before its cold 30-delta
+                    // window can finish. Hold here even if RGB wins the Pass 2
+                    // scheduling race against IR's StartupFlush.
+                    rgb_waited_in_pass2 = true;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while slow_seen_for_rgb.load(std::sync::atomic::Ordering::Acquire) < 3
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        slow_seen_for_rgb.load(std::sync::atomic::Ordering::Acquire) >= 3,
+                        "IR never completed 3 slow Pass 2 trailing-drain dequeues before deadline"
+                    );
                 }
             }
         },
         &mut |phase| match phase {
             DequeuePhase::StartupFlush => {
                 ir_flushes += 1;
-                if ir_flushes == 2 {
-                    pass2_started_for_ir.store(true, std::sync::atomic::Ordering::Release);
-                }
             }
             DequeuePhase::PostFlushRetaining => {
                 if ir_flushes > rate_gate::startup_flush(contracts::StreamRole::Ir) {
@@ -1811,6 +1832,10 @@ fn probe_retention_pass2_park_pass1_corrupt_and_pass2_floor_miss_still_clear_ret
         },
     )
     .expect("Pass 2 succeeds after IR admits and RGB finishes");
+    assert!(
+        rgb_waited_in_pass2,
+        "test precondition: RGB must have synchronized with IR's slow Pass 2 drain"
+    );
     assert!(
         matches!(
             &slow_ir.rate_evidence,

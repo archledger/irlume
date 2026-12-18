@@ -345,10 +345,11 @@ impl Guard {
     /// fixture; any other kind is refused (never admitted).
     ///
     /// While the token lives and this guard's supervisor is the thread's
-    /// installed fixture, `lease::split_trust_admitted` answers true for the
+    /// installed fixture (including a scoped `open_pair` worker that inherits
+    /// it temporarily), `lease::split_trust_admitted` answers true for the
     /// admitted kinds, so split acquisition and capture accept them. Every
     /// backend open of this fixture still fails, so an admission reaches no
-    /// device and no grant from capture. Another thread, another installed
+    /// device and no grant from capture. An unrelated thread, another installed
     /// fixture or a dropped token sees the closed default.
     #[must_use = "the admission closes when the token drops"]
     pub fn admit_split_trust(&self, kinds: &[CameraOperationKind]) -> SplitTrustAdmission<'_> {
@@ -393,11 +394,13 @@ impl Drop for SplitTrustAdmission<'_> {
 
 /// Live split trust admissions on one thread. Entries name only Enrollment or
 /// Authentication and the fixture supervisor they were granted for.
+#[derive(Clone)]
 pub(crate) struct SplitTrustAdmissions {
     next: u64,
     live: Vec<AdmittedSplitTrust>,
 }
 
+#[derive(Clone)]
 struct AdmittedSplitTrust {
     token: u64,
     fixture: std::sync::Weak<CameraSupervisor>,
@@ -412,7 +415,7 @@ impl SplitTrustAdmissions {
         }
     }
 
-    fn admit(
+    pub(super) fn admit(
         &mut self,
         fixture: &std::sync::Weak<CameraSupervisor>,
         kinds: &[CameraOperationKind],
@@ -438,7 +441,11 @@ impl SplitTrustAdmissions {
         self.live.retain(|entry| entry.token != token);
     }
 
-    fn admits(&self, installed: &Arc<CameraSupervisor>, kind: CameraOperationKind) -> bool {
+    pub(super) fn admits(
+        &self,
+        installed: &Arc<CameraSupervisor>,
+        kind: CameraOperationKind,
+    ) -> bool {
         matches!(
             kind,
             CameraOperationKind::Enrollment | CameraOperationKind::Authentication

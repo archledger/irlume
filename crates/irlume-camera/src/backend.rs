@@ -859,8 +859,10 @@ thread_local! {
     static TEST_SUPERVISOR: std::cell::RefCell<Option<Arc<CameraSupervisor>>> =
         const { std::cell::RefCell::new(None) };
     /// Split trust kinds admitted for one installed non-granting fixture on
-    /// this thread. Only the fixture `Guard` adds an entry and only its
-    /// admission token removes it; `lease::split_trust_admitted` reads it.
+    /// this thread (temporarily copied into `open_pair`'s scoped worker via
+    /// [`inherit_test_supervisor`]). Only the fixture `Guard` adds an entry and
+    /// only its admission token removes it; `lease::split_trust_admitted` reads
+    /// it.
     #[cfg(feature = "test-support")]
     static SPLIT_TRUST_ADMISSIONS: std::cell::RefCell<test_support::SplitTrustAdmissions> =
         const { std::cell::RefCell::new(test_support::SplitTrustAdmissions::new()) };
@@ -874,6 +876,65 @@ pub(crate) fn with_camera_supervisor<T>(operation: impl FnOnce(&CameraSupervisor
     }
 
     operation(default_camera_supervisor())
+}
+
+/// Carry the calling thread's installed test supervisor (and split-trust
+/// admissions under `test-support`) into a scoped worker thread, restoring
+/// whatever the worker previously held on exit or unwind. Zero-cost no-op in
+/// production builds.
+pub(crate) fn inherit_test_supervisor<R>(
+    work: impl FnOnce() -> R + Send,
+) -> impl FnOnce() -> R + Send {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let supervisor = TEST_SUPERVISOR.with(|slot| slot.borrow().clone());
+        #[cfg(feature = "test-support")]
+        let admissions = SPLIT_TRUST_ADMISSIONS.with(|slot| slot.borrow().clone());
+        move || {
+            struct Guard {
+                previous_supervisor: Option<Arc<CameraSupervisor>>,
+                #[cfg(feature = "test-support")]
+                previous_admissions: test_support::SplitTrustAdmissions,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let prev_sup = self.previous_supervisor.take();
+                    let _ = TEST_SUPERVISOR.try_with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            *guard = prev_sup;
+                        }
+                    });
+                    #[cfg(feature = "test-support")]
+                    {
+                        let prev_adm = std::mem::replace(
+                            &mut self.previous_admissions,
+                            test_support::SplitTrustAdmissions::new(),
+                        );
+                        let _ = SPLIT_TRUST_ADMISSIONS.try_with(|slot| {
+                            if let Ok(mut guard) = slot.try_borrow_mut() {
+                                *guard = prev_adm;
+                            }
+                        });
+                    }
+                }
+            }
+            let previous_supervisor =
+                TEST_SUPERVISOR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), supervisor));
+            #[cfg(feature = "test-support")]
+            let previous_admissions = SPLIT_TRUST_ADMISSIONS
+                .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), admissions));
+            let _guard = Guard {
+                previous_supervisor,
+                #[cfg(feature = "test-support")]
+                previous_admissions,
+            };
+            work()
+        }
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        work
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -2957,5 +3018,561 @@ pub(crate) mod tests {
             panic!("the scan poisoned the inventory");
         };
         assert_eq!(poisoned.into_inner().recorded_role_count(), 0);
+    }
+
+    type OpenErrorFn = Box<dyn Fn(usize, &str) -> irlume_common::Error + Send + Sync>;
+
+    struct ConcurrentPairOpenBackend {
+        rendezvous: Arc<(Mutex<(usize, bool)>, std::sync::Condvar)>,
+        expect_concurrent: Arc<std::sync::atomic::AtomicBool>,
+        overlapped: Arc<std::sync::atomic::AtomicBool>,
+        rgb_active_ok: Arc<std::sync::atomic::AtomicBool>,
+        ir_active_ok: Arc<std::sync::atomic::AtomicBool>,
+        ir_hostfs_ok: Arc<std::sync::atomic::AtomicBool>,
+        rgb_calls: Arc<std::sync::atomic::AtomicUsize>,
+        ir_calls: Arc<std::sync::atomic::AtomicUsize>,
+        rgb_completed: Arc<std::sync::atomic::AtomicBool>,
+        expected_dev_root: std::path::PathBuf,
+        panic_on_ir: bool,
+        rgb_error: Arc<Mutex<OpenErrorFn>>,
+        ir_error: Arc<Mutex<OpenErrorFn>>,
+    }
+
+    impl ConcurrentPairOpenBackend {
+        fn new(expected_dev_root: std::path::PathBuf) -> Self {
+            Self {
+                rendezvous: Arc::new((Mutex::new((0, false)), std::sync::Condvar::new())),
+                expect_concurrent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overlapped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                rgb_active_ok: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ir_active_ok: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ir_hostfs_ok: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                rgb_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                ir_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                rgb_completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                expected_dev_root,
+                panic_on_ir: false,
+                rgb_error: Arc::new(Mutex::new(Box::new(|_, dev| {
+                    irlume_common::Error::Hardware(format!("synthetic rgb open {dev}"))
+                }))),
+                ir_error: Arc::new(Mutex::new(Box::new(|_, dev| {
+                    irlume_common::Error::Hardware(format!("synthetic ir open {dev}"))
+                }))),
+            }
+        }
+
+        fn meet(&self) -> bool {
+            let (lock, cv) = &*self.rendezvous;
+            let mut state = lock.lock().unwrap();
+            state.0 += 1;
+            if state.0 >= 2 {
+                state.1 = true;
+                cv.notify_all();
+            } else {
+                let (guard, _) = cv
+                    .wait_timeout_while(state, std::time::Duration::from_secs(2), |s| !s.1)
+                    .unwrap();
+                state = guard;
+            }
+            let met = state.1;
+            state.0 -= 1;
+            met
+        }
+    }
+
+    impl CameraBackend for ConcurrentPairOpenBackend {
+        fn scan_nodes(&self) -> NodeScan {
+            NodeScan::default()
+        }
+        fn discovery_scan(&self) -> NodeScan {
+            NodeScan::default()
+        }
+        fn pairing_scan(&self) -> (NodeScan, Vec<CameraPair>) {
+            (NodeScan::default(), Vec::new())
+        }
+        fn endpoint_scan(&self, _endpoints: &[&str], _stop: &dyn Fn() -> bool) -> NodeScan {
+            NodeScan::default()
+        }
+        fn open_rgb(&self, device: &str, lease: CameraLease) -> irlume_common::Result<RgbCamera> {
+            let call = self
+                .rgb_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            self.rgb_active_ok.store(
+                crate::lease::active_permit(device)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|active| active.same_operation(&lease)),
+                std::sync::atomic::Ordering::Release,
+            );
+            if self
+                .expect_concurrent
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self.meet()
+            {
+                self.overlapped
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.rgb_completed
+                .store(true, std::sync::atomic::Ordering::Release);
+            Err((self.rgb_error.lock().unwrap())(call, device))
+        }
+        fn open_ir(&self, device: &str, lease: CameraLease) -> irlume_common::Result<IrCamera> {
+            let call = self
+                .ir_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            if self.panic_on_ir {
+                panic!("synthetic ir open panic");
+            }
+            self.ir_active_ok.store(
+                crate::lease::active_permit(device)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|active| active.same_operation(&lease)),
+                std::sync::atomic::Ordering::Release,
+            );
+            self.ir_hostfs_ok.store(
+                crate::hostfs::dev_root() == self.expected_dev_root,
+                std::sync::atomic::Ordering::Release,
+            );
+            if self
+                .expect_concurrent
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self.meet()
+            {
+                self.overlapped
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err((self.ir_error.lock().unwrap())(call, device))
+        }
+    }
+
+    #[test]
+    fn open_pair_opens_rgb_and_ir_concurrently_inheriting_hostfs_and_test_supervisor() {
+        let _roots = crate::hostfs::test::empty_fixture();
+        let backend = ConcurrentPairOpenBackend::new(crate::hostfs::dev_root());
+        let expect_concurrent = Arc::clone(&backend.expect_concurrent);
+        let overlapped = Arc::clone(&backend.overlapped);
+        let rgb_active_ok = Arc::clone(&backend.rgb_active_ok);
+        let ir_active_ok = Arc::clone(&backend.ir_active_ok);
+        let ir_hostfs_ok = Arc::clone(&backend.ir_hostfs_ok);
+        let rgb_calls = Arc::clone(&backend.rgb_calls);
+        let ir_calls = Arc::clone(&backend.ir_calls);
+        expect_concurrent.store(true, std::sync::atomic::Ordering::Release);
+
+        let supervisor = Arc::new(CameraSupervisor::new(backend));
+        seed_test_endpoints(&supervisor, &["/dev/pair-rgb", "/dev/pair-ir"]);
+        let _installed = install_test_supervisor(supervisor.clone());
+
+        let session = supervisor
+            .acquire_operation(
+                &["/dev/pair-rgb", "/dev/pair-ir"],
+                CameraOperationKind::Authentication,
+                Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .expect("lease acquired");
+
+        let (rgb_res, ir_res) = session.open_pair("/dev/pair-rgb", "/dev/pair-ir");
+        assert!(
+            overlapped.load(std::sync::atomic::Ordering::Acquire),
+            "RGB and IR opens must execute concurrently inside open_pair"
+        );
+        assert!(rgb_active_ok.load(std::sync::atomic::Ordering::Acquire));
+        assert!(ir_active_ok.load(std::sync::atomic::Ordering::Acquire));
+        assert!(ir_hostfs_ok.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(rgb_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(ir_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        let Err(rgb_err) = rgb_res else {
+            panic!("expected synthetic rgb open error");
+        };
+        let Err(ir_err) = ir_res else {
+            panic!("expected synthetic ir open error");
+        };
+        assert!(rgb_err
+            .to_string()
+            .contains("synthetic rgb open /dev/pair-rgb"));
+        assert!(ir_err
+            .to_string()
+            .contains("synthetic ir open /dev/pair-ir"));
+
+        // Uncovered endpoint refusal stops at require_endpoint before reaching
+        // the backend (no extra IR backend call and no sequential retry).
+        expect_concurrent.store(false, std::sync::atomic::Ordering::Release);
+        let (rgb_res2, ir_res2) = session.open_pair("/dev/pair-rgb", "/dev/uncovered-ir");
+        let Err(rgb_err2) = rgb_res2 else {
+            panic!("expected rgb error");
+        };
+        let Err(ir_err2) = ir_res2 else {
+            panic!("expected uncovered endpoint refusal");
+        };
+        assert!(rgb_err2
+            .to_string()
+            .contains("synthetic rgb open /dev/pair-rgb"));
+        assert!(
+            !ir_err2.to_string().contains("synthetic ir open"),
+            "uncovered endpoint must fail before backend: {ir_err2}"
+        );
+        assert_eq!(rgb_calls.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(ir_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // Stale lease refuses both sides before reaching the backend.
+        drop(session);
+        let stale_session = supervisor
+            .acquire_operation(
+                &["/dev/pair-rgb", "/dev/pair-ir"],
+                CameraOperationKind::Authentication,
+                Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .expect("second lease acquired");
+        supervisor
+            .reconcile_inventory(Vec::new())
+            .expect("clear inventory to stale lease");
+        let (stale_rgb, stale_ir) = stale_session.open_pair("/dev/pair-rgb", "/dev/pair-ir");
+        let Err(stale_rgb_err) = stale_rgb else {
+            panic!("expected stale rgb refusal");
+        };
+        let Err(stale_ir_err) = stale_ir else {
+            panic!("expected stale ir refusal");
+        };
+        assert!(
+            stale_rgb_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("stale"),
+            "unexpected stale RGB error: {stale_rgb_err}"
+        );
+        assert!(
+            stale_ir_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("stale"),
+            "unexpected stale IR error: {stale_ir_err}"
+        );
+        assert_eq!(rgb_calls.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(ir_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn open_pair_retries_once_sequentially_only_on_transient_open_contention() {
+        let _roots = crate::hostfs::test::empty_fixture();
+
+        // Case 1: Transient USB/V4L2 contention (`CameraUnavailable` with
+        // allowlisted contention errnos) triggers exactly one sequential fallback.
+        for (rgb_errno, ir_errno) in [
+            (libc::EIO, libc::EPROTO),
+            (libc::EAGAIN, libc::EPIPE),
+            (libc::ENOSPC, libc::ETIMEDOUT),
+        ] {
+            let backend = ConcurrentPairOpenBackend::new(crate::hostfs::dev_root());
+            let rgb_calls = Arc::clone(&backend.rgb_calls);
+            let ir_calls = Arc::clone(&backend.ir_calls);
+            *backend.rgb_error.lock().unwrap() = Box::new(move |call, dev| {
+                if call == 1 {
+                    irlume_common::Error::CameraUnavailable(format!(
+                        "{dev}: {}",
+                        std::io::Error::from_raw_os_error(rgb_errno)
+                    ))
+                } else {
+                    irlume_common::Error::Hardware(format!("sequential rgb fallback {dev}"))
+                }
+            });
+            *backend.ir_error.lock().unwrap() = Box::new(move |call, dev| {
+                if call == 1 {
+                    irlume_common::Error::CameraUnavailable(format!(
+                        "{dev}: {}",
+                        std::io::Error::from_raw_os_error(ir_errno)
+                    ))
+                } else {
+                    irlume_common::Error::Hardware(format!("sequential ir fallback {dev}"))
+                }
+            });
+            let supervisor = Arc::new(CameraSupervisor::new(backend));
+            seed_test_endpoints(&supervisor, &["/dev/pair-rgb", "/dev/pair-ir"]);
+            let _installed = install_test_supervisor(supervisor.clone());
+            let session = supervisor
+                .acquire_operation(
+                    &["/dev/pair-rgb", "/dev/pair-ir"],
+                    CameraOperationKind::Authentication,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                )
+                .expect("lease acquired");
+
+            let (rgb_res, ir_res) = session.open_pair("/dev/pair-rgb", "/dev/pair-ir");
+            assert_eq!(rgb_calls.load(std::sync::atomic::Ordering::Acquire), 2);
+            assert_eq!(ir_calls.load(std::sync::atomic::Ordering::Acquire), 2);
+            let Err(rgb_err) = rgb_res else {
+                panic!("expected fallback rgb result");
+            };
+            let Err(ir_err) = ir_res else {
+                panic!("expected fallback ir result");
+            };
+            assert!(rgb_err.to_string().contains("sequential rgb fallback"));
+            assert!(ir_err.to_string().contains("sequential ir fallback"));
+        }
+
+        // Case 1b: Single-sided `(Ok, Err)` and `(Err, Ok)` decision matrix.
+        let transient_eio = irlume_common::Error::CameraUnavailable(format!(
+            "/dev/pair-ir: {}",
+            std::io::Error::from_raw_os_error(libc::EIO)
+        ));
+        let non_transient_einval = irlume_common::Error::CameraUnavailable(format!(
+            "/dev/pair-ir: {}",
+            std::io::Error::from_raw_os_error(libc::EINVAL)
+        ));
+        assert!(!crate::lease::should_retry_pair_open_sequentially(
+            &Ok::<(), _>(()),
+            &Ok::<(), _>(())
+        ));
+        assert!(crate::lease::should_retry_pair_open_sequentially(
+            &Ok::<(), _>(()),
+            &Err::<(), _>(transient_eio)
+        ));
+        assert!(!crate::lease::should_retry_pair_open_sequentially(
+            &Ok::<(), _>(()),
+            &Err::<(), _>(non_transient_einval)
+        ));
+
+        // Case 2: PrivacyShutter, CameraBusy, pinning, UnconfirmedShutdown,
+        // unreadable IR privacy control, permission denied, ENOENT, EINVAL, and
+        // ENODEV NEVER retry sequentially.
+        for make_non_retryable in [
+            Box::new(|| irlume_common::Error::PrivacyShutter("/dev/pair-ir: shutter closed".into()))
+                as Box<dyn Fn() -> irlume_common::Error + Send + Sync>,
+            Box::new(|| irlume_common::Error::CameraBusy("/dev/pair-ir: camera in use".into())),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(
+                    "/dev/pair-ir: camera not in pinned set".into(),
+                )
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(
+                    "/dev/pair-ir: capture unavailable: a stream stop was not confirmed".into(),
+                )
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(
+                    "/dev/pair-ir: privacy control unreadable".into(),
+                )
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable("/dev/pair-ir: permission denied".into())
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(format!(
+                    "/dev/pair-ir: {}",
+                    std::io::Error::from_raw_os_error(libc::ENOENT)
+                ))
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(format!(
+                    "/dev/pair-ir: {}",
+                    std::io::Error::from_raw_os_error(libc::EINVAL)
+                ))
+            }),
+            Box::new(|| {
+                irlume_common::Error::CameraUnavailable(format!(
+                    "/dev/pair-ir: {}",
+                    std::io::Error::from_raw_os_error(libc::ENODEV)
+                ))
+            }),
+            Box::new(|| {
+                // Ensure `(os error 50)` cannot prefix-match `(os error 5)`.
+                irlume_common::Error::CameraUnavailable(
+                    "/dev/pair-ir: unrelated error (os error 50)".into(),
+                )
+            }),
+        ] {
+            let backend2 = ConcurrentPairOpenBackend::new(crate::hostfs::dev_root());
+            let rgb_calls2 = Arc::clone(&backend2.rgb_calls);
+            let ir_calls2 = Arc::clone(&backend2.ir_calls);
+            *backend2.rgb_error.lock().unwrap() = Box::new(|_, dev| {
+                irlume_common::Error::CameraUnavailable(format!(
+                    "{dev}: {}",
+                    std::io::Error::from_raw_os_error(libc::EIO)
+                ))
+            });
+            *backend2.ir_error.lock().unwrap() = Box::new(move |_, _| make_non_retryable());
+            let sup2 = Arc::new(CameraSupervisor::new(backend2));
+            seed_test_endpoints(&sup2, &["/dev/pair-rgb", "/dev/pair-ir"]);
+            let _inst2 = install_test_supervisor(sup2.clone());
+            let sess2 = sup2
+                .acquire_operation(
+                    &["/dev/pair-rgb", "/dev/pair-ir"],
+                    CameraOperationKind::Authentication,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                )
+                .expect("lease acquired");
+            let _ = sess2.open_pair("/dev/pair-rgb", "/dev/pair-ir");
+            assert_eq!(
+                rgb_calls2.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "non-retryable error must not trigger sequential retry"
+            );
+            assert_eq!(
+                ir_calls2.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "non-retryable error must not trigger sequential retry"
+            );
+        }
+    }
+
+    #[test]
+    fn open_pair_propagates_worker_panic_after_joining() {
+        let _roots = crate::hostfs::test::empty_fixture();
+        let mut backend = ConcurrentPairOpenBackend::new(crate::hostfs::dev_root());
+        backend.panic_on_ir = true;
+        let rgb_completed = Arc::clone(&backend.rgb_completed);
+        let supervisor = Arc::new(CameraSupervisor::new(backend));
+        seed_test_endpoints(&supervisor, &["/dev/pair-rgb", "/dev/pair-ir"]);
+        let _installed = install_test_supervisor(supervisor.clone());
+        let session = supervisor
+            .acquire_operation(
+                &["/dev/pair-rgb", "/dev/pair-ir"],
+                CameraOperationKind::Authentication,
+                Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .expect("lease acquired");
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.open_pair("/dev/pair-rgb", "/dev/pair-ir")
+        }));
+        let Err(payload) = caught else {
+            panic!("worker panic must propagate out of open_pair");
+        };
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("synthetic ir open panic"),
+            "unexpected panic payload: {message:?}"
+        );
+        assert!(
+            rgb_completed.load(std::sync::atomic::Ordering::Acquire),
+            "calling thread open_rgb must finish cleanly before worker panic unwinds"
+        );
+    }
+
+    #[test]
+    fn inherit_test_supervisor_restores_tls_on_normal_exit_and_panic() {
+        let sup_parent = Arc::new(CameraSupervisor::new(RecordingBackend::new(Arc::new(
+            Mutex::new(Vec::new()),
+        ))));
+        let sup_other = Arc::new(CameraSupervisor::new(RecordingBackend::new(Arc::new(
+            Mutex::new(Vec::new()),
+        ))));
+        let _parent_guard = install_test_supervisor(sup_parent.clone());
+
+        let normal_work = inherit_test_supervisor({
+            let expected = Arc::clone(&sup_parent);
+            move || {
+                let seen = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()).unwrap();
+                assert!(Arc::ptr_eq(&seen, &expected));
+                42usize
+            }
+        });
+        let panic_work = inherit_test_supervisor({
+            let expected = Arc::clone(&sup_parent);
+            move || {
+                let seen = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()).unwrap();
+                assert!(Arc::ptr_eq(&seen, &expected));
+                panic!("inherit tls unwind");
+            }
+        });
+
+        let other_for_thread = Arc::clone(&sup_other);
+        std::thread::spawn(move || {
+            let _other_guard = install_test_supervisor(other_for_thread.clone());
+            assert_eq!(normal_work(), 42);
+            let after_normal = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()).unwrap();
+            assert!(
+                Arc::ptr_eq(&after_normal, &other_for_thread),
+                "previous TEST_SUPERVISOR must be restored after normal exit"
+            );
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(panic_work));
+            assert!(caught.is_err());
+            let after_panic = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()).unwrap();
+            assert!(
+                Arc::ptr_eq(&after_panic, &other_for_thread),
+                "previous TEST_SUPERVISOR must be restored after panic unwind"
+            );
+        })
+        .join()
+        .expect("worker thread completed cleanly");
+
+        #[cfg(feature = "test-support")]
+        {
+            struct ResetSplitAdmissions;
+            impl Drop for ResetSplitAdmissions {
+                fn drop(&mut self) {
+                    let _ = SPLIT_TRUST_ADMISSIONS.try_with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            *guard = test_support::SplitTrustAdmissions::new();
+                        }
+                    });
+                }
+            }
+            let _reset_split = ResetSplitAdmissions;
+            let weak = Arc::downgrade(&sup_parent);
+            let _ = SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                slot.borrow_mut()
+                    .admit(&weak, &[CameraOperationKind::Authentication])
+            });
+            let split_work = inherit_test_supervisor({
+                let expected = Arc::clone(&sup_parent);
+                move || {
+                    SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                        slot.borrow()
+                            .admits(&expected, CameraOperationKind::Authentication)
+                    })
+                }
+            });
+            let split_panic_work = inherit_test_supervisor({
+                let expected = Arc::clone(&sup_parent);
+                move || {
+                    assert!(SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                        slot.borrow()
+                            .admits(&expected, CameraOperationKind::Authentication)
+                    }));
+                    panic!("split admission unwind");
+                }
+            });
+            let expected_after = Arc::clone(&sup_parent);
+            std::thread::spawn(move || {
+                assert!(
+                    !SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                        slot.borrow()
+                            .admits(&expected_after, CameraOperationKind::Authentication)
+                    }),
+                    "fresh thread starts with closed split-trust admissions"
+                );
+                assert!(
+                    split_work(),
+                    "inherited worker sees parent's SPLIT_TRUST_ADMISSIONS"
+                );
+                assert!(
+                    !SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                        slot.borrow()
+                            .admits(&expected_after, CameraOperationKind::Authentication)
+                    }),
+                    "worker SPLIT_TRUST_ADMISSIONS must be restored on exit"
+                );
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(split_panic_work))
+                        .is_err()
+                );
+                assert!(
+                    !SPLIT_TRUST_ADMISSIONS.with(|slot| {
+                        slot.borrow()
+                            .admits(&expected_after, CameraOperationKind::Authentication)
+                    }),
+                    "worker SPLIT_TRUST_ADMISSIONS must be restored on unwind"
+                );
+            })
+            .join()
+            .expect("split-trust inheritance thread completed cleanly");
+        }
     }
 }

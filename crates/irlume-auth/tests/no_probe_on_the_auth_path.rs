@@ -99,9 +99,13 @@ fn one_camera_operation_spans_camera_open_and_every_authentication_retry() {
     let acquire = body
         .find("self.acquire_account_camera(")
         .expect("authentication acquires a camera operation");
-    let open = body
+    let open_pair = body
+        .find("camera_operation.open_pair")
+        .expect("the leased RGB+IR camera pair is opened");
+    let open_rgb = body
         .find("camera_operation.open_rgb")
-        .expect("the leased RGB camera is opened");
+        .expect("the leased RGB-only camera is opened");
+    let open = open_pair.min(open_rgb);
     let retries = body
         .find("self.authentication_attempt_loop(")
         .expect("grace retry helper is called");
@@ -111,7 +115,7 @@ fn one_camera_operation_spans_camera_open_and_every_authentication_retry() {
         1,
         "authenticate_for must acquire exactly one operation"
     );
-    assert!(acquire < open && open < retries);
+    assert!(acquire < open && open_pair < retries && open_rgb < retries);
     let acquisition = &body[acquire..open];
     assert!(acquisition.contains("self.authentication_deadline") && acquisition.contains("saturating_duration_since"), "the actual authentication lease must use its remaining window, not only a diagnostics/assessment helper");
     assert!(body.contains("&camera_operation"));

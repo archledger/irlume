@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-17
+
 ### Added
 
 - Add plain-language Diagnostics titles in `irlume-kcm` (`kcm/src/ui/labels.js`)
@@ -2851,7 +2853,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/archledger/irlume/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/archledger/irlume/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/archledger/irlume/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/archledger/irlume/compare/v0.15.0...v0.16.0

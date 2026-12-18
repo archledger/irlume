@@ -30,7 +30,7 @@ body:
     attributes:
       label: irlume version and install channel
       description: "`irlume version` and how you installed (Copr, PPA, .deb, AUR, Nix, or source); leave blank if asking before installing"
-      placeholder: "0.17.1, Fedora Copr"
+      placeholder: "0.18.0, Fedora Copr"
     validations:
       required: false
   - type: input

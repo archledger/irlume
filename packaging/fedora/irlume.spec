@@ -369,6 +369,13 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Thu Dec 17 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.18.0-1
+- Add zero-TOCTOU host-local prepacked ONNX model cache under /var/cache/irlume (ADR-0047) and glibc heap trimming
+- Add bounded pure-Rust RGB MJPEG decoding (ADR-0045), GREY+MJPG IR classification, and ghost-IR UVC census detection
+- Add retained post-flush probe bursts, batched ONNX identity inference, closed-lid docking selection, and cameras.d schema v2
+- Add tier-aware Request::VerifyTest with detailed coaching (ADR-0046), Simple/Advanced TUI mode, and Plasma 6 KCM visual refresh
+- Add share-safe irlume trace summary, format-comparing camera diagnostics, and systemd RefUnit pinning during uninstall
+
 * Fri Dec 11 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.17.1-1
 - Bundle ONNX Runtime 1.32.0 built without Microsoft telemetry and disable telemetry across loaders (ADR-0044)
 - Enable concurrent RGB+IR YUYV 800x600 on USB 3 Logitech BRIO 4K and coordinate standalone irlume identify pairs

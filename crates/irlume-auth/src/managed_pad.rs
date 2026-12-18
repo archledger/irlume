@@ -279,20 +279,26 @@ pub(super) fn capture_with_timing<T>(
 /// under synthetic frozen clocks in unit tests.
 const MAX_HELD_PRESENCE_RETRIES: usize = 64;
 
-/// If `prepared` is a non-Live presence/framing refusal that can never grant
-/// and carries no required PAD execution failure, returns its typed refusal
-/// kind so the managed concurrent loop can retry on the already-streaming pair
-/// without tearing down and re-establishing both streams.
+fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
+    match evidence {
+        PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
+        PadEvidence::Score(p) => !p.is_finite(),
+        PadEvidence::Pending | PadEvidence::NotApplicable => false,
+    }
+}
+
+/// Shared predicate for pure presence-retryable non-Live refusals that can
+/// never grant and carry no recorded PAD execution failure (ADR-0020
+/// amendments 2026-12-12 and 2026-12-18).
 ///
 /// Dark-IR candidates (`!has_rgb && has_ir`), Live assessments, non-NoIrFace
-/// spoofs, `ExposureUnmeasurable`, required PAD execution failures, and
-/// `Refused` outcomes all return `None`.
-pub(super) fn held_pair_presence_retry_kind(
-    prepared: &PreparedPairAuthentication,
+/// spoofs, `ExposureUnmeasurable`, and recorded PAD execution failures (including
+/// non-finite scores) all return `None`.
+pub(super) fn presence_retry_kind_for(
+    assessment: &Assessment,
+    has_rgb: bool,
+    has_ir: bool,
 ) -> Option<OutcomeKind> {
-    let PreparedPairAuthentication::Ready(assessment) = prepared else {
-        return None;
-    };
     if assessment.verdict == Verdict::Live {
         return None;
     }
@@ -301,8 +307,6 @@ pub(super) fn held_pair_presence_retry_kind(
     {
         return None;
     }
-    let has_rgb = assessment.embedding.is_some();
-    let has_ir = assessment.ir_embedding.is_some();
     // Dark-IR candidates can grant on the dark path (ADR-0016) and must reach
     // final admission immediately.
     if !has_rgb && has_ir {
@@ -315,19 +319,45 @@ pub(super) fn held_pair_presence_retry_kind(
     ) {
         return None;
     }
-    // Preserve ADR-0019 / ADR-0020 amendment 2026-11-17: a required PAD
-    // execution failure stops retries immediately.
-    if has_rgb
-        && required_pad_execution_refusal(
-            PadRequirements::RgbAndIr,
-            assessment.rgb_pad,
-            assessment.ir_pad,
-        )
-        .is_some()
+    // `authenticate_qualified_assessment_inner` only maps `SpoofNoIrFace` on
+    // the visible RGB path; a faceless `(!has_rgb && !has_ir)` Spoof settles as
+    // `NoFace` instead, so keep that defensive shape on the eager path.
+    if kind == OutcomeKind::SpoofNoIrFace && !has_rgb {
+        return None;
+    }
+    // Preserve ADR-0019 / ADR-0020 amendment 2026-11-17: a recorded PAD
+    // execution failure stops retries immediately and retains eager identity
+    // error precedence.
+    if recorded_pad_execution_failure(assessment.rgb_pad)
+        || recorded_pad_execution_failure(assessment.ir_pad)
     {
         return None;
     }
     Some(kind)
+}
+
+/// If `prepared` is a non-Live presence/framing refusal that can never grant
+/// and carries no recorded PAD execution failure (including non-finite scores),
+/// returns its typed refusal kind so the managed concurrent loop can retry on
+/// the already-streaming pair without tearing down and re-establishing both
+/// streams.
+///
+/// Dark-IR candidates (`!has_rgb && has_ir`), Live assessments, non-NoIrFace
+/// spoofs, faceless `SpoofNoIrFace`, `ExposureUnmeasurable`, recorded PAD
+/// execution failures (including non-finite scores), and `Refused` outcomes
+/// all return `None`.
+pub(super) fn held_pair_presence_retry_kind(
+    prepared: &PreparedPairAuthentication,
+) -> Option<OutcomeKind> {
+    match prepared {
+        PreparedPairAuthentication::PresenceRefused { kind, .. } => Some(*kind),
+        PreparedPairAuthentication::Ready(assessment) => presence_retry_kind_for(
+            assessment,
+            assessment.embedding.is_some(),
+            assessment.ir_embedding.is_some(),
+        ),
+        PreparedPairAuthentication::Refused(_) => None,
+    }
 }
 
 impl Engine {
@@ -593,7 +623,11 @@ impl Engine {
         if let Err(error) = self.check_request_cancelled() {
             return (Err(error), release);
         }
-        if matches!(&prepared, Ok(PreparedPairAuthentication::Ready(_))) {
+        if matches!(
+            &prepared,
+            Ok(PreparedPairAuthentication::Ready(_)
+                | PreparedPairAuthentication::PresenceRefused { .. })
+        ) {
             if let Err(error) = self.check_request_active() {
                 return (Err(error), release);
             }

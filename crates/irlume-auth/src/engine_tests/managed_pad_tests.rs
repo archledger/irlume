@@ -670,8 +670,9 @@ fn managed_presence_retry_reuses_held_pair_and_resets_partial_votes() {
     );
     // 2 pending + 1 uncertain + 1 no-face + 5 full fresh live samples = 9.
     assert_eq!(samples, 9);
-    // Eager identity ran on the uncertain sample (3), no-face (4), and final live (9).
-    assert_eq!(identities, 3);
+    // Identity ran only on the final live sample (9), not on pending or
+    // presence-retry samples (ADR-0020 amendment 2026-12-18).
+    assert_eq!(identities, 1);
     let prepared = prepared.map_err(CapturePathError::into_inner).unwrap();
     assert!(matches!(
         prepared,
@@ -688,6 +689,7 @@ fn managed_presence_retry_stops_when_remaining_budget_is_below_sample_cost() {
     let deadline = start + Duration::from_millis(900);
     let clock = Cell::new(start);
     let mut samples = 0u8;
+    let mut identities = 0usize;
 
     let prepared = state
         .engine
@@ -701,6 +703,7 @@ fn managed_presence_retry_stops_when_remaining_budget_is_below_sample_cost() {
                 clock.set(clock.get() + Duration::from_millis(500));
                 engine
                     .prepare_pair_authentication_with(evidence, |_, evidence| {
+                        identities += 1;
                         Ok(materialize_synthetic_pair(evidence))
                     })
                     .map_err(CapturePathError::from)
@@ -711,9 +714,16 @@ fn managed_presence_retry_stops_when_remaining_budget_is_below_sample_cost() {
         .unwrap();
 
     assert_eq!(samples, 1, "must settle rather than overrun deadline");
+    assert_eq!(
+        identities, 0,
+        "settled presence refusal must not materialize identity"
+    );
     assert!(matches!(
         prepared,
-        PreparedPairAuthentication::Ready(ref a) if a.verdict == Verdict::Uncertain
+        PreparedPairAuthentication::PresenceRefused {
+            ref assessment,
+            kind: OutcomeKind::Uncertain,
+        } if assessment.verdict == Verdict::Uncertain
     ));
     assert!(state.engine.vit_scores.is_empty());
 }
@@ -1718,4 +1728,280 @@ fn managed_deadline_preserves_completed_hard_refusal_but_never_admits_ready_or_s
         ))
     ));
     assert!(state.engine.vit_scores.is_empty());
+}
+
+#[test]
+fn managed_presence_retry_defers_identity_and_preserves_settled_precedence() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    let enrollment = paired_enrollment();
+
+    // 1. Pure presence-retryable refusals defer identity materialization,
+    // clear accumulated votes, record attempt facts, and settle identically to
+    // eager admission.
+    for case in ["lit-uncertain", "spoof-no-ir-face", "no-face"] {
+        let make = |engine: &mut Engine| {
+            engine.vit_scores.clear();
+            engine.vit_pad_votes_deny(0.2);
+            engine.vit_pad_votes_deny(0.2);
+            let mut sample = visible_pair_sample(engine, 0, 0.2, false);
+            match case {
+                "lit-uncertain" => {
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.deny_cause = irlume_liveness::DenyCause::Other;
+                    sample.assessment.reason = "IR frame blown out".into();
+                }
+                "spoof-no-ir-face" => {
+                    sample.identity.1 = None;
+                    sample.assessment.signals.ir_face = None;
+                    sample.assessment.verdict = Verdict::Spoof;
+                    sample.assessment.deny_cause = irlume_liveness::DenyCause::NoIrFace;
+                    sample.assessment.ir_pad = PadEvidence::NotApplicable;
+                    sample.assessment.reason = "no face in IR".into();
+                }
+                "no-face" => {
+                    sample.identity = (None, None);
+                    sample.assessment.signals = Signals::default();
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.deny_cause = irlume_liveness::DenyCause::Other;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    sample.assessment.ir_pad = PadEvidence::NotApplicable;
+                    sample.assessment.reason = "no face in RGB".into();
+                }
+                _ => unreachable!(),
+            }
+            sample
+        };
+
+        let sample = make(engine);
+        let expected_retry = match case {
+            "spoof-no-ir-face" => OutcomeKind::SpoofNoIrFace,
+            _ => OutcomeKind::Uncertain,
+        };
+        let prepared = engine
+            .prepare_pair_authentication_with(sample, |_, _| {
+                panic!("{case}: pure presence retry must not materialize identity")
+            })
+            .unwrap();
+        assert!(engine.vit_scores.is_empty(), "{case} must clear votes");
+        assert_eq!(
+            engine.last_attempt_facts.rgb_face.is_some(),
+            case != "no-face",
+            "{case} must update last_attempt_facts"
+        );
+        assert_eq!(
+            managed_pad::held_pair_presence_retry_kind(&prepared),
+            Some(expected_retry),
+            "{case} must remain retryable inside held concurrent pair"
+        );
+        let actual = engine
+            .finish_pair_authentication(
+                &enrollment,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                Ok(prepared),
+                None,
+                &(),
+            )
+            .unwrap();
+
+        let eager = materialize_synthetic_pair(make(engine));
+        let expected = engine
+            .authenticate_assessment(
+                &enrollment,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                eager,
+                &(),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                actual.kind,
+                actual.granted,
+                actual.live,
+                actual.score,
+                actual.reason
+            ),
+            (
+                expected.kind,
+                expected.granted,
+                expected.live,
+                expected.score,
+                expected.reason
+            ),
+            "{case}: settled deferred refusal must match eager admission"
+        );
+    }
+
+    // 2. Dark-IR candidates, terminal spoofs, faceless SpoofNoIrFace,
+    // unmeasurable exposure, and recorded PAD execution failures (including
+    // non-finite scores and missing-face PAD failures) must still run eager
+    // preparation and must never retry inside the held pair.
+    for case in [
+        "dark-ir",
+        "spoof-flat",
+        "faceless-spoof-no-ir-face",
+        "exposure-unmeasurable",
+        "rgb-pad-failed",
+        "rgb-pad-unavailable",
+        "rgb-pad-nan",
+        "ir-pad-failed",
+        "ir-pad-unavailable",
+        "ir-pad-nan",
+        "no-face-ir-pad-failed",
+        "no-face-ir-pad-unavailable",
+        "no-face-ir-pad-nan",
+    ] {
+        engine.vit_scores.clear();
+        let mut sample = visible_pair_sample(engine, 0, 0.2, false);
+        match case {
+            "dark-ir" => {
+                sample.identity.0 = None;
+                sample.assessment.signals.rgb_face = None;
+                sample.assessment.verdict = Verdict::Uncertain;
+            }
+            "spoof-flat" => {
+                sample.assessment.verdict = Verdict::Spoof;
+                sample.assessment.deny_cause = irlume_liveness::DenyCause::Other;
+            }
+            "faceless-spoof-no-ir-face" => {
+                sample.identity = (None, None);
+                sample.assessment.signals = Signals::default();
+                sample.assessment.verdict = Verdict::Spoof;
+                sample.assessment.deny_cause = irlume_liveness::DenyCause::NoIrFace;
+                sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                sample.assessment.ir_pad = PadEvidence::NotApplicable;
+            }
+            "exposure-unmeasurable" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.deny_cause = irlume_liveness::DenyCause::ExposureUnmeasurable;
+            }
+            "rgb-pad-failed" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.rgb_pad = PadEvidence::InferenceFailed;
+            }
+            "rgb-pad-unavailable" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.rgb_pad = PadEvidence::Unavailable;
+            }
+            "rgb-pad-nan" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.rgb_pad = PadEvidence::Score(f32::NAN);
+            }
+            "ir-pad-failed" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.ir_pad = PadEvidence::InferenceFailed;
+            }
+            "ir-pad-unavailable" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.ir_pad = PadEvidence::Unavailable;
+            }
+            "ir-pad-nan" => {
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.ir_pad = PadEvidence::Score(f32::NAN);
+            }
+            "no-face-ir-pad-failed" | "no-face-ir-pad-unavailable" | "no-face-ir-pad-nan" => {
+                sample.identity = (None, None);
+                sample.assessment.signals = Signals::default();
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                sample.assessment.ir_pad = match case {
+                    "no-face-ir-pad-failed" => PadEvidence::InferenceFailed,
+                    "no-face-ir-pad-unavailable" => PadEvidence::Unavailable,
+                    _ => PadEvidence::Score(f32::NAN),
+                };
+            }
+            _ => unreachable!(),
+        }
+        let mut calls = 0;
+        let prepared = engine
+            .prepare_pair_authentication_with(sample, |_, evidence| {
+                calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            })
+            .unwrap();
+        assert_eq!(calls, 1, "{case} must retain eager identity preparation");
+        assert_eq!(
+            managed_pad::held_pair_presence_retry_kind(&prepared),
+            None,
+            "{case} must not retry inside the held concurrent pair"
+        );
+    }
+
+    // 3. Deadline expiry right after a deferred PresenceRefused still fails
+    // with DeadlineExpired, sets TimedOut, and clears votes and attempt facts.
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(100);
+    let clock = Cell::new(start);
+    let mut expired_identities = 0usize;
+    let expired = engine.collect_concurrent_pending_with(
+        deadline,
+        |engine| {
+            let mut sample = visible_pair_sample(engine, 0, 0.2, false);
+            sample.assessment.verdict = Verdict::Uncertain;
+            clock.set(deadline);
+            engine
+                .prepare_pair_authentication_with(sample, |_, evidence| {
+                    expired_identities += 1;
+                    Ok(materialize_synthetic_pair(evidence))
+                })
+                .map_err(CapturePathError::from)
+        },
+        || clock.get(),
+    );
+    assert_eq!(expired_identities, 0);
+    assert!(matches!(
+        expired,
+        Err(CapturePathError::Other(
+            irlume_common::Error::DeadlineExpired
+        ))
+    ));
+    assert_eq!(
+        engine.last_attempt_situation,
+        Some(AttemptSituation::TimedOut)
+    );
+    assert!(engine.vit_scores.is_empty());
+    assert_eq!(engine.last_attempt_facts.rgb_face, None);
+
+    // 4. Pinned primary enrollment drift still preempts a settled
+    // PresenceRefused outcome at final admission.
+    let drifted_path =
+        std::env::temp_dir().join(format!("irlume-presence-drift-{}.enc", std::process::id()));
+    std::fs::write(&drifted_path, b"changed enrollment bytes").unwrap();
+    let previous_primary =
+        engine
+            .primary_attempt
+            .replace(crate::ir_assessment::IrOnlyScope::Primary {
+                path: drifted_path.clone(),
+                digest: "0".repeat(64),
+            });
+    let mut drifted_sample = visible_pair_sample(engine, 0, 0.2, false);
+    drifted_sample.assessment.verdict = Verdict::Uncertain;
+    let prepared = engine
+        .prepare_pair_authentication_with(drifted_sample, |_, _| {
+            panic!("deferred presence retry must not materialize before boundary check")
+        })
+        .unwrap();
+    let drifted_outcome = engine
+        .finish_pair_authentication(
+            &enrollment,
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            Ok(prepared),
+            None,
+            &(),
+        )
+        .unwrap();
+    engine.primary_attempt = previous_primary;
+    let _ = std::fs::remove_file(&drifted_path);
+    assert_eq!(drifted_outcome.kind, OutcomeKind::OtherDeny);
+    assert_eq!(drifted_outcome.cause, Some(OutcomeCause::SetupUnavailable));
+    assert!(!drifted_outcome.granted && !drifted_outcome.live);
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
 }

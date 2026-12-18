@@ -447,6 +447,16 @@ enum PreparedPairAuthentication {
     // entering the qualifying eager wrapper again.
     Ready(Box<Assessment>),
     Refused(Outcome),
+    // Pure presence-retryable non-Live sample (framing/washout or missing-face
+    // Uncertain, or lit SpoofNoIrFace, with no recorded PAD execution failure)
+    // that deferred identity materialization (ADR-0020 amendment 2026-12-18).
+    // Retries directly inside the held concurrent collector; if the collector
+    // settles on it, final admission checks enrollment boundaries and returns
+    // the exact liveness refusal without running identity inference.
+    PresenceRefused {
+        assessment: Box<Assessment>,
+        kind: OutcomeKind,
+    },
 }
 
 struct PairAssessmentContext<'a> {
@@ -9235,11 +9245,24 @@ impl Engine {
                 return Ok(PreparedPairAuthentication::Refused(outcome));
             }
         }
+        if let Some(kind) = managed_pad::presence_retry_kind_for(
+            &evidence.assessment,
+            evidence.identity.0.is_some(),
+            evidence.identity.1.is_some(),
+        ) {
+            self.qualify_rgb_pad_evidence(&mut evidence.assessment);
+            self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
+            return Ok(PreparedPairAuthentication::PresenceRefused {
+                assessment: Box::new(evidence.assessment),
+                kind,
+            });
+        }
         let mut assessment = materialize(self, evidence)?;
         self.check_request_active()?;
-        // Dark and non-Live paths retain eager materialization. Final admission
-        // keeps terminal precedence and applies the required-failure retry
-        // exception. Pending Live evidence keeps its accumulated vote.
+        // Dark, terminal non-Live, and PAD-failure paths retain eager
+        // materialization. Final admission keeps terminal precedence and
+        // applies the required-failure retry exception. Pending Live evidence
+        // keeps its accumulated vote.
         if !qualified_before_identity {
             self.qualify_rgb_pad_evidence(&mut assessment);
         }
@@ -9276,6 +9299,16 @@ impl Engine {
                 self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)?
             }
             PreparedPairAuthentication::Refused(outcome) => outcome,
+            PreparedPairAuthentication::PresenceRefused { assessment, kind } => {
+                self.last_attempt_facts = AttemptFacts::from_assessment(&assessment);
+                self.attempt_boundary_refusal(enr, &assessment)
+                    .unwrap_or_else(|| {
+                        Outcome::deny(
+                            kind,
+                            format!("liveness {:?}: {}", assessment.verdict, assessment.reason),
+                        )
+                    })
+            }
         };
         emit_authentication_refusal(diagnostics, &outcome);
         Ok(outcome)
@@ -9330,14 +9363,11 @@ impl Engine {
         Ok(required_pad_execution_refusal(requirements, rgb_pad, ir_pad).unwrap_or(outcome))
     }
 
-    fn authenticate_qualified_assessment_inner(
+    fn attempt_boundary_refusal(
         &mut self,
         enr: &irlume_core::storage::Enrollment,
-        _purpose: AuthenticationPurpose,
-        _service: Option<&str>,
-        a: Assessment,
-        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-    ) -> irlume_common::Result<Outcome> {
+        a: &Assessment,
+    ) -> Option<Outcome> {
         // The serialized grant-decision boundary (ADR-0024 §4.2): a pinned
         // secondary attempt must still find BOTH stores in their pinned
         // state at the moment of the decision. A readable-but-drifted state
@@ -9346,7 +9376,7 @@ impl Engine {
         // generation. Automatic primary attempts retain their loaded-byte digest.
         if let Some(scope) = &self.primary_attempt {
             if let Some(refusal) = scope.boundary_refusal(&mut *self.request_key()) {
-                return Ok(refusal);
+                return Some(refusal);
             }
         }
         if let Some(context) = &self.secondary_attempt {
@@ -9356,14 +9386,14 @@ impl Engine {
                 Ok(irlume_core::multi_camera::commit::GrantDecision::Refuse(clause)) => {
                     // The pinned enrollment drifted under the attempt: the
                     // kind stays OtherDeny, the cause is setup.
-                    return Ok(Outcome::deny_because(
+                    return Some(Outcome::deny_because(
                         OutcomeKind::OtherDeny,
                         OutcomeCause::SetupUnavailable,
                         format!("secondary grant refused at the boundary: {clause}"),
                     ));
                 }
                 Err(error) => {
-                    return Ok(Outcome::deny(
+                    return Some(Outcome::deny(
                         OutcomeKind::SetupUnavailable,
                         format!("secondary grant boundary unreadable: {error}"),
                     ));
@@ -9374,7 +9404,18 @@ impl Engine {
         // both original sides and IR, its account scope, its own complete
         // binding and evidence from its split capture (plan C6, D10;
         // ADR-0032 case 15). The arms below keep its sequential posture.
-        if let Some(refusal) = self.split_grant_refusal(enr, &a) {
+        self.split_grant_refusal(enr, a)
+    }
+
+    fn authenticate_qualified_assessment_inner(
+        &mut self,
+        enr: &irlume_core::storage::Enrollment,
+        _purpose: AuthenticationPurpose,
+        _service: Option<&str>,
+        a: Assessment,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<Outcome> {
+        if let Some(refusal) = self.attempt_boundary_refusal(enr, &a) {
             return Ok(refusal);
         }
         // An unreadable frame is reported as unreadable before anything derived

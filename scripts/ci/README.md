@@ -299,7 +299,9 @@ under Actions.
 every measured USB ID in `docs/hardware/fleet-evidence.json`, reference only
 existing local assets and existing repository docs, carry a strict `'self'`-only
 Content Security Policy without inline scripts/styles or external CDNs, and
-contain no Unicode em dashes. `--build <dir>` copies `site/` plus the shared
+contain no Unicode em dashes. `--build <dir>` refuses symlinks, repo-overlapping
+paths, and existing non-empty directories (remove `_site` explicitly before
+rebuilding locally), then copies `site/` plus the shared
 `docs/assets/irlume-demo.gif` into `<dir>` and verifies every referenced asset
 is present in the staged tree.
 

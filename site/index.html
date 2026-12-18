@@ -372,7 +372,7 @@ irlume tui</code></pre>
                   <span class="step-num-badge tabular">02</span>
                   <span>
                     <span class="step-heading">Wire login, lock screen &amp; optional sudo / apps</span>
-                    <span class="step-copy">Open <strong>Login &amp; Apps</strong> to connect your greeter and lock screen, plus opt-in face-<code class="inline-code">sudo</code> or desktop app prompts (Polkit). Press <code class="inline-code">x</code> anytime to un-wire everything.</span>
+                    <span class="step-copy">Open <strong>Login &amp; Apps</strong> to connect your greeter and lock screen, plus opt-in face-<code class="inline-code">sudo</code> or desktop app prompts (Polkit). Press <code class="inline-code">x</code> to un-wire everything (blocked while a GNOME token-backed wallet is armed to protect keyring access).</span>
                     <span class="kbd-row"><span class="kbd-chip">w &middot; Login + lock</span><span class="kbd-chip">u &middot; sudo (opt-in)</span><span class="kbd-chip">p &middot; Polkit (opt-in)</span></span>
                   </span>
                 </button>
@@ -501,7 +501,7 @@ irlume tui</code></pre>
                 </tr>
                 <tr>
                   <td class="td-strong">Setup &amp; recovery</td>
-                  <td>Interactive TUI + KDE module; instant rollback</td>
+                  <td>Interactive TUI + KDE module; guided rollback (protected while a GNOME token wallet is armed)</td>
                   <td class="td-muted">Manual config files &amp; PAM editing</td>
                 </tr>
               </tbody>

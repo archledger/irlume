@@ -20,9 +20,10 @@ Checks parity between the static landing page under `site/` and the repository:
   zero `.style.` mutations in `app.js`, and zero Unicode em dashes (`U+2014`).
 
 With `--build <dir>`, refuses unsafe targets (symlinks, repository root,
-ancestors, `site/`, or any directory containing `docs/assets/irlume-demo.gif`),
-stages the complete static output (copying `site/` plus
-`docs/assets/irlume-demo.gif`), and verifies every referenced asset is present.
+ancestors, `site/`, any directory containing `docs/assets/irlume-demo.gif`,
+existing files, or any existing non-empty directory), stages the complete
+static output (copying `site/` plus `docs/assets/irlume-demo.gif`), and
+verifies every referenced asset is present.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ CANONICAL_PREFIX = "https://archledger.github.io/irlume/"
 REPO_BLOB_RE = re.compile(
     r"https://github\.com/archledger/irlume/blob/main/([A-Za-z0-9._/\-]+)"
 )
-LOCAL_ASSET_RE = re.compile(r"""["'](assets/[A-Za-z0-9._\-/]+)["']""")
+LOCAL_ASSET_RE = re.compile(r"""["'](assets/[A-Za-z0-9._\-/]+)(?:[?#][^"']*)?["']""")
 CSS_EXTERNAL_RE = re.compile(
     r"""@import\b|url\(\s*["']?\s*(?:https?:|//|data:)""",
     re.IGNORECASE,
@@ -70,6 +71,13 @@ def _is_external_or_unsafe_url(value: str) -> bool:
     return v.startswith(("http://", "https://", "//", "data:", "javascript:", "vbscript:"))
 
 
+def _normalize_local_asset_url(url_part: str) -> str:
+    clean = url_part.split("#", 1)[0].split("?", 1)[0].strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean
+
+
 class _SiteHtmlAuditor(HTMLParser):
     """Parse site/index.html to enforce strict CSP and self-hosted asset rules."""
 
@@ -78,6 +86,7 @@ class _SiteHtmlAuditor(HTMLParser):
         self.errors: list[str] = []
         self.csp_values: list[str] = []
         self.canonical_hrefs: list[str] = []
+        self.local_assets: set[str] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -85,13 +94,16 @@ class _SiteHtmlAuditor(HTMLParser):
         for k, v in attrs:
             kl = k.lower()
             val = "" if v is None else v
-            attr_map[kl] = val
             if kl == "style":
                 self.errors.append(f"site/index.html <{tag_l}> contains an inline style= attribute")
             elif kl.startswith("on"):
                 self.errors.append(f"site/index.html <{tag_l}> contains an inline event handler ({kl}=)")
             if kl in ("href", "src", "action", "formaction") and val.strip().lower().startswith(("javascript:", "vbscript:")):
                 self.errors.append(f"site/index.html <{tag_l} {kl}=...> uses an unsafe script URL")
+            if kl in attr_map:
+                self.errors.append(f"site/index.html <{tag_l}> contains duplicate attribute {kl!r}")
+                continue
+            attr_map[kl] = val
 
         if tag_l == "style":
             self.errors.append("site/index.html contains an inline <style> block")
@@ -106,10 +118,17 @@ class _SiteHtmlAuditor(HTMLParser):
                 val = attr_map.get(key, "").strip()
                 if not val:
                     continue
-                for candidate in val.split(","):
+                candidates = val.split(",") if key == "srcset" else [val]
+                for candidate in candidates:
                     url_part = candidate.strip().split()[0] if candidate.strip() else ""
+                    if not url_part:
+                        continue
                     if _is_external_or_unsafe_url(url_part):
                         self.errors.append(f"site/index.html <{tag_l} {key}> must be local: {url_part}")
+                    else:
+                        clean = _normalize_local_asset_url(url_part)
+                        if clean:
+                            self.local_assets.add(clean)
         elif tag_l == "link":
             rel_tokens = {tok.lower() for tok in attr_map.get("rel", "").split()}
             href = attr_map.get("href", "").strip()
@@ -145,15 +164,29 @@ def expected_camera_ids(root: Path) -> list[str]:
     return ids
 
 
-def _parse_csp(policy: str) -> dict[str, str]:
+def _parse_csp(policy: str) -> tuple[dict[str, str], list[str]]:
     parsed: dict[str, str] = {}
+    errors: list[str] = []
     for part in policy.split(";"):
         chunk = part.strip()
         if not chunk:
             continue
         tokens = chunk.split()
-        parsed[tokens[0].lower()] = " ".join(tokens[1:])
-    return parsed
+        name = tokens[0].lower()
+        val = " ".join(tokens[1:])
+        if name in parsed:
+            errors.append(f"site/index.html CSP contains duplicate directive {name!r}")
+            continue
+        parsed[name] = val
+    return parsed, errors
+
+
+def _referenced_local_assets(html_assets: set[str], index_html: str, app_js: str) -> list[str]:
+    return sorted(
+        set(html_assets)
+        | set(LOCAL_ASSET_RE.findall(index_html))
+        | set(LOCAL_ASSET_RE.findall(app_js))
+    )
 
 
 def check_site(root: Path = ROOT) -> list[str]:
@@ -212,24 +245,24 @@ def check_site(root: Path = ROOT) -> list[str]:
                     f"site/app.js CAMERAS missing fleet-evidence USB ID {usb_id}"
                 )
 
-    # 3. Local asset completeness (site/assets/* plus shared docs/assets/irlume-demo.gif)
-    referenced_assets = sorted(
-        set(LOCAL_ASSET_RE.findall(index_html)) | set(LOCAL_ASSET_RE.findall(app_js))
-    )
-    if not referenced_assets:
-        errors.append("No local assets referenced in site/index.html or site/app.js")
-    for rel_asset in referenced_assets:
-        if rel_asset == "assets/irlume-demo.gif":
-            if not (root / SHARED_DEMO_GIF).is_file():
-                errors.append(f"Missing shared asset {SHARED_DEMO_GIF}")
-        elif not (site / rel_asset).is_file():
-            errors.append(f"Referenced asset missing from site/: {rel_asset}")
-
-    # 4. Strict CSP & external-resource audit via HTMLParser + CSS scan
+    # 3. Strict CSP & external-resource audit via HTMLParser + CSS scan
     auditor = _SiteHtmlAuditor()
     auditor.feed(index_html)
     auditor.close()
     errors.extend(auditor.errors)
+
+    # 4. Local asset completeness (parsed HTML src/srcset + JS asset refs + shared demo GIF)
+    referenced_assets = _referenced_local_assets(auditor.local_assets, index_html, app_js)
+    if not referenced_assets:
+        errors.append("No local assets referenced in site/index.html or site/app.js")
+    for rel_asset in referenced_assets:
+        if rel_asset.startswith("/") or ".." in Path(rel_asset).parts:
+            errors.append(f"Referenced local asset escapes site/: {rel_asset}")
+        elif rel_asset == "assets/irlume-demo.gif":
+            if not (root / SHARED_DEMO_GIF).is_file():
+                errors.append(f"Missing shared asset {SHARED_DEMO_GIF}")
+        elif not (site / rel_asset).is_file():
+            errors.append(f"Referenced asset missing from site/: {rel_asset}")
 
     if len(auditor.csp_values) != 1:
         errors.append("site/index.html must contain exactly one Content-Security-Policy meta tag")
@@ -237,13 +270,19 @@ def check_site(root: Path = ROOT) -> list[str]:
         policy = auditor.csp_values[0]
         if "unsafe-inline" in policy or "unsafe-eval" in policy:
             errors.append("site/index.html CSP must not allow unsafe-inline or unsafe-eval")
-        parsed_csp = _parse_csp(policy)
+        parsed_csp, csp_errors = _parse_csp(policy)
+        errors.extend(csp_errors)
         for directive, expected_val in EXPECTED_CSP_DIRECTIVES.items():
             actual_val = parsed_csp.get(directive)
             if actual_val != expected_val:
                 errors.append(
                     f"site/index.html CSP directive {directive} must be {expected_val!r} (got {actual_val!r})"
                 )
+        for directive in sorted(set(parsed_csp) - set(EXPECTED_CSP_DIRECTIVES)):
+            errors.append(
+                f"site/index.html CSP contains unexpected directive {directive!r} "
+                "(only the 6 declared strict directives are permitted)"
+            )
 
     if ".style." in app_js or ".style[" in app_js:
         errors.append("site/app.js mutates element.style directly (use CSS classes for strict CSP)")
@@ -287,7 +326,7 @@ def check_site(root: Path = ROOT) -> list[str]:
 
 
 def _validate_build_target(out_dir: Path, root: Path) -> list[str]:
-    """Refuse dangerous --build targets before any removal or copy."""
+    """Refuse dangerous or non-empty --build targets before any removal or copy."""
     if out_dir.is_symlink():
         return [f"Refusing to build into symlink target: {out_dir}"]
     root_res = root.resolve()
@@ -303,6 +342,14 @@ def _validate_build_target(out_dir: Path, root: Path) -> list[str]:
         return [f"Refusing to build inside or over site/: {out_res}"]
     if gif_res.is_relative_to(out_res):
         return [f"Refusing to overwrite directory containing {SHARED_DEMO_GIF}: {out_res}"]
+    if out_res.exists():
+        if not out_res.is_dir():
+            return [f"Refusing to overwrite existing non-directory target: {out_res}"]
+        if any(out_res.iterdir()):
+            return [
+                f"Refusing to overwrite existing non-empty target directory: {out_res} "
+                "(remove it explicitly before rebuilding)"
+            ]
     return []
 
 
@@ -317,7 +364,7 @@ def build_site(out_dir: Path, root: Path = ROOT) -> list[str]:
 
     out_res = out_dir.resolve()
     if out_res.exists():
-        shutil.rmtree(out_res)
+        out_res.rmdir()
     shutil.copytree(root / "site", out_res)
     assets_dir = out_res / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -326,10 +373,13 @@ def build_site(out_dir: Path, root: Path = ROOT) -> list[str]:
     # Verify every local asset referenced by HTML/JS exists in the staged output.
     index_html = (out_res / "index.html").read_text(encoding="utf-8")
     app_js = (out_res / "app.js").read_text(encoding="utf-8")
-    for rel_asset in sorted(
-        set(LOCAL_ASSET_RE.findall(index_html)) | set(LOCAL_ASSET_RE.findall(app_js))
-    ):
-        if not (out_res / rel_asset).is_file():
+    staged_auditor = _SiteHtmlAuditor()
+    staged_auditor.feed(index_html)
+    staged_auditor.close()
+    for rel_asset in _referenced_local_assets(staged_auditor.local_assets, index_html, app_js):
+        if rel_asset.startswith("/") or ".." in Path(rel_asset).parts:
+            errors.append(f"Staged output references asset escaping output dir: {rel_asset}")
+        elif not (out_res / rel_asset).is_file():
             errors.append(f"Staged output missing asset: {rel_asset}")
     return errors
 

@@ -141,7 +141,10 @@
   const advPrev = document.getElementById("adv-prev");
   const advNext = document.getElementById("adv-next");
   const tourCaption = document.getElementById("tour-caption");
-  let gifPaused = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reducedMotionQuery = window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+  let gifPaused = reducedMotionQuery ? reducedMotionQuery.matches : false;
   let activeShot = "demo";
   let advIdx = 0;
 
@@ -180,6 +183,18 @@
     renderHeroView();
   });
 
+  if (reducedMotionQuery) {
+    const onReducedMotionChange = (e) => {
+      gifPaused = e.matches;
+      renderHeroView();
+    };
+    if (typeof reducedMotionQuery.addEventListener === "function") {
+      reducedMotionQuery.addEventListener("change", onReducedMotionChange);
+    } else if (typeof reducedMotionQuery.addListener === "function") {
+      reducedMotionQuery.addListener(onReducedMotionChange);
+    }
+  }
+
   function stepAdv(delta) {
     advIdx = (advIdx + delta + ADV_SLIDES.length) % ADV_SLIDES.length;
     renderHeroView();
@@ -204,7 +219,7 @@
       src: "assets/tui-step-pam.png",
       meta: "Step 2/4 \u00B7 Simple Mode: 5 Login & Apps",
       alt: "irlume tui Simple Mode step 2: Login and Apps PAM wiring for greeter, lock screen, sudo, polkit, plus one-key un-wire recovery",
-      caption: "Step 2 of 4: wire login and lock screen (w), plus optional face-sudo (u) and Polkit app prompts (p). Press x anytime to un-wire everything."
+      caption: "Step 2 of 4: wire login and lock screen (w), plus optional face-sudo (u) and Polkit app prompts (p). Press x to un-wire everything (blocked while a GNOME token-backed wallet is armed to protect keyring access)."
     },
     {
       src: "assets/tui-step-wallet.png",
@@ -364,6 +379,7 @@
   const copyBtn = document.getElementById("copy-cmd");
   let currentDistro = "fedora";
   let copyResetTimer = null;
+  let copyRequestSeq = 0;
 
   function renderDistroNote(d) {
     if (!d.link) {
@@ -385,6 +401,7 @@
 
   wireTablist(document.querySelector('#install [role="tablist"]'), (tab) => {
     currentDistro = tab.dataset.distro;
+    copyRequestSeq += 1;
     distroPanel.setAttribute("aria-labelledby", tab.id);
     const d = DISTROS[currentDistro];
     distroTitle.textContent = d.title;
@@ -395,16 +412,22 @@
   });
 
   copyBtn.addEventListener("click", async () => {
-    const text = DISTROS[currentDistro].cmd;
+    const distroAtClick = currentDistro;
+    const seq = ++copyRequestSeq;
+    const text = DISTROS[distroAtClick].cmd;
+    let label = "Copied";
     try {
       await navigator.clipboard.writeText(text);
-      copyBtn.textContent = "Copied";
     } catch (_) {
-      copyBtn.textContent = "Select & copy";
+      label = "Select & copy";
     }
+    if (seq !== copyRequestSeq || currentDistro !== distroAtClick) return;
+    copyBtn.textContent = label;
     if (copyResetTimer) clearTimeout(copyResetTimer);
     copyResetTimer = setTimeout(() => {
-      copyBtn.textContent = "Copy command";
+      if (seq === copyRequestSeq && currentDistro === distroAtClick) {
+        copyBtn.textContent = "Copy command";
+      }
       copyResetTimer = null;
     }, 1800);
   });

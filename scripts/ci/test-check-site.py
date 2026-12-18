@@ -67,11 +67,36 @@ class SiteParityTests(unittest.TestCase):
             repo.mkdir()
             copy_minimal_repo(repo)
 
-            # Repo root, parent ancestor, site/, docs/, and symlinks must be refused untouched.
-            for bad in (repo, repo.parent, repo / "site", repo / "site/assets", repo / "docs"):
+            # Repo root, parent ancestor, site/, docs/, existing non-empty subdirs,
+            # files, and symlinks must be refused untouched.
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir()
+            kept_script = scripts_dir / "keep.py"
+            kept_script.write_text("# keep\n", encoding="utf-8")
+            existing_file = Path(tmp) / "not-a-dir.txt"
+            existing_file.write_text("file\n", encoding="utf-8")
+
+            for bad in (
+                repo,
+                repo.parent,
+                repo / "site",
+                repo / "site/assets",
+                repo / "docs",
+                scripts_dir,
+                existing_file,
+            ):
                 errs = check_site.build_site(bad, repo)
                 self.assertTrue(errs, f"Expected refusal for {bad}")
                 self.assertTrue((repo / "site/index.html").is_file())
+            self.assertTrue(kept_script.is_file())
+            self.assertTrue(existing_file.is_file())
+
+            # An empty directory succeeds once, then a second build refuses to clobber it.
+            out_dir = Path(tmp) / "empty-out"
+            out_dir.mkdir()
+            self.assertEqual(check_site.build_site(out_dir, repo), [])
+            second_errs = check_site.build_site(out_dir, repo)
+            self.assertTrue(any("non-empty" in e for e in second_errs), second_errs)
 
             real_dir = Path(tmp) / "real-out"
             real_dir.mkdir()
@@ -87,9 +112,12 @@ class SiteParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+            stale = "0.0.0-stale"
+            self.assertNotEqual(ver, stale)
             html_path = repo / "site/index.html"
             html_path.write_text(
-                html_path.read_text(encoding="utf-8").replace("v0.18.0", "v0.17.1"),
+                html_path.read_text(encoding="utf-8").replace(f"v{ver}", f"v{stale}"),
                 encoding="utf-8",
             )
             errs = check_site.check_site(repo)
@@ -98,16 +126,96 @@ class SiteParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+            stale = "0.0.0-stale"
             js_path = repo / "site/app.js"
             js_path.write_text(
                 js_path.read_text(encoding="utf-8").replace(
-                    "sudo apt install ./irlume_0.18.0_amd64.deb",
-                    "sudo apt install ./irlume_0.17.1_amd64.deb",
+                    f"sudo apt install ./irlume_{ver}_amd64.deb",
+                    f"sudo apt install ./irlume_{stale}_amd64.deb",
                 ),
                 encoding="utf-8",
             )
             errs = check_site.check_site(repo)
             self.assertTrue(any("install command" in e for e in errs), errs)
+
+    def test_unquoted_and_query_image_asset_refs_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    "</body>",
+                    '<img src=assets/missing-unquoted.png alt="x">'
+                    '<img src="assets/missing-query.png?v=2" alt="y">'
+                    '<picture><source srcset="assets/missing-srcset.png?v=3 2x"></picture>'
+                    "</body>",
+                ),
+                encoding="utf-8",
+            )
+            js_path = repo / "site/app.js"
+            js_path.write_text(
+                js_path.read_text(encoding="utf-8")
+                + '\nconst missingQuery = "assets/missing-js.png?v=4#frag";\n',
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            for name in (
+                "assets/missing-unquoted.png",
+                "assets/missing-query.png",
+                "assets/missing-srcset.png",
+                "assets/missing-js.png",
+            ):
+                self.assertTrue(any(name in e for e in errs), f"Missing error for {name}: {errs}")
+
+    def test_duplicate_attrs_duplicate_csp_and_override_csp_directives_fail(self) -> None:
+        # Duplicate HTML attribute on CSP meta (first attribute wins in HTML parsers).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    'http-equiv="Content-Security-Policy" content="',
+                    'http-equiv="Content-Security-Policy" content="default-src *" content="',
+                ),
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("duplicate attribute" in e for e in errs), errs)
+            self.assertTrue(any("CSP directive default-src" in e for e in errs), errs)
+
+        # Duplicate CSP directive (CSP Level 3 keeps the first directive).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    "default-src 'none';",
+                    "script-src *; default-src 'none';",
+                ),
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("duplicate directive" in e and "script-src" in e for e in errs), errs)
+
+        # Extra overriding directives (script-src-elem / style-src-elem).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    "form-action 'none'",
+                    "form-action 'none'; script-src-elem 'none'; style-src-elem 'self'",
+                ),
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("unexpected directive" in e and "script-src-elem" in e for e in errs), errs)
+            self.assertTrue(any("unexpected directive" in e and "style-src-elem" in e for e in errs), errs)
 
     def test_missing_camera_id_fails_in_html_and_js(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

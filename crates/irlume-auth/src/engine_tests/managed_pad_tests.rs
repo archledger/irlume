@@ -723,6 +723,7 @@ fn managed_presence_retry_stops_when_remaining_budget_is_below_sample_cost() {
         PreparedPairAuthentication::PresenceRefused {
             ref assessment,
             kind: OutcomeKind::Uncertain,
+            ..
         } if assessment.verdict == Verdict::Uncertain
     ));
     assert!(state.engine.vit_scores.is_empty());
@@ -2001,6 +2002,202 @@ fn managed_presence_retry_defers_identity_and_preserves_settled_precedence() {
     assert_eq!(drifted_outcome.kind, OutcomeKind::OtherDeny);
     assert_eq!(drifted_outcome.cause, Some(OutcomeCause::SetupUnavailable));
     assert!(!drifted_outcome.granted && !drifted_outcome.live);
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}
+
+#[test]
+fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_drain() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TraceSink(Mutex<Vec<irlume_common::diagnostics::TraceEventKind>>);
+
+    impl irlume_common::diagnostics::DiagnosticSink for TraceSink {
+        fn emit_trace(&self, kind: irlume_common::diagnostics::TraceEventKind) {
+            self.0.lock().unwrap().push(kind);
+        }
+    }
+
+    let _guard = env_guard();
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(10);
+    let mut pair_log: Vec<&'static str> = Vec::new();
+    let mut sample_idx = 0usize;
+    let mut roi_calls = 0usize;
+    let sink = TraceSink::default();
+
+    let prepared = engine
+        .collect_concurrent_with_pair_and_roi(
+            &mut pair_log,
+            deadline,
+            |engine, log, _| {
+                sample_idx += 1;
+                clock.set(clock.get() + Duration::from_millis(200));
+                if sample_idx == 1 {
+                    // Simulate a partial ViT vote on a prior live frame before
+                    // washout Uncertain arrives with a washout ROI candidate.
+                    engine.vit_scores.push(0.2);
+                    log.push("burst1_washout");
+                    let mut evidence = visible_pair_sample(engine, 1, 0.2, false);
+                    evidence.assessment.verdict = Verdict::Uncertain;
+                    evidence.assessment.reason = "IR face clipped (28%)".into();
+                    evidence.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                        norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                        ir_saturated_frac: 0.28,
+                        raw_ir_face_brightness: 235.0,
+                    });
+                    return engine
+                        .prepare_pair_authentication_with(evidence, |_, _| {
+                            panic!("washout PresenceRefused must defer identity")
+                        })
+                        .map_err(CapturePathError::from);
+                }
+                log.push("burst2_post_roi_live");
+                assert!(
+                    engine.vit_scores.is_empty(),
+                    "pre-ROI ViT votes must be cleared before post-ROI burst"
+                );
+                let evidence = visible_pair_sample(engine, 2, 0.2, false);
+                Ok(PreparedPairAuthentication::Ready(Box::new(
+                    materialize_synthetic_pair(evidence),
+                )))
+            },
+            |engine, log, cand, settle_cap| {
+                roi_calls += 1;
+                assert!(settle_cap <= Duration::from_millis(1_200));
+                assert_eq!(cand.norm_bbox, [0.25, 0.20, 0.75, 0.80]);
+                // Verify ordering: apply -> clear retained probes -> clear ViT -> settle drain.
+                log.push("roi_apply");
+                log.push("clear_retained_probe_frames");
+                engine.vit_scores.clear();
+                log.push("drain_pair_for_roi_settle");
+                // Advance the synthetic clock across a realistic 600 ms settle drain
+                // so a subsequent burst < 450 ms after settle completion still respects
+                // the post-settle Write #2 cooldown (review finding #4).
+                clock.set(clock.get() + Duration::from_millis(600));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+            },
+            &sink,
+            || clock.get(),
+        )
+        .ok()
+        .expect("washout retry should produce a post-ROI sample");
+
+    assert_eq!(roi_calls, 1);
+    assert_eq!(
+        pair_log,
+        vec![
+            "burst1_washout",
+            "roi_apply",
+            "clear_retained_probe_frames",
+            "drain_pair_for_roi_settle",
+            "burst2_post_roi_live",
+        ]
+    );
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    // INV-6: diagnostic trace events carry zero raw/normalized face coordinates.
+    let serialized = serde_json::to_string(&*sink.0.lock().unwrap()).unwrap();
+    assert!(!serialized.contains("0.25"));
+    assert!(!serialized.contains("0.75"));
+
+    // Verify Write #2 cooldown is stamped AFTER settle drain completion:
+    // settle takes 600 ms (> 450 ms), burst 2 arrives 200 ms after settle
+    // (800 ms after Write #1 start) with an improved + shifted box -> must NOT
+    // trigger Write #2 yet; burst 3 arrives 300 ms later (500 ms post-settle) ->
+    // triggers Write #2 cleanly.
+    engine.vit_scores.clear();
+    let cd_start = Instant::now();
+    let cd_clock = std::cell::Cell::new(cd_start);
+    let cd_deadline = cd_start + Duration::from_secs(12);
+    let mut cd_log: Vec<&'static str> = Vec::new();
+    let mut cd_idx = 0usize;
+    let mut cd_roi_calls = 0usize;
+    let _cd_prepared = engine
+        .collect_concurrent_with_pair_and_roi(
+            &mut cd_log,
+            cd_deadline,
+            |engine, log, _| {
+                cd_idx += 1;
+                match cd_idx {
+                    1 => {
+                        cd_clock.set(cd_clock.get() + Duration::from_millis(200));
+                        log.push("b1");
+                        let mut ev = visible_pair_sample(engine, 1, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.20, 0.20, 0.60, 0.70],
+                            ir_saturated_frac: 0.35,
+                            raw_ir_face_brightness: 240.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    2 => {
+                        // Only 200 ms after 600 ms settle drain -> inside 450 ms post-settle cooldown.
+                        cd_clock.set(cd_clock.get() + Duration::from_millis(200));
+                        log.push("b2_cooldown");
+                        let mut ev = visible_pair_sample(engine, 2, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.45, 0.20, 0.85, 0.70],
+                            ir_saturated_frac: 0.22,
+                            raw_ir_face_brightness: 215.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    3 => {
+                        // Now 500 ms after settle drain -> outside 450 ms cooldown -> Write #2 allowed.
+                        cd_clock.set(cd_clock.get() + Duration::from_millis(300));
+                        log.push("b3_write2");
+                        let mut ev = visible_pair_sample(engine, 3, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.45, 0.20, 0.85, 0.70],
+                            ir_saturated_frac: 0.22,
+                            raw_ir_face_brightness: 215.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        cd_clock.set(cd_clock.get() + Duration::from_millis(200));
+                        log.push("b4_live");
+                        let ev = visible_pair_sample(engine, 4, 0.2, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_engine, log, _cand, _cap| {
+                cd_roi_calls += 1;
+                log.push("roi");
+                cd_clock.set(cd_clock.get() + Duration::from_millis(600));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+            },
+            &sink,
+            || cd_clock.get(),
+        )
+        .ok()
+        .expect("cooldown scenario should succeed");
+    assert_eq!(cd_roi_calls, 2);
+    assert_eq!(
+        cd_log,
+        vec!["b1", "roi", "b2_cooldown", "b3_write2", "roi", "b4_live"]
+    );
 
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();

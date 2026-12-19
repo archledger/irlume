@@ -62,6 +62,7 @@ pub mod ir_emitter;
 /// (`fuzz/fuzz_targets/uvc_illumination.rs`, #568); the ioctls and the
 /// stream below it stay crate-internal.
 pub mod ir_metadata;
+pub mod ir_roi;
 mod ir_target;
 pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, IrTargetError};
 mod hostfs;
@@ -4811,18 +4812,25 @@ fn capture_and_drain<S, R>(
 
 // Discard pixels, but preserve every transport refusal, including a gap that
 // would otherwise occur after the cached capture's provenance was assembled.
-fn drain_pair_frame<S: ValidatedStream>(
+fn drain_pair_frame_timestamp<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     device: &str,
-) -> irlume_common::Result<()> {
-    let (_, _, sequence, timestamp, _) =
+) -> irlume_common::Result<i64> {
+    let (_, bmeta, sequence, timestamp, _) =
         stream.next().map_err(|error| map_delivery(device, error))?;
     if sequence.gap() != 0 || sequence.discontinuity() || timestamp.discontinuity() {
         return Err(Error::Hardware(format!(
             "{device}: continuity failed while draining paired capture"
         )));
     }
-    Ok(())
+    Ok(bmeta.timestamp_micros())
+}
+
+fn drain_pair_frame<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    device: &str,
+) -> irlume_common::Result<()> {
+    drain_pair_frame_timestamp(stream, device).map(|_| ())
 }
 
 fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
@@ -11144,6 +11152,10 @@ impl IrCamera {
                 .map_err(|error| Error::Hardware(error.to_string()))?;
         }
         let session_slot = SessionSlot::acquire(&self.session_active, &self.device)?;
+        let mut roi = ir_roi::IrRoiSessionState::new(self);
+        roi.reclaim_orphaned_on_open(|| {
+            control.check().is_ok() && privacy_permits_ir_capture(privacy_state(&self.dev)).is_ok()
+        });
         // Armed before `SafeStream::open` so early startup errors still restore
         // IR zoom after the stream stops (matching `mode` below).
         let mut zoom_restore = apply_ir_zoom_reset(self);
@@ -11194,6 +11206,7 @@ impl IrCamera {
         if let Some(restore) = zoom_restore.as_mut() {
             restore.producer = Some(producer.clone());
         }
+        roi.set_producer(producer.clone());
         // The metadata queue has to be streaming before the image queue starts,
         // or uvcvideo produces no metadata at all (measured: zero bytes over
         // 25s when video went first). `SafeStream::open` only allocates
@@ -11273,6 +11286,7 @@ impl IrCamera {
             lit: mode.lit(),
             _metadata_opt_in: metadata_opt_in,
             _zoom_restore: zoom_restore,
+            _roi: roi,
             _mode: mode,
             meta,
             _session_slot: session_slot,
@@ -11359,6 +11373,9 @@ pub struct IrSession<'a> {
     /// The one restore of this session's IR `V4L2_CID_ZOOM_ABSOLUTE` reset,
     /// declared after `stream` so STREAMOFF finishes before restore.
     _zoom_restore: Option<IrZoomRestore<'a>>,
+    /// Washout-only native-IR Face-AE ROI state and RAII restore (ADR-0048),
+    /// declared after `stream` so STREAMOFF confirms quiescence before restore.
+    _roi: ir_roi::IrRoiSessionState<'a>,
     /// Restores the face-auth control after acknowledged producer shutdown.
     /// The session's explicit Drop stops image production while holding its
     /// allocation, closes metadata, then releases the image ring. This field
@@ -11402,6 +11419,15 @@ impl IrSession<'_> {
         self.stream.clear_retained_probe_frames();
     }
 
+    /// Lazily apply washout-only native-IR UVC 1.50 Face-AE ROI between bursts
+    /// (ADR-0048). Returns a coarse share-safe outcome without failing capture.
+    pub fn apply_face_roi(&mut self, norm_bbox: [f32; 4]) -> ir_roi::RoiApplyOutcome {
+        let dev = &self.cam.dev;
+        self._roi.apply_face_roi(norm_bbox, || {
+            privacy_permits_ir_capture(privacy_state(dev)).is_ok()
+        })
+    }
+
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
         self.stream.parked_startup_buffers()
     }
@@ -11409,9 +11435,16 @@ impl IrSession<'_> {
     // Match capture_pair_with's tail service: discard pixels while retaining
     // rate/continuity checks, metadata servicing and privacy teardown.
     fn discard_frame(&mut self) -> irlume_common::Result<()> {
-        let result = drain_pair_frame(&mut self.stream, &self.cam.device);
+        self.discard_frame_with_illumination().map(|_| ())
+    }
+
+    fn discard_frame_with_illumination(
+        &mut self,
+    ) -> irlume_common::Result<Option<ir_metadata::Illumination>> {
+        let result = drain_pair_frame_timestamp(&mut self.stream, &self.cam.device);
+        let stamp = result.as_ref().copied().ok();
         let privacy_refused = self.stream.privacy_refused();
-        let result = finish_hidden_rate_fill(result, privacy_refused, || {
+        let result = finish_hidden_rate_fill(result.map(|_| ()), privacy_refused, || {
             if let Some(log) = self.meta.as_mut() {
                 log.drain();
             }
@@ -11422,7 +11455,8 @@ impl IrSession<'_> {
                 .unwrap_or_else(|| Error::Hardware("IR privacy refused paired drain".into()));
             return Err(self.stop_after_privacy_refusal(refusal));
         }
-        result
+        result?;
+        Ok(stamp.and_then(|s| self.meta.as_ref().and_then(|log| log.illumination_at(s))))
     }
 
     /// One IR capture: a burst, the gate frame, and the burst statistics.
@@ -11457,6 +11491,7 @@ impl IrSession<'_> {
         );
         self._metadata_opt_in = None;
         self._zoom_restore = None;
+        self._roi.restore_after_privacy_refusal();
         self._mode = ir_emitter::StreamMode::inert();
         self.lit = false;
         finish_privacy_teardown(refusal, restore)
@@ -12139,8 +12174,9 @@ impl IrSession<'_> {
             None
         };
         if let Some(restore) = self._zoom_restore.as_mut() {
-            restore.producer = Some(producer);
+            restore.producer = Some(producer.clone());
         }
+        self._roi.set_producer(producer);
         self.meta = meta;
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
@@ -12572,6 +12608,135 @@ fn enforce_pair_retention_skew_guard<I>(rgb_ae_warmup_satisfied: bool, ir: &mut 
     if !rgb_ae_warmup_satisfied {
         ir.clear_retained_probe_frames();
     }
+}
+
+/// Frame counts observed during an inter-burst IR Face-AE ROI settle drain
+/// (ADR-0048 §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RoiSettleSummary {
+    /// Total IR frames discarded while firmware AE converged.
+    pub ir_frames: u32,
+    /// Camera-flagged `Lit` IR frames observed when `UVCM` metadata is active.
+    pub lit_frames: u32,
+    /// Paired RGB frames discarded non-stalling to keep the RGB ring drained.
+    pub rgb_frames: u32,
+}
+
+const ROI_SETTLE_LIT_TARGET: u32 = 12;
+const ROI_SETTLE_METADATA_PROBE_WINDOW: u32 = 4;
+const ROI_SETTLE_FALLBACK_IR_FRAMES: u32 = 24;
+const ROI_SETTLE_MAX_IR_FRAMES: u32 = 28;
+const ROI_SETTLE_MAX_RGB_STEP: u32 = 4;
+
+fn drain_pair_for_roi_settle_with(
+    has_meta: bool,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut check_control: impl FnMut() -> irlume_common::Result<()>,
+    mut drain_rgb_ready: impl FnMut() -> irlume_common::Result<u32>,
+    mut discard_ir: impl FnMut() -> irlume_common::Result<Option<ir_metadata::Illumination>>,
+) -> irlume_common::Result<RoiSettleSummary> {
+    let mut summary = RoiSettleSummary::default();
+    let mut use_lit_mode = has_meta;
+
+    loop {
+        check_control()?;
+        if now() >= deadline || summary.ir_frames >= ROI_SETTLE_MAX_IR_FRAMES {
+            break;
+        }
+        summary.rgb_frames = summary.rgb_frames.saturating_add(drain_rgb_ready()?);
+        let illum = discard_ir()?;
+        summary.ir_frames += 1;
+        if illum == Some(ir_metadata::Illumination::Lit) {
+            summary.lit_frames += 1;
+        }
+        if use_lit_mode
+            && summary.ir_frames == ROI_SETTLE_METADATA_PROBE_WINDOW
+            && summary.lit_frames == 0
+        {
+            use_lit_mode = false;
+        }
+        if (use_lit_mode && summary.lit_frames >= ROI_SETTLE_LIT_TARGET)
+            || (!use_lit_mode && summary.ir_frames >= ROI_SETTLE_FALLBACK_IR_FRAMES)
+        {
+            break;
+        }
+    }
+    check_control()?;
+    summary.rgb_frames = summary.rgb_frames.saturating_add(drain_rgb_ready()?);
+    Ok(summary)
+}
+
+/// Drain both paired RGB and IR streams non-stalling after an inter-burst IR
+/// Face-AE ROI write so firmware auto-exposure settles before the next burst
+/// (ADR-0048 §7).
+///
+/// Stops after `12` camera-flagged `Lit` frames when `UVCM` metadata is active,
+/// or after `24` total IR frames when metadata is absent or produces no `Lit`
+/// flag within the first 4 frames. Hard-bounded by `deadline` and `28` IR
+/// frames.
+///
+/// # Errors
+///
+/// Propagates cancellation (`Preempted` / `DeadlineExpired`), privacy refusal
+/// (after running IR privacy teardown), and RGB/IR transport or continuity
+/// errors (revoking the faulted role's cached rate evidence per `#1033`).
+pub fn drain_pair_for_roi_settle(
+    rgb: &mut RgbSession<'_>,
+    ir: &mut IrSession<'_>,
+    deadline: std::time::Instant,
+) -> irlume_common::Result<RoiSettleSummary> {
+    if let Some(log) = ir.meta.as_mut() {
+        log.begin_burst();
+    }
+    let has_meta = ir.meta.is_some();
+    let rgb_control = rgb.stream.control.clone();
+    let ir_control = ir.stream.control.clone();
+    let is_cancellation =
+        |error: &Error| matches!(error, Error::Preempted(_) | Error::DeadlineExpired);
+    drain_pair_for_roi_settle_with(
+        has_meta,
+        deadline,
+        std::time::Instant::now,
+        || {
+            rgb_control.check()?;
+            ir_control.check()
+        },
+        || {
+            let mut count = 0u32;
+            while count < ROI_SETTLE_MAX_RGB_STEP {
+                let ready = match rgb.median_drain_ready() {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        if !is_cancellation(&error) {
+                            rgb.invalidate_rate_evidence();
+                        }
+                        return Err(error);
+                    }
+                };
+                if !ready {
+                    break;
+                }
+                if let Err(error) = rgb.discard_frame() {
+                    if !is_cancellation(&error) {
+                        rgb.invalidate_rate_evidence();
+                    }
+                    return Err(error);
+                }
+                count += 1;
+            }
+            Ok(count)
+        },
+        || match ir.discard_frame_with_illumination() {
+            Ok(illum) => Ok(illum),
+            Err(error) => {
+                if !is_cancellation(&error) {
+                    ir.invalidate_rate_evidence();
+                }
+                Err(error)
+            }
+        },
+    )
 }
 
 /// Capture a held pair while draining the finished side until both captures end.
@@ -28605,6 +28770,188 @@ mod tests {
             ir_recover.contains("self._zoom_restore.as_mut()"),
             "IrSession::recover must refresh _zoom_restore producer"
         );
+    }
+
+    #[test]
+    fn ir_session_roi_drop_order_privacy_teardown_and_recover() {
+        let lib = include_str!("lib.rs");
+
+        let ir_struct = source_body(lib, "\npub struct IrSession<'a> {");
+        let ir_stream_f = ir_struct.find("stream: TrackedStream").expect("ir stream");
+        let ir_roi_f = ir_struct
+            .find("_roi: ir_roi::IrRoiSessionState<'a>")
+            .expect("ir _roi field");
+        let ir_slot_f = ir_struct.find("_session_slot:").expect("ir slot");
+        assert!(
+            ir_stream_f < ir_roi_f && ir_roi_f < ir_slot_f,
+            "IrSession._roi must drop after stream and before _session_slot"
+        );
+
+        let ir_privacy = source_body(lib, "\n    fn stop_after_privacy_refusal(&mut self");
+        let teardown_pos = ir_privacy
+            .find("teardown_ir_after_privacy_refusal(")
+            .expect("teardown_ir_after_privacy_refusal");
+        let roi_restore_pos = ir_privacy
+            .find("self._roi.restore_after_privacy_refusal()")
+            .expect("restore_after_privacy_refusal");
+        assert!(
+            teardown_pos < roi_restore_pos,
+            "IrSession::stop_after_privacy_refusal must restore ROI AFTER quiescence teardown"
+        );
+
+        let ir_impl_idx = lib.find("impl IrSession<'_> {").expect("impl IrSession");
+        let ir_recover = source_body(&lib[ir_impl_idx..], "\n    pub fn recover(&mut self)");
+        assert!(
+            ir_recover.contains("self._roi.set_producer("),
+            "IrSession::recover must refresh _roi producer"
+        );
+    }
+
+    #[test]
+    fn roi_settle_stops_at_12_lit_frames_with_uvcm_metadata() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+        let mut idx = 0u32;
+        let summary = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            || Ok(1),
+            || {
+                idx += 1;
+                Ok(Some(if idx % 2 == 1 {
+                    ir_metadata::Illumination::Lit
+                } else {
+                    ir_metadata::Illumination::Dark
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.lit_frames, 12);
+        assert_eq!(summary.ir_frames, 23);
+        assert_eq!(summary.rgb_frames, 24);
+    }
+
+    #[test]
+    fn roi_settle_falls_back_to_24_frames_without_metadata_or_when_first_4_unflagged() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+
+        // No IlluminationLog -> 24 total IR frames.
+        let s1 = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            || Ok(0),
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(s1.ir_frames, 24);
+        assert_eq!(s1.lit_frames, 0);
+
+        // Metadata active, but first 4 frames carry no Lit flag -> fallback to 24.
+        let mut idx = 0u32;
+        let s2 = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            || Ok(0),
+            || {
+                idx += 1;
+                Ok(if idx <= 4 {
+                    None
+                } else {
+                    Some(ir_metadata::Illumination::Dark)
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(s2.ir_frames, 24);
+        assert_eq!(s2.lit_frames, 0);
+    }
+
+    #[test]
+    fn roi_settle_enforces_28_frame_ceiling_and_deadline_cap() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+
+        // Metadata sees Lit on frame 1 (keeps lit mode) then sparse Lit -> hard cap 28.
+        let mut idx = 0u32;
+        let capped = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            || Ok(0),
+            || {
+                idx += 1;
+                Ok(Some(if idx == 1 {
+                    ir_metadata::Illumination::Lit
+                } else {
+                    ir_metadata::Illumination::Dark
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.ir_frames, 28);
+        assert_eq!(capped.lit_frames, 1);
+
+        // Wall-clock deadline cap stops cleanly after 5 frames.
+        let mut ticks = 0u64;
+        let short_deadline = start + std::time::Duration::from_millis(500);
+        let timed = drain_pair_for_roi_settle_with(
+            false,
+            short_deadline,
+            || {
+                let t = start + std::time::Duration::from_millis(ticks * 100);
+                ticks += 1;
+                t
+            },
+            || Ok(()),
+            || Ok(0),
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(timed.ir_frames, 5);
+    }
+
+    #[test]
+    fn roi_settle_propagates_cancellation_privacy_and_transport_errors() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+
+        let cancel = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Err(Error::Preempted("cancelled".into())),
+            || Ok(0),
+            || Ok(None),
+        );
+        assert!(matches!(cancel, Err(Error::Preempted(_))));
+
+        let privacy = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            || Ok(0),
+            || Err(Error::Hardware("privacy shutter engaged".into())),
+        );
+        assert!(matches!(privacy, Err(Error::Hardware(_))));
+
+        let rgb_io = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            || Err(Error::Hardware("rgb continuity failed".into())),
+            || Ok(None),
+        );
+        assert!(matches!(rgb_io, Err(Error::Hardware(_))));
     }
 
     #[test]

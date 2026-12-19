@@ -791,6 +791,7 @@ impl Engine {
                         Ok(DeferredAssessment {
                             assessment,
                             identity: (),
+                            ir_washout_roi: None,
                         })
                     },
                     |_, evidence| Ok(evidence.assessment),

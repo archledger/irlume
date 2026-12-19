@@ -373,6 +373,7 @@ impl Engine {
         self.collect_concurrent_with_retry_observer(deadline, |engine, _| next(engine), &(), now)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn collect_concurrent_with_retry_observer(
         &mut self,
         deadline: Instant,
@@ -380,6 +381,38 @@ impl Engine {
             &mut Self,
             &mut Option<guidance::RetryHint>,
         ) -> Result<PreparedPairAuthentication, CapturePathError>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        now: impl FnMut() -> Instant,
+    ) -> Result<PreparedPairAuthentication, CapturePathError> {
+        let mut unit = ();
+        self.collect_concurrent_with_pair_and_roi(
+            &mut unit,
+            deadline,
+            |engine, _, hint| next(engine, hint),
+            |_, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+            diagnostics,
+            now,
+        )
+    }
+
+    pub(super) fn collect_concurrent_with_pair_and_roi<P>(
+        &mut self,
+        pair: &mut P,
+        deadline: Instant,
+        mut next: impl FnMut(
+            &mut Self,
+            &mut P,
+            &mut Option<guidance::RetryHint>,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+        mut on_washout_roi: impl FnMut(
+            &mut Self,
+            &mut P,
+            ir_washout_roi::IrWashoutCandidate,
+            std::time::Duration,
+        ) -> Result<
+            irlume_camera::ir_roi::RoiApplyOutcome,
+            CapturePathError,
+        >,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
@@ -391,6 +424,7 @@ impl Engine {
             )
         });
         let mut state = CollectionState::new(self);
+        let mut roi_session = ir_washout_roi::IrWashoutRoiSession::default();
         let mut pending_samples = 0usize;
         let mut presence_retries = 0usize;
         let mut costliest_sample = std::time::Duration::ZERO;
@@ -402,7 +436,7 @@ impl Engine {
             }
             let sample_started = now();
             let mut candidate = None;
-            let prepared = next(state.engine, &mut candidate)?;
+            let prepared = next(state.engine, pair, &mut candidate)?;
             let sample_cost = now().saturating_duration_since(sample_started);
             costliest_sample = costliest_sample.max(sample_cost);
             state.engine.check_request_cancelled()?;
@@ -459,14 +493,42 @@ impl Engine {
                     remaining.as_millis(),
                     costliest_sample.as_millis()
                 );
-                if let Some(hints) = &mut hints {
-                    // Only a committed retry, after the final drain, may give advice.
-                    hints.retry(
-                        candidate.filter(|_| {
-                            matches!(retry_kind, OutcomeKind::Uncertain | OutcomeKind::NoFace)
-                        }),
-                        now(),
-                    );
+                let mut roi_applied = false;
+                if let PreparedPairAuthentication::PresenceRefused {
+                    ir_washout_roi: Some(washout),
+                    ..
+                } = &prepared
+                {
+                    let roi_now = now();
+                    if let Some(settle_cap) =
+                        roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
+                    {
+                        let outcome = on_washout_roi(state.engine, pair, *washout, settle_cap)?;
+                        let post_settle_now = now();
+                        let applied =
+                            roi_session.record_outcome(*washout, outcome, post_settle_now);
+                        if applied {
+                            roi_applied = true;
+                            state.engine.vit_scores.clear();
+                            state.engine.check_request_active()?;
+                            if post_settle_now >= deadline {
+                                state.engine.last_attempt_situation =
+                                    Some(AttemptSituation::TimedOut);
+                                return Err(irlume_common::Error::DeadlineExpired.into());
+                            }
+                        }
+                    }
+                }
+                if !roi_applied {
+                    if let Some(hints) = &mut hints {
+                        // Only a committed retry, after the final drain, may give advice.
+                        hints.retry(
+                            candidate.filter(|_| {
+                                matches!(retry_kind, OutcomeKind::Uncertain | OutcomeKind::NoFace)
+                            }),
+                            now(),
+                        );
+                    }
                 }
                 emit_authentication_refusal_kind(diagnostics, retry_kind);
                 state.engine.note_capture_boundary();
@@ -578,9 +640,11 @@ impl Engine {
                         &self.current_binding(),
                     )
                     .cloned();
-                    self.collect_concurrent_with_retry_observer(
+                    let mut pair = (rgb, ir);
+                    self.collect_concurrent_with_pair_and_roi(
+                        &mut pair,
                         deadline,
-                        |engine, hint| {
+                        |engine, (rgb, ir), hint| {
                             engine.prepare_managed_concurrent_sample(
                                 rgb,
                                 ir,
@@ -596,6 +660,25 @@ impl Engine {
                                     },
                                 ),
                             )
+                        },
+                        |engine, (rgb, ir), washout, settle_cap| {
+                            let outcome = ir.apply_face_roi(washout.norm_bbox);
+                            if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
+                                rgb.clear_retained_probe_frames();
+                                ir.clear_retained_probe_frames();
+                                engine.vit_scores.clear();
+                                let settle_deadline = Instant::now() + settle_cap;
+                                irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
+                                    .map_err(|error| {
+                                        transport_error(
+                                            mode,
+                                            diagnostics,
+                                            RuntimeDegradation::ConcurrentCaptureFailure,
+                                            error,
+                                        )
+                                    })?;
+                            }
+                            Ok(outcome)
                         },
                         diagnostics,
                         Instant::now,

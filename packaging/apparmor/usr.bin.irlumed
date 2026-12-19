@@ -223,6 +223,8 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   # same machine, one restart later: locks need naming wherever they live.
   /var/lib/irlume/ir-emitter-stream/*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,
+  # Per-camera IR Face-AE ROI crash-recovery lock (ADR-0048).
+  /var/lib/irlume/ir-roi/*.lock rwk,
   # The capture-qualification store serializes every save behind a lock file
   # of its own; flock needs `k` on top of rw, or camera-tune (which runs the
   # probe through the daemon) cannot persist any qualification on an

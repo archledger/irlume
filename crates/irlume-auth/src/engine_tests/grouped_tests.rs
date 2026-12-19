@@ -23,6 +23,7 @@ fn sample(
     DeferredAssessment {
         assessment,
         identity,
+        ir_washout_roi: None,
     }
 }
 
@@ -1248,6 +1249,7 @@ fn rgb_only_sample(e: &mut Engine, score: f32) -> DeferredAssessment<PairIdentit
     DeferredAssessment {
         assessment,
         identity: (identity_image, None),
+        ir_washout_roi: None,
     }
 }
 
@@ -1259,6 +1261,7 @@ fn rgb_only_no_face_sample() -> DeferredAssessment<PairIdentity> {
     DeferredAssessment {
         assessment,
         identity: (None, None),
+        ir_washout_roi: None,
     }
 }
 

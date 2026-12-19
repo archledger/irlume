@@ -800,18 +800,50 @@ fn should_attempt_motion_compensated_ambient_subtract(
         && (lit_mean - amb_mean) > irlume_camera::ir_probe::STROBE_MIN_GAP
 }
 
-fn maybe_apply_motion_compensated_ambient_subtract(
+/// Minimum pixel-space bounding-box IoU required between the selected lit face
+/// and the sole face detected in the opposite-side bracket lit frame before
+/// interpolating 3 facial centroids across an intervening dark ambient frame.
+const BRACKET_FACE_IOU_MIN: f32 = 0.50;
+
+fn detection_bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+        return 0.0;
+    }
+    let area_a =
+        (f64::from(a[2]) - f64::from(a[0])).max(0.0) * (f64::from(a[3]) - f64::from(a[1])).max(0.0);
+    let area_b =
+        (f64::from(b[2]) - f64::from(b[0])).max(0.0) * (f64::from(b[3]) - f64::from(b[1])).max(0.0);
+    if area_a <= 0.0 || area_b <= 0.0 {
+        return 0.0;
+    }
+    let ix1 = f64::from(a[0]).max(f64::from(b[0]));
+    let iy1 = f64::from(a[1]).max(f64::from(b[1]));
+    let ix2 = f64::from(a[2]).min(f64::from(b[2]));
+    let iy2 = f64::from(a[3]).min(f64::from(b[3]));
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 || !union.is_finite() {
+        0.0
+    } else {
+        (inter / union) as f32
+    }
+}
+
+fn maybe_apply_motion_compensated_ambient_subtract_with_bracket(
     enabled: bool,
     ir_data: &mut Vec<u8>,
     width: u32,
     height: u32,
     ir_stats: &mut irlume_camera::IrCaptureStats,
     ir_top: Option<&Detection>,
-    detect_ambient: impl FnOnce(&align::RgbView<'_>) -> irlume_common::Result<Option<Detection>>,
+    mut detect_frame: impl FnMut(&align::FrameView<'_>) -> irlume_common::Result<Vec<Detection>>,
 ) -> irlume_common::Result<bool> {
     let Some(lit_face) = ir_top else {
         return Ok(false);
     };
+    if !irlume_vision::detection_is_finite(lit_face) {
+        return Ok(false);
+    }
     let Some(plane_len) = usize::try_from(width)
         .ok()
         .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
@@ -837,13 +869,74 @@ fn maybe_apply_motion_compensated_ambient_subtract(
     if !should_attempt_motion_compensated_ambient_subtract(enabled, raw_lit, ambient, ir_stats) {
         return Ok(false);
     }
+
+    // Prefer 1-lit-frame lookahead centroid interpolation across the intervening
+    // dark frame when an unambiguous single-face bracket lit partner is present.
+    // Falls back cleanly to dark-frame detection whenever no bracket exists, the
+    // bracket frame has 0 or >= 2 faces, the sole face does not overlap lit_face,
+    // or the 3-centroid similarity fit rejects the interpolated pose.
+    if let Some(bracket) = ir_stats.ambient_bracket_partner.as_ref() {
+        if let Some(bracket_pixels) = bracket
+            .frame
+            .get(..plane_len)
+            .filter(|_| bracket.alpha.is_finite() && (0.0..=1.0).contains(&bracket.alpha))
+        {
+            let bracket_view = align::FrameView::Grey(align::Grey8View {
+                data: bracket_pixels,
+                width,
+                height,
+            });
+            let bracket_faces = detect_frame(&bracket_view)?;
+            if bracket_faces.len() == 1 {
+                let bracket_face = &bracket_faces[0];
+                if irlume_vision::detection_is_finite(bracket_face)
+                    && detection_bbox_iou(lit_face.bbox, bracket_face.bbox) >= BRACKET_FACE_IOU_MIN
+                {
+                    if let (Some(lit_centroids), Some(amb_centroids)) = (
+                        align::face_centroids_3(&lit_face.landmarks),
+                        align::interpolate_bracketed_centroids(
+                            &lit_face.landmarks,
+                            &bracket_face.landmarks,
+                            bracket.alpha,
+                        ),
+                    ) {
+                        if let Some(res) = align::motion_compensated_ambient_subtract_from_centroids(
+                            raw_lit,
+                            ambient,
+                            width,
+                            height,
+                            &lit_centroids,
+                            &amb_centroids,
+                            irlume_camera::ir_probe::SUBTRACT_MIN_RESULT as f32,
+                        ) {
+                            if ir_stats.saturation_frame.is_none() {
+                                ir_stats.saturation_frame = Some(ir_data.clone());
+                            }
+                            *ir_data = res.frame;
+                            irlume_common::dlog!(
+                                "[ir] lookahead-bracket ambient-subtract applied: alpha={:.2} span={}us shift={:.1}px rot={:.1}deg mean={:.1}",
+                                bracket.alpha,
+                                bracket.span_us,
+                                res.shift_px,
+                                res.rotation_deg,
+                                res.mean
+                            );
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let amb_rgb = irlume_camera::grey_to_rgb(ambient);
-    let amb_view = align::RgbView {
+    let amb_view = align::FrameView::Rgb(align::RgbView {
         data: &amb_rgb,
         width,
         height,
-    };
-    let Some(amb_face) = detect_ambient(&amb_view)? else {
+    });
+    let amb_faces = detect_frame(&amb_view)?;
+    let Some(amb_face) = top_detection(&amb_faces) else {
         return Ok(false);
     };
     let Some(res) = align::motion_compensated_ambient_subtract(
@@ -868,6 +961,37 @@ fn maybe_apply_motion_compensated_ambient_subtract(
         res.mean
     );
     Ok(true)
+}
+
+#[cfg(test)]
+fn maybe_apply_motion_compensated_ambient_subtract(
+    enabled: bool,
+    ir_data: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    ir_stats: &mut irlume_camera::IrCaptureStats,
+    ir_top: Option<&Detection>,
+    detect_ambient: impl FnOnce(&align::RgbView<'_>) -> irlume_common::Result<Option<Detection>>,
+) -> irlume_common::Result<bool> {
+    let mut detect_ambient = Some(detect_ambient);
+    maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+        enabled,
+        ir_data,
+        width,
+        height,
+        ir_stats,
+        ir_top,
+        |view| match view {
+            align::FrameView::Rgb(rgb) => Ok(detect_ambient
+                .take()
+                .map(|f| f(rgb))
+                .transpose()?
+                .flatten()
+                .into_iter()
+                .collect()),
+            align::FrameView::Grey(_) => Ok(Vec::new()),
+        },
+    )
 }
 
 /// Enrollment may deliberately use the convenience-tier RGB path after a
@@ -7464,16 +7588,16 @@ impl Engine {
         // ir_top landmarks succeeded. Keeps saturation_frame strictly raw lit
         // while updating ir.data and ir_grey_rgb consistently for PAD and
         // downstream IdentityImage.
-        if maybe_apply_motion_compensated_ambient_subtract(
+        if maybe_apply_motion_compensated_ambient_subtract_with_bracket(
             ambient_subtract_enabled(),
             &mut ir.data,
             ir.width,
             ir.height,
             &mut ir_stats,
             ir_top.as_ref(),
-            |amb_view| {
-                let faces = self.det.detect(amb_view)?;
-                Ok(top_detection(&faces).cloned())
+            |view| {
+                self.check_request_active()?;
+                self.det.detect_any(view)
             },
         )? {
             ir_grey_rgb = irlume_camera::grey_to_rgb(&ir.data);
@@ -21540,6 +21664,7 @@ mod engine_tests {
                     persistent_saturated_frac: None,
                     saturation_frame: None,
                     ambient_partner_frame: partner,
+                    ambient_bracket_partner: None,
                     capture_stats: None,
                     illumination_metadata_inverted: false,
                 }
@@ -22363,6 +22488,7 @@ mod engine_tests {
             persistent_saturated_frac: None,
             saturation_frame: None,
             ambient_partner_frame: Some(amb_padded),
+            ambient_bracket_partner: None,
             capture_stats: None,
             illumination_metadata_inverted: false,
         };
@@ -22388,6 +22514,316 @@ mod engine_tests {
             stats.saturation_frame.is_some(),
             "raw lit saturation evidence must be preserved"
         );
+    }
+
+    #[test]
+    fn lookahead_bracket_ambient_subtract_interpolates_single_face_and_falls_back_on_ambiguity() {
+        let (w, h) = (96u32, 96u32);
+        let lit_lm: irlume_vision::Landmarks5 = [
+            (36.0, 36.0),
+            (60.0, 36.0),
+            (48.0, 48.0),
+            (40.0, 62.0),
+            (56.0, 62.0),
+        ];
+        let bracket_lm: irlume_vision::Landmarks5 = [
+            (44.0, 32.0),
+            (68.0, 32.0),
+            (56.0, 44.0),
+            (48.0, 58.0),
+            (64.0, 58.0),
+        ];
+        // True midpoint pose at alpha = 0.5.
+        let mid_lm: irlume_vision::Landmarks5 = [
+            (40.0, 34.0),
+            (64.0, 34.0),
+            (52.0, 46.0),
+            (44.0, 60.0),
+            (60.0, 60.0),
+        ];
+        let lit_face = Detection {
+            bbox: [24.0, 24.0, 72.0, 72.0],
+            score: 0.95,
+            landmarks: lit_lm,
+        };
+        let bracket_face = Detection {
+            bbox: [28.0, 22.0, 76.0, 70.0], // high IoU (~0.76 >= 0.50)
+            score: 0.94,
+            landmarks: bracket_lm,
+        };
+        let far_face = Detection {
+            bbox: [0.0, 0.0, 20.0, 20.0], // zero overlap with lit_face
+            score: 0.94,
+            landmarks: bracket_lm,
+        };
+        let amb_face = Detection {
+            bbox: [26.0, 23.0, 74.0, 71.0],
+            score: 0.85,
+            landmarks: mid_lm,
+        };
+
+        let mut ambient = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x as f32 * 0.20).sin() * 35.0 + (y as f32 * 0.15).cos() * 35.0 + 90.0)
+                    .clamp(20.0, 160.0);
+                ambient[(y * w + x) as usize] = v.round() as u8;
+            }
+        }
+        let inv = align::estimate_similarity(&mid_lm, &lit_lm)
+            .unwrap()
+            .invert()
+            .unwrap();
+        let mut raw_lit = align::warp_grey_affine(&ambient, w, h, &inv).unwrap();
+        for y in 24..72 {
+            for x in 24..72 {
+                let idx = (y * w + x) as usize;
+                raw_lit[idx] = raw_lit[idx].saturating_add(90);
+            }
+        }
+        let bracket_frame = vec![125u8; (w * h) as usize];
+
+        let make_stats =
+            |bracket: Option<irlume_camera::AmbientBracketPartner>| irlume_camera::IrCaptureStats {
+                lit_mean: 130.0,
+                ambient_mean: 80.0,
+                ambient_observed: true,
+                burst_frames: 10,
+                camera_classified_frames: 10,
+                camera_lit_frames: 5,
+                white_level: Some(255),
+                lit_saturated_frac: None,
+                ambient_saturated_frac: None,
+                persistent_saturated_frac: None,
+                saturation_frame: None,
+                ambient_partner_frame: Some(ambient.clone()),
+                ambient_bracket_partner: bracket,
+                capture_stats: None,
+                illumination_metadata_inverted: false,
+            };
+
+        // 1. Valid single-face high-IoU bracket succeeds without calling detect_ambient
+        //    and preserves raw lit pixels in saturation_frame (#238).
+        let mut ir_data = raw_lit.clone();
+        let mut stats = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: bracket_frame.clone(),
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut bracket_calls = 0usize;
+        let mut amb_calls = 0usize;
+        let applied = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_data,
+            w,
+            h,
+            &mut stats,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(grey) => {
+                    assert_eq!(grey.data.len(), (w * h) as usize);
+                    bracket_calls += 1;
+                    Ok(vec![bracket_face.clone()])
+                }
+                align::FrameView::Rgb(_) => {
+                    amb_calls += 1;
+                    Ok(vec![amb_face.clone()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied);
+        assert_eq!(bracket_calls, 1);
+        assert_eq!(amb_calls, 0);
+        assert_eq!(stats.saturation_frame.as_deref(), Some(raw_lit.as_slice()));
+        assert_ne!(ir_data, raw_lit);
+
+        // 2. Multi-face bracket (faces.len() == 2) MUST NOT pick top_detection; falls back to detect_ambient.
+        let mut ir_multi = raw_lit.clone();
+        let mut stats_multi = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: bracket_frame.clone(),
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut amb_multi_calls = 0usize;
+        let applied_multi = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_multi,
+            w,
+            h,
+            &mut stats_multi,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(_) => Ok(vec![bracket_face.clone(), far_face.clone()]),
+                align::FrameView::Rgb(_) => {
+                    amb_multi_calls += 1;
+                    Ok(vec![amb_face.clone()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied_multi);
+        assert_eq!(amb_multi_calls, 1);
+
+        // 3. Low-IoU single-face bracket (< 0.50) falls back to detect_ambient.
+        let mut ir_low_iou = raw_lit.clone();
+        let mut stats_low_iou = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: bracket_frame.clone(),
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut amb_low_iou_calls = 0usize;
+        let applied_low_iou = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_low_iou,
+            w,
+            h,
+            &mut stats_low_iou,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(_) => Ok(vec![far_face.clone()]),
+                align::FrameView::Rgb(_) => {
+                    amb_low_iou_calls += 1;
+                    Ok(vec![amb_face.clone()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied_low_iou);
+        assert_eq!(amb_low_iou_calls, 1);
+
+        // 4. Zero faces in bracket falls back to detect_ambient.
+        let mut ir_zero = raw_lit.clone();
+        let mut stats_zero = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: bracket_frame,
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut amb_zero_calls = 0usize;
+        let applied_zero = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_zero,
+            w,
+            h,
+            &mut stats_zero,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(_) => Ok(Vec::new()),
+                align::FrameView::Rgb(_) => {
+                    amb_zero_calls += 1;
+                    Ok(vec![amb_face.clone()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied_zero);
+        assert_eq!(amb_zero_calls, 1);
+
+        // 5. Asymmetric alpha = 0.25 matches direct centroid interpolation bit-for-bit
+        //    (catching any inverted 1 - alpha bug), and pre-existing saturation_frame is preserved
+        //    without double subtraction.
+        let mut ir_asym = vec![5u8; (w * h) as usize];
+        let mut stats_asym = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: vec![125u8; (w * h) as usize],
+            alpha: 0.25,
+            span_us: 80_000,
+        }));
+        stats_asym.saturation_frame = Some(raw_lit.clone());
+        let applied_asym = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_asym,
+            w,
+            h,
+            &mut stats_asym,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(_) => Ok(vec![bracket_face.clone()]),
+                align::FrameView::Rgb(_) => {
+                    panic!("ambient detector must not run on valid bracket")
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied_asym);
+        let expected_c = align::face_centroids_3(&lit_face.landmarks).unwrap();
+        let expected_amb_c = align::interpolate_bracketed_centroids(
+            &lit_face.landmarks,
+            &bracket_face.landmarks,
+            0.25,
+        )
+        .unwrap();
+        let expected = align::motion_compensated_ambient_subtract_from_centroids(
+            &raw_lit,
+            &ambient,
+            w,
+            h,
+            &expected_c,
+            &expected_amb_c,
+            irlume_camera::ir_probe::SUBTRACT_MIN_RESULT as f32,
+        )
+        .unwrap();
+        assert_eq!(ir_asym, expected.frame);
+        assert_eq!(
+            stats_asym.saturation_frame.as_deref(),
+            Some(raw_lit.as_slice())
+        );
+
+        // 6. Non-finite lit_face returns Ok(false) immediately with 0 detector calls.
+        let mut bad_lit = lit_face.clone();
+        bad_lit.bbox[0] = f32::NAN;
+        let mut ir_bad = raw_lit.clone();
+        let mut stats_bad = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: vec![125u8; (w * h) as usize],
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut bad_calls = 0usize;
+        let applied_bad = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_bad,
+            w,
+            h,
+            &mut stats_bad,
+            Some(&bad_lit),
+            |_| {
+                bad_calls += 1;
+                Ok(Vec::new())
+            },
+        )
+        .unwrap();
+        assert!(!applied_bad);
+        assert_eq!(bad_calls, 0);
+
+        // 7. Single-face bracket whose 3-centroid similarity fit rejects (e.g. severe distortion)
+        //    falls through cleanly to detect_ambient.
+        let mut distorted_bracket = bracket_face.clone();
+        distorted_bracket.landmarks[3] = (80.0, 62.0);
+        distorted_bracket.landmarks[4] = (90.0, 62.0);
+        let mut ir_fallthrough = raw_lit.clone();
+        let mut stats_fallthrough = make_stats(Some(irlume_camera::AmbientBracketPartner {
+            frame: vec![125u8; (w * h) as usize],
+            alpha: 0.5,
+            span_us: 66_000,
+        }));
+        let mut fallthrough_amb_calls = 0usize;
+        let applied_fallthrough = maybe_apply_motion_compensated_ambient_subtract_with_bracket(
+            true,
+            &mut ir_fallthrough,
+            w,
+            h,
+            &mut stats_fallthrough,
+            Some(&lit_face),
+            |view| match view {
+                align::FrameView::Grey(_) => Ok(vec![distorted_bracket.clone()]),
+                align::FrameView::Rgb(_) => {
+                    fallthrough_amb_calls += 1;
+                    Ok(vec![amb_face.clone()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(applied_fallthrough);
+        assert_eq!(fallthrough_amb_calls, 1);
     }
 
     #[test]

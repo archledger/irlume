@@ -31,6 +31,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Retain a bounded, buffer-recycled raw-payload tail (`RGB_BURST = 5`,
+  `IR_BURST = 10`) of validated frames drained during inter-vote paired
+  processing (`process_pair_while_draining`) so consecutive PAD votes overlap
+  V4L2 capture behind CPU inference without changing burst sizes, PAD voting,
+  or model weights, with per-frame `500 ms` age front-trimming, bounded
+  `MAX_RETAINED_META` IR metadata draining, pre/post emitter checks on attested
+  YUYV streams, fail-closed error/panic clearing, and independent
+  `IRLUME_DRAIN_RETENTION=0` rollback (ADR-0021).
+
 - Add passive UVC 1.50 VideoStreaming capability, clock, colorimetry, and
   alternate-setting bandwidth parsing (`uvc_descriptor`) with automatic
   uncompressed `NV12` RGB preference on unqualified USB 2.0 composite RGB+IR

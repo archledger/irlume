@@ -596,6 +596,7 @@ fn clear_runtime_capture_health_and_suspend_hook_bump_changes_and_skip_jout() {
     // debug line when IRLUME_LOG=debug is enabled; never jout_info!).
     let jout_before = irlume_common::journal_out::emitted_lines();
     let changes_before = runtime_capture_health_changes();
+    let _reset_resume = arm_synthetic_suspend_gap_for_test(Duration::ZERO);
     assert_eq!(
         handle_suspend_resume_with(|| Some(Duration::from_secs(42))),
         Some(Duration::from_secs(42))
@@ -671,4 +672,353 @@ fn enrollment_camera_preparation_paths_trigger_suspend_invalidation() {
         "prepare_split_enrollment_camera must run suspend-resume invalidation"
     );
     assert!(with_runtime_capture_health(|h| h.degradation("prep-split-ctx")).is_none());
+}
+
+#[test]
+fn resume_backoff_window_arms_without_double_extending_on_subsequent_clock_gap() {
+    let slot = std::sync::Mutex::new(None);
+    let t0 = std::time::Instant::now();
+    assert_eq!(crate::resume_backoff_deadline_at(&slot, t0), None);
+
+    // PrepareForSleep(false) arms a 10 s window starting at t0.
+    crate::record_host_resume_at(&slot, t0, true);
+    let expected_end = t0 + crate::RESUME_BACKOFF_WINDOW;
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t0),
+        Some(expected_end)
+    );
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t0 + Duration::from_secs(9)),
+        Some(expected_end)
+    );
+
+    // Subsequent clock-gap detection inside the active window must NOT extend it.
+    crate::record_host_resume_at(&slot, t0 + Duration::from_secs(3), false);
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t0 + Duration::from_secs(3)),
+        Some(expected_end)
+    );
+
+    // At exactly 10 s (and 11 s), the window expires.
+    assert_eq!(crate::resume_backoff_deadline_at(&slot, expected_end), None);
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t0 + Duration::from_secs(11)),
+        None
+    );
+
+    // After expiry, a clock-gap detection arms a fresh 10 s window.
+    let t1 = t0 + Duration::from_secs(11);
+    crate::record_host_resume_at(&slot, t1, false);
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t1),
+        Some(t1 + crate::RESUME_BACKOFF_WINDOW)
+    );
+
+    // A fresh explicit notify_host_resumed always re-arms from the new wake time.
+    let t2 = t0 + Duration::from_secs(14);
+    crate::record_host_resume_at(&slot, t2, true);
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t2),
+        Some(t2 + crate::RESUME_BACKOFF_WINDOW)
+    );
+}
+
+#[test]
+fn transient_resume_open_error_allowlist_and_non_transient_aborts() {
+    // Linux errno numbers: ENODEV=19, ENOENT=2, EIO=5, EAGAIN=11,
+    // ETIMEDOUT=110, ENOSPC=28, EPIPE=32, EPROTO=71.
+    for code in [19, 2, 5, 11, 110, 28, 32, 71] {
+        let err = irlume_common::Error::CameraUnavailable(format!(
+            "/dev/video0: open failed (os error {code})"
+        ));
+        assert!(
+            crate::is_transient_resume_open_error(&err),
+            "errno {code} must be retryable during resume backoff"
+        );
+    }
+
+    for non_transient in [
+        irlume_common::Error::CameraUnavailable(
+            "/dev/video0: permission denied (os error 13)".into(),
+        ),
+        irlume_common::Error::CameraUnavailable(
+            "/dev/video0: operation not permitted (os error 1)".into(),
+        ),
+        irlume_common::Error::CameraUnavailable("/dev/video0: missing errno".into()),
+        irlume_common::Error::CameraBusy("/dev/video0: busy (os error 16)".into()),
+        irlume_common::Error::Hardware("camera lease stale".into()),
+        irlume_common::Error::PrivacyShutter("/dev/video0: privacy switch ON".into()),
+        irlume_common::Error::Policy("blocked by policy".into()),
+        irlume_common::Error::NotAuthorized("denied".into()),
+        irlume_common::Error::Preempted("cancelled".into()),
+        irlume_common::Error::DeadlineExpired,
+    ] {
+        assert!(
+            !crate::is_transient_resume_open_error(&non_transient),
+            "{non_transient:?} must abort resume backoff immediately"
+        );
+    }
+}
+
+#[test]
+fn open_pair_and_rgb_resume_backoff_schedule_drop_before_sleep_cap_and_rollback() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct DropHandle(Rc<Cell<usize>>);
+    impl Drop for DropHandle {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let transient = || {
+        irlume_common::Error::CameraUnavailable("/dev/video2: waking sensor (os error 19)".into())
+    };
+
+    // 1. Exact schedule 50 -> 100 -> 200 -> 250 -> 250 ms, capped at remaining budget,
+    //    and drops partial Ok(rgb) handle BEFORE every sleep!
+    let start = std::time::Instant::now();
+    let now = Cell::new(start);
+    let resume_deadline = start + Duration::from_millis(900);
+    let dropped = Rc::new(Cell::new(0usize));
+    let attempts = Cell::new(0usize);
+    let mut sleeps = Vec::new();
+    let res: irlume_common::Result<(
+        irlume_common::Result<DropHandle>,
+        irlume_common::Result<DropHandle>,
+    )> = crate::open_pair_with_resume_backoff(
+        Some(resume_deadline),
+        Some(start + Duration::from_secs(5)),
+        true,
+        || {
+            attempts.set(attempts.get() + 1);
+            (Ok(DropHandle(Rc::clone(&dropped))), Err(transient()))
+        },
+        || now.get(),
+        |d| {
+            let current_attempts = attempts.get();
+            assert_eq!(
+                dropped.get(),
+                current_attempts,
+                "partial Ok handle must be dropped before sleeping on attempt {current_attempts}"
+            );
+            sleeps.push(d.as_millis() as u64);
+            now.set(now.get() + d);
+        },
+        || Ok(()),
+    );
+    let (rgb_res, ir_res) = res.expect("no cancellation");
+    assert!(rgb_res.is_ok());
+    assert!(ir_res.is_err());
+    // 50 + 100 + 200 + 250 + 250 = 850, then final remaining = 50 -> 900 ms cap!
+    assert_eq!(sleeps, vec![50, 100, 200, 250, 250, 50]);
+    assert_eq!(attempts.get(), 7);
+
+    // 2. Succeeds on attempt 3 after [50, 100] ms sleeps.
+    let now = Cell::new(start);
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let res = crate::open_pair_with_resume_backoff(
+        Some(start + Duration::from_secs(10)),
+        None,
+        true,
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                (Err(transient()), Err(transient()))
+            } else {
+                (Ok(1u8), Ok(2u8))
+            }
+        },
+        || now.get(),
+        |d| {
+            sleeps.push(d.as_millis() as u64);
+            now.set(now.get() + d);
+        },
+        || Ok(()),
+    )
+    .expect("no cancellation");
+    assert_eq!((res.0.unwrap(), res.1.unwrap()), (1, 2));
+    assert_eq!(sleeps, vec![50, 100]);
+
+    // 3. Mixed transient + non-transient (CameraBusy / PrivacyShutter / EACCES) aborts immediately.
+    let make_fatals: [fn() -> irlume_common::Error; 3] = [
+        || irlume_common::Error::CameraBusy("/dev/video2: busy".into()),
+        || irlume_common::Error::PrivacyShutter("/dev/video2: shutter".into()),
+        || irlume_common::Error::CameraUnavailable("/dev/video2: denied (os error 13)".into()),
+    ];
+    for make_fatal in make_fatals {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0usize;
+        let _ = crate::open_pair_with_resume_backoff::<u8, u8>(
+            Some(start + Duration::from_secs(10)),
+            None,
+            true,
+            || {
+                attempts += 1;
+                (Err(transient()), Err(make_fatal()))
+            },
+            || start,
+            |d| sleeps.push(d),
+            || Ok(()),
+        )
+        .expect("no cancellation");
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    // 4. Awake (resume_deadline == None) or disabled (IRLUME_RESUME_OPEN_BACKOFF=0) -> 0 sleeps.
+    for (deadline, enabled) in [(None, true), (Some(start + Duration::from_secs(10)), false)] {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0usize;
+        let _ = crate::open_pair_with_resume_backoff::<u8, u8>(
+            deadline,
+            None,
+            enabled,
+            || {
+                attempts += 1;
+                (Err(transient()), Err(transient()))
+            },
+            || start,
+            |d| sleeps.push(d),
+            || Ok(()),
+        )
+        .expect("no cancellation");
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    // 5. Cancellation during sleep aborts without issuing another open attempt.
+    let mut attempts = 0usize;
+    let mut checks = 0usize;
+    let cancelled = crate::open_pair_with_resume_backoff::<u8, u8>(
+        Some(start + Duration::from_secs(10)),
+        None,
+        true,
+        || {
+            attempts += 1;
+            (Err(transient()), Err(transient()))
+        },
+        || start,
+        |_| {},
+        || {
+            checks += 1;
+            if checks >= 2 {
+                Err(irlume_common::Error::Preempted("cancelled".into()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(matches!(cancelled, Err(irlume_common::Error::Preempted(_))));
+    assert_eq!(attempts, 1);
+
+    // 6. auth_deadline < resume_deadline binds the cap strictly.
+    let now = Cell::new(start);
+    let mut sleeps = Vec::new();
+    let _ = crate::open_pair_with_resume_backoff::<u8, u8>(
+        Some(start + Duration::from_secs(10)),
+        Some(start + Duration::from_millis(120)),
+        true,
+        || (Err(transient()), Err(transient())),
+        || now.get(),
+        |d| {
+            sleeps.push(d.as_millis() as u64);
+            now.set(now.get() + d);
+        },
+        || Ok(()),
+    )
+    .expect("no cancellation");
+    assert_eq!(sleeps, vec![50, 70]);
+
+    // 7. RGB-only backoff follows the exact same schedule, aborts on non-transient,
+    //    and skips sleep when awake or disabled.
+    let now = Cell::new(start);
+    let mut attempts = 0usize;
+    let mut sleeps = Vec::new();
+    let rgb = crate::open_rgb_with_resume_backoff(
+        Some(start + Duration::from_secs(10)),
+        Some(start + Duration::from_secs(2)),
+        true,
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(transient())
+            } else {
+                Ok(42u8)
+            }
+        },
+        || now.get(),
+        |d| {
+            sleeps.push(d.as_millis() as u64);
+            now.set(now.get() + d);
+        },
+        || Ok(()),
+    )
+    .expect("no cancellation")
+    .expect("rgb recovered");
+    assert_eq!(rgb, 42);
+    assert_eq!(sleeps, vec![50, 100]);
+
+    let make_rgb_fatals: [fn() -> irlume_common::Error; 3] = [
+        || irlume_common::Error::CameraBusy("/dev/video0: busy".into()),
+        || irlume_common::Error::PrivacyShutter("/dev/video0: shutter".into()),
+        || irlume_common::Error::CameraUnavailable("/dev/video0: denied (os error 13)".into()),
+    ];
+    for make_fatal in make_rgb_fatals {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0usize;
+        let _ = crate::open_rgb_with_resume_backoff::<u8>(
+            Some(start + Duration::from_secs(10)),
+            None,
+            true,
+            || {
+                attempts += 1;
+                Err(make_fatal())
+            },
+            || start,
+            |d| sleeps.push(d),
+            || Ok(()),
+        )
+        .expect("no cancellation");
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+    for (deadline, enabled) in [(None, true), (Some(start + Duration::from_secs(10)), false)] {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0usize;
+        let _ = crate::open_rgb_with_resume_backoff::<u8>(
+            deadline,
+            None,
+            enabled,
+            || {
+                attempts += 1;
+                Err(transient())
+            },
+            || start,
+            |d| sleeps.push(d),
+            || Ok(()),
+        )
+        .expect("no cancellation");
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    // 8. sleep_cancellable exits early when cancellation flips true.
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let signal: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
+        let flag = std::sync::Arc::clone(&cancelled);
+        std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire))
+    };
+    let t = std::time::Instant::now();
+    crate::sleep_cancellable(
+        Duration::from_millis(500),
+        Some(&signal),
+        t + Duration::from_secs(5),
+    );
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "pre-cancelled sleep_cancellable must return immediately"
+    );
 }

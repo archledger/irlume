@@ -279,6 +279,196 @@ pub(super) fn capture_with_timing<T>(
 /// under synthetic frozen clocks in unit tests.
 const MAX_HELD_PRESENCE_RETRIES: usize = 64;
 
+/// Minimum normalized RGB and IR bounding-box IoU between Vote 4 and Vote 5
+/// required to consume an overlapped Vote-4 speculative identity pass
+/// (ADR-0020 amendment 2026-12-19, INV-5).
+const SPECULATIVE_BBOX_IOU_MIN: f32 = 0.35;
+
+/// Runtime rollback valve for Vote-4 -> Vote-5 overlapped speculative identity
+/// inference (ADR-0020 amendment 2026-12-19, INV-8).
+pub(super) fn speculative_identity_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_SPECULATIVE_IDENTITY"),
+        Ok(value) if value.trim() == "0"
+    )
+}
+
+/// Pure normalized bounding-box IoU in `[0.0, 1.0]`. Returns `0.0` on any
+/// non-finite coordinate or degenerate box.
+pub(super) fn unit_bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+        return 0.0;
+    }
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    if area_a <= 0.0 || area_b <= 0.0 {
+        return 0.0;
+    }
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 || !union.is_finite() {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+pub(super) fn normalized_identity_bbox(image: &IdentityImage) -> Option<[f32; 4]> {
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let w = image.width as f32;
+    let h = image.height as f32;
+    let b = image.face.bbox;
+    let norm = [b[0] / w, b[1] / h, b[2] / w, b[3] / h];
+    if norm.iter().any(|v| !v.is_finite()) || norm[2] <= norm[0] || norm[3] <= norm[1] {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Request-local Vote-4 identity inputs owned strictly by
+/// [`Engine::managed_concurrent_attempt`] (never persisted on [`Engine`]).
+pub(super) struct SpeculativeIdentityCandidate {
+    pub(super) rgb_image: IdentityImage,
+    pub(super) ir_image: IdentityImage,
+    pub(super) rgb_norm_bbox: [f32; 4],
+    pub(super) ir_norm_bbox: [f32; 4],
+}
+
+/// Result of running Vote 4's `glintr100` identity pass across Vote 5's
+/// `capture_pair_with` V4L2 I/O wait.
+pub(super) struct SpeculativeIdentityResult {
+    pub(super) rgb_norm_bbox: [f32; 4],
+    pub(super) ir_norm_bbox: [f32; 4],
+    pub(super) outcome: irlume_common::Result<(irlume_vision::Embedding, Vec<f32>)>,
+    pub(super) elapsed_us: u64,
+}
+
+/// Cancellation and deadline check mirrored onto the scoped speculative worker
+/// (INV-7: matches `Engine::check_request_active()` verbatim; never aborts on
+/// `stop_requested`).
+pub(super) struct SpeculativeActiveCheck {
+    pub(super) request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(super) deadline: Option<Instant>,
+}
+
+impl SpeculativeActiveCheck {
+    pub(super) fn check(&self) -> irlume_common::Result<()> {
+        if self
+            .request_cancelled
+            .as_ref()
+            .is_some_and(|signal| signal())
+        {
+            return Err(irlume_common::Error::Preempted(
+                "authentication cancelled".into(),
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(irlume_common::Error::DeadlineExpired);
+        }
+        Ok(())
+    }
+}
+
+/// INV-2 predicate: Vote 4 may stash a speculative identity candidate ONLY when
+/// it is the exact 4th vote, passed cross-spectrum liveness, tight pairing
+/// (ADR-0014), both RGB and IR face presence, Vote 4's own `rgb_pad` score
+/// strictly below [`VIT_PAD_THRESHOLD`], `ir_pad` strictly below
+/// [`IR_PAD_THRESHOLD`], and the user's calibrated IR center/edge ratio floor.
+pub(super) fn vote4_eligible_for_speculative(
+    vit_scores_len: usize,
+    assessment: &Assessment,
+    raw_rgb_pad: PadEvidence,
+    ir_cer_floor: Option<f32>,
+    has_rgb: bool,
+    has_ir: bool,
+) -> bool {
+    vit_scores_len == VIT_PAD_VOTE_N - 1
+        && assessment.verdict == Verdict::Live
+        && !assessment.sequential_posture()
+        && has_rgb
+        && has_ir
+        && matches!(raw_rgb_pad, PadEvidence::Score(p) if p.is_finite() && p < VIT_PAD_THRESHOLD)
+        && matches!(assessment.ir_pad, PadEvidence::Score(p) if p.is_finite() && p < IR_PAD_THRESHOLD)
+        && ir_cer_floor.is_none_or(|floor| {
+            assessment.ir_center_edge_ratio.is_finite() && assessment.ir_center_edge_ratio >= floor
+        })
+}
+
+/// INV-5 predicate: Vote 5 may consume Vote 4's overlapped identity embeddings
+/// ONLY when Vote 5 passed full liveness + 5-frame PAD admission as a tightly
+/// paired Live frame with continuous RGB and IR face geometry (`IoU >= 0.35`).
+pub(super) fn vote5_accepts_speculative(
+    assessment: &Assessment,
+    vote4_rgb: [f32; 4],
+    vote4_ir: [f32; 4],
+    vote5_rgb: [f32; 4],
+    vote5_ir: [f32; 4],
+) -> bool {
+    assessment.verdict == Verdict::Live
+        && !assessment.sequential_posture()
+        && unit_bbox_iou(vote4_rgb, vote5_rgb) >= SPECULATIVE_BBOX_IOU_MIN
+        && unit_bbox_iou(vote4_ir, vote5_ir) >= SPECULATIVE_BBOX_IOU_MIN
+}
+
+/// Execute Vote 4's paired ArcFace alignment, batched TTA embedding, and
+/// optional IR adapter on disjoint borrows of `Engine::emb` and
+/// `Engine::ir_adapter` during Vote 5's `capture_pair_with` V4L2 I/O wait.
+pub(super) fn run_speculative_pair_identity(
+    emb: &mut irlume_vision::Embedder,
+    ir_adapter: &mut Option<irlume_vision::Adapter>,
+    candidate: SpeculativeIdentityCandidate,
+    active: &SpeculativeActiveCheck,
+) -> SpeculativeIdentityResult {
+    let started = Instant::now();
+    let SpeculativeIdentityCandidate {
+        rgb_image,
+        ir_image,
+        rgb_norm_bbox,
+        ir_norm_bbox,
+    } = candidate;
+    let outcome = (|| {
+        active.check()?;
+        let rgb_view = align::RgbView {
+            data: &rgb_image.data,
+            width: rgb_image.width,
+            height: rgb_image.height,
+        };
+        let rgb_chip = align::align_to_arcface(&rgb_view, &rgb_image.face.landmarks)?;
+        active.check()?;
+        let ir_view = align::RgbView {
+            data: &ir_image.data,
+            width: ir_image.width,
+            height: ir_image.height,
+        };
+        let ir_chip = align::align_to_arcface(&ir_view, &ir_image.face.landmarks)?;
+        active.check()?;
+        let (rgb_emb, raw_ir) = emb.embed_pair_with_rgb_tta(&rgb_chip, &ir_chip)?;
+        active.check()?;
+        let ir_emb = match ir_adapter {
+            Some(adapter) => adapter.apply(&raw_ir)?,
+            None => raw_ir.to_vec(),
+        };
+        active.check()?;
+        Ok((rgb_emb, ir_emb))
+    })();
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    SpeculativeIdentityResult {
+        rgb_norm_bbox,
+        ir_norm_bbox,
+        outcome,
+        elapsed_us,
+    }
+}
+
 fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
     match evidence {
         PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
@@ -653,11 +843,14 @@ impl Engine {
                         &self.current_binding(),
                     )
                     .cloned();
-                    let mut pair = (rgb, ir);
+                    let ir_cer_floor = enrollment
+                        .ir_center_edge_ratio_floor()
+                        .filter(|_| self.ir_available);
+                    let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>);
                     self.collect_concurrent_with_pair_and_roi(
                         &mut pair,
                         deadline,
-                        |engine, (rgb, ir), hint| {
+                        |engine, (rgb, ir, speculative_candidate), hint| {
                             engine.prepare_managed_concurrent_sample(
                                 rgb,
                                 ir,
@@ -665,6 +858,8 @@ impl Engine {
                                 operation,
                                 &mut windows,
                                 registration.clone(),
+                                ir_cer_floor,
+                                speculative_candidate,
                                 diagnostics,
                                 diagnostics.wants_verification_guidance().then_some(
                                     guidance::GuidanceSlot {
@@ -674,7 +869,11 @@ impl Engine {
                                 ),
                             )
                         },
-                        |engine, (rgb, ir), washout, settle_cap, clear_guidance| {
+                        |engine,
+                         (rgb, ir, speculative_candidate),
+                         washout,
+                         settle_cap,
+                         clear_guidance| {
                             let outcome = ir.apply_face_roi(washout.norm_bbox);
                             if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
                                 // Clear any stale retry guidance (for example an earlier
@@ -684,6 +883,7 @@ impl Engine {
                                 rgb.clear_retained_probe_frames();
                                 ir.clear_retained_probe_frames();
                                 engine.vit_scores.clear();
+                                *speculative_candidate = None;
                                 let settle_deadline = Instant::now() + settle_cap;
                                 irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
                                     .map_err(|error| {
@@ -762,6 +962,8 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         windows: &mut PairWindows,
         ir_to_rgb_registration: Option<irlume_core::calib::IrToRgbRegistration>,
+        ir_cer_floor: Option<f32>,
+        speculative_candidate: &mut Option<SpeculativeIdentityCandidate>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
@@ -778,44 +980,76 @@ impl Engine {
                 irlume_common::Error::Preempted(_) | irlume_common::Error::DeadlineExpired
             )
         };
-        let (rgb_result, ir_result) = irlume_camera::capture_pair_with(
-            rgb,
-            ir,
-            |session| {
-                let (frame, elapsed_ms) = capture_with_timing(
-                    diagnostics,
-                    irlume_common::diagnostics::TraceStage::RgbCapture,
-                    || {
-                        let frame = session.denoised();
-                        if let Err(error) = &frame {
-                            if fault_revokes_rate_evidence(error) {
-                                session.invalidate_rate_evidence();
+        let speculative_enabled = speculative_identity_enabled();
+        let pending_speculative = if speculative_enabled {
+            speculative_candidate.take()
+        } else {
+            *speculative_candidate = None;
+            None
+        };
+        let mut speculative_result: Option<SpeculativeIdentityResult> = None;
+        let (rgb_result, ir_result) = std::thread::scope(|scope| {
+            let worker = pending_speculative.map(|candidate| {
+                let active = SpeculativeActiveCheck {
+                    request_cancelled: self.request_cancelled.clone(),
+                    deadline: self.authentication_deadline,
+                };
+                let emb = &mut self.emb;
+                let ir_adapter = &mut self.ir_adapter;
+                scope.spawn(move || {
+                    run_speculative_pair_identity(emb, ir_adapter, candidate, &active)
+                })
+            });
+            let (rgb_result, ir_result) = irlume_camera::capture_pair_with(
+                rgb,
+                ir,
+                |session| {
+                    let (frame, elapsed_ms) = capture_with_timing(
+                        diagnostics,
+                        irlume_common::diagnostics::TraceStage::RgbCapture,
+                        || {
+                            let frame = session.denoised();
+                            if let Err(error) = &frame {
+                                if fault_revokes_rate_evidence(error) {
+                                    session.invalidate_rate_evidence();
+                                }
                             }
-                        }
-                        frame
-                    },
-                );
-                rgb_ms = elapsed_ms;
-                frame
-            },
-            |session| {
-                let (frame, elapsed_ms) = capture_with_timing(
-                    diagnostics,
-                    irlume_common::diagnostics::TraceStage::IrCapture,
-                    || {
-                        let frame = session.capture_with_stats();
-                        if let Err(error) = &frame {
-                            if fault_revokes_rate_evidence(error) {
-                                session.invalidate_rate_evidence();
+                            frame
+                        },
+                    );
+                    rgb_ms = elapsed_ms;
+                    frame
+                },
+                |session| {
+                    let (frame, elapsed_ms) = capture_with_timing(
+                        diagnostics,
+                        irlume_common::diagnostics::TraceStage::IrCapture,
+                        || {
+                            let frame = session.capture_with_stats();
+                            if let Err(error) = &frame {
+                                if fault_revokes_rate_evidence(error) {
+                                    session.invalidate_rate_evidence();
+                                }
                             }
-                        }
-                        frame
-                    },
-                );
-                ir_ms = elapsed_ms;
-                frame
-            },
-        );
+                            frame
+                        },
+                    );
+                    ir_ms = elapsed_ms;
+                    frame
+                },
+            );
+            if let Some(worker) = worker {
+                match worker.join() {
+                    Ok(result) => speculative_result = Some(result),
+                    Err(_) => {
+                        irlume_common::dlog!(
+                            "[managed-pad] speculative Vote-4 worker panicked; falling back to Vote-5 materialization"
+                        );
+                    }
+                }
+            }
+            (rgb_result, ir_result)
+        });
         self.check_request_active()?;
         // A simultaneous failure on the other stream cannot hide cancellation.
         let errors = [rgb_result.as_ref().err(), ir_result.as_ref().err()];
@@ -899,9 +1133,15 @@ impl Engine {
                 },
                 hint,
             )?;
-            self.prepare_pair_authentication_with(evidence, |engine, evidence| {
-                engine.materialize_pair_identity(evidence, diagnostics)
-            })
+            self.prepare_pair_authentication_with_speculative(
+                evidence,
+                ir_cer_floor,
+                speculative_enabled,
+                speculative_candidate,
+                speculative_result,
+                diagnostics,
+                |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
+            )
             .map_err(CapturePathError::from)
         })
         .map_err(capture_error)?

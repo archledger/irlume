@@ -2645,11 +2645,171 @@ mod onnx {
         Some((bbox, best_s, ambiguous))
     }
 
-    /// Resize+letterbox an RGB frame into a BGR, raw 0–255, NCHW input tensor for
-    /// YuNet (top-left aligned; remainder zero-padded).
-    /// Write the letterboxed BGR-planar f32 tensor for `frame` into `t`
-    /// (caller-owned scratch, `3*size*size`, pre-zeroed for the bars).
+    /// Resize+letterbox an RGB or Grey8 frame into a BGR, raw 0-255, NCHW input
+    /// tensor for YuNet (top-left aligned; remainder zero-padded).
+    ///
+    /// Precomputes horizontal neighbor coordinates and weights once per frame
+    /// (zero cross-request state) and uses a direct copy fast path when
+    /// `scale == 1.0`. Every output element matches [`align::FrameView::sample_bilinear`]
+    /// bit-for-bit in IEEE-754.
     fn letterbox_bgr_into(t_view: &align::FrameView<'_>, scale: f32, size: usize, t: &mut [f32]) {
+        let Some(plane) = size.checked_mul(size) else {
+            return;
+        };
+        let Some(total) = plane.checked_mul(3) else {
+            return;
+        };
+        let (sw, sh) = (
+            ((t_view.width() as f32 * scale) as usize).min(size),
+            ((t_view.height() as f32 * scale) as usize).min(size),
+        );
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let w = t_view.width() as usize;
+        let h = t_view.height() as usize;
+        let channels = match t_view {
+            align::FrameView::Rgb(_) => 3usize,
+            align::FrameView::Grey(_) => 1usize,
+        };
+        let expected_len = w
+            .checked_mul(h)
+            .and_then(|pixels| pixels.checked_mul(channels));
+        let data = match t_view {
+            align::FrameView::Rgb(v) => v.data,
+            align::FrameView::Grey(v) => v.data,
+        };
+        let valid_fast = t.len() >= total
+            && w > 0
+            && h > 0
+            && scale.is_finite()
+            && scale > 0.0
+            && i32::try_from(t_view.width()).is_ok()
+            && i32::try_from(t_view.height()).is_ok()
+            && expected_len.is_some_and(|need| data.len() >= need);
+        if !valid_fast {
+            letterbox_bgr_fallback(t_view, scale, size, t);
+            return;
+        }
+
+        let (b_plane, rest) = t[..total].split_at_mut(plane);
+        let (g_plane, r_plane) = rest.split_at_mut(plane);
+
+        if scale == 1.0 && sw <= w && sh <= h {
+            match t_view {
+                align::FrameView::Rgb(v) => {
+                    let row_stride = w * 3;
+                    for y in 0..sh {
+                        let src = &v.data[y * row_stride..y * row_stride + sw * 3];
+                        let dst_off = y * size;
+                        let b_row = &mut b_plane[dst_off..dst_off + sw];
+                        let g_row = &mut g_plane[dst_off..dst_off + sw];
+                        let r_row = &mut r_plane[dst_off..dst_off + sw];
+                        for (x, px) in src.chunks_exact(3).enumerate() {
+                            b_row[x] = px[2] as f32;
+                            g_row[x] = px[1] as f32;
+                            r_row[x] = px[0] as f32;
+                        }
+                    }
+                }
+                align::FrameView::Grey(v) => {
+                    for y in 0..sh {
+                        let src = &v.data[y * w..y * w + sw];
+                        let dst_off = y * size;
+                        let b_row = &mut b_plane[dst_off..dst_off + sw];
+                        let g_row = &mut g_plane[dst_off..dst_off + sw];
+                        let r_row = &mut r_plane[dst_off..dst_off + sw];
+                        for (x, &luma) in src.iter().enumerate() {
+                            let val = luma as f32;
+                            b_row[x] = val;
+                            g_row[x] = val;
+                            r_row[x] = val;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let max_x = (t_view.width() as i32) - 1;
+        let max_y = (t_view.height() as i32) - 1;
+        let x_samples: Vec<(usize, usize, f32, f32)> = (0..sw)
+            .map(|x| {
+                let sx = x as f32 / scale;
+                let x0_i = sx.floor() as i32;
+                let dx = sx - x0_i as f32;
+                let x0 = x0_i.clamp(0, max_x) as usize * channels;
+                let x1 = x0_i.saturating_add(1).clamp(0, max_x) as usize * channels;
+                (x0, x1, 1.0 - dx, dx)
+            })
+            .collect();
+
+        match t_view {
+            align::FrameView::Rgb(v) => {
+                let row_stride = w * 3;
+                for y in 0..sh {
+                    let sy = y as f32 / scale;
+                    let y0_i = sy.floor() as i32;
+                    let dy = sy - y0_i as f32;
+                    let wy0 = 1.0 - dy;
+                    let wy1 = dy;
+                    let y0 = y0_i.clamp(0, max_y) as usize;
+                    let y1 = y0_i.saturating_add(1).clamp(0, max_y) as usize;
+                    let row0 = &v.data[y0 * row_stride..(y0 + 1) * row_stride];
+                    let row1 = &v.data[y1 * row_stride..(y1 + 1) * row_stride];
+                    let dst_off = y * size;
+                    let b_row = &mut b_plane[dst_off..dst_off + sw];
+                    let g_row = &mut g_plane[dst_off..dst_off + sw];
+                    let r_row = &mut r_plane[dst_off..dst_off + sw];
+                    for (x, &(x0, x1, wx0, wx1)) in x_samples.iter().enumerate() {
+                        let top_r = row0[x0] as f32 * wx0 + row0[x1] as f32 * wx1;
+                        let bot_r = row1[x0] as f32 * wx0 + row1[x1] as f32 * wx1;
+                        r_row[x] = top_r * wy0 + bot_r * wy1;
+
+                        let top_g = row0[x0 + 1] as f32 * wx0 + row0[x1 + 1] as f32 * wx1;
+                        let bot_g = row1[x0 + 1] as f32 * wx0 + row1[x1 + 1] as f32 * wx1;
+                        g_row[x] = top_g * wy0 + bot_g * wy1;
+
+                        let top_b = row0[x0 + 2] as f32 * wx0 + row0[x1 + 2] as f32 * wx1;
+                        let bot_b = row1[x0 + 2] as f32 * wx0 + row1[x1 + 2] as f32 * wx1;
+                        b_row[x] = top_b * wy0 + bot_b * wy1;
+                    }
+                }
+            }
+            align::FrameView::Grey(v) => {
+                for y in 0..sh {
+                    let sy = y as f32 / scale;
+                    let y0_i = sy.floor() as i32;
+                    let dy = sy - y0_i as f32;
+                    let wy0 = 1.0 - dy;
+                    let wy1 = dy;
+                    let y0 = y0_i.clamp(0, max_y) as usize;
+                    let y1 = y0_i.saturating_add(1).clamp(0, max_y) as usize;
+                    let row0 = &v.data[y0 * w..(y0 + 1) * w];
+                    let row1 = &v.data[y1 * w..(y1 + 1) * w];
+                    let dst_off = y * size;
+                    let b_row = &mut b_plane[dst_off..dst_off + sw];
+                    let g_row = &mut g_plane[dst_off..dst_off + sw];
+                    let r_row = &mut r_plane[dst_off..dst_off + sw];
+                    for (x, &(x0, x1, wx0, wx1)) in x_samples.iter().enumerate() {
+                        let top = row0[x0] as f32 * wx0 + row0[x1] as f32 * wx1;
+                        let bot = row1[x0] as f32 * wx0 + row1[x1] as f32 * wx1;
+                        let val = top * wy0 + bot * wy1;
+                        b_row[x] = val;
+                        g_row[x] = val;
+                        r_row[x] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    fn letterbox_bgr_fallback(
+        t_view: &align::FrameView<'_>,
+        scale: f32,
+        size: usize,
+        t: &mut [f32],
+    ) {
         let plane = size * size;
         let (sw, sh) = (
             (t_view.width() as f32 * scale) as usize,
@@ -2663,6 +2823,169 @@ mod onnx {
                 t[plane + o] = p[1]; // G
                 t[2 * plane + o] = p[0]; // R
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod letterbox_tests {
+        use super::*;
+
+        fn synth_bytes(len: usize, seed: u8) -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(usize::from(seed) * 13)) % 256) as u8)
+                .collect()
+        }
+
+        fn assert_bit_exact(view: &align::FrameView<'_>, scale: f32, size: usize, label: &str) {
+            let mut actual = vec![0.0f32; 3 * size * size];
+            let mut expected = vec![0.0f32; 3 * size * size];
+            letterbox_bgr_into(view, scale, size, &mut actual);
+            letterbox_bgr_fallback(view, scale, size, &mut expected);
+            for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{label}: bit mismatch at index {idx} (actual={a}, expected={e})"
+                );
+            }
+        }
+
+        #[test]
+        fn axis_separated_letterbox_is_bit_exact_for_rgb_and_grey_frames() {
+            let size = crate::detect::INPUT_SIZE;
+            for (w, h) in [
+                (640u32, 480u32),
+                (800, 600),
+                (340, 340),
+                (640, 400),
+                (640, 360),
+                (1280, 720),
+                (480, 640),
+                (13, 7),
+                (1, 1),
+            ] {
+                let scale = crate::detect::letterbox_scale(w, h);
+                let rgb = synth_bytes(w as usize * h as usize * 3, 7);
+                let grey = synth_bytes(w as usize * h as usize, 19);
+                assert_bit_exact(
+                    &align::FrameView::Rgb(align::RgbView {
+                        data: &rgb,
+                        width: w,
+                        height: h,
+                    }),
+                    scale,
+                    size,
+                    &format!("rgb {w}x{h}"),
+                );
+                assert_bit_exact(
+                    &align::FrameView::Grey(align::Grey8View {
+                        data: &grey,
+                        width: w,
+                        height: h,
+                    }),
+                    scale,
+                    size,
+                    &format!("grey {w}x{h}"),
+                );
+            }
+        }
+
+        #[test]
+        fn axis_separated_letterbox_handles_degenerate_and_truncated_frames() {
+            let size = crate::detect::INPUT_SIZE;
+            // Zero dimensions must remain all zeros with no panic.
+            assert_bit_exact(
+                &align::FrameView::Rgb(align::RgbView {
+                    data: &[],
+                    width: 0,
+                    height: 0,
+                }),
+                1.0,
+                size,
+                "rgb 0x0",
+            );
+            assert_bit_exact(
+                &align::FrameView::Grey(align::Grey8View {
+                    data: &[],
+                    width: 0,
+                    height: 0,
+                }),
+                1.0,
+                size,
+                "grey 0x0",
+            );
+            // Truncated V4L2 buffers must fall back bit-identically without panicking.
+            let short_rgb = synth_bytes(64 * 48 * 3 - 5, 3);
+            let scale = crate::detect::letterbox_scale(64, 48);
+            assert_bit_exact(
+                &align::FrameView::Rgb(align::RgbView {
+                    data: &short_rgb,
+                    width: 64,
+                    height: 48,
+                }),
+                scale,
+                size,
+                "truncated rgb",
+            );
+            let short_grey = synth_bytes(64 * 48 - 3, 5);
+            assert_bit_exact(
+                &align::FrameView::Grey(align::Grey8View {
+                    data: &short_grey,
+                    width: 64,
+                    height: 48,
+                }),
+                scale,
+                size,
+                "truncated grey",
+            );
+            // Degenerate scale values and size == 0 must match the reference bit-for-bit.
+            let sample_rgb = synth_bytes(64 * 48 * 3, 11);
+            let sample_grey = synth_bytes(64 * 48, 13);
+            let rgb_view = align::FrameView::Rgb(align::RgbView {
+                data: &sample_rgb,
+                width: 64,
+                height: 48,
+            });
+            let grey_view = align::FrameView::Grey(align::Grey8View {
+                data: &sample_grey,
+                width: 64,
+                height: 48,
+            });
+            for (bad_scale, label) in [
+                (0.0f32, "scale 0"),
+                (-1.0f32, "scale -1"),
+                (f32::NAN, "scale NaN"),
+                (f32::INFINITY, "scale +inf"),
+                (f32::MAX, "scale MAX"),
+            ] {
+                assert_bit_exact(&rgb_view, bad_scale, size, &format!("rgb {label}"));
+                assert_bit_exact(&grey_view, bad_scale, size, &format!("grey {label}"));
+            }
+            assert_bit_exact(&rgb_view, 1.0, 0, "rgb size 0");
+            assert_bit_exact(&grey_view, 1.0, 0, "grey size 0");
+            // scale == 1.0 when input exceeds output size (800x600 into 640x640).
+            let large_rgb = synth_bytes(800 * 600 * 3, 17);
+            let large_grey = synth_bytes(800 * 600, 19);
+            assert_bit_exact(
+                &align::FrameView::Rgb(align::RgbView {
+                    data: &large_rgb,
+                    width: 800,
+                    height: 600,
+                }),
+                1.0,
+                size,
+                "rgb 800x600 scale 1.0",
+            );
+            assert_bit_exact(
+                &align::FrameView::Grey(align::Grey8View {
+                    data: &large_grey,
+                    width: 800,
+                    height: 600,
+                }),
+                1.0,
+                size,
+                "grey 800x600 scale 1.0",
+            );
         }
     }
 

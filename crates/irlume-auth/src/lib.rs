@@ -7415,15 +7415,14 @@ impl Engine {
         };
         let sequential = sequential || split_pair;
         let control = self.capture_control();
-        let mut ir_grey_rgb = irlume_camera::grey_to_rgb(&ir.data);
         let ir_faces = {
-            let ir_view = align::RgbView {
-                data: &ir_grey_rgb,
+            let ir_view = align::FrameView::Grey(align::Grey8View {
+                data: &ir.data,
                 width: ir.width,
                 height: ir.height,
-            };
+            });
             let ir_detection_started = std::time::Instant::now();
-            let faces = self.det.detect(&ir_view)?;
+            let faces = self.det.detect_any(&ir_view)?;
             self.check_request_active()?;
             diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
                 stage: irlume_common::diagnostics::TraceStage::Detection,
@@ -7432,6 +7431,7 @@ impl Engine {
             });
             faces
         };
+        let mut ir_grey_rgb = irlume_camera::grey_to_rgb(&ir.data);
         let mut ir_top = top_detection(&ir_faces).cloned();
         let capture_timing =
             ir_ms.map_or_else(|| "from grouped capture".into(), |ms| format!("in {ms}ms"));
@@ -7444,10 +7444,10 @@ impl Engine {
         );
         let mut ir_rescue_ambiguous = false;
         if ir_top.is_none() {
-            // rescue_detect needs the mesh path over RGB-shaped data; the
-            // grey view expands here only on the (rare) rescue path.
+            // rescue_detect needs the mesh path over RGB-shaped data; reuse
+            // the expanded buffer already prepared for IR PAD / alignment.
             let iv = align::RgbView {
-                data: &irlume_camera::grey_to_rgb(&ir.data),
+                data: &ir_grey_rgb,
                 width: ir.width,
                 height: ir.height,
             };
@@ -9380,15 +9380,53 @@ impl Engine {
     /// it, using ordinary admission policy. Actual eligible identity input
     /// distinguishes visible from dark; unfinished embeddings say nothing about
     /// face presence. Ordinary attempts use the eager preparation above.
+    #[cfg(any(test, feature = "test-support"))]
     fn prepare_pair_authentication_with(
         &mut self,
+        evidence: DeferredAssessment<PairIdentity>,
+        materialize: impl FnOnce(
+            &mut Self,
+            DeferredAssessment<PairIdentity>,
+        ) -> irlume_common::Result<Assessment>,
+    ) -> irlume_common::Result<PreparedPairAuthentication> {
+        let mut stashed = None;
+        self.prepare_pair_authentication_with_speculative(
+            evidence,
+            None,
+            false,
+            &mut stashed,
+            None,
+            &(),
+            materialize,
+        )
+    }
+
+    /// Managed concurrent sample preparation honoring all 8 invariants of ADR-0020
+    /// amendment 2026-12-19: stashes Vote 4's clean candidate on `RgbPadPending`,
+    /// consumes Vote 4's overlapped identity result on a matching tight-pair Live
+    /// Vote 5 (emitting its `TraceStage::IdentityInference` duration), falls back
+    /// seamlessly to Vote-5 materialization on face shift or speculative error, and
+    /// discards speculative results fail-closed on every refusal, retry, or dark
+    /// sample without altering terminal precedence.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "managed sample preparation wires request-local speculative state and materializer"
+    )]
+    pub(crate) fn prepare_pair_authentication_with_speculative(
+        &mut self,
         mut evidence: DeferredAssessment<PairIdentity>,
+        ir_cer_floor: Option<f32>,
+        speculative_enabled: bool,
+        speculative_candidate: &mut Option<managed_pad::SpeculativeIdentityCandidate>,
+        speculative_result: Option<managed_pad::SpeculativeIdentityResult>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         materialize: impl FnOnce(
             &mut Self,
             DeferredAssessment<PairIdentity>,
         ) -> irlume_common::Result<Assessment>,
     ) -> irlume_common::Result<PreparedPairAuthentication> {
         self.check_request_active()?;
+        let raw_rgb_pad = evidence.assessment.rgb_pad;
         let qualified_before_identity =
             evidence.identity.0.is_some() && evidence.assessment.verdict == Verdict::Live;
         if qualified_before_identity {
@@ -9398,6 +9436,34 @@ impl Engine {
                 evidence.assessment.rgb_pad,
                 evidence.assessment.ir_pad,
             ) {
+                *speculative_candidate = None;
+                if outcome.kind == OutcomeKind::RgbPadPending
+                    && speculative_enabled
+                    && managed_pad::vote4_eligible_for_speculative(
+                        self.vit_scores.len(),
+                        &evidence.assessment,
+                        raw_rgb_pad,
+                        ir_cer_floor,
+                        evidence.identity.0.is_some(),
+                        evidence.identity.1.is_some(),
+                    )
+                {
+                    if let (Some(rgb_image), Some(ir_image)) = evidence.identity {
+                        if let (Some(rgb_norm_bbox), Some(ir_norm_bbox)) = (
+                            managed_pad::normalized_identity_bbox(&rgb_image),
+                            managed_pad::normalized_identity_bbox(&ir_image),
+                        ) {
+                            *speculative_candidate =
+                                Some(managed_pad::SpeculativeIdentityCandidate {
+                                    rgb_image,
+                                    ir_image,
+                                    rgb_norm_bbox,
+                                    ir_norm_bbox,
+                                });
+                        }
+                    }
+                }
+                drop(speculative_result);
                 self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
                 return Ok(PreparedPairAuthentication::Refused(outcome));
             }
@@ -9407,6 +9473,8 @@ impl Engine {
             evidence.identity.0.is_some(),
             evidence.identity.1.is_some(),
         ) {
+            *speculative_candidate = None;
+            drop(speculative_result);
             self.qualify_rgb_pad_evidence(&mut evidence.assessment);
             self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
             return Ok(PreparedPairAuthentication::PresenceRefused {
@@ -9414,6 +9482,71 @@ impl Engine {
                 kind,
                 ir_washout_roi: evidence.ir_washout_roi,
             });
+        }
+        *speculative_candidate = None;
+        if qualified_before_identity {
+            if let Some(spec) = speculative_result {
+                let v5_boxes = match (&evidence.identity.0, &evidence.identity.1) {
+                    (Some(rgb_image), Some(ir_image)) => {
+                        managed_pad::normalized_identity_bbox(rgb_image)
+                            .zip(managed_pad::normalized_identity_bbox(ir_image))
+                    }
+                    _ => None,
+                };
+                if let Some((v5_rgb, v5_ir)) = v5_boxes {
+                    if managed_pad::vote5_accepts_speculative(
+                        &evidence.assessment,
+                        spec.rgb_norm_bbox,
+                        spec.ir_norm_bbox,
+                        v5_rgb,
+                        v5_ir,
+                    ) {
+                        match spec.outcome {
+                            Ok((rgb_emb, ir_emb)) => {
+                                self.check_request_active()?;
+                                diagnostics.emit_trace(
+                                    irlume_common::diagnostics::TraceEventKind::StageTiming {
+                                        stage:
+                                            irlume_common::diagnostics::TraceStage::IdentityInference,
+                                        elapsed_us: spec.elapsed_us,
+                                    },
+                                );
+                                irlume_common::dlog!(
+                                    "[managed-pad] consumed overlapped Vote-4 speculative identity ({}us)",
+                                    spec.elapsed_us
+                                );
+                                let mut assessment = evidence.assessment;
+                                assessment.embedding = Some(rgb_emb);
+                                assessment.ir_embedding = Some(ir_emb);
+                                return Ok(PreparedPairAuthentication::Ready(Box::new(assessment)));
+                            }
+                            Err(err) => {
+                                if matches!(
+                                    err,
+                                    irlume_common::Error::Preempted(_)
+                                        | irlume_common::Error::DeadlineExpired
+                                ) {
+                                    return Err(err);
+                                }
+                                self.check_request_active()?;
+                                irlume_common::dlog!(
+                                    "[managed-pad] speculative Vote-4 identity failed ({err}); falling back to Vote-5 materialization"
+                                );
+                            }
+                        }
+                    } else {
+                        irlume_common::dlog!(
+                            "[managed-pad] discarded Vote-4 speculative identity (face shift or sequential posture); materializing Vote 5"
+                        );
+                    }
+                } else {
+                    irlume_common::dlog!(
+                        "[managed-pad] discarded Vote-4 speculative identity (missing or degenerate Vote-5 bbox); materializing Vote 5"
+                    );
+                }
+            }
+        } else {
+            drop(speculative_result);
         }
         let mut assessment = materialize(self, evidence)?;
         self.check_request_active()?;

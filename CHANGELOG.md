@@ -31,6 +31,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Accelerate YuNet letterbox preprocessing with a bit-exact per-frame
+  axis-separated path (and direct `FrameView::Grey` IR detection) and overlap
+  Vote-4 `glintr100` identity inference across Vote 5's `capture_pair_with`
+  I/O wait on tight concurrent Live pairs, verified by Vote-5 normalized RGB
+  and IR bounding-box IoU (`>= 0.35`) with fail-closed fallback and
+  `IRLUME_SPECULATIVE_IDENTITY=0` rollback (ADR-0020).
+
 - Replace per-authentication synchronous `systemd-logind` `LidClosed` polling
   in `irlumed` with a persistent fixed-system-bus monitor featuring unique
   owner pinning (`NameOwnerChanged` re-sync), asymmetric `500 ms` close

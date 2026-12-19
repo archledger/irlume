@@ -38,7 +38,7 @@ collector continues only for Live evidence with an eligible RGB face whose PAD
 state is pending. Every sample is qualified once. Any other result ends that
 collection under ordinary outcome precedence. Only the final admissible sample
 is used for identity; the collector does not try later samples for a better
-identity score.
+identity score. (Amended 2026-12-19: see the amendment below.)
 
 Eligibility requires the live runtime pair contract, enabled IR and both PAD
 models, non-demoted concurrent authority, and the existing login/lock operation
@@ -200,3 +200,52 @@ execution failure including non-finite scores, and not a dark-IR candidate):
   non-finite score), and all ordinary attempts outside the managed concurrent
   collector retain eager identity materialization and its existing error
   precedence.
+
+## Amendment 2026-12-19: overlap Vote-4 identity inference across Vote-5 capture
+
+Amends the rule that only the final admissible sample (Vote 5) supplies identity
+embeddings: inside the managed concurrent collector, once Vote 4 clears every
+single-frame admissibility and PAD gate, Vote 4's ArcFace identity inference
+(`glintr100`, ~140-185 ms) may run on a scoped worker thread concurrently with
+Vote 5's `capture_pair_with` V4L2 I/O wait (`IR_BURST` = 10 frames, ~333-667 ms)
+and join strictly before Vote 5's detection, `FLIR`, and `ViT #5` run (zero
+`heavy_pool()` CPU core contention). This applies uniformly across `Verify`,
+`CredentialRelease`, and `AppConsent` under eight mandatory invariants:
+
+1. **Request-local scope only:** The stashed Vote-4 candidate lives strictly as
+   a local variable inside `managed_concurrent_attempt` and is never stored on
+   `Engine` across requests.
+2. **Full single-frame Vote-4 admissibility:** Vote 4 may stash ONLY when
+   `vit_scores.len() == VIT_PAD_VOTE_N - 1`, `verdict == Verdict::Live`,
+   `!sequential_posture()` (ADR-0014 tight pairing), both RGB and IR faces are
+   present, Vote 4's own `rgb_pad` score is finite and strictly below
+   `VIT_PAD_THRESHOLD` (preventing a high-spoof Vote-4 frame from masking behind
+   a 5-frame median), `ir_pad` is finite and strictly below `IR_PAD_THRESHOLD`,
+   and `ir_center_edge_ratio` meets `enrollment.ir_center_edge_ratio_floor()`
+   when calibrated.
+3. **Single-use consumption and invalidation:** Vote 5 takes the candidate once;
+   any presence retry, washout ROI application, or `vit_scores.clear()` clears
+   it unconditionally.
+4. **Unchanged Vote-5 PAD admission:** Vote 5 still completes full capture,
+   runtime contract validation, strictly advancing `PairWindows`, cross-spectrum
+   liveness, `FLIR`, `ViT #5`, and 5-frame median admission before consuming any
+   embedding.
+5. **Cross-frame face continuity guard:** Vote 5 consumes Vote 4's embeddings
+   only when Vote 5 is `Verdict::Live`, `!sequential_posture()`, both RGB and IR
+   faces are present, and both normalized bounding-box IoUs between Vote 4 and
+   Vote 5 are `>= 0.35`. Otherwise Vote 5 discards the speculative result and
+   falls back seamlessly to Vote-5 `materialize_pair_identity`.
+6. **Terminal and error precedence:** On any non-Live Vote 5 (`Spoof`,
+   `PresenceRefused`, `Dark-IR`, `ExposureUnmeasurable`, or PAD failure), the
+   speculative result (including any error) is discarded so it can never mask
+   Vote 5's terminal verdict. On a Live Vote 5 whose speculative pass returned an
+   error, active cancellation/deadline propagates first, otherwise Vote 5 falls
+   back to Vote-5 `materialize_pair_identity`.
+7. **Exact cancellation parity:** The scoped worker checks only
+   `request_cancelled` and `authentication_deadline` (matching
+   `Engine::check_request_active()`; never aborting on `stop_requested`).
+8. **Diagnostics and rollback:** Consuming a speculative result emits
+   `TraceStage::IdentityInference` with the worker's measured `elapsed_us` at
+   Vote 5's materialization boundary; discarding on refusal/retry emits no
+   spurious `IdentityInference` event. `IRLUME_SPECULATIVE_IDENTITY=0` disables
+   overlapped speculative identity unconditionally.

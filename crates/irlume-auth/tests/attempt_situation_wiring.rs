@@ -39,7 +39,7 @@ fn every_failed_attempt_emits_exactly_one_situation_line() {
     assert!(snapshot < once.find("self.authenticate_assessment(").unwrap());
 
     let preparation_start = text
-        .find("    fn prepare_pair_authentication_with(")
+        .find("    pub(crate) fn prepare_pair_authentication_with_speculative(")
         .unwrap();
     let finish_start = text.find("    fn finish_pair_authentication(").unwrap();
     let preparation = &text[preparation_start..finish_start];

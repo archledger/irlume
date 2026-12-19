@@ -56,9 +56,9 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         | Request::AddSplitCameraGroupOn { .. } => (ACTION, "enroll a face on another camera"),
         // Removal deletes that camera's templates and binding together.
         Request::RemoveCameraGroup { .. } => (ACTION, "remove an enrolled camera"),
-        Request::AddScan { .. } | Request::EnrollmentSession { improve: true, .. } => {
-            (ACTION, "add face scans")
-        }
+        Request::AddScan { .. }
+        | Request::RefreshScan { .. }
+        | Request::EnrollmentSession { improve: true, .. } => (ACTION, "add face scans"),
         // Either operation can remove the final profile and retire recovery.
         // Authorize before queue admission, without a racy storage preflight.
         Request::DeleteProfile { .. } => (ACTION, "delete a face profile"),

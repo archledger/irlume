@@ -317,12 +317,20 @@ pub(crate) fn bind_improve_request(
 ) -> Result<irlume_common::Request, String> {
     use irlume_common::Request;
 
-    let request = Request::AddScan {
-        user: user.to_string(),
-        profile,
-        scans: Some(scans),
-        report_enrollment: true,
-        allow_generational_prune,
+    let request = if allow_generational_prune {
+        Request::RefreshScan {
+            user: user.to_string(),
+            profile,
+            scans: Some(scans),
+            report_enrollment: true,
+        }
+    } else {
+        Request::AddScan {
+            user: user.to_string(),
+            profile,
+            scans: Some(scans),
+            report_enrollment: true,
+        }
     };
     if let Some(selected) = configured_selection {
         let selected = selected.map_err(|error| error.to_string())?;
@@ -1020,15 +1028,23 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                      this is also how a profile gains templates for a second model without \
                      re-enrolling as a new person."
                 );
-                Request::AddScan {
-                    user,
-                    profile: p.into(),
-                    scans,
-                    // Structured reply so the ambient-lit count reaches the
-                    // completion note (#312); an older daemon ignores the
-                    // flag and answers the legacy Ok prose, handled below.
-                    report_enrollment: true,
-                    allow_generational_prune: refresh,
+                if refresh {
+                    Request::RefreshScan {
+                        user,
+                        profile: p.into(),
+                        scans,
+                        report_enrollment: true,
+                    }
+                } else {
+                    Request::AddScan {
+                        user,
+                        profile: p.into(),
+                        scans,
+                        // Structured reply so the ambient-lit count reaches the
+                        // completion note (#312); an older daemon ignores the
+                        // flag and answers the legacy Ok prose, handled below.
+                        report_enrollment: true,
+                    }
                 }
             }
             Some(_) | None => return usage_profiles(),
@@ -2015,19 +2031,17 @@ mod tests {
                 profile,
                 scans: Some(5),
                 report_enrollment: true,
-                allow_generational_prune: false,
             }) if user == "alice" && profile == "Main"
         ));
 
-        // Explicit --refresh carries allow_generational_prune: true.
+        // Explicit --refresh uses the separate Request::RefreshScan variant.
         assert!(matches!(
             bind_improve_request("alice", "Main".into(), 5, true, None, None),
-            Ok(Request::AddScan {
+            Ok(Request::RefreshScan {
                 user,
                 profile,
                 scans: Some(5),
                 report_enrollment: true,
-                allow_generational_prune: true,
             }) if user == "alice" && profile == "Main"
         ));
 
@@ -2041,22 +2055,20 @@ mod tests {
                     profile,
                     scans: Some(5),
                     report_enrollment: true,
-                    allow_generational_prune: false,
                 },
             }) if generation == [0; 16] && user == "alice" && profile == "Main"
         ));
 
-        // Configured host with matching generation binds that exact generation and refresh bit.
+        // Configured host with matching generation binds that exact generation with RefreshScan.
         assert!(matches!(
             bind_improve_request("alice", "Main".into(), 5, true, Some(gen_a), Some(Ok(sel_a))),
             Ok(Request::BackendProfileMutation {
                 generation,
-                mutation: BackendProfileMutation::AddScan {
+                mutation: BackendProfileMutation::RefreshScan {
                     user,
                     profile,
                     scans: Some(5),
                     report_enrollment: true,
-                    allow_generational_prune: true,
                 },
             }) if generation == gen_a && user == "alice" && profile == "Main"
         ));

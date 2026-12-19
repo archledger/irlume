@@ -618,12 +618,12 @@ pub const POSITION_SESSION_SECONDS: u64 = 60;
 pub const POSITION_SESSION_MAX_SAMPLES: usize = 256;
 
 macro_rules! backend_profile_operations {
-    ($($op:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+    ($($op:ident { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
         /// The closed set of requests that may mutate a selected face store.
         #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub enum BackendProfileMutation {
-            $($op { user: String, $($(#[$attr])* $field: $ty),* }),*
+            $($op { user: String, $($field: $ty),* }),*
         }
 
         impl BackendProfileMutation {
@@ -680,13 +680,8 @@ backend_profile_operations! {
     EnrollOn { profile: Option<String>, scans: Option<usize>, reset: bool, pair: Box<live_camera::EnrollmentCameraChoice> },
     EnrollSplitOn { profile: Option<String>, scans: Option<usize>, reset: bool, pair: Box<split_wire::SplitEnrollmentCameraChoice> },
     EnrollmentSession { profile: Option<String>, scans: usize, improve: bool, viewfinder: bool },
-    AddScan {
-        profile: String,
-        scans: Option<usize>,
-        report_enrollment: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        allow_generational_prune: bool,
-    },
+    AddScan { profile: String, scans: Option<usize>, report_enrollment: bool },
+    RefreshScan { profile: String, scans: Option<usize>, report_enrollment: bool },
     AddCameraGroup { profile: Option<String>, scans: Option<usize> },
     AddCameraGroupOn { profile: Option<String>, scans: Option<usize>, pair: Box<live_camera::EnrollmentCameraChoice> },
     AddSplitCameraGroupOn { profile: Option<String>, scans: Option<usize>, pair: Box<split_wire::SplitEnrollmentCameraChoice> },
@@ -845,12 +840,22 @@ pub enum Request {
         /// reply, so nothing already parsing the Ok string breaks.
         #[serde(default)]
         report_enrollment: bool,
-        /// Opt in to generational scan pruning on a full primary profile
-        /// (ADR-0005 amendment 2026-12-19). Omitted when false so older peers
-        /// keep exact legacy wire compatibility; defaults to false so older
-        /// clients preserve the full-profile refusal.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        allow_generational_prune: bool,
+    },
+    /// Refresh scans on a full primary profile with generational pruning
+    /// (ADR-0005 amendment 2026-12-19). PRIVILEGED (root or the target account,
+    /// active seat, and PolicyKit enrollment approval). An older daemon answers
+    /// `Error("bad request")`, leaving `AddScan` wire-identical for older peers.
+    RefreshScan {
+        user: String,
+        profile: String,
+        /// Maximum scans to capture before generational clamping. Absent means
+        /// one scan.
+        #[serde(default)]
+        scans: Option<usize>,
+        /// Ask for a full [`Response::Enrolled`] instead of legacy `Response::Ok`
+        /// prose.
+        #[serde(default)]
+        report_enrollment: bool,
     },
     /// Enroll the CURRENT camera pair as a secondary camera group
     /// (ADR-0024 §4): an attended, credential-management-authorized
@@ -1357,10 +1362,11 @@ fn backend_profile_protocol_only_accepts_closed_mutations() {
 
 #[cfg(test)]
 #[test]
-fn add_scan_allow_generational_prune_is_additive_and_wire_compatible() {
+fn refresh_scan_is_a_distinct_variant_and_add_scan_wire_is_unchanged() {
     use serde_json::json;
 
-    // 1. Legacy plain AddScan without allow_generational_prune defaults to false.
+    // 1. Plain AddScan and BackendProfileMutation::AddScan keep the exact legacy
+    //    wire shape without any extra fields.
     let legacy_plain = json!({
         "AddScan": {
             "user": "alice",
@@ -1377,15 +1383,10 @@ fn add_scan_allow_generational_prune_is_additive_and_wire_compatible() {
             ref profile,
             scans: Some(5),
             report_enrollment: true,
-            allow_generational_prune: false,
         } if user == "alice" && profile == "Main"
     ));
-    // Serializing with allow_generational_prune == false omits the key for old daemons.
-    let encoded_plain = serde_json::to_value(&decoded).unwrap();
-    assert_eq!(encoded_plain, legacy_plain);
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy_plain);
 
-    // 2. Legacy BackendProfileMutation::AddScan without the flag also defaults to false
-    //    and re-serializes without the key so older deny_unknown_fields daemons accept it.
     let gen_bytes = [7u8; 16];
     let legacy_guarded = json!({
         "BackendProfileMutation": {
@@ -1409,32 +1410,50 @@ fn add_scan_allow_generational_prune_is_additive_and_wire_compatible() {
         decoded_guarded,
         Request::BackendProfileMutation {
             generation,
-            mutation: BackendProfileMutation::AddScan {
-                allow_generational_prune: false,
-                ..
-            },
+            mutation: BackendProfileMutation::AddScan { .. },
         } if generation == gen_bytes
     ));
 
-    // 3. Opting into allow_generational_prune == true serializes the field and
-    //    preserves it across bind_profile_generation and into_legacy_operation.
-    let refresh = Request::AddScan {
+    // 2. RefreshScan is a separate variant (both plain and under BackendProfileMutation)
+    //    so older daemons reject only --refresh with Error("bad request") while
+    //    BackendProfileMutation::AddScan stays strictly closed under deny_unknown_fields.
+    let refresh = Request::RefreshScan {
         user: "alice".into(),
         profile: "Main".into(),
         scans: Some(5),
         report_enrollment: true,
-        allow_generational_prune: true,
     };
     let refresh_json = serde_json::to_value(&refresh).unwrap();
     assert_eq!(
-        refresh_json["AddScan"]["allow_generational_prune"],
-        json!(true)
+        refresh_json,
+        json!({
+            "RefreshScan": {
+                "user": "alice",
+                "profile": "Main",
+                "scans": 5,
+                "report_enrollment": true
+            }
+        })
     );
+    assert!(refresh.is_legacy_profile_mutation());
+    assert_eq!(refresh.legacy_profile_mutation_user(), Some("alice"));
     let bound = refresh.bind_profile_generation(gen_bytes);
     let bound_json = serde_json::to_value(&bound).unwrap();
     assert_eq!(
-        bound_json["BackendProfileMutation"]["mutation"]["AddScan"]["allow_generational_prune"],
-        json!(true)
+        bound_json,
+        json!({
+            "BackendProfileMutation": {
+                "generation": gen_bytes.to_vec(),
+                "mutation": {
+                    "RefreshScan": {
+                        "user": "alice",
+                        "profile": "Main",
+                        "scans": 5,
+                        "report_enrollment": true
+                    }
+                }
+            }
+        })
     );
     let roundtrip: Request = serde_json::from_value(bound_json).unwrap();
     match roundtrip {
@@ -1445,34 +1464,39 @@ fn add_scan_allow_generational_prune_is_additive_and_wire_compatible() {
             assert_eq!(generation, gen_bytes);
             assert!(matches!(
                 mutation.into_legacy_operation(),
-                Request::AddScan {
+                Request::RefreshScan {
                     user,
                     profile,
                     scans: Some(5),
                     report_enrollment: true,
-                    allow_generational_prune: true,
                 } if user == "alice" && profile == "Main"
             ));
         }
         other => panic!("expected BackendProfileMutation, got {other:?}"),
     }
 
-    // 4. Unknown fields on BackendProfileMutation::AddScan remain rejected.
-    let unknown_field = json!({
-        "BackendProfileMutation": {
-            "generation": gen_bytes.to_vec(),
-            "mutation": {
-                "AddScan": {
-                    "user": "alice",
-                    "profile": "Main",
-                    "scans": 5,
-                    "report_enrollment": true,
-                    "unexpected_field": true
+    // 3. Unknown fields on both AddScan and RefreshScan under BackendProfileMutation
+    //    remain rejected by deny_unknown_fields.
+    for variant in ["AddScan", "RefreshScan"] {
+        let unknown_field = json!({
+            "BackendProfileMutation": {
+                "generation": gen_bytes.to_vec(),
+                "mutation": {
+                    variant: {
+                        "user": "alice",
+                        "profile": "Main",
+                        "scans": 5,
+                        "report_enrollment": true,
+                        "allow_generational_prune": true
+                    }
                 }
             }
-        }
-    });
-    assert!(serde_json::from_value::<Request>(unknown_field).is_err());
+        });
+        assert!(
+            serde_json::from_value::<Request>(unknown_field).is_err(),
+            "{variant} must reject unknown fields under BackendProfileMutation"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

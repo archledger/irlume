@@ -5722,7 +5722,7 @@ fn posture(req: &Request) -> RequestPosture<'_> {
             enrollment: Mutates,
             camera: NoCapture,
         },
-        AddScan { user, .. } => RequestPosture {
+        AddScan { user, .. } | RefreshScan { user, .. } => RequestPosture {
             privilege: RootOrTarget { verb: "modify" },
             user: Some(user.as_str()),
             enrollment: AddsTrust,
@@ -7031,6 +7031,7 @@ fn captures_enrollment(req: &Request) -> bool {
             | Request::EnrollSplitOn { .. }
             | Request::EnrollmentSession { .. }
             | Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::AddCameraGroupOn { .. }
             | Request::AddSplitCameraGroupOn { .. }
@@ -7045,6 +7046,7 @@ fn adds_to_enrollment(req: &Request) -> bool {
     matches!(
         req,
         Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::AddCameraGroupOn { .. }
             | Request::AddSplitCameraGroupOn { .. }
@@ -8793,6 +8795,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | EnrollSplitOn { .. }
         | EnrollmentSession { .. }
         | AddScan { .. }
+        | RefreshScan { .. }
         | AddCameraGroup { .. }
         | AddCameraGroupOn { .. }
         | AddSplitCameraGroupOn { .. }
@@ -10147,6 +10150,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::SetCameras { .. } => "SetCameras",
         Request::SetCamerasIfCurrent { .. } => "SetCamerasIfCurrent",
         Request::AddScan { .. } => "AddScan",
+        Request::RefreshScan { .. } => "RefreshScan",
         Request::AddCameraGroup { .. } => "AddCameraGroup",
         Request::AddCameraGroupOn { .. } => "AddCameraGroupOn",
         Request::AddSplitCameraGroupOn { .. } => "AddSplitCameraGroupOn",
@@ -10779,6 +10783,7 @@ fn dispatch_scoped_session_inner(
         Request::Enroll { .. }
             | Request::EnrollmentSession { .. }
             | Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::Identify
             | Request::IdentifyFor { .. }
@@ -11006,7 +11011,6 @@ fn dispatch_after_authorization(
                     profile: profile.unwrap_or_default(),
                     scans: Some(scans),
                     report_enrollment: true,
-                    allow_generational_prune: false,
                 }
             } else {
                 Request::Enroll {
@@ -11662,13 +11666,23 @@ fn dispatch_after_authorization(
                 }
             }
         }
-        Request::AddScan {
-            user,
-            profile,
-            scans,
-            report_enrollment,
-            allow_generational_prune,
-        } => {
+        req @ (Request::AddScan { .. } | Request::RefreshScan { .. }) => {
+            let allow_generational_prune = matches!(req, Request::RefreshScan { .. });
+            let (user, profile, scans, report_enrollment) = match req {
+                Request::AddScan {
+                    user,
+                    profile,
+                    scans,
+                    report_enrollment,
+                }
+                | Request::RefreshScan {
+                    user,
+                    profile,
+                    scans,
+                    report_enrollment,
+                } => (user, profile, scans, report_enrollment),
+                _ => unreachable!(),
+            };
             let ir_dev = engine.ir_device().to_owned();
             let preflight = |det: &mut irlume_auth::Detector| prepare_enrollment_ir(&ir_dev, det);
             let result = if let Some(observer) = session {
@@ -17284,7 +17298,12 @@ mod tests {
             profile: "p".into(),
             scans: None,
             report_enrollment: false,
-            allow_generational_prune: false,
+        },
+        RefreshScan => Request::RefreshScan {
+            user: u(),
+            profile: "p".into(),
+            scans: None,
+            report_enrollment: false,
         },
         ListProfiles => Request::ListProfiles {
             user: u(),
@@ -18240,6 +18259,7 @@ mod tests {
                 "EnrollOn",
                 "EnrollSplitOn",
                 "EnrollmentSession",
+                "RefreshScan",
             ]
         );
         for req in &request_samples() {
@@ -18297,6 +18317,7 @@ mod tests {
             .collect();
         for name in [
             "AddScan",
+            "RefreshScan",
             "AddCameraGroup",
             "AddCameraGroupOn",
             "AddSplitCameraGroupOn",
@@ -18317,7 +18338,6 @@ mod tests {
             profile: "Face".into(),
             scans: Some(3),
             report_enrollment: false,
-            allow_generational_prune: false,
         };
         let enroll = Request::Enroll {
             user: SAMPLE_USER.into(),
@@ -18506,6 +18526,7 @@ mod tests {
                 "AddSplitCameraGroupOn",
                 "RemoveCameraGroup",
                 "AddScan",
+                "RefreshScan",
                 "DeleteProfile",
                 "ForgetRecognizer",
                 "RecoverySetup",
@@ -18876,6 +18897,7 @@ mod tests {
                 "IdentifyFor",
                 "PositionSample",
                 "PositionSession",
+                "RefreshScan",
                 "SelfTest",
                 "SetupIrEmitter",
                 "SupportProbe",
@@ -19688,7 +19710,12 @@ mod tests {
                 profile: "primary".into(),
                 scans: None,
                 report_enrollment: false,
-                allow_generational_prune: false,
+            },
+            Request::RefreshScan {
+                user: user.into(),
+                profile: "primary".into(),
+                scans: None,
+                report_enrollment: false,
             },
             Request::RecoverySetup {
                 user: user.into(),
@@ -21766,6 +21793,7 @@ mod tests {
             "EnrollSplitOn",
             "EnrollmentSession",
             "AddScan",
+            "RefreshScan",
             "AddCameraGroup",
             "AddCameraGroupOn",
             "AddSplitCameraGroupOn",
@@ -21842,7 +21870,12 @@ mod tests {
                 profile: "primary".into(),
                 scans: None,
                 report_enrollment: false,
-                allow_generational_prune: false,
+            },
+            Request::RefreshScan {
+                user: user.into(),
+                profile: "primary".into(),
+                scans: None,
+                report_enrollment: false,
             },
             Request::EnrollmentSession {
                 user: user.into(),
@@ -29100,7 +29133,6 @@ mod tests {
                 profile: "Face Profile 1".into(),
                 scans: None,
                 report_enrollment: false,
-                allow_generational_prune: false,
             },
             &peer(0),
             &mut e,
@@ -29130,7 +29162,6 @@ mod tests {
                 profile: "Face Profile 1".into(),
                 scans: None,
                 report_enrollment: false,
-                allow_generational_prune: false,
             },
             &peer(0),
             &mut e,
@@ -29141,15 +29172,14 @@ mod tests {
             ),
             other => panic!("full profile must be refused, got {other:?}"),
         }
-        // With allow_generational_prune: true, a secondary profile (idx 1) is
-        // still refused cleanly before capture.
+        // RefreshScan on a secondary profile (idx 1) is still refused cleanly
+        // before capture.
         match dispatch(
-            Request::AddScan {
+            Request::RefreshScan {
                 user: "carol".into(),
                 profile: "Face Profile 2".into(),
                 scans: Some(5),
                 report_enrollment: true,
-                allow_generational_prune: true,
             },
             &peer(0),
             &mut e,
@@ -29160,16 +29190,15 @@ mod tests {
             ),
             other => panic!("secondary profile refresh must be refused, got {other:?}"),
         }
-        // With allow_generational_prune: true on the full primary profile
-        // (idx 0), the full-profile gate passes and execution reaches the
-        // capture boundary (which fails on the test engine's nonexistent camera).
+        // RefreshScan on the full primary profile (idx 0) passes the
+        // full-profile gate and reaches the capture boundary (which fails on
+        // the test engine's nonexistent camera).
         match dispatch(
-            Request::AddScan {
+            Request::RefreshScan {
                 user: "carol".into(),
                 profile: "Face Profile 1".into(),
                 scans: Some(5),
                 report_enrollment: true,
-                allow_generational_prune: true,
             },
             &peer(0),
             &mut e,
@@ -29187,13 +29216,12 @@ mod tests {
             other => panic!("expected nonexistent-camera capture error, got {other:?}"),
         }
         // Unauthorized peer is still turned away by pregate when wrapped in
-        // BackendProfileMutation with allow_generational_prune: true.
-        let refresh_bound = Request::AddScan {
+        // BackendProfileMutation::RefreshScan.
+        let refresh_bound = Request::RefreshScan {
             user: "carol".into(),
             profile: "Face Profile 1".into(),
             scans: Some(5),
             report_enrollment: true,
-            allow_generational_prune: true,
         }
         .bind_profile_generation([0; 16]);
         assert!(
@@ -29201,7 +29229,7 @@ mod tests {
                 pregate(&refresh_bound, &peer(NOBODY)),
                 Some(Response::Error(_))
             ),
-            "unauthorized peer must be refused for guarded refresh AddScan"
+            "unauthorized peer must be refused for guarded RefreshScan"
         );
     }
 

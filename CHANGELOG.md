@@ -178,9 +178,10 @@ All notable changes to irlume are documented here. This project adheres to
   `irlume enroll --improve --refresh` and
   `irlume profiles add-scan --profile P --refresh` (`ADR-0005` amendment
   2026-12-19). Records additive `FaceScan::generation` (omitted when `None` so
-  legacy and pre-refresh enrollments re-serialize byte for byte) and additive
-  `allow_generational_prune` (default `false`, omitted when `false`) on
-  `Request::AddScan` and `BackendProfileMutation::AddScan`. When a primary
+  legacy and pre-refresh enrollments re-serialize byte for byte) and a dedicated
+  `Request::RefreshScan` / `BackendProfileMutation::RefreshScan` variant
+  (keeping `BackendProfileMutation::AddScan` strictly unchanged under
+  `deny_unknown_fields`). When a primary
   profile reaches `MAX_SCANS_PER_PROFILE = 30` in the loaded recognizer space
   and `--refresh` is set, capture is capped by a decaying generational budget
   (`30 / (next_gen + 1).min(10)`, floor `1`: gen 1 -> 15, gen 2 -> 10, ...,

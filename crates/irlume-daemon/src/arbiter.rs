@@ -129,6 +129,7 @@ pub fn classify(req: &Request) -> Class {
         | EnrollSplitOn { .. }
         | EnrollmentSession { .. }
         | AddScan { .. }
+        | RefreshScan { .. }
         // An added camera group is an attended capture on the live pair
         // (ADR-0024 §4): same camera class as enrollment.
         | AddCameraGroup { .. }

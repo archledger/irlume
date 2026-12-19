@@ -104,14 +104,16 @@ use (new glasses, facial hair, lighting shifts) without needing a full
 - **Strict ADR-0017 preservation:** Authentication never adapts, evicts, or
   rewrites templates. Pruning runs only when the user explicitly opts in via
   `irlume enroll --improve --refresh` or `irlume profiles add-scan --refresh`,
-  sending additive `allow_generational_prune: true` (default `false`, omitted
-  when `false`) on `Request::AddScan` (and `BackendProfileMutation::AddScan`),
-  under the existing `AddScan` privilege posture, active-seat gate, and
-  PolicyKit approval. Without `allow_generational_prune: true`, a full profile
-  keeps the exact existing refusal.
+  sending the dedicated `Request::RefreshScan` (and
+  `BackendProfileMutation::RefreshScan`) variant under the same privilege
+  posture, active-seat gate, and PolicyKit approval as `AddScan`. Leaving
+  `BackendProfileMutation::AddScan` strictly untouched preserves wire
+  compatibility under `#[serde(deny_unknown_fields)]`, while older daemons
+  refuse `RefreshScan` with `Error("bad request")`. Plain `AddScan` on a full
+  profile keeps the exact existing refusal.
 - **Decaying generational budget and fail-closed commit order:** When the
   primary profile has `room == 0` in the loaded recognizer space and
-  `allow_generational_prune == true`:
+  `RefreshScan` (`allow_generational_prune == true`) is dispatched:
   - `next_gen = max_gen_in_space.saturating_add(1)`
   - `budget = (MAX_SCANS_PER_PROFILE / (next_gen.saturating_add(1)).min(10)).max(1)`
     (gen 1: 15, gen 2: 10, gen 3: 7, gen 4: 6, gen 5: 5, gen 6: 4, gen >= 7: 3).

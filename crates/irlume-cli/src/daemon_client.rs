@@ -181,6 +181,7 @@ pub(crate) fn request_timeout_secs(req: &irlume_common::Request) -> u64 {
             | irlume_common::Request::EnrollOn { .. }
             | irlume_common::Request::EnrollSplitOn { .. }
             | irlume_common::Request::AddScan { .. }
+            | irlume_common::Request::RefreshScan { .. }
             | irlume_common::Request::AddCameraGroup { .. }
             | irlume_common::Request::AddCameraGroupOn { .. }
             | irlume_common::Request::AddSplitCameraGroupOn { .. }

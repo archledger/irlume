@@ -137,19 +137,38 @@ pub(super) fn valid_face_box(face: &Detection, w: u32, h: u32) -> bool {
         && irlume_vision::mesh_box_valid(&face.bbox, w, h).is_ok()
 }
 
-fn single_valid_face<'a>(ctx: &GuidanceFrameContext<'a>) -> Option<(&'a Detection, u32, u32)> {
+fn edge_margins(face: &Detection, is_ir: bool) -> (f32, f32) {
+    if is_ir && usable(face) {
+        let [left, right, ..] = face.landmarks;
+        let iod = (left.0 - right.0).hypot(left.1 - right.1);
+        let m = if iod.is_finite() {
+            (iod / 5.0).max(EDGE_MARGIN_PX)
+        } else {
+            EDGE_MARGIN_PX
+        };
+        return (m, m);
+    }
+    let [x1, y1, x2, y2] = face.bbox;
+    let mx = ((x2 - x1) / 15.0).max(EDGE_MARGIN_PX);
+    let my = ((y2 - y1) / 15.0).max(EDGE_MARGIN_PX);
+    (mx, my)
+}
+
+fn single_valid_face<'a>(
+    ctx: &GuidanceFrameContext<'a>,
+) -> Option<(&'a Detection, u32, u32, bool)> {
     match (ctx.counts, ctx.rgb.0, ctx.ir.0) {
         ((1, 1), Some(rgb), Some(ir))
             if valid_face_box(rgb, ctx.rgb.1, ctx.rgb.2)
                 && valid_face_box(ir, ctx.ir.1, ctx.ir.2) =>
         {
-            Some((rgb, ctx.rgb.1, ctx.rgb.2))
+            Some((rgb, ctx.rgb.1, ctx.rgb.2, false))
         }
         ((1, 0), Some(rgb), None) if valid_face_box(rgb, ctx.rgb.1, ctx.rgb.2) => {
-            Some((rgb, ctx.rgb.1, ctx.rgb.2))
+            Some((rgb, ctx.rgb.1, ctx.rgb.2, false))
         }
         ((0, 1), None, Some(ir)) if valid_face_box(ir, ctx.ir.1, ctx.ir.2) => {
-            Some((ir, ctx.ir.1, ctx.ir.2))
+            Some((ir, ctx.ir.1, ctx.ir.2, true))
         }
         _ => None,
     }
@@ -187,7 +206,7 @@ pub(super) fn face_center(ctx: &GuidanceFrameContext<'_>) -> Option<(f32, f32)> 
     if ctx.verdict != Verdict::Uncertain {
         return None;
     }
-    let (face, w, h) = single_valid_face(ctx)?;
+    let (face, w, h, _) = single_valid_face(ctx)?;
     let [x1, y1, x2, y2] = face.bbox;
     let cx = (x1 + x2) * 0.5 / w as f32;
     let cy = (y1 + y2) * 0.5 / h as f32;
@@ -247,7 +266,7 @@ pub(super) fn candidate(
     }
 
     // 4-6. Single valid face distance and centering geometry.
-    if let Some((face, w, h)) = single_valid_face(ctx) {
+    if let Some((face, w, h, is_ir)) = single_valid_face(ctx) {
         let [x1, y1, x2, y2] = face.bbox;
         let (fw, fh) = (w as f32, h as f32);
         let (box_w, box_h) = (x2 - x1, y2 - y1);
@@ -259,10 +278,8 @@ pub(super) fn candidate(
         }
         let cx = (x1 + x2) * 0.5 / fw;
         let cy = (y1 + y2) * 0.5 / fh;
-        let near_edge = x1 < EDGE_MARGIN_PX
-            || y1 < EDGE_MARGIN_PX
-            || (fw - x2) < EDGE_MARGIN_PX
-            || (fh - y2) < EDGE_MARGIN_PX;
+        let (mx, my) = edge_margins(face, is_ir);
+        let near_edge = x1 < mx || y1 < my || (fw - x2) < mx || (fh - y2) < my;
         if !(CENTER_X_MIN..=CENTER_X_MAX).contains(&cx)
             || !(CENTER_Y_MIN..=CENTER_Y_MAX).contains(&cy)
             || near_edge
@@ -277,7 +294,8 @@ pub(super) fn candidate(
     }
 
     // 8. Rapid movement across adjacent uncertain retries.
-    if let (Some((face, w, h)), Some((prev_cx, prev_cy))) = (single_valid_face(ctx), prev_center) {
+    if let (Some((face, w, h, _)), Some((prev_cx, prev_cy))) = (single_valid_face(ctx), prev_center)
+    {
         if prev_cx.is_finite() && prev_cy.is_finite() {
             let [x1, y1, x2, y2] = face.bbox;
             let (fw, fh) = (w as f32, h as f32);
@@ -892,5 +910,109 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn ir_edge_margin_scales_with_iod_over_five() {
+        let s = Signals {
+            ir_face: Some(FaceBox {
+                cx: 0.25,
+                cy: 0.5,
+                score: 0.95,
+            }),
+            ir_ceiling_known: true,
+            ir_saturated_frac: Some(0.0),
+            ..Signals::default()
+        };
+        let (_, mut cues, _) = LivenessGate::new().evaluate(&s);
+        cues.face_in_ir = true;
+
+        // 340x340 IR frame, 140x140 face with IOD = 70 px -> margin = 14.0 px.
+        // cx = (x1 + 70) / 340 >= 0.235 stays inside [CENTER_X_MIN..CENTER_X_MAX].
+        let make_ir_face = |x1: f32| Detection {
+            score: 0.95,
+            bbox: [x1, 100.0, x1 + 140.0, 240.0],
+            landmarks: [
+                (x1 + 35.0, 145.0),
+                (x1 + 105.0, 145.0),
+                (x1 + 70.0, 175.0),
+                (x1 + 45.0, 205.0),
+                (x1 + 95.0, 205.0),
+            ],
+        };
+
+        let near = make_ir_face(10.0);
+        assert_eq!(edge_margins(&near, true), (14.0, 14.0));
+        let mut near_ctx = base_ctx(Verdict::Uncertain, &cues, &s, (0, 1), None, Some(&near));
+        near_ctx.ir = (Some(&near), 340, 340);
+        assert_eq!(candidate(&near_ctx, None), Some(CoachingReason::CenterFace));
+
+        let clear = make_ir_face(16.0);
+        let mut clear_ctx = base_ctx(Verdict::Uncertain, &cues, &s, (0, 1), None, Some(&clear));
+        clear_ctx.ir = (Some(&clear), 340, 340);
+        assert_eq!(candidate(&clear_ctx, None), None);
+    }
+
+    #[test]
+    fn rgb_edge_margin_scales_with_bbox_over_fifteen() {
+        let s = Signals {
+            rgb_face: Some(FaceBox {
+                cx: 0.5,
+                cy: 0.24,
+                score: 0.95,
+            }),
+            ..Signals::default()
+        };
+        let (_, mut cues, _) = LivenessGate::new().evaluate(&s);
+        cues.face_in_rgb = true;
+
+        // 1920x1080 RGB frame, 450x450 face -> margin = 30.0 px.
+        // Placed horizontally centered so only the top-edge margin decides.
+        let make_rgb_face = |y1: f32| Detection {
+            score: 0.95,
+            bbox: [735.0, y1, 1185.0, y1 + 450.0],
+            landmarks: [
+                (860.0, y1 + 150.0),
+                (1060.0, y1 + 150.0),
+                (960.0, y1 + 240.0),
+                (885.0, y1 + 330.0),
+                (1035.0, y1 + 330.0),
+            ],
+        };
+
+        let near = make_rgb_face(20.0);
+        assert_eq!(edge_margins(&near, false), (30.0, 30.0));
+        let mut near_ctx = base_ctx(Verdict::Uncertain, &cues, &s, (1, 0), Some(&near), None);
+        near_ctx.rgb = (Some(&near), 1920, 1080);
+        assert_eq!(candidate(&near_ctx, None), Some(CoachingReason::CenterFace));
+
+        let clear = make_rgb_face(35.0);
+        let mut clear_ctx = base_ctx(Verdict::Uncertain, &cues, &s, (1, 0), Some(&clear), None);
+        clear_ctx.rgb = (Some(&clear), 1920, 1080);
+        assert_eq!(candidate(&clear_ctx, None), None);
+    }
+
+    #[test]
+    fn edge_margin_keeps_2px_floor_for_tiny_boxes() {
+        let tiny = Detection {
+            score: 0.95,
+            bbox: [100.0, 100.0, 115.0, 115.0],
+            landmarks: [
+                (105.0, 104.0),
+                (110.0, 104.0),
+                (107.5, 107.5),
+                (105.5, 111.0),
+                (109.5, 111.0),
+            ],
+        };
+        assert_eq!(edge_margins(&tiny, true), (EDGE_MARGIN_PX, EDGE_MARGIN_PX));
+        assert_eq!(edge_margins(&tiny, false), (EDGE_MARGIN_PX, EDGE_MARGIN_PX));
+
+        // IR face without usable eye landmarks falls back to bbox / 15.0.
+        let mut unusable_ir = centered_face();
+        unusable_ir.landmarks[1] = unusable_ir.landmarks[0];
+        let (mx, my) = edge_margins(&unusable_ir, true);
+        assert!((mx - 160.0 / 15.0).abs() < 1e-4);
+        assert!((my - 160.0 / 15.0).abs() < 1e-4);
     }
 }

@@ -298,10 +298,12 @@ pub struct ParsedFrameMetadata {
 /// A record may cross any payload boundary. Unknown items are skipped by their
 /// whole size, including opaque bytes that resemble a known item. Validate the
 /// entire stream before returning evidence: malformed tails, UVC errors,
-/// conflicting frame IDs, continuation after EOF, truncated standard items, and
-/// contradictory duplicate items make the whole frame `None`. EOF itself is
-/// optional. Assembly is local to this call, never shared across V4L2 frame
-/// buffers.
+/// missing `EOH` (extended `BFH[k]` headers), still-image `STI` packets,
+/// conflicting frame IDs, conflicting intra-frame `PTS` values, continuation
+/// after EOF, truncated standard items, and contradictory duplicate items make
+/// the whole frame `None`. `SCR` may advance across microframes within a single
+/// frame and is not required to stay constant. EOF itself is optional. Assembly
+/// is local to this call, never shared across V4L2 frame buffers.
 ///
 /// Returns `Some(ParsedFrameMetadata { illumination: None, capture_stats: None })`
 /// for a well-formed frame carrying no recognized standard items.
@@ -310,13 +312,16 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
     const EOF: u8 = 1 << 1;
     const PTS: u8 = 1 << 2;
     const SCR: u8 = 1 << 3;
+    const STI: u8 = 1 << 5;
     const ERR: u8 = 1 << 6;
+    const EOH: u8 = 1 << 7;
     // Allocation is bounded by supplied bytes, never by a device-declared item
     // size. Production passes at most one mapped metadata buffer.
     let mut extra = Vec::new();
     extra.try_reserve_exact(buf.len()).ok()?;
     let mut at = 0usize;
     let mut fid = None;
+    let mut frame_pts = None;
     let mut ended = false;
     while at < buf.len() {
         let body_start = at.checked_add(UVC_META_BUF_HEADER)?;
@@ -326,7 +331,10 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
         let length = usize::from(buf[at + 10]);
         let flags = buf[at + 11];
         // A header shorter than its own two mandatory bytes is not a header.
-        if length < 2 || flags & ERR != 0 {
+        // UVC 1.50 Table 2-6 requires EOH=1 on single-byte BFH[0] headers
+        // (EOH=0 introduces extra BFH[k] bytes before PTS/SCR/TLV), and STI=1
+        // marks still-image packets rather than streaming video frames.
+        if length < 2 || flags & ERR != 0 || flags & EOH == 0 || flags & STI != 0 {
             return None;
         }
         // An empty preceding image can leave different wire frames in one
@@ -338,6 +346,13 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
         ended = flags & EOF != 0;
         let body_end = body_start.checked_add(length - 2)?;
         let body = buf.get(body_start..body_end)?;
+        if flags & PTS != 0 {
+            let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
+            if frame_pts.is_some_and(|first| first != pts) {
+                return None;
+            }
+            frame_pts = Some(pts);
+        }
         let standard =
             (if flags & PTS != 0 { 4 } else { 0 }) + (if flags & SCR != 0 { 6 } else { 0 });
         extra.extend_from_slice(body.get(standard..)?);
@@ -1948,6 +1963,66 @@ mod tests {
         block
     }
 
+    fn metadata_fragment_with_clocks(
+        extra: &[u8],
+        flags: u8,
+        pts: Option<u32>,
+        scr: Option<[u8; 6]>,
+    ) -> Vec<u8> {
+        let standard = usize::from(flags & 4 != 0) * 4 + usize::from(flags & 8 != 0) * 6;
+        let mut block = vec![0; 10]; // Linux host timestamp and SOF
+        block.push(u8::try_from(2 + standard + extra.len()).unwrap());
+        block.push(flags);
+        if flags & 4 != 0 {
+            block.extend_from_slice(&pts.unwrap_or(0).to_le_bytes());
+        }
+        if flags & 8 != 0 {
+            block.extend_from_slice(&scr.unwrap_or([0; 6]));
+        }
+        block.extend_from_slice(extra);
+        block
+    }
+
+    #[test]
+    fn metadata_rejects_missing_eoh_bit() {
+        let frame = metadata_fragment(&illumination_item(true), 0x0c);
+        assert_eq!(parse_frame_metadata(&frame), None);
+    }
+
+    #[test]
+    fn metadata_rejects_still_image_sti_bit() {
+        let frame = real_buffer(true, LIT_FLAGS | (1 << 5));
+        assert_eq!(parse_frame_metadata(&frame), None);
+    }
+
+    #[test]
+    fn metadata_rejects_conflicting_intra_frame_pts() {
+        let item = illumination_item(true);
+        let mut frame = metadata_fragment_with_clocks(&item[..8], 0x84, Some(100), None);
+        frame.extend(metadata_fragment_with_clocks(
+            &item[8..],
+            0x84 | 0x02,
+            Some(200),
+            None,
+        ));
+        assert_eq!(parse_frame_metadata(&frame), None);
+    }
+
+    #[test]
+    fn metadata_accepts_identical_pts_with_advancing_scr() {
+        let item = illumination_item(true);
+        let mut frame =
+            metadata_fragment_with_clocks(&item[..8], 0x8c, Some(100), Some([1, 0, 0, 0, 0, 0]));
+        frame.extend(metadata_fragment_with_clocks(
+            &item[8..],
+            0x8c | 0x02,
+            Some(100),
+            Some([2, 0, 0, 0, 1, 0]),
+        ));
+        let parsed = parse_frame_metadata(&frame).expect("identical PTS with advancing SCR");
+        assert_eq!(parsed.illumination, Some(Illumination::Lit));
+    }
+
     #[test]
     fn metadata_rejects_kernel_reachable_cross_fid_record_assembly() {
         // Linux can retain both headers when the FID=0 frame has no image
@@ -2276,7 +2351,7 @@ mod tests {
         first.extend_from_slice(&0u16.to_le_bytes());
         first.push(12);
         first.push(LIT_FLAGS); // Both payloads belong to the same wire frame.
-        first.extend_from_slice(&0u32.to_le_bytes());
+        first.extend_from_slice(&2_115_448u32.to_le_bytes()); // Same PTS as real_buffer.
         first.extend_from_slice(&[0u8; 6]);
         let mut both = first;
         both.extend_from_slice(&real_buffer(true, LIT_FLAGS));

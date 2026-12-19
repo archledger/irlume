@@ -5,7 +5,36 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Support binary `0..=1` `V4L2_CID_BACKLIGHT_COMPENSATION` webcams by selecting
+  `min(2, maximum)` when step-aligned instead of skipping cameras whose
+  advertised maximum is `1`, preserving `#426` readback confirmation and
+  non-clobbering restore semantics.
+
+- Harden UVC 1.50 payload metadata parsing (`ir_metadata::parse_frame_metadata`)
+  by failing closed on missing `EOH` (`0x80`), still-image `STI` (`0x20`)
+  packets, and conflicting intra-frame `PTS` timestamps while allowing `SCR` to
+  advance across microframes.
+
+- Recover stale RGB and IR camera controls left behind by prior video-call or
+  streaming tools using readback-confirmed, quiescence-gated RAII guards
+  (`V4L2_CID_EXPOSURE_AUTO` manual exposure rescue verified via
+  `VIDIOC_QUERYMENU` and dropped after `V4L2_CID_EXPOSURE_AUTO_PRIORITY`,
+  `V4L2_CID_POWER_LINE_FREQUENCY` `Disabled -> Auto` anti-flicker rescue when
+  advertised by `VIDIOC_QUERYMENU` without overriding 50 Hz or 60 Hz,
+  `V4L2_CID_FOCUS_AUTO`, `V4L2_CID_AUTO_WHITE_BALANCE`, and IR-side
+  `V4L2_CID_ZOOM_ABSOLUTE` wide-angle reset with privacy-refusal teardown),
+  with rollback env switches `IRLUME_RGB_AUTO_EXPOSURE=0`,
+  `IRLUME_RGB_ANTIFLICKER=0`, `IRLUME_RGB_AUTO_FOCUS=0`,
+  `IRLUME_RGB_AUTO_WB=0`, and `IRLUME_IR_ZOOM_RESET=0`.
+
 ### Changed
+
+- Upgrade live framing guidance edge-cut margins (`irlume-auth::guidance`) from
+  a fixed `2.0 px` margin to resolution-independent `IOD / 5.0` for usable IR
+  faces and `bbox / 15.0` for RGB and fallback detections while preserving the
+  `2.0 px` minimum floor and existing anti-oracle invariants.
 
 - Open paired RGB and IR endpoints concurrently under the held
   `CameraOperationSession` lease (`open_pair`) during authentication,

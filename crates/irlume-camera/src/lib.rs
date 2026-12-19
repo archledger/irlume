@@ -819,42 +819,78 @@ pub const V4L2_CID_BACKLIGHT_COMPENSATION: u32 = 0x0098_091c;
 /// Logitech BRIO), doubling RGB burst and rate-window wall time.
 pub const V4L2_CID_EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
 /// `V4L2_CID_ZOOM_ABSOLUTE`: digital/optical zoom on UVC camera terminals.
-/// Reset to the control's advertised minimum (wide-angle / 1x) during RGB
-/// sessions so a prior video-call app's zoom does not crop the face out of
+/// Reset to the control's advertised minimum (wide-angle / 1x) during RGB and
+/// IR sessions so a prior video-call app's zoom does not crop the face out of
 /// frame, then restored on drop.
 pub const V4L2_CID_ZOOM_ABSOLUTE: u32 = 0x009a_090d;
+/// `V4L2_CID_EXPOSURE_AUTO`: UVC Camera Terminal auto-exposure mode menu.
+/// When a prior app leaves RGB in manual exposure (`1`), temporarily switch to
+/// aperture priority (`3`, or auto `0` if `3` is absent in `VIDIOC_QUERYMENU`)
+/// and restore on drop.
+pub const V4L2_CID_EXPOSURE_AUTO: u32 = 0x009a_0901;
+/// `V4L2_CID_POWER_LINE_FREQUENCY`: UVC Processing Unit anti-flicker menu.
+/// When left disabled (`0`), temporarily switch to auto (`3`) iff advertised
+/// by `VIDIOC_QUERYMENU`, then restore on drop; never overrides 50 Hz or 60 Hz.
+pub const V4L2_CID_POWER_LINE_FREQUENCY: u32 = 0x0098_0918;
+/// `V4L2_CID_FOCUS_AUTO`: UVC Camera Terminal continuous autofocus boolean.
+/// When left disabled (`false`), temporarily enable and restore on drop.
+pub const V4L2_CID_FOCUS_AUTO: u32 = 0x009a_090c;
+/// `V4L2_CID_AUTO_WHITE_BALANCE`: UVC Processing Unit auto white balance
+/// boolean. When left disabled (`false`), temporarily enable and restore on
+/// drop.
+pub const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098_090c;
 
-/// The backlight-compensation value RGB sessions apply. 2 is the strongest
-/// setting on both cameras measured (NexiGo N930W face mean 49→124; ASUS
-/// FHD center mean 138.5→150.6, the 2026-08-12 session measurements).
+const V4L2_EXPOSURE_AUTO_VAL: i64 = 0;
+const V4L2_EXPOSURE_MANUAL_VAL: i64 = 1;
+const V4L2_EXPOSURE_APERTURE_PRIORITY_VAL: i64 = 3;
+const V4L2_POWER_LINE_FREQUENCY_DISABLED: i64 = 0;
+const V4L2_POWER_LINE_FREQUENCY_AUTO: i64 = 3;
+
+/// The preferred backlight-compensation level RGB sessions apply when
+/// advertised. Binary (`0..=1`) cameras target `1`; multi-level cameras
+/// (`0..=2` or higher) target `2` (NexiGo N930W face mean 49->124; ASUS FHD
+/// center mean 138.5->150.6, the 2026-08-12 session measurements).
 const BLC_WANTED: i64 = 2;
 
 /// Whether the backlight-compensation write should happen, and what it would
 /// displace. `None` skips the write: an unreadable control is not a license
 /// (the camera may not have one, EINVAL, or the observation failed, and
 /// writing blind would remember a displaced value nobody measured), and a
-/// control already at [`BLC_WANTED`] is another writer's state, which
-/// mirrors the emitter guard's active-but-not-armed rule. Pure, so the
-/// fail-safe directions are testable without a camera (#426).
-fn blc_write_decision(read: std::io::Result<v4l::control::Control>) -> Option<i64> {
+/// control already at `target` is another writer's state, which mirrors the
+/// emitter guard's active-but-not-armed rule. Pure, so the fail-safe
+/// directions are testable without a camera (#426).
+fn blc_write_decision(target: i64, read: std::io::Result<v4l::control::Control>) -> Option<i64> {
     match read.ok()?.value {
-        v4l::control::Value::Integer(now) if now != BLC_WANTED => Some(now),
+        v4l::control::Value::Integer(now) if now != target => Some(now),
         _ => None,
     }
 }
 
-fn blc_capability_accepts_tuning(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
+/// Target backlight-compensation value for `V4L2_CID_BACKLIGHT_COMPENSATION`
+/// when the control is a writable, active integer whose range supports at
+/// least `1` (picking `min(BLC_WANTED, maximum)` so binary `0..=1` UVC 1.50
+/// cameras are not skipped).
+fn blc_capability_target(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> Option<i64> {
     use v4l::v4l_sys as raw;
 
-    query.id == V4L2_CID_BACKLIGHT_COMPENSATION
+    let writable = query.id == V4L2_CID_BACKLIGHT_COMPENSATION
         && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER
         && query.flags
             & (raw::V4L2_CTRL_FLAG_DISABLED
                 | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
                 | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
             == 0
-        && (query.minimum..=query.maximum).contains(&BLC_WANTED)
-        && BLC_WANTED.abs_diff(query.minimum).checked_rem(query.step) == Some(0)
+        && query.maximum >= 1
+        && query.step >= 1;
+    if !writable {
+        return None;
+    }
+    let target = BLC_WANTED.min(query.maximum);
+    ((query.minimum..=query.maximum).contains(&target)
+        && target.abs_diff(query.minimum).checked_rem(query.step) == Some(0))
+    .then_some(target)
 }
 
 fn query_v4l2_ext_ctrl(
@@ -877,6 +913,24 @@ fn query_v4l2_ext_ctrl(
     Ok(query)
 }
 
+fn query_v4l2_menu_supported(dev: &v4l::Device, id: u32, index: u32) -> bool {
+    // SAFETY: `v4l2_querymenu` is a C POD struct whose reserved fields must be
+    // zeroed per the Linux V4L2 ioctl contract.
+    let mut menu: v4l::v4l_sys::v4l2_querymenu = unsafe { std::mem::zeroed() };
+    menu.id = id;
+    menu.index = index;
+    // SAFETY: `dev` owns this fd through the call, and `menu` points to an
+    // initialized `v4l2_querymenu` for read-only `VIDIOC_QUERYMENU`.
+    unsafe {
+        v4l::v4l2::ioctl(
+            dev.handle().fd(),
+            v4l::v4l2::vidioc::VIDIOC_QUERYMENU,
+            std::ptr::from_mut(&mut menu).cast(),
+        )
+        .is_ok()
+    }
+}
+
 fn query_backlight_capability(
     dev: &v4l::Device,
 ) -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl> {
@@ -893,11 +947,12 @@ fn query_backlight_capability(
 /// eventual restore must already hold immediately after the write, or the
 /// write missed and is undone on the spot.
 fn blc_restore_decision(
+    target: i64,
     displaced: i64,
     read: std::io::Result<v4l::control::Control>,
 ) -> Option<i64> {
     match read.ok()?.value {
-        v4l::control::Value::Integer(now) if now == BLC_WANTED => Some(displaced),
+        v4l::control::Value::Integer(now) if now == target => Some(displaced),
         _ => None,
     }
 }
@@ -910,6 +965,7 @@ fn blc_restore_decision(
 /// change exists to close (Codex round on this PR).
 struct BlcRestore<'a> {
     cam: &'a RgbCamera,
+    target: i64,
     displaced: i64,
     producer: Option<capture_shutdown::Producer>,
 }
@@ -929,7 +985,7 @@ impl Drop for BlcRestore<'_> {
         // tuned picture, which is the pre-#426 behaviour on every session,
         // and must not disturb an authentication's teardown.
         let read = self.cam.dev.control(V4L2_CID_BACKLIGHT_COMPENSATION);
-        if let Some(put_back) = blc_restore_decision(self.displaced, read) {
+        if let Some(put_back) = blc_restore_decision(self.target, self.displaced, read) {
             if self
                 .cam
                 .lease
@@ -948,8 +1004,9 @@ impl Drop for BlcRestore<'_> {
             });
             if restored.is_err() {
                 irlume_common::dlog!(
-                    "{}: backlight compensation left at {BLC_WANTED}; restoring {put_back} failed",
-                    self.cam.device
+                    "{}: backlight compensation left at {}; restoring {put_back} failed",
+                    self.cam.device,
+                    self.target
                 );
             }
         }
@@ -958,14 +1015,15 @@ impl Drop for BlcRestore<'_> {
 
 /// Apply the backlight-compensation tuning and arm its restore, or leave the
 /// camera untouched. The guard is armed only when the read-back CONFIRMS the
-/// device holds exactly [`BLC_WANTED`]: V4L2 permits a driver to clamp a set
-/// request to the nearest valid value instead of refusing it, and the pinned
-/// v4l crate discards the ioctl's returned effective value, so "set_control
-/// returned Ok" is not "the device holds 2" (Codex round on this PR; a
-/// camera clamping to a smaller maximum would otherwise arm a restore whose
-/// condition could never hold and keep the clamped value forever). A write
-/// whose result cannot be confirmed is undone on the spot, best-effort: the
-/// one thing known then is that irlume just changed the control.
+/// device holds the exact advertised target: V4L2 permits a driver to clamp a
+/// set request to the nearest valid value instead of refusing it, and the
+/// pinned v4l crate discards the ioctl's returned effective value, so
+/// "set_control returned Ok" is not "the device holds target" (Codex round on
+/// this PR; a camera clamping to a smaller maximum would otherwise arm a
+/// restore whose condition could never hold and keep the clamped value
+/// forever). A write whose result cannot be confirmed is undone on the spot,
+/// best-effort: the one thing known then is that irlume just changed the
+/// control.
 fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
     apply_blc_with(
         &cam.lease,
@@ -980,8 +1038,9 @@ fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
             })
         },
     )
-    .map(|displaced| BlcRestore {
+    .map(|(target, displaced)| BlcRestore {
         cam,
+        target,
         displaced,
         producer: None,
     })
@@ -996,20 +1055,18 @@ fn apply_blc_with(
     mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
     mut write: impl FnMut(i64) -> std::io::Result<()>,
-) -> Option<i64> {
-    let displaced = blc_write_decision(read())?;
+) -> Option<(i64, i64)> {
     lease.require_endpoint(endpoint).ok()?;
     // A UVC setter can clamp an out-of-range request rather than reject it.
     // Optional tuning must not substitute a different value (or guess when
     // the exact control's advertised capability cannot be read).
-    if !blc_capability_accepts_tuning(&query().ok()?) {
-        return None;
-    }
+    let target = blc_capability_target(&query().ok()?)?;
+    let displaced = blc_write_decision(target, read())?;
     lease.require_endpoint(endpoint).ok()?;
-    write(BLC_WANTED).ok()?;
+    write(target).ok()?;
     let confirm = read();
-    if blc_restore_decision(displaced, confirm).is_some() {
-        Some(displaced)
+    if blc_restore_decision(target, displaced, confirm).is_some() {
+        Some((target, displaced))
     } else {
         // No image producer has started. Undo only this owned write on the
         // original surviving fd; peer loss still forbids all new capture.
@@ -1360,6 +1417,564 @@ fn apply_zoom_reset_with(
     } else {
         None
     }
+}
+
+/// Rollback valve: `IRLUME_RGB_AUTO_EXPOSURE=0` leaves `V4L2_CID_EXPOSURE_AUTO`
+/// untouched during RGB sessions.
+fn rgb_auto_exposure_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_AUTO_EXPOSURE"), Ok(v) if v.trim() == "0")
+}
+
+/// Rollback valve: `IRLUME_RGB_ANTIFLICKER=0` leaves
+/// `V4L2_CID_POWER_LINE_FREQUENCY` untouched during RGB sessions.
+fn rgb_antiflicker_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_ANTIFLICKER"), Ok(v) if v.trim() == "0")
+}
+
+/// Rollback valve: `IRLUME_RGB_AUTO_FOCUS=0` leaves `V4L2_CID_FOCUS_AUTO`
+/// untouched during RGB sessions.
+fn rgb_auto_focus_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_AUTO_FOCUS"), Ok(v) if v.trim() == "0")
+}
+
+/// Rollback valve: `IRLUME_RGB_AUTO_WB=0` leaves `V4L2_CID_AUTO_WHITE_BALANCE`
+/// untouched during RGB sessions.
+fn rgb_auto_wb_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_AUTO_WB"), Ok(v) if v.trim() == "0")
+}
+
+/// Rollback valve: `IRLUME_IR_ZOOM_RESET=0` leaves `V4L2_CID_ZOOM_ABSOLUTE`
+/// untouched during IR sessions.
+fn ir_zoom_reset_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_IR_ZOOM_RESET"), Ok(v) if v.trim() == "0")
+}
+
+fn exposure_auto_mode_capability_target(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    mut menu_supported: impl FnMut(u32) -> bool,
+) -> Option<i64> {
+    use v4l::v4l_sys as raw;
+
+    let writable = query.id == V4L2_CID_EXPOSURE_AUTO
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0;
+    if !writable {
+        return None;
+    }
+    [V4L2_EXPOSURE_APERTURE_PRIORITY_VAL, V4L2_EXPOSURE_AUTO_VAL]
+        .into_iter()
+        .find(|&candidate| {
+            (query.minimum..=query.maximum).contains(&candidate)
+                && u32::try_from(candidate).is_ok_and(&mut menu_supported)
+        })
+}
+
+fn power_line_frequency_capability_target(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    mut menu_supported: impl FnMut(u32) -> bool,
+) -> Option<i64> {
+    use v4l::v4l_sys as raw;
+
+    let writable = query.id == V4L2_CID_POWER_LINE_FREQUENCY
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0;
+    let supported = writable
+        && (query.minimum..=query.maximum).contains(&V4L2_POWER_LINE_FREQUENCY_AUTO)
+        && u32::try_from(V4L2_POWER_LINE_FREQUENCY_AUTO).is_ok_and(&mut menu_supported);
+    supported.then_some(V4L2_POWER_LINE_FREQUENCY_AUTO)
+}
+
+fn apply_menu_control_with(
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    expected_displaced: i64,
+    mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    target: impl FnOnce() -> Option<i64>,
+    mut write: impl FnMut(i64) -> std::io::Result<i64>,
+) -> Option<(i64, i64)> {
+    lease.require_endpoint(endpoint).ok()?;
+    let displaced = match read().ok()?.value {
+        v4l::control::Value::Integer(now) if now == expected_displaced => now,
+        _ => return None,
+    };
+    let target = target()?;
+    lease.require_endpoint(endpoint).ok()?;
+    let applied = write(target).ok()?;
+    let confirm = read();
+    let confirmed_val = match confirm.as_ref().ok().map(|c| &c.value) {
+        Some(v4l::control::Value::Integer(now)) => Some(*now),
+        _ => None,
+    };
+    if confirmed_val == Some(target) {
+        Some((target, displaced))
+    } else if applied != target && confirmed_val == Some(applied) {
+        lease.require_restore_fd(endpoint, fd).ok()?;
+        let _ = write(displaced);
+        None
+    } else {
+        None
+    }
+}
+
+struct ControlRestoreTarget<'a> {
+    lease: &'a lease::CameraLease,
+    endpoint: &'a str,
+    fd: std::os::fd::RawFd,
+    label: &'static str,
+}
+
+fn restore_menu_control_with(
+    producer: Option<&capture_shutdown::Producer>,
+    target_ctx: ControlRestoreTarget<'_>,
+    (target, displaced): (i64, i64),
+    read: impl FnOnce() -> std::io::Result<v4l::control::Control>,
+    write: impl FnOnce(i64) -> std::io::Result<()>,
+) -> bool {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        label,
+    } = target_ctx;
+    if producer.is_some_and(|p| !p.is_quiescent()) {
+        irlume_common::jout_err!(
+            "irlume: {}: withholding {} restore to {}: capture producer is not quiescent",
+            camera_text(endpoint),
+            label,
+            displaced
+        );
+        return false;
+    }
+    let still_ours = matches!(
+        read().ok().map(|c| c.value),
+        Some(v4l::control::Value::Integer(now)) if now == target
+    );
+    if !still_ours {
+        return false;
+    }
+    if lease.require_restore_fd(endpoint, fd).is_err() {
+        irlume_common::dlog!(
+            "{}: skipped {label} restore after lease invalidation",
+            endpoint
+        );
+        return false;
+    }
+    if write(displaced).is_err() {
+        irlume_common::dlog!(
+            "{}: {label} left at {target}; restoring {displaced} failed",
+            endpoint
+        );
+        return false;
+    }
+    true
+}
+
+fn apply_exposure_auto_mode_with(
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    menu_supported: impl FnMut(u32) -> bool,
+    write: impl FnMut(i64) -> std::io::Result<i64>,
+) -> Option<(i64, i64)> {
+    apply_menu_control_with(
+        lease,
+        endpoint,
+        fd,
+        V4L2_EXPOSURE_MANUAL_VAL,
+        read,
+        || exposure_auto_mode_capability_target(&query().ok()?, menu_supported),
+        write,
+    )
+}
+
+fn apply_power_line_frequency_with(
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    menu_supported: impl FnMut(u32) -> bool,
+    write: impl FnMut(i64) -> std::io::Result<i64>,
+) -> Option<(i64, i64)> {
+    apply_menu_control_with(
+        lease,
+        endpoint,
+        fd,
+        V4L2_POWER_LINE_FREQUENCY_DISABLED,
+        read,
+        || power_line_frequency_capability_target(&query().ok()?, menu_supported),
+        write,
+    )
+}
+
+/// Owns the one restore of a `V4L2_CID_EXPOSURE_AUTO` manual-exposure rescue.
+/// Constructed before `ExposurePriorityRestore` (so early unwind drops
+/// `AE_PRIORITY` first) and stored after `_exposure_priority_restore` in
+/// `RgbSession` (so session drop restores `AE_PRIORITY` before returning to
+/// `MANUAL`).
+struct ExposureAutoModeRestore<'a> {
+    cam: &'a RgbCamera,
+    target: i64,
+    displaced: i64,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl Drop for ExposureAutoModeRestore<'_> {
+    fn drop(&mut self) {
+        let _ = restore_menu_control_with(
+            self.producer.as_ref(),
+            ControlRestoreTarget {
+                lease: &self.cam.lease,
+                endpoint: &self.cam.device,
+                fd: self.cam.dev.handle().fd(),
+                label: "exposure-auto",
+            },
+            (self.target, self.displaced),
+            || self.cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
+            |put_back| {
+                self.cam.dev.set_control(v4l::control::Control {
+                    id: V4L2_CID_EXPOSURE_AUTO,
+                    value: v4l::control::Value::Integer(put_back),
+                })
+            },
+        );
+    }
+}
+
+fn apply_exposure_auto_mode(cam: &RgbCamera) -> Option<ExposureAutoModeRestore<'_>> {
+    if !rgb_auto_exposure_enabled() {
+        return None;
+    }
+    apply_exposure_auto_mode_with(
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO),
+        |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_EXPOSURE_AUTO, index),
+        |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_EXPOSURE_AUTO, value),
+    )
+    .map(|(target, displaced)| ExposureAutoModeRestore {
+        cam,
+        target,
+        displaced,
+        producer: None,
+    })
+}
+
+/// Owns the one restore of a `V4L2_CID_POWER_LINE_FREQUENCY` `Disabled -> Auto`
+/// rescue.
+struct PowerLineFrequencyRestore<'a> {
+    cam: &'a RgbCamera,
+    target: i64,
+    displaced: i64,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl Drop for PowerLineFrequencyRestore<'_> {
+    fn drop(&mut self) {
+        let _ = restore_menu_control_with(
+            self.producer.as_ref(),
+            ControlRestoreTarget {
+                lease: &self.cam.lease,
+                endpoint: &self.cam.device,
+                fd: self.cam.dev.handle().fd(),
+                label: "power-line-frequency",
+            },
+            (self.target, self.displaced),
+            || self.cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
+            |put_back| {
+                self.cam.dev.set_control(v4l::control::Control {
+                    id: V4L2_CID_POWER_LINE_FREQUENCY,
+                    value: v4l::control::Value::Integer(put_back),
+                })
+            },
+        );
+    }
+}
+
+fn apply_power_line_frequency(cam: &RgbCamera) -> Option<PowerLineFrequencyRestore<'_>> {
+    if !rgb_antiflicker_enabled() {
+        return None;
+    }
+    apply_power_line_frequency_with(
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY),
+        |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY, index),
+        |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY, value),
+    )
+    .map(|(target, displaced)| PowerLineFrequencyRestore {
+        cam,
+        target,
+        displaced,
+        producer: None,
+    })
+}
+
+fn bool_enable_capability_accepts(id: u32, query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
+    use v4l::v4l_sys as raw;
+
+    query.id == id
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0
+        && query.minimum <= 0
+        && query.maximum >= 1
+}
+
+fn bool_enable_write_decision(read: std::io::Result<v4l::control::Control>) -> Option<bool> {
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(false) => Some(false),
+        _ => None,
+    }
+}
+
+fn bool_enable_restore_decision(
+    displaced: bool,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<bool> {
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(true) => Some(displaced),
+        _ => None,
+    }
+}
+
+fn apply_bool_enable_with(
+    id: u32,
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    mut write: impl FnMut(bool) -> std::io::Result<()>,
+) -> Option<bool> {
+    lease.require_endpoint(endpoint).ok()?;
+    if !bool_enable_capability_accepts(id, &query().ok()?) {
+        return None;
+    }
+    let displaced = bool_enable_write_decision(read())?;
+    lease.require_endpoint(endpoint).ok()?;
+    write(true).ok()?;
+    let confirm = read();
+    if bool_enable_restore_decision(displaced, confirm).is_some() {
+        Some(displaced)
+    } else {
+        lease.require_restore_fd(endpoint, fd).ok()?;
+        let _ = write(displaced);
+        None
+    }
+}
+
+fn restore_bool_control_with(
+    producer: Option<&capture_shutdown::Producer>,
+    target_ctx: ControlRestoreTarget<'_>,
+    displaced: bool,
+    read: impl FnOnce() -> std::io::Result<v4l::control::Control>,
+    write: impl FnOnce(bool) -> std::io::Result<()>,
+) -> bool {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        label,
+    } = target_ctx;
+    if producer.is_some_and(|p| !p.is_quiescent()) {
+        irlume_common::jout_err!(
+            "irlume: {}: withholding {} restore to {}: capture producer is not quiescent",
+            camera_text(endpoint),
+            label,
+            displaced
+        );
+        return false;
+    }
+    if let Some(put_back) = bool_enable_restore_decision(displaced, read()) {
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: skipped {label} restore after lease invalidation",
+                endpoint
+            );
+            return false;
+        }
+        if write(put_back).is_err() {
+            irlume_common::dlog!(
+                "{}: {label} left at true; restoring {put_back} failed",
+                endpoint
+            );
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Owns the one restore of a boolean auto control (`V4L2_CID_FOCUS_AUTO` or
+/// `V4L2_CID_AUTO_WHITE_BALANCE`) temporarily enabled from `false` to `true`.
+struct BoolControlRestore<'a> {
+    cam: &'a RgbCamera,
+    id: u32,
+    label: &'static str,
+    displaced: bool,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl Drop for BoolControlRestore<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = restore_bool_control_with(
+            self.producer.as_ref(),
+            ControlRestoreTarget {
+                lease: &self.cam.lease,
+                endpoint: &self.cam.device,
+                fd: self.cam.dev.handle().fd(),
+                label: self.label,
+            },
+            self.displaced,
+            || self.cam.dev.control(id),
+            |put_back| {
+                self.cam.dev.set_control(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(put_back),
+                })
+            },
+        );
+    }
+}
+
+fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
+    if !rgb_auto_focus_enabled() {
+        return None;
+    }
+    apply_bool_enable_with(
+        V4L2_CID_FOCUS_AUTO,
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_FOCUS_AUTO),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_FOCUS_AUTO),
+        |value| {
+            cam.dev.set_control(v4l::control::Control {
+                id: V4L2_CID_FOCUS_AUTO,
+                value: v4l::control::Value::Boolean(value),
+            })
+        },
+    )
+    .map(|displaced| BoolControlRestore {
+        cam,
+        id: V4L2_CID_FOCUS_AUTO,
+        label: "focus-auto",
+        displaced,
+        producer: None,
+    })
+}
+
+fn apply_white_balance_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
+    if !rgb_auto_wb_enabled() {
+        return None;
+    }
+    apply_bool_enable_with(
+        V4L2_CID_AUTO_WHITE_BALANCE,
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_AUTO_WHITE_BALANCE),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_AUTO_WHITE_BALANCE),
+        |value| {
+            cam.dev.set_control(v4l::control::Control {
+                id: V4L2_CID_AUTO_WHITE_BALANCE,
+                value: v4l::control::Value::Boolean(value),
+            })
+        },
+    )
+    .map(|displaced| BoolControlRestore {
+        cam,
+        id: V4L2_CID_AUTO_WHITE_BALANCE,
+        label: "auto-white-balance",
+        displaced,
+        producer: None,
+    })
+}
+
+/// Owns the one restore of an IR `V4L2_CID_ZOOM_ABSOLUTE` wide-angle reset,
+/// sharing [`restore_zoom_with`] quiescence and non-clobbering semantics with
+/// [`ZoomRestore`].
+struct IrZoomRestore<'a> {
+    cam: &'a IrCamera,
+    target: i64,
+    displaced: i64,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl Drop for IrZoomRestore<'_> {
+    fn drop(&mut self) {
+        let _ = restore_zoom_with(
+            self.producer.as_ref(),
+            &self.cam.lease,
+            &self.cam.device,
+            self.cam.dev.handle().fd(),
+            (self.target, self.displaced),
+            || self.cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+            |put_back| {
+                self.cam.dev.set_control(v4l::control::Control {
+                    id: V4L2_CID_ZOOM_ABSOLUTE,
+                    value: v4l::control::Value::Integer(put_back),
+                })
+            },
+        );
+    }
+}
+
+fn apply_ir_zoom_reset(cam: &IrCamera) -> Option<IrZoomRestore<'_>> {
+    if !ir_zoom_reset_enabled() || privacy_permits_ir_capture(privacy_state(&cam.dev)).is_err() {
+        return None;
+    }
+    let mut forward_written = false;
+    apply_zoom_reset_with(
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_ZOOM_ABSOLUTE),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE),
+        |value| {
+            // Re-check privacy immediately before the forward IR zoom write
+            // (closing the TOCTOU window without blocking clamp rollback).
+            if !forward_written {
+                if privacy_permits_ir_capture(privacy_state(&cam.dev)).is_err() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
+                forward_written = true;
+            }
+            set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_ZOOM_ABSOLUTE, value)
+        },
+    )
+    .map(|(target, displaced)| IrZoomRestore {
+        cam,
+        target,
+        displaced,
+        producer: None,
+    })
 }
 
 /// mmap ring size for every V4L2 capture stream. Four buffers is the classic
@@ -7979,8 +8594,15 @@ impl RgbCamera {
         // it. Guard rather than session-drop bookkeeping, because a stream
         // open that fails below must restore too, and the first version did
         // not (the Codex round's finding 1 on this PR).
+        // Apply AE mode rescue BEFORE AE priority: UVC 1.50 §4.2.2.1.3 requires
+        // auto/aperture-priority mode before AE priority can take effect, and
+        // reverse local drop order ensures early unwind drops AE priority first.
+        let mut exposure_auto_restore = apply_exposure_auto_mode(self);
         let mut blc_restore = apply_blc(self);
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
+        let mut power_line_restore = apply_power_line_frequency(self);
+        let mut focus_auto_restore = apply_focus_auto(self);
+        let mut wb_auto_restore = apply_white_balance_auto(self);
         let mut zoom_restore = apply_zoom_reset(self);
         let stream = SafeStream::open(
             V4l2CameraState::with_interval(
@@ -7992,10 +8614,22 @@ impl RgbCamera {
             &self.dev,
             &self.negotiated,
         )?;
+        if let Some(restore) = exposure_auto_restore.as_mut() {
+            restore.producer = Some(stream.producer());
+        }
         if let Some(restore) = blc_restore.as_mut() {
             restore.producer = Some(stream.producer());
         }
         if let Some(restore) = exposure_priority_restore.as_mut() {
+            restore.producer = Some(stream.producer());
+        }
+        if let Some(restore) = power_line_restore.as_mut() {
+            restore.producer = Some(stream.producer());
+        }
+        if let Some(restore) = focus_auto_restore.as_mut() {
+            restore.producer = Some(stream.producer());
+        }
+        if let Some(restore) = wb_auto_restore.as_mut() {
             restore.producer = Some(stream.producer());
         }
         if let Some(restore) = zoom_restore.as_mut() {
@@ -8029,6 +8663,10 @@ impl RgbCamera {
             progress: control.progress.clone(),
             _blc_restore: blc_restore,
             _exposure_priority_restore: exposure_priority_restore,
+            _exposure_auto_restore: exposure_auto_restore,
+            _power_line_restore: power_line_restore,
+            _focus_auto_restore: focus_auto_restore,
+            _wb_auto_restore: wb_auto_restore,
             _zoom_restore: zoom_restore,
             _session_slot: session_slot,
         })
@@ -8346,8 +8984,18 @@ pub struct RgbSession<'a> {
     /// put back.
     _blc_restore: Option<BlcRestore<'a>>,
     /// The one restore of this session's `V4L2_CID_EXPOSURE_AUTO_PRIORITY`
-    /// write, declared after `stream` so STREAMOFF finishes before restore.
+    /// write, declared after `stream` (so STREAMOFF finishes first) and before
+    /// `_exposure_auto_restore` (so AE priority restores while AE mode is still
+    /// in auto/aperture-priority).
     _exposure_priority_restore: Option<ExposurePriorityRestore<'a>>,
+    /// The one restore of this session's `V4L2_CID_EXPOSURE_AUTO` manual rescue.
+    _exposure_auto_restore: Option<ExposureAutoModeRestore<'a>>,
+    /// The one restore of this session's `V4L2_CID_POWER_LINE_FREQUENCY` rescue.
+    _power_line_restore: Option<PowerLineFrequencyRestore<'a>>,
+    /// The one restore of this session's `V4L2_CID_FOCUS_AUTO` rescue.
+    _focus_auto_restore: Option<BoolControlRestore<'a>>,
+    /// The one restore of this session's `V4L2_CID_AUTO_WHITE_BALANCE` rescue.
+    _wb_auto_restore: Option<BoolControlRestore<'a>>,
     /// The one restore of this session's `V4L2_CID_ZOOM_ABSOLUTE` reset,
     /// declared after `stream` so STREAMOFF finishes before restore.
     _zoom_restore: Option<ZoomRestore<'a>>,
@@ -8445,6 +9093,18 @@ impl<'a> RgbSession<'a> {
             restore.producer = Some(self.stream.producer());
         }
         if let Some(restore) = self._exposure_priority_restore.as_mut() {
+            restore.producer = Some(self.stream.producer());
+        }
+        if let Some(restore) = self._exposure_auto_restore.as_mut() {
+            restore.producer = Some(self.stream.producer());
+        }
+        if let Some(restore) = self._power_line_restore.as_mut() {
+            restore.producer = Some(self.stream.producer());
+        }
+        if let Some(restore) = self._focus_auto_restore.as_mut() {
+            restore.producer = Some(self.stream.producer());
+        }
+        if let Some(restore) = self._wb_auto_restore.as_mut() {
             restore.producer = Some(self.stream.producer());
         }
         if let Some(restore) = self._zoom_restore.as_mut() {
@@ -10295,6 +10955,9 @@ impl IrCamera {
                 .map_err(|error| Error::Hardware(error.to_string()))?;
         }
         let session_slot = SessionSlot::acquire(&self.session_active, &self.device)?;
+        // Armed before `SafeStream::open` so early startup errors still restore
+        // IR zoom after the stream stops (matching `mode` below).
+        let mut zoom_restore = apply_ir_zoom_reset(self);
         // DECLARED before the stream so it drops AFTER it. Locals drop in
         // reverse declaration order, and `warm_up_stream` below can fail: with
         // the guard declared second, that `?` dropped it first and sent the
@@ -10339,6 +11002,9 @@ impl IrCamera {
         }
         let alloc_ms = arm_alloc_started.elapsed().as_millis();
         let producer = stream.producer();
+        if let Some(restore) = zoom_restore.as_mut() {
+            restore.producer = Some(producer.clone());
+        }
         // The metadata queue has to be streaming before the image queue starts,
         // or uvcvideo produces no metadata at all (measured: zero bytes over
         // 25s when video went first). `SafeStream::open` only allocates
@@ -10417,6 +11083,7 @@ impl IrCamera {
                 .map(|evidence| yuyv_exposure::YuyvContentLatch::new(*evidence.raw())),
             lit: mode.lit(),
             _metadata_opt_in: metadata_opt_in,
+            _zoom_restore: zoom_restore,
             _mode: mode,
             meta,
             _session_slot: session_slot,
@@ -10500,6 +11167,9 @@ pub struct IrSession<'a> {
     /// Best-effort opt-in guard for `MSXU_CONTROL_METADATA` (`0x09`), restored
     /// after acknowledged producer shutdown and isolated from `_mode` (`0x06`).
     _metadata_opt_in: Option<ir_emitter::MetadataOptInGuard>,
+    /// The one restore of this session's IR `V4L2_CID_ZOOM_ABSOLUTE` reset,
+    /// declared after `stream` so STREAMOFF finishes before restore.
+    _zoom_restore: Option<IrZoomRestore<'a>>,
     /// Restores the face-auth control after acknowledged producer shutdown.
     /// The session's explicit Drop stops image production while holding its
     /// allocation, closes metadata, then releases the image ring. This field
@@ -10597,6 +11267,7 @@ impl IrSession<'_> {
             },
         );
         self._metadata_opt_in = None;
+        self._zoom_restore = None;
         self._mode = ir_emitter::StreamMode::inert();
         self.lit = false;
         finish_privacy_teardown(refusal, restore)
@@ -11274,10 +11945,13 @@ impl IrSession<'_> {
                 &self.cam.device,
                 Some(self.cam.lease.clone()),
             )
-            .map(|guard| guard.with_producer(producer))
+            .map(|guard| guard.with_producer(producer.clone()))
         } else {
             None
         };
+        if let Some(restore) = self._zoom_restore.as_mut() {
+            restore.producer = Some(producer);
+        }
         self.meta = meta;
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
@@ -27111,38 +27785,38 @@ mod tests {
         let err = || Err(std::io::Error::from_raw_os_error(libc::EINVAL));
 
         assert_eq!(
-            blc_write_decision(ctrl(0)),
+            blc_write_decision(BLC_WANTED, ctrl(0)),
             Some(0),
             "a default control is written, displacing 0"
         );
         assert_eq!(
-            blc_write_decision(ctrl(1)),
+            blc_write_decision(BLC_WANTED, ctrl(1)),
             Some(1),
             "a user's 1 is displaced and remembered"
         );
         assert_eq!(
-            blc_write_decision(ctrl(BLC_WANTED)),
+            blc_write_decision(BLC_WANTED, ctrl(BLC_WANTED)),
             None,
             "an already-wanted value is another writer's state"
         );
         assert_eq!(
-            blc_write_decision(err()),
+            blc_write_decision(BLC_WANTED, err()),
             None,
             "an unreadable control is not a license to write"
         );
 
         assert_eq!(
-            blc_restore_decision(0, ctrl(BLC_WANTED)),
+            blc_restore_decision(BLC_WANTED, 0, ctrl(BLC_WANTED)),
             Some(0),
             "our value still held: put the displaced one back"
         );
         assert_eq!(
-            blc_restore_decision(0, ctrl(1)),
+            blc_restore_decision(BLC_WANTED, 0, ctrl(1)),
             None,
             "the control moved: somebody else's newer choice stays"
         );
         assert_eq!(
-            blc_restore_decision(0, err()),
+            blc_restore_decision(BLC_WANTED, 0, err()),
             None,
             "an unreadable control authorises nothing"
         );
@@ -27157,35 +27831,97 @@ mod tests {
         query.id = V4L2_CID_BACKLIGHT_COMPENSATION;
         query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
         query.step = 1;
+        query.maximum = 0;
+        assert_eq!(blc_capability_target(&query), None);
+
         query.maximum = 1;
-        assert!(!blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), Some(1));
 
         query.maximum = 2;
-        assert!(blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), Some(2));
         query.minimum = 1;
         query.maximum = 5;
         query.step = 2;
-        assert!(!blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), None);
         query.minimum = 0;
-        assert!(blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), Some(2));
         query.step = 0;
-        assert!(!blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), None);
 
         query.step = 1;
         for flag in [
             raw::V4L2_CTRL_FLAG_DISABLED,
             raw::V4L2_CTRL_FLAG_READ_ONLY,
+            raw::V4L2_CTRL_FLAG_INACTIVE,
+            raw::V4L2_CTRL_FLAG_GRABBED,
             raw::V4L2_CTRL_FLAG_HAS_PAYLOAD,
         ] {
             query.flags = flag;
-            assert!(!blc_capability_accepts_tuning(&query));
+            assert_eq!(blc_capability_target(&query), None);
         }
         query.flags = 0;
         query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
-        assert!(!blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), None);
         query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
         query.id = V4L2_CID_PRIVACY;
-        assert!(!blc_capability_accepts_tuning(&query));
+        assert_eq!(blc_capability_target(&query), None);
+    }
+
+    #[test]
+    fn blc_binary_0_to_1_camera_selects_target_1_and_restores_0() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        query.minimum = 0;
+        query.maximum = 1;
+        query.step = 1;
+        assert_eq!(blc_capability_target(&query), Some(1));
+
+        let ctrl = |v: i64| {
+            Ok(v4l::control::Control {
+                id: V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(v),
+            })
+        };
+        assert_eq!(blc_write_decision(1, ctrl(0)), Some(0));
+        assert_eq!(blc_write_decision(1, ctrl(1)), None);
+        assert_eq!(blc_restore_decision(1, 0, ctrl(1)), Some(0));
+        assert_eq!(blc_restore_decision(1, 0, ctrl(0)), None);
+    }
+
+    #[test]
+    fn blc_0_to_2_camera_still_selects_target_2() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        query.minimum = 0;
+        query.maximum = 2;
+        query.step = 1;
+        assert_eq!(blc_capability_target(&query), Some(2));
+    }
+
+    #[test]
+    fn blc_rejects_max_zero_or_unaligned_step() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        query.minimum = 0;
+        query.maximum = 0;
+        query.step = 1;
+        assert_eq!(blc_capability_target(&query), None);
+
+        query.maximum = 2;
+        query.step = 3;
+        assert_eq!(blc_capability_target(&query), None);
     }
 
     #[test]
@@ -27387,6 +28123,298 @@ mod tests {
         assert!(
             stream_field < zoom_field && zoom_field < slot_field,
             "_zoom_restore must drop after stream STREAMOFF and before _session_slot"
+        );
+    }
+
+    #[test]
+    fn exposure_auto_mode_rescues_manual_via_querymenu_and_skips_auto() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_EXPOSURE_AUTO;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU;
+        query.minimum = 0;
+        query.maximum = 3;
+
+        // Prefers APERTURE_PRIORITY (3) when QUERYMENU(3) succeeds.
+        assert_eq!(
+            exposure_auto_mode_capability_target(&query, |idx| idx == 3 || idx == 0),
+            Some(3)
+        );
+        // Falls back to AUTO (0) when QUERYMENU(3) fails but QUERYMENU(0) succeeds.
+        assert_eq!(
+            exposure_auto_mode_capability_target(&query, |idx| idx == 0),
+            Some(0)
+        );
+        // Rejects when neither 3 nor 0 is advertised by VIDIOC_QUERYMENU even
+        // though minimum..=maximum spans 0..=3.
+        assert_eq!(
+            exposure_auto_mode_capability_target(&query, |_| false),
+            None
+        );
+
+        for flag in [
+            raw::V4L2_CTRL_FLAG_DISABLED,
+            raw::V4L2_CTRL_FLAG_READ_ONLY,
+            raw::V4L2_CTRL_FLAG_INACTIVE,
+            raw::V4L2_CTRL_FLAG_GRABBED,
+            raw::V4L2_CTRL_FLAG_HAS_PAYLOAD,
+        ] {
+            query.flags = flag;
+            assert_eq!(exposure_auto_mode_capability_target(&query, |_| true), None);
+        }
+        query.flags = 0;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        assert_eq!(exposure_auto_mode_capability_target(&query, |_| true), None);
+
+        let _lock = crate::testenv::env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_AUTO_EXPOSURE");
+        assert!(rgb_auto_exposure_enabled());
+        let _off = EnvGuard::set("IRLUME_RGB_AUTO_EXPOSURE", "0");
+        assert!(!rgb_auto_exposure_enabled());
+        let _on = EnvGuard::set("IRLUME_RGB_AUTO_EXPOSURE", "1");
+        assert!(rgb_auto_exposure_enabled());
+    }
+
+    #[test]
+    fn power_line_frequency_rescues_disabled_when_auto_menu_supported_only() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_POWER_LINE_FREQUENCY;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU;
+        query.minimum = 0;
+        query.maximum = 3;
+
+        assert_eq!(
+            power_line_frequency_capability_target(&query, |idx| idx == 3),
+            Some(3)
+        );
+        assert_eq!(
+            power_line_frequency_capability_target(&query, |idx| idx == 1 || idx == 2),
+            None
+        );
+        query.maximum = 2;
+        assert_eq!(
+            power_line_frequency_capability_target(&query, |_| true),
+            None
+        );
+
+        let _lock = crate::testenv::env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ANTIFLICKER");
+        assert!(rgb_antiflicker_enabled());
+        let _off = EnvGuard::set("IRLUME_RGB_ANTIFLICKER", "0");
+        assert!(!rgb_antiflicker_enabled());
+        let _on = EnvGuard::set("IRLUME_RGB_ANTIFLICKER", "1");
+        assert!(rgb_antiflicker_enabled());
+    }
+
+    #[test]
+    fn bool_auto_controls_rescue_false_for_focus_and_white_balance() {
+        use v4l::v4l_sys as raw;
+
+        for id in [V4L2_CID_FOCUS_AUTO, V4L2_CID_AUTO_WHITE_BALANCE] {
+            // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+            let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+            query.id = id;
+            query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+            query.minimum = 0;
+            query.maximum = 1;
+            assert!(bool_enable_capability_accepts(id, &query));
+
+            query.flags = raw::V4L2_CTRL_FLAG_INACTIVE;
+            assert!(!bool_enable_capability_accepts(id, &query));
+            query.flags = 0;
+            query.id = V4L2_CID_PRIVACY;
+            assert!(!bool_enable_capability_accepts(id, &query));
+
+            let ctrl = |v: bool| {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(v),
+                })
+            };
+            let err = || Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            assert_eq!(bool_enable_write_decision(ctrl(false)), Some(false));
+            assert_eq!(bool_enable_write_decision(ctrl(true)), None);
+            assert_eq!(bool_enable_write_decision(err()), None);
+            assert_eq!(bool_enable_restore_decision(false, ctrl(true)), Some(false));
+            assert_eq!(bool_enable_restore_decision(false, ctrl(false)), None);
+            assert_eq!(bool_enable_restore_decision(false, err()), None);
+        }
+
+        let _lock = crate::testenv::env_lock();
+        let _af_unset = EnvGuard::unset("IRLUME_RGB_AUTO_FOCUS");
+        assert!(rgb_auto_focus_enabled());
+        let _af_off = EnvGuard::set("IRLUME_RGB_AUTO_FOCUS", "0");
+        assert!(!rgb_auto_focus_enabled());
+
+        let _wb_unset = EnvGuard::unset("IRLUME_RGB_AUTO_WB");
+        assert!(rgb_auto_wb_enabled());
+        let _wb_off = EnvGuard::set("IRLUME_RGB_AUTO_WB", "0");
+        assert!(!rgb_auto_wb_enabled());
+    }
+
+    #[test]
+    fn ir_zoom_reset_env_switch_honors_zero_rollback() {
+        let _lock = crate::testenv::env_lock();
+        let _unset = EnvGuard::unset("IRLUME_IR_ZOOM_RESET");
+        assert!(ir_zoom_reset_enabled());
+        let _off = EnvGuard::set("IRLUME_IR_ZOOM_RESET", "0");
+        assert!(!ir_zoom_reset_enabled());
+        let _on = EnvGuard::set("IRLUME_IR_ZOOM_RESET", "1");
+        assert!(ir_zoom_reset_enabled());
+    }
+
+    #[test]
+    fn rgb_and_ir_session_control_guards_drop_order_and_privacy_teardown() {
+        let lib = include_str!("lib.rs");
+
+        // RgbCamera::session_with_control_inner applies AE mode BEFORE AE
+        // priority and constructs every guard BEFORE SafeStream::open.
+        let rgb_setup = source_body(lib, "\n    fn session_with_control_inner(");
+        let ae_mode_pos = rgb_setup
+            .find("apply_exposure_auto_mode(self)")
+            .expect("apply_exposure_auto_mode");
+        let ae_prio_pos = rgb_setup
+            .find("apply_exposure_auto_priority(self)")
+            .expect("apply_exposure_auto_priority");
+        let plf_pos = rgb_setup
+            .find("apply_power_line_frequency(self)")
+            .expect("apply_power_line_frequency");
+        let af_pos = rgb_setup
+            .find("apply_focus_auto(self)")
+            .expect("apply_focus_auto");
+        let wb_pos = rgb_setup
+            .find("apply_white_balance_auto(self)")
+            .expect("apply_white_balance_auto");
+        let stream_pos = rgb_setup
+            .find("SafeStream::open(")
+            .expect("RGB SafeStream::open");
+        assert!(
+            ae_mode_pos < ae_prio_pos,
+            "exposure auto mode must be applied BEFORE exposure auto priority"
+        );
+        assert!(
+            ae_prio_pos < stream_pos
+                && plf_pos < stream_pos
+                && af_pos < stream_pos
+                && wb_pos < stream_pos,
+            "every RGB control guard must be armed BEFORE SafeStream::open"
+        );
+        for attach in [
+            "exposure_auto_restore.as_mut()",
+            "power_line_restore.as_mut()",
+            "focus_auto_restore.as_mut()",
+            "wb_auto_restore.as_mut()",
+        ] {
+            assert!(rgb_setup.contains(attach), "RGB setup missing {attach}");
+        }
+
+        // RgbSession field drop order: stream < _blc_restore,
+        // _exposure_priority_restore < _exposure_auto_restore < _session_slot.
+        let rgb_struct = source_body(lib, "\npub struct RgbSession<'a> {");
+        let rgb_stream = rgb_struct
+            .find("stream: TrackedStream")
+            .expect("rgb stream");
+        let blc_f = rgb_struct.find("_blc_restore:").expect("_blc_restore");
+        let ae_prio_f = rgb_struct
+            .find("_exposure_priority_restore:")
+            .expect("_exposure_priority_restore");
+        let ae_mode_f = rgb_struct
+            .find("_exposure_auto_restore:")
+            .expect("_exposure_auto_restore");
+        let plf_f = rgb_struct
+            .find("_power_line_restore:")
+            .expect("_power_line_restore");
+        let af_f = rgb_struct
+            .find("_focus_auto_restore:")
+            .expect("_focus_auto_restore");
+        let wb_f = rgb_struct
+            .find("_wb_auto_restore:")
+            .expect("_wb_auto_restore");
+        let rgb_slot = rgb_struct.find("_session_slot:").expect("rgb slot");
+        assert!(
+            rgb_stream < blc_f
+                && rgb_stream < ae_prio_f
+                && rgb_stream < plf_f
+                && rgb_stream < af_f
+                && rgb_stream < wb_f
+        );
+        assert!(
+            ae_prio_f < ae_mode_f,
+            "_exposure_priority_restore must drop BEFORE _exposure_auto_restore"
+        );
+        assert!(
+            ae_mode_f < rgb_slot && plf_f < rgb_slot && af_f < rgb_slot && wb_f < rgb_slot,
+            "all RGB control guards must drop before _session_slot"
+        );
+
+        let rgb_recover = source_body(lib, "\n    pub fn recover(&mut self)");
+        for refresh in [
+            "self._exposure_auto_restore.as_mut()",
+            "self._power_line_restore.as_mut()",
+            "self._focus_auto_restore.as_mut()",
+            "self._wb_auto_restore.as_mut()",
+        ] {
+            assert!(
+                rgb_recover.contains(refresh),
+                "RgbSession::recover missing {refresh}"
+            );
+        }
+
+        // IrSession: zoom guard armed before SafeStream::open, dropped after
+        // stream and before _session_slot, restored after privacy quiescence,
+        // and refreshed in IrSession::recover.
+        let ir_setup = source_body(
+            lib,
+            "\n    fn session_with_control_startup_metadata_inner<'a>(",
+        );
+        let ir_zoom_pos = ir_setup
+            .find("apply_ir_zoom_reset(self)")
+            .expect("apply_ir_zoom_reset");
+        let ir_stream_pos = ir_setup
+            .find("SafeStream::open(")
+            .expect("IR SafeStream::open");
+        assert!(
+            ir_zoom_pos < ir_stream_pos,
+            "IrZoomRestore must be armed BEFORE SafeStream::open"
+        );
+        assert!(
+            ir_setup.contains("zoom_restore.as_mut()"),
+            "IR setup must attach producer to IrZoomRestore"
+        );
+
+        let ir_struct = source_body(lib, "\npub struct IrSession<'a> {");
+        let ir_stream_f = ir_struct.find("stream: TrackedStream").expect("ir stream");
+        let ir_zoom_f = ir_struct
+            .find("_zoom_restore: Option<IrZoomRestore<'a>>")
+            .expect("ir _zoom_restore");
+        let ir_slot_f = ir_struct.find("_session_slot:").expect("ir slot");
+        assert!(
+            ir_stream_f < ir_zoom_f && ir_zoom_f < ir_slot_f,
+            "IrSession._zoom_restore must drop after stream and before _session_slot"
+        );
+
+        let ir_privacy = source_body(lib, "\n    fn stop_after_privacy_refusal(&mut self");
+        let teardown_pos = ir_privacy
+            .find("teardown_ir_after_privacy_refusal(")
+            .expect("teardown_ir_after_privacy_refusal");
+        let clear_zoom_pos = ir_privacy
+            .find("self._zoom_restore = None;")
+            .expect("self._zoom_restore = None");
+        assert!(
+            teardown_pos < clear_zoom_pos,
+            "IrSession::stop_after_privacy_refusal must restore zoom AFTER quiescence teardown"
+        );
+
+        let ir_impl_idx = lib.find("impl IrSession<'_> {").expect("impl IrSession");
+        let ir_recover = source_body(&lib[ir_impl_idx..], "\n    pub fn recover(&mut self)");
+        assert!(
+            ir_recover.contains("self._zoom_restore.as_mut()"),
+            "IrSession::recover must refresh _zoom_restore producer"
         );
     }
 

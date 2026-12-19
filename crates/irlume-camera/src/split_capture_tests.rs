@@ -703,7 +703,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
     let operation = acquire(&expected);
     let dev = v4l::Device::with_path("/dev/null").unwrap();
     for advertised in [
-        Ok(backlight_capability(1)),
+        Ok(backlight_capability(0)),
         Err(std::io::Error::from_raw_os_error(libc::EIO)),
     ] {
         let restore = crate::apply_blc_with(
@@ -723,6 +723,28 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
     }
     let current = Cell::new(0_i64);
     let writes = std::cell::RefCell::new(Vec::new());
+    let binary_guard = crate::apply_blc_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(backlight_capability(1)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    );
+    assert_eq!(binary_guard, Some((1, 0)));
+    assert_eq!(*writes.borrow(), [1]);
+
+    current.set(0);
+    writes.borrow_mut().clear();
     let unchanged_guard = crate::apply_blc_with(
         operation.lease(),
         "/dev/null",
@@ -740,7 +762,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
             Ok(())
         },
     );
-    assert_eq!(unchanged_guard, Some(0));
+    assert_eq!(unchanged_guard, Some((2, 0)));
     assert_eq!(*writes.borrow(), [crate::BLC_WANTED]);
 
     // New mock session for the existing clamp and peer-loss rollback.
@@ -1232,6 +1254,435 @@ fn rgb_zoom_reset_checks_lease_undoes_clamp_and_gates_restore_on_quiescence_and_
         |_| panic!("lost incarnation must not restore"),
     );
     assert!(!restored);
+    drop(guard);
+}
+
+#[test]
+fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
+    use std::os::unix::fs::symlink;
+    use v4l::v4l_sys as raw;
+
+    let _roots = crate::hostfs::test::fixture_with(|_, sys| {
+        let hub = sys.join("devices/pci0000:00/0000:00:14.0/usb2");
+        let usb = hub.join("2-1");
+        let iface = usb.join("2-1:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        symlink(&iface, sys.join("dev/char/1:3")).unwrap();
+        std::fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "0001\n").unwrap();
+        std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
+        std::fs::write(
+            usb.join("descriptors"),
+            [
+                18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 1, 0, 0, 1, 0, 0, 0, 1, 9, 2, 18, 0, 1, 1, 0,
+                0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0,
+            ],
+        )
+        .unwrap();
+    });
+    let camera = |port, path: &str, format| Camera {
+        topology: format!("/devices/pci0000:00/0000:00:14.0/usb2/2-{port}"),
+        identity: format!("1234:000{port}"),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: irlume_common::split_key::SplitDomain::Usb2,
+        ports: vec![port],
+        endpoints: vec![Endpoint {
+            path: path.into(),
+            formats: vec![format],
+        }],
+    };
+    let guard =
+        Guard::install(&[camera(1, "/dev/null", *b"YUYV"), camera(2, IR, *b"GREY")]).unwrap();
+    let (snapshot, sides) = camera_inventory_publication();
+    let side = |role| {
+        let e = sides.iter().find(|e| e.role == role).unwrap();
+        SplitSideExpectation {
+            instance_id: e.instance_id.clone(),
+            generation: e.generation,
+            endpoint: e.endpoint.clone(),
+            identity: e.identity.clone(),
+            controller: e.controller.clone(),
+            domain: e.domain.clone(),
+            ports: e.ports.clone(),
+        }
+    };
+    let expected = SplitLeaseRequest {
+        supervisor_id: snapshot.supervisor_id.unwrap(),
+        revision: snapshot.revision,
+        rgb: side(Role::Rgb),
+        ir: side(Role::Ir),
+    };
+    let operation = acquire(&expected);
+    let dev = v4l::Device::with_path("/dev/null").unwrap();
+    let menu_query = |id: u32| {
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut q: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        q.id = id;
+        q.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU;
+        q.minimum = 0;
+        q.maximum = 3;
+        q
+    };
+
+    // 1. V4L2_CID_EXPOSURE_AUTO: MANUAL (1) -> APERTURE_PRIORITY (3) and restore.
+    let current = Cell::new(1_i64);
+    let writes = std::cell::RefCell::new(Vec::new());
+    let armed = crate::apply_exposure_auto_mode_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
+        |idx| idx == 3,
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(value)
+        },
+    );
+    assert_eq!(armed, Some((3, 1)));
+    assert_eq!(*writes.borrow(), vec![3]);
+
+    // Fallback to AUTO (0) when QUERYMENU(3) fails.
+    current.set(1);
+    writes.borrow_mut().clear();
+    let fallback = crate::apply_exposure_auto_mode_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
+        |idx| idx == 0,
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(value)
+        },
+    );
+    assert_eq!(fallback, Some((0, 1)));
+    assert_eq!(*writes.borrow(), vec![0]);
+
+    // Already APERTURE_PRIORITY (3): zero writes.
+    current.set(3);
+    let noop = crate::apply_exposure_auto_mode_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
+        |_| true,
+        |_| panic!("already auto exposure must not write"),
+    );
+    assert_eq!(noop, None);
+
+    // Non-quiescent producer withholds menu restore; quiescent restores 1.
+    let producer = crate::capture_shutdown::Producer::for_test();
+    producer.begin().unwrap();
+    assert!(!crate::restore_menu_control_with(
+        Some(&producer),
+        crate::ControlRestoreTarget {
+            lease: operation.lease(),
+            endpoint: "/dev/null",
+            fd: dev.handle().fd(),
+            label: "exposure-auto",
+        },
+        (3, 1),
+        || panic!("non-quiescent producer must withhold menu restore"),
+        |_| panic!("non-quiescent producer must not write"),
+    ));
+    producer.stopped();
+    writes.borrow_mut().clear();
+    assert!(crate::restore_menu_control_with(
+        Some(&producer),
+        crate::ControlRestoreTarget {
+            lease: operation.lease(),
+            endpoint: "/dev/null",
+            fd: dev.handle().fd(),
+            label: "exposure-auto",
+        },
+        (3, 1),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    ));
+    assert_eq!(*writes.borrow(), vec![1]);
+
+    // 2. V4L2_CID_POWER_LINE_FREQUENCY: leaves 50 Hz (1) and 60 Hz (2) untouched,
+    // rescues Disabled (0) -> Auto (3) only when QUERYMENU(3) succeeds.
+    for kept in [1_i64, 2] {
+        assert_eq!(
+            crate::apply_power_line_frequency_with(
+                operation.lease(),
+                "/dev/null",
+                dev.handle().fd(),
+                || {
+                    Ok(v4l::control::Control {
+                        id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
+                        value: v4l::control::Value::Integer(kept),
+                    })
+                },
+                || Ok(menu_query(crate::V4L2_CID_POWER_LINE_FREQUENCY)),
+                |_| true,
+                |_| panic!("50/60 Hz mains frequency must never be overridden"),
+            ),
+            None
+        );
+    }
+    current.set(0);
+    writes.borrow_mut().clear();
+    assert_eq!(
+        crate::apply_power_line_frequency_with(
+            operation.lease(),
+            "/dev/null",
+            dev.handle().fd(),
+            || {
+                Ok(v4l::control::Control {
+                    id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
+                    value: v4l::control::Value::Integer(current.get()),
+                })
+            },
+            || Ok(menu_query(crate::V4L2_CID_POWER_LINE_FREQUENCY)),
+            |idx| idx == 3,
+            |value| {
+                writes.borrow_mut().push(value);
+                current.set(value);
+                Ok(value)
+            },
+        ),
+        Some((3, 0))
+    );
+    assert_eq!(*writes.borrow(), vec![3]);
+
+    // 3. Boolean auto controls (FOCUS_AUTO and AUTO_WHITE_BALANCE):
+    // false -> true confirmed + quiescent restore back to false.
+    for id in [
+        crate::V4L2_CID_FOCUS_AUTO,
+        crate::V4L2_CID_AUTO_WHITE_BALANCE,
+    ] {
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut bq: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        bq.id = id;
+        bq.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+        bq.minimum = 0;
+        bq.maximum = 1;
+
+        let bcur = Cell::new(false);
+        let bwrites = std::cell::RefCell::new(Vec::new());
+        let armed = crate::apply_bool_enable_with(
+            id,
+            operation.lease(),
+            "/dev/null",
+            dev.handle().fd(),
+            || {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(bcur.get()),
+                })
+            },
+            || Ok(bq),
+            |v| {
+                bwrites.borrow_mut().push(v);
+                bcur.set(v);
+                Ok(())
+            },
+        );
+        assert_eq!(armed, Some(false));
+        assert_eq!(*bwrites.borrow(), vec![true]);
+
+        // Quiescent restore puts back false; non-clobber skips if already false.
+        bwrites.borrow_mut().clear();
+        assert!(crate::restore_bool_control_with(
+            Some(&producer),
+            crate::ControlRestoreTarget {
+                lease: operation.lease(),
+                endpoint: "/dev/null",
+                fd: dev.handle().fd(),
+                label: "bool-auto",
+            },
+            false,
+            || {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(bcur.get()),
+                })
+            },
+            |v| {
+                bwrites.borrow_mut().push(v);
+                bcur.set(v);
+                Ok(())
+            },
+        ));
+        assert_eq!(*bwrites.borrow(), vec![false]);
+        assert!(!crate::restore_bool_control_with(
+            Some(&producer),
+            crate::ControlRestoreTarget {
+                lease: operation.lease(),
+                endpoint: "/dev/null",
+                fd: dev.handle().fd(),
+                label: "bool-auto",
+            },
+            false,
+            || {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(bcur.get()),
+                })
+            },
+            |_| panic!("already false must not write again"),
+        ));
+    }
+    drop(guard);
+}
+
+#[test]
+fn ir_zoom_reset_restores_on_drop_and_after_privacy_refusal_quiescence() {
+    use std::os::unix::fs::symlink;
+
+    // Bind /dev/null as the IR endpoint to exercise real fd restore validation.
+    let _roots = crate::hostfs::test::fixture_with(|_, sys| {
+        let hub = sys.join("devices/pci0000:00/0000:00:14.0/usb2");
+        let usb = hub.join("2-2");
+        let iface = usb.join("2-2:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        symlink(&iface, sys.join("dev/char/1:3")).unwrap();
+        std::fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "0002\n").unwrap();
+        std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
+        std::fs::write(
+            usb.join("descriptors"),
+            [
+                18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 2, 0, 0, 1, 0, 0, 0, 1, 9, 2, 18, 0, 1, 1, 0,
+                0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0,
+            ],
+        )
+        .unwrap();
+    });
+    let camera = |port, path: &str, format| Camera {
+        topology: format!("/devices/pci0000:00/0000:00:14.0/usb2/2-{port}"),
+        identity: format!("1234:000{port}"),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: irlume_common::split_key::SplitDomain::Usb2,
+        ports: vec![port],
+        endpoints: vec![Endpoint {
+            path: path.into(),
+            formats: vec![format],
+        }],
+    };
+    let guard =
+        Guard::install(&[camera(1, RGB, *b"YUYV"), camera(2, "/dev/null", *b"GREY")]).unwrap();
+    let (snapshot, sides) = camera_inventory_publication();
+    let side = |role| {
+        let e = sides.iter().find(|e| e.role == role).unwrap();
+        SplitSideExpectation {
+            instance_id: e.instance_id.clone(),
+            generation: e.generation,
+            endpoint: e.endpoint.clone(),
+            identity: e.identity.clone(),
+            controller: e.controller.clone(),
+            domain: e.domain.clone(),
+            ports: e.ports.clone(),
+        }
+    };
+    let expected = SplitLeaseRequest {
+        supervisor_id: snapshot.supervisor_id.unwrap(),
+        revision: snapshot.revision,
+        rgb: side(Role::Rgb),
+        ir: side(Role::Ir),
+    };
+    let operation = acquire(&expected);
+    let dev = v4l::Device::with_path("/dev/null").unwrap();
+
+    // Engaged privacy shutter forbids forward IR zoom writes.
+    assert!(crate::privacy_permits_ir_capture(Ok(Some(true))).is_err());
+
+    // Open shutter: IR zoom resets 250 -> 100 and arms restore.
+    let current = Cell::new(250_i64);
+    let writes = std::cell::RefCell::new(Vec::new());
+    let armed = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(zoom_capability(100, 400)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(value)
+        },
+    );
+    assert_eq!(armed, Some((100, 250)));
+
+    // Simulate privacy refusal teardown: restore is withheld while producer is
+    // live, then runs cleanly once teardown confirms quiescence.
+    let producer = crate::capture_shutdown::Producer::for_test();
+    producer.begin().unwrap();
+    assert!(!crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 250),
+        || panic!("must withhold IR zoom restore until quiescence"),
+        |_| panic!("must not write IR zoom before quiescence"),
+    ));
+    producer.stopped();
+    writes.borrow_mut().clear();
+    assert!(crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 250),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    ));
+    assert_eq!(*writes.borrow(), vec![250]);
+    assert_eq!(current.get(), 250);
     drop(guard);
 }
 

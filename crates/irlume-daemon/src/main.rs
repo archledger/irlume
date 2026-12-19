@@ -5389,22 +5389,35 @@ fn serve_peer_until(
                     ..
                 })
             );
-            let (reply, answer, mut wake) = worker_wait::channel(verification);
+            let wants_brightness_boost = matches!(
+                &req,
+                Request::Authenticate {
+                    brightness_boost_opt_in: true,
+                    ..
+                }
+            );
+            let (reply, answer, mut wake) =
+                worker_wait::channel(verification || wants_brightness_boost);
             if let Some(notification) = &mut wake {
-                match req {
-                    Request::Authenticate {
-                        guidance: true,
-                        extended_guidance,
-                        ..
+                if verification {
+                    match req {
+                        Request::Authenticate {
+                            guidance: true,
+                            extended_guidance,
+                            ..
+                        }
+                        | Request::VerifyTest {
+                            guidance: true,
+                            extended_guidance,
+                            ..
+                        } => {
+                            notification.enable_guidance(&mut scope, extended_guidance);
+                        }
+                        _ => {}
                     }
-                    | Request::VerifyTest {
-                        guidance: true,
-                        extended_guidance,
-                        ..
-                    } => {
-                        notification.enable_guidance(&mut scope, extended_guidance);
-                    }
-                    _ => {}
+                }
+                if wants_brightness_boost {
+                    notification.enable_brightness_boost(&mut scope);
                 }
             }
             let activity = live::request_kind(&req).map(|(kind, changes_state)| {
@@ -13610,6 +13623,7 @@ mod tests {
         let request = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -17236,6 +17250,7 @@ mod tests {
         Authenticate => Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: u(),
             service: Some("kde".into()),
@@ -18656,6 +18671,7 @@ mod tests {
         let auth = |service: Option<&str>, intent_confirmation| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: "root".into(),
             service: service.map(str::to_string),
@@ -18720,6 +18736,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: "root".into(),
                 service: Some("sudo".into()),
@@ -18833,6 +18850,7 @@ mod tests {
             &Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: true,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -18855,6 +18873,7 @@ mod tests {
             &Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -19082,6 +19101,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: true,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -19234,6 +19254,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -19337,6 +19358,7 @@ mod tests {
         let authenticate = |structured_errors| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors,
             user: user.into(),
             service: Some("kde".into()),
@@ -19511,6 +19533,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -19533,6 +19556,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: true,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -20266,6 +20290,7 @@ mod tests {
         let authenticate = |user: &str| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: user.into(),
             service: Some("sudo".into()),
@@ -20373,6 +20398,7 @@ mod tests {
             let mut line = serde_json::to_string(&Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: user.into(),
                 service: Some("sudo".into()),
@@ -20753,6 +20779,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -20764,6 +20791,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -20861,6 +20889,7 @@ mod tests {
         let request = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -21224,6 +21253,7 @@ mod tests {
         let request = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             user: user.clone(),
             service: None,
             intent_confirmation: None,
@@ -21323,6 +21353,7 @@ mod tests {
                         user: "root".into(),
                         guidance: opt_in,
                         extended_guidance: false,
+                        brightness_boost_opt_in: false,
                         service: service.map(String::from),
                         intent_confirmation: None,
                         structured_errors: true,
@@ -21482,6 +21513,7 @@ mod tests {
         let request = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             user: "root".into(),
             service: None,
             intent_confirmation: None,
@@ -21542,6 +21574,7 @@ mod tests {
             let request = Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 user: "root".into(),
                 service: None,
                 intent_confirmation: None,
@@ -21596,6 +21629,7 @@ mod tests {
             let request = Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 user,
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -22734,6 +22768,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 user: user.clone(),
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -22978,6 +23013,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: name.clone(),
                     service: Some("kde".into()),
@@ -23370,6 +23406,7 @@ mod tests {
         let mut wire = serde_json::to_value(Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: "carol".into(),
             service: Some("sudo".into()),
@@ -24152,6 +24189,7 @@ mod tests {
         let sudo_with = |attestation| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -24538,6 +24576,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: "a/b".into(),
                 service: None,
@@ -24608,6 +24647,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: None,
@@ -24666,6 +24706,7 @@ mod tests {
             let request = Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: local_user,
                 // A screen-unlock service so the convenience-tier engine
@@ -24842,6 +24883,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: Some("kde".into()),
@@ -24892,6 +24934,7 @@ mod tests {
         let verify = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: me.clone(),
             service: None,
@@ -24927,6 +24970,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: me.clone(),
                 service: Some("kde".into()),
@@ -25317,6 +25361,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: "carol".into(),
                     service: Some(service.into()),
@@ -25394,6 +25439,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: true,
                     user: user.clone(),
                     service: service.clone(),
@@ -25447,6 +25493,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: true,
                 user: user.clone(),
                 service: None,
@@ -25729,6 +25776,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -25769,6 +25817,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: false,
                     user: user.clone(),
                     service: Some("kde".into()),
@@ -25921,6 +25970,7 @@ mod tests {
         let authenticate = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: user.into(),
             service: None,
@@ -26118,6 +26168,7 @@ mod tests {
         let request = || Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             user: me.clone(),
             service: Some("kde-fingerprint".into()),
             structured_errors: false,
@@ -26289,6 +26340,7 @@ mod tests {
         let authenticate = || Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -26392,6 +26444,7 @@ mod tests {
         let authenticate = Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: user.into(),
             service: Some("kde-fingerprint".into()),
@@ -26487,6 +26540,7 @@ mod tests {
         let authenticate = |user: &str| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -27012,6 +27066,7 @@ mod tests {
                             Request::Authenticate {
                                 guidance: false,
                                 extended_guidance: false,
+                                brightness_boost_opt_in: false,
                                 structured_errors: false,
                                 user: user.clone(),
                                 service: Some("kde".into()),
@@ -27085,6 +27140,7 @@ mod tests {
                     Request::Authenticate {
                         guidance: false,
                         extended_guidance: false,
+                        brightness_boost_opt_in: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -27174,6 +27230,7 @@ mod tests {
                         Request::Authenticate {
                             guidance: false,
                             extended_guidance: false,
+                            brightness_boost_opt_in: false,
                             structured_errors: false,
                             user: user.clone(),
                             service: Some("kde".into()),
@@ -27211,6 +27268,7 @@ mod tests {
                     Request::Authenticate {
                         guidance: false,
                         extended_guidance: false,
+                        brightness_boost_opt_in: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -27261,6 +27319,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -29450,6 +29509,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     user: user.clone(),
                     service: Some("plasmalogin".into()),
                     structured_errors: false,
@@ -32339,6 +32399,7 @@ mod tests {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -34522,6 +34583,7 @@ mod tests {
                 structured_errors: false,
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
             },
             &peer(0),
             &mut e,

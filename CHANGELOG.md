@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add an opt-in nonterminal advisory display brightness boost IPC signal
+  (`Request::Authenticate { brightness_boost_opt_in: bool, .. }`,
+  `Response::BrightnessBoost { active: bool }`) with zero backlight privileges
+  in `irlumed` or `irlume-pam`. Emitted on its own daemon waiter slot without
+  consuming `MAX_GUIDANCE_EVENTS` on managed concurrent and RGB-only paths
+  only after `>= 4` consecutive unusable or dark RGB retries (never on `Spoof`,
+  blowout, `ExposureUnmeasurable`, SecureDark IR, or PAD failures), cleared
+  strictly before terminal `AuthResult`/error replies, and cleared client-side
+  on abrupt EOF.
+
 - Query read-only `V4L2_CID_CAMERA_ORIENTATION` (`0x009a_0922`) and
   `V4L2_CID_CAMERA_SENSOR_ROTATION` (`0x009a_0923`, CCW `{0, 90, 180, 270}`)
   on already-opened capture handles (`irlume-camera::sensor_mount`), applying

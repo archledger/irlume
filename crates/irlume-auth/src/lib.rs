@@ -3055,11 +3055,12 @@ pub fn capture_mode_status_from_cameras(
     }
 }
 
-struct AuthenticationCaptureContext<'a> {
+struct AuthenticationCaptureContext<'a, 'b> {
     mode: Option<&'a CaptureModeSelection>,
     operation: Option<&'a irlume_camera::lease::CameraOperationSession>,
     held_pair_failed: Option<&'a mut bool>,
     diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
+    brightness_boost: Option<&'a mut guidance::BrightnessBoostGuard<'b>>,
 }
 
 enum CapturePathError {
@@ -9529,6 +9530,9 @@ impl Engine {
                 );
             }
             if let Some(rgb_cam) = rgb_only_cam.as_ref().filter(|_| grouped_rgb_only) {
+                let mut boost = diagnostics
+                    .wants_brightness_boost()
+                    .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
                 let mut costliest_attempt = std::time::Duration::ZERO;
                 return self
                     .authentication_attempt_loop_with(
@@ -9546,6 +9550,7 @@ impl Engine {
                                         rgb_cam,
                                         deadline,
                                         diagnostics,
+                                        boost.as_mut(),
                                     )
                                 }),
                                 false,
@@ -9556,6 +9561,8 @@ impl Engine {
                     )
                     .0;
             }
+            let mut boost = (!self.ir_available && diagnostics.wants_brightness_boost())
+                .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
             let mut costliest_attempt = std::time::Duration::ZERO;
             return self
                 .authentication_attempt_loop(
@@ -9568,6 +9575,7 @@ impl Engine {
                     &capture_mode,
                     &camera_operation,
                     diagnostics,
+                    boost.as_mut(),
                     &mut costliest_attempt,
                 )
                 .0;
@@ -9583,6 +9591,7 @@ impl Engine {
             &capture_mode,
             &camera_operation,
             diagnostics,
+            None,
             &mut costliest_attempt,
         );
         if !held_pair_failed {
@@ -9629,6 +9638,7 @@ impl Engine {
             &capture_mode,
             &camera_operation,
             diagnostics,
+            None,
             &mut costliest_attempt,
         )
         .0
@@ -9643,7 +9653,10 @@ impl Engine {
         self.last_attempt_situation.map(attempt_situation_label)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "attempt loop forwards policy, held pair, diagnostics, optional RGB-only brightness boost guard, and cost accumulator"
+    )]
     fn authentication_attempt_loop<'c, 'd>(
         &mut self,
         enr: &irlume_core::storage::Enrollment,
@@ -9655,6 +9668,7 @@ impl Engine {
         capture_mode: &CaptureModeSelection,
         camera_operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+        mut brightness_boost: Option<&mut guidance::BrightnessBoostGuard<'d>>,
         costliest_attempt: &mut std::time::Duration,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -9718,6 +9732,7 @@ impl Engine {
                                 operation: Some(camera_operation),
                                 held_pair_failed: Some(&mut held_pair_failed),
                                 diagnostics,
+                                brightness_boost: brightness_boost.as_deref_mut(),
                             },
                         )
                     })
@@ -9936,13 +9951,14 @@ impl Engine {
         purpose: AuthenticationPurpose,
         service: Option<&str>,
         cameras: Option<&(irlume_camera::RgbCamera, irlume_camera::IrCamera)>,
-        capture: AuthenticationCaptureContext<'_>,
+        capture: AuthenticationCaptureContext<'_, '_>,
     ) -> irlume_common::Result<Outcome> {
         let AuthenticationCaptureContext {
             mode,
             operation,
             held_pair_failed,
             diagnostics,
+            brightness_boost,
         } = capture;
         self.emit_capture_setup(diagnostics);
         let operation = match (self.ir_available, operation) {
@@ -9963,6 +9979,9 @@ impl Engine {
                 };
                 // The one-shot helper opened and released its own sessions.
                 self.arm_finalization();
+                if let Some(guard) = brightness_boost {
+                    guard.observe_assessment(&a);
+                }
                 self.last_attempt_facts = AttemptFacts::from_assessment(&a);
                 return self.authenticate_assessment(enr, purpose, service, a, diagnostics);
             }

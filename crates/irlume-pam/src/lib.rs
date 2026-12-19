@@ -1463,6 +1463,7 @@ fn try_verify(
     match request(&Request::Authenticate {
         guidance: false,
         extended_guidance: false,
+        brightness_boost_opt_in: false,
         structured_errors: true,
         user: user.to_string(),
         service,

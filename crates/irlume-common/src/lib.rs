@@ -731,6 +731,12 @@ pub enum Request {
         /// Error replies; older daemons ignore this additional request field.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         structured_errors: bool,
+        /// Opt in to nonterminal advisory display brightness boost frames
+        /// (`Response::BrightnessBoost { active }`) during dark RGB retries.
+        /// Omitted/false guarantees legacy clients never receive
+        /// `Response::BrightnessBoost`; older daemons ignore this field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        brightness_boost_opt_in: bool,
         user: String,
         #[serde(default)]
         service: Option<String>,
@@ -2479,6 +2485,14 @@ pub enum Response {
     EnrollmentSession(EnrollmentEvent),
     /// Nonterminal, only before an opted-in verification reply.
     AuthGuidance(AuthGuidance),
+    /// Nonterminal advisory brightness-boost signal, emitted ONLY when
+    /// `Request::Authenticate { brightness_boost_opt_in: true, .. }` was sent
+    /// and unconditionally cleared (`active: false`) before the terminal reply.
+    /// The daemon itself holds zero display backlight privileges; an opted-in
+    /// desktop session/greeter applies and restores brightness locally.
+    BrightnessBoost {
+        active: bool,
+    },
     /// Authentication decision plus the evidence behind it.
     AuthResult {
         granted: bool,
@@ -5659,6 +5673,7 @@ mod tests {
                 guidance: false,
                 extended_guidance: false,
                 structured_errors: false,
+                brightness_boost_opt_in: false,
                 user,
                 service: Some(service),
                 intent_confirmation: None,
@@ -5669,6 +5684,7 @@ mod tests {
             guidance: false,
             extended_guidance: false,
             structured_errors: false,
+            brightness_boost_opt_in: false,
             user: "alice".into(),
             service: Some("kde".into()),
             intent_confirmation: None,
@@ -5684,6 +5700,7 @@ mod tests {
             guidance: false,
             extended_guidance: false,
             structured_errors: false,
+            brightness_boost_opt_in: false,
             user: "alice".into(),
             service: Some("sudo".into()),
             intent_confirmation: Some(IntentAttestation::PamConversation),
@@ -5696,6 +5713,7 @@ mod tests {
                 guidance: false,
                 extended_guidance: false,
                 structured_errors: false,
+                brightness_boost_opt_in: false,
                 user,
                 service: Some(service),
                 intent_confirmation: Some(IntentAttestation::PamConversation),
@@ -5717,6 +5735,36 @@ mod tests {
         let OldRequest::Authenticate(old) = parsed;
         assert_eq!(old.user, "alice");
         assert_eq!(old.service.as_deref(), Some("sudo"));
+
+        // brightness_boost_opt_in round-trips when true, stays omitted when false,
+        // and Response::BrightnessBoost round-trips cleanly.
+        let boost_req = Request::Authenticate {
+            guidance: false,
+            extended_guidance: false,
+            structured_errors: false,
+            brightness_boost_opt_in: true,
+            user: "alice".into(),
+            service: Some("kde".into()),
+            intent_confirmation: None,
+        };
+        let boost_wire = serde_json::to_string(&boost_req).unwrap();
+        assert!(boost_wire.contains("\"brightness_boost_opt_in\":true"));
+        let decoded_boost: Request = serde_json::from_str(&boost_wire).unwrap();
+        assert!(matches!(
+            decoded_boost,
+            Request::Authenticate {
+                brightness_boost_opt_in: true,
+                ..
+            }
+        ));
+        for active in [true, false] {
+            let wire = serde_json::to_string(&Response::BrightnessBoost { active }).unwrap();
+            let decoded: Response = serde_json::from_str(&wire).unwrap();
+            assert!(matches!(
+                decoded,
+                Response::BrightnessBoost { active: got } if got == active
+            ));
+        }
     }
 
     #[test]

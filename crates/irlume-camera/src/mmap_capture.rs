@@ -353,16 +353,14 @@ impl MmapCapture {
         self.poll_ready(timeout_ms)
             .map_err(|error| operation_error(Operation::Wait, error))
     }
-}
 
-impl CaptureDequeue for MmapCapture {
-    fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
+    fn dequeue_inner(&mut self, poll_timeout_ms: i32) -> io::Result<(&[u8], Metadata)> {
         self.prepare_wait()?;
         // No userspace-owned buffer exists past this point until DQBUF succeeds.
         // A timeout, interruption or EAGAIN therefore retries only the wait/DQ.
         // EIO may even consume an unidentified buffer: never guess its index.
         if !self
-            .poll_ready(self.timeout_ms)
+            .poll_ready(poll_timeout_ms)
             .map_err(|error| operation_error(Operation::Wait, error))?
         {
             return Err(operation_error(
@@ -435,6 +433,20 @@ impl CaptureDequeue for MmapCapture {
         let bytes =
             unsafe { std::slice::from_raw_parts(mapping.ptr.as_ptr().cast::<u8>(), mapping.len) };
         Ok((bytes, metadata))
+    }
+}
+
+impl CaptureDequeue for MmapCapture {
+    fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
+        self.dequeue_inner(self.timeout_ms)
+    }
+
+    fn dequeue_with_timeout(&mut self, timeout_ms: Option<i32>) -> io::Result<(&[u8], Metadata)> {
+        let effective = match timeout_ms {
+            Some(limit) => limit.clamp(0, self.timeout_ms),
+            None => self.timeout_ms,
+        };
+        self.dequeue_inner(effective)
     }
 
     fn quiesce(&mut self) -> io::Result<()> {

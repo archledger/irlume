@@ -484,6 +484,23 @@ fn resolve_pair_startup_order_truth_table() {
         ),
         PairStartupOrder::RgbBeforeIr
     );
+
+    // Unverified/malformed VideoControl topology (vc_streaming_interface_count == 0)
+    // on either side must fail closed even for distinct USB devices or distinct VC interfaces.
+    let malformed_other_dev = endpoint("/devices/pci/usb1/1-9", 0, 0);
+    let malformed_other_vc = endpoint("/devices/pci/usb1/1-2", 2, 0);
+    for (rgb_ep, ir_ep) in [
+        (&malformed_other_dev, &t480_rgb),
+        (&t480_rgb, &malformed_other_dev),
+        (&dual_vc_rgb, &malformed_other_vc),
+        (&malformed_other_vc, &dual_vc_rgb),
+    ] {
+        assert!(!has_distinct_streaming_endpoints(Some(rgb_ep), Some(ir_ep)));
+        assert_eq!(
+            resolve_pair_startup_order(Some(rgb_ep), Some(ir_ep), false, None, None, None, false),
+            PairStartupOrder::RgbBeforeIr
+        );
+    }
 }
 
 #[test]

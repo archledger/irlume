@@ -12316,6 +12316,9 @@ fn has_distinct_streaming_endpoints(
     if rgb.usb_devpath.is_empty() || ir.usb_devpath.is_empty() {
         return false;
     }
+    if rgb.vc_streaming_interface_count == 0 || ir.vc_streaming_interface_count == 0 {
+        return false;
+    }
     // Case 1: distinct physical USB devices (for example dual USB modules or
     // an external USB webcam paired with an internal IR sensor).
     if rgb.usb_devpath != ir.usb_devpath {
@@ -32658,7 +32661,8 @@ mod tests {
                 pid: 0x5678,
                 active_configuration: 1,
                 interface_number: 0,
-                descriptors: Vec::new(),
+                descriptors: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors")
+                    .to_vec(),
                 serial: None,
                 usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
             },
@@ -32674,7 +32678,8 @@ mod tests {
                 pid: 0x1141,
                 active_configuration: 1,
                 interface_number: 0,
-                descriptors: Vec::new(),
+                descriptors: include_bytes!("../tests/fixtures/bison-5986-1141.descriptors")
+                    .to_vec(),
                 serial: None,
                 usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-9".into(),
             },

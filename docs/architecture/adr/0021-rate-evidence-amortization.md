@@ -352,9 +352,9 @@ without relying on manual env opt-in or per-model profile files:
      configuration `VC_HEADER.baInterfaceNr[]` lists at least two distinct
      VideoStreaming interfaces (`vc_streaming_interface_count >= 2`, for example
      Logitech BRIO `046d:085e` VC 0 owning VS 1 and VS 2).
-   Missing USB context, non-UVC/virtual devices, malformed shared-VC descriptors
-   (`vc_streaming_interface_count == 0`), and shared single-VS functions remain
-   `RgbBeforeIr` by default.
+   Missing USB context, non-UVC/virtual devices, missing or malformed
+   VideoControl descriptors (`vc_streaming_interface_count == 0` on either
+   side), and shared single-VS functions remain `RgbBeforeIr` by default.
 2. **Symmetric profile opt-out and preserved safety boundaries:** An explicit
    schema-v2 profile setting `parallel_stream_start = false` on either the RGB
    or IR device selects `RgbBeforeIr` (unless overridden by

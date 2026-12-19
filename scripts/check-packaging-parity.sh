@@ -698,6 +698,7 @@ APPARMOR_RUNTIME_RULES=(
   "/run/lock/irlume-emitter-*.lock rwk,"
   "/var/lib/irlume/ir-emitter-stream/*.lock rwk,"
   "/var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,"
+  "/var/lib/irlume/ir-roi/*.lock rwk,"
   "/etc/irlume/*.lock rwk,"
   "/var/lib/irlume/capture-qualifications/*.lock rwk,"
   "/var/lib/irlume/template-keys/.locks/*.lock rwk,"

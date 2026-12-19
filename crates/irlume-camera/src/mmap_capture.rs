@@ -346,13 +346,11 @@ impl MmapCapture {
         Ok(())
     }
 
-    pub(super) fn median_drain_ready(&mut self) -> io::Result<bool> {
+    pub(super) fn wait_ready_for(&mut self, timeout_ms: i32) -> io::Result<bool> {
         // Even the last usable buffer in a partly parked ring must be
-        // available to the producer while the median runs.
+        // available to the producer before polling for readiness.
         self.prepare_wait()?;
-        // One bounded opportunity for a fast median to finish before
-        // committing to a normal frame wait (about 134 ms at 7.46 fps).
-        self.poll_ready(2)
+        self.poll_ready(timeout_ms)
             .map_err(|error| operation_error(Operation::Wait, error))
     }
 }

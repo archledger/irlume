@@ -58,6 +58,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add washout-only native-IR UVC 1.50 Face-AE Region-of-Interest (ROI)
+  recovery on Linux `>= 6.15` (`irlume-camera::ir_roi`, `irlume-auth::ir_washout_roi`,
+  `ADR-0048`) to rescue genuine users suffering overexposed/clipped IR faces
+  without running on healthy captures or weakening PAD deny paths. Includes
+  explicit V4L2 compound ROI controls (`V4L2_CID_UVC_REGION_OF_INTEREST_RECT` /
+  `V4L2_CID_UVC_REGION_OF_INTEREST_AUTO`), single-streaming-interface safety
+  filtering, session-end RAII restore plus lock-protected two-phase
+  `/var/lib/irlume/ir-roi/` crash recovery with updated AppArmor profiles,
+  paired post-ROI settle draining (`drain_pair_for_roi_settle`) with pre-ROI
+  probe and ViT-score clearing, and the `IRLUME_IR_FACE_ROI=0` rollback switch.
+
 - Add a zero-dependency static GitHub Pages landing site (`site/`) with dark
   mode (`Night IR`) default and opt-in light mode (`Optical Paper`), strict
   `'self'`-only CSP hygiene, de-inlined TUI walkthrough captures, interactive

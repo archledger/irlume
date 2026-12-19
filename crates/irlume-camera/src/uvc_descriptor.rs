@@ -2134,6 +2134,18 @@ impl CameraIdentity {
         mjpg_ir_evidence(&view, self.interface_number)
     }
 
+    /// Whether this fd's VideoControl function owns exactly one VideoStreaming
+    /// interface (`streaming_interfaces.len() == 1`), ensuring a Camera
+    /// Terminal ROI write cannot perturb a sibling RGB stream (ADR-0048 §2).
+    pub(crate) fn has_single_streaming_interface(&self) -> bool {
+        let Some(view) = active_descriptor_view(&self.descriptors, self.active_configuration)
+        else {
+            return false;
+        };
+        video_control_function(&view, self.interface_number)
+            .is_some_and(|func| func.streaming_interfaces.len() == 1)
+    }
+
     pub fn usb_id(&self) -> String {
         format!("{:04x}:{:04x}", self.vid, self.pid)
     }

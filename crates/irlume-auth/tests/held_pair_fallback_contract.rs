@@ -339,3 +339,105 @@ fn support_probe_publishes_and_traces_the_rgb_only_camera() {
         "the bare RGB capture omits detector, liveness, and stage trace evidence"
     );
 }
+
+#[test]
+fn fresh_pair_enroll_and_non_managed_auth_allow_one_washout_retry_while_assess_prepared_stays_one_shot(
+) {
+    let source = auth_source();
+
+    // Standalone one-shot assess_prepared passes None for roi_retry.
+    let assess = function(
+        &source,
+        "    fn assess_prepared(",
+        "\n    /// Assess a selected split capture",
+    );
+    let assess_call = assess
+        .split("self.assess_with_fresh_pair(")
+        .nth(1)
+        .expect("assess_prepared calls assess_with_fresh_pair");
+    let assess_args = assess_call.split(") {").next().unwrap();
+    assert!(
+        assess_args
+            .trim_end()
+            .trim_end_matches(',')
+            .trim_end()
+            .ends_with("None"),
+        "assess_prepared must pass roi_retry = None (one-shot) as its final argument"
+    );
+
+    // Enrollment capture_scan_loop passes Some(FreshPairRoiBudget { ..., preempt_on_stop: true }).
+    let scan_loop = function(&source, "    fn capture_scan_loop(", "\n    ///");
+    assert!(scan_loop.contains("FreshPairRoiBudget"));
+    assert!(scan_loop.contains("preempt_on_stop: true"));
+
+    // Non-managed authenticate_once passes self.authentication_deadline.map(...) with preempt_on_stop: false.
+    let auth_once = function(
+        &source,
+        "    fn authenticate_once(",
+        "\n    pub fn identify(",
+    );
+    assert!(auth_once.contains("FreshPairRoiBudget"));
+    assert!(auth_once.contains("preempt_on_stop: false"));
+
+    // Both fresh-pair and managed-pair ROI retry paths clear retained probe
+    // frames and vit_scores before drain_pair_for_roi_settle.
+    let fresh = function(
+        &source,
+        "    fn assess_with_fresh_pair_finish<T>(",
+        "\n    fn assess_full_with_operation(",
+    );
+    let apply_pos = fresh
+        .find("ir.apply_face_roi(")
+        .expect("fresh apply_face_roi");
+    let rgb_clear = fresh
+        .find("rgb.clear_retained_probe_frames()")
+        .expect("fresh rgb clear");
+    let ir_clear = fresh
+        .find("ir.clear_retained_probe_frames()")
+        .expect("fresh ir clear");
+    let vit_clear = fresh
+        .find("self.vit_scores.clear()")
+        .expect("fresh vit clear");
+    let settle = fresh
+        .find("irlume_camera::drain_pair_for_roi_settle(")
+        .expect("fresh settle drain");
+    let budget_recheck = fresh
+        .find("std::time::Instant::now() >= budget.deadline")
+        .expect("fresh budget.deadline recheck after settle");
+    let roi_applied_flag = fresh
+        .find("roi_applied = true;")
+        .expect("fresh roi_applied flag");
+    assert!(
+        apply_pos < rgb_clear
+            && rgb_clear < ir_clear
+            && ir_clear < vit_clear
+            && vit_clear < settle
+            && settle < budget_recheck
+            && budget_recheck < roi_applied_flag
+    );
+
+    let managed_src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/managed_pad.rs"))
+            .expect("read managed_pad.rs");
+    let managed = function(
+        &managed_src,
+        "    fn managed_concurrent_attempt<'c, 'd>(",
+        "\n    #[allow(clippy::too_many_arguments)]\n    fn prepare_managed_concurrent_sample(",
+    );
+    let m_apply = managed
+        .find("ir.apply_face_roi(")
+        .expect("managed apply_face_roi");
+    let m_rgb = managed
+        .find("rgb.clear_retained_probe_frames()")
+        .expect("managed rgb clear");
+    let m_ir = managed
+        .find("ir.clear_retained_probe_frames()")
+        .expect("managed ir clear");
+    let m_vit = managed
+        .find("engine.vit_scores.clear()")
+        .expect("managed vit clear");
+    let m_settle = managed
+        .find("irlume_camera::drain_pair_for_roi_settle(")
+        .expect("managed settle drain");
+    assert!(m_apply < m_rgb && m_rgb < m_ir && m_ir < m_vit && m_vit < m_settle);
+}

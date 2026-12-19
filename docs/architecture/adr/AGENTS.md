@@ -36,8 +36,8 @@ do, so sketch one in the PR early ([CONTRIBUTING.md](../../../.github/CONTRIBUTI
 Before camera or TUI work, read ADR-0007, 0023, 0024, 0027, 0028, 0029 and
 0030; before camera work, also ADR-0020, 0021, 0031 (YUYV-luma IR endpoints),
 0032 (split-pair authorization, admission posture and activation gates),
-0041, 0042 (embedded RGB and IR cameras) and 0045 (bounded pure-Rust MJPEG
-decoding); before self-test or verification-tier work, ADR-0046 (tier-aware
+0041, 0042 (embedded RGB and IR cameras), 0045 (bounded pure-Rust MJPEG
+decoding) and 0048 (washout-only native-IR UVC 1.50 Face-AE ROI); before self-test or verification-tier work, ADR-0046 (tier-aware
 `Request::VerifyTest`); before inference backend or runtime work, ADR-0043
 (machine-wide backend selection), ADR-0044 (bundled ONNX Runtime built without
 telemetry) and ADR-0047 (host-local prepacked ONNX model cache).

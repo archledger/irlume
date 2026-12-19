@@ -264,11 +264,11 @@ fn standing_nodes_are_built_in(rgb_class: &str, ir_class: Option<&str>) -> bool 
 struct Rescue(irlume_vision::BlazeRescue);
 
 impl Rescue {
-    fn detect_top(
+    fn detect_top_with_ambiguity(
         &mut self,
         view: &align::RgbView<'_>,
-    ) -> irlume_common::Result<Option<([f32; 4], f32)>> {
-        self.0.detect_top(view)
+    ) -> irlume_common::Result<Option<([f32; 4], f32, bool)>> {
+        self.0.detect_top_with_ambiguity(view)
     }
 }
 
@@ -375,11 +375,15 @@ pub use authentication_window::AuthenticationWindow;
 use identity_arms::{ir_match_in, IrMatch};
 mod grouped_auth;
 mod guidance;
+mod ir_washout_roi;
 mod managed_pad;
 
 struct DeferredAssessment<I> {
     assessment: Assessment,
     identity: I,
+    /// Private, non-serialized washout ROI candidate populated strictly when
+    /// ADR-0048 INV-1/2/3/8 hold; never serialized or exposed in diagnostics.
+    ir_washout_roi: Option<ir_washout_roi::IrWashoutCandidate>,
 }
 
 struct IdentityImage {
@@ -456,6 +460,7 @@ enum PreparedPairAuthentication {
     PresenceRefused {
         assessment: Box<Assessment>,
         kind: OutcomeKind,
+        ir_washout_roi: Option<ir_washout_roi::IrWashoutCandidate>,
     },
 }
 
@@ -5679,9 +5684,18 @@ impl Engine {
     /// Returns a Detection shaped exactly like YuNet's, or None when either
     /// optional model is absent or no face clears the threshold.
     fn rescue_detect(&mut self, view: &align::RgbView<'_>, tag: &str) -> Option<Detection> {
+        self.rescue_detect_with_ambiguity(view, tag)
+            .map(|(det, _)| det)
+    }
+
+    fn rescue_detect_with_ambiguity(
+        &mut self,
+        view: &align::RgbView<'_>,
+        tag: &str,
+    ) -> Option<(Detection, bool)> {
         let blaze = self.blaze.as_mut()?;
         let mesh = self.mesh.as_mut()?;
-        let (bbox, score) = blaze.detect_top(view).ok().flatten()?;
+        let (bbox, score, ambiguous) = blaze.detect_top_with_ambiguity(view).ok().flatten()?;
         // (both rescue variants return the same coarse-box contract; the
         // mesh refine below is what turns either into alignment landmarks)
         let lm = mesh.landmarks(view, &bbox, 0.25).ok()?;
@@ -5703,12 +5717,17 @@ impl Engine {
         let (le, re) = if e1.0 <= e2.0 { (e1, e2) } else { (e2, e1) };
         let (m1, m2) = (lm[61], lm[291]);
         let (ml, mr) = if m1.0 <= m2.0 { (m1, m2) } else { (m2, m1) };
-        irlume_common::dlog!("detect({tag}): blaze rescue fired (score {score:.2})");
-        Some(Detection {
-            bbox,
-            score,
-            landmarks: [le, re, lm[1], ml, mr],
-        })
+        irlume_common::dlog!(
+            "detect({tag}): blaze rescue fired (score {score:.2}, ambiguous={ambiguous})"
+        );
+        Some((
+            Detection {
+                bbox,
+                score,
+                landmarks: [le, re, lm[1], ml, mr],
+            },
+            ambiguous,
+        ))
     }
 
     pub fn has_mesh(&self) -> bool {
@@ -5827,6 +5846,7 @@ impl Engine {
                             &operation,
                             diagnostics,
                             &(),
+                            None,
                         ) {
                             Ok(assessment) => {
                                 drop(held_cams);
@@ -6216,6 +6236,7 @@ impl Engine {
         let DeferredAssessment {
             mut assessment,
             identity: (rgb_image, _),
+            ..
         } = self.assess_rgb_only_frame_deferred(rgb, diagnostics)?;
         self.check_request_active()?;
         report_existing_rgb(observer, rgb_image.as_ref());
@@ -6404,6 +6425,7 @@ impl Engine {
                 }),
                 None,
             ),
+            ir_washout_roi: None,
         })
     }
 
@@ -6420,6 +6442,7 @@ impl Engine {
 
     /// Fresh streams for every assessment: caller work between attempts must
     /// never leave a reusable mmap queue overflowing while nobody drains it.
+    #[allow(clippy::too_many_arguments)]
     fn assess_with_fresh_pair(
         &mut self,
         rgb: &irlume_camera::RgbCamera,
@@ -6428,6 +6451,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         observer: &dyn EnrollmentObserver,
+        roi_retry: Option<ir_washout_roi::FreshPairRoiBudget<'_>>,
     ) -> Result<Assessment, CapturePathError> {
         self.assess_with_fresh_pair_finish(
             rgb,
@@ -6435,6 +6459,7 @@ impl Engine {
             mode,
             operation,
             diagnostics,
+            roi_retry,
             |engine, evidence| {
                 report_existing_rgb(observer, evidence.identity.0.as_ref());
                 engine
@@ -6444,6 +6469,7 @@ impl Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assess_with_fresh_pair_finish<T>(
         &mut self,
         rgb: &irlume_camera::RgbCamera,
@@ -6451,6 +6477,7 @@ impl Engine {
         mode: Option<&CaptureModeSelection>,
         operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        roi_retry: Option<ir_washout_roi::FreshPairRoiBudget<'_>>,
         finish: impl FnOnce(&mut Self, DeferredAssessment<PairIdentity>) -> Result<T, CapturePathError>,
     ) -> Result<T, CapturePathError> {
         let setup_error = |reason, error| concurrent_setup_error(mode, diagnostics, reason, error);
@@ -6484,6 +6511,85 @@ impl Engine {
             rate.map_err(|error| {
                 setup_error(RuntimeDegradation::PairRateEstablishmentFailure, error)
             })?;
+            if let Some(budget) = roi_retry {
+                let sample_started = std::time::Instant::now();
+                let evidence = self.assess_full_with_finish(
+                    Some((rgb, ir)),
+                    mode,
+                    operation,
+                    diagnostics,
+                    |_, evidence| Ok(evidence),
+                )?;
+                let sample_cost = sample_started.elapsed();
+                let mut roi_applied = false;
+                if let Some(cand) = evidence.ir_washout_roi {
+                    if let Some(observer) = budget.observer {
+                        observer.check().map_err(CapturePathError::Other)?;
+                    }
+                    if budget.preempt_on_stop && self.should_stop() {
+                        return Err(CapturePathError::Other(irlume_common::Error::Preempted(
+                            "an authentication needed the camera; nothing was saved, please retry"
+                                .into(),
+                        )));
+                    }
+                    self.check_request_active()
+                        .map_err(CapturePathError::Other)?;
+                    let remaining = budget
+                        .deadline
+                        .saturating_duration_since(std::time::Instant::now());
+                    if let Some(settle_cap) = ir_washout_roi::roi_settle_cap(remaining, sample_cost)
+                    {
+                        if ir.apply_face_roi(cand.norm_bbox)
+                            == irlume_camera::ir_roi::RoiApplyOutcome::Applied
+                        {
+                            rgb.clear_retained_probe_frames();
+                            ir.clear_retained_probe_frames();
+                            self.vit_scores.clear();
+                            let settle_deadline = std::time::Instant::now() + settle_cap;
+                            irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
+                                .map_err(|error| {
+                                    if matches!(
+                                        error,
+                                        irlume_common::Error::Preempted(_)
+                                            | irlume_common::Error::DeadlineExpired
+                                    ) {
+                                        CapturePathError::Other(error)
+                                    } else {
+                                        setup_error(
+                                            RuntimeDegradation::ConcurrentCaptureFailure,
+                                            error,
+                                        )
+                                    }
+                                })?;
+                            if let Some(observer) = budget.observer {
+                                observer.check().map_err(CapturePathError::Other)?;
+                            }
+                            if budget.preempt_on_stop && self.should_stop() {
+                                return Err(CapturePathError::Other(
+                                    irlume_common::Error::Preempted(
+                                        "an authentication needed the camera; nothing was saved, please retry"
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                            self.check_request_active()
+                                .map_err(CapturePathError::Other)?;
+                            // Recheck caller-supplied budget deadline (for example
+                            // enrollment's separate inactivity budget) before
+                            // launching a second full assessment; returning the
+                            // first evidence preserves the outer enrollment loop's
+                            // short-capture inactivity handling.
+                            if std::time::Instant::now() >= budget.deadline {
+                                return finish(self, evidence);
+                            }
+                            roi_applied = true;
+                        }
+                    }
+                }
+                if !roi_applied {
+                    return finish(self, evidence);
+                }
+            }
             self.assess_full_with_finish(Some((rgb, ir)), mode, operation, diagnostics, finish)
         });
         self.arm_finalization();
@@ -7336,6 +7442,7 @@ impl Engine {
             ir_faces.len(),
             ir_top.as_ref().map(|f| f.score).unwrap_or(0.0)
         );
+        let mut ir_rescue_ambiguous = false;
         if ir_top.is_none() {
             // rescue_detect needs the mesh path over RGB-shaped data; the
             // grey view expands here only on the (rare) rescue path.
@@ -7344,7 +7451,10 @@ impl Engine {
                 width: ir.width,
                 height: ir.height,
             };
-            ir_top = self.rescue_detect(&iv, "ir");
+            if let Some((det, ambiguous)) = self.rescue_detect_with_ambiguity(&iv, "ir") {
+                ir_top = Some(det);
+                ir_rescue_ambiguous = ambiguous;
+            }
         }
         self.check_request_active()?;
 
@@ -7560,7 +7670,7 @@ impl Engine {
                     sequential_pair: false, // rejected pair: no pair survives
                     split_pair,
                     paired_landmarks: None,
-                }, identity: (None, None) });
+                }, identity: (None, None), ir_washout_roi: None });
             }
         };
         if stale_pair_reason.is_some() {
@@ -7661,6 +7771,7 @@ impl Engine {
             ir_top.as_ref(),
             (ir.width, ir.height),
         );
+        let stale_pair = stale_pair_reason.is_some();
         let (verdict, cues, reason) = match stale_pair_reason {
             // A stale pair never reached the gate; the default cues carry no
             // typed cause, which is the correct classification for it.
@@ -7828,6 +7939,41 @@ impl Engine {
             verdict, &signals,
         ));
 
+        // Compute washout-only native-IR ROI candidate on the RAW unsubtracted
+        // frame BEFORE identity deferral (ADR-0048 §1, INV-1/2/3/8).
+        let raw_ir_face_brightness = ir_top
+            .as_ref()
+            .map(|f| {
+                mean_in_bbox(
+                    ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data),
+                    ir.width,
+                    ir.height,
+                    &f.bbox,
+                )
+            })
+            .unwrap_or(0.0);
+        // A BlazeFace rescue that saw a distinct second face above floor is
+        // ambiguous and must not drive an exposure ROI write (ADR-0048 INV-3).
+        let roi_ir_count = if ir_faces.is_empty() && ir_rescue_ambiguous {
+            2
+        } else {
+            ir_count
+        };
+        let ir_washout_roi =
+            ir_washout_roi::ir_washout_roi_candidate(&ir_washout_roi::IrWashoutInputs {
+                verdict,
+                stale_pair,
+                rgb_face_present: rgb_top.is_some(),
+                rgb_pad,
+                ir_pad,
+                ir_ceiling_known: signals.ir_ceiling_known,
+                ir_count: roi_ir_count,
+                ir_top: ir_top.as_ref(),
+                ir_dims: (ir.width, ir.height),
+                face_frac: signals.face_frac,
+                ir_saturated_frac: signals.ir_saturated_frac,
+                raw_ir_face_brightness,
+            });
         let assessment = Assessment {
             verdict,
             reason,
@@ -7882,6 +8028,7 @@ impl Engine {
                     face,
                 }),
             ),
+            ir_washout_roi,
         })
     }
 
@@ -7900,6 +8047,7 @@ impl Engine {
         let DeferredAssessment {
             mut assessment,
             identity: (rgb, ir),
+            ..
         } = evidence;
         self.check_request_active()?;
         match (rgb, ir) {
@@ -9167,7 +9315,22 @@ impl Engine {
                 .map_err(CapturePathError::from)
         };
         let prepared = if let Some((rgb, ir)) = cameras {
-            self.assess_with_fresh_pair_finish(rgb, ir, mode, operation, diagnostics, finish)
+            let roi_retry =
+                self.authentication_deadline
+                    .map(|deadline| ir_washout_roi::FreshPairRoiBudget {
+                        deadline,
+                        observer: None,
+                        preempt_on_stop: false,
+                    });
+            self.assess_with_fresh_pair_finish(
+                rgb,
+                ir,
+                mode,
+                operation,
+                diagnostics,
+                roi_retry,
+                finish,
+            )
         } else {
             let prepared = self.assess_full_with_finish(None, mode, operation, diagnostics, finish);
             // A completed one-shot pair capture opened and released its own
@@ -9249,6 +9412,7 @@ impl Engine {
             return Ok(PreparedPairAuthentication::PresenceRefused {
                 assessment: Box::new(evidence.assessment),
                 kind,
+                ir_washout_roi: evidence.ir_washout_roi,
             });
         }
         let mut assessment = materialize(self, evidence)?;
@@ -9293,7 +9457,9 @@ impl Engine {
                 self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)?
             }
             PreparedPairAuthentication::Refused(outcome) => outcome,
-            PreparedPairAuthentication::PresenceRefused { assessment, kind } => {
+            PreparedPairAuthentication::PresenceRefused {
+                assessment, kind, ..
+            } => {
                 self.last_attempt_facts = AttemptFacts::from_assessment(&assessment);
                 self.attempt_boundary_refusal(enr, &assessment)
                     .unwrap_or_else(|| {
@@ -10322,6 +10488,11 @@ impl Engine {
                         operation,
                         policy.diagnostics,
                         policy.observer,
+                        Some(ir_washout_roi::FreshPairRoiBudget {
+                            deadline: last_progress + Self::enrollment_capture_budget(),
+                            observer: Some(policy.observer),
+                            preempt_on_stop: true,
+                        }),
                     ),
                     None if policy.use_ir => self.assess_full_observed(
                         None,

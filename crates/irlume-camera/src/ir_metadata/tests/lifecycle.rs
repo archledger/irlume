@@ -616,7 +616,7 @@ pub(crate) fn composed_startup_log(
     let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
     let mut payload = vec![0u8; 28];
     payload[10] = 18;
-    payload[11] = 2; // UVC EOF, then one complete illumination item
+    payload[11] = 0x82; // UVC EOH | EOF, then one complete illumination item
     payload[12..16].copy_from_slice(&METADATA_ID_FRAME_ILLUMINATION.to_le_bytes());
     payload[16..20].copy_from_slice(&16u32.to_le_bytes());
     payload[20..24].copy_from_slice(&1u32.to_le_bytes());

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Minimum jump in `CLOCK_BOOTTIME - CLOCK_MONOTONIC` treated as a suspend
 /// cycle rather than inter-syscall scheduling jitter.
-pub(crate) const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(5);
+pub const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub(crate) struct SuspendTracker {
@@ -95,6 +95,15 @@ fn mark_suspend_resumed_with(read_clocks: impl FnOnce() -> Option<(Duration, Dur
     }
     crate::rate_amortization::invalidate_all();
     crate::ir_emitter::clear_override_memo();
+}
+
+/// Read the current `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend-duration offset
+/// without modifying the suspend tracker state.
+#[must_use]
+pub fn suspend_clock_offset() -> Option<Duration> {
+    let monotonic = read_clock(libc::CLOCK_MONOTONIC)?;
+    let boottime = read_clock(libc::CLOCK_BOOTTIME)?;
+    Some(boottime.saturating_sub(monotonic))
 }
 
 /// Record an explicit host resume notification (such as `logind`

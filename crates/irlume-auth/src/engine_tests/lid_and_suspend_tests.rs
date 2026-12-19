@@ -678,10 +678,11 @@ fn enrollment_camera_preparation_paths_trigger_suspend_invalidation() {
 fn resume_backoff_window_arms_without_double_extending_on_subsequent_clock_gap() {
     let slot = std::sync::Mutex::new(None);
     let t0 = std::time::Instant::now();
+    let off1 = Some(Duration::from_secs(100));
     assert_eq!(crate::resume_backoff_deadline_at(&slot, t0), None);
 
     // PrepareForSleep(false) arms a 10 s window starting at t0.
-    crate::record_host_resume_at(&slot, t0, true);
+    crate::record_host_resume_at(&slot, t0, off1, true);
     let expected_end = t0 + crate::RESUME_BACKOFF_WINDOW;
     assert_eq!(
         crate::resume_backoff_deadline_at(&slot, t0),
@@ -692,34 +693,62 @@ fn resume_backoff_window_arms_without_double_extending_on_subsequent_clock_gap()
         Some(expected_end)
     );
 
-    // Subsequent clock-gap detection inside the active window must NOT extend it.
-    crate::record_host_resume_at(&slot, t0 + Duration::from_secs(3), false);
+    // Racing clock-gap detection for the SAME suspend cycle (offset unchanged)
+    // inside the active window must NOT extend it.
+    crate::record_host_resume_at(&slot, t0 + Duration::from_secs(3), off1, false);
     assert_eq!(
         crate::resume_backoff_deadline_at(&slot, t0 + Duration::from_secs(3)),
         Some(expected_end)
     );
 
-    // At exactly 10 s (and 11 s), the window expires.
-    assert_eq!(crate::resume_backoff_deadline_at(&slot, expected_end), None);
+    // Distinct second suspend cycle (boottime - monotonic jumped by >= 5 s)
+    // after only 9 s of awake monotonic time MUST re-arm a full fresh 10 s window.
+    let t_second_wake = t0 + Duration::from_secs(9);
+    let off2 = Some(Duration::from_secs(160));
+    crate::record_host_resume_at(&slot, t_second_wake, off2, false);
+    let second_end = t_second_wake + crate::RESUME_BACKOFF_WINDOW;
     assert_eq!(
-        crate::resume_backoff_deadline_at(&slot, t0 + Duration::from_secs(11)),
+        crate::resume_backoff_deadline_at(&slot, t_second_wake),
+        Some(second_end),
+        "distinct suspend cycle must re-arm a fresh 10 s backoff window"
+    );
+
+    // At exactly 10 s after the second wake (and 11 s), the window expires.
+    assert_eq!(crate::resume_backoff_deadline_at(&slot, second_end), None);
+    assert_eq!(
+        crate::resume_backoff_deadline_at(&slot, t_second_wake + Duration::from_secs(11)),
         None
     );
 
-    // After expiry, a clock-gap detection arms a fresh 10 s window.
-    let t1 = t0 + Duration::from_secs(11);
-    crate::record_host_resume_at(&slot, t1, false);
+    // After expiry, a lazy clock-gap detection arms a fresh 10 s window.
+    let t1 = t_second_wake + Duration::from_secs(11);
+    let off3 = Some(Duration::from_secs(200));
+    crate::record_host_resume_at(&slot, t1, off3, false);
     assert_eq!(
         crate::resume_backoff_deadline_at(&slot, t1),
         Some(t1 + crate::RESUME_BACKOFF_WINDOW)
     );
 
     // A fresh explicit notify_host_resumed always re-arms from the new wake time.
-    let t2 = t0 + Duration::from_secs(14);
-    crate::record_host_resume_at(&slot, t2, true);
+    let t2 = t1 + Duration::from_secs(3);
+    crate::record_host_resume_at(&slot, t2, off3, true);
     assert_eq!(
         crate::resume_backoff_deadline_at(&slot, t2),
         Some(t2 + crate::RESUME_BACKOFF_WINDOW)
+    );
+
+    // Legacy single-attempt mode (auth_deadline == None): sleep cap uses the
+    // resume window instead of an already-past request_window.deadline.
+    let started = std::time::Instant::now();
+    let resume_end = started + Duration::from_secs(8);
+    assert_eq!(
+        crate::resolve_resume_backoff_sleep_cap(started, Some(resume_end), None),
+        resume_end
+    );
+    let shorter_auth = started + Duration::from_secs(3);
+    assert_eq!(
+        crate::resolve_resume_backoff_sleep_cap(started, Some(resume_end), Some(shorter_auth)),
+        shorter_auth
     );
 }
 

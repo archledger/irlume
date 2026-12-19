@@ -2322,3 +2322,464 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();
 }
+
+#[test]
+fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_touches_spoof_or_pad_errors(
+) {
+    struct RestoreAeEnv(Option<std::ffi::OsString>);
+    impl RestoreAeEnv {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("IRLUME_AE_OSCILLATION_RETRY");
+            match val {
+                Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
+                None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for RestoreAeEnv {
+        fn drop(&mut self) {
+            match self.0.as_ref() {
+                Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
+                None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
+            }
+        }
+    }
+
+    let _guard = env_guard();
+    let _unset = RestoreAeEnv::set(None);
+    let mut s = shared();
+    let engine = &mut s.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+
+    // 1. PairWindows::reset_vote_count_preserving_monotonicity keeps previous window
+    // monotonicity while resetting sample count so a post-retry 5-vote run satisfies complete_vote.
+    let base = Instant::now();
+    let mut windows = crate::managed_pad::PairWindows::default();
+    let w = |a_ms: u64, b_ms: u64| irlume_camera::CaptureWindow {
+        start: base + Duration::from_millis(a_ms),
+        end: base + Duration::from_millis(b_ms),
+    };
+    for i in 0..3u64 {
+        assert!(windows.advance(w(i * 10 + 1, i * 10 + 5), w(i * 10 + 1, i * 10 + 5)));
+    }
+    windows.reset_vote_count_preserving_monotonicity();
+    // Stale/overlapping window MUST still be rejected after reset.
+    assert!(!windows.advance(w(20, 25), w(20, 25)));
+    for i in 3..8u64 {
+        assert!(windows.advance(w(i * 10 + 1, i * 10 + 5), w(i * 10 + 1, i * 10 + 5)));
+    }
+    let mut live_ready = materialize_synthetic_pair(visible_pair_sample(engine, 1, 0.2, false));
+    live_ready.rgb_pad = PadEvidence::Score(0.2);
+    let ready_res = Ok(PreparedPairAuthentication::Ready(Box::new(live_ready)));
+    assert!(windows.complete_vote(&ready_res));
+
+    // 2. Oscillating RgbPadPending (sigma > 12.0) triggers exactly 1 ae_oscillation_retry
+    // and then recovers on the next clean sample; a second oscillating cycle is capped at 1.
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(10);
+    let mut resets = 0usize;
+    let mut calls = 0usize;
+    let mut unit = ();
+    let res = engine
+        .collect_concurrent_with_pair_roi_and_ae(
+            &mut unit,
+            deadline,
+            |engine, _, _| {
+                calls += 1;
+                clock.set(clock.get() + Duration::from_millis(100));
+                let bright = [80.0, 120.0, 160.0, 200.0, 240.0][(calls - 1) % 5];
+                engine.last_sample_brightness = Some(crate::ae_convergence::SampleFaceBrightness {
+                    rgb: Some(bright),
+                    raw_ir: Some(bright),
+                });
+                Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                    OutcomeKind::RgbPadPending,
+                    "pending",
+                )))
+            },
+            |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+            |_engine, _, reset_windows| {
+                assert!(
+                    reset_windows,
+                    "clean-start AE oscillation retry should reset window sample count"
+                );
+                resets += 1;
+            },
+            &(),
+            || clock.get(),
+        )
+        .ok()
+        .expect("oscillating pending should settle cleanly after capped retry");
+    assert_eq!(
+        resets, 1,
+        "AE oscillation retry must be hard-capped at 1 per request"
+    );
+    assert_eq!(calls, VIT_PAD_VOTE_N * 2);
+    assert!(matches!(
+        res,
+        PreparedPairAuthentication::Refused(Outcome {
+            kind: OutcomeKind::RgbPadPending,
+            ..
+        })
+    ));
+
+    // 3. Converged RgbPadPending (sigma <= 12.0) incurs 0 AE-oscillation retries.
+    let mut steady_resets = 0usize;
+    let mut steady_calls = 0usize;
+    let clock2 = std::cell::Cell::new(start);
+    let _ = engine
+        .collect_concurrent_with_pair_roi_and_ae(
+            &mut unit,
+            deadline,
+            |engine, _, _| {
+                steady_calls += 1;
+                clock2.set(clock2.get() + Duration::from_millis(100));
+                engine.last_sample_brightness = Some(crate::ae_convergence::SampleFaceBrightness {
+                    rgb: Some(130.0),
+                    raw_ir: Some(140.0),
+                });
+                Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                    OutcomeKind::RgbPadPending,
+                    "pending",
+                )))
+            },
+            |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+            |_, _, _| steady_resets += 1,
+            &(),
+            || clock2.get(),
+        )
+        .ok()
+        .expect("steady pending should settle");
+    assert_eq!(steady_resets, 0);
+    assert_eq!(steady_calls, VIT_PAD_VOTE_N);
+
+    // 4. ADR-0048 washout ROI Applied clears brightness tracker and suppresses ae_oscillation_retry
+    // on that cycle so pre-ROI oscillation cannot spuriously trigger a retry post-ROI.
+    let mut roi_ae_resets = 0usize;
+    let mut roi_calls = 0usize;
+    let clock3 = std::cell::Cell::new(start);
+    let _ = engine
+        .collect_concurrent_with_pair_roi_and_ae(
+            &mut unit,
+            deadline,
+            |engine, _, _| {
+                roi_calls += 1;
+                clock3.set(clock3.get() + Duration::from_millis(100));
+                match roi_calls {
+                    1 | 2 => {
+                        let b = if roi_calls == 1 { 80.0 } else { 150.0 };
+                        engine.last_sample_brightness =
+                            Some(crate::ae_convergence::SampleFaceBrightness {
+                                rgb: Some(b),
+                                raw_ir: Some(b),
+                            });
+                        Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::RgbPadPending,
+                            "pending",
+                        )))
+                    }
+                    3 => {
+                        let mut ev = visible_pair_sample(engine, 3, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped".into();
+                        ev.assessment.raw_ir_face_brightness = Some(240.0);
+                        ev.assessment.raw_rgb_face_brightness = Some(230.0);
+                        ev.assessment.signals.rgb_face_brightness = 230.0;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.30,
+                            raw_ir_face_brightness: 240.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    4 => {
+                        let mut ev = visible_pair_sample(engine, 4, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "post-roi still framed".into();
+                        ev.assessment.raw_ir_face_brightness = Some(135.0);
+                        ev.assessment.raw_rgb_face_brightness = Some(135.0);
+                        ev.assessment.signals.rgb_face_brightness = 135.0;
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                    _ => {
+                        let mut ev = visible_pair_sample(engine, 5, 0.2, false);
+                        ev.assessment.raw_ir_face_brightness = Some(135.0);
+                        ev.assessment.raw_rgb_face_brightness = Some(135.0);
+                        ev.assessment.signals.rgb_face_brightness = 135.0;
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied),
+            |_, _, _| roi_ae_resets += 1,
+            &(),
+            || clock3.get(),
+        )
+        .ok()
+        .expect("ROI scenario should settle");
+    assert_eq!(
+        roi_ae_resets, 0,
+        "ADR-0048 ROI Applied must clear pre-ROI brightness samples and suppress ae_oscillation_retry"
+    );
+
+    // 5. Spoof, SpoofNoIrFace, ExposureUnmeasurable, dark-IR, and PAD execution failures
+    // NEVER trigger ae_oscillation_retry.
+    for case in [
+        "spoof",
+        "spoof_no_ir",
+        "unmeasurable",
+        "dark_ir",
+        "pad_failure",
+    ] {
+        let mut bad_resets = 0usize;
+        let mut idx = 0usize;
+        let clk = std::cell::Cell::new(start);
+        let _ = engine
+            .collect_concurrent_with_pair_roi_and_ae(
+                &mut unit,
+                deadline,
+                |engine, _, _| {
+                    idx += 1;
+                    clk.set(clk.get() + Duration::from_millis(100));
+                    if idx <= 3 {
+                        let b = [70.0, 140.0, 230.0][idx - 1];
+                        engine.last_sample_brightness =
+                            Some(crate::ae_convergence::SampleFaceBrightness {
+                                rgb: Some(b),
+                                raw_ir: Some(b),
+                            });
+                        return Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::RgbPadPending,
+                            "pending",
+                        )));
+                    }
+                    let mut a =
+                        materialize_synthetic_pair(visible_pair_sample(engine, 4, 0.2, false));
+                    a.raw_ir_face_brightness = Some(250.0);
+                    a.raw_rgb_face_brightness = Some(250.0);
+                    a.signals.rgb_face_brightness = 250.0;
+                    match case {
+                        "spoof" => {
+                            a.verdict = Verdict::Spoof;
+                            a.deny_cause = irlume_liveness::DenyCause::Other;
+                        }
+                        "spoof_no_ir" => {
+                            a.verdict = Verdict::Spoof;
+                            a.deny_cause = irlume_liveness::DenyCause::NoIrFace;
+                            if idx > 4 {
+                                a.verdict = Verdict::Spoof;
+                                a.deny_cause = irlume_liveness::DenyCause::Other;
+                                return Ok(PreparedPairAuthentication::Ready(Box::new(a)));
+                            }
+                            return Ok(PreparedPairAuthentication::PresenceRefused {
+                                assessment: Box::new(a),
+                                kind: OutcomeKind::SpoofNoIrFace,
+                                ir_washout_roi: None,
+                            });
+                        }
+                        "unmeasurable" => {
+                            a.verdict = Verdict::Uncertain;
+                            a.deny_cause = irlume_liveness::DenyCause::ExposureUnmeasurable;
+                        }
+                        "dark_ir" => {
+                            a.verdict = Verdict::Uncertain;
+                            a.embedding = None;
+                            a.ir_embedding = Some(vec![0.1; 512]);
+                        }
+                        "pad_failure" => {
+                            a.verdict = Verdict::Uncertain;
+                            a.rgb_pad = PadEvidence::InferenceFailed;
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(PreparedPairAuthentication::Ready(Box::new(a)))
+                },
+                |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+                |_, _, _| bad_resets += 1,
+                &(),
+                || clk.get(),
+            )
+            .ok()
+            .expect("excluded refusal case must return directly");
+        assert_eq!(
+            bad_resets, 0,
+            "{case} must never trigger ae_oscillation_retry"
+        );
+    }
+
+    // 6. Prior non-AE presence retry preserves PairWindows sample count (reset_windows == false)
+    // so IrRateRenewal cannot renew after earlier misses.
+    {
+        let mut prior_reset_flags = Vec::new();
+        let mut idx = 0usize;
+        let clk = std::cell::Cell::new(start);
+        let _ = engine
+            .collect_concurrent_with_pair_roi_and_ae(
+                &mut unit,
+                deadline,
+                |engine, _, _| {
+                    idx += 1;
+                    clk.set(clk.get() + Duration::from_millis(100));
+                    if idx == 1 {
+                        // First miss has only 1 sample (< 3) -> normal presence_retry (presence_retries = 1).
+                        let mut a =
+                            materialize_synthetic_pair(visible_pair_sample(engine, 1, 0.2, false));
+                        a.verdict = Verdict::Uncertain;
+                        a.raw_rgb_face_brightness = Some(80.0);
+                        a.raw_ir_face_brightness = Some(80.0);
+                        return Ok(PreparedPairAuthentication::PresenceRefused {
+                            assessment: Box::new(a),
+                            kind: OutcomeKind::Uncertain,
+                            ir_washout_roi: None,
+                        });
+                    }
+                    if idx == 2 {
+                        engine.last_sample_brightness =
+                            Some(crate::ae_convergence::SampleFaceBrightness {
+                                rgb: Some(150.0),
+                                raw_ir: Some(150.0),
+                            });
+                        return Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::RgbPadPending,
+                            "pending",
+                        )));
+                    }
+                    if idx == 3 {
+                        // Now [80, 150, 230] oscillates -> AE retry triggers with reset_windows == false.
+                        let mut a =
+                            materialize_synthetic_pair(visible_pair_sample(engine, 3, 0.2, false));
+                        a.verdict = Verdict::Uncertain;
+                        a.raw_rgb_face_brightness = Some(230.0);
+                        a.raw_ir_face_brightness = Some(230.0);
+                        return Ok(PreparedPairAuthentication::PresenceRefused {
+                            assessment: Box::new(a),
+                            kind: OutcomeKind::Uncertain,
+                            ir_washout_roi: None,
+                        });
+                    }
+                    let a = materialize_synthetic_pair(visible_pair_sample(engine, 4, 0.2, false));
+                    Ok(PreparedPairAuthentication::Ready(Box::new(a)))
+                },
+                |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+                |_, _, reset_windows| prior_reset_flags.push(reset_windows),
+                &(),
+                || clk.get(),
+            )
+            .ok()
+            .expect("prior presence retry + AE retry should settle");
+        assert_eq!(
+            prior_reset_flags,
+            vec![false],
+            "AE retry after a prior non-AE presence retry must not reset window sample count"
+        );
+    }
+
+    // 7. Deadline budget check rejects AE retry when remaining < costliest_sample + 250ms,
+    // including when an unsuccessful on_washout_roi call consumes remaining time.
+    {
+        let tight_deadline = start + Duration::from_millis(600);
+        let mut tight_resets = 0usize;
+        let mut idx = 0usize;
+        let clk = std::cell::Cell::new(start);
+        let _ = engine
+            .collect_concurrent_with_pair_roi_and_ae(
+                &mut unit,
+                tight_deadline,
+                |engine, _, _| {
+                    idx += 1;
+                    clk.set(clk.get() + Duration::from_millis(100));
+                    if idx <= 2 {
+                        let b = if idx == 1 { 70.0 } else { 150.0 };
+                        engine.last_sample_brightness =
+                            Some(crate::ae_convergence::SampleFaceBrightness {
+                                rgb: Some(b),
+                                raw_ir: Some(b),
+                            });
+                        return Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::RgbPadPending,
+                            "pending",
+                        )));
+                    }
+                    // At t=300ms, remaining=300ms (< costliest 100ms + 250ms = 350ms),
+                    // and after Rejected ROI burns 50ms remaining=250ms -> no AE retry.
+                    let mut a =
+                        materialize_synthetic_pair(visible_pair_sample(engine, 3, 0.2, false));
+                    a.verdict = Verdict::Uncertain;
+                    a.raw_ir_face_brightness = Some(240.0);
+                    a.raw_rgb_face_brightness = Some(240.0);
+                    if idx == 3 {
+                        return Ok(PreparedPairAuthentication::PresenceRefused {
+                            assessment: Box::new(a),
+                            kind: OutcomeKind::Uncertain,
+                            ir_washout_roi: Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                ir_saturated_frac: 0.30,
+                                raw_ir_face_brightness: 240.0,
+                            }),
+                        });
+                    }
+                    Ok(PreparedPairAuthentication::Ready(Box::new(a)))
+                },
+                |_, _, _, _, _| {
+                    clk.set(clk.get() + Duration::from_millis(50));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Rejected)
+                },
+                |_, _, _| tight_resets += 1,
+                &(),
+                || clk.get(),
+            )
+            .ok()
+            .expect("tight deadline case must settle");
+        assert_eq!(
+            tight_resets, 0,
+            "AE oscillation retry must not fire when remaining < costliest_sample + settle_overhead"
+        );
+    }
+
+    // 8. Rollback env IRLUME_AE_OSCILLATION_RETRY=0 disables the retry cleanly.
+    {
+        let _off = RestoreAeEnv::set(Some("0"));
+        let mut off_resets = 0usize;
+        let mut off_calls = 0usize;
+        let clk_off = std::cell::Cell::new(start);
+        let _ = engine
+            .collect_concurrent_with_pair_roi_and_ae(
+                &mut unit,
+                deadline,
+                |engine, _, _| {
+                    off_calls += 1;
+                    clk_off.set(clk_off.get() + Duration::from_millis(100));
+                    let b = [80.0, 120.0, 160.0, 200.0, 240.0][(off_calls - 1) % 5];
+                    engine.last_sample_brightness =
+                        Some(crate::ae_convergence::SampleFaceBrightness {
+                            rgb: Some(b),
+                            raw_ir: Some(b),
+                        });
+                    Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                        OutcomeKind::RgbPadPending,
+                        "pending",
+                    )))
+                },
+                |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+                |_, _, _| off_resets += 1,
+                &(),
+                || clk_off.get(),
+            )
+            .ok()
+            .expect("rollback disabled should settle");
+        assert_eq!(off_resets, 0);
+        assert_eq!(off_calls, VIT_PAD_VOTE_N);
+    }
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}

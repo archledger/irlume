@@ -1440,8 +1440,13 @@ pub(crate) enum RgbRoiResetOutcome {
     Unsupported,
     /// Check was skipped or failed safely without changing hardware ROI (for
     /// example already checked in this stream epoch, gate refusal, ioctl error,
-    /// out-of-bounds `DEF`, or ignored/undone readback mismatch).
+    /// out-of-bounds `DEF`, or an ignored write whose readback stayed at
+    /// `displaced`).
     Skipped(&'static str),
+    /// `SET_EXT_CTRLS` moved (or may have moved) hardware ROI and best-effort
+    /// undo confirmed returning to `displaced`, so RAII restore is NOT armed,
+    /// but callers must still invalidate retained probe frames and AE warm-up.
+    SkippedMoved(&'static str),
     /// `SET_EXT_CTRLS` returned `Ok(())`, readback did not confirm `DEF`, and
     /// best-effort undo did not confirm returning to `displaced`, so hardware
     /// ROI may have moved and RAII restore is armed on the observed state.
@@ -1454,7 +1459,10 @@ impl RgbRoiResetOutcome {
     /// retained probe frames to be cleared and AE warm-up discards reset.
     #[must_use]
     pub(crate) const fn invalidates_warmup(self) -> bool {
-        matches!(self, Self::Reset | Self::SkippedArmed(_))
+        matches!(
+            self,
+            Self::Reset | Self::SkippedMoved(_) | Self::SkippedArmed(_)
+        )
     }
 }
 
@@ -1639,8 +1647,11 @@ impl RgbRoiCore {
                 return RgbRoiResetOutcome::SkippedArmed("readback_mismatch");
             }
         }
-        irlume_common::dlog!("{}: rgb_roi_reset_skipped=readback_mismatch", self.endpoint);
-        RgbRoiResetOutcome::Skipped("readback_mismatch")
+        irlume_common::dlog!(
+            "{}: rgb_roi_reset_skipped=readback_mismatch (roi_moved_undone)",
+            self.endpoint
+        );
+        RgbRoiResetOutcome::SkippedMoved("readback_mismatch")
     }
 
     fn restore_now(
@@ -3618,14 +3629,15 @@ mod tests {
         mock_ign.cur_pair.set(stale);
         mock_ign.ignore_writes.set(true);
         let mut core_ign = RgbRoiCore::new("/dev/video0".into());
-        assert_eq!(
-            core_ign.check_and_reset_once_with(&mock_ign, true, || true, || true),
-            RgbRoiResetOutcome::Skipped("readback_mismatch")
-        );
+        let ign_out = core_ign.check_and_reset_once_with(&mock_ign, true, || true, || true);
+        assert_eq!(ign_out, RgbRoiResetOutcome::Skipped("readback_mismatch"));
+        assert!(!ign_out.invalidates_warmup());
         assert_eq!(mock_ign.writes.borrow().len(), 1);
         assert!(core_ign.armed.is_none());
 
         // Case B: firmware clamps SET_CUR to a third rect; undo puts back displaced cleanly.
+        // Hardware ROI moved before restoration, so callers must invalidate warm-up while
+        // keeping RAII restoration unarmed.
         let mock_clamp = MockRoiTransport::asus_default();
         mock_clamp.cur_pair.set(stale);
         mock_clamp.post_write_cur_override.set(Some(RoiPair {
@@ -3638,9 +3650,14 @@ mod tests {
             auto: 1,
         }));
         let mut core_clamp = RgbRoiCore::new("/dev/video0".into());
+        let clamp_out = core_clamp.check_and_reset_once_with(&mock_clamp, true, || true, || true);
         assert_eq!(
-            core_clamp.check_and_reset_once_with(&mock_clamp, true, || true, || true),
-            RgbRoiResetOutcome::Skipped("readback_mismatch")
+            clamp_out,
+            RgbRoiResetOutcome::SkippedMoved("readback_mismatch")
+        );
+        assert!(
+            clamp_out.invalidates_warmup(),
+            "clamped write that moved ROI before undo must invalidate warm-up: {clamp_out:?}"
         );
         assert_eq!(mock_clamp.writes.borrow().len(), 2);
         assert_eq!(mock_clamp.cur_pair.get(), stale);

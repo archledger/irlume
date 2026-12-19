@@ -776,6 +776,18 @@ pub fn fit_ir_to_rgb_registration_consensus(
         }
     }
 
+    let has_positive_overlap = |matrix: [f32; 6]| -> bool {
+        let affine = Affine2 { m: matrix };
+        let mut overlap_sum = 0.0f64;
+        for pair in pairs {
+            let Some(ov) = projected_bbox_iou(&affine, pair.ir_bbox, pair.rgb_bbox) else {
+                return false;
+            };
+            overlap_sum += ov;
+        }
+        overlap_sum.is_finite() && overlap_sum > 0.0
+    };
+
     if let Some((best_seed, _, _)) = best {
         let mut inlier_ir = Vec::with_capacity(total_pts);
         let mut inlier_rgb = Vec::with_capacity(total_pts);
@@ -790,7 +802,9 @@ pub fn fit_ir_to_rgb_registration_consensus(
         if inlier_ir.len() >= MIN_REGISTRATION_POINTS {
             if let Some(refined) = estimate_similarity(&inlier_ir, &inlier_rgb) {
                 if let Some(fit) = finalize_registration_fit(refined, &ir_pts, &rgb_pts) {
-                    return Some(fit);
+                    if has_positive_overlap(fit.matrix) {
+                        return Some(fit);
+                    }
                 }
             }
         }
@@ -803,12 +817,7 @@ pub fn fit_ir_to_rgb_registration_consensus(
     // to the global fitter only when the resulting transform also has strictly
     // positive cross-pair projected bounding-box IoU.
     let fallback = fit_ir_to_rgb_registration(&ir_pts, &rgb_pts)?;
-    let fallback_affine = Affine2 { m: fallback.matrix };
-    let mut overlap_sum = 0.0f64;
-    for pair in pairs {
-        overlap_sum += projected_bbox_iou(&fallback_affine, pair.ir_bbox, pair.rgb_bbox)?;
-    }
-    if !overlap_sum.is_finite() || overlap_sum <= 0.0 {
+    if !has_positive_overlap(fallback.matrix) {
         return None;
     }
     Some(fallback)
@@ -1893,6 +1902,35 @@ mod tests {
         disjoint_pairs[0].rgb_bbox = [0.85, 0.85, 0.95, 0.95];
         disjoint_pairs[1].rgb_bbox = [0.05, 0.05, 0.15, 0.15];
         assert!(fit_ir_to_rgb_registration_consensus(&disjoint_pairs).is_none());
+
+        // Identity seed has positive projected overlap (0.375 < 0.390625) and retains
+        // all 10 inliers, but refitting shifts x by +0.03125 so the projected IR box
+        // starts at 0.40625 > 0.390625 (zero overlap); refined fit must be rejected.
+        let ir_lm = [
+            (0.4375, 0.4375),
+            (0.5625, 0.4375),
+            (0.5, 0.5),
+            (0.4375, 0.5625),
+            (0.5625, 0.5625),
+        ];
+        let shifted_away = [
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: ir_lm,
+                ir_bbox: [0.375, 0.375, 0.625, 0.625],
+                rgb_bbox: [0.125, 0.375, 0.390625, 0.625],
+            },
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: ir_lm.map(|(x, y)| (x + 0.0625, y)),
+                ir_bbox: [0.375, 0.375, 0.625, 0.625],
+                rgb_bbox: [0.125, 0.375, 0.390625, 0.625],
+            },
+        ];
+        assert!(
+            fit_ir_to_rgb_registration_consensus(&shifted_away).is_none(),
+            "refined fit with zero post-refit projected box overlap must fail closed"
+        );
     }
 
     #[test]

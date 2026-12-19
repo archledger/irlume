@@ -59,6 +59,24 @@ fn full_range_anchors() -> Vec<(f32, f32)> {
     a
 }
 
+const FULL_RANGE_AMBIGUITY_IOU_THRESHOLD: f32 = 0.30;
+
+fn unit_bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let union = area_a + area_b - inter;
+    if union > 0.0 && union.is_finite() {
+        inter / union
+    } else {
+        0.0
+    }
+}
+
 /// Decode the best detection from raw model output, in NORMALIZED square
 /// coordinates: `Some((bbox, score))` with bbox `[x1,y1,x2,y2]` in `[0,1]`
 /// of the letterboxed square, or `None` when nothing clears `floor`.
@@ -73,15 +91,31 @@ pub fn decode_full_range_best(
     anchors: &[(f32, f32)],
     floor: f32,
 ) -> Option<([f32; 4], f32)> {
+    decode_full_range_best_with_ambiguity(reg, cls, anchors, floor)
+        .map(|(bbox, score, _)| (bbox, score))
+}
+
+/// Like [`decode_full_range_best`], also reporting `true` in the third tuple
+/// element when another finite above-floor candidate decodes to a
+/// non-overlapping box (`IoU < 0.30`).
+pub fn decode_full_range_best_with_ambiguity(
+    reg: &[f32],
+    cls: &[f32],
+    anchors: &[(f32, f32)],
+    floor: f32,
+) -> Option<([f32; 4], f32, bool)> {
+    if !floor.is_finite() {
+        return None;
+    }
     let scale = FULL_RANGE_INPUT as f32;
-    let mut best: Option<([f32; 4], f32)> = None;
+    let mut best: Option<(usize, [f32; 4], f32)> = None;
     for (i, &logit) in cls.iter().enumerate() {
         let score = 1.0 / (1.0 + (-logit.clamp(-100.0, 100.0)).exp());
         // `NaN < floor` is FALSE, so a NaN logit sails through a plain floor
         // comparison and can leave the function returning a NaN score as a
         // "detection" (#298 review). Non-finite scores are refused like
         // non-finite boxes.
-        if !score.is_finite() || score < floor || best.is_some_and(|(_, s)| score <= s) {
+        if !score.is_finite() || score < floor || best.is_some_and(|(_, _, s)| score <= s) {
             continue;
         }
         let r = reg.get(i * 16..i * 16 + 16)?;
@@ -92,9 +126,37 @@ pub fn decode_full_range_best(
         if !bbox.iter().all(|v| v.is_finite()) {
             continue;
         }
-        best = Some((bbox, score));
+        best = Some((i, bbox, score));
     }
-    best
+    let (best_i, best_bbox, best_score) = best?;
+    let mut ambiguous = false;
+    for (i, &logit) in cls.iter().enumerate() {
+        if i == best_i {
+            continue;
+        }
+        let score = 1.0 / (1.0 + (-logit.clamp(-100.0, 100.0)).exp());
+        if !score.is_finite() || score < floor {
+            continue;
+        }
+        let Some(r) = reg.get(i * 16..i * 16 + 16) else {
+            continue;
+        };
+        let Some(&(ax, ay)) = anchors.get(i) else {
+            continue;
+        };
+        let (cx, cy) = (ax + r[0] / scale, ay + r[1] / scale);
+        let (w, h) = (r[2] / scale, r[3] / scale);
+        let other = [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0];
+        if other.iter().all(|v| v.is_finite())
+            && other[2] > other[0]
+            && other[3] > other[1]
+            && unit_bbox_iou(best_bbox, other) < FULL_RANGE_AMBIGUITY_IOU_THRESHOLD
+        {
+            ambiguous = true;
+            break;
+        }
+    }
+    Some((best_bbox, best_score, ambiguous))
 }
 
 /// Full-range BlazeFace detector backed by the native TFLite runtime.
@@ -267,5 +329,31 @@ mod tests {
         reg[3 * 16 + 3] = 10.0;
         let (_, score) = decode_full_range_best(&reg, &cls, &anchors, 0.6).expect("clipped");
         assert!((score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn full_range_ambiguity_distinguishes_overlap_from_second_face() {
+        let anchors = full_range_anchors();
+        let mut cls = vec![-100.0f32; 2304];
+        let mut reg = vec![0.0f32; 2304 * 16];
+        let a = 10 * 48 + 10;
+        cls[a] = 3.0;
+        reg[a * 16 + 2] = 48.0;
+        reg[a * 16 + 3] = 48.0;
+        let b = 10 * 48 + 11;
+        cls[b] = 2.0;
+        reg[b * 16 + 2] = 48.0;
+        reg[b * 16 + 3] = 48.0;
+        let (_, _, overlap_ambiguous) =
+            decode_full_range_best_with_ambiguity(&reg, &cls, &anchors, 0.6).expect("detects");
+        assert!(!overlap_ambiguous);
+
+        let far = 40 * 48 + 40;
+        cls[far] = 1.5;
+        reg[far * 16 + 2] = 32.0;
+        reg[far * 16 + 3] = 32.0;
+        let (_, _, second_ambiguous) =
+            decode_full_range_best_with_ambiguity(&reg, &cls, &anchors, 0.6).expect("detects");
+        assert!(second_ambiguous);
     }
 }

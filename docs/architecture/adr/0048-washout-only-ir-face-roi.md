@@ -166,10 +166,15 @@ setting `(ROI_RECT = target_rect, ROI_AUTO = 0x1)`:
   On mismatch, immediately attempt best-effort undo to `displaced` (falling
   back to live `DEF_VAL` on `-ERANGE`) and trip the circuit breaker.
 - `IrRoiRestore` lives inside `IrSession` after `stream` and before
-  `_session_slot` (ADR-0027 post-decision teardown). Restore requires
-  `producer.is_quiescent()`, `lease.require_restore_fd`, and readback equality
-  with `(applied_rect, applied_auto & max_auto)` (`#426` non-clobbering).
-  If restoring `displaced` hits `-ERANGE`, fall back once to live `DEF_VAL`.
+  `_session_slot` (ADR-0027 post-decision teardown). Before `STREAMON`,
+  `IrSession` opportunistically reclaims and restores any orphaned crash record
+  under `/var/lib/irlume/ir-roi/` (even when `IRLUME_IR_FACE_ROI=0` disables
+  new ROI applications; zero ioctls when no `*.json` file exists). Restore
+  requires `producer.is_quiescent()`, `lease.require_restore_fd`, and readback
+  equality with `(applied_rect, applied_auto & max_auto)` (`#426`
+  non-clobbering). If restoring `displaced` hits `-ERANGE`, fall back once to
+  live `DEF_VAL`. Confirmation requires post-restore `CUR_VAL` to match the
+  sent restore target (`displaced` or `DEF_VAL` fallback).
 - Inside `IrSession::stop_after_privacy_refusal`, best-effort restore runs
   after `teardown_ir_after_privacy_refusal` confirms producer quiescence,
   leaving any un-restored `Applied` crash record on disk for the next
@@ -184,14 +189,23 @@ under `/var/lib/irlume/ir-roi/<filing_key>.json`, serialized by a non-blocking
 `flock(LOCK_EX | LOCK_NB)` on a stable inode
 `/var/lib/irlume/ir-roi/<filing_key>.lock` (mirroring `stream_record.rs`):
 
-- Contended lock skips ROI silently (`RoiApplyOutcome::Contended`).
-- An existing `Applied` record matching `(descriptor_sha256, interface_number)`:
+- Contended lock skips ROI silently (`RoiApplyOutcome::Contended`). An
+  unavailable lock/store skips ROI (`store_unavailable`) rather than mutating
+  camera ROI without crash-recovery state.
+- Write #2's `Prepared` record preserves Write #1's confirmed pair
+  (`previous_applied_*`) alongside the pending target and original `displaced`.
+- An existing `Applied` or interrupted `Prepared` record matching
+  `(descriptor_sha256, interface_number)`:
   - If `restore_attempts >= 3` (`MAX_RESTORE_ATTEMPTS`), log a warning, keep
     the spent record, and stop further ROI writes on that camera.
-  - If live `CUR` matches `applied`, reclaim `displaced` so session drop
-    restores the original pre-crash value.
-  - Otherwise (camera reset on reboot/replug or another tool moved ROI), unlink
-    the stale record cleanly with zero writes.
+  - If live `CUR` matches an attributable pair (the confirmed `applied` pair,
+    an interrupted `Prepared` target whose SET reached the camera before
+    `Applied` was published, or Write #1's `previous_applied` pair when
+    Write #2 crashed before its SET ran) and differs from `displaced`, reclaim
+    `displaced` so recovery/drop restores the original pre-crash value.
+  - Otherwise (Write #1 `Prepared` whose SET never ran, camera reset on
+    reboot/replug, or another tool moved ROI), unlink the stale record cleanly
+    with zero writes.
 - Both AppArmor profiles (`packaging/apparmor/usr.bin.irlumed` and
   `packaging/apparmor/usr.local.bin.irlumed`) and
   `scripts/check-packaging-parity.sh` add `/var/lib/irlume/ir-roi/*.lock rwk,`.
@@ -213,7 +227,9 @@ ambient subtraction and ADR-0031 §4 YUYV alternation):
   both `RgbSession` and `IrSession` (ADR-0021), clear `vit_scores`, and drain
   both streams non-stalling until `12` `Lit` frames (with `UVCM` metadata) or
   `24` total IR frames (without `UVCM`), hard-capped at
-  `min(1_200 ms, remaining_deadline / 3)` and `28` IR frames. Skip ROI when
+  `min(1_200 ms, remaining_deadline / 3)` (with deadline-bounded IR readiness
+  waits so a stalled IR stream stops at the settle deadline rather than
+  entering the 5-second dequeue timeout) and `28` IR frames. Skip ROI when
   `remaining_deadline < settle_cap + costliest_sample`. Cancellation, deadline
   expiry, privacy refusal (running `stop_after_privacy_refusal`), and transport
   errors propagate immediately.
@@ -228,7 +244,7 @@ ambient subtraction and ADR-0031 §4 YUYV alternation):
 ### 8. Share-safe diagnostics (INV-6)
 
 Diagnostics emit only coarse, non-PII labels (`roi_applied`, `roi_restored`,
-`roi_circuit_breaker=erange|eio|noop|unsupported|readback_mismatch|spent_record|store_unreadable|store_corrupt|store_conflict|store_write_failed`). Raw or normalized face
+`roi_circuit_breaker=erange|eio|noop|unsupported|readback_mismatch|spent_record|store_unavailable|store_unreadable|store_corrupt|store_conflict|store_write_failed`). Raw or normalized face
 coordinates are never emitted outside privileged debug logs.
 
 ## Consequences

@@ -401,8 +401,19 @@ fn fresh_pair_enroll_and_non_managed_auth_allow_one_washout_retry_while_assess_p
     let settle = fresh
         .find("irlume_camera::drain_pair_for_roi_settle(")
         .expect("fresh settle drain");
+    let budget_recheck = fresh
+        .find("std::time::Instant::now() >= budget.deadline")
+        .expect("fresh budget.deadline recheck after settle");
+    let roi_applied_flag = fresh
+        .find("roi_applied = true;")
+        .expect("fresh roi_applied flag");
     assert!(
-        apply_pos < rgb_clear && rgb_clear < ir_clear && ir_clear < vit_clear && vit_clear < settle
+        apply_pos < rgb_clear
+            && rgb_clear < ir_clear
+            && ir_clear < vit_clear
+            && vit_clear < settle
+            && settle < budget_recheck
+            && budget_recheck < roi_applied_flag
     );
 
     let managed_src =

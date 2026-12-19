@@ -389,7 +389,7 @@ impl Engine {
             &mut unit,
             deadline,
             |engine, _, hint| next(engine, hint),
-            |_, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+            |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
             diagnostics,
             now,
         )
@@ -409,6 +409,7 @@ impl Engine {
             &mut P,
             ir_washout_roi::IrWashoutCandidate,
             std::time::Duration,
+            &mut dyn FnMut(),
         ) -> Result<
             irlume_camera::ir_roi::RoiApplyOutcome,
             CapturePathError,
@@ -503,12 +504,24 @@ impl Engine {
                     if let Some(settle_cap) =
                         roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
                     {
-                        let outcome = on_washout_roi(state.engine, pair, *washout, settle_cap)?;
+                        let mut guidance_cleared = false;
+                        let outcome =
+                            on_washout_roi(state.engine, pair, *washout, settle_cap, &mut || {
+                                if let Some(hints) = &mut hints {
+                                    hints.retry(None, now());
+                                    guidance_cleared = true;
+                                }
+                            })?;
                         let post_settle_now = now();
                         let applied =
                             roi_session.record_outcome(*washout, outcome, post_settle_now);
                         if applied {
                             roi_applied = true;
+                            if !guidance_cleared {
+                                if let Some(hints) = &mut hints {
+                                    hints.retry(None, post_settle_now);
+                                }
+                            }
                             state.engine.vit_scores.clear();
                             state.engine.check_request_active()?;
                             if post_settle_now >= deadline {
@@ -661,9 +674,13 @@ impl Engine {
                                 ),
                             )
                         },
-                        |engine, (rgb, ir), washout, settle_cap| {
+                        |engine, (rgb, ir), washout, settle_cap, clear_guidance| {
                             let outcome = ir.apply_face_roi(washout.norm_bbox);
                             if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
+                                // Clear any stale retry guidance (for example an earlier
+                                // LookTowardCamera) once ROI retry commits and before
+                                // settling, while suppressing new advice for this sample.
+                                clear_guidance();
                                 rgb.clear_retained_probe_frames();
                                 ir.clear_retained_probe_frames();
                                 engine.vit_scores.clear();

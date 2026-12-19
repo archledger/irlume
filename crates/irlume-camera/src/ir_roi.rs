@@ -149,7 +149,19 @@ fn clamp_even_axis(raw_pos: i64, raw_len: u32, min_pos: i64, max_len: u32) -> Op
         }
     }
     if pos < min_pos {
-        pos = min_pos;
+        // Prefer the smallest even origin >= min_pos when it still fits `len`
+        // inside [min_pos, max_end]; fall back to `min_pos` only when no even
+        // origin can fit `len` (for example min_pos=1, max_len=32, len=32).
+        let min_even = if min_pos & 1 == 0 {
+            min_pos
+        } else {
+            min_pos.saturating_add(1)
+        };
+        if min_even + i64::from(len) <= max_end {
+            pos = min_even;
+        } else {
+            pos = min_pos;
+        }
     }
     if pos + i64::from(len) > max_end {
         len = u32::try_from((max_end - pos).max(1)).ok()?;
@@ -356,6 +368,10 @@ struct RoiWriteRecord {
     state: RoiWriteState,
     applied_rect: RoiRect,
     applied_auto: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_applied_rect: Option<RoiRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_applied_auto: Option<u32>,
     displaced_rect: RoiRect,
     displaced_auto: u32,
     #[serde(default)]
@@ -363,6 +379,49 @@ struct RoiWriteRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serial: Option<String>,
     usb_devpath: String,
+}
+
+impl RoiWriteRecord {
+    fn previous_applied(&self) -> Option<RoiPair> {
+        match (self.previous_applied_rect, self.previous_applied_auto) {
+            (Some(rect), Some(auto)) => Some(RoiPair { rect, auto }),
+            _ => None,
+        }
+    }
+
+    /// Return the camera-held ROI pair attributable to this record when `cur`
+    /// still reflects an un-restored write from this operation (either a
+    /// confirmed `Applied` write, an interrupted `Prepared` write whose SET
+    /// reached the camera before `Applied` was published, or Write #1's
+    /// confirmed pair when Write #2 crashed before its SET ran).
+    ///
+    /// Returns `None` when `cur` already equals `displaced` (for example a
+    /// Write #1 `Prepared` record whose SET never ran) or when the camera
+    /// reset / another tool moved ROI.
+    fn attributable_pair(&self, cur: RoiPair, max_auto: u32) -> Option<RoiPair> {
+        let displaced = RoiPair {
+            rect: self.displaced_rect,
+            auto: self.displaced_auto,
+        };
+        if cur.matches_masked(displaced, max_auto) {
+            return None;
+        }
+        let applied = RoiPair {
+            rect: self.applied_rect,
+            auto: self.applied_auto,
+        };
+        if cur.matches_masked(applied, max_auto) {
+            return Some(applied);
+        }
+        if self.state == RoiWriteState::Prepared {
+            if let Some(prev) = self.previous_applied() {
+                if cur.matches_masked(prev, max_auto) {
+                    return Some(prev);
+                }
+            }
+        }
+        None
+    }
 }
 
 enum LockAcquire {
@@ -435,6 +494,14 @@ impl RoiStoreSlot {
             Err(_) => return Err("store_unreadable"),
         };
         let rec: RoiWriteRecord = serde_json::from_str(&body).map_err(|_| "store_corrupt")?;
+        if rec.previous_applied_rect.is_some() != rec.previous_applied_auto.is_some() {
+            return Err("store_corrupt");
+        }
+        let displaced = RoiPair {
+            rect: rec.displaced_rect,
+            auto: rec.displaced_auto,
+        };
+        let prev_equals_displaced = rec.previous_applied().is_some_and(|prev| prev == displaced);
         if rec.schema_version != SCHEMA_VERSION
             || rec.descriptor_sha256 != self.descriptor_sha256
             || rec.usb_id != self.usb_id
@@ -442,13 +509,20 @@ impl RoiStoreSlot {
             || rec.serial != self.serial
             || rec.usb_devpath != self.usb_devpath
             || (rec.applied_rect == rec.displaced_rect && rec.applied_auto == rec.displaced_auto)
+            || prev_equals_displaced
         {
             return Err("store_conflict");
         }
         Ok(Some(rec))
     }
 
-    fn publish(&self, state: RoiWriteState, applied: RoiPair, displaced: RoiPair) -> bool {
+    fn publish(
+        &self,
+        state: RoiWriteState,
+        applied: RoiPair,
+        displaced: RoiPair,
+        previous_applied: Option<RoiPair>,
+    ) -> bool {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -460,6 +534,8 @@ impl RoiStoreSlot {
             state,
             applied_rect: applied.rect,
             applied_auto: applied.auto,
+            previous_applied_rect: previous_applied.map(|p| p.rect),
+            previous_applied_auto: previous_applied.map(|p| p.auto),
             displaced_rect: displaced.rect,
             displaced_auto: displaced.auto,
             restore_attempts: self.restore_attempts,
@@ -625,6 +701,8 @@ impl RoiSessionCore {
 
         // Acquire per-camera non-blocking flock BEFORE reading MAX/DEF/CUR so
         // we never observe mid-transition state while another process owns ROI.
+        // Require a crash-recovery store slot whenever a camera identity is
+        // present so we never mutate camera ROI without crash-recovery state.
         let mut acquired_slot: Option<RoiStoreSlot> = None;
         if let Some(id) = identity {
             match RoiStoreSlot::acquire(store_dir, id) {
@@ -632,10 +710,12 @@ impl RoiSessionCore {
                     return Err(RoiApplyOutcome::Contended);
                 }
                 LockAcquire::Unavailable => {
+                    self.probe = ProbeState::Broken("store_unavailable");
                     irlume_common::dlog!(
-                        "{}: ir-roi store unavailable; continuing with in-memory RAII restore only",
+                        "{}: roi_circuit_breaker=store_unavailable (skipping ROI without crash recovery lock)",
                         self.endpoint
                     );
+                    return Err(RoiApplyOutcome::CircuitBroken("store_unavailable"));
                 }
                 LockAcquire::Acquired(slot) => {
                     acquired_slot = Some(slot);
@@ -673,54 +753,46 @@ impl RoiSessionCore {
             }
         };
 
-        // Inspect any post-crash record under the held lock before choosing `displaced`.
+        // Inspect any post-crash record (both `Applied` and interrupted
+        // `Prepared`) under the held lock before choosing `displaced`.
         let mut displaced = cur_pair;
         if let Some(mut slot) = acquired_slot {
             match slot.read_existing() {
-                Ok(Some(rec)) => match rec.state {
-                    RoiWriteState::Prepared => {
-                        slot.remove_record();
+                Ok(Some(rec)) => {
+                    if rec.restore_attempts >= MAX_RESTORE_ATTEMPTS {
+                        irlume_common::dlog!(
+                            "{}: roi_circuit_breaker=spent_record (restore_attempts={})",
+                            self.endpoint,
+                            rec.restore_attempts
+                        );
                         self.store = Some(slot);
+                        self.probe = ProbeState::Broken("spent_record");
+                        return Err(RoiApplyOutcome::CircuitBroken("spent_record"));
                     }
-                    RoiWriteState::Applied => {
-                        if rec.restore_attempts >= MAX_RESTORE_ATTEMPTS {
-                            irlume_common::dlog!(
-                                "{}: roi_circuit_breaker=spent_record (restore_attempts={})",
-                                self.endpoint,
-                                rec.restore_attempts
-                            );
-                            self.store = Some(slot);
-                            self.probe = ProbeState::Broken("spent_record");
-                            return Err(RoiApplyOutcome::CircuitBroken("spent_record"));
-                        }
-                        let rec_applied = RoiPair {
-                            rect: rec.applied_rect,
-                            auto: rec.applied_auto,
+                    if let Some(matched_applied) = rec.attributable_pair(cur_pair, max_pair.auto) {
+                        // Reclaim crash leftover: keep original pre-crash
+                        // displaced value and arm restore immediately.
+                        let rec_displaced = RoiPair {
+                            rect: rec.displaced_rect,
+                            auto: rec.displaced_auto,
                         };
-                        if cur_pair.matches_masked(rec_applied, max_pair.auto) {
-                            // Reclaim crash leftover: keep original pre-crash
-                            // displaced value and arm restore immediately.
-                            let rec_displaced = RoiPair {
-                                rect: rec.displaced_rect,
-                                auto: rec.displaced_auto,
-                            };
-                            slot.restore_attempts = rec.restore_attempts;
-                            displaced = rec_displaced;
-                            self.armed = Some(ArmedRoi {
-                                applied: rec_applied,
-                                displaced: rec_displaced,
-                                max_auto: max_pair.auto,
-                                def: def_pair,
-                                reclaimed: true,
-                            });
-                        } else {
-                            // Camera reset on reboot/replug or another tool
-                            // moved ROI: clean up stale record with zero writes.
-                            slot.remove_record();
-                        }
-                        self.store = Some(slot);
+                        slot.restore_attempts = rec.restore_attempts;
+                        displaced = rec_displaced;
+                        self.armed = Some(ArmedRoi {
+                            applied: matched_applied,
+                            displaced: rec_displaced,
+                            max_auto: max_pair.auto,
+                            def: def_pair,
+                            reclaimed: true,
+                        });
+                    } else {
+                        // Interrupted Write #1 Prepared whose SET never ran,
+                        // camera reset on reboot/replug, or another tool moved
+                        // ROI: clean up stale record with zero writes.
+                        slot.remove_record();
                     }
-                },
+                    self.store = Some(slot);
+                }
                 Ok(None) => {
                     self.store = Some(slot);
                 }
@@ -746,7 +818,7 @@ impl RoiSessionCore {
     fn revert_prepared_record(&self) {
         if let Some(slot) = self.store.as_ref() {
             if let Some(armed) = self.armed {
-                if !slot.publish(RoiWriteState::Applied, armed.applied, armed.displaced) {
+                if !slot.publish(RoiWriteState::Applied, armed.applied, armed.displaced, None) {
                     irlume_common::dlog!(
                         "{}: failed to restore prior Applied crash record after aborted ROI write",
                         self.endpoint
@@ -797,11 +869,17 @@ impl RoiSessionCore {
             return RoiApplyOutcome::Rejected;
         }
 
-        // Two-phase record: write `Prepared` before `VIDIOC_S_EXT_CTRLS`. If
-        // the active crash store cannot persist `Prepared`, abort before
-        // touching the camera rather than issuing an unrecorded write.
+        // Two-phase record: write `Prepared` before `VIDIOC_S_EXT_CTRLS`,
+        // preserving any prior confirmed Write #1 pair so a crash before
+        // Write #2's SET can still reclaim Write #1 cleanly.
+        let prior_applied = self.armed.map(|armed| armed.applied);
         if let Some(slot) = self.store.as_ref() {
-            if !slot.publish(RoiWriteState::Prepared, target_pair, caps.displaced) {
+            if !slot.publish(
+                RoiWriteState::Prepared,
+                target_pair,
+                caps.displaced,
+                prior_applied,
+            ) {
                 self.probe = ProbeState::Broken("store_write_failed");
                 irlume_common::dlog!("{}: roi_circuit_breaker=store_write_failed", self.endpoint);
                 return RoiApplyOutcome::CircuitBroken("store_write_failed");
@@ -844,6 +922,7 @@ impl RoiSessionCore {
                                         RoiWriteState::Prepared,
                                         target_pair,
                                         caps.displaced,
+                                        prior_applied,
                                     ) {
                                         self.revert_prepared_record();
                                         self.probe = ProbeState::Broken("store_write_failed");
@@ -896,7 +975,7 @@ impl RoiSessionCore {
                 reclaimed: false,
             });
             if let Some(slot) = self.store.as_ref() {
-                if !slot.publish(RoiWriteState::Applied, target_pair, caps.displaced) {
+                if !slot.publish(RoiWriteState::Applied, target_pair, caps.displaced, None) {
                     // Keep `self.armed` so in-memory Drop still restores this
                     // write, but trip the breaker so Write #2 will not run.
                     self.probe = ProbeState::Broken("store_write_failed");
@@ -961,7 +1040,7 @@ impl RoiSessionCore {
                         reclaimed: false,
                     });
                     if let Some(slot) = self.store.as_ref() {
-                        if !slot.publish(RoiWriteState::Applied, stuck, caps.displaced) {
+                        if !slot.publish(RoiWriteState::Applied, stuck, caps.displaced, None) {
                             irlume_common::dlog!(
                                 "{}: failed to persist stuck ROI crash record after unconfirmed undo",
                                 self.endpoint
@@ -990,7 +1069,8 @@ impl RoiSessionCore {
     }
 
     /// Opportunistically reclaim an orphaned crash record before `STREAMON`
-    /// so even a subsequent non-washout session recovers from `SIGKILL`.
+    /// so even a subsequent non-washout session (or a rollback session with
+    /// `IRLUME_IR_FACE_ROI=0`) recovers from `SIGKILL`.
     ///
     /// On the healthy path (no `*.json` files in `store_dir`), this returns
     /// after a single directory scan with zero USB descriptor reads, zero
@@ -1005,7 +1085,7 @@ impl RoiSessionCore {
         mut write_gate: impl FnMut() -> bool,
         restore_fd_ok: impl FnOnce() -> bool,
     ) -> bool {
-        if !ir_face_roi_enabled() || !Self::has_any_json_record(store_dir) {
+        if !Self::has_any_json_record(store_dir) {
             return false;
         }
         let Some(id) = identity else {
@@ -1032,78 +1112,65 @@ impl RoiSessionCore {
                 return false;
             }
         };
-        match rec.state {
-            RoiWriteState::Prepared => {
-                slot.remove_record();
-                false
-            }
-            RoiWriteState::Applied => {
-                if rec.restore_attempts >= MAX_RESTORE_ATTEMPTS {
-                    irlume_common::dlog!(
-                        "{}: roi_circuit_breaker=spent_record (restore_attempts={})",
-                        self.endpoint,
-                        rec.restore_attempts
-                    );
-                    self.probe = ProbeState::Broken("spent_record");
-                    return false;
-                }
-                let Ok(auto_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_AUTO)
-                else {
-                    return false;
-                };
-                if !auto_query_accepts_ae(&auto_q) {
-                    return false;
-                }
-                let Ok(rect_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_RECT)
-                else {
-                    return false;
-                };
-                if !rect_query_accepts_payload(&rect_q) {
-                    return false;
-                }
-                let Ok(max_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL) else {
-                    return false;
-                };
-                if (max_pair.auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
-                    || !max_rect_is_valid(max_pair.rect)
-                {
-                    return false;
-                }
-                let Ok(def_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) else {
-                    return false;
-                };
-                let Ok(cur_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL) else {
-                    return false;
-                };
-                let rec_applied = RoiPair {
-                    rect: rec.applied_rect,
-                    auto: rec.applied_auto,
-                };
-                if !cur_pair.matches_masked(rec_applied, max_pair.auto) {
-                    // Camera reset on reboot/replug or another tool moved ROI.
-                    slot.remove_record();
-                    return false;
-                }
-                let rec_displaced = RoiPair {
-                    rect: rec.displaced_rect,
-                    auto: rec.displaced_auto,
-                };
-                slot.restore_attempts = rec.restore_attempts;
-                self.store = Some(slot);
-                self.armed = Some(ArmedRoi {
-                    applied: rec_applied,
-                    displaced: rec_displaced,
-                    max_auto: max_pair.auto,
-                    def: def_pair,
-                    reclaimed: true,
-                });
-                let restored = self.restore_now(transport, restore_fd_ok);
-                // Release the per-camera lock immediately so normal capture
-                // sessions that never trigger washout hold no lock file.
-                self.store = None;
-                restored
-            }
+        if rec.restore_attempts >= MAX_RESTORE_ATTEMPTS {
+            irlume_common::dlog!(
+                "{}: roi_circuit_breaker=spent_record (restore_attempts={})",
+                self.endpoint,
+                rec.restore_attempts
+            );
+            self.probe = ProbeState::Broken("spent_record");
+            return false;
         }
+        let Ok(auto_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_AUTO) else {
+            return false;
+        };
+        if !auto_query_accepts_ae(&auto_q) {
+            return false;
+        }
+        let Ok(rect_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_RECT) else {
+            return false;
+        };
+        if !rect_query_accepts_payload(&rect_q) {
+            return false;
+        }
+        let Ok(max_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL) else {
+            return false;
+        };
+        if (max_pair.auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
+            || !max_rect_is_valid(max_pair.rect)
+        {
+            return false;
+        }
+        let Ok(def_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) else {
+            return false;
+        };
+        let Ok(cur_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL) else {
+            return false;
+        };
+        let Some(matched_applied) = rec.attributable_pair(cur_pair, max_pair.auto) else {
+            // Interrupted Write #1 Prepared whose SET never ran, camera reset
+            // on reboot/replug, or another tool moved ROI: unlink with zero writes.
+            slot.remove_record();
+            return false;
+        };
+        let rec_displaced = RoiPair {
+            rect: rec.displaced_rect,
+            auto: rec.displaced_auto,
+        };
+        slot.restore_attempts = rec.restore_attempts;
+        self.store = Some(slot);
+        self.armed = Some(ArmedRoi {
+            applied: matched_applied,
+            displaced: rec_displaced,
+            max_auto: max_pair.auto,
+            def: def_pair,
+            reclaimed: true,
+        });
+        let restored = self.restore_now(transport, restore_fd_ok);
+        // Release the per-camera lock immediately so normal capture
+        // sessions that never trigger washout hold no lock file.
+        self.store = None;
+        restored
     }
 
     fn restore_now(
@@ -1155,7 +1222,7 @@ impl RoiSessionCore {
         // live session's own Drop still attempts best-effort in-memory restore.
         if let Some(slot) = self.store.as_mut() {
             slot.restore_attempts = slot.restore_attempts.saturating_add(1);
-            if !slot.publish(RoiWriteState::Applied, armed.applied, armed.displaced) {
+            if !slot.publish(RoiWriteState::Applied, armed.applied, armed.displaced, None) {
                 irlume_common::dlog!(
                     "{}: roi_circuit_breaker=store_write_failed (could not persist restore_attempts)",
                     self.endpoint
@@ -1167,22 +1234,24 @@ impl RoiSessionCore {
             }
         }
 
+        let mut restore_target = armed.displaced;
         let restore_res = match transport.set_ext_pair(armed.displaced) {
             Ok(()) => Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::ERANGE) => {
                 let def_pair = transport
                     .get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL)
                     .unwrap_or(armed.def);
+                restore_target = def_pair;
                 transport.set_ext_pair(def_pair)
             }
             Err(e) => Err(e),
         };
 
         if restore_res.is_ok() {
-            let moved_off_applied = transport
+            let confirmed = transport
                 .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
-                .is_ok_and(|post| !post.matches_masked(armed.applied, armed.max_auto));
-            if moved_off_applied {
+                .is_ok_and(|post| post.matches_masked(restore_target, armed.max_auto));
+            if confirmed {
                 if let Some(slot) = self.store.as_ref() {
                     slot.remove_record();
                 }
@@ -1190,7 +1259,7 @@ impl RoiSessionCore {
                 return true;
             }
             irlume_common::dlog!(
-                "{}: IR ROI restore did not move device off applied value; keeping crash record",
+                "{}: IR ROI restore readback did not confirm target; keeping crash record",
                 self.endpoint
             );
             return false;
@@ -1227,12 +1296,10 @@ impl<'a> IrRoiSessionState<'a> {
     }
 
     /// Opportunistically recover an orphaned crash record before `STREAMON` so
-    /// even a subsequent non-washout session starts with a clean sensor ROI.
+    /// even a subsequent non-washout session (or an operator rollback with
+    /// `IRLUME_IR_FACE_ROI=0`) starts with a clean sensor ROI.
     /// Zero ioctls or descriptor reads when no `*.json` record exists on disk.
     pub(crate) fn reclaim_orphaned_on_open(&mut self, mut privacy_released: impl FnMut() -> bool) {
-        if !ir_face_roi_enabled() {
-            return;
-        }
         let store_dir = irlume_common::state_dir().join("ir-roi");
         if !RoiSessionCore::has_any_json_record(&store_dir) {
             return;
@@ -2441,6 +2508,281 @@ mod tests {
     }
 
     #[test]
+    fn compute_inner_face_roi_prefers_even_origin_at_odd_lower_bound_and_falls_back_when_none_fits()
+    {
+        // Odd min_pos=1, max_len=33: width=32 can fit at even origin left=2
+        // ([2..34] inside [1..34]) instead of leaving left=1 odd.
+        let max_rect = RoiRect {
+            left: 1,
+            top: 0,
+            width: 33,
+            height: 64,
+        };
+        let roi = compute_inner_face_roi([0.0, 0.25, 0.01, 0.75], max_rect).expect("valid ROI");
+        assert_eq!(roi.left, 2);
+        assert_eq!(roi.width, 32);
+        assert!(roi_rect_fits_bounds(roi, max_rect));
+
+        // When no even origin can fit width=32 (min_pos=1, max_len=32), fall
+        // back to min_pos=1 cleanly while preserving width=32 and bounds.
+        let tight = RoiRect {
+            left: 1,
+            top: 0,
+            width: 32,
+            height: 64,
+        };
+        let fallback = compute_inner_face_roi([0.0, 0.25, 0.01, 0.75], tight).expect("valid ROI");
+        assert_eq!(fallback.left, 1);
+        assert_eq!(fallback.width, 32);
+        assert!(roi_rect_fits_bounds(fallback, tight));
+    }
+
+    #[test]
+    fn roi_skips_application_when_recovery_store_lock_is_unavailable() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let id = test_identity();
+        let dir = temp_store("unavailable-store");
+        // Put a regular file at the store_dir path so create_dir_all / lock
+        // open fails deterministically regardless of uid.
+        let blocking_file = dir.join("not-a-dir");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        let mock = MockRoiTransport::asus_default();
+        let orig = mock.cur_pair.get();
+        let mut core = RoiSessionCore::new("/dev/video2".into());
+        assert_eq!(
+            core.apply_with(
+                [0.25, 0.25, 0.75, 0.75],
+                &mock,
+                &blocking_file,
+                Some(&id),
+                Some(true),
+                || true,
+                || true,
+            ),
+            RoiApplyOutcome::CircuitBroken("store_unavailable")
+        );
+        assert!(
+            mock.writes.borrow().is_empty(),
+            "unavailable recovery store must not issue any SET_EXT_CTRLS"
+        );
+        assert_eq!(mock.cur_pair.get(), orig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roi_recovers_interrupted_prepared_records_for_write1_and_write2_and_skips_unreached_set() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let id = test_identity();
+        let mock_ref = MockRoiTransport::asus_default();
+        let orig = mock_ref.cur_pair.get();
+        let p1 = RoiPair {
+            rect: compute_inner_face_roi([0.20, 0.20, 0.60, 0.60], mock_ref.max_pair.get().rect)
+                .unwrap(),
+            auto: V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE,
+        };
+        let p2 = RoiPair {
+            rect: compute_inner_face_roi([0.35, 0.30, 0.80, 0.80], mock_ref.max_pair.get().rect)
+                .unwrap(),
+            auto: V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE,
+        };
+        assert_ne!(p1, orig);
+        assert_ne!(p2, p1);
+
+        let write_prepared = |dir: &Path, applied: RoiPair, prev: Option<RoiPair>| {
+            let LockAcquire::Acquired(slot) = RoiStoreSlot::acquire(dir, &id) else {
+                panic!("acquire slot");
+            };
+            assert!(slot.publish(RoiWriteState::Prepared, applied, orig, prev));
+        };
+
+        // Case 1: Write #1 Prepared crashed BEFORE SET (CUR == orig): unlink with zero writes.
+        let d1 = temp_store("prepared-before-set");
+        write_prepared(&d1, p1, None);
+        let mock1 = MockRoiTransport::asus_default();
+        let mut c1 = RoiSessionCore::new("/dev/video2".into());
+        assert!(!c1.reclaim_orphaned_on_open_with(
+            &mock1,
+            &d1,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert!(mock1.writes.borrow().is_empty());
+        assert!(!d1.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 2a: Write #1 Prepared crashed AFTER SET (CUR == p1): reclaim_orphaned_on_open restores orig.
+        let d2a = temp_store("prepared-after-set-open");
+        write_prepared(&d2a, p1, None);
+        let mock2a = MockRoiTransport::asus_default();
+        mock2a.cur_pair.set(p1);
+        let mut c2a = RoiSessionCore::new("/dev/video2".into());
+        assert!(c2a.reclaim_orphaned_on_open_with(
+            &mock2a,
+            &d2a,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert_eq!(mock2a.cur_pair.get(), orig);
+        assert!(!d2a.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 2b: Write #1 Prepared crashed AFTER SET (CUR == p1): ensure_probed also reclaims orig.
+        let d2b = temp_store("prepared-after-set-probe");
+        write_prepared(&d2b, p1, None);
+        let mock2b = MockRoiTransport::asus_default();
+        mock2b.cur_pair.set(p1);
+        let mut c2b = RoiSessionCore::new("/dev/video2".into());
+        let caps = c2b
+            .ensure_probed(&mock2b, &d2b, Some(&id), Some(true))
+            .expect("probe reclaims prepared");
+        assert_eq!(caps.displaced, orig);
+        assert!(c2b.restore_now(&mock2b, || true));
+        assert_eq!(mock2b.cur_pair.get(), orig);
+
+        // Case 3: Write #2 Prepared crashed BEFORE Write #2 SET (CUR == p1 == previous_applied):
+        // reclaims Write #1 and restores original displaced `orig`.
+        let d3 = temp_store("prepared-write2-before-set");
+        write_prepared(&d3, p2, Some(p1));
+        let mock3 = MockRoiTransport::asus_default();
+        mock3.cur_pair.set(p1);
+        let mut c3 = RoiSessionCore::new("/dev/video2".into());
+        assert!(c3.reclaim_orphaned_on_open_with(
+            &mock3,
+            &d3,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert_eq!(mock3.cur_pair.get(), orig);
+        assert!(!d3.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 4: Write #2 Prepared crashed AFTER Write #2 SET (CUR == p2):
+        // reclaims Write #2 and restores original displaced `orig`.
+        let d4 = temp_store("prepared-write2-after-set");
+        write_prepared(&d4, p2, Some(p1));
+        let mock4 = MockRoiTransport::asus_default();
+        mock4.cur_pair.set(p2);
+        let mut c4 = RoiSessionCore::new("/dev/video2".into());
+        assert!(c4.reclaim_orphaned_on_open_with(
+            &mock4,
+            &d4,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert_eq!(mock4.cur_pair.get(), orig);
+        assert!(!d4.join(format!("{}.json", filing_key(&id))).exists());
+
+        for d in [d1, d2a, d2b, d3, d4] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn roi_restore_rejects_clamped_third_value_and_retains_crash_record() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let id = test_identity();
+        let dir = temp_store("restore-clamped-third");
+        let rec_path = dir.join(format!("{}.json", filing_key(&id)));
+        let mock = MockRoiTransport::asus_default();
+        let mut core = RoiSessionCore::new("/dev/video2".into());
+        assert_eq!(
+            core.apply_with(
+                [0.25, 0.25, 0.75, 0.75],
+                &mock,
+                &dir,
+                Some(&id),
+                Some(true),
+                || true,
+                || true,
+            ),
+            RoiApplyOutcome::Applied
+        );
+        // Simulate firmware clamping the restore ioctl to an unexpected 3rd
+        // value (neither `applied` nor `displaced`).
+        let third = RoiPair {
+            rect: RoiRect {
+                left: 20,
+                top: 20,
+                width: 300,
+                height: 200,
+            },
+            auto: V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE,
+        };
+        mock.post_write_cur_override.set(Some(third));
+        assert!(
+            !core.restore_now(&mock, || true),
+            "restore clamped to a third value must not report confirmed success"
+        );
+        assert!(
+            rec_path.exists(),
+            "unconfirmed clamped restore must retain the crash record"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roi_reclaim_orphaned_on_open_still_runs_when_env_disables_new_roi_writes() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let id = test_identity();
+        let dir = temp_store("reclaim-under-rollback-env");
+        let mock = MockRoiTransport::asus_default();
+        let orig = mock.cur_pair.get();
+        let mut crashed = RoiSessionCore::new("/dev/video2".into());
+        assert_eq!(
+            crashed.apply_with(
+                [0.25, 0.25, 0.75, 0.75],
+                &mock,
+                &dir,
+                Some(&id),
+                Some(true),
+                || true,
+                || true,
+            ),
+            RoiApplyOutcome::Applied
+        );
+        drop(crashed);
+        assert_ne!(mock.cur_pair.get(), orig);
+
+        // Operator enables the rollback switch IRLUME_IR_FACE_ROI=0:
+        // orphaned crash record MUST still recover, while new applies stay Disabled.
+        let _off = EnvGuard::set("IRLUME_IR_FACE_ROI", "0");
+        let dir_next = copy_record_to_fresh_store(&dir, &id, "reclaim-under-rollback-env-next");
+        let mut next = RoiSessionCore::new("/dev/video2".into());
+        assert!(next.reclaim_orphaned_on_open_with(
+            &mock,
+            &dir_next,
+            Some(&id),
+            Some(true),
+            || true,
+            || true,
+        ));
+        assert_eq!(mock.cur_pair.get(), orig);
+        assert_eq!(
+            next.apply_with(
+                [0.25, 0.25, 0.75, 0.75],
+                &mock,
+                &dir_next,
+                Some(&id),
+                Some(true),
+                || true,
+                || true,
+            ),
+            RoiApplyOutcome::Disabled
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_next);
+    }
+
+    #[test]
     #[ignore = "requires a physical Linux >= 6.15 UVC 1.50 IR camera with Face-AE ROI"]
     fn live_hardware_ir_roi_probe_and_restore_smoke() {
         crate::hostfs::test::host();
@@ -2462,9 +2804,16 @@ mod tests {
             || true,
         );
         eprintln!("live_hardware_ir_roi_probe_and_restore_smoke: outcome={outcome:?}");
-        if outcome == RoiApplyOutcome::Applied {
-            assert!(core.restore_now(&transport, || true));
+        let mut can_remove_dir = true;
+        if core.armed.is_some() {
+            let restored = core.restore_now(&transport, || true);
+            if outcome == RoiApplyOutcome::Applied {
+                assert!(restored);
+            }
+            can_remove_dir = restored;
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        if can_remove_dir {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

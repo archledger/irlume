@@ -2437,6 +2437,17 @@ mod onnx {
             self.detect_top_at(frame, BLAZE_SCORE_THRESHOLD)
         }
 
+        /// Like [`Self::detect_top`], also reporting whether a distinct
+        /// non-overlapping second face candidate cleared the score floor
+        /// (ADR-0048 INV-3 ambiguity check).
+        #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
+        pub fn detect_top_with_ambiguity(
+            &mut self,
+            frame: &align::RgbView,
+        ) -> irlume_common::Result<Option<([f32; 4], f32, bool)>> {
+            self.detect_top_at_with_ambiguity(frame, BLAZE_SCORE_THRESHOLD)
+        }
+
         /// Same decode at an explicit floor, for measurement harnesses that
         /// need sub-threshold scores (the `FullRangeBlaze::detect_top_at`
         /// pattern). Production callers use [`Self::detect_top`].
@@ -2446,6 +2457,19 @@ mod onnx {
             frame: &align::RgbView,
             floor: f32,
         ) -> irlume_common::Result<Option<([f32; 4], f32)>> {
+            Ok(self
+                .detect_top_at_with_ambiguity(frame, floor)?
+                .map(|(bbox, score, _)| (bbox, score)))
+        }
+
+        /// Like [`Self::detect_top_at`], also returning whether a distinct
+        /// second candidate box above `floor` did not overlap the best box.
+        #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
+        pub fn detect_top_at_with_ambiguity(
+            &mut self,
+            frame: &align::RgbView,
+            floor: f32,
+        ) -> irlume_common::Result<Option<([f32; 4], f32, bool)>> {
             #[cfg(feature = "litert-backend")]
             if matches!(self.session, InferenceSession::LiteRt(_)) {
                 require_litert_frame(frame.width, frame.height, 3, frame.data.len())?;
@@ -2479,7 +2503,8 @@ mod onnx {
                     (reg, cls)
                 }
             };
-            let Some((unit, score)) = decode_short_range_best(&reg, &cls, &self.anchors, floor)
+            let Some((unit, score, ambiguous)) =
+                decode_short_range_best_with_ambiguity(&reg, &cls, &self.anchors, floor)
             else {
                 return Ok(None);
             };
@@ -2491,6 +2516,7 @@ mod onnx {
                     unit[3] * side,
                 ],
                 score,
+                ambiguous,
             )))
         }
     }
@@ -2522,6 +2548,26 @@ mod onnx {
         data
     }
 
+    /// NMS overlap threshold distinguishing adjacent SSD anchors on the same
+    /// face from a second distinct face in [`decode_short_range_best_with_ambiguity`].
+    const BLAZE_AMBIGUITY_IOU_THRESHOLD: f32 = 0.30;
+
+    fn unit_bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+        let ix0 = a[0].max(b[0]);
+        let iy0 = a[1].max(b[1]);
+        let ix1 = a[2].min(b[2]);
+        let iy1 = a[3].min(b[3]);
+        let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+        let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+        let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+        let union = area_a + area_b - inter;
+        if union > 0.0 && union.is_finite() {
+            inter / union
+        } else {
+            0.0
+        }
+    }
+
     /// Best short-range SSD anchor above `floor`, decoded to a unit-letterbox
     /// bbox (multiply by the letterbox side for frame pixels). Pure over the
     /// two output heads so the ONNX path and the native-runtime parity
@@ -2533,6 +2579,20 @@ mod onnx {
         anchors: &[(f32, f32)],
         floor: f32,
     ) -> Option<([f32; 4], f32)> {
+        decode_short_range_best_with_ambiguity(reg, cls, anchors, floor)
+            .map(|(bbox, score, _)| (bbox, score))
+    }
+
+    /// Like [`decode_short_range_best`], also returning `true` in the third
+    /// tuple element when another finite above-floor anchor decodes to a
+    /// non-overlapping box (`IoU < 0.30`), indicating an ambiguous multi-face
+    /// scene rather than adjacent SSD anchors firing on the same face.
+    pub fn decode_short_range_best_with_ambiguity(
+        reg: &[f32],
+        cls: &[f32],
+        anchors: &[(f32, f32)],
+        floor: f32,
+    ) -> Option<([f32; 4], f32, bool)> {
         // A public pure function cannot rely on its callers' tensor-length
         // checks: mismatched heads decode to nothing, not to a panic (and a
         // non-finite floor would compare as always-passing below).
@@ -2553,16 +2613,36 @@ mod onnx {
         if best_s < floor {
             return None;
         }
-        let r = &reg[best_i * 16..best_i * 16 + 16];
-        let (ax, ay) = anchors[best_i];
-        let scale = BLAZE_INPUT as f32;
-        let (cx, cy) = (ax + r[0] / scale, ay + r[1] / scale);
-        let (bw, bh) = (r[2] / scale, r[3] / scale);
-        let bbox = [cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0];
-        if !bbox.iter().all(|v| v.is_finite()) {
-            return None;
+        let decode_anchor = |idx: usize| -> Option<[f32; 4]> {
+            let r = &reg[idx * 16..idx * 16 + 16];
+            let (ax, ay) = anchors[idx];
+            let scale = BLAZE_INPUT as f32;
+            let (cx, cy) = (ax + r[0] / scale, ay + r[1] / scale);
+            let (bw, bh) = (r[2] / scale, r[3] / scale);
+            let bbox = [cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0];
+            bbox.iter().all(|v| v.is_finite()).then_some(bbox)
+        };
+        let bbox = decode_anchor(best_i)?;
+        let mut ambiguous = false;
+        for (i, &logit) in cls.iter().enumerate() {
+            if i == best_i {
+                continue;
+            }
+            let sc = 1.0 / (1.0 + (-logit.clamp(-100.0, 100.0)).exp());
+            if !sc.is_finite() || sc < floor {
+                continue;
+            }
+            if let Some(other) = decode_anchor(i) {
+                if other[2] > other[0]
+                    && other[3] > other[1]
+                    && unit_bbox_iou(bbox, other) < BLAZE_AMBIGUITY_IOU_THRESHOLD
+                {
+                    ambiguous = true;
+                    break;
+                }
+            }
         }
-        Some((bbox, best_s))
+        Some((bbox, best_s, ambiguous))
     }
 
     /// Resize+letterbox an RGB frame into a BGR, raw 0–255, NCHW input tensor for
@@ -3795,10 +3875,11 @@ mod onnx {
 
 #[cfg(feature = "onnx")]
 pub use onnx::{
-    blaze_anchors, blaze_letterbox_input, decode_short_range_best, map_checked_mesh_output,
-    mesh_box_valid, mesh_output_plausible, ort_runtime_identity, runtime_resolution,
-    selftest_alignment_identity, Adapter, BlazeRescue, Detector, Embedder, FaceMesh, PadIr, PadVit,
-    BLAZE_INPUT, BLAZE_SCORE_THRESHOLD, MESH_INPUT, MESH_N, MESH_N_IRIS,
+    blaze_anchors, blaze_letterbox_input, decode_short_range_best,
+    decode_short_range_best_with_ambiguity, map_checked_mesh_output, mesh_box_valid,
+    mesh_output_plausible, ort_runtime_identity, runtime_resolution, selftest_alignment_identity,
+    Adapter, BlazeRescue, Detector, Embedder, FaceMesh, PadIr, PadVit, BLAZE_INPUT,
+    BLAZE_SCORE_THRESHOLD, MESH_INPUT, MESH_N, MESH_N_IRIS,
 };
 
 /// Pure decode tests for the short-range head: the reject half (floor, NaN)
@@ -3808,7 +3889,7 @@ pub use onnx::{
 #[cfg(test)]
 #[cfg(feature = "onnx")]
 mod short_range_decode_tests {
-    use super::{blaze_anchors, decode_short_range_best};
+    use super::{blaze_anchors, decode_short_range_best, decode_short_range_best_with_ambiguity};
 
     fn heads_with(best: usize, logit: f32, reg4: [f32; 4]) -> (Vec<f32>, Vec<f32>) {
         let mut cls = vec![-100.0f32; 896];
@@ -3860,6 +3941,33 @@ mod short_range_decode_tests {
         assert!(decode_short_range_best(&reg, &cls[..100], &anchors, 0.5).is_none());
         assert!(decode_short_range_best(&reg, &cls, &anchors, f32::NAN).is_none());
         assert!(decode_short_range_best(&reg, &cls, &anchors, 0.5).is_some());
+    }
+
+    #[test]
+    fn short_range_ambiguity_flags_distinct_second_face_but_allows_overlapping_anchors() {
+        let anchors = blaze_anchors();
+        let (mut reg, mut cls) = heads_with(17, 2.5, [16.0, 16.0, 32.0, 32.0]);
+        // Second anchor at index 18 sits on the same grid cell (overlapping box):
+        // must remain unambiguous for a single face.
+        cls[18] = 2.0;
+        reg[18 * 16..18 * 16 + 4].copy_from_slice(&[16.0, 16.0, 32.0, 32.0]);
+        let (_, _, overlapping_ambiguous) =
+            decode_short_range_best_with_ambiguity(&reg, &cls, &anchors, 0.5).expect("detects");
+        assert!(
+            !overlapping_ambiguous,
+            "overlapping SSD anchors on the same face must stay unambiguous"
+        );
+
+        // Add a distant anchor far across the frame: genuinely distinct 2nd face.
+        let far = anchors.len() - 1;
+        cls[far] = 1.5;
+        reg[far * 16..far * 16 + 4].copy_from_slice(&[0.0, 0.0, 24.0, 24.0]);
+        let (_, _, distinct_ambiguous) =
+            decode_short_range_best_with_ambiguity(&reg, &cls, &anchors, 0.5).expect("detects");
+        assert!(
+            distinct_ambiguous,
+            "distinct non-overlapping second face above floor must flag ambiguity"
+        );
     }
 }
 

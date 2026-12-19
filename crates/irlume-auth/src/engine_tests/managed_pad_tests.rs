@@ -2071,12 +2071,13 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
                     materialize_synthetic_pair(evidence),
                 )))
             },
-            |engine, log, cand, settle_cap| {
+            |engine, log, cand, settle_cap, clear_guidance| {
                 roi_calls += 1;
                 assert!(settle_cap <= Duration::from_millis(1_200));
                 assert_eq!(cand.norm_bbox, [0.25, 0.20, 0.75, 0.80]);
-                // Verify ordering: apply -> clear retained probes -> clear ViT -> settle drain.
+                // Verify ordering: apply -> clear guidance -> clear retained probes -> clear ViT -> settle drain.
                 log.push("roi_apply");
+                clear_guidance();
                 log.push("clear_retained_probe_frames");
                 engine.vit_scores.clear();
                 log.push("drain_pair_for_roi_settle");
@@ -2182,8 +2183,9 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
                     }
                 }
             },
-            |_engine, log, _cand, _cap| {
+            |_engine, log, _cand, _cap, clear_guidance| {
                 cd_roi_calls += 1;
+                clear_guidance();
                 log.push("roi");
                 cd_clock.set(cd_clock.get() + Duration::from_millis(600));
                 Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
@@ -2197,6 +2199,87 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
     assert_eq!(
         cd_log,
         vec!["b1", "roi", "b2_cooldown", "b3_write2", "roi", "b4_live"]
+    );
+
+    // Existing visible guidance (LookTowardCamera after two absent-face retries)
+    // must be cleared before settling when an ROI retry commits, while still
+    // suppressing any new advice for that washout sample.
+    #[derive(Default)]
+    struct GuidanceLog(Mutex<Vec<&'static str>>);
+    impl irlume_common::diagnostics::DiagnosticSink for GuidanceLog {
+        fn wants_verification_guidance(&self) -> bool {
+            true
+        }
+        fn verification_guidance(&self, state: Option<(irlume_common::AuthGuidance, Instant)>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(if state.is_some() { "show" } else { "clear" });
+        }
+    }
+    let g_sink = GuidanceLog::default();
+    let g_start = Instant::now();
+    let g_clock = std::cell::Cell::new(g_start);
+    let g_deadline = g_start + Duration::from_secs(10);
+    let mut g_idx = 0u8;
+    let mut g_unit = ();
+    let _g_prepared = engine
+        .collect_concurrent_with_pair_and_roi(
+            &mut g_unit,
+            g_deadline,
+            |engine, _, hint| {
+                g_idx += 1;
+                g_clock.set(g_clock.get() + Duration::from_millis(150));
+                match g_idx {
+                    1 | 2 => {
+                        *hint = Some(crate::guidance::RetryHint::Legacy(
+                            crate::guidance::Miss::Absent,
+                        ));
+                        let mut ev = visible_pair_sample(engine, g_idx, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "no face".into();
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    3 => {
+                        // User faces camera and triggers washout ROI.
+                        *hint = None;
+                        let mut ev = visible_pair_sample(engine, 3, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped".into();
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.30,
+                            raw_ir_face_brightness: 238.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        let ev = visible_pair_sample(engine, 4, 0.2, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_engine, _, _cand, _cap, clear_guidance| {
+                clear_guidance();
+                g_sink.0.lock().unwrap().push("settle");
+                g_clock.set(g_clock.get() + Duration::from_millis(300));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+            },
+            &g_sink,
+            || g_clock.get(),
+        )
+        .ok()
+        .expect("guidance clear scenario should succeed");
+    assert_eq!(
+        *g_sink.0.lock().unwrap(),
+        vec!["show", "clear", "settle"],
+        "committed ROI retry must clear existing guidance BEFORE settling"
     );
 
     engine.ir_available = previous_ir;

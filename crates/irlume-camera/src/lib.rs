@@ -4833,8 +4833,9 @@ fn drain_pair_frame<S: ValidatedStream>(
     drain_pair_frame_timestamp(stream, device).map(|_| ())
 }
 
-fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+fn poll_ready_within<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
     stream: &mut TrackedStream<CameraStateStream<'a, S>>,
+    timeout_ms: i32,
 ) -> std::io::Result<bool> {
     stream.control.check_io()?;
     let native = stream
@@ -4849,7 +4850,7 @@ fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>
                 .inner
                 .as_mut()
                 .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
-                .median_drain_ready()
+                .wait_ready_for(timeout_ms)
         });
     // Cancellation wins, but an observed transport failure still revokes
     // the cached rate even on paths without a paired capture owner.
@@ -4866,6 +4867,12 @@ fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>
     }
     control?;
     ready
+}
+
+fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+    stream: &mut TrackedStream<CameraStateStream<'a, S>>,
+) -> std::io::Result<bool> {
+    poll_ready_within(stream, 2)
 }
 
 fn service_processing_queue<S>(
@@ -11438,6 +11445,38 @@ impl IrSession<'_> {
         self.discard_frame_with_illumination().map(|_| ())
     }
 
+    /// Wait up to `deadline` for the next IR frame to become readable without
+    /// entering the 5-second `STREAM_DEQUEUE_TIMEOUT` poll. Enforces
+    /// cancellation, lease, and privacy boundaries identically to dequeue.
+    fn wait_ready_until(&mut self, deadline: std::time::Instant) -> irlume_common::Result<bool> {
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let timeout_ms = i32::try_from(remaining.as_millis())
+                .unwrap_or(i32::MAX)
+                .max(1);
+            match poll_ready_within(&mut self.stream, timeout_ms) {
+                Ok(ready) => return Ok(ready),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        && !self.stream.privacy_refused()
+                        && self.stream.control.check_io().is_ok() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    let mapped = map_io(&self.cam.device, error);
+                    if self.stream.take_privacy_refusal() {
+                        return Err(self.stop_after_privacy_refusal(mapped));
+                    }
+                    return Err(mapped);
+                }
+            }
+        }
+    }
+
     fn discard_frame_with_illumination(
         &mut self,
     ) -> irlume_common::Result<Option<ir_metadata::Illumination>> {
@@ -12628,13 +12667,19 @@ const ROI_SETTLE_FALLBACK_IR_FRAMES: u32 = 24;
 const ROI_SETTLE_MAX_IR_FRAMES: u32 = 28;
 const ROI_SETTLE_MAX_RGB_STEP: u32 = 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoiSettleIrStep {
+    Dequeued(Option<ir_metadata::Illumination>),
+    DeadlineExpired,
+}
+
 fn drain_pair_for_roi_settle_with(
     has_meta: bool,
     deadline: std::time::Instant,
     mut now: impl FnMut() -> std::time::Instant,
     mut check_control: impl FnMut() -> irlume_common::Result<()>,
-    mut drain_rgb_ready: impl FnMut() -> irlume_common::Result<u32>,
-    mut discard_ir: impl FnMut() -> irlume_common::Result<Option<ir_metadata::Illumination>>,
+    mut drain_rgb_ready: impl FnMut(std::time::Instant) -> irlume_common::Result<u32>,
+    mut discard_ir: impl FnMut(std::time::Instant) -> irlume_common::Result<RoiSettleIrStep>,
 ) -> irlume_common::Result<RoiSettleSummary> {
     let mut summary = RoiSettleSummary::default();
     let mut use_lit_mode = has_meta;
@@ -12644,8 +12689,17 @@ fn drain_pair_for_roi_settle_with(
         if now() >= deadline || summary.ir_frames >= ROI_SETTLE_MAX_IR_FRAMES {
             break;
         }
-        summary.rgb_frames = summary.rgb_frames.saturating_add(drain_rgb_ready()?);
-        let illum = discard_ir()?;
+        summary.rgb_frames = summary
+            .rgb_frames
+            .saturating_add(drain_rgb_ready(deadline)?);
+        check_control()?;
+        if now() >= deadline {
+            break;
+        }
+        let illum = match discard_ir(deadline)? {
+            RoiSettleIrStep::Dequeued(illum) => illum,
+            RoiSettleIrStep::DeadlineExpired => break,
+        };
         summary.ir_frames += 1;
         if illum == Some(ir_metadata::Illumination::Lit) {
             summary.lit_frames += 1;
@@ -12663,7 +12717,11 @@ fn drain_pair_for_roi_settle_with(
         }
     }
     check_control()?;
-    summary.rgb_frames = summary.rgb_frames.saturating_add(drain_rgb_ready()?);
+    if now() < deadline {
+        summary.rgb_frames = summary
+            .rgb_frames
+            .saturating_add(drain_rgb_ready(deadline)?);
+    }
     Ok(summary)
 }
 
@@ -12673,8 +12731,9 @@ fn drain_pair_for_roi_settle_with(
 ///
 /// Stops after `12` camera-flagged `Lit` frames when `UVCM` metadata is active,
 /// or after `24` total IR frames when metadata is absent or produces no `Lit`
-/// flag within the first 4 frames. Hard-bounded by `deadline` and `28` IR
-/// frames.
+/// flag within the first 4 frames. Hard-bounded by `deadline` (including
+/// deadline-bounded IR readiness waits so stalled IR never enters the 5-second
+/// dequeue timeout) and `28` IR frames.
 ///
 /// # Errors
 ///
@@ -12702,9 +12761,9 @@ pub fn drain_pair_for_roi_settle(
             rgb_control.check()?;
             ir_control.check()
         },
-        || {
+        |step_deadline| {
             let mut count = 0u32;
-            while count < ROI_SETTLE_MAX_RGB_STEP {
+            while count < ROI_SETTLE_MAX_RGB_STEP && std::time::Instant::now() < step_deadline {
                 let ready = match rgb.median_drain_ready() {
                     Ok(ready) => ready,
                     Err(error) => {
@@ -12727,13 +12786,27 @@ pub fn drain_pair_for_roi_settle(
             }
             Ok(count)
         },
-        || match ir.discard_frame_with_illumination() {
-            Ok(illum) => Ok(illum),
-            Err(error) => {
-                if !is_cancellation(&error) {
-                    ir.invalidate_rate_evidence();
+        |step_deadline| {
+            let ready = match ir.wait_ready_until(step_deadline) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    if !is_cancellation(&error) {
+                        ir.invalidate_rate_evidence();
+                    }
+                    return Err(error);
                 }
-                Err(error)
+            };
+            if !ready {
+                return Ok(RoiSettleIrStep::DeadlineExpired);
+            }
+            match ir.discard_frame_with_illumination() {
+                Ok(illum) => Ok(RoiSettleIrStep::Dequeued(illum)),
+                Err(error) => {
+                    if !is_cancellation(&error) {
+                        ir.invalidate_rate_evidence();
+                    }
+                    Err(error)
+                }
             }
         },
     )
@@ -28817,14 +28890,14 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Ok(1),
-            || {
+            |_| Ok(1),
+            |_| {
                 idx += 1;
-                Ok(Some(if idx % 2 == 1 {
+                Ok(RoiSettleIrStep::Dequeued(Some(if idx % 2 == 1 {
                     ir_metadata::Illumination::Lit
                 } else {
                     ir_metadata::Illumination::Dark
-                }))
+                })))
             },
         )
         .unwrap();
@@ -28844,8 +28917,8 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Ok(0),
-            || Ok(None),
+            |_| Ok(0),
+            |_| Ok(RoiSettleIrStep::Dequeued(None)),
         )
         .unwrap();
         assert_eq!(s1.ir_frames, 24);
@@ -28858,14 +28931,14 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Ok(0),
-            || {
+            |_| Ok(0),
+            |_| {
                 idx += 1;
-                Ok(if idx <= 4 {
+                Ok(RoiSettleIrStep::Dequeued(if idx <= 4 {
                     None
                 } else {
                     Some(ir_metadata::Illumination::Dark)
-                })
+                }))
             },
         )
         .unwrap();
@@ -28885,37 +28958,90 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Ok(0),
-            || {
+            |_| Ok(0),
+            |_| {
                 idx += 1;
-                Ok(Some(if idx == 1 {
+                Ok(RoiSettleIrStep::Dequeued(Some(if idx == 1 {
                     ir_metadata::Illumination::Lit
                 } else {
                     ir_metadata::Illumination::Dark
-                }))
+                })))
             },
         )
         .unwrap();
         assert_eq!(capped.ir_frames, 28);
         assert_eq!(capped.lit_frames, 1);
 
-        // Wall-clock deadline cap stops cleanly after 5 frames.
-        let mut ticks = 0u64;
+        // Wall-clock deadline cap stops cleanly after 5 frames and skips final RGB drain.
+        let clock = std::cell::Cell::new(start);
         let short_deadline = start + std::time::Duration::from_millis(500);
+        let rgb_calls = std::cell::Cell::new(0u32);
         let timed = drain_pair_for_roi_settle_with(
             false,
             short_deadline,
-            || {
-                let t = start + std::time::Duration::from_millis(ticks * 100);
-                ticks += 1;
-                t
-            },
+            || clock.get(),
             || Ok(()),
-            || Ok(0),
-            || Ok(None),
+            |_| {
+                rgb_calls.set(rgb_calls.get() + 1);
+                Ok(1)
+            },
+            |_| {
+                clock.set(clock.get() + std::time::Duration::from_millis(100));
+                Ok(RoiSettleIrStep::Dequeued(None))
+            },
         )
         .unwrap();
         assert_eq!(timed.ir_frames, 5);
+        assert_eq!(
+            rgb_calls.get(),
+            5,
+            "final RGB drain must be skipped once settle deadline expires"
+        );
+
+        // Deadline expiring during RGB servicing skips IR dequeue and final RGB drain.
+        let rgb_clock = std::cell::Cell::new(start);
+        let ir_called = std::cell::Cell::new(false);
+        let rgb_expired = drain_pair_for_roi_settle_with(
+            false,
+            short_deadline,
+            || rgb_clock.get(),
+            || Ok(()),
+            |_| {
+                rgb_clock.set(short_deadline);
+                Ok(1)
+            },
+            |_| {
+                ir_called.set(true);
+                Ok(RoiSettleIrStep::Dequeued(None))
+            },
+        )
+        .unwrap();
+        assert!(!ir_called.get());
+        assert_eq!(rgb_expired.ir_frames, 0);
+        assert_eq!(rgb_expired.rgb_frames, 1);
+
+        // Stalled IR wait hitting settle deadline stops immediately without blocking
+        // and skips the final RGB drain once the deadline has passed.
+        let stall_clock = std::cell::Cell::new(start);
+        let stall_rgb_calls = std::cell::Cell::new(0u32);
+        let stalled = drain_pair_for_roi_settle_with(
+            false,
+            short_deadline,
+            || stall_clock.get(),
+            || Ok(()),
+            |_| {
+                stall_rgb_calls.set(stall_rgb_calls.get() + 1);
+                Ok(1)
+            },
+            |step_deadline| {
+                assert_eq!(step_deadline, short_deadline);
+                stall_clock.set(step_deadline);
+                Ok(RoiSettleIrStep::DeadlineExpired)
+            },
+        )
+        .unwrap();
+        assert_eq!(stalled.ir_frames, 0);
+        assert_eq!(stall_rgb_calls.get(), 1);
     }
 
     #[test]
@@ -28928,8 +29054,8 @@ mod tests {
             deadline,
             || start,
             || Err(Error::Preempted("cancelled".into())),
-            || Ok(0),
-            || Ok(None),
+            |_| Ok(0),
+            |_| Ok(RoiSettleIrStep::Dequeued(None)),
         );
         assert!(matches!(cancel, Err(Error::Preempted(_))));
 
@@ -28938,8 +29064,8 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Ok(0),
-            || Err(Error::Hardware("privacy shutter engaged".into())),
+            |_| Ok(0),
+            |_| Err(Error::Hardware("privacy shutter engaged".into())),
         );
         assert!(matches!(privacy, Err(Error::Hardware(_))));
 
@@ -28948,8 +29074,8 @@ mod tests {
             deadline,
             || start,
             || Ok(()),
-            || Err(Error::Hardware("rgb continuity failed".into())),
-            || Ok(None),
+            |_| Err(Error::Hardware("rgb continuity failed".into())),
+            |_| Ok(RoiSettleIrStep::Dequeued(None)),
         );
         assert!(matches!(rgb_io, Err(Error::Hardware(_))));
     }

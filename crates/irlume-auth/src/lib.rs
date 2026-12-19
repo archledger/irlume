@@ -264,11 +264,11 @@ fn standing_nodes_are_built_in(rgb_class: &str, ir_class: Option<&str>) -> bool 
 struct Rescue(irlume_vision::BlazeRescue);
 
 impl Rescue {
-    fn detect_top(
+    fn detect_top_with_ambiguity(
         &mut self,
         view: &align::RgbView<'_>,
-    ) -> irlume_common::Result<Option<([f32; 4], f32)>> {
-        self.0.detect_top(view)
+    ) -> irlume_common::Result<Option<([f32; 4], f32, bool)>> {
+        self.0.detect_top_with_ambiguity(view)
     }
 }
 
@@ -5684,9 +5684,18 @@ impl Engine {
     /// Returns a Detection shaped exactly like YuNet's, or None when either
     /// optional model is absent or no face clears the threshold.
     fn rescue_detect(&mut self, view: &align::RgbView<'_>, tag: &str) -> Option<Detection> {
+        self.rescue_detect_with_ambiguity(view, tag)
+            .map(|(det, _)| det)
+    }
+
+    fn rescue_detect_with_ambiguity(
+        &mut self,
+        view: &align::RgbView<'_>,
+        tag: &str,
+    ) -> Option<(Detection, bool)> {
         let blaze = self.blaze.as_mut()?;
         let mesh = self.mesh.as_mut()?;
-        let (bbox, score) = blaze.detect_top(view).ok().flatten()?;
+        let (bbox, score, ambiguous) = blaze.detect_top_with_ambiguity(view).ok().flatten()?;
         // (both rescue variants return the same coarse-box contract; the
         // mesh refine below is what turns either into alignment landmarks)
         let lm = mesh.landmarks(view, &bbox, 0.25).ok()?;
@@ -5708,12 +5717,17 @@ impl Engine {
         let (le, re) = if e1.0 <= e2.0 { (e1, e2) } else { (e2, e1) };
         let (m1, m2) = (lm[61], lm[291]);
         let (ml, mr) = if m1.0 <= m2.0 { (m1, m2) } else { (m2, m1) };
-        irlume_common::dlog!("detect({tag}): blaze rescue fired (score {score:.2})");
-        Some(Detection {
-            bbox,
-            score,
-            landmarks: [le, re, lm[1], ml, mr],
-        })
+        irlume_common::dlog!(
+            "detect({tag}): blaze rescue fired (score {score:.2}, ambiguous={ambiguous})"
+        );
+        Some((
+            Detection {
+                bbox,
+                score,
+                landmarks: [le, re, lm[1], ml, mr],
+            },
+            ambiguous,
+        ))
     }
 
     pub fn has_mesh(&self) -> bool {
@@ -6560,6 +6574,14 @@ impl Engine {
                             }
                             self.check_request_active()
                                 .map_err(CapturePathError::Other)?;
+                            // Recheck caller-supplied budget deadline (for example
+                            // enrollment's separate inactivity budget) before
+                            // launching a second full assessment; returning the
+                            // first evidence preserves the outer enrollment loop's
+                            // short-capture inactivity handling.
+                            if std::time::Instant::now() >= budget.deadline {
+                                return finish(self, evidence);
+                            }
                             roi_applied = true;
                         }
                     }
@@ -7420,6 +7442,7 @@ impl Engine {
             ir_faces.len(),
             ir_top.as_ref().map(|f| f.score).unwrap_or(0.0)
         );
+        let mut ir_rescue_ambiguous = false;
         if ir_top.is_none() {
             // rescue_detect needs the mesh path over RGB-shaped data; the
             // grey view expands here only on the (rare) rescue path.
@@ -7428,7 +7451,10 @@ impl Engine {
                 width: ir.width,
                 height: ir.height,
             };
-            ir_top = self.rescue_detect(&iv, "ir");
+            if let Some((det, ambiguous)) = self.rescue_detect_with_ambiguity(&iv, "ir") {
+                ir_top = Some(det);
+                ir_rescue_ambiguous = ambiguous;
+            }
         }
         self.check_request_active()?;
 
@@ -7926,6 +7952,13 @@ impl Engine {
                 )
             })
             .unwrap_or(0.0);
+        // A BlazeFace rescue that saw a distinct second face above floor is
+        // ambiguous and must not drive an exposure ROI write (ADR-0048 INV-3).
+        let roi_ir_count = if ir_faces.is_empty() && ir_rescue_ambiguous {
+            2
+        } else {
+            ir_count
+        };
         let ir_washout_roi =
             ir_washout_roi::ir_washout_roi_candidate(&ir_washout_roi::IrWashoutInputs {
                 verdict,
@@ -7934,7 +7967,7 @@ impl Engine {
                 rgb_pad,
                 ir_pad,
                 ir_ceiling_known: signals.ir_ceiling_known,
-                ir_count,
+                ir_count: roi_ir_count,
                 ir_top: ir_top.as_ref(),
                 ir_dims: (ir.width, ir.height),
                 face_frac: signals.face_frac,

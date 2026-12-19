@@ -1735,6 +1735,20 @@ pub struct ProfileCoverage {
     pub yaw: PoseYawBuckets,
     pub pitch: PosePitchBuckets,
     pub lighting: LightingBuckets,
+    /// Six-bin heuristic horizontal frontal pose spread histogram derived from
+    /// uncalibrated 2D landmark yaw ratios (`HeadPose::yaw_signed`, user-frame
+    /// far-left through far-right across the frontal enrollment envelope; not
+    /// degree-calibrated Euler angles). `None` when no scans carry finite yaw
+    /// or when sent by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaw_bins_6: Option<[usize; 6]>,
+    /// Six-bin heuristic vertical frontal pose spread histogram derived from
+    /// uncalibrated 2D landmark pitch ratios (`HeadPose::pitch_frac`, high/up
+    /// through low/down around the profile's neutral pitch; not
+    /// degree-calibrated Euler angles). `None` when no scans carry valid
+    /// recorded pitch or when sent by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_bins_6: Option<[usize; 6]>,
 }
 
 impl ProfileCoverage {
@@ -1762,6 +1776,23 @@ impl ProfileCoverage {
         if self.yaw.center == 0 {
             tips.push("look straight ahead");
         }
+        if self.yaw.left > 0 && self.yaw.center > 0 && self.yaw.right > 0 {
+            if let Some(bins) = self.yaw_bins_6 {
+                if bins.iter().any(|&c| c > 0) {
+                    match (bins[0] == 0, bins[5] == 0) {
+                        (true, true) => tips.push("wider frontal left and right turns"),
+                        (true, false) => tips.push("slightly wider turn left"),
+                        (false, true) => tips.push("slightly wider turn right"),
+                        (false, false) => match (bins[1] == 0, bins[4] == 0) {
+                            (true, true) => tips.push("intermediate left and right turns"),
+                            (true, false) => tips.push("intermediate turn left"),
+                            (false, true) => tips.push("intermediate turn right"),
+                            (false, false) => {}
+                        },
+                    }
+                }
+            }
+        }
         match (self.pitch.up == 0, self.pitch.down == 0) {
             (true, true) => tips.push("slightly higher and lower head angles"),
             (true, false) => tips.push("look slightly up"),
@@ -1770,6 +1801,23 @@ impl ProfileCoverage {
         }
         if self.pitch.level == 0 {
             tips.push("level head angle");
+        }
+        if self.pitch.up > 0 && self.pitch.level > 0 && self.pitch.down > 0 {
+            if let Some(bins) = self.pitch_bins_6 {
+                if bins.iter().any(|&c| c > 0) {
+                    match (bins[0] == 0, bins[5] == 0) {
+                        (true, true) => tips.push("wider frontal up and down head angles"),
+                        (true, false) => tips.push("slightly higher frontal head angle"),
+                        (false, true) => tips.push("slightly lower frontal head angle"),
+                        (false, false) => match (bins[1] == 0, bins[4] == 0) {
+                            (true, true) => tips.push("intermediate up and down head angles"),
+                            (true, false) => tips.push("intermediate higher head angle"),
+                            (false, true) => tips.push("intermediate lower head angle"),
+                            (false, false) => {}
+                        },
+                    }
+                }
+            }
         }
         match (self.lighting.dim == 0, self.lighting.bright == 0) {
             (true, true) => tips.push("dimmer and brighter room lighting"),
@@ -3498,6 +3546,8 @@ mod tests {
                 normal: 5,
                 bright: 0,
             },
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         let suggestions = cov.suggested_next_conditions();
         assert!(suggestions.iter().any(|s| s.contains("left")));
@@ -3524,6 +3574,8 @@ mod tests {
                 normal: 3,
                 bright: 3,
             },
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         assert_eq!(
             full_cov.suggested_next_conditions(),
@@ -3543,6 +3595,8 @@ mod tests {
             yaw: super::PoseYawBuckets::default(),
             pitch: super::PosePitchBuckets::default(),
             lighting: super::LightingBuckets::default(),
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         let legacy_tips = legacy_cov.suggested_next_conditions();
         assert_eq!(legacy_tips.len(), 1);
@@ -3602,6 +3656,283 @@ mod tests {
             panic!("expected Enrolled");
         };
         assert_eq!(coverage, None);
+    }
+
+    #[test]
+    fn profile_coverage_pose_bins_6_wire_roundtrip_and_backward_compat() {
+        // Legacy wire payload from an older daemon without yaw_bins_6/pitch_bins_6
+        // must deserialize cleanly to None and omit both keys on re-serialization.
+        let legacy_json = r#"{
+            "total_scans": 6,
+            "max_scans": 30,
+            "classified_scans": 6,
+            "yaw": {"left": 2, "center": 2, "right": 2},
+            "pitch": {"up": 1, "level": 4, "down": 1},
+            "lighting": {"dim": 2, "normal": 2, "bright": 2}
+        }"#;
+        let parsed: super::ProfileCoverage = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.yaw_bins_6, None);
+        assert_eq!(parsed.pitch_bins_6, None);
+
+        let serialized_none = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized_none.get("yaw_bins_6").is_none());
+        assert!(serialized_none.get("pitch_bins_6").is_none());
+
+        // Populated 6-bin histograms must roundtrip intact, while older readers
+        // ignoring unknown fields still decode the legacy keys cleanly.
+        let mut with_bins = parsed;
+        with_bins.yaw_bins_6 = Some([1, 1, 1, 1, 1, 1]);
+        with_bins.pitch_bins_6 = Some([0, 1, 2, 2, 1, 0]);
+        let wire = serde_json::to_value(&with_bins).unwrap();
+        assert_eq!(wire["yaw_bins_6"], serde_json::json!([1, 1, 1, 1, 1, 1]));
+        assert_eq!(wire["pitch_bins_6"], serde_json::json!([0, 1, 2, 2, 1, 0]));
+        let roundtrip: super::ProfileCoverage = serde_json::from_value(wire).unwrap();
+        assert_eq!(roundtrip, with_bins);
+
+        // Explicit JSON null decodes to None; malformed array lengths (!= 6) fail closed.
+        let null_json = r#"{
+            "total_scans": 6,
+            "max_scans": 30,
+            "classified_scans": 6,
+            "yaw": {"left": 2, "center": 2, "right": 2},
+            "pitch": {"up": 1, "level": 4, "down": 1},
+            "lighting": {"dim": 2, "normal": 2, "bright": 2},
+            "yaw_bins_6": null,
+            "pitch_bins_6": null
+        }"#;
+        let from_null: super::ProfileCoverage = serde_json::from_str(null_json).unwrap();
+        assert_eq!(from_null.yaw_bins_6, None);
+        assert_eq!(from_null.pitch_bins_6, None);
+
+        for bad_bins in [
+            r#""yaw_bins_6": [0, 1, 2, 1, 1]"#,
+            r#""yaw_bins_6": [0, 1, 2, 1, 1, 0, 0]"#,
+            r#""pitch_bins_6": [0, 1, 2, 1, 1]"#,
+            r#""pitch_bins_6": [0, 1, 2, 1, 1, 0, 0]"#,
+        ] {
+            let malformed = format!(
+                r#"{{
+                    "total_scans": 6,
+                    "max_scans": 30,
+                    "classified_scans": 6,
+                    "yaw": {{"left": 2, "center": 2, "right": 2}},
+                    "pitch": {{"up": 1, "level": 4, "down": 1}},
+                    "lighting": {{"dim": 2, "normal": 2, "bright": 2}},
+                    {bad_bins}
+                }}"#
+            );
+            assert!(
+                serde_json::from_str::<super::ProfileCoverage>(&malformed).is_err(),
+                "malformed length must be rejected: {bad_bins}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_coverage_suggested_next_conditions_surfaces_empty_pose_bins() {
+        let base_full = super::ProfileCoverage {
+            total_scans: 9,
+            max_scans: 30,
+            classified_scans: 9,
+            yaw: super::PoseYawBuckets {
+                left: 3,
+                center: 3,
+                right: 3,
+            },
+            pitch: super::PosePitchBuckets {
+                up: 3,
+                level: 3,
+                down: 3,
+            },
+            lighting: super::LightingBuckets {
+                dim: 3,
+                normal: 3,
+                bright: 3,
+            },
+            yaw_bins_6: Some([1, 2, 1, 2, 2, 1]),
+            pitch_bins_6: Some([1, 2, 1, 2, 2, 1]),
+        };
+        assert_eq!(
+            base_full.suggested_next_conditions(),
+            vec!["appearance variants (glasses on/off)"]
+        );
+
+        // Missing both outer yaw edge bins (0 and 5) after coarse left/center/right are filled.
+        let narrow_yaw = super::ProfileCoverage {
+            yaw_bins_6: Some([0, 3, 1, 2, 3, 0]),
+            ..base_full.clone()
+        };
+        let tips = narrow_yaw.suggested_next_conditions();
+        assert!(
+            tips.contains(&"wider frontal left and right turns"),
+            "expected outer yaw spread hint: {tips:?}"
+        );
+
+        // Missing only far-left yaw bin 0.
+        let missing_far_left = super::ProfileCoverage {
+            yaw_bins_6: Some([0, 3, 1, 2, 2, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_far_left.suggested_next_conditions(),
+            vec!["slightly wider turn left"]
+        );
+
+        // Missing only far-right yaw bin 5.
+        let missing_far_right = super::ProfileCoverage {
+            yaw_bins_6: Some([1, 2, 1, 2, 3, 0]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_far_right.suggested_next_conditions(),
+            vec!["slightly wider turn right"]
+        );
+
+        // Outer yaw bins filled, intermediate yaw bins (1 and/or 4) empty.
+        let missing_mid_yaw = super::ProfileCoverage {
+            yaw_bins_6: Some([2, 0, 1, 2, 0, 2]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_yaw.suggested_next_conditions(),
+            vec!["intermediate left and right turns"]
+        );
+        let missing_mid_left = super::ProfileCoverage {
+            yaw_bins_6: Some([2, 0, 1, 2, 1, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_left.suggested_next_conditions(),
+            vec!["intermediate turn left"]
+        );
+        let missing_mid_right = super::ProfileCoverage {
+            yaw_bins_6: Some([2, 1, 1, 2, 0, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_right.suggested_next_conditions(),
+            vec!["intermediate turn right"]
+        );
+
+        // Missing outer pitch edge bins (0 and 5) and intermediate pitch bins (1 and 4).
+        let narrow_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([0, 3, 1, 2, 3, 0]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            narrow_pitch.suggested_next_conditions(),
+            vec!["wider frontal up and down head angles"]
+        );
+        let missing_high_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([0, 3, 1, 2, 2, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_high_pitch.suggested_next_conditions(),
+            vec!["slightly higher frontal head angle"]
+        );
+        let missing_low_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([1, 2, 1, 2, 3, 0]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_low_pitch.suggested_next_conditions(),
+            vec!["slightly lower frontal head angle"]
+        );
+        let missing_mid_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([2, 0, 1, 2, 0, 2]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_pitch.suggested_next_conditions(),
+            vec!["intermediate up and down head angles"]
+        );
+        let missing_mid_high_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([2, 0, 1, 2, 1, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_high_pitch.suggested_next_conditions(),
+            vec!["intermediate higher head angle"]
+        );
+        let missing_mid_low_pitch = super::ProfileCoverage {
+            pitch_bins_6: Some([2, 1, 1, 2, 0, 1]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            missing_mid_low_pitch.suggested_next_conditions(),
+            vec!["intermediate lower head angle"]
+        );
+
+        // Coarse missing yaw or pitch bucket must still take precedence on that
+        // axis without contradicting itself by adding a 6-bin refinement hint.
+        let coarse_missing_right = super::ProfileCoverage {
+            yaw: super::PoseYawBuckets {
+                left: 2,
+                center: 3,
+                right: 0,
+            },
+            yaw_bins_6: Some([0, 2, 1, 2, 0, 0]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            coarse_missing_right.suggested_next_conditions(),
+            vec!["slight turn right"]
+        );
+        let coarse_missing_down = super::ProfileCoverage {
+            pitch: super::PosePitchBuckets {
+                up: 2,
+                level: 3,
+                down: 0,
+            },
+            pitch_bins_6: Some([0, 2, 1, 2, 0, 0]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            coarse_missing_down.suggested_next_conditions(),
+            vec!["look slightly down"]
+        );
+
+        // Defensive all-zero 6-bin histograms must not emit spurious pose hints.
+        let all_zero_bins = super::ProfileCoverage {
+            yaw_bins_6: Some([0; 6]),
+            pitch_bins_6: Some([0; 6]),
+            ..base_full.clone()
+        };
+        assert_eq!(
+            all_zero_bins.suggested_next_conditions(),
+            vec!["appearance variants (glasses on/off)"]
+        );
+
+        // Legacy profile with classified_scans == 0 keeps legacy coverage tip even
+        // when recorded pitch populates pitch_bins_6.
+        let legacy_with_pitch_bins = super::ProfileCoverage {
+            total_scans: 4,
+            max_scans: 30,
+            classified_scans: 0,
+            yaw: super::PoseYawBuckets::default(),
+            pitch: super::PosePitchBuckets {
+                up: 0,
+                level: 1,
+                down: 0,
+            },
+            lighting: super::LightingBuckets::default(),
+            yaw_bins_6: None,
+            pitch_bins_6: Some([0, 0, 0, 1, 0, 0]),
+        };
+        assert_eq!(
+            legacy_with_pitch_bins.suggested_next_conditions(),
+            vec!["add scans across slight angles and varied lighting to record coverage"]
+        );
+
+        // Full capacity (total_scans >= max_scans) suppresses all tips even with empty outer bins.
+        let maxed_narrow = super::ProfileCoverage {
+            total_scans: 30,
+            yaw_bins_6: Some([0, 10, 5, 5, 10, 0]),
+            pitch_bins_6: Some([0, 10, 5, 5, 10, 0]),
+            ..base_full
+        };
+        assert!(maxed_narrow.suggested_next_conditions().is_empty());
     }
 
     #[test]
@@ -5275,6 +5606,8 @@ mod tests {
                         normal: 0,
                         bright: 1,
                     },
+                    yaw_bins_6: None,
+                    pitch_bins_6: None,
                 }),
             },
         ] {

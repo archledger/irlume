@@ -7436,6 +7436,8 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
             normal: 5,
             bright: 0,
         },
+        yaw_bins_6: None,
+        pitch_bins_6: None,
     };
     let post = ProfileCoverage {
         total_scans: 10,
@@ -7456,6 +7458,8 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
             normal: 6,
             bright: 2,
         },
+        yaw_bins_6: Some([0, 2, 3, 3, 2, 0]),
+        pitch_bins_6: Some([1, 0, 4, 4, 0, 1]),
     };
     let pre_c = pre.clone();
     let post_c = post.clone();
@@ -7504,6 +7508,14 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
     );
     assert!(
         out.contains("coverage: 10/30 scans | yaw L:2 C:6 R:2"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pose spread yaw 4/6 [0,2,3,3,2,0] pitch 4/6 [1,0,4,4,0,1]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("next: wider frontal left and right turns"),
         "{out}"
     );
 

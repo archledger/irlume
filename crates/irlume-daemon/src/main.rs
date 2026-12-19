@@ -15755,12 +15755,16 @@ mod tests {
                 bright: 1,
             }
         );
+        assert_eq!(tracked_cov.yaw_bins_6, Some([0, 1, 0, 0, 1, 0]));
+        assert_eq!(tracked_cov.pitch_bins_6, Some([0, 0, 0, 2, 0, 0]));
         let legacy_cov = sum.profiles[1]
             .coverage
             .as_ref()
             .expect("legacy profile summary still carries coverage with classified_scans=0");
         assert_eq!(legacy_cov.total_scans, 1);
         assert_eq!(legacy_cov.classified_scans, 0);
+        assert_eq!(legacy_cov.yaw_bins_6, None);
+        assert_eq!(legacy_cov.pitch_bins_6, Some([0, 0, 0, 1, 0, 0]));
 
         let expected_cov = ProfileCoverage {
             total_scans: 2,
@@ -15781,6 +15785,8 @@ mod tests {
                 normal: 0,
                 bright: 1,
             },
+            yaw_bins_6: Some([0, 1, 0, 0, 1, 0]),
+            pitch_bins_6: Some([0, 0, 0, 2, 0, 0]),
         };
         let reply = enroll_response(irlume_auth::EnrollOutcome::New {
             name: "Tracked".into(),

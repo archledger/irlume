@@ -445,6 +445,11 @@ class ContractTests(unittest.TestCase):
         ]
         self.assertEqual(validate(with_cov), [])
 
+        with_bins = copy.deepcopy(with_cov)
+        with_bins["data"]["profiles"][0]["coverage"]["yaw_bins_6"] = [0, 1, 1, 2, 1, 0]
+        with_bins["data"]["profiles"][0]["coverage"]["pitch_bins_6"] = [0, 0, 2, 3, 0, 0]
+        self.assertEqual(validate(with_bins), [])
+
         invalid_coverages = [
             {
                 "total_scans": -1,
@@ -470,6 +475,78 @@ class ContractTests(unittest.TestCase):
                 "pitch": {"up": 0, "level": 5, "down": 0},
                 "lighting": {"dim": 1, "normal": 3, "bright": 1},
                 "score": 0.91,
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "yaw_bins_6": [0, 1, 2, 1, 1],
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "pitch_bins_6": [0, 0, -1, 5, 0, 0],
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "yaw_bins_6": None,
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "pitch_bins_6": None,
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "yaw_bins_6": [0, 1, 1, 2, 1, 0, 0],
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "yaw_bins_6": [True, 1, 1, 2, 0, 0],
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "pitch_bins_6": [0.5, 0, 2, 3, 0, 0],
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "pitch_bins_6": ["1", 0, 2, 2, 0, 0],
             },
         ]
         for bad_cov in invalid_coverages:

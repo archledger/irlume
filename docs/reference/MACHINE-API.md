@@ -470,11 +470,17 @@ camera/liveness check or a guarantee that dark authentication will succeed.
 Profiles may also carry `coverage`: pose (`yaw`: `left`/`center`/`right`,
 `pitch`: `up`/`level`/`down`) and lighting (`dim`/`normal`/`bright`) bucket
 counts across the loaded recognizer's scans, alongside `total_scans`,
-`max_scans`, and `classified_scans`. Legacy pre-coverage scans leave
-`classified_scans` at `0` so older enrollments do not falsely appear empty. An
-absent `coverage` means the daemon predates coverage reporting; this is display
-and enrollment-guidance metadata only, never a matching input or readiness
-verdict.
+`max_scans`, and `classified_scans`, plus optional six-element integer arrays
+`yaw_bins_6` (user-frame far-left through far-right) and `pitch_bins_6`
+(high/up through low/down around profile neutral). Both six-bin histograms are
+uncalibrated heuristic 2D landmark ratio spreads across the frontal enrollment
+envelope, not degree-calibrated Euler angles, and are omitted when absent on a
+profile or from older daemons. Legacy pre-coverage scans leave
+`classified_scans` at `0` so older enrollments do not falsely appear empty,
+though `pitch_bins_6` (like `pitch`) may still be populated when legacy scans
+carry recorded `pitch > 0.0`. An absent `coverage` means the daemon predates
+coverage reporting; this is display and enrollment-guidance metadata only,
+never a matching input or readiness verdict.
 The field is additive within contract 1; older consumers ignore it.
 
 ### `irlume models list --json`

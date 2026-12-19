@@ -188,10 +188,28 @@ impl FaceProfile {
     #[must_use]
     pub fn coverage_in(&self, space: &str) -> irlume_common::ProfileCoverage {
         const YAW_CENTER_LIMIT: f32 = 0.10;
+        // Frontal enrollment envelope (`FRAME_YAW_ASYM_MAX = 0.36`, `PITCH_TOL = 0.13`
+        // in `irlume-auth`), split evenly into 6 heuristic 2D-ratio bins (not degree-
+        // calibrated Euler angles).
+        const YAW_BIN_HALF_RANGE: f64 = 0.36;
         const PITCH_DEFAULT_NEUTRAL: f32 = 0.50;
         const PITCH_LEVEL_TOL: f32 = 0.08;
+        const PITCH_BIN_HALF_RANGE: f64 = 0.13;
         const RGB_DIM_MAX: f32 = 70.0;
         const RGB_BRIGHT_MIN: f32 = 170.0;
+
+        fn histogram_bin_6(value: f32, min: f64, max: f64) -> usize {
+            let v = f64::from(value);
+            let span = max - min;
+            if !v.is_finite() || !span.is_finite() || span <= 0.0 || v <= min {
+                return 0;
+            }
+            if v >= max {
+                return 5;
+            }
+            let frac = (v - min) / span;
+            ((frac * 6.0).floor() as usize).min(5)
+        }
 
         let matching: Vec<&FaceScan> = self
             .scans
@@ -212,6 +230,8 @@ impl FaceProfile {
         };
         let pitch_lo = pitch_neutral - PITCH_LEVEL_TOL;
         let pitch_hi = pitch_neutral + PITCH_LEVEL_TOL;
+        let pitch_bin_min = f64::from(pitch_neutral) - PITCH_BIN_HALF_RANGE;
+        let pitch_bin_max = f64::from(pitch_neutral) + PITCH_BIN_HALF_RANGE;
 
         let mut cov = irlume_common::ProfileCoverage {
             total_scans: matching.len(),
@@ -220,7 +240,13 @@ impl FaceProfile {
             yaw: irlume_common::PoseYawBuckets::default(),
             pitch: irlume_common::PosePitchBuckets::default(),
             lighting: irlume_common::LightingBuckets::default(),
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
+        let mut yaw_bins = [0usize; 6];
+        let mut saw_yaw = false;
+        let mut pitch_bins = [0usize; 6];
+        let mut saw_pitch = false;
 
         for s in matching {
             let has_yaw = if let Some(yaw) = s.yaw.filter(|v| v.is_finite()) {
@@ -234,6 +260,11 @@ impl FaceProfile {
                 } else {
                     cov.yaw.center += 1;
                 }
+                // User-frame left-to-right ordering (`-yaw_signed`): bin 0 is
+                // far-left (`yaw_signed > 0`) through bin 5 far-right (`yaw_signed < 0`).
+                let bin = histogram_bin_6(-yaw, -YAW_BIN_HALF_RANGE, YAW_BIN_HALF_RANGE);
+                yaw_bins[bin] += 1;
+                saw_yaw = true;
                 true
             } else {
                 false
@@ -247,6 +278,9 @@ impl FaceProfile {
                 } else {
                     cov.pitch.level += 1;
                 }
+                let bin = histogram_bin_6(s.pitch, pitch_bin_min, pitch_bin_max);
+                pitch_bins[bin] += 1;
+                saw_pitch = true;
             }
 
             let has_lighting = if s.ambient_lit == Some(true) {
@@ -271,6 +305,13 @@ impl FaceProfile {
             if has_yaw || has_lighting {
                 cov.classified_scans += 1;
             }
+        }
+
+        if saw_yaw {
+            cov.yaw_bins_6 = Some(yaw_bins);
+        }
+        if saw_pitch {
+            cov.pitch_bins_6 = Some(pitch_bins);
         }
 
         cov
@@ -6102,6 +6143,151 @@ mod tests {
                 bright: 2,
             }
         );
+    }
+
+    #[test]
+    fn coverage_in_populates_6_bin_pose_histograms_with_clamping_and_neutral_recentering() {
+        let space = "embed:pose-bins-test";
+        let mk = |name: &str, pitch: f32, yaw: Option<f32>| FaceScan {
+            name: name.into(),
+            rgb: vec![1.0],
+            ir: None,
+            ir_space: None,
+            embed_space: Some(space.into()),
+            ir_center_edge_ratio: 0.0,
+            ir_brightness: 0.0,
+            pitch,
+            captured_at: None,
+            yaw,
+            rgb_brightness: Some(120.0),
+            ambient_lit: Some(false),
+        };
+
+        // Empty profile: both 6-bin histograms are None.
+        let empty = FaceProfile {
+            name: "Empty".into(),
+            scans: Vec::new(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let empty_cov = empty.coverage_in(space);
+        assert_eq!(empty_cov.yaw_bins_6, None);
+        assert_eq!(empty_cov.pitch_bins_6, None);
+
+        // Scans with only unrecorded pitch (0.0), negative pitch, and non-finite
+        // values must yield None for both 6-bin histograms.
+        let non_finite = FaceProfile {
+            name: "BadNums".into(),
+            scans: vec![
+                mk("zero", 0.0, None),
+                mk("nan", f32::NAN, Some(f32::NAN)),
+                mk("inf", f32::INFINITY, Some(f32::NEG_INFINITY)),
+                mk("neg-pitch", -0.20, Some(f32::INFINITY)),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let bad_cov = non_finite.coverage_in(space);
+        assert_eq!(bad_cov.yaw_bins_6, None);
+        assert_eq!(bad_cov.pitch_bins_6, None);
+
+        // All 6 yaw bins (user-frame left-to-right = -yaw_signed across [-0.36, +0.36])
+        // plus clamping beyond +-0.36, and all 6 pitch bins centered on median neutral 0.50
+        // across [0.37, 0.63] plus clamping outside that range.
+        // Pitches sorted: [0.20, 0.39, 0.435, 0.48, 0.50, 0.50, 0.52, 0.565, 0.61, 0.85]
+        // len = 10 -> pitches[5] = 0.50 exact median!
+        let sweep = FaceProfile {
+            name: "Sweep".into(),
+            scans: vec![
+                // Clamped far-left (+0.80 -> bin 0), clamped far-up (0.20 -> bin 0)
+                mk("clamp-lo", 0.20, Some(0.80)),
+                // Bin 0 far-left (+0.30), bin 0 far-up (0.39)
+                mk("b0", 0.39, Some(0.30)),
+                // Bin 1 mid-left (+0.18), bin 1 mid-up (0.435)
+                mk("b1", 0.435, Some(0.18)),
+                // Bin 2 center-left (+0.06), bin 2 center-up (0.48)
+                mk("b2", 0.48, Some(0.06)),
+                // Bin 3 center-right (0.00), bin 3 center-down (0.50)
+                mk("b3a", 0.50, Some(0.00)),
+                // Bin 3 center-right (-0.06), bin 3 center-down (0.50)
+                mk("b3b", 0.50, Some(-0.06)),
+                // Bin 4 mid-right (-0.18), bin 3 center-down (0.52)
+                mk("b4", 0.52, Some(-0.18)),
+                // Bin 5 far-right (-0.30), bin 4 mid-down (0.565)
+                mk("b5", 0.565, Some(-0.30)),
+                // Clamped far-right (-0.80 -> bin 5), bin 5 far-down (0.61)
+                mk("clamp-hi", 0.61, Some(-0.80)),
+                // Non-finite yaw ignored; clamped far-down (0.85 -> bin 5)
+                mk("clamp-pitch-hi", 0.85, Some(f32::NAN)),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let sweep_cov = sweep.coverage_in(space);
+        assert_eq!(sweep_cov.yaw_bins_6, Some([2, 1, 1, 2, 1, 2]));
+        assert_eq!(sweep_cov.pitch_bins_6, Some([2, 1, 1, 3, 1, 2]));
+        // Totals across the 6-bin histograms must equal the 3-bin totals.
+        assert_eq!(
+            sweep_cov.yaw_bins_6.unwrap().iter().sum::<usize>(),
+            sweep_cov.yaw.left + sweep_cov.yaw.center + sweep_cov.yaw.right
+        );
+        assert_eq!(
+            sweep_cov.pitch_bins_6.unwrap().iter().sum::<usize>(),
+            sweep_cov.pitch.up + sweep_cov.pitch.level + sweep_cov.pitch.down
+        );
+
+        // Below-eye camera with pitch_neutral = 0.70 must recenter pitch_bins_6
+        // around 0.70 ([0.57, 0.83]) instead of saturating bin 5 against a fixed 0.50 band.
+        let low_cam = FaceProfile {
+            name: "LowCam".into(),
+            scans: vec![
+                mk("u", 0.59, None),
+                mk("n1", 0.70, None),
+                mk("n2", 0.70, None),
+                mk("d", 0.81, None),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let low_cov = low_cam.coverage_in(space);
+        assert_eq!(low_cov.yaw_bins_6, None);
+        assert_eq!(low_cov.pitch_bins_6, Some([1, 0, 0, 2, 0, 1]));
+
+        // Exact bin boundary values for yaw (+-0.36, +-0.24, +-0.12, -0.0) and
+        // pitch (0.37, 0.63 around neutral 0.50). Note that f32 0.12 and 0.24
+        // round slightly below exact decimals (0.119999997 / 0.239999995), so
+        // positive yaw (+0.24/+0.12) steps into bins 1/2 while negative yaw
+        // (-0.12/-0.24) stays in bins 3/4, and +-0.36 clamps cleanly to 0/5.
+        let boundaries = FaceProfile {
+            name: "Boundaries".into(),
+            scans: vec![
+                mk("y_pos_36", 0.37, Some(0.36)),
+                mk("y_pos_24", 0.50, Some(0.24)),
+                mk("y_pos_12", 0.50, Some(0.12)),
+                mk("y_neg_zero", 0.50, Some(-0.0)),
+                mk("y_neg_12", 0.50, Some(-0.12)),
+                mk("y_neg_24", 0.50, Some(-0.24)),
+                mk("y_neg_36", 0.63, Some(-0.36)),
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let bound_cov = boundaries.coverage_in(space);
+        assert_eq!(bound_cov.yaw_bins_6, Some([1, 1, 1, 2, 1, 1]));
+        assert_eq!(bound_cov.pitch_bins_6, Some([1, 0, 0, 5, 0, 1]));
+
+        // With only a single valid pitch (pitches.len() == 1), pitch_neutral must
+        // fall back to PITCH_DEFAULT_NEUTRAL (0.50), placing 0.60 in bin 5 rather
+        // than centering on 0.60 (which would place it in bin 3).
+        let single_pitch = FaceProfile {
+            name: "SinglePitch".into(),
+            scans: vec![mk("only", 0.60, None)],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let single_cov = single_pitch.coverage_in(space);
+        assert_eq!(single_cov.yaw_bins_6, None);
+        assert_eq!(single_cov.pitch_bins_6, Some([0, 0, 0, 0, 0, 1]));
     }
 
     #[test]

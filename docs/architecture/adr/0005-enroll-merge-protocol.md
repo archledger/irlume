@@ -13,7 +13,8 @@ plus a confirm modal, and the copy corrections).
 
 A profile is one identity. `MAX_PROFILES = 3` people, each holding up to
 `MAX_SCANS_PER_PROFILE = 30` scans of that one person (glasses, lighting, angle,
-beard). A face can never own two profiles: `Engine::enroll_profile`
+beard; see Amendment 2026-12-19 below for explicit primary-profile generational
+refresh at the 30-scan cap). A face can never own two profiles: `Engine::enroll_profile`
 (`crates/irlume-auth/src/lib.rs`) probes the capture, and if it matches an
 existing profile above `RGB_MATCH_THRESHOLD` it merges the scans into that
 profile and returns `EnrollOutcome::Merged`; `add_scan` carries the same
@@ -79,3 +80,49 @@ part of this fix.
 
 Nothing here touches the identity policy or auth security; it is protocol, UI,
 and copy.
+
+## Amendment 2026-12-19: Generational scan budgeting for explicit primary-profile refresh
+
+An account's primary face profile (`enr.profiles[0]`) can reach the
+`MAX_SCANS_PER_PROFILE = 30` cap in the loaded recognizer space over long-term
+use (new glasses, facial hair, lighting shifts) without needing a full
+`--reset` that discards the baseline enrollment.
+
+- **Primary profile only:** Generational refresh is scoped strictly to the
+  account's primary profile (`idx == 0` in the primary enrollment store).
+  Secondary/additional profiles (`idx > 0`), cross-user merges, and ADR-0024
+  secondary camera groups are never pruned and are refused cleanly before
+  emitter preflight or camera open.
+- **Unchanged FAR and baseline guarantees:** `MAX_SCANS_PER_PROFILE = 30`,
+  `DEFAULT_ENROLL_SCANS = 10`, and `scaled_threshold` FAR scaling remain
+  untouched. `FaceScan` gains an optional additive field
+  `generation: Option<u32>` (`None` or `Some(0)` = baseline generation 0;
+  omitted when `None` so legacy and pre-refresh enrollments re-serialize byte
+  for byte). The first `DEFAULT_ENROLL_SCANS` (10) gen-0 scans in the loaded
+  recognizer space are permanently protected and never evicted. Scans from
+  other recognizer spaces are never evicted.
+- **Strict ADR-0017 preservation:** Authentication never adapts, evicts, or
+  rewrites templates. Pruning runs only when the user explicitly opts in via
+  `irlume enroll --improve --refresh` or `irlume profiles add-scan --refresh`,
+  sending additive `allow_generational_prune: true` (default `false`, omitted
+  when `false`) on `Request::AddScan` (and `BackendProfileMutation::AddScan`),
+  under the existing `AddScan` privilege posture, active-seat gate, and
+  PolicyKit approval. Without `allow_generational_prune: true`, a full profile
+  keeps the exact existing refusal.
+- **Decaying generational budget and fail-closed commit order:** When the
+  primary profile has `room == 0` in the loaded recognizer space and
+  `allow_generational_prune == true`:
+  - `next_gen = max_gen_in_space.saturating_add(1)`
+  - `budget = (MAX_SCANS_PER_PROFILE / (next_gen.saturating_add(1)).min(10)).max(1)`
+    (gen 1: 15, gen 2: 10, gen 3: 7, gen 4: 6, gen 5: 5, gen 6: 4, gen >= 7: 3).
+  - Eligible scans in the loaded recognizer space are all `gen >= 1` scans plus
+    any legacy gen-0 scans beyond the first 10 baseline gen-0 scans, ordered
+    oldest-first by `(generation, scan_index)`.
+  - Capture target is clamped to `count.clamp(1, evictable.min(budget))`.
+  - Capture, short-capture refusal, anti-mixing (`foreign_owner_in_capture`),
+    cancellation (`observer.check`), preemption (`should_stop`), and
+    camera-binding continuity (`captured_binding` / `resolve_commit_binding`)
+    all succeed before evicting `captured.len()` oldest eligible scans,
+    inserting the new scans stamped `generation: Some(next_gen)`, preserving
+    `scans_in_space <= MAX_SCANS_PER_PROFILE`, and refitting per-profile IR
+    calibration (`refit_profile_calib`).

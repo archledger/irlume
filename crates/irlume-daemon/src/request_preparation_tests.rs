@@ -137,6 +137,7 @@ mod request_preparation_gates {
                 profile: "fixture".into(),
                 scans: Some(1),
                 report_enrollment: true,
+                allow_generational_prune: false,
             },
             Request::AddCameraGroup {
                 user: user.clone(),

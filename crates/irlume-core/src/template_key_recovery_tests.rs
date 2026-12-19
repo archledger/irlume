@@ -522,6 +522,7 @@ fn full_enrollment() -> crate::storage::Enrollment {
                     yaw: Some(0.123_456_79),
                     rgb_brightness: Some(123.456_79),
                     ambient_lit: Some(true),
+                    generation: Some(u32::MAX),
                 });
             }
             ir_calibs.insert(embed_space, calibration(&mut state));

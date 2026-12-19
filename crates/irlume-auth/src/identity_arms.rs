@@ -523,6 +523,7 @@ fn scan(name: &str, seed: usize, dim: usize) -> irlume_core::storage::FaceScan {
         yaw: None,
         rgb_brightness: None,
         ambient_lit: None,
+        generation: None,
     }
 }
 

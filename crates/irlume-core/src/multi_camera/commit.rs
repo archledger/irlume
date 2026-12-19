@@ -1039,6 +1039,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 

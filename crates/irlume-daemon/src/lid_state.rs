@@ -39,6 +39,7 @@ const POLL_STEP: Duration = Duration::from_millis(10);
 const LID_CLOSE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MONITOR_POLL_STEP: Duration = Duration::from_millis(200);
 const MONITOR_RECONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
+const LID_SYNC_RETRY_BACKOFF_MS: [u64; 5] = [250, 500, 1_000, 2_000, 5_000];
 const MONITOR_STABLE_RESET: Duration = Duration::from_secs(30);
 const MAX_BUFFERED_SIGNALS: usize = 64;
 const MAX_MESSAGES_PER_TICK: usize = 64;
@@ -475,6 +476,31 @@ enum FetchOutcome {
     Value(bool),
     OwnerChanged(Option<String>),
     Unavailable(&'static str),
+    TransientFailure(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncStatus {
+    Synced,
+    RetryNeeded,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingLidSync {
+    next_attempt: Instant,
+    attempt: usize,
+    debounce_change: bool,
+}
+
+fn is_transient_dbus_error(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "org.freedesktop.DBus.Error.NoReply"
+                | "org.freedesktop.DBus.Error.Timeout"
+                | "org.freedesktop.DBus.Error.LimitsExceeded"
+        )
+    )
 }
 
 fn fetch_lid_closed_from_owner(
@@ -494,10 +520,10 @@ fn fetch_lid_closed_from_owner(
             return Err("system bus disconnected");
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(FetchOutcome::Unavailable("lid query timed out"));
+            return Ok(FetchOutcome::TransientFailure("lid query timed out"));
         };
         if remaining.is_zero() {
-            return Ok(FetchOutcome::Unavailable("lid query timed out"));
+            return Ok(FetchOutcome::TransientFailure("lid query timed out"));
         }
         let step = remaining.min(POLL_STEP).max(Duration::from_millis(1));
         if channel.read_write(Some(step)).is_err() {
@@ -505,7 +531,7 @@ fn fetch_lid_closed_from_owner(
         }
         let mut drained = 0usize;
         while drained < MAX_MESSAGES_PER_TICK {
-            let Some(reply) = channel.pop_message() else {
+            let Some(mut reply) = channel.pop_message() else {
                 break;
             };
             drained += 1;
@@ -556,6 +582,16 @@ fn fetch_lid_closed_from_owner(
             }
             let sender = reply.sender();
             if sender.as_deref() == Some(owner) {
+                if let Err(err) = reply.as_result() {
+                    if is_transient_dbus_error(err.name()) {
+                        return Ok(FetchOutcome::TransientFailure(
+                            "logind LidClosed query transiently failed",
+                        ));
+                    }
+                    return Ok(FetchOutcome::Unavailable(
+                        "logind LidClosed returned D-Bus error",
+                    ));
+                }
                 return match decode_lid_closed(reply) {
                     Ok(value) => Ok(FetchOutcome::Value(value)),
                     Err(reason) => Ok(FetchOutcome::Unavailable(reason)),
@@ -564,6 +600,13 @@ fn fetch_lid_closed_from_owner(
             if reply.msg_type() == dbus::message::MessageType::Error
                 && sender.as_deref() == Some(DBUS_SERVICE)
             {
+                if let Err(err) = reply.as_result() {
+                    if is_transient_dbus_error(err.name()) {
+                        return Ok(FetchOutcome::TransientFailure(
+                            "system bus timed out Properties.Get",
+                        ));
+                    }
+                }
                 return Ok(FetchOutcome::Unavailable(
                     "system bus rejected Properties.Get",
                 ));
@@ -578,28 +621,31 @@ fn sync_owner_lid_state(
     shared: &(Mutex<MonitorSnapshot>, Condvar),
     buffered_signals: &mut VecDeque<Message>,
     debounce_change: bool,
-) -> Result<(), &'static str> {
+    query_budget: Duration,
+) -> Result<SyncStatus, &'static str> {
     let mut use_debounce = debounce_change;
     for _ in 0..MAX_OWNER_HANDOFF_SYNC_LOOPS {
         let Some(owner) = pinned_owner.clone() else {
             if let Ok(mut state) = shared.0.lock() {
                 state.bus_connected = true;
+                state.lid_synced = true;
                 state.debounce.reset_fail_open();
             }
-            return Ok(());
+            return Ok(SyncStatus::Synced);
         };
-        let deadline = Instant::now() + QUERY_BUDGET.max(Duration::from_secs(1));
+        let deadline = Instant::now() + query_budget;
         match fetch_lid_closed_from_owner(channel, &owner, deadline, buffered_signals)? {
             FetchOutcome::Value(closed) => {
                 if let Ok(mut state) = shared.0.lock() {
                     state.bus_connected = true;
+                    state.lid_synced = true;
                     if use_debounce {
                         state.debounce.on_property_change(closed, Instant::now());
                     } else {
                         state.debounce.sync_immediate(closed);
                     }
                 }
-                return Ok(());
+                return Ok(SyncStatus::Synced);
             }
             FetchOutcome::Unavailable(reason) => {
                 irlume_common::dlog!(
@@ -607,13 +653,26 @@ fn sync_owner_lid_state(
                 );
                 if let Ok(mut state) = shared.0.lock() {
                     state.bus_connected = true;
+                    state.lid_synced = true;
                     state.debounce.reset_fail_open();
                 }
-                return Ok(());
+                return Ok(SyncStatus::Synced);
+            }
+            FetchOutcome::TransientFailure(reason) => {
+                irlume_common::dlog!(
+                    "lid_state: transient Properties.Get failure ({reason}); retaining signal connection and scheduling sync retry"
+                );
+                if let Ok(mut state) = shared.0.lock() {
+                    state.bus_connected = true;
+                    state.lid_synced = false;
+                    state.debounce.reset_fail_open();
+                }
+                return Ok(SyncStatus::RetryNeeded);
             }
             FetchOutcome::OwnerChanged(next_owner) => {
                 if let Ok(mut state) = shared.0.lock() {
                     state.bus_connected = true;
+                    state.lid_synced = false;
                     state.debounce.reset_fail_open();
                 }
                 *pinned_owner = next_owner;
@@ -623,9 +682,10 @@ fn sync_owner_lid_state(
     }
     if let Ok(mut state) = shared.0.lock() {
         state.bus_connected = true;
+        state.lid_synced = false;
         state.debounce.reset_fail_open();
     }
-    Ok(())
+    Ok(SyncStatus::RetryNeeded)
 }
 
 fn add_match_rule(channel: &Channel, rule: &str, deadline: Instant) -> Result<(), &'static str> {
@@ -638,8 +698,16 @@ fn add_match_rule(channel: &Channel, rule: &str, deadline: Instant) -> Result<()
 
 struct MonitorSnapshot {
     bus_connected: bool,
+    lid_synced: bool,
     debounce: LidDebounceState,
     shutdown: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MonitorOptions {
+    close_debounce: Duration,
+    query_budget: Duration,
+    retry_backoff_ms: &'static [u64],
 }
 
 /// Persistent `systemd-logind` D-Bus monitor tracking `LidClosed` (with
@@ -657,10 +725,27 @@ impl LogindMonitor {
         on_resume: Arc<dyn Fn() + Send + Sync>,
         close_debounce: Duration,
     ) -> Result<Self, &'static str> {
+        Self::spawn_with_options(
+            address,
+            on_resume,
+            MonitorOptions {
+                close_debounce,
+                query_budget: QUERY_BUDGET.max(Duration::from_secs(1)),
+                retry_backoff_ms: &LID_SYNC_RETRY_BACKOFF_MS,
+            },
+        )
+    }
+
+    fn spawn_with_options(
+        address: String,
+        on_resume: Arc<dyn Fn() + Send + Sync>,
+        options: MonitorOptions,
+    ) -> Result<Self, &'static str> {
         let shared = Arc::new((
             Mutex::new(MonitorSnapshot {
                 bus_connected: false,
-                debounce: LidDebounceState::with_debounce(close_debounce),
+                lid_synced: false,
+                debounce: LidDebounceState::with_debounce(options.close_debounce),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -669,7 +754,7 @@ impl LogindMonitor {
         let handle = std::thread::Builder::new()
             .name("irlume-logind-mon".into())
             .spawn(move || {
-                Self::run_loop(&address, &worker_shared, &on_resume, close_debounce);
+                Self::run_loop(&address, &worker_shared, &on_resume, options);
             })
             .map_err(|_| "spawn logind monitor thread failed")?;
         #[cfg(not(test))]
@@ -709,19 +794,37 @@ impl LogindMonitor {
     fn mark_disconnected(shared: &(Mutex<MonitorSnapshot>, Condvar)) {
         if let Ok(mut state) = shared.0.lock() {
             state.bus_connected = false;
+            state.lid_synced = false;
             state.debounce.reset_fail_open();
         }
+    }
+
+    fn schedule_lid_sync_retry(
+        pending_sync: &mut Option<PendingLidSync>,
+        backoff_ms: &[u64],
+        debounce_change: bool,
+    ) {
+        let attempt = pending_sync.map_or(0, |p| p.attempt.saturating_add(1));
+        let delay_ms = backoff_ms
+            .get(attempt.min(backoff_ms.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(250);
+        *pending_sync = Some(PendingLidSync {
+            next_attempt: Instant::now() + Duration::from_millis(delay_ms),
+            attempt,
+            debounce_change,
+        });
     }
 
     fn run_loop(
         address: &str,
         shared: &(Mutex<MonitorSnapshot>, Condvar),
         on_resume: &Arc<dyn Fn() + Send + Sync>,
-        close_debounce: Duration,
+        options: MonitorOptions,
     ) {
         let mut backoff_idx = 0usize;
         while !Self::is_shutdown(shared) {
-            match Self::run_session(address, shared, on_resume, close_debounce, &mut backoff_idx) {
+            match Self::run_session(address, shared, on_resume, options, &mut backoff_idx) {
                 Ok(()) => return,
                 Err(reason) => {
                     Self::mark_disconnected(shared);
@@ -746,7 +849,7 @@ impl LogindMonitor {
         address: &str,
         shared: &(Mutex<MonitorSnapshot>, Condvar),
         on_resume: &Arc<dyn Fn() + Send + Sync>,
-        close_debounce: Duration,
+        options: MonitorOptions,
         backoff_idx: &mut usize,
     ) -> Result<(), &'static str> {
         let connect_budget = Duration::from_secs(2);
@@ -771,16 +874,22 @@ impl LogindMonitor {
             OwnerLookup::Owner(owner) => Some(owner),
             OwnerLookup::NoOwner => None,
         };
-        sync_owner_lid_state(
+        let mut pending_sync: Option<PendingLidSync> = None;
+        if sync_owner_lid_state(
             &channel,
             &mut pinned_owner,
             shared,
             &mut buffered_signals,
             false,
-        )?;
+            options.query_budget,
+        )? == SyncStatus::RetryNeeded
+        {
+            Self::schedule_lid_sync_retry(&mut pending_sync, options.retry_backoff_ms, false);
+        }
         let connected_since = Instant::now();
 
-        let base_poll = MONITOR_POLL_STEP.min(close_debounce.max(Duration::from_millis(20)));
+        let base_poll =
+            MONITOR_POLL_STEP.min(options.close_debounce.max(Duration::from_millis(20)));
         loop {
             if Self::is_shutdown(shared) {
                 return Ok(());
@@ -791,19 +900,49 @@ impl LogindMonitor {
             if *backoff_idx != 0 && connected_since.elapsed() >= MONITOR_STABLE_RESET {
                 *backoff_idx = 0;
             }
+
+            if let Some(pending) = pending_sync {
+                if Instant::now() >= pending.next_attempt {
+                    match sync_owner_lid_state(
+                        &channel,
+                        &mut pinned_owner,
+                        shared,
+                        &mut buffered_signals,
+                        pending.debounce_change,
+                        options.query_budget,
+                    )? {
+                        SyncStatus::Synced => pending_sync = None,
+                        SyncStatus::RetryNeeded => {
+                            Self::schedule_lid_sync_retry(
+                                &mut pending_sync,
+                                options.retry_backoff_ms,
+                                pending.debounce_change,
+                            );
+                        }
+                    }
+                }
+            }
+
             let wait = {
                 let Ok(mut state) = shared.0.lock() else {
                     return Ok(());
                 };
                 let now = Instant::now();
                 state.debounce.advance(now);
-                state
+                let debounce_wait = state
                     .debounce
                     .next_deadline()
-                    .and_then(|d| d.checked_duration_since(now))
-                    .map_or(base_poll, |rem| {
-                        rem.min(base_poll).max(Duration::from_millis(5))
-                    })
+                    .and_then(|d| d.checked_duration_since(now));
+                let retry_wait =
+                    pending_sync.map(|p| p.next_attempt.saturating_duration_since(now));
+                let next_wait = match (debounce_wait, retry_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                next_wait.map_or(base_poll, |rem| {
+                    rem.min(base_poll).max(Duration::from_millis(5))
+                })
             };
 
             if buffered_signals.is_empty() && channel.read_write(Some(wait)).is_err() {
@@ -840,22 +979,34 @@ impl LogindMonitor {
                                     || pinned_owner.as_deref() == Some(old_owner.as_str())
                                 {
                                     pinned_owner = None;
+                                    pending_sync = None;
                                     if let Ok(mut state) = shared.0.lock() {
+                                        state.lid_synced = true;
                                         state.debounce.reset_fail_open();
                                     }
                                 }
                             } else if pinned_owner.as_deref() != Some(new_owner.as_str()) {
+                                pending_sync = None;
                                 if let Ok(mut state) = shared.0.lock() {
+                                    state.lid_synced = false;
                                     state.debounce.reset_fail_open();
                                 }
                                 pinned_owner = Some(new_owner);
-                                sync_owner_lid_state(
+                                if sync_owner_lid_state(
                                     &channel,
                                     &mut pinned_owner,
                                     shared,
                                     &mut buffered_signals,
                                     false,
-                                )?;
+                                    options.query_budget,
+                                )? == SyncStatus::RetryNeeded
+                                {
+                                    Self::schedule_lid_sync_retry(
+                                        &mut pending_sync,
+                                        options.retry_backoff_ms,
+                                        false,
+                                    );
+                                }
                             }
                         }
                     }
@@ -881,10 +1032,12 @@ impl LogindMonitor {
                     {
                         if changed_iface == LOGIND_MANAGER_INTERFACE {
                             if changed.contains_key(LID_CLOSED_PROPERTY) {
+                                pending_sync = None;
                                 if let Some(&closed) =
                                     dbus::arg::prop_cast::<bool>(&changed, LID_CLOSED_PROPERTY)
                                 {
                                     if let Ok(mut state) = shared.0.lock() {
+                                        state.lid_synced = true;
                                         state.debounce.on_property_change(closed, Instant::now());
                                     }
                                 } else {
@@ -892,17 +1045,27 @@ impl LogindMonitor {
                                         "lid_state: malformed non-boolean LidClosed signal; failing open"
                                     );
                                     if let Ok(mut state) = shared.0.lock() {
+                                        state.lid_synced = true;
                                         state.debounce.reset_fail_open();
                                     }
                                 }
                             } else if invalidated.iter().any(|k| k == LID_CLOSED_PROPERTY) {
-                                sync_owner_lid_state(
+                                pending_sync = None;
+                                if sync_owner_lid_state(
                                     &channel,
                                     &mut pinned_owner,
                                     shared,
                                     &mut buffered_signals,
                                     true,
-                                )?;
+                                    options.query_budget,
+                                )? == SyncStatus::RetryNeeded
+                                {
+                                    Self::schedule_lid_sync_retry(
+                                        &mut pending_sync,
+                                        options.retry_backoff_ms,
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }
@@ -936,7 +1099,7 @@ impl LogindMonitor {
 
     fn observed_state(&self) -> Option<LidState> {
         let state = self.shared.0.lock().ok()?;
-        if !state.bus_connected {
+        if !state.bus_connected || !state.lid_synced {
             return None;
         }
         Some(state.debounce.effective_state(Instant::now()))
@@ -976,6 +1139,7 @@ pub(crate) fn start_monitor(on_resume: Arc<dyn Fn() + Send + Sync>) {
                     shared: Arc::new((
                         Mutex::new(MonitorSnapshot {
                             bus_connected: false,
+                            lid_synced: false,
                             debounce: LidDebounceState::new(),
                             shutdown: true,
                         }),
@@ -2097,6 +2261,89 @@ mod tests {
             resumes.load(Ordering::SeqCst),
             1,
             "PrepareForSleep(false) must still fire while LidClosed Properties.Get is AccessDenied"
+        );
+    }
+
+    #[test]
+    fn logind_monitor_retries_transient_properties_get_timeout_and_recovers_closed_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_bus, address) = bus();
+        let owner = dbus::blocking::Connection::new_address(&address).unwrap();
+        owner
+            .request_name(LOGIND_SERVICE, false, true, false)
+            .unwrap();
+
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let resumes_cb = Arc::clone(&resumes);
+        let monitor = LogindMonitor::spawn_with_options(
+            address,
+            Arc::new(move || {
+                resumes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            MonitorOptions {
+                close_debounce: Duration::from_millis(40),
+                query_budget: Duration::from_millis(120),
+                retry_backoff_ms: &[40, 80],
+            },
+        )
+        .expect("spawn test monitor for transient timeout retry");
+
+        // 1. Drain the first Properties.Get WITHOUT answering it so the initial
+        //    query hits a transient timeout.
+        let drop_deadline = Instant::now() + Duration::from_secs(2);
+        let mut dropped_first = false;
+        while Instant::now() < drop_deadline && !dropped_first {
+            owner
+                .channel()
+                .read_write(Some(Duration::from_millis(10)))
+                .unwrap();
+            while let Some(msg) = owner.channel().pop_message() {
+                if msg.msg_type() == dbus::message::MessageType::MethodCall
+                    && msg.interface().as_deref() == Some(PROPERTIES_INTERFACE)
+                    && msg.member().as_deref() == Some(PROPERTIES_GET_MEMBER)
+                {
+                    dropped_first = true;
+                    break;
+                }
+            }
+        }
+        assert!(dropped_first, "expected initial Properties.Get request");
+
+        // Monitor stays connected for signals while returning observed_state() == None
+        // (allowing one-shot fallback instead of caching stale OpenOrUnknown).
+        let wait_conn = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_conn && !monitor.is_connected() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            monitor.is_connected(),
+            "transient Properties.Get timeout must retain signal connection"
+        );
+        assert_eq!(
+            monitor.observed_state(),
+            None,
+            "unsynced monitor after transient timeout must yield None for one-shot fallback"
+        );
+
+        // PrepareForSleep(false) still delivers immediately while sync retry is pending.
+        emit_prepare_for_sleep(&owner, false);
+        let wait_resume = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_resume && resumes.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(resumes.load(Ordering::SeqCst), 1);
+
+        // 2. Answer the automatic bounded retry with LidClosed=true and verify recovery.
+        answer_one_lid_get(&owner, true);
+        let wait_closed = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_closed && monitor.observed_state() != Some(LidState::Closed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            monitor.observed_state(),
+            Some(LidState::Closed),
+            "bounded retry after transient timeout must recover Closed state"
         );
     }
 }

@@ -1141,14 +1141,47 @@ pub(crate) fn has_prefetch_ram_headroom(
     available >= required
 }
 
-fn advise_fd_willneed(fd: RawFd) {
-    // SAFETY: `fd` is a valid open read-only regular file descriptor owned by
-    // the caller's `Arc<Vec<(OwnedFd, u64)>>` snapshot for the duration of
-    // this call; `offset = 0, len = 0` advises the kernel over the full file.
-    let rc = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_WILLNEED) };
-    if rc != 0 {
-        irlume_common::dlog!("onnx_cache: posix_fadvise(WILLNEED) returned errno {rc} for fd {fd}");
+/// Linux caps the readahead initiated by a single `POSIX_FADV_WILLNEED` call
+/// (e.g. 8 MiB per call on Linux 6.18), so advising `(0, 0)` on a 297-651 MiB
+/// weight blob leaves almost the entire file cold. Advise successive 4 MiB
+/// ranges across the complete retained length so all pages actually warm.
+const PREFETCH_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+fn advise_fd_willneed_with(
+    fd: RawFd,
+    len: u64,
+    chunk_bytes: u64,
+    mut advise_range: impl FnMut(RawFd, libc::off_t, libc::off_t) -> libc::c_int,
+) {
+    if len == 0 || chunk_bytes == 0 {
+        return;
     }
+    let mut offset = 0u64;
+    while offset < len {
+        let step = (len - offset).min(chunk_bytes);
+        let (Ok(off), Ok(chunk_len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(step))
+        else {
+            break;
+        };
+        let rc = advise_range(fd, off, chunk_len);
+        if rc != 0 {
+            irlume_common::dlog!(
+                "onnx_cache: posix_fadvise(WILLNEED) returned errno {rc} for fd {fd} at offset {offset}"
+            );
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+}
+
+fn advise_fd_willneed(fd: RawFd, len: u64) {
+    advise_fd_willneed_with(fd, len, PREFETCH_CHUNK_BYTES, |fd, off, chunk_len| {
+        // SAFETY: `fd` is a valid open read-only regular file descriptor owned by
+        // the caller's `Arc<Vec<(OwnedFd, u64)>>` snapshot for the duration of
+        // this call; `off` and `chunk_len` are non-negative `off_t` bounds inside
+        // the verified file length.
+        unsafe { libc::posix_fadvise(fd, off, chunk_len, libc::POSIX_FADV_WILLNEED) }
+    });
 }
 
 struct PrefetchShared {
@@ -1167,7 +1200,7 @@ struct ModelPrefetchWorker {
 
 impl ModelPrefetchWorker {
     fn spawn_with(
-        advise: Arc<dyn Fn(RawFd) + Send + Sync>,
+        advise: Arc<dyn Fn(RawFd, u64) + Send + Sync>,
         mem_available: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
         now: Arc<dyn Fn() -> Instant + Send + Sync>,
         enabled: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1228,8 +1261,16 @@ impl ModelPrefetchWorker {
                         continue;
                     }
                     last_prefetched = Some(current);
-                    for (fd, _) in snapshot.iter() {
-                        advise(fd.as_raw_fd());
+                    for (fd, len) in snapshot.iter() {
+                        if worker_shared
+                            .0
+                            .lock()
+                            .map(|guard| guard.shutdown)
+                            .unwrap_or(true)
+                        {
+                            return;
+                        }
+                        advise(fd.as_raw_fd(), *len);
                     }
                     irlume_common::dlog!(
                         "onnx_cache: prefetched {} prepacked weight file(s) ({} MiB)",
@@ -3033,7 +3074,7 @@ mod tests {
         let raw1 = fd1.as_raw_fd();
         let raw2 = fd2.as_raw_fd();
 
-        let advised: Arc<Mutex<Vec<RawFd>>> = Arc::new(Mutex::new(Vec::new()));
+        let advised: Arc<Mutex<Vec<(RawFd, u64)>>> = Arc::new(Mutex::new(Vec::new()));
         let advised_cb = Arc::clone(&advised);
         let base_now = Instant::now();
         let clock: Arc<Mutex<Instant>> = Arc::new(Mutex::new(base_now));
@@ -3044,8 +3085,8 @@ mod tests {
         let enabled_cb = Arc::clone(&enabled);
 
         let worker = ModelPrefetchWorker::spawn_with(
-            Arc::new(move |fd| {
-                advised_cb.lock().unwrap().push(fd);
+            Arc::new(move |fd, len| {
+                advised_cb.lock().unwrap().push((fd, len));
             }),
             Arc::new(move || *mem_cb.lock().unwrap()),
             Arc::new(move || *clock_cb.lock().unwrap()),
@@ -3070,10 +3111,10 @@ mod tests {
             );
         };
 
-        // 1. First trigger advises both retained fds.
+        // 1. First trigger advises both retained fds with their exact byte lengths.
         worker.request();
         wait_for_len(2);
-        assert_eq!(*advised.lock().unwrap(), vec![raw1, raw2]);
+        assert_eq!(*advised.lock().unwrap(), vec![(raw1, 4096), (raw2, 8192)]);
 
         // 2. Second trigger within 5 s cooldown is skipped.
         *clock.lock().unwrap() = base_now + Duration::from_secs(4);
@@ -3099,7 +3140,10 @@ mod tests {
         *enabled.lock().unwrap() = true;
         worker.request();
         wait_for_len(4);
-        assert_eq!(*advised.lock().unwrap(), vec![raw1, raw2, raw1, raw2]);
+        assert_eq!(
+            *advised.lock().unwrap(),
+            vec![(raw1, 4096), (raw2, 8192), (raw1, 4096), (raw2, 8192)]
+        );
 
         // 5b. Clearing files via set_files(vec![]) releases descriptors and suppresses further calls.
         worker.set_files(Vec::new());
@@ -3128,6 +3172,52 @@ mod tests {
 
         drop(worker);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_fd_willneed_chunks_large_files_in_bounded_offset_ranges() {
+        let mut calls: Vec<(RawFd, libc::off_t, libc::off_t)> = Vec::new();
+        advise_fd_willneed_with(7, 0, PREFETCH_CHUNK_BYTES, |fd, off, len| {
+            calls.push((fd, off, len));
+            0
+        });
+        assert!(
+            calls.is_empty(),
+            "empty file should issue zero fadvise calls"
+        );
+
+        let chunk = PREFETCH_CHUNK_BYTES;
+        let total = chunk * 2 + 1234;
+        advise_fd_willneed_with(9, total, chunk, |fd, off, len| {
+            calls.push((fd, off, len));
+            0
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (9, 0, chunk as libc::off_t),
+                (9, chunk as libc::off_t, chunk as libc::off_t),
+                (9, (chunk * 2) as libc::off_t, 1234),
+            ]
+        );
+
+        // Non-zero errno stops advising further ranges for that fd.
+        calls.clear();
+        advise_fd_willneed_with(11, chunk * 3, chunk, |fd, off, len| {
+            calls.push((fd, off, len));
+            if off > 0 {
+                libc::EINVAL
+            } else {
+                0
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (11, 0, chunk as libc::off_t),
+                (11, chunk as libc::off_t, chunk as libc::off_t),
+            ]
+        );
     }
 
     #[test]

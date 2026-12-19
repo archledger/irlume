@@ -31,6 +31,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Overlap background TPM 2.0 template-key unseal (`PendingEnrollmentLoad`) with
+  camera lease acquisition and device open on pinned or environment-overridden
+  ordinary authentication paths when the primary enrollment is encrypted and
+  its sealed key is readable, adding a lock-free `NotFound`/wrong-uid
+  pre-check, pure worker-elapsed `EnrollmentLoad` trace timing, strict
+  pre-stream join and authorization gates, reverse drop safety (handles and
+  lease release before loader drain), and `IRLUME_OVERLAP_TPM_UNSEAL=0`
+  rollback (ADR-0025, ADR-0029).
+
 - Add bounded (`10 s`) exponential (`50 -> 100 -> 200 -> 250 ms`) post-resume
   camera-open backoff during authentication for transient waking-sensor errors
   (`ENODEV`, `ENOENT`, `EIO`, `EAGAIN`, `ETIMEDOUT`, `ENOSPC`, `EPIPE`,

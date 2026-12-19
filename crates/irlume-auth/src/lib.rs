@@ -219,7 +219,20 @@ pub struct Engine {
     lid_state: LidState,
     #[cfg(test)]
     standing_built_in_override: Option<bool>,
+    #[cfg(test)]
+    test_enrollment_loader: Option<TestEnrollmentLoader>,
 }
+
+#[cfg(test)]
+type TestEnrollmentLoader = std::sync::Arc<
+    dyn Fn(
+            irlume_core::backend_enrollment::EnrollmentStore,
+            &str,
+            bool,
+        ) -> irlume_common::Result<Option<irlume_core::storage::PrimarySnapshot>>
+        + Send
+        + Sync,
+>;
 
 /// RAII guard scoping [`LidState`] on an [`Engine`] for a single request.
 /// Restores the prior lid posture on drop, including across panic unwinds.
@@ -2013,20 +2026,49 @@ type EnrollmentLoad<
     ),
 > = irlume_common::Result<Option<T>>;
 
+/// One timed enrollment-loader reply: the load result plus the pure elapsed
+/// duration measured inside the `"irlume-enrollment-load"` worker thread.
+type TimedEnrollmentLoad<
+    T = (
+        irlume_core::storage::Enrollment,
+        Option<irlume_core::template_key::UnsealedKey>,
+    ),
+> = (EnrollmentLoad<T>, std::time::Duration);
+
 /// Own an in-flight enrollment helper until resolution consumes its result.
-/// Production loaders drain on early exit while no camera owner exists.
+/// When declared before camera handles and leases, Rust's reverse drop order
+/// releases camera ownership before draining the background loader on any
+/// early exit or unwind. Emits `TraceStage::EnrollmentLoad` at most once.
 struct PendingEnrollmentLoad<
+    'd,
     T = (
         irlume_core::storage::Enrollment,
         Option<irlume_core::template_key::UnsealedKey>,
     ),
 > {
-    receiver: Option<std::sync::mpsc::Receiver<EnrollmentLoad<T>>>,
+    receiver: Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
+    diagnostics: Option<&'d dyn irlume_common::diagnostics::DiagnosticSink>,
+    spawned_at: std::time::Instant,
 }
 
-impl<T> Drop for PendingEnrollmentLoad<T> {
+impl<T> PendingEnrollmentLoad<'_, T> {
+    /// Emit `TraceStage::EnrollmentLoad` at most once, consuming the sink so
+    /// neither subsequent join steps nor `Drop` can emit a duplicate record.
+    fn emit_timing(&mut self, elapsed: std::time::Duration) {
+        if let Some(diagnostics) = self.diagnostics.take() {
+            diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+                stage: irlume_common::diagnostics::TraceStage::EnrollmentLoad,
+                elapsed_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            });
+        }
+    }
+}
+
+impl<T> Drop for PendingEnrollmentLoad<'_, T> {
     fn drop(&mut self) {
-        finish_loader(&mut self.receiver);
+        let elapsed = finish_loader(&mut self.receiver);
+        let duration = elapsed.unwrap_or_else(|| self.spawned_at.elapsed());
+        self.emit_timing(duration);
     }
 }
 
@@ -2034,12 +2076,15 @@ impl<T> Drop for PendingEnrollmentLoad<T> {
 /// user-state flock and the TPM are free before this request returns. A receiver
 /// timeout/cancellation does not stop the producer. Keeping drain ownership
 /// prevents the next request from overlapping orphaned load/lock work.
-fn finish_loader<T>(loader: &mut Option<std::sync::mpsc::Receiver<EnrollmentLoad<T>>>) {
+fn finish_loader<T>(
+    loader: &mut Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
+) -> Option<std::time::Duration> {
     if let Some(rx) = loader.take() {
         // The loader always sends or drops its sender (a panic drops it), so
-        // this returns as soon as the load — not the whole thread — is done.
-        let _ = rx.recv();
+        // this returns as soon as the load - not the whole thread - is done.
+        return rx.recv().ok().map(|(_, elapsed)| elapsed);
     }
+    None
 }
 
 /// How a deferred enrollment load ended when it did not produce an
@@ -2283,9 +2328,12 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The enrollment loaded: everything until a capture route starts
-    /// streaming (attempt enrollment resolution, schedule dispatch,
-    /// per-attempt admission) is attempt preparation.
+    /// Start the `CaptureSetup` attempt-preparation interval: on the serial
+    /// path this begins once enrollment has loaded; on the overlapped
+    /// encrypted path it begins when the background loader spawns alongside
+    /// camera lease acquisition and open, running until a capture route starts
+    /// streaming (post-join enrollment resolution, schedule dispatch, and
+    /// per-attempt admission).
     fn begin_capture_setup(&mut self) {
         self.capture_setup_started = Some(std::time::Instant::now());
     }
@@ -3362,6 +3410,13 @@ fn resume_backoff_deadline(now: std::time::Instant) -> Option<std::time::Instant
 fn resume_open_backoff_enabled() -> bool {
     !matches!(
         std::env::var("IRLUME_RESUME_OPEN_BACKOFF"),
+        Ok(v) if v.trim() == "0"
+    )
+}
+
+fn overlap_tpm_unseal_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_OVERLAP_TPM_UNSEAL"),
         Ok(v) if v.trim() == "0"
     )
 }
@@ -5200,6 +5255,8 @@ impl Engine {
             lid_state: LidState::OpenOrUnknown,
             #[cfg(test)]
             standing_built_in_override: None,
+            #[cfg(test)]
+            test_enrollment_loader: None,
             last_attempt_facts: AttemptFacts::default(),
             last_attempt_situation: None,
             last_release_cost: None,
@@ -8861,39 +8918,17 @@ impl Engine {
             self.authentication_deadline = request_window.capture_deadline();
             return self.authenticate_ir_in_window(user, request_window, diagnostics, admission);
         }
-        // Preserve the no-store instant deny without starting a loader or
-        // creating its lock files. Other metadata failures reach the real load.
-        if matches!(std::fs::metadata(self.enrollment_store.primary_path(user)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
+        // Preserve the no-store and wrong-uid instant deny without starting a
+        // loader, creating lock files, or touching cameras (#603). Non-NotFound
+        // metadata/read errors (such as EACCES) and backend unavailability
+        // stay on the serial load so the authoritative error surfaces.
+        let primary_precheck = self.enrollment_store.inspect_primary_precheck(user);
+        if primary_precheck == irlume_core::storage::PrimaryPrecheck::AbsentOrOtherAccount {
             return Ok(Outcome::deny(
                 OutcomeKind::SetupUnavailable,
                 format!("'{user}' is not enrolled"),
             ));
         }
-        // Protected account data and its exact bytes resolve before any lease
-        // or open. Cancellation retains loader ownership through its drain.
-        let mut snapshot =
-            match self.load_request_enrollment(user, request_window, false, Some(diagnostics))? {
-                Some(snapshot) => snapshot,
-                None => {
-                    return Ok(Outcome::deny(
-                        OutcomeKind::SetupUnavailable,
-                        format!("'{user}' is not enrolled"),
-                    ))
-                }
-            };
-        // Loading may wait on protected storage. Never acquire a replacement
-        // incarnation under the request's earlier passive pairing authority.
-        self.validate_camera_request()?;
-        self.request_key().adopt(user, snapshot.key.take());
-        self.begin_capture_setup();
-        // The live pair the whole attempt is scoped to: the secondary-pin
-        // decision and the binding check consume the SAME identities, so
-        // they can never disagree about which cameras are present.
-        let live_pair = (
-            irlume_camera::device_identity(&self.rgb_dev),
-            irlume_camera::device_identity(&self.ir_dev),
-        );
         // Classified account routing (plan C4, C5, C7, D8): an automatic
         // selection, or a pending pinned split that only this call routes.
         // While split Authentication is not admitted, which production keeps,
@@ -8902,88 +8937,169 @@ impl Engine {
             .camera_selection
             .as_ref()
             .is_some_and(|selection| selection.routes_accounts());
-        let enr = if routes_accounts {
-            let selected = {
-                let mut keys = self.request_key();
-                account_selection::select_account_classified_with_lid(
-                    self.enrollment_store,
-                    user,
-                    snapshot,
-                    self.camera_selection.as_ref().expect("prepared selection"),
-                    |enrollment| {
-                        enrollment
-                            .profiles
-                            .iter()
-                            .any(|profile| profile.scans_in(&self.embed_space) != 0)
-                    },
-                    &mut *keys,
-                    false,
-                    self.lid_state,
-                )
-            };
-            let (enrollment, scope) = match selected {
-                Err(outcome) => return Ok(outcome),
-                Ok(account_selection::ClassifiedChoice::Legacy(snapshot)) => {
-                    if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
-                        return Ok(account_selection::closed_lid_refusal());
-                    }
-                    match self.enrollment_policy_refusal_for(user, &snapshot.enrollment, &live_pair)
-                    {
-                        Some(refusal) => return Ok(refusal),
-                        None => (snapshot.enrollment, None),
-                    }
-                }
-                Ok(account_selection::ClassifiedChoice::Ordinary {
-                    enrollment,
-                    pair,
-                    scope,
-                }) => {
-                    self.select_account_camera(pair)?;
-                    (enrollment, Some(scope))
-                }
-                // Installs both original sides for this call's own
-                // Authentication entry, with no standing choice, ordinary
-                // fallback or rerank (plan C5, D8).
-                Ok(account_selection::ClassifiedChoice::Split {
-                    enrollment,
-                    split,
-                    scope,
-                }) => {
-                    self.select_account_split_camera(*split)?;
-                    (enrollment, Some(scope))
-                }
-            };
-            match scope {
-                Some(scope @ ir_assessment::IrOnlyScope::Primary { .. }) => {
-                    self.primary_attempt = Some(scope)
-                }
-                Some(ir_assessment::IrOnlyScope::Secondary(context)) => {
-                    self.secondary_attempt = Some(*context)
-                }
-                None => {}
-            }
-            enrollment
-        } else {
-            if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
-                return Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
-            }
+        // Overlapped TPM unseal for fixed/pinned non-routed ordinary paths:
+        // when the primary store is encrypted and its sealed key is readable,
+        // overlap the background TPM unseal (single unseal, ADR-0025) with
+        // camera lease acquisition and device open, then join strictly before
+        // capture schedule selection, STREAMON, IR emitter activation, or any
+        // frame capture (preserving ADR-0029's serial automatic selection).
+        let overlap_tpm_unseal = !routes_accounts
+            && primary_precheck == irlume_core::storage::PrimaryPrecheck::Encrypted
+            && self
+                .camera_selection
+                .as_ref()
+                .is_none_or(|selection| selection.pending_pin().is_none())
+            && self.installed_split_key().is_none()
+            && overlap_tpm_unseal_enabled();
+        // CRITICAL REVERSE DROP ORDER: declare `pending_loader` BEFORE
+        // `camera_operation` and `(resolved_cams, rgb_only_cam)` so any early
+        // return, cancellation, or unwind releases camera handles and the
+        // camera lease BEFORE `PendingEnrollmentLoad::drop` drains the loader.
+        let mut pending_loader: Option<
+            PendingEnrollmentLoad<'_, irlume_core::storage::PrimarySnapshot>,
+        > = None;
+        let mut resolved_enr: Option<irlume_core::storage::Enrollment> = None;
+
+        let request_window = if overlap_tpm_unseal {
             if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
                 return Ok(account_selection::closed_lid_refusal());
             }
-            match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
-                Ok(enrollment) => enrollment,
-                Err(outcome) => return Ok(outcome),
-            }
+            self.validate_camera_request()?;
+            let request_window = request_window.clipped_to(self.authentication_window_from(
+                request_window.origin(),
+                service,
+                purpose,
+                policy,
+            ));
+            self.authentication_deadline = request_window.capture_deadline();
+            self.check_request_active()?;
+            admission(self, request_window)?;
+            self.begin_capture_setup();
+            pending_loader = Some(self.spawn_request_enrollment_load(
+                user,
+                request_window,
+                false,
+                Some(diagnostics),
+            )?);
+            request_window
+        } else {
+            // Protected account data and its exact bytes resolve before any lease
+            // or open. Cancellation retains loader ownership through its drain.
+            let mut snapshot = match self.load_request_enrollment(
+                user,
+                request_window,
+                false,
+                Some(diagnostics),
+            )? {
+                Some(snapshot) => snapshot,
+                None => {
+                    return Ok(Outcome::deny(
+                        OutcomeKind::SetupUnavailable,
+                        format!("'{user}' is not enrolled"),
+                    ))
+                }
+            };
+            // Loading may wait on protected storage. Never acquire a replacement
+            // incarnation under the request's earlier passive pairing authority.
+            self.validate_camera_request()?;
+            self.request_key().adopt(user, snapshot.key.take());
+            self.begin_capture_setup();
+            // The live pair the whole attempt is scoped to: the secondary-pin
+            // decision and the binding check consume the SAME identities, so
+            // they can never disagree about which cameras are present.
+            let live_pair = (
+                irlume_camera::device_identity(&self.rgb_dev),
+                irlume_camera::device_identity(&self.ir_dev),
+            );
+            let enr = if routes_accounts {
+                let selected = {
+                    let mut keys = self.request_key();
+                    account_selection::select_account_classified_with_lid(
+                        self.enrollment_store,
+                        user,
+                        snapshot,
+                        self.camera_selection.as_ref().expect("prepared selection"),
+                        |enrollment| {
+                            enrollment
+                                .profiles
+                                .iter()
+                                .any(|profile| profile.scans_in(&self.embed_space) != 0)
+                        },
+                        &mut *keys,
+                        false,
+                        self.lid_state,
+                    )
+                };
+                let (enrollment, scope) = match selected {
+                    Err(outcome) => return Ok(outcome),
+                    Ok(account_selection::ClassifiedChoice::Legacy(snapshot)) => {
+                        if self.lid_state == LidState::Closed && self.standing_camera_is_built_in()
+                        {
+                            return Ok(account_selection::closed_lid_refusal());
+                        }
+                        match self.enrollment_policy_refusal_for(
+                            user,
+                            &snapshot.enrollment,
+                            &live_pair,
+                        ) {
+                            Some(refusal) => return Ok(refusal),
+                            None => (snapshot.enrollment, None),
+                        }
+                    }
+                    Ok(account_selection::ClassifiedChoice::Ordinary {
+                        enrollment,
+                        pair,
+                        scope,
+                    }) => {
+                        self.select_account_camera(pair)?;
+                        (enrollment, Some(scope))
+                    }
+                    // Installs both original sides for this call's own
+                    // Authentication entry, with no standing choice, ordinary
+                    // fallback or rerank (plan C5, D8).
+                    Ok(account_selection::ClassifiedChoice::Split {
+                        enrollment,
+                        split,
+                        scope,
+                    }) => {
+                        self.select_account_split_camera(*split)?;
+                        (enrollment, Some(scope))
+                    }
+                };
+                match scope {
+                    Some(scope @ ir_assessment::IrOnlyScope::Primary { .. }) => {
+                        self.primary_attempt = Some(scope)
+                    }
+                    Some(ir_assessment::IrOnlyScope::Secondary(context)) => {
+                        self.secondary_attempt = Some(*context)
+                    }
+                    None => {}
+                }
+                enrollment
+            } else {
+                if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
+                    return Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
+                }
+                if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+                    return Ok(account_selection::closed_lid_refusal());
+                }
+                match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
+                    Ok(enrollment) => enrollment,
+                    Err(outcome) => return Ok(outcome),
+                }
+            };
+            resolved_enr = Some(enr);
+            let request_window = request_window.clipped_to(self.authentication_window_from(
+                request_window.origin(),
+                service,
+                purpose,
+                policy,
+            ));
+            self.authentication_deadline = request_window.capture_deadline();
+            self.check_request_active()?;
+            admission(self, request_window)?;
+            request_window
         };
-        let request_window = request_window.clipped_to(self.authentication_window_from(
-            request_window.origin(),
-            service,
-            purpose,
-            policy,
-        ));
-        self.authentication_deadline = request_window.capture_deadline();
-        self.check_request_active()?;
-        admission(self, request_window)?;
         let deadline = request_window.deadline;
         let window = request_window.milliseconds;
         let (rgb_dev, ir_dev) = (self.rgb_dev.clone(), self.ir_dev.clone());
@@ -9018,25 +9134,30 @@ impl Engine {
         // creates and drops its own streams, so loader/inference/retry delays
         // cannot overflow queues retained from an earlier capture.
         self.check_request_active()?;
-        // Admission and lease contention may outlive the selected store facts.
-        // Camera continuity does not authorize a revoked account snapshot.
-        if let Some(refusal) = self.pre_open_account_refusal() {
-            return Ok(refusal);
-        }
-        self.check_request_active()?;
-        // A routed split never opens a held pair, resolves a capture schedule
-        // from a stored qualification or takes the grouped or managed route:
-        // every attempt captures both original sides sequentially under this
-        // one split Authentication operation (ADR-0032 section 5).
-        if self.installed_split_key().is_some() {
-            return self.authenticate_split_routed(
-                &enr,
-                purpose,
-                service,
-                request_window,
-                &camera_operation,
-                diagnostics,
-            );
+        if !overlap_tpm_unseal {
+            // Admission and lease contention may outlive the selected store facts.
+            // Camera continuity does not authorize a revoked account snapshot.
+            if let Some(refusal) = self.pre_open_account_refusal() {
+                return Ok(refusal);
+            }
+            self.check_request_active()?;
+            // A routed split never opens a held pair, resolves a capture schedule
+            // from a stored qualification or takes the grouped or managed route:
+            // every attempt captures both original sides sequentially under this
+            // one split Authentication operation (ADR-0032 section 5).
+            if self.installed_split_key().is_some() {
+                let enr = resolved_enr
+                    .as_ref()
+                    .expect("serial enrollment resolved before split route");
+                return self.authenticate_split_routed(
+                    enr,
+                    purpose,
+                    service,
+                    request_window,
+                    &camera_operation,
+                    diagnostics,
+                );
+            }
         }
         let camera_open_started = std::time::Instant::now();
         let resume_deadline = resume_backoff_deadline(camera_open_started);
@@ -9097,6 +9218,42 @@ impl Engine {
             elapsed_us: u64::try_from(camera_open_started.elapsed().as_micros())
                 .unwrap_or(u64::MAX),
         });
+        // Strict pre-stream join and post-join authorization gates: borrow
+        // `pending_loader` in place (never move it past camera handles) so an
+        // early exit still drops camera handles and lease before draining.
+        let enr = if let Some(loader) = pending_loader.as_mut() {
+            let mut snapshot = match self.join_request_enrollment_load(loader, request_window)? {
+                Some(snapshot) => snapshot,
+                None => {
+                    return Ok(Outcome::deny(
+                        OutcomeKind::SetupUnavailable,
+                        format!("'{user}' is not enrolled"),
+                    ));
+                }
+            };
+            // Re-check passive pairing authority after the overlapped load+open
+            // so inventory drift refuses before capture_mode_selection or STREAMON.
+            self.validate_camera_request()?;
+            self.request_key().adopt(user, snapshot.key.take());
+            if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
+                return Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
+            }
+            let live_pair = (
+                irlume_camera::device_identity(&self.rgb_dev),
+                irlume_camera::device_identity(&self.ir_dev),
+            );
+            let enrollment = match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
+                Ok(enrollment) => enrollment,
+                Err(outcome) => return Ok(outcome),
+            };
+            if let Some(refusal) = self.pre_open_account_refusal() {
+                return Ok(refusal);
+            }
+            self.check_request_active()?;
+            enrollment
+        } else {
+            resolved_enr.expect("serial enrollment resolved before capture")
+        };
         let mut capture_mode = resolved_cams
             .as_ref()
             .map_or_else(unavailable_capture_mode_selection, |(rgb, ir)| {
@@ -17084,6 +17241,7 @@ mod engine_tests {
     mod lid_and_suspend_tests;
     mod managed_pad_tests;
     mod managed_timing_tests;
+    mod overlap_tpm_unseal_tests;
     mod pad_failure_precedence_tests;
     mod pair_identity_tests;
     mod request_preparation_tests;
@@ -21252,12 +21410,14 @@ mod engine_tests {
                 let _ = self.0.send("camera released");
             }
         }
-        let (loaded, loader) = channel::<EnrollmentLoad>();
+        let (loaded, loader) = channel::<TimedEnrollmentLoad>();
         let (events, observed) = channel();
         let request = std::thread::spawn(move || {
             {
                 let _pending = PendingEnrollmentLoad {
                     receiver: Some(loader),
+                    diagnostics: None,
+                    spawned_at: std::time::Instant::now(),
                 };
                 // Same ownership order as authentication setup. This models
                 // resource lifetime only; no camera or TPM is opened.
@@ -21272,7 +21432,7 @@ mod engine_tests {
         let early_return = observed.recv_timeout(Duration::from_millis(100));
         // Unblock and join even when the assertion will fail: no fixture helper
         // may escape this test on a regression.
-        let delivered = loaded.send(Ok(None));
+        let delivered = loaded.send((Ok(None), Duration::from_millis(1)));
         request.join().unwrap();
         assert!(
             matches!(early_return, Err(RecvTimeoutError::Timeout)),

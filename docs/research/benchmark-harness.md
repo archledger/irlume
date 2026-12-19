@@ -209,14 +209,16 @@ The boundary vocabulary and what each interval covers:
   yet) and reported inside the operation.
 * `QueueWait`: from submission until the worker takes the job or the
   connection thread withdraws an abandoned verification from the queue.
-* `EnrollmentLoad`: engine-side, emitted exactly where a store load (or the
-  deferred TPM unseal join) completes, including a synchronous load error.
-  On encrypted stores the deferred load
-  deliberately overlaps the camera preflight, so this interval is a
-  spawn-to-join resolution interval, not isolated loader CPU time. A user
-  with no store at all denies before any load and emits nothing here.
-  The experimental IR-only route has a separate loader: its interval includes
-  helper resolution and any cancellation drain, before camera acquisition.
+* `EnrollmentLoad`: engine-side, emitted strictly once where a store load (or
+  the deferred TPM unseal join or early-exit drain) completes, including a
+  synchronous load error. The `"irlume-enrollment-load"` worker records its own
+  pure load/unseal elapsed duration so overlapping camera lease acquisition and
+  device open on encrypted non-routed paths does not inflate this interval with
+  camera wait time. A user with no store at all, or a store/sealed key whose
+  header belongs to another account's uid, denies at the pre-check before any
+  load starts and emits nothing here.
+  The experimental IR-only route uses the same worker timing helper before
+  camera acquisition.
   Missing/corrupt stores still emit a boundary when that loader was attempted;
   a request already expired before loading emits none. Read-only IR readiness
   probes do not emit authentication load timings.

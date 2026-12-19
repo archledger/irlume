@@ -10063,22 +10063,12 @@ fn usb_streaming_diagnostics_from_context(
     )?;
     let vc =
         uvc_descriptor::video_streaming_capabilities(&view, context.identity.interface_number)?;
-    let primary = match vc.streams.as_slice() {
-        [only] => only,
-        many => {
-            // On single-VC multi-VS cameras (such as Logitech BRIO, VC 0 -> VS [1, 2]),
-            // attribute RGB diagnostics only when a unique owned VS advertises
-            // uncompressed color modes (YUYV or NV12); fail closed on ambiguity.
-            let mut rgb_streams = many.iter().filter(|vs| {
-                vs.uncompressed_frames
-                    .iter()
-                    .any(|f| matches!(&f.fourcc, b"YUYV" | b"NV12"))
-            });
-            match (rgb_streams.next(), rgb_streams.next()) {
-                (Some(unique), None) => unique,
-                _ => return None,
-            }
-        }
+    // Single-VC multi-VS cameras (such as Logitech BRIO, VC 0 -> VS [1, 2]) fail
+    // closed: passive sysfs cannot map `/dev/videoN` to one VS interface without
+    // opening the device (ADR-0031 §1), and filtering by YUYV could misattribute
+    // a YUYV-wrapped IR stream when the RGB stream is MJPG-only.
+    let [primary] = vc.streams.as_slice() else {
+        return None;
     };
     let (is_isochronous, max_hs_bytes_per_uframe, bulk_max_packet_size, max_ss_bytes_per_interval) =
         match &primary.transfer_mode {
@@ -10279,7 +10269,11 @@ fn evaluate_usb2_rgb_bandwidth(
                 return None;
             }
             let ir_frame = best_sibling_ir_frame(&ir_vs.uncompressed_frames)?;
-            let req = uvc_descriptor::hs_uncompressed_bytes_per_uframe(&ir_frame)?;
+            // Sibling IR capture keeps its factory-default interval (no 30 fps
+            // cap is negotiated on IR open), so estimate its real streaming
+            // bandwidth at `default_frame_interval_100ns` just like NV12.
+            let req =
+                uvc_descriptor::hs_uncompressed_bytes_per_uframe_at_default_interval(&ir_frame)?;
             uvc_descriptor::select_hs_isoch_alt(ir_alts, req)
                 .map(|a| u32::from(a.hs_bytes_per_uframe))
         });
@@ -26112,6 +26106,40 @@ mod tests {
         let brio_ctx = make_ctx(0x046d, 0x085e, 480_000, composite_nv12);
         assert!(!evaluate_usb2_rgb_bandwidth(&brio_ctx, &offered, false, None).prefers_nv12);
 
+        // 10c. 60 fps (166_666 100ns) sibling IR uses its factory-default interval
+        //      (not a 30 fps cap): 640x360 GREY @ 60 fps needs 1,741 B/uf -> alt 2 (1,984 B/uf),
+        //      so NV12 (1,984) + IR (1,984) = 3,968 > 3,072 and NV12 is NOT preferred.
+        let mut fast_ir = synthetic_composite_usb2_descriptor(true, 333_333, true, false, false);
+        // Replace sibling IR's 333_333 interval (default + discrete) with 166_666 (60 fps)
+        // and append IR alt 2 = 1,984 B/uf (2 * 992 = (1 << 11) | 992).
+        let ir_guid_pos = fast_ir
+            .windows(16)
+            .position(|w| w == uvc_descriptor::KSMEDIA_L8_IR)
+            .expect("sibling IR KSMEDIA_L8_IR GUID");
+        let ir_frame_start = ir_guid_pos - 5 + 27;
+        assert_eq!(
+            &fast_ir[ir_frame_start..ir_frame_start + 3],
+            &[30, 0x24, 0x05]
+        );
+        let iv60 = 166_666u32.to_le_bytes();
+        fast_ir[ir_frame_start + 21..ir_frame_start + 25].copy_from_slice(&iv60);
+        fast_ir[ir_frame_start + 26..ir_frame_start + 30].copy_from_slice(&iv60);
+        fast_ir.extend_from_slice(&[9, 4, 3, 2, 1, 0x0e, 0x02, 0, 0]);
+        let ir_alt2_mps = ((1u16 << 11) | 992u16).to_le_bytes();
+        fast_ir.extend_from_slice(&[7, 0x05, 0x82, 0x05, ir_alt2_mps[0], ir_alt2_mps[1], 1]);
+        // Update config wTotalLength (cfg begins after 18-byte device descriptor).
+        let new_cfg_total = u16::try_from(fast_ir.len() - 18).unwrap().to_le_bytes();
+        fast_ir[20] = new_cfg_total[0];
+        fast_ir[21] = new_cfg_total[1];
+        let fast_ir_ctx = make_ctx(0x04f2, 0xb6bf, 480_000, fast_ir);
+        let fast_ir_dec = evaluate_usb2_rgb_bandwidth(&fast_ir_ctx, &offered, false, None);
+        assert_eq!(fast_ir_dec.nv12_alt_bytes, Some(1984));
+        assert_eq!(fast_ir_dec.sibling_ir_alt_bytes, Some(1984));
+        assert!(
+            !fast_ir_dec.prefers_nv12,
+            "60 fps sibling IR must not be underestimated with a 30 fps cap"
+        );
+
         // 11. Real NexiGo 3443:c803 offering YUYV + MJPG NEVER auto-selects MJPG (ADR-0045 §4).
         let nexigo_desc = include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec();
         let nexigo_ctx = make_ctx(0x3443, 0xc803, 480_000, nexigo_desc);
@@ -26181,10 +26209,12 @@ mod tests {
             5_000_000,
             include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
         );
-        let bd = usb_streaming_diagnostics_from_context(&brio).expect("BRIO diagnostics");
-        assert_eq!(bd.clock_frequency_hz, 30_000_000);
-        assert!(bd.is_isochronous);
-        assert_eq!(bd.max_ss_bytes_per_interval, Some(30_720));
+        // Single-VC multi-VS cameras (such as BRIO, VC 0 -> VS [1, 2]) fail closed
+        // because passive sysfs cannot map `/dev/videoN` to one VS interface (ADR-0031 §1).
+        assert!(
+            usb_streaming_diagnostics_from_context(&brio).is_none(),
+            "single-VC multi-VS BRIO must fail closed without active VS attribution"
+        );
 
         let asus = make_ctx(
             0x3277,
@@ -26197,25 +26227,81 @@ mod tests {
         assert_eq!(ad.yuyv_alt_bytes, Some(2940));
         assert_eq!(ad.sibling_ir_alt_bytes, Some(512));
 
-        // Ambiguous single-VC multi-VS (two VS interfaces both advertising YUYV)
-        // fails closed returning None rather than guessing vc.streams.first().
-        let mut ambig_brio =
-            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors").to_vec();
-        // Patch VS 2's KSMEDIA_L8_IR GUID to standard YUY2 GUID so both VS 1 and VS 2
-        // advertise uncompressed color modes.
-        let yuy2_guid = [
+        // Multi-VS with an MJPG-only RGB stream (VS 1) and a YUYV-wrapped IR stream (VS 2)
+        // must also fail closed rather than attributing the IR stream's metadata to RGB.
+        let mut mjpg_rgb_yuyv_ir = Vec::new();
+        mjpg_rgb_yuyv_ir.extend_from_slice(&[
+            18, 1, 0x00, 0x02, 0xef, 2, 1, 64, 0x77, 0x32, 0x59, 0x00, 0, 1, 0, 0, 0, 1,
+        ]);
+        let mut cfg = vec![9, 2, 0, 0, 3, 1, 0, 0x80, 250];
+        let clock = 15_000_000u32.to_le_bytes();
+        // VC 0 owning VS [1, 2].
+        cfg.extend_from_slice(&[9, 4, 0, 0, 0, 0x0e, 0x01, 0, 0]);
+        let vc_total = (14u16 + 17 + 9).to_le_bytes();
+        cfg.extend_from_slice(&[
+            14,
+            0x24,
+            0x01,
+            0x50,
+            0x01,
+            vc_total[0],
+            vc_total[1],
+            clock[0],
+            clock[1],
+            clock[2],
+            clock[3],
+            2,
+            1,
+            2,
+        ]);
+        cfg.extend_from_slice(&[
+            17, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+        ]);
+        cfg.extend_from_slice(&[9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0]);
+        // VS 1 (RGB): MJPG-only (no uncompressed descriptors).
+        cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0e, 0x02, 0, 0]);
+        cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+        cfg.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+        let rgb_mps = ((1u16 << 11) | 992u16).to_le_bytes();
+        cfg.extend_from_slice(&[7, 0x05, 0x81, 0x05, rgb_mps[0], rgb_mps[1], 1]);
+        // VS 2 (IR): advertises YUYV (like T480 YUYV-wrapped IR).
+        cfg.extend_from_slice(&[9, 4, 2, 0, 0, 0x0e, 0x02, 0, 0]);
+        cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x82, 0, 1, 0, 0, 0, 1, 0]);
+        let mut fmt = [0u8; 27];
+        fmt[0] = 27;
+        fmt[1] = 0x24;
+        fmt[2] = 0x04;
+        fmt[3] = 1;
+        fmt[4] = 1;
+        fmt[5..21].copy_from_slice(&[
             b'Y', b'U', b'Y', b'2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
             0x9B, 0x71,
-        ];
-        let pos = ambig_brio
-            .windows(16)
-            .position(|w| w == uvc_descriptor::KSMEDIA_L8_IR)
-            .expect("BRIO VS 2 KSMEDIA_L8_IR GUID");
-        ambig_brio[pos..pos + 16].copy_from_slice(&yuy2_guid);
-        let ambig_ctx = make_ctx(0x046d, 0x085e, 5_000_000, &ambig_brio);
+        ]);
+        fmt[21] = 16;
+        fmt[22] = 1;
+        cfg.extend_from_slice(&fmt);
+        let mut fr = [0u8; 30];
+        fr[0] = 30;
+        fr[1] = 0x24;
+        fr[2] = 0x05;
+        fr[3] = 1;
+        fr[5..7].copy_from_slice(&640u16.to_le_bytes());
+        fr[7..9].copy_from_slice(&360u16.to_le_bytes());
+        fr[21..25].copy_from_slice(&333_333u32.to_le_bytes());
+        fr[25] = 1;
+        fr[26..30].copy_from_slice(&333_333u32.to_le_bytes());
+        cfg.extend_from_slice(&fr);
+        cfg.extend_from_slice(&[9, 4, 2, 1, 1, 0x0e, 0x02, 0, 0]);
+        let ir_mps = 1024u16.to_le_bytes();
+        cfg.extend_from_slice(&[7, 0x05, 0x82, 0x05, ir_mps[0], ir_mps[1], 1]);
+        let cfg_total = u16::try_from(cfg.len()).unwrap().to_le_bytes();
+        cfg[2] = cfg_total[0];
+        cfg[3] = cfg_total[1];
+        mjpg_rgb_yuyv_ir.extend_from_slice(&cfg);
+        let multi_ctx = make_ctx(0x3277, 0x0059, 480_000, &mjpg_rgb_yuyv_ir);
         assert!(
-            usb_streaming_diagnostics_from_context(&ambig_ctx).is_none(),
-            "ambiguous multi-VS RGB attribution must fail closed"
+            usb_streaming_diagnostics_from_context(&multi_ctx).is_none(),
+            "multi-VS with MJPG RGB and YUYV IR must fail closed rather than reporting IR metadata"
         );
     }
 

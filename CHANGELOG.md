@@ -36,7 +36,7 @@ All notable changes to irlume are documented here. This project adheres to
   uncompressed `NV12` RGB preference on unqualified USB 2.0 composite RGB+IR
   cameras where `YUYV + IR` exceeds the conservative 3,072 B/uframe pair
   threshold (one High-Speed isochronous endpoint maximum) while `NV12 + IR`
-  fits at NV12's factory interval, preserving stored `ConcurrentQualified`
+  fits at their factory intervals, preserving stored `ConcurrentQualified`
   `YUYV` records (ADR-0007), never auto-selecting `MJPG` (ADR-0045), surfacing
   passive `rgb-usb-streaming` diagnostics in `irlume doctor`, and adding
   `IRLUME_USB2_BANDWIDTH_NV12=0` rollback.

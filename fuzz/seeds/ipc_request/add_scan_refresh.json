@@ -1,0 +1,1 @@
+{"BackendProfileMutation":{"generation":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"mutation":{"AddScan":{"user":"alice","profile":"Main","scans":5,"report_enrollment":true,"allow_generational_prune":true}}}}

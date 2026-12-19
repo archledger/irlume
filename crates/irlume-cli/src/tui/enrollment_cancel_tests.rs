@@ -201,12 +201,14 @@ fn enrollment_fallback_requests(improve: bool, cancel: bool) -> Vec<(Request, bo
                         profile,
                         scans,
                         report_enrollment,
+                        allow_generational_prune,
                     } => {
                         assert!(improve);
                         assert_eq!(user, "test-user");
                         assert_eq!(profile, "test-profile");
                         assert_eq!(*scans, None);
                         assert!(report_enrollment);
+                        assert!(!allow_generational_prune);
                         assert_eq!(samples, 2 * (GOOD_STREAK + 3));
                         Response::Ok("added".into())
                     }

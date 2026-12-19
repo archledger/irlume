@@ -1267,6 +1267,7 @@ mod tests {
                 profile: "main".into(),
                 scans: None,
                 report_enrollment: true,
+                allow_generational_prune: false,
             },
             Request::EnrollmentSession {
                 user: "alice".into(),

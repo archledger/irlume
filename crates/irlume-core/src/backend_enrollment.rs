@@ -700,6 +700,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

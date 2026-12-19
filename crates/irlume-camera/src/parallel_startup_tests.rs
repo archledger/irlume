@@ -107,6 +107,8 @@ struct TestPairRateTarget {
     privacy_refused: bool,
     recover_calls: usize,
     recover_error: Option<Error>,
+    rgb_post_streamon_obs: Vec<u64>,
+    concurrent_rgb_hook_obs: Vec<u64>,
 }
 
 impl TestPairRateTarget {
@@ -131,6 +133,8 @@ impl TestPairRateTarget {
             privacy_refused: false,
             recover_calls: 0,
             recover_error: None,
+            rgb_post_streamon_obs: Vec::new(),
+            concurrent_rgb_hook_obs: Vec::new(),
         }
     }
 }
@@ -185,6 +189,23 @@ impl PairRateTarget for TestPairRateTarget {
             .install_recovered(&mut ir_rep)
             .map_err(|e| Error::Hardware(e.to_string()))?;
         Ok(())
+    }
+
+    fn on_rgb_post_streamon(&mut self) {
+        self.rgb_post_streamon_obs.push(self.rgb.observations);
+    }
+
+    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+        let mut seen = Vec::new();
+        let rgb = &mut self.rgb;
+        let ir = &mut self.ir;
+        let ir_meta = &mut self.ir_meta;
+        let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
+            seen.push(sound_obs);
+        };
+        let res = run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, &mut rgb_hook);
+        self.concurrent_rgb_hook_obs.extend(seen);
+        res
     }
 }
 
@@ -1133,6 +1154,106 @@ fn explicit_parallel_order_still_honors_split_and_env_zero_guards() {
             "split pair must never enter the parallel blocklist"
         );
     }
+
+    clear_parallel_startup_blocklist();
+}
+
+#[test]
+fn establish_pair_rate_invokes_post_streamon_rgb_roi_hooks_on_serial_and_parallel_paths() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let _parallel = crate::testenv::EnvGuard::unset("IRLUME_PARALLEL_STREAM_START");
+    clear_parallel_startup_blocklist();
+
+    // 1. RGB-first startup fires on_rgb_post_streamon right after frame 1.
+    let mut serial = TestPairRateTarget::new(
+        "/dev/video-rgb-roi-serial-rgb",
+        "/dev/video-rgb-roi-serial-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120),
+    );
+    establish_pair_rate_target(&mut serial, PairStartupOrder::RgbBeforeIr)
+        .expect("serial pair startup should succeed");
+    assert_eq!(
+        serial.rgb_post_streamon_obs,
+        vec![1],
+        "RGB-first startup must invoke on_rgb_post_streamon right after first RGB dequeue"
+    );
+
+    // 2. Parallel startup fires rgb_hook on concurrent dequeues (first dequeue runs after STREAMON).
+    let mut parallel = TestPairRateTarget::new(
+        "/dev/video-rgb-roi-par-rgb",
+        "/dev/video-rgb-roi-par-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120),
+    );
+    parallel.rgb.enable_probe_retention(RGB_BURST, 2);
+    establish_pair_rate_target(&mut parallel, PairStartupOrder::ParallelWithRgbFallback)
+        .expect("parallel pair startup should succeed");
+    assert!(
+        parallel.rgb_post_streamon_obs.is_empty(),
+        "parallel startup skips start_rgb_before_ir"
+    );
+    assert!(
+        !parallel.concurrent_rgb_hook_obs.is_empty(),
+        "parallel startup must invoke rgb dequeue hook after STREAMON"
+    );
+    assert_eq!(
+        parallel.concurrent_rgb_hook_obs[0], 1,
+        "sound first RGB dequeue must report exact sound_observations == 1"
+    );
+    assert!(
+        !parallel.rgb.retained_probe_timestamps().is_empty(),
+        "retained frames should exist before simulating ROI reset invalidation"
+    );
+    // Simulating stale-ROI reset invalidation clears retained frames and raises
+    // retention floor monotonically (floor - 1 rejected, floor accepted).
+    let floor = parallel.rgb.sound_observations.saturating_add(3);
+    parallel
+        .rgb
+        .update_probe_retention_min_sound_observation(floor);
+    assert!(
+        parallel.rgb.retained_probe_timestamps().is_empty(),
+        "update_probe_retention_min_sound_observation must discard pre-reset retained frames"
+    );
+    // Two more frames leave sound_observations == floor - 1 (must NOT be retained).
+    for _ in 0..2 {
+        parallel
+            .rgb
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .expect("post-reset discard below floor should succeed");
+    }
+    assert!(
+        parallel.rgb.retained_probe_timestamps().is_empty(),
+        "frames strictly below updated min_sound_observation must not be retained"
+    );
+    // Next frame reaches sound_observations == floor (MUST be retained).
+    parallel
+        .rgb
+        .next_discarded_tracking_parks_inner(&mut 0, true)
+        .expect("post-reset discard at floor should succeed");
+    assert_eq!(
+        parallel.rgb.retained_probe_timestamps().len(),
+        1,
+        "frame at updated min_sound_observation must be retained"
+    );
+
+    // 3. Parallel-to-RGB-first fallback invokes on_rgb_post_streamon after recovery.
+    let mut fallback = TestPairRateTarget::new(
+        "/dev/video-rgb-roi-fallback-rgb",
+        "/dev/video-rgb-roi-fallback-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::fail_immediately(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+    );
+    establish_pair_rate_target(&mut fallback, PairStartupOrder::ParallelWithRgbFallback)
+        .expect("parallel fallback to RGB-first should recover cleanly");
+    assert_eq!(fallback.recover_calls, 1);
+    assert_eq!(
+        fallback.rgb_post_streamon_obs.len(),
+        1,
+        "RGB-first fallback must invoke on_rgb_post_streamon once after fallback priming"
+    );
 
     clear_parallel_startup_blocklist();
 }

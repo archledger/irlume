@@ -255,8 +255,11 @@ recorded hardware evidence; no speculative profiles ship ahead of measurement).
      (`0 < speed_millimbps <= 480_000`), or `"usb3"`
      (`speed_millimbps >= 5_000_000`). Rejected if set without
      `preferred_rgb_format`.
-   - `parallel_stream_start`: optional boolean opt-in for concurrent stream
-     startup on profiled dual-VideoControl devices.
+   - `parallel_stream_start`: optional boolean preference for paired stream
+     startup ordering (see ADR-0021 amendment 2026-12-19: non-split UVC pairs
+     with proven distinct streaming endpoints default to parallel startup, and
+     setting `parallel_stream_start = false` on either the RGB or IR profile
+     opts the pair back out to `RgbBeforeIr`).
 2. **Idempotent shared loader (`irlumed` and `irlume doctor` parity):**
    `profiles::load_and_install_default()` loads `/usr/share/irlume/cameras.d`
    at daemon startup, logs v1 and v2 counts and ignored refusals, and installs

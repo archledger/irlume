@@ -2024,6 +2024,24 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_seeds_cover_new_uvc_header_rejection_and_acceptance_paths() {
+        let missing_eoh = include_bytes!("../../../fuzz/seeds/uvc_illumination/missing-eoh-lit");
+        assert_eq!(parse_frame_metadata(missing_eoh), None);
+
+        let sti = include_bytes!("../../../fuzz/seeds/uvc_illumination/sti-still-image-lit");
+        assert_eq!(parse_frame_metadata(sti), None);
+
+        let conflicting_pts =
+            include_bytes!("../../../fuzz/seeds/uvc_illumination/conflicting-pts-lit");
+        assert_eq!(parse_frame_metadata(conflicting_pts), None);
+
+        let matching_pts =
+            include_bytes!("../../../fuzz/seeds/uvc_illumination/matching-pts-advancing-scr-lit");
+        let parsed = parse_frame_metadata(matching_pts).expect("matching PTS with advancing SCR");
+        assert_eq!(parsed.illumination, Some(Illumination::Lit));
+    }
+
+    #[test]
     fn metadata_rejects_kernel_reachable_cross_fid_record_assembly() {
         // Linux can retain both headers when the FID=0 frame has no image
         // bytes. Neither frame supplies a complete illumination record.

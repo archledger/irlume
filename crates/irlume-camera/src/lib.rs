@@ -826,19 +826,35 @@ pub const V4L2_CID_ZOOM_ABSOLUTE: u32 = 0x009a_090d;
 /// `V4L2_CID_EXPOSURE_AUTO`: UVC Camera Terminal auto-exposure mode menu.
 /// When a prior app leaves RGB in manual exposure (`1`), temporarily switch to
 /// aperture priority (`3`, or auto `0` if `3` is absent in `VIDIOC_QUERYMENU`)
-/// and restore on drop.
+/// and restore on drop along with any saved manual `V4L2_CID_EXPOSURE_ABSOLUTE`.
 pub const V4L2_CID_EXPOSURE_AUTO: u32 = 0x009a_0901;
+/// `V4L2_CID_EXPOSURE_ABSOLUTE`: manual exposure time companion of
+/// `V4L2_CID_EXPOSURE_AUTO`.
+pub const V4L2_CID_EXPOSURE_ABSOLUTE: u32 = 0x009a_0902;
 /// `V4L2_CID_POWER_LINE_FREQUENCY`: UVC Processing Unit anti-flicker menu.
 /// When left disabled (`0`), temporarily switch to auto (`3`) iff advertised
 /// by `VIDIOC_QUERYMENU`, then restore on drop; never overrides 50 Hz or 60 Hz.
 pub const V4L2_CID_POWER_LINE_FREQUENCY: u32 = 0x0098_0918;
 /// `V4L2_CID_FOCUS_AUTO`: UVC Camera Terminal continuous autofocus boolean.
-/// When left disabled (`false`), temporarily enable and restore on drop.
+/// When left disabled (`false`), temporarily enable and restore on drop along
+/// with any saved manual `V4L2_CID_FOCUS_ABSOLUTE`.
 pub const V4L2_CID_FOCUS_AUTO: u32 = 0x009a_090c;
+/// `V4L2_CID_FOCUS_ABSOLUTE`: manual focus position companion of
+/// `V4L2_CID_FOCUS_AUTO`.
+pub const V4L2_CID_FOCUS_ABSOLUTE: u32 = 0x009a_090a;
 /// `V4L2_CID_AUTO_WHITE_BALANCE`: UVC Processing Unit auto white balance
 /// boolean. When left disabled (`false`), temporarily enable and restore on
-/// drop.
+/// drop along with any saved manual white-balance companion controls.
 pub const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098_090c;
+/// `V4L2_CID_WHITE_BALANCE_TEMPERATURE`: manual color temperature companion of
+/// `V4L2_CID_AUTO_WHITE_BALANCE`.
+pub const V4L2_CID_WHITE_BALANCE_TEMPERATURE: u32 = 0x0098_091a;
+/// `V4L2_CID_RED_BALANCE`: manual red-channel companion of component
+/// `V4L2_CID_AUTO_WHITE_BALANCE`.
+pub const V4L2_CID_RED_BALANCE: u32 = 0x0098_090e;
+/// `V4L2_CID_BLUE_BALANCE`: manual blue-channel companion of component
+/// `V4L2_CID_AUTO_WHITE_BALANCE`.
+pub const V4L2_CID_BLUE_BALANCE: u32 = 0x0098_090f;
 
 const V4L2_EXPOSURE_AUTO_VAL: i64 = 0;
 const V4L2_EXPOSURE_MANUAL_VAL: i64 = 1;
@@ -1412,8 +1428,20 @@ fn apply_zoom_reset_with(
         // `displaced`. If another writer already moved the control (for
         // example to 350), leave their newer setting untouched.
         lease.require_restore_fd(endpoint, fd).ok()?;
-        let _ = write(displaced);
-        None
+        if write(displaced).is_ok() {
+            None
+        } else {
+            // Immediate rollback failed while the lease is still valid: keep
+            // ownership of the clamped value so teardown can retry after
+            // confirming ownership and producer quiescence.
+            Some((applied, displaced))
+        }
+    } else if confirmed_val.is_none() && applied != displaced {
+        // Forward VIDIOC_S_EXT_CTRLS succeeded and reported `applied`, but
+        // confirmation readback failed (for example a transient I/O error).
+        // Retain cleanup ownership so teardown re-confirms `now == applied`
+        // under quiescence and lease checks rather than abandoning our write.
+        Some((applied, displaced))
     } else {
         None
     }
@@ -1496,21 +1524,114 @@ fn power_line_frequency_capability_target(
     supported.then_some(V4L2_POWER_LINE_FREQUENCY_AUTO)
 }
 
-fn apply_menu_control_with(
-    lease: &lease::CameraLease,
-    endpoint: &str,
+#[derive(Clone, Copy)]
+struct ControlRestoreTarget<'a> {
+    lease: &'a lease::CameraLease,
+    endpoint: &'a str,
     fd: std::os::fd::RawFd,
+    label: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedManualControl {
+    id: u32,
+    value: i64,
+}
+
+fn manual_control_writable(id: u32, query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
+    use v4l::v4l_sys as raw;
+
+    query.id == id
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0
+}
+
+fn snapshot_manual_controls(dev: &v4l::Device, ids: &[u32]) -> Vec<SavedManualControl> {
+    let mut saved = Vec::new();
+    for &id in ids {
+        let Ok(query) = query_v4l2_ext_ctrl(dev, id) else {
+            continue;
+        };
+        if !manual_control_writable(id, &query) {
+            continue;
+        }
+        if let Ok(v4l::control::Control {
+            value: v4l::control::Value::Integer(value),
+            ..
+        }) = dev.control(id)
+        {
+            saved.push(SavedManualControl { id, value });
+        }
+    }
+    saved
+}
+
+fn write_manual_int_control(dev: &v4l::Device, id: u32, value: i64) -> std::io::Result<()> {
+    dev.set_control(v4l::control::Control {
+        id,
+        value: v4l::control::Value::Integer(value),
+    })
+}
+
+fn restore_manual_controls_with(
+    target_ctx: ControlRestoreTarget<'_>,
+    saved_manual: &[SavedManualControl],
+    mut write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
+) {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        label,
+    } = target_ctx;
+    for saved in saved_manual {
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: skipped {label} manual control {:#x} restore after lease invalidation",
+                endpoint,
+                saved.id
+            );
+            return;
+        }
+        if write_manual(saved.id, saved.value).is_err() {
+            irlume_common::dlog!(
+                "{}: restoring {label} manual control {:#x} to {} failed",
+                endpoint,
+                saved.id,
+                saved.value
+            );
+        }
+    }
+}
+
+fn apply_menu_control_with(
+    target_ctx: ControlRestoreTarget<'_>,
     expected_displaced: i64,
     mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     target: impl FnOnce() -> Option<i64>,
+    read_manual: impl FnOnce() -> Vec<SavedManualControl>,
     mut write: impl FnMut(i64) -> std::io::Result<i64>,
-) -> Option<(i64, i64)> {
+    mut write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
+) -> Option<(i64, i64, Vec<SavedManualControl>)> {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        ..
+    } = target_ctx;
     lease.require_endpoint(endpoint).ok()?;
     let displaced = match read().ok()?.value {
         v4l::control::Value::Integer(now) if now == expected_displaced => now,
         _ => return None,
     };
     let target = target()?;
+    let saved_manual = read_manual();
     lease.require_endpoint(endpoint).ok()?;
     let applied = write(target).ok()?;
     let confirm = read();
@@ -1519,29 +1640,33 @@ fn apply_menu_control_with(
         _ => None,
     };
     if confirmed_val == Some(target) {
-        Some((target, displaced))
+        Some((target, displaced, saved_manual))
     } else if applied != target && confirmed_val == Some(applied) {
         lease.require_restore_fd(endpoint, fd).ok()?;
-        let _ = write(displaced);
-        None
+        if write(displaced).is_ok() {
+            restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
+            None
+        } else {
+            Some((applied, displaced, saved_manual))
+        }
+    } else if confirmed_val.is_none() && applied != displaced {
+        // Forward VIDIOC_S_EXT_CTRLS succeeded and reported `applied`, but
+        // confirmation readback failed. Retain cleanup ownership so teardown
+        // re-confirms `now == applied` under quiescence and lease checks.
+        Some((applied, displaced, saved_manual))
     } else {
         None
     }
-}
-
-struct ControlRestoreTarget<'a> {
-    lease: &'a lease::CameraLease,
-    endpoint: &'a str,
-    fd: std::os::fd::RawFd,
-    label: &'static str,
 }
 
 fn restore_menu_control_with(
     producer: Option<&capture_shutdown::Producer>,
     target_ctx: ControlRestoreTarget<'_>,
     (target, displaced): (i64, i64),
+    saved_manual: &[SavedManualControl],
     read: impl FnOnce() -> std::io::Result<v4l::control::Control>,
     write: impl FnOnce(i64) -> std::io::Result<()>,
+    write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
 ) -> bool {
     let ControlRestoreTarget {
         lease,
@@ -1579,58 +1704,59 @@ fn restore_menu_control_with(
         );
         return false;
     }
+    restore_manual_controls_with(target_ctx, saved_manual, write_manual);
     true
 }
 
 fn apply_exposure_auto_mode_with(
-    lease: &lease::CameraLease,
-    endpoint: &str,
-    fd: std::os::fd::RawFd,
+    target_ctx: ControlRestoreTarget<'_>,
     read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
     menu_supported: impl FnMut(u32) -> bool,
+    read_manual: impl FnOnce() -> Vec<SavedManualControl>,
     write: impl FnMut(i64) -> std::io::Result<i64>,
-) -> Option<(i64, i64)> {
+    write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
+) -> Option<(i64, i64, Vec<SavedManualControl>)> {
     apply_menu_control_with(
-        lease,
-        endpoint,
-        fd,
+        target_ctx,
         V4L2_EXPOSURE_MANUAL_VAL,
         read,
         || exposure_auto_mode_capability_target(&query().ok()?, menu_supported),
+        read_manual,
         write,
+        write_manual,
     )
 }
 
 fn apply_power_line_frequency_with(
-    lease: &lease::CameraLease,
-    endpoint: &str,
-    fd: std::os::fd::RawFd,
+    target_ctx: ControlRestoreTarget<'_>,
     read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
     menu_supported: impl FnMut(u32) -> bool,
     write: impl FnMut(i64) -> std::io::Result<i64>,
 ) -> Option<(i64, i64)> {
     apply_menu_control_with(
-        lease,
-        endpoint,
-        fd,
+        target_ctx,
         V4L2_POWER_LINE_FREQUENCY_DISABLED,
         read,
         || power_line_frequency_capability_target(&query().ok()?, menu_supported),
+        Vec::new,
         write,
+        |_, _| Ok(()),
     )
+    .map(|(target, displaced, _)| (target, displaced))
 }
 
 /// Owns the one restore of a `V4L2_CID_EXPOSURE_AUTO` manual-exposure rescue.
 /// Constructed before `ExposurePriorityRestore` (so early unwind drops
 /// `AE_PRIORITY` first) and stored after `_exposure_priority_restore` in
 /// `RgbSession` (so session drop restores `AE_PRIORITY` before returning to
-/// `MANUAL`).
+/// `MANUAL` and restoring any saved `V4L2_CID_EXPOSURE_ABSOLUTE`).
 struct ExposureAutoModeRestore<'a> {
     cam: &'a RgbCamera,
     target: i64,
     displaced: i64,
+    saved_manual: Vec<SavedManualControl>,
     producer: Option<capture_shutdown::Producer>,
 }
 
@@ -1645,6 +1771,7 @@ impl Drop for ExposureAutoModeRestore<'_> {
                 label: "exposure-auto",
             },
             (self.target, self.displaced),
+            &self.saved_manual,
             || self.cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
@@ -1652,6 +1779,7 @@ impl Drop for ExposureAutoModeRestore<'_> {
                     value: v4l::control::Value::Integer(put_back),
                 })
             },
+            |id, value| write_manual_int_control(&self.cam.dev, id, value),
         );
     }
 }
@@ -1661,20 +1789,28 @@ fn apply_exposure_auto_mode(cam: &RgbCamera) -> Option<ExposureAutoModeRestore<'
         return None;
     }
     apply_exposure_auto_mode_with(
-        &cam.lease,
-        &cam.device,
-        cam.dev.handle().fd(),
+        ControlRestoreTarget {
+            lease: &cam.lease,
+            endpoint: &cam.device,
+            fd: cam.dev.handle().fd(),
+            label: "exposure-auto",
+        },
         || cam.dev.control(V4L2_CID_EXPOSURE_AUTO),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO),
         |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_EXPOSURE_AUTO, index),
+        || snapshot_manual_controls(&cam.dev, &[V4L2_CID_EXPOSURE_ABSOLUTE]),
         |value| set_v4l2_ext_ctrl_int(&cam.dev, V4L2_CID_EXPOSURE_AUTO, value),
+        |id, value| write_manual_int_control(&cam.dev, id, value),
     )
-    .map(|(target, displaced)| ExposureAutoModeRestore {
-        cam,
-        target,
-        displaced,
-        producer: None,
-    })
+    .map(
+        |(target, displaced, saved_manual)| ExposureAutoModeRestore {
+            cam,
+            target,
+            displaced,
+            saved_manual,
+            producer: None,
+        },
+    )
 }
 
 /// Owns the one restore of a `V4L2_CID_POWER_LINE_FREQUENCY` `Disabled -> Auto`
@@ -1697,6 +1833,7 @@ impl Drop for PowerLineFrequencyRestore<'_> {
                 label: "power-line-frequency",
             },
             (self.target, self.displaced),
+            &[],
             || self.cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
@@ -1704,6 +1841,7 @@ impl Drop for PowerLineFrequencyRestore<'_> {
                     value: v4l::control::Value::Integer(put_back),
                 })
             },
+            |_, _| Ok(()),
         );
     }
 }
@@ -1713,9 +1851,12 @@ fn apply_power_line_frequency(cam: &RgbCamera) -> Option<PowerLineFrequencyResto
         return None;
     }
     apply_power_line_frequency_with(
-        &cam.lease,
-        &cam.device,
-        cam.dev.handle().fd(),
+        ControlRestoreTarget {
+            lease: &cam.lease,
+            endpoint: &cam.device,
+            fd: cam.dev.handle().fd(),
+            label: "power-line-frequency",
+        },
         || cam.dev.control(V4L2_CID_POWER_LINE_FREQUENCY),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY),
         |index| query_v4l2_menu_supported(&cam.dev, V4L2_CID_POWER_LINE_FREQUENCY, index),
@@ -1764,27 +1905,47 @@ fn bool_enable_restore_decision(
 
 fn apply_bool_enable_with(
     id: u32,
-    lease: &lease::CameraLease,
-    endpoint: &str,
-    fd: std::os::fd::RawFd,
+    target_ctx: ControlRestoreTarget<'_>,
     mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    read_manual: impl FnOnce() -> Vec<SavedManualControl>,
     mut write: impl FnMut(bool) -> std::io::Result<()>,
-) -> Option<bool> {
+    mut write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
+) -> Option<(bool, Vec<SavedManualControl>)> {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        ..
+    } = target_ctx;
     lease.require_endpoint(endpoint).ok()?;
     if !bool_enable_capability_accepts(id, &query().ok()?) {
         return None;
     }
     let displaced = bool_enable_write_decision(read())?;
+    let saved_manual = read_manual();
     lease.require_endpoint(endpoint).ok()?;
     write(true).ok()?;
     let confirm = read();
-    if bool_enable_restore_decision(displaced, confirm).is_some() {
-        Some(displaced)
-    } else {
-        lease.require_restore_fd(endpoint, fd).ok()?;
-        let _ = write(displaced);
-        None
+    match confirm.as_ref().ok().map(|c| &c.value) {
+        Some(v4l::control::Value::Boolean(true)) => Some((displaced, saved_manual)),
+        Some(v4l::control::Value::Boolean(false)) => {
+            // Control already reads back as false (driver ignored our write or
+            // a concurrent writer already returned to manual mode); do not
+            // clobber.
+            None
+        }
+        _ => {
+            lease.require_restore_fd(endpoint, fd).ok()?;
+            if write(displaced).is_ok() {
+                restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
+                None
+            } else {
+                // Immediate rollback failed while lease is still valid; retain
+                // ownership so teardown can re-check ownership and restore.
+                Some((displaced, saved_manual))
+            }
+        }
     }
 }
 
@@ -1792,8 +1953,10 @@ fn restore_bool_control_with(
     producer: Option<&capture_shutdown::Producer>,
     target_ctx: ControlRestoreTarget<'_>,
     displaced: bool,
+    saved_manual: &[SavedManualControl],
     read: impl FnOnce() -> std::io::Result<v4l::control::Control>,
     write: impl FnOnce(bool) -> std::io::Result<()>,
+    write_manual: impl FnMut(u32, i64) -> std::io::Result<()>,
 ) -> bool {
     let ControlRestoreTarget {
         lease,
@@ -1825,18 +1988,21 @@ fn restore_bool_control_with(
             );
             return false;
         }
+        restore_manual_controls_with(target_ctx, saved_manual, write_manual);
         return true;
     }
     false
 }
 
 /// Owns the one restore of a boolean auto control (`V4L2_CID_FOCUS_AUTO` or
-/// `V4L2_CID_AUTO_WHITE_BALANCE`) temporarily enabled from `false` to `true`.
+/// `V4L2_CID_AUTO_WHITE_BALANCE`) temporarily enabled from `false` to `true`,
+/// plus any companion manual controls snapshotted before enabling auto mode.
 struct BoolControlRestore<'a> {
     cam: &'a RgbCamera,
     id: u32,
     label: &'static str,
     displaced: bool,
+    saved_manual: Vec<SavedManualControl>,
     producer: Option<capture_shutdown::Producer>,
 }
 
@@ -1852,6 +2018,7 @@ impl Drop for BoolControlRestore<'_> {
                 label: self.label,
             },
             self.displaced,
+            &self.saved_manual,
             || self.cam.dev.control(id),
             |put_back| {
                 self.cam.dev.set_control(v4l::control::Control {
@@ -1859,6 +2026,7 @@ impl Drop for BoolControlRestore<'_> {
                     value: v4l::control::Value::Boolean(put_back),
                 })
             },
+            |manual_id, value| write_manual_int_control(&self.cam.dev, manual_id, value),
         );
     }
 }
@@ -1869,23 +2037,29 @@ fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
     }
     apply_bool_enable_with(
         V4L2_CID_FOCUS_AUTO,
-        &cam.lease,
-        &cam.device,
-        cam.dev.handle().fd(),
+        ControlRestoreTarget {
+            lease: &cam.lease,
+            endpoint: &cam.device,
+            fd: cam.dev.handle().fd(),
+            label: "focus-auto",
+        },
         || cam.dev.control(V4L2_CID_FOCUS_AUTO),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_FOCUS_AUTO),
+        || snapshot_manual_controls(&cam.dev, &[V4L2_CID_FOCUS_ABSOLUTE]),
         |value| {
             cam.dev.set_control(v4l::control::Control {
                 id: V4L2_CID_FOCUS_AUTO,
                 value: v4l::control::Value::Boolean(value),
             })
         },
+        |manual_id, value| write_manual_int_control(&cam.dev, manual_id, value),
     )
-    .map(|displaced| BoolControlRestore {
+    .map(|(displaced, saved_manual)| BoolControlRestore {
         cam,
         id: V4L2_CID_FOCUS_AUTO,
         label: "focus-auto",
         displaced,
+        saved_manual,
         producer: None,
     })
 }
@@ -1896,23 +2070,38 @@ fn apply_white_balance_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
     }
     apply_bool_enable_with(
         V4L2_CID_AUTO_WHITE_BALANCE,
-        &cam.lease,
-        &cam.device,
-        cam.dev.handle().fd(),
+        ControlRestoreTarget {
+            lease: &cam.lease,
+            endpoint: &cam.device,
+            fd: cam.dev.handle().fd(),
+            label: "auto-white-balance",
+        },
         || cam.dev.control(V4L2_CID_AUTO_WHITE_BALANCE),
         || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_AUTO_WHITE_BALANCE),
+        || {
+            snapshot_manual_controls(
+                &cam.dev,
+                &[
+                    V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+                    V4L2_CID_RED_BALANCE,
+                    V4L2_CID_BLUE_BALANCE,
+                ],
+            )
+        },
         |value| {
             cam.dev.set_control(v4l::control::Control {
                 id: V4L2_CID_AUTO_WHITE_BALANCE,
                 value: v4l::control::Value::Boolean(value),
             })
         },
+        |manual_id, value| write_manual_int_control(&cam.dev, manual_id, value),
     )
-    .map(|displaced| BoolControlRestore {
+    .map(|(displaced, saved_manual)| BoolControlRestore {
         cam,
         id: V4L2_CID_AUTO_WHITE_BALANCE,
         label: "auto-white-balance",
         displaced,
+        saved_manual,
         producer: None,
     })
 }

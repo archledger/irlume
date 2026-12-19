@@ -1328,13 +1328,23 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
         q
     };
 
-    // 1. V4L2_CID_EXPOSURE_AUTO: MANUAL (1) -> APERTURE_PRIORITY (3) and restore.
+    // 1. V4L2_CID_EXPOSURE_AUTO: MANUAL (1) -> APERTURE_PRIORITY (3), saving
+    // companion V4L2_CID_EXPOSURE_ABSOLUTE (312) and restoring MANUAL before
+    // writing back 312.
+    let exposure_ctx = crate::ControlRestoreTarget {
+        lease: operation.lease(),
+        endpoint: "/dev/null",
+        fd: dev.handle().fd(),
+        label: "exposure-auto",
+    };
+    let saved_exposure = vec![crate::SavedManualControl {
+        id: crate::V4L2_CID_EXPOSURE_ABSOLUTE,
+        value: 312,
+    }];
     let current = Cell::new(1_i64);
     let writes = std::cell::RefCell::new(Vec::new());
     let armed = crate::apply_exposure_auto_mode_with(
-        operation.lease(),
-        "/dev/null",
-        dev.handle().fd(),
+        exposure_ctx,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_EXPOSURE_AUTO,
@@ -1343,22 +1353,61 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
         },
         || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
         |idx| idx == 3,
+        || saved_exposure.clone(),
         |value| {
-            writes.borrow_mut().push(value);
+            writes
+                .borrow_mut()
+                .push((crate::V4L2_CID_EXPOSURE_AUTO, value));
             current.set(value);
             Ok(value)
         },
+        |id, value| {
+            writes.borrow_mut().push((id, value));
+            Ok(())
+        },
     );
-    assert_eq!(armed, Some((3, 1)));
-    assert_eq!(*writes.borrow(), vec![3]);
+    assert_eq!(armed, Some((3, 1, saved_exposure.clone())));
+    assert_eq!(*writes.borrow(), vec![(crate::V4L2_CID_EXPOSURE_AUTO, 3)]);
+
+    // Failed confirmation read after successful write(3) must still retain
+    // cleanup ownership (3, 1, saved_exposure) rather than dropping the guard.
+    current.set(1);
+    writes.borrow_mut().clear();
+    let read_calls = Cell::new(0usize);
+    let armed_unconfirmed = crate::apply_exposure_auto_mode_with(
+        exposure_ctx,
+        || {
+            let n = read_calls.get();
+            read_calls.set(n + 1);
+            if n == 0 {
+                Ok(v4l::control::Control {
+                    id: crate::V4L2_CID_EXPOSURE_AUTO,
+                    value: v4l::control::Value::Integer(current.get()),
+                })
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
+        |idx| idx == 3,
+        || saved_exposure.clone(),
+        |value| {
+            writes
+                .borrow_mut()
+                .push((crate::V4L2_CID_EXPOSURE_AUTO, value));
+            current.set(value);
+            Ok(value)
+        },
+        |_, _| panic!("unconfirmed apply must not write manual immediately"),
+    );
+    assert_eq!(armed_unconfirmed, Some((3, 1, saved_exposure.clone())));
+    assert_eq!(current.get(), 3);
 
     // Fallback to AUTO (0) when QUERYMENU(3) fails.
     current.set(1);
     writes.borrow_mut().clear();
     let fallback = crate::apply_exposure_auto_mode_with(
-        operation.lease(),
-        "/dev/null",
-        dev.handle().fd(),
+        exposure_ctx,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_EXPOSURE_AUTO,
@@ -1367,21 +1416,23 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
         },
         || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
         |idx| idx == 0,
+        Vec::new,
         |value| {
-            writes.borrow_mut().push(value);
+            writes
+                .borrow_mut()
+                .push((crate::V4L2_CID_EXPOSURE_AUTO, value));
             current.set(value);
             Ok(value)
         },
+        |_, _| Ok(()),
     );
-    assert_eq!(fallback, Some((0, 1)));
-    assert_eq!(*writes.borrow(), vec![0]);
+    assert_eq!(fallback, Some((0, 1, Vec::new())));
+    assert_eq!(*writes.borrow(), vec![(crate::V4L2_CID_EXPOSURE_AUTO, 0)]);
 
     // Already APERTURE_PRIORITY (3): zero writes.
     current.set(3);
     let noop = crate::apply_exposure_auto_mode_with(
-        operation.lease(),
-        "/dev/null",
-        dev.handle().fd(),
+        exposure_ctx,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_EXPOSURE_AUTO,
@@ -1390,36 +1441,47 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
         },
         || Ok(menu_query(crate::V4L2_CID_EXPOSURE_AUTO)),
         |_| true,
+        || panic!("already auto exposure must not snapshot manual controls"),
         |_| panic!("already auto exposure must not write"),
+        |_, _| panic!("already auto exposure must not write manual controls"),
     );
     assert_eq!(noop, None);
 
-    // Non-quiescent producer withholds menu restore; quiescent restores 1.
+    // Non-quiescent producer withholds menu and manual restore; quiescent
+    // restores MANUAL (1) FIRST, then V4L2_CID_EXPOSURE_ABSOLUTE (312).
     let producer = crate::capture_shutdown::Producer::for_test();
     producer.begin().unwrap();
     assert!(!crate::restore_menu_control_with(
         Some(&producer),
-        crate::ControlRestoreTarget {
-            lease: operation.lease(),
-            endpoint: "/dev/null",
-            fd: dev.handle().fd(),
-            label: "exposure-auto",
-        },
+        exposure_ctx,
         (3, 1),
+        &saved_exposure,
         || panic!("non-quiescent producer must withhold menu restore"),
         |_| panic!("non-quiescent producer must not write"),
+        |_, _| panic!("non-quiescent producer must not write manual controls"),
     ));
     producer.stopped();
     writes.borrow_mut().clear();
+    // Failed menu write must not write manual exposure while still in auto mode.
+    assert!(!crate::restore_menu_control_with(
+        Some(&producer),
+        exposure_ctx,
+        (3, 1),
+        &saved_exposure,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        |_, _| panic!("failed auto->manual restore must not write manual exposure"),
+    ));
     assert!(crate::restore_menu_control_with(
         Some(&producer),
-        crate::ControlRestoreTarget {
-            lease: operation.lease(),
-            endpoint: "/dev/null",
-            fd: dev.handle().fd(),
-            label: "exposure-auto",
-        },
+        exposure_ctx,
         (3, 1),
+        &saved_exposure,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_EXPOSURE_AUTO,
@@ -1427,21 +1489,38 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
             })
         },
         |value| {
-            writes.borrow_mut().push(value);
+            writes
+                .borrow_mut()
+                .push((crate::V4L2_CID_EXPOSURE_AUTO, value));
             current.set(value);
             Ok(())
         },
+        |id, value| {
+            writes.borrow_mut().push((id, value));
+            Ok(())
+        },
     ));
-    assert_eq!(*writes.borrow(), vec![1]);
+    assert_eq!(
+        *writes.borrow(),
+        vec![
+            (crate::V4L2_CID_EXPOSURE_AUTO, 1),
+            (crate::V4L2_CID_EXPOSURE_ABSOLUTE, 312),
+        ]
+    );
 
     // 2. V4L2_CID_POWER_LINE_FREQUENCY: leaves 50 Hz (1) and 60 Hz (2) untouched,
-    // rescues Disabled (0) -> Auto (3) only when QUERYMENU(3) succeeds.
+    // rescues Disabled (0) -> Auto (3) only when QUERYMENU(3) succeeds, and
+    // retains cleanup ownership on a failed confirmation read.
+    let plf_ctx = crate::ControlRestoreTarget {
+        lease: operation.lease(),
+        endpoint: "/dev/null",
+        fd: dev.handle().fd(),
+        label: "power-line-frequency",
+    };
     for kept in [1_i64, 2] {
         assert_eq!(
             crate::apply_power_line_frequency_with(
-                operation.lease(),
-                "/dev/null",
-                dev.handle().fd(),
+                plf_ctx,
                 || {
                     Ok(v4l::control::Control {
                         id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
@@ -1459,9 +1538,7 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
     writes.borrow_mut().clear();
     assert_eq!(
         crate::apply_power_line_frequency_with(
-            operation.lease(),
-            "/dev/null",
-            dev.handle().fd(),
+            plf_ctx,
             || {
                 Ok(v4l::control::Control {
                     id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
@@ -1471,20 +1548,61 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
             || Ok(menu_query(crate::V4L2_CID_POWER_LINE_FREQUENCY)),
             |idx| idx == 3,
             |value| {
-                writes.borrow_mut().push(value);
+                writes
+                    .borrow_mut()
+                    .push((crate::V4L2_CID_POWER_LINE_FREQUENCY, value));
                 current.set(value);
                 Ok(value)
             },
         ),
         Some((3, 0))
     );
-    assert_eq!(*writes.borrow(), vec![3]);
+    assert_eq!(
+        *writes.borrow(),
+        vec![(crate::V4L2_CID_POWER_LINE_FREQUENCY, 3)]
+    );
+    current.set(0);
+    let plf_reads = Cell::new(0usize);
+    assert_eq!(
+        crate::apply_power_line_frequency_with(
+            plf_ctx,
+            || {
+                let n = plf_reads.get();
+                plf_reads.set(n + 1);
+                if n == 0 {
+                    Ok(v4l::control::Control {
+                        id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
+                        value: v4l::control::Value::Integer(current.get()),
+                    })
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
+            || Ok(menu_query(crate::V4L2_CID_POWER_LINE_FREQUENCY)),
+            |idx| idx == 3,
+            |value| {
+                current.set(value);
+                Ok(value)
+            },
+        ),
+        Some((3, 0)),
+        "failed confirmation read after successful anti-flicker write must retain cleanup ownership"
+    );
 
     // 3. Boolean auto controls (FOCUS_AUTO and AUTO_WHITE_BALANCE):
-    // false -> true confirmed + quiescent restore back to false.
-    for id in [
-        crate::V4L2_CID_FOCUS_AUTO,
-        crate::V4L2_CID_AUTO_WHITE_BALANCE,
+    // false -> true confirmed + quiescent restore back to false followed by
+    // restoring saved manual focus/white-balance values.
+    for (id, manual_id, manual_val) in [
+        (
+            crate::V4L2_CID_FOCUS_AUTO,
+            crate::V4L2_CID_FOCUS_ABSOLUTE,
+            140_i64,
+        ),
+        (
+            crate::V4L2_CID_AUTO_WHITE_BALANCE,
+            crate::V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+            4200_i64,
+        ),
     ] {
         // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
         let mut bq: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
@@ -1493,13 +1611,21 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
         bq.minimum = 0;
         bq.maximum = 1;
 
+        let bctx = crate::ControlRestoreTarget {
+            lease: operation.lease(),
+            endpoint: "/dev/null",
+            fd: dev.handle().fd(),
+            label: "bool-auto",
+        };
+        let saved_manual = vec![crate::SavedManualControl {
+            id: manual_id,
+            value: manual_val,
+        }];
         let bcur = Cell::new(false);
         let bwrites = std::cell::RefCell::new(Vec::new());
         let armed = crate::apply_bool_enable_with(
             id,
-            operation.lease(),
-            "/dev/null",
-            dev.handle().fd(),
+            bctx,
             || {
                 Ok(v4l::control::Control {
                     id,
@@ -1507,26 +1633,44 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
                 })
             },
             || Ok(bq),
+            || saved_manual.clone(),
             |v| {
-                bwrites.borrow_mut().push(v);
+                bwrites.borrow_mut().push((id, i64::from(v)));
                 bcur.set(v);
                 Ok(())
             },
+            |mid, val| {
+                bwrites.borrow_mut().push((mid, val));
+                Ok(())
+            },
         );
-        assert_eq!(armed, Some(false));
-        assert_eq!(*bwrites.borrow(), vec![true]);
+        assert_eq!(armed, Some((false, saved_manual.clone())));
+        assert_eq!(*bwrites.borrow(), vec![(id, 1)]);
 
-        // Quiescent restore puts back false; non-clobber skips if already false.
+        // Failed auto->manual restore must not touch the companion manual control.
+        assert!(!crate::restore_bool_control_with(
+            Some(&producer),
+            bctx,
+            false,
+            &saved_manual,
+            || {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(bcur.get()),
+                })
+            },
+            |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            |_, _| panic!("failed bool restore must not write manual companion control"),
+        ));
+
+        // Quiescent restore puts back false FIRST, then restores saved manual
+        // value; non-clobber skips both if already false.
         bwrites.borrow_mut().clear();
         assert!(crate::restore_bool_control_with(
             Some(&producer),
-            crate::ControlRestoreTarget {
-                lease: operation.lease(),
-                endpoint: "/dev/null",
-                fd: dev.handle().fd(),
-                label: "bool-auto",
-            },
+            bctx,
             false,
+            &saved_manual,
             || {
                 Ok(v4l::control::Control {
                     id,
@@ -1534,21 +1678,21 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
                 })
             },
             |v| {
-                bwrites.borrow_mut().push(v);
+                bwrites.borrow_mut().push((id, i64::from(v)));
                 bcur.set(v);
                 Ok(())
             },
+            |mid, val| {
+                bwrites.borrow_mut().push((mid, val));
+                Ok(())
+            },
         ));
-        assert_eq!(*bwrites.borrow(), vec![false]);
+        assert_eq!(*bwrites.borrow(), vec![(id, 0), (manual_id, manual_val)]);
         assert!(!crate::restore_bool_control_with(
             Some(&producer),
-            crate::ControlRestoreTarget {
-                lease: operation.lease(),
-                endpoint: "/dev/null",
-                fd: dev.handle().fd(),
-                label: "bool-auto",
-            },
+            bctx,
             false,
+            &saved_manual,
             || {
                 Ok(v4l::control::Control {
                     id,
@@ -1556,7 +1700,46 @@ fn rgb_menu_and_bool_auto_controls_respect_querymenu_lease_and_quiescence() {
                 })
             },
             |_| panic!("already false must not write again"),
+            |_, _| panic!("already false must not overwrite concurrent manual value"),
         ));
+
+        // Failed confirmation read during apply_bool_enable_with rolls back
+        // false and restores the saved manual control immediately.
+        bcur.set(false);
+        bwrites.borrow_mut().clear();
+        let breads = Cell::new(0usize);
+        let rolled_back = crate::apply_bool_enable_with(
+            id,
+            bctx,
+            || {
+                let n = breads.get();
+                breads.set(n + 1);
+                if n == 0 {
+                    Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::Boolean(bcur.get()),
+                    })
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
+            || Ok(bq),
+            || saved_manual.clone(),
+            |v| {
+                bwrites.borrow_mut().push((id, i64::from(v)));
+                bcur.set(v);
+                Ok(())
+            },
+            |mid, val| {
+                bwrites.borrow_mut().push((mid, val));
+                Ok(())
+            },
+        );
+        assert_eq!(rolled_back, None);
+        assert_eq!(
+            *bwrites.borrow(),
+            vec![(id, 1), (id, 0), (manual_id, manual_val)]
+        );
     }
     drop(guard);
 }
@@ -1683,6 +1866,84 @@ fn ir_zoom_reset_restores_on_drop_and_after_privacy_refusal_quiescence() {
     ));
     assert_eq!(*writes.borrow(), vec![250]);
     assert_eq!(current.get(), 250);
+
+    // Successful forward IR zoom reset (250 -> 100) followed by a transient
+    // confirmation read error must still retain cleanup ownership (100, 250)
+    // so teardown re-confirms ownership and restores 250.
+    current.set(250);
+    writes.borrow_mut().clear();
+    let zoom_reads = Cell::new(0usize);
+    let armed_unconfirmed = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            let n = zoom_reads.get();
+            zoom_reads.set(n + 1);
+            if n == 0 {
+                Ok(v4l::control::Control {
+                    id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                    value: v4l::control::Value::Integer(current.get()),
+                })
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        || Ok(zoom_capability(100, 400)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(value)
+        },
+    );
+    assert_eq!(armed_unconfirmed, Some((100, 250)));
+    assert_eq!(current.get(), 100);
+    // Once readback recovers on teardown, restore puts 250 back cleanly.
+    writes.borrow_mut().clear();
+    assert!(crate::restore_zoom_with(
+        Some(&producer),
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        (100, 250),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    ));
+    assert_eq!(*writes.borrow(), vec![250]);
+    assert_eq!(current.get(), 250);
+
+    // If the driver clamps our write right back to `displaced` (250) and the
+    // confirmation read fails, nothing changed so no restore guard is armed.
+    let noop_reads = Cell::new(0usize);
+    let unchanged = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            let n = noop_reads.get();
+            noop_reads.set(n + 1);
+            if n == 0 {
+                Ok(v4l::control::Control {
+                    id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                    value: v4l::control::Value::Integer(250),
+                })
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        || Ok(zoom_capability(100, 400)),
+        |_| Ok(250),
+    );
+    assert_eq!(unchanged, None);
     drop(guard);
 }
 

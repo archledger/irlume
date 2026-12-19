@@ -3887,23 +3887,156 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a physical Linux >= 6.15 UVC 1.50 RGB camera with CT_REGION_OF_INTEREST_CONTROL"]
+    #[ignore = "requires a physical Linux >= 6.15 UVC 1.50 single-VS RGB camera with CT_REGION_OF_INTEREST_CONTROL"]
     fn live_hardware_rgb_roi_stale_reset_smoke() {
+        use v4l::io::traits::CaptureStream;
+
         crate::hostfs::test::host();
         let dev_path =
             std::env::var("IRLUME_TEST_RGB_DEV").unwrap_or_else(|_| "/dev/video0".into());
         let dev = v4l::Device::with_path(&dev_path).expect("open physical RGB V4L2 node");
-        let transport = FdRoiTransport {
-            fd: dev.handle().fd(),
-        };
-        let single_vs = crate::uvc_descriptor::identity_from_fd(dev.handle().fd())
+        let fd = dev.handle().fd();
+        let transport = FdRoiTransport { fd };
+        let single_vs = crate::uvc_descriptor::identity_from_fd(fd)
             .ok()
             .is_some_and(|id| id.has_single_streaming_interface());
+        assert!(
+            single_vs,
+            "{dev_path} must be a single-streaming-interface UVC RGB camera"
+        );
+
+        // Restore the pre-test ROI after STREAMOFF (declared after `dev` so the
+        // fd stays open, and before `stream` so `stream` drops first on panic).
+        struct OriginalRoiGuard {
+            fd: std::os::fd::RawFd,
+            original: RoiPair,
+        }
+        impl Drop for OriginalRoiGuard {
+            fn drop(&mut self) {
+                if roi_rect_wire_safe(self.original.rect) {
+                    let _ = FdRoiTransport { fd: self.fd }.set_ext_pair(self.original);
+                }
+            }
+        }
+        let mut _restore_original: Option<OriginalRoiGuard> = None;
+
+        // Start and prime a real V4L2 capture stream so post-STREAMON ROI
+        // bounds (for example ASUS 3277:0059) are live before probing/resetting.
+        let mut stream =
+            v4l::io::mmap::Stream::with_buffers(&dev, v4l::buffer::Type::VideoCapture, 4)
+                .expect("start physical RGB V4L2 stream");
+        let _ = stream
+            .next()
+            .expect("dequeue first post-STREAMON RGB frame");
+
+        let auto_q = transport
+            .query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_AUTO)
+            .expect("query RGB ROI_AUTO post-STREAMON");
+        assert!(
+            auto_q.flags
+                & (v4l::v4l_sys::V4L2_CTRL_FLAG_DISABLED | v4l::v4l_sys::V4L2_CTRL_FLAG_READ_ONLY)
+                == 0,
+            "RGB ROI_AUTO control must be active and writable post-STREAMON"
+        );
+        let max_pair = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL)
+            .expect("read post-STREAMON ROI MAX");
+        let def_pair = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL)
+            .expect("read post-STREAMON ROI DEF");
+        let max_auto = max_pair.auto & (auto_q.maximum.max(0) as u32);
+        assert_ne!(max_auto, 0, "RGB ROI_AUTO mask must be non-zero");
+        let target_def = RoiPair {
+            rect: def_pair.rect,
+            auto: def_pair.auto & max_auto,
+        };
+        let original_cur = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
+            .expect("read post-STREAMON ROI CUR");
+        _restore_original = Some(OriginalRoiGuard {
+            fd,
+            original: RoiPair {
+                rect: original_cur.rect,
+                auto: original_cur.auto & max_auto,
+            },
+        });
+
+        // Arrange a genuinely stale post-STREAMON ROI distinct from target_def.
+        let displaced = if !original_cur.matches_masked(target_def, max_auto) {
+            RoiPair {
+                rect: original_cur.rect,
+                auto: original_cur.auto & max_auto,
+            }
+        } else {
+            let max_r = max_pair.rect;
+            let half_w = ((max_r.width / 2) & !1).max(1);
+            let half_h = ((max_r.height / 2) & !1).max(1);
+            let dx = i32::try_from((max_r.width - half_w) / 2).expect("ROI offset fits i32");
+            let dy = i32::try_from((max_r.height - half_h) / 2).expect("ROI offset fits i32");
+            let inset_rect = RoiRect {
+                left: max_r.left.saturating_add(dx).max(max_r.left),
+                top: max_r.top.saturating_add(dy).max(max_r.top),
+                width: half_w,
+                height: half_h,
+            };
+            let stale_rect = if inset_rect != target_def.rect {
+                inset_rect
+            } else {
+                max_r
+            };
+            assert_ne!(
+                stale_rect, target_def.rect,
+                "cannot construct a distinct in-bounds stale ROI within {max_r:?}"
+            );
+            let stale = RoiPair {
+                rect: stale_rect,
+                auto: target_def.auto,
+            };
+            transport
+                .set_ext_pair(stale)
+                .expect("arrange stale post-STREAMON RGB ROI");
+            let arranged = transport
+                .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
+                .expect("read back arranged stale RGB ROI");
+            assert!(
+                !arranged.matches_masked(target_def, max_auto),
+                "arranged stale ROI must differ from DEF ({target_def:?}), got {arranged:?}"
+            );
+            RoiPair {
+                rect: arranged.rect,
+                auto: arranged.auto & max_auto,
+            }
+        };
+
         let mut core = RgbRoiCore::new(dev_path);
         let outcome = core.check_and_reset_once_with(&transport, single_vs, || true, || true);
         eprintln!("live_hardware_rgb_roi_stale_reset_smoke: outcome={outcome:?}");
-        if core.armed.is_some() {
-            assert!(core.restore_now(&transport, || true));
-        }
+        assert_eq!(
+            outcome,
+            RgbRoiResetOutcome::Reset,
+            "expected post-STREAMON stale RGB ROI reset, got {outcome:?}"
+        );
+        assert!(core.armed.is_some(), "reset must arm RAII restore");
+        let after_reset = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
+            .expect("read back reset RGB ROI");
+        assert!(
+            after_reset.matches_masked(target_def, max_auto),
+            "post-reset ROI must match DEF ({target_def:?}), got {after_reset:?}"
+        );
+
+        // Stop the stream (STREAMOFF) before restoring, matching production drop order.
+        drop(stream);
+        assert!(
+            core.restore_now(&transport, || true),
+            "post-STREAMOFF restore must reinstate displaced ROI"
+        );
+        let after_restore = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
+            .expect("read back restored RGB ROI");
+        assert!(
+            after_restore.matches_masked(displaced, max_auto),
+            "post-restore ROI must match displaced ({displaced:?}), got {after_restore:?}"
+        );
     }
 }

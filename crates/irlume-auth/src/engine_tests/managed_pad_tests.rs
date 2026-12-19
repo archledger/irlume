@@ -2353,8 +2353,9 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
     let previous_ir = engine.ir_available;
     engine.ir_available = true;
 
-    // 1. PairWindows::reset_vote_count_preserving_monotonicity keeps previous window
-    // monotonicity while resetting sample count so a post-retry 5-vote run satisfies complete_vote.
+    // 1. PairWindows preserves monotonicity and keeps ADR-0021's exact-5-pair
+    // IR-rate renewal invariant intact: advancing past 5 pairs across any retry
+    // (including AE oscillation) never satisfies complete_vote.
     let base = Instant::now();
     let mut windows = crate::managed_pad::PairWindows::default();
     let w = |a_ms: u64, b_ms: u64| irlume_camera::CaptureWindow {
@@ -2364,8 +2365,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
     for i in 0..3u64 {
         assert!(windows.advance(w(i * 10 + 1, i * 10 + 5), w(i * 10 + 1, i * 10 + 5)));
     }
-    windows.reset_vote_count_preserving_monotonicity();
-    // Stale/overlapping window MUST still be rejected after reset.
+    // Stale/overlapping window MUST still be rejected.
     assert!(!windows.advance(w(20, 25), w(20, 25)));
     for i in 3..8u64 {
         assert!(windows.advance(w(i * 10 + 1, i * 10 + 5), w(i * 10 + 1, i * 10 + 5)));
@@ -2373,7 +2373,10 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
     let mut live_ready = materialize_synthetic_pair(visible_pair_sample(engine, 1, 0.2, false));
     live_ready.rgb_pad = PadEvidence::Score(0.2);
     let ready_res = Ok(PreparedPairAuthentication::Ready(Box::new(live_ready)));
-    assert!(windows.complete_vote(&ready_res));
+    assert!(
+        !windows.complete_vote(&ready_res),
+        "more than VIT_PAD_VOTE_N validated pairs must never satisfy ADR-0021 IR renewal"
+    );
 
     // 2. Oscillating RgbPadPending (sigma > 12.0) triggers exactly 1 ae_oscillation_retry
     // and then recovers on the next clean sample; a second oscillating cycle is capped at 1.
@@ -2401,11 +2404,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 )))
             },
             |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-            |_engine, _, reset_windows| {
-                assert!(
-                    reset_windows,
-                    "clean-start AE oscillation retry should reset window sample count"
-                );
+            |_engine, _| {
                 resets += 1;
             },
             &(),
@@ -2448,7 +2447,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 )))
             },
             |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-            |_, _, _| steady_resets += 1,
+            |_, _| steady_resets += 1,
             &(),
             || clock2.get(),
             &mut 0,
@@ -2522,7 +2521,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 }
             },
             |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied),
-            |_, _, _| roi_ae_resets += 1,
+            |_, _| roi_ae_resets += 1,
             &(),
             || clock3.get(),
             &mut 0,
@@ -2607,7 +2606,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                     Ok(PreparedPairAuthentication::Ready(Box::new(a)))
                 },
                 |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-                |_, _, _| bad_resets += 1,
+                |_, _| bad_resets += 1,
                 &(),
                 || clk.get(),
                 &mut 0,
@@ -2620,10 +2619,10 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
         );
     }
 
-    // 6. Prior non-AE presence retry preserves PairWindows sample count (reset_windows == false)
-    // so IrRateRenewal cannot renew after earlier misses.
+    // 6. Prior non-AE presence retry still permits one bounded AE-oscillation
+    // retry once brightness oscillation is observed (without touching PairWindows).
     {
-        let mut prior_reset_flags = Vec::new();
+        let mut prior_resets = 0usize;
         let mut idx = 0usize;
         let clk = std::cell::Cell::new(start);
         let _ = engine
@@ -2658,7 +2657,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                         )));
                     }
                     if idx == 3 {
-                        // Now [80, 150, 230] oscillates -> AE retry triggers with reset_windows == false.
+                        // Now [80, 150, 230] oscillates -> AE retry triggers cleanly.
                         let mut a =
                             materialize_synthetic_pair(visible_pair_sample(engine, 3, 0.2, false));
                         a.verdict = Verdict::Uncertain;
@@ -2674,7 +2673,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                     Ok(PreparedPairAuthentication::Ready(Box::new(a)))
                 },
                 |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-                |_, _, reset_windows| prior_reset_flags.push(reset_windows),
+                |_, _| prior_resets += 1,
                 &(),
                 || clk.get(),
                 &mut 0,
@@ -2682,9 +2681,8 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
             .ok()
             .expect("prior presence retry + AE retry should settle");
         assert_eq!(
-            prior_reset_flags,
-            vec![false],
-            "AE retry after a prior non-AE presence retry must not reset window sample count"
+            prior_resets, 1,
+            "AE retry after a prior non-AE presence retry should fire once"
         );
     }
 
@@ -2738,7 +2736,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                     clk.set(clk.get() + Duration::from_millis(50));
                     Ok(irlume_camera::ir_roi::RoiApplyOutcome::Rejected)
                 },
-                |_, _, _| tight_resets += 1,
+                |_, _| tight_resets += 1,
                 &(),
                 || clk.get(),
                 &mut 0,
@@ -2776,7 +2774,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                     )))
                 },
                 |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-                |_, _, _| off_resets += 1,
+                |_, _| off_resets += 1,
                 &(),
                 || clk_off.get(),
                 &mut 0,
@@ -2815,7 +2813,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                         )))
                     },
                     |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
-                    |_, _, _| total_resets += 1,
+                    |_, _| total_resets += 1,
                     &(),
                     || clk_req.get(),
                     &mut request_exposure_retries,

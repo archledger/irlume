@@ -166,21 +166,13 @@ impl PairWindows {
         ordered
     }
 
-    /// Reset the accumulated vote count before starting a fresh 5-sample vote
-    /// after an AE-oscillation retry while preserving `previous` so capture
-    /// window monotonicity cannot regress across retries.
-    pub(super) fn reset_vote_count_preserving_monotonicity(&mut self) {
-        self.samples = 0;
-    }
-
     pub(super) fn complete_vote(
         &self,
         prepared: &Result<PreparedPairAuthentication, CapturePathError>,
     ) -> bool {
-        // A presence retry clears the vote but not the number of pairs (only
-        // the single clean-start AE-oscillation retry resets `samples` when no
-        // prior non-AE presence retry occurred). A dark grant can arrive on
-        // pair five without ever completing it.
+        // Any retry (presence or AE-oscillation) clears the vote but not the
+        // number of pairs, preserving ADR-0021's exact-5-pair IR renewal gate.
+        // A dark grant can arrive on pair five without ever completing it.
         self.samples == VIT_PAD_VOTE_N
             && matches!(prepared, Ok(PreparedPairAuthentication::Ready(a))
                 if a.verdict == Verdict::Live && a.embedding.is_some()
@@ -622,7 +614,7 @@ impl Engine {
             deadline,
             next,
             on_washout_roi,
-            |_, _, _| {},
+            |_, _| {},
             diagnostics,
             now,
             &mut 0,
@@ -652,7 +644,7 @@ impl Engine {
             irlume_camera::ir_roi::RoiApplyOutcome,
             CapturePathError,
         >,
-        mut on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P, bool),
+        mut on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P),
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
         exposure_retries_used: &mut usize,
@@ -737,7 +729,7 @@ impl Engine {
                         *exposure_retries_used += 1;
                         pending_samples = 0;
                         state.engine.vit_scores.clear();
-                        on_ae_oscillation_reset(state.engine, pair, presence_retries == 0);
+                        on_ae_oscillation_reset(state.engine, pair);
                         let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
                         brightness_tracker.clear();
                         irlume_common::dlog!(
@@ -849,7 +841,7 @@ impl Engine {
                 }
                 if !roi_applied && ae_retry_eligible {
                     *exposure_retries_used += 1;
-                    on_ae_oscillation_reset(state.engine, pair, presence_retries == 0);
+                    on_ae_oscillation_reset(state.engine, pair);
                     let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
                     brightness_tracker.clear();
                     irlume_common::dlog!(
@@ -1047,14 +1039,11 @@ impl Engine {
                             }
                             Ok(outcome)
                         },
-                        |engine, (rgb, ir, speculative_candidate, windows), reset_windows| {
+                        |engine, (rgb, ir, speculative_candidate, _windows)| {
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
                             engine.vit_scores.clear();
                             *speculative_candidate = None;
-                            if reset_windows {
-                                windows.reset_vote_count_preserving_monotonicity();
-                            }
                         },
                         diagnostics,
                         Instant::now,

@@ -13,8 +13,8 @@ All notable changes to irlume are documented here. This project adheres to
   one bounded `ae_oscillation_retry` (`sigma > 12.0` luma) on pre-grant
   `NoFace`/`Uncertain` concurrent presence refusals (and defensively if pending
   votes reach the full window) while clearing retained frames, preserving
-  `PairWindows` monotonicity (resetting sample count only on a clean start with
-  zero prior non-AE presence retries), clearing pre-ROI samples on ADR-0048 ROI
+  `PairWindows` monotonicity and ADR-0021 exact-5-pair IR-rate renewal
+  eligibility (no retry renews IR rate), clearing pre-ROI samples on ADR-0048 ROI
   apply, and never touching `Spoof`, `SpoofNoIrFace`, `ExposureUnmeasurable`,
   dark-IR candidates, or PAD execution failures (`IRLUME_AE_OSCILLATION_RETRY=0`
   rollback).

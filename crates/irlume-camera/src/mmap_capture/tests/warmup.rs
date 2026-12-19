@@ -738,7 +738,7 @@ fn paired_startup_native_image_and_metadata_errors_compose_with_fresh_correlatio
     );
     assert_eq!(calls(&ir_fake, "DQBUF"), calls(&ir_fake, "view") + 1);
     assert!(!ir_fake.lock().unwrap().queued[0]);
-    crate::close_ir_stream(&mut ir, &mut metadata).unwrap();
+    crate::close_ir_stream(&mut ir, &mut metadata, &mut None).unwrap();
     assert!(metadata.is_none());
     drop(rgb);
     drop(ir);

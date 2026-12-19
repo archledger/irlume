@@ -813,6 +813,26 @@
               "minimum": 0
             }
           }
+        },
+        "yaw_bins_6": {
+          "description": "Optional six-bin heuristic horizontal frontal pose spread histogram derived from uncalibrated 2D landmark yaw ratios (user-frame far-left through far-right, not degree-calibrated Euler angles). Absent when no scans carry finite yaw or from older daemons.",
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "pitch_bins_6": {
+          "description": "Optional six-bin heuristic vertical frontal pose spread histogram derived from uncalibrated 2D landmark pitch ratios around profile neutral (high/up through low/down, not degree-calibrated Euler angles). Absent when no scans carry valid recorded pitch or from older daemons.",
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       }
     },

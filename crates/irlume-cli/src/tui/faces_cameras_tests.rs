@@ -2089,6 +2089,8 @@ fn faces_card_coverage_badge_and_improve_draw_enroll_tip_fit_at_80x24() {
             normal: 5,
             bright: 0,
         },
+        yaw_bins_6: None,
+        pitch_bins_6: None,
     };
     let legacy_cov = ProfileCoverage {
         total_scans: 10,
@@ -2097,6 +2099,8 @@ fn faces_card_coverage_badge_and_improve_draw_enroll_tip_fit_at_80x24() {
         yaw: PoseYawBuckets::default(),
         pitch: PosePitchBuckets::default(),
         lighting: LightingBuckets::default(),
+        yaw_bins_6: None,
+        pitch_bins_6: None,
     };
 
     let mut tracked = profile("Face Profile 1", &["s1", "s2", "s3", "s4", "s5"]);
@@ -2136,6 +2140,219 @@ fn faces_card_coverage_badge_and_improve_draw_enroll_tip_fit_at_80x24() {
     assert!(
         enroll_screen.contains("Tip: slight left and right turns"),
         "draw_enroll must display missing-condition tip during improve:\n{enroll_screen}"
+    );
+    if let Some(enroll) = &app.enroll {
+        enroll.stop.store(true, Ordering::Relaxed);
+    }
+    wait_enroll_done(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() {
+    use irlume_common::{LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage};
+    let _guard = dead_socket();
+
+    let with_bins_cov = ProfileCoverage {
+        total_scans: 6,
+        max_scans: 30,
+        classified_scans: 6,
+        yaw: PoseYawBuckets {
+            left: 2,
+            center: 2,
+            right: 2,
+        },
+        pitch: PosePitchBuckets {
+            up: 1,
+            level: 4,
+            down: 1,
+        },
+        lighting: LightingBuckets {
+            dim: 2,
+            normal: 2,
+            bright: 2,
+        },
+        yaw_bins_6: Some([0, 2, 1, 1, 2, 0]),
+        pitch_bins_6: Some([1, 0, 2, 2, 0, 1]),
+    };
+    let older_daemon_cov = ProfileCoverage {
+        yaw_bins_6: None,
+        pitch_bins_6: None,
+        ..with_bins_cov.clone()
+    };
+
+    let mut newer = profile("Newer", &["s1", "s2", "s3", "s4", "s5", "s6"]);
+    newer.coverage = Some(with_bins_cov);
+    let mut older = profile("Older", &["s1", "s2", "s3", "s4", "s5", "s6"]);
+    older.coverage = Some(older_daemon_cov);
+
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.profiles = vec![newer, older];
+
+    let faces_screen = draw_text_at(&app, 80, 24);
+    assert!(
+        faces_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0] · pitch 4/6 [1,0,2,2,0,1]"),
+        "Faces card must render 6-bin pose spread line cleanly at 80x24:\n{faces_screen}"
+    );
+    assert_eq!(
+        faces_screen.matches("pose spread:").count(),
+        1,
+        "Older-daemon profile without 6-bin histograms must hide the pose spread line:\n{faces_screen}"
+    );
+
+    // At 90x24 (SIDEBAR_MIN_COLS = 90, inner content width = 62), fact_lines must
+    // wrap `pitch 4/6 [1,0,2,2,0,1]` whole onto an indented continuation line
+    // instead of clipping mid-array.
+    let sidebar_screen = draw_text_at(&app, 90, 24);
+    assert!(
+        sidebar_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0]"),
+        "90x24 Faces card must show full yaw spread:\n{sidebar_screen}"
+    );
+    assert!(
+        sidebar_screen.contains("pitch 4/6 [1,0,2,2,0,1]"),
+        "90x24 Faces card must wrap full pitch spread without mid-array truncation:\n{sidebar_screen}"
+    );
+    assert!(
+        !sidebar_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0] · pitch 4/6 [1,0,2,2,0,1]"),
+        "90x24 Faces card should wrap onto two lines at 62-col content width:\n{sidebar_screen}"
+    );
+
+    // Two-digit 30-scan counts must also render intact at both 80x24 and 90x24.
+    let mut thirty = profile("Full30", &["s1"]);
+    thirty.coverage = Some(ProfileCoverage {
+        total_scans: 30,
+        max_scans: 30,
+        classified_scans: 30,
+        yaw: PoseYawBuckets {
+            left: 10,
+            center: 10,
+            right: 10,
+        },
+        pitch: PosePitchBuckets {
+            up: 10,
+            level: 10,
+            down: 10,
+        },
+        lighting: LightingBuckets {
+            dim: 10,
+            normal: 10,
+            bright: 10,
+        },
+        yaw_bins_6: Some([0, 10, 10, 10, 0, 0]),
+        pitch_bins_6: Some([0, 0, 10, 10, 10, 0]),
+    });
+    let mut app_30 = test_app();
+    app_30.screen = SC_PROFILES;
+    app_30.profiles_loaded = true;
+    app_30.daemon_up = true;
+    app_30.profiles = vec![thirty];
+    for (w, h) in [(80, 24), (90, 24)] {
+        let rendered = draw_text_at(&app_30, w, h);
+        assert!(
+            rendered.contains("pose spread: yaw 3/6 [0,10,10,10,0,0]"),
+            "{w}x{h} must preserve two-digit yaw spread:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("pitch 3/6 [0,0,10,10,10,0]"),
+            "{w}x{h} must preserve two-digit pitch spread:\n{rendered}"
+        );
+    }
+
+    // Rendered edge cases: zero scans, legacy classified_scans == 0 with
+    // recorded pitch_bins_6, yaw-only, and pitch-only.
+    let mut zero_prof = profile("Zero", &[]);
+    zero_prof.coverage = Some(ProfileCoverage {
+        total_scans: 0,
+        max_scans: 30,
+        classified_scans: 0,
+        yaw: PoseYawBuckets::default(),
+        pitch: PosePitchBuckets::default(),
+        lighting: LightingBuckets::default(),
+        yaw_bins_6: Some([0; 6]),
+        pitch_bins_6: Some([0; 6]),
+    });
+    let mut legacy_pitch_prof = profile("LegacyPitch", &["s1", "s2"]);
+    legacy_pitch_prof.coverage = Some(ProfileCoverage {
+        total_scans: 2,
+        max_scans: 30,
+        classified_scans: 0,
+        yaw: PoseYawBuckets::default(),
+        pitch: PosePitchBuckets {
+            up: 0,
+            level: 1,
+            down: 0,
+        },
+        lighting: LightingBuckets::default(),
+        yaw_bins_6: None,
+        pitch_bins_6: Some([0, 0, 0, 1, 0, 0]),
+    });
+    let yaw_only_cov = ProfileCoverage {
+        total_scans: 4,
+        max_scans: 30,
+        classified_scans: 4,
+        yaw: PoseYawBuckets {
+            left: 1,
+            center: 2,
+            right: 1,
+        },
+        pitch: PosePitchBuckets::default(),
+        lighting: LightingBuckets::default(),
+        yaw_bins_6: Some([1, 0, 1, 1, 0, 1]),
+        pitch_bins_6: None,
+    };
+    let mut yaw_only_prof = profile("YawOnly", &["s1", "s2", "s3", "s4"]);
+    yaw_only_prof.coverage = Some(yaw_only_cov.clone());
+    let mut pitch_only_prof = profile("PitchOnly", &["s1", "s2", "s3", "s4"]);
+    pitch_only_prof.coverage = Some(ProfileCoverage {
+        yaw_bins_6: None,
+        pitch_bins_6: Some([0, 1, 1, 1, 1, 0]),
+        ..yaw_only_cov
+    });
+
+    let mut app_hidden = test_app();
+    app_hidden.screen = SC_PROFILES;
+    app_hidden.profiles_loaded = true;
+    app_hidden.daemon_up = true;
+    app_hidden.profiles = vec![zero_prof, legacy_pitch_prof];
+    let hidden_screen = draw_text_at(&app_hidden, 80, 24);
+    assert!(
+        !hidden_screen.contains("pose spread:"),
+        "zero-scan and legacy unclassified profiles must hide pose spread:\n{hidden_screen}"
+    );
+
+    let mut app_single_axis = test_app();
+    app_single_axis.screen = SC_PROFILES;
+    app_single_axis.profiles_loaded = true;
+    app_single_axis.daemon_up = true;
+    app_single_axis.profiles = vec![yaw_only_prof, pitch_only_prof];
+    let single_axis_screen = draw_text_at(&app_single_axis, 80, 24);
+    assert!(
+        single_axis_screen.contains("pose spread: yaw 4/6 [1,0,1,1,0,1]"),
+        "yaw-only profile must render yaw spread without pitch:\n{single_axis_screen}"
+    );
+    assert!(
+        single_axis_screen.contains("pose spread: pitch 4/6 [0,1,1,1,1,0]"),
+        "pitch-only profile must render pitch spread without yaw:\n{single_axis_screen}"
+    );
+    assert!(
+        !single_axis_screen.contains("yaw 4/6 [1,0,1,1,0,1] · pitch"),
+        "yaw-only profile must omit pitch separator:\n{single_axis_screen}"
+    );
+
+    // Coarse buckets are all filled, so [a] improve should surface the 6-bin outer yaw tip.
+    app.sel = 0;
+    app.on_key(KeyCode::Char('a'));
+    let enroll_screen = draw_text_at(&app, 80, 24);
+    assert!(
+        enroll_screen.contains("Tip: wider frontal left and right turns"),
+        "draw_enroll must display 6-bin outer-spread tip when coarse buckets are full:\n{enroll_screen}"
     );
     if let Some(enroll) = &app.enroll {
         enroll.stop.store(true, Ordering::Relaxed);

@@ -134,6 +134,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add additive optional six-bin heuristic frontal pose spread histograms
+  (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark
+  ratios across the frontal enrollment envelope rather than calibrated Euler
+  degrees) to `ProfileCoverage`, refine `suggested_next_conditions()` with
+  empty outer and intermediate pose-bin coaching hints once coarse buckets are
+  covered, surface concise pose-spread summaries in CLI coverage lines
+  (`irlume enroll`, `irlume enroll --improve`, `irlume profiles list`, and
+  `irlume profiles add-scan`) and TUI Faces cards when present (hiding cleanly
+  for older daemons), and document the additive Contract 1 schema fields in
+  `schemas/machine-api-v1.schema.json` and `docs/reference/MACHINE-API.md`.
+
 - Add additive operational error taxonomy variants (`Error::StartupTimedOut`,
   `OperationErrorCode::StartupTimedOut`, and `OutcomeCause` variants
   `CameraInUse`, `LidClosed`, and `StartupTimedOut`) plus anti-oracle

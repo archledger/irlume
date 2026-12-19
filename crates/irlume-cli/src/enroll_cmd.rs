@@ -220,6 +220,30 @@ pub(crate) fn resolve_improve_profile<'a>(
     }
 }
 
+/// Format optional 6-bin heuristic frontal pose spread histograms for CLI output.
+fn format_pose_spread_bins(cov: &irlume_common::ProfileCoverage) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(bins) = cov.yaw_bins_6 {
+        let filled = bins.iter().filter(|&&c| c > 0).count();
+        parts.push(format!(
+            "yaw {filled}/6 [{},{},{},{},{},{}]",
+            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
+        ));
+    }
+    if let Some(bins) = cov.pitch_bins_6 {
+        let filled = bins.iter().filter(|&&c| c > 0).count();
+        parts.push(format!(
+            "pitch {filled}/6 [{},{},{},{},{},{}]",
+            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("pose spread {}", parts.join(" ")))
+    }
+}
+
 /// Format a concise single-line pose and lighting coverage summary for CLI output.
 pub(crate) fn format_coverage_line(cov: &irlume_common::ProfileCoverage) -> String {
     if cov.total_scans == 0 {
@@ -239,7 +263,7 @@ pub(crate) fn format_coverage_line(cov: &irlume_common::ProfileCoverage) -> Stri
     } else {
         format!("coverage: {}/{} scans", cov.total_scans, cov.max_scans)
     };
-    format!(
+    let mut line = format!(
         "{header} | yaw L:{} C:{} R:{} | pitch U:{} L:{} D:{} | light dim:{} norm:{} bright:{}",
         cov.yaw.left,
         cov.yaw.center,
@@ -250,7 +274,12 @@ pub(crate) fn format_coverage_line(cov: &irlume_common::ProfileCoverage) -> Stri
         cov.lighting.dim,
         cov.lighting.normal,
         cov.lighting.bright,
-    )
+    );
+    if let Some(spread) = format_pose_spread_bins(cov) {
+        line.push_str(" | ");
+        line.push_str(&spread);
+    }
+    line
 }
 
 /// Bind an `enroll --improve` `AddScan` request to the backend generation
@@ -1781,6 +1810,8 @@ mod tests {
             yaw: PoseYawBuckets::default(),
             pitch: PosePitchBuckets::default(),
             lighting: LightingBuckets::default(),
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         assert_eq!(format_coverage_line(&empty), "coverage: 0/30 scans");
 
@@ -1791,6 +1822,8 @@ mod tests {
             yaw: PoseYawBuckets::default(),
             pitch: PosePitchBuckets::default(),
             lighting: LightingBuckets::default(),
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         assert!(format_coverage_line(&legacy).contains("legacy"));
         assert!(format_coverage_line(&legacy).contains("10/30"));
@@ -1814,6 +1847,8 @@ mod tests {
                 normal: 2,
                 bright: 2,
             },
+            yaw_bins_6: None,
+            pitch_bins_6: None,
         };
         let line = format_coverage_line(&full);
         assert!(line.contains("5/30 scans"));
@@ -1821,13 +1856,66 @@ mod tests {
         assert!(line.contains("pitch U:1 L:3 D:1"));
         assert!(line.contains("light dim:1 norm:2 bright:2"));
         assert!(!line.contains("classified"));
+        assert!(!line.contains("pose spread"));
 
         let partial = ProfileCoverage {
             total_scans: 15,
             classified_scans: 5,
-            ..full
+            ..full.clone()
         };
         assert!(format_coverage_line(&partial).contains("15/30 scans (5 classified)"));
+
+        let with_bins = ProfileCoverage {
+            yaw_bins_6: Some([0, 1, 2, 1, 1, 0]),
+            pitch_bins_6: Some([1, 0, 1, 2, 0, 1]),
+            ..full.clone()
+        };
+        let with_bins_line = format_coverage_line(&with_bins);
+        assert!(
+            with_bins_line.contains("pose spread yaw 4/6 [0,1,2,1,1,0] pitch 4/6 [1,0,1,2,0,1]"),
+            "expected 6-bin pose spread in CLI coverage line: {with_bins_line}"
+        );
+
+        let yaw_only = ProfileCoverage {
+            yaw_bins_6: Some([1, 0, 2, 1, 0, 1]),
+            pitch_bins_6: None,
+            ..full.clone()
+        };
+        let yaw_only_line = format_coverage_line(&yaw_only);
+        assert!(
+            yaw_only_line.contains("pose spread yaw 4/6 [1,0,2,1,0,1]"),
+            "expected yaw-only spread: {yaw_only_line}"
+        );
+        assert!(
+            !yaw_only_line.contains("pitch 0/6"),
+            "absent pitch_bins_6 must stay hidden: {yaw_only_line}"
+        );
+
+        let pitch_only = ProfileCoverage {
+            yaw_bins_6: None,
+            pitch_bins_6: Some([0, 1, 1, 2, 1, 0]),
+            ..full
+        };
+        let pitch_only_line = format_coverage_line(&pitch_only);
+        assert!(
+            pitch_only_line.contains("pose spread pitch 4/6 [0,1,1,2,1,0]"),
+            "expected pitch-only spread: {pitch_only_line}"
+        );
+        assert!(
+            !pitch_only_line.contains("pose spread yaw"),
+            "absent yaw_bins_6 must stay hidden: {pitch_only_line}"
+        );
+
+        let legacy_with_pitch_bins = ProfileCoverage {
+            pitch_bins_6: Some([0, 0, 0, 1, 0, 0]),
+            ..legacy
+        };
+        let legacy_pitch_line = format_coverage_line(&legacy_with_pitch_bins);
+        assert!(legacy_pitch_line.contains("legacy"));
+        assert!(
+            !legacy_pitch_line.contains("pose spread"),
+            "legacy unclassified profile must not show pose spread suffix: {legacy_pitch_line}"
+        );
     }
 
     #[test]

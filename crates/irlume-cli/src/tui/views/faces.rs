@@ -28,6 +28,36 @@ pub(in crate::tui) fn format_tui_coverage_badge(cov: &irlume_common::ProfileCove
     )
 }
 
+/// Compact 6-bin heuristic frontal pose spread facts for a Faces profile card.
+/// Returns an empty list when the daemon omitted 6-bin histograms or the
+/// profile has no classified scans yet. Rendered via [`fact_lines`] so narrower
+/// sidebar viewports (90-98 cols) wrap the second axis whole onto an indented
+/// continuation line instead of clipping mid-histogram (ADR-0030 §2).
+fn format_tui_pose_spread_facts(cov: &irlume_common::ProfileCoverage) -> Vec<String> {
+    if cov.total_scans == 0 || cov.classified_scans == 0 {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(bins) = cov.yaw_bins_6 {
+        let filled = bins.iter().filter(|&&c| c > 0).count();
+        parts.push(format!(
+            "yaw {filled}/6 [{},{},{},{},{},{}]",
+            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
+        ));
+    }
+    if let Some(bins) = cov.pitch_bins_6 {
+        let filled = bins.iter().filter(|&&c| c > 0).count();
+        parts.push(format!(
+            "pitch {filled}/6 [{},{},{},{},{},{}]",
+            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
+        ));
+    }
+    if let Some(first) = parts.first_mut() {
+        *first = format!("     pose spread: {first}");
+    }
+    parts
+}
+
 fn format_tui_improve_tip(cov: &irlume_common::ProfileCoverage, width: usize) -> Option<String> {
     let tips = cov.suggested_next_conditions();
     let first = tips.first()?;
@@ -455,6 +485,10 @@ impl App {
                         format!("     {}", format_tui_coverage_badge(cov)),
                         Style::new().dim(),
                     )));
+                    let spread = format_tui_pose_spread_facts(cov);
+                    if !spread.is_empty() {
+                        lines.extend(fact_lines(&spread, width, Style::new().dim()));
+                    }
                 }
                 lines
             }

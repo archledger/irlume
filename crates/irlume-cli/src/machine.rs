@@ -3369,6 +3369,8 @@ mod tests {
                 normal: 4,
                 bright: 0,
             },
+            yaw_bins_6: Some([0, 1, 1, 2, 1, 0]),
+            pitch_bins_6: Some([0, 0, 0, 5, 0, 0]),
         };
         let data = profiles_data(
             vec![

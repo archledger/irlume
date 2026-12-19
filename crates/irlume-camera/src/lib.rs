@@ -3640,6 +3640,18 @@ impl<S> TrackedStream<S> {
         }
     }
 
+    fn update_probe_retention_min_sound_observation(&mut self, min_sound_observation: u64) {
+        if let ProbeRetention::Enabled {
+            min_sound_observation: floor,
+            frames,
+            ..
+        } = &mut self.probe_retention
+        {
+            *floor = (*floor).max(min_sound_observation);
+            frames.clear();
+        }
+    }
+
     fn retained_probe_timestamps(&self) -> Vec<i64> {
         match &self.probe_retention {
             ProbeRetention::Enabled { frames, .. } => {
@@ -5041,12 +5053,34 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     )
 }
 
+#[cfg(test)]
 fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
     on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
+) -> std::io::Result<()> {
+    let mut primary_obs = |phase: DequeuePhase, _sound_obs: u64| on_primary_dequeue(phase);
+    let mut secondary_obs = |phase: DequeuePhase, _sound_obs: u64| on_secondary_dequeue(phase);
+    establish_concurrent_rate_with_obs_hooks(
+        primary,
+        secondary,
+        cancelled,
+        &mut primary_obs,
+        &mut secondary_obs,
+    )
+}
+
+fn establish_concurrent_rate_with_obs_hooks<
+    A: ValidatedStream + Send,
+    B: ValidatedStream + Send,
+>(
+    primary: &mut TrackedStream<A>,
+    secondary: &mut TrackedStream<B>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
 ) -> std::io::Result<()> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
@@ -5152,8 +5186,8 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     pair_fill_started: std::time::Instant,
     allow_early_exit_on_park: bool,
     allow_retention: bool,
-    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
-    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
+    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
 ) -> (std::io::Result<()>, u32, u32) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
@@ -5170,7 +5204,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             let primary = &mut *primary;
             let parked = &mut primary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready_with_hook(
+                drain_until_both_ready_with_obs_hook(
                     primary,
                     &count,
                     &cancelled,
@@ -5188,7 +5222,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             let secondary = &mut *secondary;
             let parked = &mut secondary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready_with_hook(
+                drain_until_both_ready_with_obs_hook(
                     secondary,
                     &count,
                     &cancelled,
@@ -5325,6 +5359,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
 }
 
 // Date the window at the worker's last drain, not the later pair join.
+#[cfg(test)]
 fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
@@ -5333,6 +5368,28 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
     allow_retention: bool,
     on_dequeue: &mut dyn FnMut(DequeuePhase),
+) -> std::io::Result<std::time::Instant> {
+    let mut obs_hook = |phase: DequeuePhase, _sound_obs: u64| on_dequeue(phase);
+    drain_until_both_ready_with_obs_hook(
+        stream,
+        ready_count,
+        cancelled,
+        parked_startup,
+        pair_parked,
+        allow_retention,
+        &mut obs_hook,
+    )
+}
+
+// Date the window at the worker's last drain, not the later pair join.
+fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    ready_count: &std::sync::atomic::AtomicUsize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    parked_startup: &mut u32,
+    pair_parked: Option<&std::sync::atomic::AtomicBool>,
+    allow_retention: bool,
+    on_dequeue: &mut dyn FnMut(DequeuePhase, u64),
 ) -> std::io::Result<std::time::Instant> {
     use std::sync::atomic::Ordering;
     let start_sound_observations = stream.sound_observations;
@@ -5352,7 +5409,7 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(DequeuePhase::StartupFlush);
+        on_dequeue(DequeuePhase::StartupFlush, stream.sound_observations);
         if pair_parked_now() && observed_sound_in_pass(stream) {
             break;
         }
@@ -5399,7 +5456,7 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(DequeuePhase::PostFlushRetaining);
+            on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -5434,7 +5491,7 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(DequeuePhase::PostFlushRetaining);
+            on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -5516,7 +5573,7 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(DequeuePhase::PostFlushRetaining);
+        on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
         if pair_parked_now() {
             stream.clear_retained_probe_frames();
         }
@@ -8868,6 +8925,7 @@ impl RgbCamera {
         let mut focus_auto_restore = apply_focus_auto(self);
         let mut wb_auto_restore = apply_white_balance_auto(self);
         let mut zoom_restore = apply_zoom_reset(self);
+        let mut roi_restore = ir_roi::RgbRoiSessionState::new(self);
         let stream = SafeStream::open(
             V4l2CameraState::with_interval(
                 &self.device,
@@ -8899,6 +8957,7 @@ impl RgbCamera {
         if let Some(restore) = zoom_restore.as_mut() {
             restore.producer = Some(stream.producer());
         }
+        roi_restore.set_producer(stream.producer());
         self.lease
             .require_endpoint(&self.device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -8932,6 +8991,7 @@ impl RgbCamera {
             _focus_auto_restore: focus_auto_restore,
             _wb_auto_restore: wb_auto_restore,
             _zoom_restore: zoom_restore,
+            _roi_restore: roi_restore,
             _session_slot: session_slot,
         })
     }
@@ -9269,6 +9329,10 @@ pub struct RgbSession<'a> {
     /// The one restore of this session's `V4L2_CID_ZOOM_ABSOLUTE` reset,
     /// declared after `stream` so STREAMOFF finishes before restore.
     _zoom_restore: Option<ZoomRestore<'a>>,
+    /// Pure-RAII post-`STREAMON` UVC 1.50 stale-ROI reset and restore, declared
+    /// after `stream` (so STREAMOFF finishes before restore) and before
+    /// `_session_slot`.
+    _roi_restore: ir_roi::RgbRoiSessionState<'a>,
     /// Reset last, after STREAMOFF and control restoration have completed.
     _session_slot: SessionSlot<'a>,
 }
@@ -9380,9 +9444,30 @@ impl<'a> RgbSession<'a> {
         if let Some(restore) = self._zoom_restore.as_mut() {
             restore.producer = Some(self.stream.producer());
         }
+        self._roi_restore.on_recover(self.stream.producer());
         self.ae_warmup_baseline = self.stream.sound_observations;
         self.warmed = false;
         Ok(())
+    }
+
+    fn apply_post_roi_reset_warmup(&mut self, reset_sound_observations: u64) {
+        self.ae_warmup_baseline = reset_sound_observations;
+        self.warmed = false;
+        let new_min = self
+            .ae_warmup_baseline
+            .saturating_add(2)
+            .saturating_add(self.cam.ae_warmup as u64);
+        self.stream
+            .update_probe_retention_min_sound_observation(new_min);
+    }
+
+    fn ensure_post_streamon_rgb_roi_reset(&mut self) {
+        if self.stream.observations == 0 {
+            return;
+        }
+        if self._roi_restore.reset_stale_once().invalidates_warmup() {
+            self.apply_post_roi_reset_warmup(self.stream.sound_observations);
+        }
     }
 
     /// Explicit ADR-0021 invalidation for a held-side capture fault (#1033):
@@ -9431,6 +9516,7 @@ impl<'a> RgbSession<'a> {
             self.stream.clear_retained_probe_frames();
             warm_up_stream(&device, &mut self.stream, &progress)?;
         }
+        self.ensure_post_streamon_rgb_roi_reset();
         let lease = self.cam.lease.clone();
         warm_up_ae_discards(
             &mut self.stream,
@@ -12893,6 +12979,49 @@ trait PairRateTarget {
         unreachable!("only called when take_ir_privacy_refusal returned true")
     }
     fn recover_both(&mut self) -> irlume_common::Result<()>;
+    fn on_rgb_post_streamon(&mut self) {}
+    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+        let (rgb, ir, ir_meta) = self.streams_and_meta();
+        let mut noop = |_phase: DequeuePhase, _sound_obs: u64| {};
+        run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, &mut noop)
+    }
+}
+
+fn run_concurrent_pair_rate_with_rgb_hook<A, B>(
+    rgb: &mut TrackedStream<A>,
+    ir: &mut TrackedStream<B>,
+    ir_meta: &mut Option<ir_metadata::IlluminationLog>,
+    rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+) -> std::io::Result<()>
+where
+    A: ValidatedStream + Send,
+    B: ValidatedStream + Send,
+{
+    if rgb.rate_window.ready() && ir.rate_window.ready() {
+        return Ok(());
+    }
+    let ir_retaining = ir.probe_retention_enabled();
+    let mut ir_meta_ref = ir_meta.as_mut();
+    let mut ir_hook = |phase: DequeuePhase, _sound_obs: u64| {
+        if !ir_retaining {
+            return;
+        }
+        if let Some(log) = ir_meta_ref.as_mut() {
+            match phase {
+                DequeuePhase::StartupFlush => log.drain_bounded(0),
+                DequeuePhase::PostFlushRetaining => {
+                    log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+                }
+            }
+        }
+    };
+    establish_concurrent_rate_with_obs_hooks(
+        rgb,
+        ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rgb_hook,
+        &mut ir_hook,
+    )
 }
 
 struct LivePairRateTarget<'a, 'b, 'r, 'i> {
@@ -12957,6 +13086,31 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
         self.ir.recover()?;
         Ok(())
     }
+
+    fn on_rgb_post_streamon(&mut self) {
+        self.rgb.ensure_post_streamon_rgb_roi_reset();
+    }
+
+    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+        let mut reset_sound_obs: Option<u64> = None;
+        let rgb_stream = &mut self.rgb.stream;
+        let rgb_roi = &mut self.rgb._roi_restore;
+        let ir_stream = &mut self.ir.stream;
+        let ir_meta = &mut self.ir.meta;
+        let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
+            if rgb_roi.reset_stale_once().invalidates_warmup() {
+                reset_sound_obs = Some(sound_obs);
+            }
+        };
+        let result =
+            run_concurrent_pair_rate_with_rgb_hook(rgb_stream, ir_stream, ir_meta, &mut rgb_hook);
+        if let Some(reset_obs) = reset_sound_obs {
+            self.rgb.apply_post_roi_reset_warmup(reset_obs);
+            // Keep RGB and IR aligned on Sample 1 after an RGB ROI reset.
+            self.ir.stream.clear_retained_probe_frames();
+        }
+        result
+    }
 }
 
 fn establish_pair_rate_target<T: PairRateTarget>(
@@ -12980,41 +13134,14 @@ fn establish_pair_rate_target<T: PairRateTarget>(
         && !is_parallel_startup_blocklisted(&rgb_device, &ir_device);
 
     if !try_parallel {
-        let (rgb, ir, _) = target.streams_and_meta();
-        start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
+        {
+            let (rgb, ir, _) = target.streams_and_meta();
+            start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
+        }
+        target.on_rgb_post_streamon();
     }
 
-    let run_concurrent = |target: &mut T| -> std::io::Result<()> {
-        let (rgb, ir, ir_meta) = target.streams_and_meta();
-        if rgb.rate_window.ready() && ir.rate_window.ready() {
-            return Ok(());
-        }
-        let ir_retaining = ir.probe_retention_enabled();
-        let mut ir_meta_ref = ir_meta.as_mut();
-        let mut rgb_hook = |_phase: DequeuePhase| {};
-        let mut ir_hook = |phase: DequeuePhase| {
-            if !ir_retaining {
-                return;
-            }
-            if let Some(log) = ir_meta_ref.as_mut() {
-                match phase {
-                    DequeuePhase::StartupFlush => log.drain_bounded(0),
-                    DequeuePhase::PostFlushRetaining => {
-                        log.drain_bounded(ir_metadata::MAX_RETAINED_META);
-                    }
-                }
-            }
-        };
-        establish_concurrent_rate_with_hooks(
-            rgb,
-            ir,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            &mut rgb_hook,
-            &mut ir_hook,
-        )
-    };
-
-    let mut result = run_concurrent(target);
+    let mut result = target.run_concurrent_pair_rate();
 
     if try_parallel {
         let both_observed_sound = {
@@ -13043,7 +13170,8 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                 let (rgb, ir, _) = target.streams_and_meta();
                 start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
             }
-            result = run_concurrent(target);
+            target.on_rgb_post_streamon();
+            result = target.run_concurrent_pair_rate();
         }
     }
 
@@ -29947,6 +30075,73 @@ mod tests {
         assert!(
             stream_field < zoom_field && zoom_field < slot_field,
             "_zoom_restore must drop after stream STREAMOFF and before _session_slot"
+        );
+    }
+
+    #[test]
+    fn rgb_roi_restore_contract_matches_streamoff_drop_order_and_post_streamon_wiring() {
+        let lib = include_str!("lib.rs");
+        let session_struct = source_body(lib, "\npub struct RgbSession<'a> {");
+        let stream_field = session_struct
+            .find("stream: TrackedStream")
+            .expect("stream field");
+        let roi_field = session_struct
+            .find("_roi_restore: ir_roi::RgbRoiSessionState<'a>")
+            .expect("_roi_restore field");
+        let slot_field = session_struct
+            .find("_session_slot: SessionSlot<'a>")
+            .expect("_session_slot field");
+        assert!(
+            stream_field < roi_field && roi_field < slot_field,
+            "_roi_restore must drop after stream STREAMOFF and before _session_slot"
+        );
+
+        let session_fn = source_body(lib, "\n    fn session_with_control_inner(");
+        assert!(
+            session_fn.contains("roi_restore.set_producer(stream.producer())"),
+            "session_with_control_inner must attach stream.producer() to RgbRoiSessionState"
+        );
+
+        let recover_fn = source_body(lib, "\n    pub fn recover(&mut self)");
+        assert!(
+            recover_fn.contains("self._roi_restore.on_recover(self.stream.producer())"),
+            "RgbSession::recover must refresh RgbRoiSessionState producer"
+        );
+
+        let warmup_fn = source_body(lib, "\n    fn warm_up(&mut self)");
+        let warmup_stream_pos = warmup_fn
+            .find("warm_up_stream(")
+            .expect("warm_up_stream call");
+        let roi_reset_pos = warmup_fn
+            .find("self.ensure_post_streamon_rgb_roi_reset();")
+            .expect("ensure_post_streamon_rgb_roi_reset call");
+        let ae_discards_pos = warmup_fn
+            .find("warm_up_ae_discards(")
+            .expect("warm_up_ae_discards call");
+        assert!(
+            warmup_stream_pos < roi_reset_pos && roi_reset_pos < ae_discards_pos,
+            "warm_up must run RGB stale-ROI reset strictly after warm_up_stream and before warm_up_ae_discards"
+        );
+
+        let pair_rate_fn = source_body(lib, "\nfn establish_pair_rate_target<");
+        assert_eq!(
+            pair_rate_fn.matches("target.on_rgb_post_streamon();").count(),
+            2,
+            "establish_pair_rate_target must invoke on_rgb_post_streamon after both primary and fallback start_rgb_before_ir"
+        );
+
+        let live_target = source_body(lib, "\nimpl<'r, 'i> PairRateTarget for LivePairRateTarget");
+        assert!(
+            live_target.contains("rgb_roi.reset_stale_once().invalidates_warmup()"),
+            "LivePairRateTarget must invalidate warmup on both Reset and SkippedArmed outcomes"
+        );
+        assert!(
+            live_target.contains("self.rgb.apply_post_roi_reset_warmup(reset_obs);"),
+            "LivePairRateTarget must reset RGB AE warmup baseline after parallel-startup ROI change"
+        );
+        assert!(
+            live_target.contains("self.ir.stream.clear_retained_probe_frames();"),
+            "LivePairRateTarget must clear retained IR frames when RGB ROI changes during parallel startup"
         );
     }
 

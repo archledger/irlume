@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Reset stale UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL` settings left behind on
+  single-streaming-interface RGB cameras once per stream epoch right after the
+  first post-`STREAMON` dequeue (probing `ROI_AUTO` first, never querying
+  `MIN_VAL`, verifying `DEF` fits live `MAX` bounds, committing atomic
+  `count = 2` `DEF` only when `CUR != DEF`, discarding pre-reset retained
+  frames and resetting AE warm-up discards, and restoring the displaced ROI via
+  quiescence-gated `#426` non-clobbering pure RAII on session drop; follows
+  ADR-0048 UVC 1.50 ROI wire constraints), with `IRLUME_RGB_ROI_RESET=0`
+  rollback.
+
 - Support binary `0..=1` `V4L2_CID_BACKLIGHT_COMPENSATION` webcams by selecting
   `min(2, maximum)` when step-aligned instead of skipping cameras whose
   advertised maximum is `1`, preserving `#426` readback confirmation and

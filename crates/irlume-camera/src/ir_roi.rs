@@ -90,6 +90,22 @@ pub(crate) fn ir_face_roi_enabled() -> bool {
     !matches!(std::env::var("IRLUME_IR_FACE_ROI"), Ok(v) if v.trim() == "0")
 }
 
+/// Rollback valve: `IRLUME_RGB_ROI_RESET=0` leaves UVC 1.50
+/// `CT_REGION_OF_INTEREST_CONTROL` untouched on RGB sessions.
+#[must_use]
+pub(crate) fn rgb_roi_reset_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_ROI_RESET"), Ok(v) if v.trim() == "0")
+}
+
+fn roi_rect_wire_safe(rect: RoiRect) -> bool {
+    if rect.left < 0 || rect.top < 0 || rect.width == 0 || rect.height == 0 {
+        return false;
+    }
+    let right = i64::from(rect.left) + i64::from(rect.width);
+    let bottom = i64::from(rect.top) + i64::from(rect.height);
+    right - 1 <= i64::from(u16::MAX) && bottom - 1 <= i64::from(u16::MAX)
+}
+
 fn max_rect_is_valid(max_rect: RoiRect) -> bool {
     if max_rect.left < 0
         || max_rect.top < 0
@@ -592,6 +608,19 @@ fn auto_query_accepts_ae(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
         && query.type_ == V4L2_CTRL_TYPE_BITMASK
         && (query.flags & bad_flags) == 0
         && ((query.maximum as u64) & u64::from(V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE)) != 0
+}
+
+fn auto_query_accepts_rgb_roi(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
+    use v4l::v4l_sys as raw;
+
+    let bad_flags = raw::V4L2_CTRL_FLAG_DISABLED
+        | raw::V4L2_CTRL_FLAG_READ_ONLY
+        | raw::V4L2_CTRL_FLAG_INACTIVE
+        | raw::V4L2_CTRL_FLAG_GRABBED;
+    query.id == V4L2_CID_UVC_REGION_OF_INTEREST_AUTO
+        && query.type_ == V4L2_CTRL_TYPE_BITMASK
+        && (query.flags & bad_flags) == 0
+        && ((query.maximum as u64) & 0xFFFF) != 0
 }
 
 fn rect_query_accepts_payload(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool {
@@ -1383,6 +1412,361 @@ impl<'a> IrRoiSessionState<'a> {
 }
 
 impl Drop for IrRoiSessionState<'_> {
+    fn drop(&mut self) {
+        let fd = self.cam.dev.handle().fd();
+        let transport = FdRoiTransport { fd };
+        let device = self.cam.device.as_str();
+        let lease = &self.cam.lease;
+        let _ = self
+            .core
+            .restore_now(&transport, || lease.require_restore_fd(device, fd).is_ok());
+    }
+}
+
+/// Share-safe, non-PII outcome of the one-shot post-`STREAMON` RGB stale-ROI
+/// reset check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RgbRoiResetOutcome {
+    /// Stale RGB ROI differed from `DEF`, was reset to `DEF` via an atomic
+    /// `count = 2` commit, and was confirmed by immediate readback; RAII
+    /// restore of the displaced `CUR` is armed (when wire-safe).
+    Reset,
+    /// Camera was already at `DEF` (zero writes issued).
+    AlreadyDefault,
+    /// Disabled via `IRLUME_RGB_ROI_RESET=0` (zero descriptor or V4L2 ioctls).
+    Disabled,
+    /// Camera, kernel (`< 6.15`), or USB descriptor topology does not support
+    /// isolated single-streaming-interface RGB ROI reset.
+    Unsupported,
+    /// Check was skipped or failed safely without changing hardware ROI (for
+    /// example already checked in this stream epoch, gate refusal, ioctl error,
+    /// out-of-bounds `DEF`, or ignored/undone readback mismatch).
+    Skipped(&'static str),
+    /// `SET_EXT_CTRLS` returned `Ok(())`, readback did not confirm `DEF`, and
+    /// best-effort undo did not confirm returning to `displaced`, so hardware
+    /// ROI may have moved and RAII restore is armed on the observed state.
+    /// Callers must still invalidate retained probe frames and AE warm-up.
+    SkippedArmed(&'static str),
+}
+
+impl RgbRoiResetOutcome {
+    /// Whether this check moved (or may have moved) hardware ROI, requiring
+    /// retained probe frames to be cleared and AE warm-up discards reset.
+    #[must_use]
+    pub(crate) const fn invalidates_warmup(self) -> bool {
+        matches!(self, Self::Reset | Self::SkippedArmed(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArmedRgbRoi {
+    applied: RoiPair,
+    displaced: RoiPair,
+    max_auto: u32,
+}
+
+struct RgbRoiCore {
+    endpoint: String,
+    checked_in_epoch: bool,
+    armed: Option<ArmedRgbRoi>,
+    producer: Option<crate::capture_shutdown::Producer>,
+}
+
+impl RgbRoiCore {
+    fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            checked_in_epoch: false,
+            armed: None,
+            producer: None,
+        }
+    }
+
+    fn set_producer(&mut self, producer: crate::capture_shutdown::Producer) {
+        self.producer = Some(producer);
+    }
+
+    /// Refresh the quiescence producer across `RgbSession::recover`.
+    /// Preserves any already-armed pre-session displaced ROI; if no reset was
+    /// armed in the previous epoch, allows one fresh check after the recovered
+    /// stream's first dequeue.
+    fn on_recover(&mut self, producer: crate::capture_shutdown::Producer) {
+        self.producer = Some(producer);
+        if self.armed.is_none() {
+            self.checked_in_epoch = false;
+        }
+    }
+
+    /// One-shot post-`STREAMON` check that resets a stale non-default RGB ROI
+    /// to live `DEF` via an atomic `count = 2` transaction and arms pure-RAII
+    /// `#426` non-clobbering restore of the displaced `CUR`.
+    fn check_and_reset_once_with(
+        &mut self,
+        transport: &dyn RoiTransport,
+        single_streaming_interface: bool,
+        mut write_gate: impl FnMut() -> bool,
+        restore_fd_ok: impl FnOnce() -> bool,
+    ) -> RgbRoiResetOutcome {
+        if self.checked_in_epoch {
+            return RgbRoiResetOutcome::Skipped("already_checked");
+        }
+        self.checked_in_epoch = true;
+
+        if !rgb_roi_reset_enabled() {
+            return RgbRoiResetOutcome::Disabled;
+        }
+        if !single_streaming_interface {
+            return RgbRoiResetOutcome::Unsupported;
+        }
+        if !write_gate() {
+            return RgbRoiResetOutcome::Skipped("gate_refused");
+        }
+
+        // Probe ROI_AUTO FIRST (NexiGo RGB marks ROI_AUTO DISABLED and returns
+        // -EIO on ROI_RECT GET_CUR).
+        let Ok(auto_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_AUTO) else {
+            return RgbRoiResetOutcome::Unsupported;
+        };
+        if !auto_query_accepts_rgb_roi(&auto_q) {
+            return RgbRoiResetOutcome::Unsupported;
+        }
+
+        let Ok(rect_q) = transport.query_ext_ctrl(V4L2_CID_UVC_REGION_OF_INTEREST_RECT) else {
+            return RgbRoiResetOutcome::Unsupported;
+        };
+        if !rect_query_accepts_payload(&rect_q) {
+            return RgbRoiResetOutcome::Unsupported;
+        }
+
+        // Query post-STREAMON MAX_VAL, DEF_VAL, CUR_VAL via atomic count=2
+        // transactions. Explicitly NEVER query V4L2_CTRL_WHICH_MIN_VAL.
+        let Ok(max_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL) else {
+            return RgbRoiResetOutcome::Skipped("eio");
+        };
+        let query_max_auto = ((auto_q.maximum as u64) & 0xFFFF) as u32;
+        let max_auto = (max_pair.auto & 0xFFFF) & query_max_auto;
+        if max_auto == 0 || !max_rect_is_valid(max_pair.rect) {
+            return RgbRoiResetOutcome::Unsupported;
+        }
+
+        let Ok(def_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) else {
+            return RgbRoiResetOutcome::Skipped("eio");
+        };
+        if !roi_rect_fits_bounds(def_pair.rect, max_pair.rect) {
+            irlume_common::dlog!(
+                "{}: rgb_roi_reset_skipped=invalid_def_bounds",
+                self.endpoint
+            );
+            return RgbRoiResetOutcome::Skipped("invalid_def_bounds");
+        }
+
+        let Ok(cur_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL) else {
+            return RgbRoiResetOutcome::Skipped("eio");
+        };
+
+        let target_def = RoiPair {
+            rect: def_pair.rect,
+            auto: def_pair.auto & max_auto,
+        };
+        if cur_pair.matches_masked(target_def, max_auto) {
+            return RgbRoiResetOutcome::AlreadyDefault;
+        }
+
+        if !write_gate() {
+            return RgbRoiResetOutcome::Skipped("gate_refused");
+        }
+
+        if let Err(err) = transport.set_ext_pair(target_def) {
+            let label = if err.raw_os_error() == Some(libc::ERANGE) {
+                "erange"
+            } else {
+                "eio"
+            };
+            irlume_common::dlog!("{}: rgb_roi_reset_skipped={label}", self.endpoint);
+            return RgbRoiResetOutcome::Skipped(label);
+        }
+
+        let displaced = RoiPair {
+            rect: cur_pair.rect,
+            auto: cur_pair.auto & max_auto,
+        };
+        let readback_cur = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL).ok();
+        if readback_cur.is_some_and(|post| post.matches_masked(target_def, max_auto)) {
+            if roi_rect_wire_safe(displaced.rect) {
+                self.armed = Some(ArmedRgbRoi {
+                    applied: target_def,
+                    displaced,
+                    max_auto,
+                });
+            }
+            irlume_common::dlog!("{}: rgb_roi_reset", self.endpoint);
+            return RgbRoiResetOutcome::Reset;
+        }
+
+        // Readback did not confirm `target_def`. If the camera stayed at
+        // `displaced`, nothing moved; otherwise try best-effort undo back to
+        // `displaced` and keep any stuck non-displaced value armed for Drop.
+        if readback_cur.is_some_and(|post| post.matches_masked(displaced, max_auto)) {
+            irlume_common::dlog!("{}: rgb_roi_reset_skipped=readback_mismatch", self.endpoint);
+            return RgbRoiResetOutcome::Skipped("readback_mismatch");
+        }
+
+        let mut undone = false;
+        let mut post_undo_cur: Option<RoiPair> = None;
+        if restore_fd_ok()
+            && roi_rect_wire_safe(displaced.rect)
+            && transport.set_ext_pair(displaced).is_ok()
+        {
+            post_undo_cur = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL).ok();
+            if post_undo_cur.is_some_and(|post| post.matches_masked(displaced, max_auto)) {
+                undone = true;
+            }
+        }
+        if !undone {
+            let stuck = post_undo_cur.or(readback_cur).unwrap_or(target_def);
+            if !stuck.matches_masked(displaced, max_auto) {
+                if roi_rect_wire_safe(displaced.rect) {
+                    self.armed = Some(ArmedRgbRoi {
+                        applied: stuck,
+                        displaced,
+                        max_auto,
+                    });
+                }
+                irlume_common::dlog!(
+                    "{}: rgb_roi_reset_skipped=readback_mismatch (roi_moved)",
+                    self.endpoint
+                );
+                return RgbRoiResetOutcome::SkippedArmed("readback_mismatch");
+            }
+        }
+        irlume_common::dlog!("{}: rgb_roi_reset_skipped=readback_mismatch", self.endpoint);
+        RgbRoiResetOutcome::Skipped("readback_mismatch")
+    }
+
+    fn restore_now(
+        &mut self,
+        transport: &dyn RoiTransport,
+        restore_fd_ok: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(armed) = self.armed.take() else {
+            return false;
+        };
+        if self.producer.as_ref().is_some_and(|p| !p.is_quiescent()) {
+            irlume_common::jout_err!(
+                "irlume: {}: withholding RGB ROI restore: capture producer is not quiescent",
+                crate::camera_text(&self.endpoint)
+            );
+            return false;
+        }
+        if !restore_fd_ok() {
+            irlume_common::dlog!(
+                "{}: skipped RGB ROI restore after lease invalidation",
+                self.endpoint
+            );
+            return false;
+        }
+        let Ok(cur) = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL) else {
+            irlume_common::dlog!(
+                "{}: skipped RGB ROI restore: current value unreadable",
+                self.endpoint
+            );
+            return false;
+        };
+        // #426 non-clobbering: another writer moved ROI -> leave it untouched.
+        if !cur.matches_masked(armed.applied, armed.max_auto) {
+            return false;
+        }
+        if !roi_rect_wire_safe(armed.displaced.rect) {
+            irlume_common::dlog!(
+                "{}: skipped RGB ROI restore: displaced rect is not wire-safe",
+                self.endpoint
+            );
+            return false;
+        }
+        if transport.set_ext_pair(armed.displaced).is_err() {
+            irlume_common::dlog!("{}: RGB ROI restore write failed", self.endpoint);
+            return false;
+        }
+        let confirmed = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
+            .is_ok_and(|post| post.matches_masked(armed.displaced, armed.max_auto));
+        if confirmed {
+            irlume_common::dlog!("{}: rgb_roi_restored", self.endpoint);
+            true
+        } else {
+            irlume_common::dlog!(
+                "{}: RGB ROI restore readback did not confirm displaced ROI",
+                self.endpoint
+            );
+            false
+        }
+    }
+}
+
+/// Pure-RAII session-scoped RGB stale-ROI reset state owned by
+/// [`crate::RgbSession`].
+///
+/// Declared after `stream` and before `_session_slot` inside `RgbSession` so
+/// `Drop` always runs after `STREAMOFF` confirms producer quiescence
+/// (ADR-0027). Unlike native-IR [`IrRoiSessionState`], this uses pure RAII
+/// without a `/var/lib/irlume` crash lock or AppArmor `rwk` rule (the same
+/// trade-off as `ZoomRestore` and `BlcRestore`): an uncatchable `SIGKILL`
+/// leaves the camera at factory `DEF` rather than a prior caller's custom ROI.
+pub(crate) struct RgbRoiSessionState<'a> {
+    cam: &'a crate::RgbCamera,
+    core: RgbRoiCore,
+}
+
+impl<'a> RgbRoiSessionState<'a> {
+    pub(crate) fn new(cam: &'a crate::RgbCamera) -> Self {
+        Self {
+            cam,
+            core: RgbRoiCore::new(cam.device.clone()),
+        }
+    }
+
+    pub(crate) fn set_producer(&mut self, producer: crate::capture_shutdown::Producer) {
+        self.core.set_producer(producer);
+    }
+
+    pub(crate) fn on_recover(&mut self, producer: crate::capture_shutdown::Producer) {
+        self.core.on_recover(producer);
+    }
+
+    /// Run the one-shot post-`STREAMON` stale RGB ROI check. Safe to invoke on
+    /// every dequeue: after the first call in an epoch, subsequent calls return
+    /// immediately with zero descriptor reads and zero V4L2 ioctls.
+    pub(crate) fn reset_stale_once(&mut self) -> RgbRoiResetOutcome {
+        if self.core.checked_in_epoch {
+            return RgbRoiResetOutcome::Skipped("already_checked");
+        }
+        if !rgb_roi_reset_enabled() {
+            self.core.checked_in_epoch = true;
+            return RgbRoiResetOutcome::Disabled;
+        }
+        let fd = self.cam.dev.handle().fd();
+        let single_streaming_interface = match self.cam.usb_endpoint.as_ref() {
+            Some(info) => info.vc_streaming_interface_count == 1,
+            None => crate::uvc_descriptor::identity_from_fd(fd)
+                .ok()
+                .is_some_and(|id| id.has_single_streaming_interface()),
+        };
+        let transport = FdRoiTransport { fd };
+        let device = self.cam.device.as_str();
+        let lease = &self.cam.lease;
+        self.core.check_and_reset_once_with(
+            &transport,
+            single_streaming_interface,
+            || {
+                lease.require_endpoint(device).is_ok()
+                    && crate::capture_shutdown::check_capture().is_ok()
+            },
+            || lease.require_restore_fd(device, fd).is_ok(),
+        )
+    }
+}
+
+impl Drop for RgbRoiSessionState<'_> {
     fn drop(&mut self) {
         let fd = self.cam.dev.handle().fd();
         let transport = FdRoiTransport { fd };
@@ -2937,6 +3321,572 @@ mod tests {
         }
         if can_remove_dir {
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rgb_roi_reset_disabled_valve_issues_zero_ioctls() {
+        let _lock = env_lock();
+        let _off = EnvGuard::set("IRLUME_RGB_ROI_RESET", "0");
+        let mock = MockRoiTransport::asus_default();
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Disabled
+        );
+        assert!(mock.queried_ids.borrow().is_empty());
+        assert!(mock.get_which.borrow().is_empty());
+        assert!(mock.writes.borrow().is_empty());
+
+        let _off_ws = EnvGuard::set("IRLUME_RGB_ROI_RESET", " 0 ");
+        assert!(!rgb_roi_reset_enabled());
+        let _on = EnvGuard::set("IRLUME_RGB_ROI_RESET", "1");
+        assert!(rgb_roi_reset_enabled());
+    }
+
+    #[test]
+    fn rgb_roi_reset_skips_multi_streaming_interface_with_zero_ioctls() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+        let mock = MockRoiTransport::asus_default();
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, false, || true, || true),
+            RgbRoiResetOutcome::Unsupported
+        );
+        assert!(mock.queried_ids.borrow().is_empty());
+        assert!(mock.get_which.borrow().is_empty());
+        assert!(mock.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn rgb_roi_reset_probes_auto_first_and_skips_disabled_nexigo_rgb() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+        let mock = MockRoiTransport::asus_default();
+        *mock.auto_q.borrow_mut() = Ok(make_auto_query(v4l::v4l_sys::V4L2_CTRL_FLAG_DISABLED, 1));
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Unsupported
+        );
+        assert_eq!(
+            *mock.queried_ids.borrow(),
+            vec![V4L2_CID_UVC_REGION_OF_INTEREST_AUTO],
+            "must stop after DISABLED ROI_AUTO without touching ROI_RECT"
+        );
+        assert!(mock.get_which.borrow().is_empty());
+        assert!(mock.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn rgb_roi_reset_never_queries_min_val_and_noops_when_already_default() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+        let mock = MockRoiTransport::asus_default();
+        // Extra out-of-mask reserved bit (0x10) on CUR while masked bits match DEF (0x01).
+        let mut cur = mock.def_pair.get();
+        cur.auto = 0x11;
+        mock.cur_pair.set(cur);
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::AlreadyDefault
+        );
+        const V4L2_CTRL_WHICH_MIN_VAL: u32 = 0x0f02_0000;
+        assert!(
+            !mock.get_which.borrow().contains(&V4L2_CTRL_WHICH_MIN_VAL),
+            "must never query V4L2_CTRL_WHICH_MIN_VAL"
+        );
+        assert_eq!(
+            *mock.get_which.borrow(),
+            vec![
+                V4L2_CTRL_WHICH_MAX_VAL,
+                V4L2_CTRL_WHICH_DEF_VAL,
+                V4L2_CTRL_WHICH_CUR_VAL,
+            ]
+        );
+        assert!(mock.writes.borrow().is_empty());
+        assert!(core.armed.is_none());
+    }
+
+    #[test]
+    fn rgb_roi_reset_rejects_def_outside_post_streamon_max_bounds() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+        let mock = MockRoiTransport::asus_default();
+        mock.max_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 1,
+        });
+        mock.def_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            auto: 1,
+        });
+        mock.cur_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 80,
+                top: 60,
+                width: 240,
+                height: 200,
+            },
+            auto: 1,
+        });
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Skipped("invalid_def_bounds")
+        );
+        assert!(mock.writes.borrow().is_empty());
+        assert!(core.armed.is_none());
+    }
+
+    #[test]
+    fn rgb_roi_reset_commits_def_arms_raii_and_restores_on_quiescent_drop() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+        let mock = MockRoiTransport::asus_default();
+        let max_pair = RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x05,
+        };
+        let def_pair = RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x15, // reserved bit 0x10 must be masked out on write
+        };
+        let stale_cur = RoiPair {
+            rect: RoiRect {
+                left: 120,
+                top: 80,
+                width: 200,
+                height: 160,
+            },
+            auto: 0x11, // reserved bit 0x10 must be masked out on restore
+        };
+        mock.max_pair.set(max_pair);
+        mock.def_pair.set(def_pair);
+        mock.cur_pair.set(stale_cur);
+        *mock.auto_q.borrow_mut() = Ok(make_auto_query(0, 0x05));
+
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        let expected_def = RoiPair {
+            rect: def_pair.rect,
+            auto: 0x05,
+        };
+        assert_eq!(*mock.writes.borrow(), vec![expected_def]);
+        assert_eq!(mock.cur_pair.get(), expected_def);
+
+        // One-shot per epoch: subsequent call must be a no-op with zero new writes.
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Skipped("already_checked")
+        );
+        assert_eq!(mock.writes.borrow().len(), 1);
+
+        // Quiescent restore puts back masked displaced CUR.
+        let producer = crate::capture_shutdown::Producer::for_test();
+        core.set_producer(producer.clone());
+        assert!(core.restore_now(&mock, || true));
+        let expected_displaced = RoiPair {
+            rect: stale_cur.rect,
+            auto: 0x01,
+        };
+        assert_eq!(mock.cur_pair.get(), expected_displaced);
+        assert_eq!(mock.writes.borrow().len(), 2);
+        // Second restore is a no-op (armed was taken).
+        assert!(!core.restore_now(&mock, || true));
+    }
+
+    #[test]
+    fn rgb_roi_reset_restore_respects_non_clobbering_quiescence_lease_and_wire_safety() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+
+        let setup_reset = || {
+            let mock = MockRoiTransport::asus_default();
+            mock.cur_pair.set(RoiPair {
+                rect: RoiRect {
+                    left: 100,
+                    top: 60,
+                    width: 240,
+                    height: 200,
+                },
+                auto: 1,
+            });
+            let mut core = RgbRoiCore::new("/dev/video0".into());
+            assert_eq!(
+                core.check_and_reset_once_with(&mock, true, || true, || true),
+                RgbRoiResetOutcome::Reset
+            );
+            (mock, core)
+        };
+
+        // 1. Non-clobbering (#426): another writer moved CUR during our session.
+        let (mock1, mut core1) = setup_reset();
+        let other = RoiPair {
+            rect: RoiRect {
+                left: 10,
+                top: 20,
+                width: 300,
+                height: 220,
+            },
+            auto: 1,
+        };
+        mock1.cur_pair.set(other);
+        assert!(!core1.restore_now(&mock1, || true));
+        assert_eq!(mock1.writes.borrow().len(), 1);
+        assert_eq!(mock1.cur_pair.get(), other);
+
+        // 2. Non-quiescent producer withholds restore.
+        let (mock2, mut core2) = setup_reset();
+        let producer = crate::capture_shutdown::Producer::for_test();
+        producer.begin().unwrap();
+        core2.set_producer(producer);
+        assert!(!core2.restore_now(&mock2, || true));
+        assert_eq!(mock2.writes.borrow().len(), 1);
+
+        // 3. Lease/fd invalidation skips restore with zero extra ioctls.
+        let (mock3, mut core3) = setup_reset();
+        let gets_before = mock3.get_which.borrow().len();
+        assert!(!core3.restore_now(&mock3, || false));
+        assert_eq!(mock3.get_which.borrow().len(), gets_before);
+        assert_eq!(mock3.writes.borrow().len(), 1);
+
+        // 4. Wire-unsafe displaced CUR (width == 0) must not arm restore or write back on Drop.
+        let mock4 = MockRoiTransport::asus_default();
+        mock4.cur_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+            },
+            auto: 0,
+        });
+        let mut core4 = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core4.check_and_reset_once_with(&mock4, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        assert!(core4.armed.is_none());
+        let gets_before_drop = mock4.get_which.borrow().len();
+        assert!(!core4.restore_now(&mock4, || true));
+        assert_eq!(mock4.get_which.borrow().len(), gets_before_drop);
+        assert_eq!(mock4.writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn rgb_roi_reset_readback_mismatch_handles_ignored_and_clamped_writes() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+
+        // Case A: firmware silently ignores SET_CUR (stays at displaced).
+        let mock_ign = MockRoiTransport::asus_default();
+        let stale = RoiPair {
+            rect: RoiRect {
+                left: 64,
+                top: 48,
+                width: 200,
+                height: 160,
+            },
+            auto: 1,
+        };
+        mock_ign.cur_pair.set(stale);
+        mock_ign.ignore_writes.set(true);
+        let mut core_ign = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core_ign.check_and_reset_once_with(&mock_ign, true, || true, || true),
+            RgbRoiResetOutcome::Skipped("readback_mismatch")
+        );
+        assert_eq!(mock_ign.writes.borrow().len(), 1);
+        assert!(core_ign.armed.is_none());
+
+        // Case B: firmware clamps SET_CUR to a third rect; undo puts back displaced cleanly.
+        let mock_clamp = MockRoiTransport::asus_default();
+        mock_clamp.cur_pair.set(stale);
+        mock_clamp.post_write_cur_override.set(Some(RoiPair {
+            rect: RoiRect {
+                left: 32,
+                top: 32,
+                width: 320,
+                height: 240,
+            },
+            auto: 1,
+        }));
+        let mut core_clamp = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core_clamp.check_and_reset_once_with(&mock_clamp, true, || true, || true),
+            RgbRoiResetOutcome::Skipped("readback_mismatch")
+        );
+        assert_eq!(mock_clamp.writes.borrow().len(), 2);
+        assert_eq!(mock_clamp.cur_pair.get(), stale);
+        assert!(core_clamp.armed.is_none());
+    }
+
+    #[test]
+    fn rgb_roi_reset_accepts_non_ae_auto_bits_and_handles_on_recover() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+
+        // Auto-Focus-only RGB camera (bit 3 = 0x08, no AE bit 0).
+        let mock = MockRoiTransport::asus_default();
+        *mock.auto_q.borrow_mut() = Ok(make_auto_query(0, 0x08));
+        mock.max_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x08,
+        });
+        mock.def_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x08,
+        });
+        let stale = RoiPair {
+            rect: RoiRect {
+                left: 160,
+                top: 120,
+                width: 160,
+                height: 120,
+            },
+            auto: 0x08,
+        };
+        mock.cur_pair.set(stale);
+
+        let mut core = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        // Recovery while armed preserves original displaced pair and stays checked.
+        let producer = crate::capture_shutdown::Producer::for_test();
+        core.on_recover(producer);
+        assert_eq!(
+            core.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Skipped("already_checked")
+        );
+        assert!(core.restore_now(&mock, || true));
+        assert_eq!(mock.cur_pair.get(), stale);
+
+        // Recovery while unarmed re-enables one check on the next epoch.
+        let mut core2 = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core2.check_and_reset_once_with(&mock, true, || false, || true),
+            RgbRoiResetOutcome::Skipped("gate_refused")
+        );
+        core2.on_recover(crate::capture_shutdown::Producer::for_test());
+        assert_eq!(
+            core2.check_and_reset_once_with(&mock, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+    }
+
+    #[test]
+    fn rgb_roi_reset_handles_stuck_mismatch_ioctl_errors_wire_bounds_and_query_flags() {
+        let _lock = env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_ROI_RESET");
+
+        // 1. Clamped write where undo fails (restore_fd_ok == false): arms stuck ROI
+        // and returns SkippedArmed so warmup/retention invalidation still fires.
+        let mock_stuck = MockRoiTransport::asus_default();
+        let stale = RoiPair {
+            rect: RoiRect {
+                left: 64,
+                top: 48,
+                width: 200,
+                height: 160,
+            },
+            auto: 1,
+        };
+        let clamped = RoiPair {
+            rect: RoiRect {
+                left: 16,
+                top: 16,
+                width: 320,
+                height: 240,
+            },
+            auto: 1,
+        };
+        mock_stuck.cur_pair.set(stale);
+        mock_stuck.post_write_cur_override.set(Some(clamped));
+        let mut core_stuck = RgbRoiCore::new("/dev/video0".into());
+        let outcome = core_stuck.check_and_reset_once_with(&mock_stuck, true, || true, || false);
+        assert_eq!(
+            outcome,
+            RgbRoiResetOutcome::SkippedArmed("readback_mismatch")
+        );
+        assert!(outcome.invalidates_warmup());
+        assert!(core_stuck.armed.is_some());
+        assert!(core_stuck.restore_now(&mock_stuck, || true));
+        assert_eq!(mock_stuck.cur_pair.get(), stale);
+
+        // 2. set_ext_pair ERANGE and EIO return Skipped without arming or invalidating warmup.
+        for (errno, expected) in [(libc::ERANGE, "erange"), (libc::EIO, "eio")] {
+            let mock_err = MockRoiTransport::asus_default();
+            mock_err.cur_pair.set(stale);
+            mock_err.next_set_err.borrow_mut().push_back(Some(errno));
+            let mut core_err = RgbRoiCore::new("/dev/video0".into());
+            let out = core_err.check_and_reset_once_with(&mock_err, true, || true, || true);
+            assert_eq!(out, RgbRoiResetOutcome::Skipped(expected));
+            assert!(!out.invalidates_warmup());
+            assert!(core_err.armed.is_none());
+        }
+
+        // 3. max_auto intersects auto_q.maximum with GET_MAX so out-of-query bits are masked out.
+        let mock_mask = MockRoiTransport::asus_default();
+        *mock_mask.auto_q.borrow_mut() = Ok(make_auto_query(0, 0x01));
+        mock_mask.max_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x03, // wider than auto_q.maximum (0x01)
+        });
+        mock_mask.def_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 480,
+            },
+            auto: 0x03,
+        });
+        mock_mask.cur_pair.set(stale);
+        let mut core_mask = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core_mask.check_and_reset_once_with(&mock_mask, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        assert_eq!(mock_mask.writes.borrow()[0].auto, 0x01);
+
+        // 4. Negative auto_query flags and zero maximum reject as Unsupported.
+        for (flags, max_mask) in [
+            (v4l::v4l_sys::V4L2_CTRL_FLAG_READ_ONLY, 1),
+            (v4l::v4l_sys::V4L2_CTRL_FLAG_INACTIVE, 1),
+            (v4l::v4l_sys::V4L2_CTRL_FLAG_GRABBED, 1),
+            (0, 0),
+        ] {
+            let mock_q = MockRoiTransport::asus_default();
+            *mock_q.auto_q.borrow_mut() = Ok(make_auto_query(flags, max_mask));
+            let mut core_q = RgbRoiCore::new("/dev/video0".into());
+            assert_eq!(
+                core_q.check_and_reset_once_with(&mock_q, true, || true, || true),
+                RgbRoiResetOutcome::Unsupported
+            );
+            assert_eq!(
+                *mock_q.queried_ids.borrow(),
+                vec![V4L2_CID_UVC_REGION_OF_INTEREST_AUTO]
+            );
+        }
+
+        // 5. roi_rect_wire_safe exact u16 inclusive boundaries.
+        assert!(!roi_rect_wire_safe(RoiRect {
+            left: -1,
+            top: 0,
+            width: 10,
+            height: 10,
+        }));
+        assert!(!roi_rect_wire_safe(RoiRect {
+            left: 0,
+            top: -1,
+            width: 10,
+            height: 10,
+        }));
+        assert!(!roi_rect_wire_safe(RoiRect {
+            left: 0,
+            top: 0,
+            width: 10,
+            height: 0,
+        }));
+        assert!(roi_rect_wire_safe(RoiRect {
+            left: 0,
+            top: 0,
+            width: 65_536,
+            height: 65_536,
+        }));
+        assert!(!roi_rect_wire_safe(RoiRect {
+            left: 1,
+            top: 0,
+            width: 65_536,
+            height: 10,
+        }));
+
+        // 6. restore_now handles write error and readback mismatch cleanly without panic.
+        let mock_rerr = MockRoiTransport::asus_default();
+        mock_rerr.cur_pair.set(stale);
+        let mut core_rerr = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core_rerr.check_and_reset_once_with(&mock_rerr, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        mock_rerr
+            .next_set_err
+            .borrow_mut()
+            .push_back(Some(libc::ERANGE));
+        assert!(!core_rerr.restore_now(&mock_rerr, || true));
+
+        let mock_rmis = MockRoiTransport::asus_default();
+        mock_rmis.cur_pair.set(stale);
+        let mut core_rmis = RgbRoiCore::new("/dev/video0".into());
+        assert_eq!(
+            core_rmis.check_and_reset_once_with(&mock_rmis, true, || true, || true),
+            RgbRoiResetOutcome::Reset
+        );
+        mock_rmis.ignore_writes.set(true);
+        assert!(!core_rmis.restore_now(&mock_rmis, || true));
+    }
+
+    #[test]
+    #[ignore = "requires a physical Linux >= 6.15 UVC 1.50 RGB camera with CT_REGION_OF_INTEREST_CONTROL"]
+    fn live_hardware_rgb_roi_stale_reset_smoke() {
+        crate::hostfs::test::host();
+        let dev_path =
+            std::env::var("IRLUME_TEST_RGB_DEV").unwrap_or_else(|_| "/dev/video0".into());
+        let dev = v4l::Device::with_path(&dev_path).expect("open physical RGB V4L2 node");
+        let transport = FdRoiTransport {
+            fd: dev.handle().fd(),
+        };
+        let single_vs = crate::uvc_descriptor::identity_from_fd(dev.handle().fd())
+            .ok()
+            .is_some_and(|id| id.has_single_streaming_interface());
+        let mut core = RgbRoiCore::new(dev_path);
+        let outcome = core.check_and_reset_once_with(&transport, single_vs, || true, || true);
+        eprintln!("live_hardware_rgb_roi_stale_reset_smoke: outcome={outcome:?}");
+        if core.armed.is_some() {
+            assert!(core.restore_now(&transport, || true));
         }
     }
 }

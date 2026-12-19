@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add a rolling 10-frame face-brightness population standard deviation tracker
+  (`irlume-auth::ae_convergence`, two-pass `f64` sigma over face-present RGB
+  and raw unsubtracted IR brightness without `0.0` sentinels) granting at most
+  one bounded `ae_oscillation_retry` (`sigma > 12.0` luma) on pre-grant
+  `NoFace`/`Uncertain` concurrent presence refusals (and defensively if pending
+  votes reach the full window) while clearing retained frames, preserving
+  `PairWindows` monotonicity and ADR-0021 exact-5-pair IR-rate renewal
+  eligibility (no retry renews IR rate), clearing pre-ROI samples on ADR-0048 ROI
+  apply, and never touching `Spoof`, `SpoofNoIrFace`, `ExposureUnmeasurable`,
+  dark-IR candidates, or PAD execution failures (`IRLUME_AE_OSCILLATION_RETRY=0`
+  rollback).
+
 - Add rail-independent, eye-masked 5-pixel radius-2 flat-cross IR saturation
   shadow telemetry (`irlume_camera::flat_cross`) operating on the raw
   pre-decode unsubtracted `best_i` IR gate frame (`RawIrFrameSnapshot` across

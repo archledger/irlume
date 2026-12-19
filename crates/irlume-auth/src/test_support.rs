@@ -60,6 +60,8 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         signals: Signals::default(),
         ir_center_edge_ratio: 0.0,
         ir_brightness: 0.0,
+        raw_rgb_face_brightness: None,
+        raw_ir_face_brightness: None,
         ir_ambient_share: None,
         rgb_frame_mean: 0.0,
         head_yaw_signed: None,

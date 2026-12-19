@@ -8,6 +8,7 @@
 //! and run the liveness gate on the cross-spectrum signals → on Live, match the
 //! embedding against the user's enrolled templates at the fixed threshold.
 
+mod ae_convergence;
 mod ir_assessment;
 pub use ir_assessment::{IrOnlyPreflight, IrOnlyRefusal};
 mod request_preparation;
@@ -175,6 +176,9 @@ pub struct Engine {
     /// attempt (#616 step 2); every attempt refreshes it before any Outcome
     /// exists, so it can never be read stale.
     last_attempt_facts: AttemptFacts,
+    /// Face-present RGB and raw-IR brightness from the most recent paired
+    /// sample, consumed by the managed concurrent AE-oscillation tracker.
+    last_sample_brightness: Option<ae_convergence::SampleFaceBrightness>,
     /// The classified situation of the most recent FAILED attempt (#616
     /// step 3): stored under the same `!out.granted` guard that journals
     /// the situation line, cleared by a granted final attempt, and exposed
@@ -298,6 +302,17 @@ pub struct Assessment {
     pub signals: Signals,
     pub ir_center_edge_ratio: f32,
     pub ir_brightness: f32,
+    /// Mean RGB face luma inside at least one valid in-frame integer pixel of
+    /// the detected RGB face box, or `None` when no RGB face was detected, the
+    /// box was degenerate/off-frame/non-finite, or the buffer was truncated.
+    /// Never uses a `0.0` absent/degenerate sentinel.
+    pub raw_rgb_face_brightness: Option<f32>,
+    /// Mean raw unsubtracted IR luma inside at least one valid in-frame integer
+    /// pixel of the detected IR face box, or `None` when no IR face was
+    /// detected, the box was degenerate/off-frame/non-finite, or the buffer was
+    /// truncated. Never populated from ambient-subtracted pixels and never uses
+    /// a `0.0` absent/degenerate sentinel.
+    pub raw_ir_face_brightness: Option<f32>,
     /// How much of the IR burst's lit-frame brightness the ROOM supplied:
     /// `ambient_mean / lit_mean` from the same burst. `None` when nothing
     /// OBSERVED an emitter-off frame (no camera-classified dark frame, or
@@ -5293,6 +5308,7 @@ impl Engine {
             #[cfg(test)]
             standing_built_in_override: None,
             last_attempt_facts: AttemptFacts::default(),
+            last_sample_brightness: None,
             last_attempt_situation: None,
             last_release_cost: None,
             capture_setup_started: None,
@@ -6686,10 +6702,11 @@ impl Engine {
             role: irlume_common::diagnostics::CameraRoleLabel::Rgb,
             count: u32::try_from(rgb_faces.len()).unwrap_or(u32::MAX),
         });
-        let (rgb_brightness, rgb_specular) = rgb_top
+        let rgb_luma_opt = rgb_top
             .as_ref()
-            .map(|f| rgb_luma_stats(&rgb.data, rgb.width, rgb.height, &f.bbox))
-            .unwrap_or((0.0, 0.0));
+            .and_then(|f| rgb_luma_stats_opt(&rgb.data, rgb.width, rgb.height, &f.bbox));
+        let (rgb_brightness, rgb_specular) = rgb_luma_opt.unwrap_or((0.0, 0.0));
+        let raw_rgb_face_brightness = rgb_luma_opt.map(|(mean, _)| mean);
         let rgb_sharpness = rgb_top.as_ref().map(|f| {
             irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
         });
@@ -6813,6 +6830,8 @@ impl Engine {
             signals,
             ir_center_edge_ratio: 0.0,
             ir_brightness: 0.0,
+            raw_rgb_face_brightness,
+            raw_ir_face_brightness: None,
             ir_ambient_share: None, // RGB-only path: no IR burst to measure
             shipped_ir_fake: None,  // RGB-only path: no IR frame exists
             rgb_pad,
@@ -8072,6 +8091,8 @@ impl Engine {
                     signals: Default::default(),
                     ir_center_edge_ratio: 0.0,
                     ir_brightness: 0.0,
+                    raw_rgb_face_brightness: None,
+                    raw_ir_face_brightness: None,
                     ir_ambient_share: None,
                     shipped_ir_fake: None,
                     rgb_pad: PadEvidence::NotApplicable,
@@ -8122,10 +8143,11 @@ impl Engine {
         // ambient light and weakening the "must fool both modalities" bound.
         // Measure it exactly as the RGB-only path does. The PAD-specific
         // moiré/specular cues stay 0.0 (the IR gate doesn't use them).
-        let rgb_brightness = rgb_top
+        let raw_rgb_face_brightness = rgb_top
             .as_ref()
-            .map(|f| rgb_luma_stats(&rgb.data, rgb.width, rgb.height, &f.bbox).0)
-            .unwrap_or(0.0);
+            .and_then(|f| rgb_luma_stats_opt(&rgb.data, rgb.width, rgb.height, &f.bbox))
+            .map(|(mean, _)| mean);
+        let rgb_brightness = raw_rgb_face_brightness.unwrap_or(0.0);
         let rgb_sharpness = rgb_top.as_ref().map(|f| {
             irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
         });
@@ -8389,17 +8411,15 @@ impl Engine {
 
         // Compute washout-only native-IR ROI candidate on the RAW unsubtracted
         // frame BEFORE identity deferral (ADR-0048 §1, INV-1/2/3/8).
-        let raw_ir_face_brightness = ir_top
-            .as_ref()
-            .map(|f| {
-                mean_in_bbox(
-                    ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data),
-                    ir.width,
-                    ir.height,
-                    &f.bbox,
-                )
-            })
-            .unwrap_or(0.0);
+        let raw_ir_face_brightness_opt = ir_top.as_ref().and_then(|f| {
+            mean_in_bbox_opt(
+                ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data),
+                ir.width,
+                ir.height,
+                &f.bbox,
+            )
+        });
+        let raw_ir_face_brightness = raw_ir_face_brightness_opt.unwrap_or(0.0);
         // A BlazeFace rescue that saw a distinct second face above floor is
         // ambiguous and must not drive an exposure ROI write (ADR-0048 INV-3).
         let roi_ir_count = if ir_faces.is_empty() && ir_rescue_ambiguous {
@@ -8435,6 +8455,8 @@ impl Engine {
             signals,
             ir_center_edge_ratio,
             ir_brightness,
+            raw_rgb_face_brightness,
+            raw_ir_face_brightness: raw_ir_face_brightness_opt,
             // The share the room supplied of the burst's lit-frame mean,
             // only when an emitter-off frame was actually observed; the
             // denominator floor keeps a black burst (lit ~0) reading as 0
@@ -9460,6 +9482,7 @@ impl Engine {
         Option<DeferredSessionRelease<'c, 'd>>,
     ) {
         let mut first = true;
+        let mut exposure_retries_used = 0usize;
         self.authentication_attempt_loop_with(
             deadline,
             window,
@@ -9490,6 +9513,7 @@ impl Engine {
                             camera_operation,
                             deadline,
                             &mut held_pair_failed,
+                            &mut exposure_retries_used,
                             diagnostics,
                         );
                         deferred = release.map(|mut release| {
@@ -9940,6 +9964,10 @@ impl Engine {
                 }
                 drop(speculative_result);
                 self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
+                self.last_sample_brightness =
+                    (outcome.kind == OutcomeKind::RgbPadPending).then(|| {
+                        ae_convergence::SampleFaceBrightness::from_assessment(&evidence.assessment)
+                    });
                 return Ok(PreparedPairAuthentication::Refused(outcome));
             }
         }
@@ -9952,6 +9980,7 @@ impl Engine {
             drop(speculative_result);
             self.qualify_rgb_pad_evidence(&mut evidence.assessment);
             self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
+            self.last_sample_brightness = None;
             return Ok(PreparedPairAuthentication::PresenceRefused {
                 assessment: Box::new(evidence.assessment),
                 kind,
@@ -12168,6 +12197,7 @@ impl Engine {
         self.secondary_attempt = None;
         self.primary_attempt = None;
         self.active_registration = None;
+        self.last_sample_brightness = None;
         // The request's template key starts empty (ADR-0025 §3): the load
         // that follows adopts this request's key, never a previous one's.
         self.request_key().clear();
@@ -13707,33 +13737,53 @@ fn colliding_profile(
 /// Mean luma (0–255) and the fraction of near-white ("hot") pixels inside `bbox`
 /// of an RGB image. The hot fraction is a basic RGB-PAD cue: emissive screens
 /// and glossy prints blow out highlights, so an unusually high fraction is a
-/// (deterrent-grade) screen/glare signal.
-fn rgb_luma_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> (f32, f32) {
+/// Mean RGB luma and specular fraction inside `bbox` only when `bbox` is finite,
+/// overlaps at least one in-frame integer pixel, and `rgb` holds the full
+/// `w * h * 3` buffer. Returns `None` instead of a `0.0` sentinel on absent,
+/// degenerate, off-frame, or truncated inputs.
+fn rgb_luma_stats_opt(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<(f32, f32)> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let total_bytes = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?
+        .checked_mul(3)?;
+    if rgb.len() < total_bytes {
+        return None;
+    }
     let x1 = (bbox[0].max(0.0) as u32).min(w);
     let y1 = (bbox[1].max(0.0) as u32).min(h);
     let x2 = (bbox[2].max(0.0) as u32).min(w);
     let y2 = (bbox[3].max(0.0) as u32).min(h);
+    if x1 >= x2 || y1 >= y2 {
+        return None;
+    }
     let (mut sum, mut n, mut hot) = (0u64, 0u64, 0u64);
     for y in y1..y2 {
         for x in x1..x2 {
             let i = ((y * w + x) * 3) as usize;
-            if i + 2 < rgb.len() {
-                let luma =
-                    (rgb[i] as u32 * 299 + rgb[i + 1] as u32 * 587 + rgb[i + 2] as u32 * 114)
-                        / 1000;
-                sum += luma as u64;
-                if luma >= 250 {
-                    hot += 1;
-                }
-                n += 1;
+            let luma =
+                (rgb[i] as u32 * 299 + rgb[i + 1] as u32 * 587 + rgb[i + 2] as u32 * 114) / 1000;
+            sum += luma as u64;
+            if luma >= 250 {
+                hot += 1;
             }
+            n += 1;
         }
     }
     if n == 0 {
-        (0.0, 0.0)
-    } else {
-        (sum as f32 / n as f32, hot as f32 / n as f32)
+        return None;
     }
+    let mean = sum as f32 / n as f32;
+    let spec = hot as f32 / n as f32;
+    (mean.is_finite() && spec.is_finite()).then_some((mean, spec))
+}
+
+/// (deterrent-grade) screen/glare signal.
+#[cfg(test)]
+fn rgb_luma_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> (f32, f32) {
+    rgb_luma_stats_opt(rgb, w, h, bbox).unwrap_or((0.0, 0.0))
 }
 
 /// Mean Rec.601 luma across the outer left 15% and outer right 15% border
@@ -13826,20 +13876,27 @@ fn ir_upper_flank_glare_for_guidance(
     guidance::ir_upper_flank_glare(raw_ir, w, h, face.bbox, face_luma)
 }
 
-/// Mean grey level (0-255) inside `bbox` of a `w`x`h` 8-bit IR frame; the
-/// bbox is clamped to the frame. Returns 0.0 for a degenerate region or a
-/// frame shorter than `w*h`.
-pub fn mean_in_bbox(grey: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> f32 {
-    // The pixel loop assumes grey.len() == w*h (the invariant the camera crate
-    // upholds). Guard once so a truncated/mismatched IR frame degrades to 0.0
-    // (treated as "too dark", a safe deny) instead of panicking the daemon.
-    if grey.len() < (w as usize).saturating_mul(h as usize) {
-        return 0.0;
+/// Mean grey level (0-255) inside `bbox` of a `w`x`h` 8-bit IR frame only when
+/// `bbox` is finite, overlaps at least one in-frame integer pixel, and `grey`
+/// holds at least `w * h` bytes. Returns `None` instead of a `0.0` sentinel on
+/// degenerate, off-frame, non-finite, or truncated inputs.
+fn mean_in_bbox_opt(grey: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<f32> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let total = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?;
+    if grey.len() < total {
+        return None;
     }
     let x1 = (bbox[0].max(0.0) as u32).min(w);
     let y1 = (bbox[1].max(0.0) as u32).min(h);
     let x2 = (bbox[2].max(0.0) as u32).min(w);
     let y2 = (bbox[3].max(0.0) as u32).min(h);
+    if x1 >= x2 || y1 >= y2 {
+        return None;
+    }
     let (mut sum, mut n) = (0u64, 0u64);
     for y in y1..y2 {
         for x in x1..x2 {
@@ -13848,10 +13905,17 @@ pub fn mean_in_bbox(grey: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> f32 {
         }
     }
     if n == 0 {
-        0.0
-    } else {
-        sum as f32 / n as f32
+        return None;
     }
+    let mean = sum as f32 / n as f32;
+    mean.is_finite().then_some(mean)
+}
+
+/// Mean grey level (0-255) inside `bbox` of a `w`x`h` 8-bit IR frame; the
+/// bbox is clamped to the frame. Returns 0.0 for a degenerate region or a
+/// frame shorter than `w*h`.
+pub fn mean_in_bbox(grey: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> f32 {
+    mean_in_bbox_opt(grey, w, h, bbox).unwrap_or(0.0)
 }
 
 /// Active-strobe differential contrast measured over a detected IR face box
@@ -17721,6 +17785,8 @@ mod engine_tests {
             signals: Signals::default(),
             ir_center_edge_ratio: 0.0,
             ir_brightness: 0.0,
+            raw_rgb_face_brightness: None,
+            raw_ir_face_brightness: None,
             ir_ambient_share: None,
             rgb_frame_mean: 120.0,
             head_yaw_signed: None,
@@ -21037,6 +21103,8 @@ mod engine_tests {
             },
             ir_center_edge_ratio: 1.2,
             ir_brightness: 150.0,
+            raw_rgb_face_brightness: Some(90.0),
+            raw_ir_face_brightness: Some(150.0),
             ir_ambient_share: None,
             rgb_frame_mean: 60.0,
             head_yaw_signed: None,
@@ -21091,6 +21159,7 @@ mod engine_tests {
         };
         let situation = |signals: Signals, kind: OutcomeKind| {
             let ir_brightness = signals.ir_face_brightness;
+            let rgb_brightness = signals.rgb_face_brightness;
             let assessment = Assessment {
                 verdict: Verdict::Spoof,
                 deny_cause: irlume_liveness::DenyCause::Other,
@@ -21100,6 +21169,8 @@ mod engine_tests {
                 signals,
                 ir_center_edge_ratio: 0.0,
                 ir_brightness,
+                raw_rgb_face_brightness: Some(rgb_brightness),
+                raw_ir_face_brightness: Some(ir_brightness),
                 ir_ambient_share: None,
                 rgb_frame_mean: 0.0,
                 head_yaw_signed: None,

@@ -1499,6 +1499,94 @@ impl QualificationStore {
         read()
     }
 
+    /// Bounded read-only check for whether the store already holds an
+    /// authoritative [`AttemptOutcome::ConcurrentQualified`] record for this
+    /// exact RGB endpoint and accepted fourcc.
+    ///
+    /// Used before automatically preferring uncompressed `NV12` on USB 2.0 so
+    /// a camera already qualified under `YUYV` never suffers a `ContextChanged`
+    /// demotion (ADR-0007). Missing, unreadable (`EACCES`), or malformed store
+    /// state returns `false` cleanly.
+    #[must_use]
+    pub(crate) fn has_concurrent_qualification_for_rgb_fourcc(
+        &self,
+        context: &crate::uvc_descriptor::FdCameraContext,
+        fourcc: [u8; 4],
+    ) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        const MAX_SCAN_ENTRIES: usize = 256;
+        const MAX_SCAN_RECORDS: usize = 64;
+
+        let Ok(wanted_fourcc) = std::str::from_utf8(&fourcc) else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return false;
+        };
+        let fingerprint = context.identity.descriptor_fingerprint();
+        let mut scanned_records = 0usize;
+        for entry in entries.take(MAX_SCAN_ENTRIES).flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if scanned_records >= MAX_SCAN_RECORDS {
+                break;
+            }
+            scanned_records += 1;
+
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let Ok(file) = options.open(&path) else {
+                continue;
+            };
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let mut body = Vec::new();
+            if file
+                .take((MAX_RECORD_BYTES + 1) as u64)
+                .read_to_end(&mut body)
+                .is_err()
+                || body.len() > MAX_RECORD_BYTES
+            {
+                continue;
+            }
+            let Ok(record) = CaptureQualificationRecord::from_json(&body) else {
+                continue;
+            };
+            let Some(authoritative) = record.authoritative() else {
+                continue;
+            };
+            if *authoritative.outcome() != AttemptOutcome::ConcurrentQualified {
+                continue;
+            }
+            let qctx = authoritative.context();
+            let rgb = qctx.rgb_endpoint();
+            let conn = &rgb.connection;
+            if rgb.role == QualifiedStreamRole::Rgb
+                && rgb.vid == context.identity.vid
+                && rgb.pid == context.identity.pid
+                && rgb.serial == context.identity.serial
+                && rgb.interface_number == context.identity.interface_number
+                && rgb.usb_devpath == context.identity.usb_devpath
+                && rgb.descriptor_sha256 == fingerprint
+                && conn.controller_path == context.connection.controller_devpath
+                && conn.speed_millimbps == context.connection.speed_millimbps
+                && conn.driver == context.connection.driver
+                && conn.backend == "uvc-v4l2"
+                && qctx.rgb_stream().accepted().fourcc == wanted_fourcc
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The production machine-state store.
     #[must_use]
     pub fn system() -> Self {
@@ -2888,5 +2976,138 @@ mod tests {
                 "preserved authority must not gain a fabricated zero: {persisted}"
             );
         }
+    }
+
+    #[test]
+    fn has_concurrent_qualification_for_rgb_fourcc_matches_exact_authoritative_yuyv_record_only() {
+        let dir = TempStore::new("preserve-yuyv");
+        let store = dir.store();
+
+        let raw_desc = include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec();
+        let make_fd_ctx =
+            |vid: u16, pid: u16, speed_millimbps: u64| crate::uvc_descriptor::FdCameraContext {
+                identity: crate::uvc_descriptor::CameraIdentity {
+                    vid,
+                    pid,
+                    active_configuration: 1,
+                    interface_number: 0,
+                    descriptors: raw_desc.clone(),
+                    serial: None,
+                    usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                },
+                connection: crate::uvc_descriptor::UsbConnectionFacts {
+                    controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                    speed_millimbps,
+                    driver: "uvcvideo".into(),
+                },
+            };
+        let fd_ctx = make_fd_ctx(0x3443, 0xc803, 480_000);
+
+        // Missing store directory returns false safely.
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+
+        let make_ctx_for = |rgb_fourcc: &str, speed: u64| {
+            let rgb_ep = CameraEndpoint::new(
+                fd_ctx.identity.descriptor_fingerprint(),
+                0x3443,
+                0xc803,
+                None,
+                0,
+                "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                QualifiedStreamRole::Rgb,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".into(),
+                    speed,
+                    "uvcvideo".into(),
+                    "uvc-v4l2".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ir_ep = CameraEndpoint::new(
+                fd_ctx.identity.descriptor_fingerprint(),
+                0x3443,
+                0xc803,
+                None,
+                2,
+                "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                QualifiedStreamRole::Ir,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".into(),
+                    speed,
+                    "uvcvideo".into(),
+                    "uvc-v4l2".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            QualificationContext::new(
+                rgb_ep,
+                ir_ep,
+                stream(QualifiedStreamRole::Rgb, rgb_fourcc, 480),
+                stream(QualifiedStreamRole::Ir, "GREY", 360),
+            )
+            .unwrap()
+        };
+
+        // 1. SequentialRequired does NOT count as concurrent YUYV authority.
+        let mut seq_concurrent = arm(6);
+        seq_concurrent.rgb_mean = 1.0;
+        let seq_attempt = QualificationAttempt::new(
+            1_786_944_000,
+            make_ctx_for("YUYV", 480_000),
+            arm(6),
+            seq_concurrent,
+            false,
+            AttemptOutcome::SequentialRequired(SequentialReason::SignalLoss),
+            None,
+        )
+        .unwrap();
+        store.save_attempt(seq_attempt, None).unwrap();
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+
+        // 2. Authoritative ConcurrentQualified YUYV record returns true for matching fd_ctx.
+        let conc_yuyv = QualificationAttempt::new(
+            1_786_944_001,
+            make_ctx_for("YUYV", 480_000),
+            arm(6),
+            arm(6),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .unwrap();
+        store.save_attempt(conc_yuyv, Some(1)).unwrap();
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        // Querying NV12 against a YUYV record returns false.
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"NV12"));
+        // Different vid/pid/speed returns false.
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(
+            &make_fd_ctx(0x3443, 0x930d, 480_000),
+            *b"YUYV"
+        ));
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(
+            &make_fd_ctx(0x3443, 0xc803, 5_000_000),
+            *b"YUYV"
+        ));
+
+        // 3. Replacing with ConcurrentQualified NV12 returns false for YUYV and true for NV12.
+        let conc_nv12 = QualificationAttempt::new(
+            1_786_944_002,
+            make_ctx_for("NV12", 480_000),
+            arm(6),
+            arm(6),
+            false,
+            AttemptOutcome::ConcurrentQualified,
+            None,
+        )
+        .unwrap();
+        store.save_attempt(conc_nv12, Some(2)).unwrap();
+        assert!(!store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+        assert!(store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"NV12"));
+
+        // 4. Nonexistent directory returns false cleanly.
+        let missing = QualificationStore::at(dir.path.join("does-not-exist"));
+        assert!(!missing.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
     }
 }

@@ -2094,6 +2094,101 @@ fn selected_stream_minimum_checks_emit_both_ids_when_selection_finds_no_pair() {
 }
 
 #[test]
+fn usb_streaming_diagnostics_line_and_check_format_usb2_and_usb3() {
+    let nexigo = irlume_camera::UsbStreamingDiagnostics {
+        uvc_version: 0x0100,
+        clock_frequency_hz: 15_000_000,
+        is_isochronous: true,
+        color_format: Some(irlume_camera::uvc_descriptor::VsColorFormat {
+            color_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 4,
+        }),
+        max_hs_bytes_per_uframe: Some(3072),
+        bulk_max_packet_size: None,
+        max_ss_bytes_per_interval: None,
+        speed_millimbps: 480_000,
+        yuyv_alt_bytes: Some(2400),
+        nv12_alt_bytes: None,
+        sibling_ir_alt_bytes: Some(1280),
+    };
+    let line = crate::doctor::format_usb_streaming_diagnostics_line(&nexigo);
+    assert!(line.contains("clock=15MHz"), "{line}");
+    assert!(line.contains("isoc"), "{line}");
+    assert!(line.contains("color=(1,1,4)"), "{line}");
+    assert!(
+        line.contains("yuyv=2400B/uf + ir=1280B/uf = 3680/3072 B/uf (exceeds USB 2.0 80% budget)"),
+        "{line}"
+    );
+    assert!(!line.contains('\u{2014}'), "no em dash: {line}");
+
+    let brio = irlume_camera::UsbStreamingDiagnostics {
+        uvc_version: 0x0100,
+        clock_frequency_hz: 30_000_000,
+        is_isochronous: true,
+        color_format: Some(irlume_camera::uvc_descriptor::VsColorFormat {
+            color_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 4,
+        }),
+        max_hs_bytes_per_uframe: Some(1024),
+        bulk_max_packet_size: None,
+        max_ss_bytes_per_interval: Some(30_720),
+        speed_millimbps: 5_000_000,
+        yuyv_alt_bytes: None,
+        nv12_alt_bytes: None,
+        sibling_ir_alt_bytes: None,
+    };
+    let brio_line = crate::doctor::format_usb_streaming_diagnostics_line(&brio);
+    assert!(brio_line.contains("clock=30MHz"), "{brio_line}");
+    assert!(brio_line.contains("isoc"), "{brio_line}");
+    assert!(brio_line.contains("max_ss=30720B/int"), "{brio_line}");
+
+    // USB 3.0 camera running on a USB 2.0 port reports USB 2.0 periodic budget, not SuperSpeed.
+    let usb3_on_usb2 = irlume_camera::UsbStreamingDiagnostics {
+        speed_millimbps: 480_000,
+        yuyv_alt_bytes: Some(2400),
+        nv12_alt_bytes: Some(1984),
+        sibling_ir_alt_bytes: Some(1024),
+        ..brio.clone()
+    };
+    let degraded_line = crate::doctor::format_usb_streaming_diagnostics_line(&usb3_on_usb2);
+    assert!(!degraded_line.contains("max_ss="), "{degraded_line}");
+    assert!(
+        degraded_line.contains("yuyv=2400B/uf + ir=1024B/uf = 3424/3072 B/uf"),
+        "{degraded_line}"
+    );
+    assert!(degraded_line.contains("nv12=1984B/uf"), "{degraded_line}");
+
+    // Bulk endpoint reports max_pkt=...B and never max_hs=...B/uf.
+    let bulk = irlume_camera::UsbStreamingDiagnostics {
+        uvc_version: 0x0150,
+        clock_frequency_hz: 15_000_000,
+        is_isochronous: false,
+        color_format: None,
+        max_hs_bytes_per_uframe: None,
+        bulk_max_packet_size: Some(512),
+        max_ss_bytes_per_interval: None,
+        speed_millimbps: 480_000,
+        yuyv_alt_bytes: None,
+        nv12_alt_bytes: None,
+        sibling_ir_alt_bytes: None,
+    };
+    let bulk_line = crate::doctor::format_usb_streaming_diagnostics_line(&bulk);
+    assert!(bulk_line.contains("bulk"), "{bulk_line}");
+    assert!(bulk_line.contains("max_pkt=512B"), "{bulk_line}");
+    assert!(!bulk_line.contains("max_hs="), "{bulk_line}");
+
+    // Always emits the check row when no pair is selected (machine-API contract).
+    let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Collect);
+    crate::doctor::selected_rgb_usb_streaming_check(&mut report, None);
+    let checks = report.into_checks();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].id, "rgb-usb-streaming");
+    assert_eq!(checks[0].state, crate::doctor_report::State::Info);
+}
+
+#[test]
 fn negotiated_stream_line_labels_human_output_without_changing_json_detail() {
     let shown = "640x480@30.00fps YUYV";
     let floor = "640x480@7.5fps";

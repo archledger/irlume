@@ -174,15 +174,21 @@ pub const NO_RECORDS_YUYV_IR: &[(u16, u16)] = &[(0x5986, 0x1141)];
 const DESC_DEVICE: u8 = 0x01;
 const DESC_CONFIGURATION: u8 = 0x02;
 const DESC_INTERFACE: u8 = 0x04;
+const DESC_ENDPOINT: u8 = 0x05;
 const DESC_CS_INTERFACE: u8 = 0x24;
+const DESC_SS_ENDPOINT_COMPANION: u8 = 0x30;
+const DESC_SSP_ISOCH_ENDPOINT_COMPANION: u8 = 0x31;
 const SUBTYPE_VC_HEADER: u8 = 0x01;
 const SUBTYPE_PROCESSING_UNIT: u8 = 0x05;
 const SUBTYPE_EXTENSION_UNIT: u8 = 0x06;
 const SUBTYPE_VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
+const SUBTYPE_VS_FRAME_UNCOMPRESSED: u8 = 0x05;
 const SUBTYPE_VS_FORMAT_MJPEG: u8 = 0x06;
 const SUBTYPE_VS_FORMAT_MPEG2TS: u8 = 0x0A;
 const SUBTYPE_VS_FORMAT_DV: u8 = 0x0C;
+const SUBTYPE_VS_COLORFORMAT: u8 = 0x0D;
 const SUBTYPE_VS_FORMAT_FRAME_BASED: u8 = 0x10;
+const SUBTYPE_VS_FRAME_FRAME_BASED: u8 = 0x11;
 const SUBTYPE_VS_FORMAT_STREAM_BASED: u8 = 0x12;
 // UVC 1.5 Table A-6: 0x14 is VS_FRAME_H264 and 0x17 is VS_FRAME_VP8.
 const SUBTYPE_VS_FORMAT_H264: u8 = 0x13;
@@ -192,6 +198,18 @@ const SUBTYPE_VS_FORMAT_VP8_SIMULCAST: u8 = 0x18;
 const CLASS_VIDEO: u8 = 0x0E;
 const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
 const SUBCLASS_VIDEOSTREAMING: u8 = 0x02;
+
+/// USB 2.0 High-Speed periodic isochronous bandwidth budget (`80%` of one
+/// `125 us` microframe, matching Linux `uvcvideo` / USB 2.0 §5.6.4).
+pub const USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME: u32 = 3_072;
+
+/// Standard UVC payload header bytes added per microframe in Linux
+/// `uvc_fixup_video_ctrl` bandwidth calculation.
+pub const UVC_PAYLOAD_HEADER_BYTES: u32 = 12;
+
+const UVC_STANDARD_GUID_TAIL: [u8; 12] = [
+    0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
 
 /// Processing Unit `bmControls` bits that only a colour sensor has a use for
 /// (UVC 1.5 section 3.7.2.5): hue (D2), saturation (D3), white balance
@@ -2239,9 +2257,630 @@ fn bad(msg: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
+/// One UVC 1.5 §3.9.2.6 `VS_COLORFORMAT` (`0x24`, subtype `0x0d`) descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsColorFormat {
+    /// `bColorPrimaries` (1 = BT.709 / sRGB, 4 = BT.470-2 M, 5 = BT.470-2 B/G, 6 = SMPTE 170M).
+    pub color_primaries: u8,
+    /// `bTransferCharacteristics` (1 = BT.709, 6 = SMPTE 170M, 7 = SMPTE 240M).
+    pub transfer_characteristics: u8,
+    /// `bMatrixCoefficients` (1 = BT.709, 4 = FCC, 6 = SMPTE 170M / BT.601).
+    pub matrix_coefficients: u8,
+}
+
+/// One uncompressed or frame-based mode advertised on a VideoStreaming alt-0 interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsUncompressedFrame {
+    /// Mapped V4L2-style fourcc (`YUYV` for `YUY2`, `NV12`, `GREY` for `KSMEDIA_L8_IR`,
+    /// `Y16 ` for `KSMEDIA_L16_IR`). Unknown GUIDs are skipped safely.
+    pub fourcc: [u8; 4],
+    /// True when the owning format descriptor carried a Microsoft `KSMEDIA_*_IR` GUID.
+    pub is_ms_ir_guid: bool,
+    /// Bits per pixel from `VS_FORMAT_UNCOMPRESSED.bBitsPerPixel` or `VS_FORMAT_FRAME_BASED`.
+    pub bpp: u8,
+    pub width: u16,
+    pub height: u16,
+    /// `dwDefaultFrameInterval` in 100 ns units (e.g., `333_333` = 30 fps, `666_666` = 15 fps).
+    pub default_frame_interval_100ns: u32,
+}
+
+/// One isochronous VideoStreaming alternate setting (`alt >= 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsIsochAltSetting {
+    pub alt_setting: u8,
+    pub endpoint_address: u8,
+    /// Raw USB `wMaxPacketSize` field.
+    pub raw_max_packet_size: u16,
+    /// Effective USB 2.0 High-Speed bytes per 125 us microframe:
+    /// `(raw & 0x07ff) * (((raw >> 11) & 0x03) + 1)`.
+    pub hs_bytes_per_uframe: u16,
+    /// USB 3.0+ bytes per service interval from `DESC_SS_ENDPOINT_COMPANION` (`0x30`)
+    /// `wBytesPerInterval` (or `DESC_SSP_ISOCH_ENDPOINT_COMPANION` `0x31` `dwBytesPerInterval`
+    /// when `0x30` `bmAttributes & 0x80 != 0`), if present.
+    pub ss_bytes_per_interval: Option<u32>,
+}
+
+/// Transfer mode declared by a VideoStreaming interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VsTransferMode {
+    /// Zero-bandwidth alt 0 plus one or more isochronous IN alt settings (`alt >= 1`).
+    Isochronous {
+        alt_settings: Vec<VsIsochAltSetting>,
+    },
+    /// Bulk IN endpoint declared on alt 0 (`bmAttributes & 0x03 == 0x02`).
+    Bulk {
+        endpoint_address: u8,
+        max_packet_size: u16,
+        ss_max_burst: Option<u8>,
+    },
+}
+
+/// Read-only capabilities of one VideoStreaming interface owned by a VideoControl function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VsInterfaceCapabilities {
+    pub vs_interface: u8,
+    pub transfer_mode: VsTransferMode,
+    /// Distinct `VS_COLORFORMAT` descriptors observed on alt 0, in declaration order.
+    pub color_formats: Vec<VsColorFormat>,
+    /// Uncompressed / frame-based modes observed on alt 0 (`YUYV`, `NV12`, `GREY`, `Y16 `).
+    pub uncompressed_frames: Vec<VsUncompressedFrame>,
+}
+
+/// Read-only streaming and clock capabilities of one VideoControl function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcStreamingCapabilities {
+    pub vc_interface: u8,
+    pub uvc_version: u16,
+    /// `VC_HEADER.dwClockFrequency` (Hz, bytes `7..11`, little-endian).
+    pub clock_frequency_hz: u32,
+    /// Owned VideoStreaming interfaces listed by `VC_HEADER.baInterfaceNr[]`.
+    pub streams: Vec<VsInterfaceCapabilities>,
+}
+
+fn map_vs_uncompressed_guid(guid: &[u8]) -> Option<([u8; 4], bool)> {
+    if guid.len() != 16 {
+        return None;
+    }
+    if guid == KSMEDIA_L8_IR {
+        return Some((*b"GREY", true));
+    }
+    if guid == KSMEDIA_L16_IR {
+        return Some((*b"Y16 ", true));
+    }
+    if guid[4..16] != UVC_STANDARD_GUID_TAIL {
+        return None;
+    }
+    match &guid[0..4] {
+        b"YUY2" => Some((*b"YUYV", false)),
+        b"NV12" => Some((*b"NV12", false)),
+        b"GREY" | b"Y800" | b"Y8  " => Some((*b"GREY", false)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct RawVsState {
+    color_formats: Vec<VsColorFormat>,
+    seen_color_formats: std::collections::BTreeSet<(u8, u8, u8)>,
+    uncompressed_frames: Vec<VsUncompressedFrame>,
+    alt_settings: Vec<VsIsochAltSetting>,
+    bulk: Option<(u8, u16, Option<u8>)>,
+}
+
+struct RawVcHeader {
+    uvc_version: u16,
+    clock_frequency_hz: u32,
+    streaming_interfaces: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum ActiveVsFormat {
+    Uncompressed {
+        fourcc: [u8; 4],
+        is_ms_ir: bool,
+        bpp: u8,
+    },
+    FrameBased {
+        fourcc: [u8; 4],
+        is_ms_ir: bool,
+        bpp: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum LastEndpoint {
+    None,
+    Other,
+    OtherSs {
+        expect_ssp: bool,
+    },
+    VsIsoch {
+        vs_iface: u8,
+        alt_idx: usize,
+    },
+    VsIsochSs {
+        vs_iface: u8,
+        alt_idx: usize,
+        expect_ssp: bool,
+    },
+    VsBulk {
+        vs_iface: u8,
+    },
+}
+
+/// Passively parse read-only VideoStreaming bandwidth, transfer-mode, frame,
+/// clock, and colorimetry capabilities for every VideoControl function in one
+/// active USB configuration descriptor slice.
+///
+/// Strictly read-only and separate from [`extension_units_for_interface`]
+/// (`#159`); never authorizes USB control writes. Malformed, truncated, or
+/// ambiguous descriptors fail closed returning `None`.
+#[doc(hidden)]
+#[must_use]
+pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapabilities>> {
+    let mut configurations = 0usize;
+    let mut declared_interfaces = 0usize;
+    let mut interface_alternates = std::collections::BTreeSet::new();
+    let mut endpoint_count: Option<usize> = None;
+    let mut endpoint_addresses = std::collections::BTreeSet::new();
+
+    let mut current_vc: Option<u8> = None;
+    let mut current_vs: Option<(u8, u8)> = None;
+    let mut active_format: Option<ActiveVsFormat> = None;
+    let mut last_ep = LastEndpoint::None;
+
+    let mut vc_interfaces: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+    let mut vc_headers: std::collections::BTreeMap<u8, RawVcHeader> =
+        std::collections::BTreeMap::new();
+    let mut vs_states: std::collections::BTreeMap<u8, RawVsState> =
+        std::collections::BTreeMap::new();
+
+    let expects_ssp_companion = |ep: LastEndpoint| {
+        matches!(
+            ep,
+            LastEndpoint::VsIsochSs {
+                expect_ssp: true,
+                ..
+            } | LastEndpoint::OtherSs { expect_ssp: true }
+        )
+    };
+
+    let mut i = 0usize;
+    while i < desc.len() {
+        let header = desc.get(i..i.checked_add(2)?)?;
+        let len = usize::from(header[0]);
+        let end = i.checked_add(len)?;
+        if len < 2 || end > desc.len() {
+            return None;
+        }
+        let d = &desc[i..end];
+
+        if d[1] != DESC_SSP_ISOCH_ENDPOINT_COMPANION && expects_ssp_companion(last_ep) {
+            return None;
+        }
+
+        match d[1] {
+            DESC_CONFIGURATION => {
+                configurations += 1;
+                if configurations != 1 || len < 9 || d[5] == 0 {
+                    return None;
+                }
+                declared_interfaces = usize::from(d[4]);
+                current_vc = None;
+                current_vs = None;
+                active_format = None;
+                last_ep = LastEndpoint::None;
+            }
+            DESC_INTERFACE => {
+                if len < 9 || configurations != 1 {
+                    return None;
+                }
+                if endpoint_count.is_some_and(|count| count != endpoint_addresses.len()) {
+                    return None;
+                }
+                let iface = d[2];
+                let alt = d[3];
+                if !interface_alternates.insert((iface, alt)) {
+                    return None;
+                }
+                endpoint_count = Some(usize::from(d[4]));
+                endpoint_addresses.clear();
+                active_format = None;
+                last_ep = LastEndpoint::None;
+
+                if d[5] == CLASS_VIDEO && d[6] == SUBCLASS_VIDEOCONTROL && alt == 0 {
+                    current_vc = Some(iface);
+                    current_vs = None;
+                    vc_interfaces.insert(iface);
+                } else if d[5] == CLASS_VIDEO && d[6] == SUBCLASS_VIDEOSTREAMING {
+                    current_vc = None;
+                    current_vs = Some((iface, alt));
+                    vs_states.entry(iface).or_default();
+                } else {
+                    current_vc = None;
+                    current_vs = None;
+                }
+            }
+            DESC_CS_INTERFACE => {
+                last_ep = LastEndpoint::None;
+                if let Some(vc_iface) = current_vc {
+                    if len < 3 {
+                        return None;
+                    }
+                    if d[2] == SUBTYPE_VC_HEADER {
+                        if len < 12 || vc_headers.contains_key(&vc_iface) {
+                            return None;
+                        }
+                        let version = u16::from_le_bytes([*d.get(3)?, *d.get(4)?]);
+                        if !matches!(version, 0x0100 | 0x0110 | 0x0150) {
+                            return None;
+                        }
+                        let clock_frequency_hz =
+                            u32::from_le_bytes([*d.get(7)?, *d.get(8)?, *d.get(9)?, *d.get(10)?]);
+                        let count = usize::from(*d.get(11)?);
+                        let streams = d.get(12..12 + count)?;
+                        let mut seen = [false; 256];
+                        for &vs in streams {
+                            if seen[usize::from(vs)] {
+                                return None;
+                            }
+                            seen[usize::from(vs)] = true;
+                        }
+                        vc_headers.insert(
+                            vc_iface,
+                            RawVcHeader {
+                                uvc_version: version,
+                                clock_frequency_hz,
+                                streaming_interfaces: streams.to_vec(),
+                            },
+                        );
+                    }
+                } else if let Some((vs_iface, 0)) = current_vs {
+                    if len < 3 {
+                        return None;
+                    }
+                    let state = vs_states.entry(vs_iface).or_default();
+                    match d[2] {
+                        SUBTYPE_VS_COLORFORMAT => {
+                            if len < 6 {
+                                return None;
+                            }
+                            active_format = None;
+                            if state.seen_color_formats.insert((d[3], d[4], d[5])) {
+                                state.color_formats.push(VsColorFormat {
+                                    color_primaries: d[3],
+                                    transfer_characteristics: d[4],
+                                    matrix_coefficients: d[5],
+                                });
+                            }
+                        }
+                        SUBTYPE_VS_FORMAT_UNCOMPRESSED => {
+                            if len < 27 {
+                                return None;
+                            }
+                            active_format =
+                                map_vs_uncompressed_guid(&d[5..21]).map(|(fourcc, is_ms_ir)| {
+                                    ActiveVsFormat::Uncompressed {
+                                        fourcc,
+                                        is_ms_ir,
+                                        bpp: d[21],
+                                    }
+                                });
+                        }
+                        SUBTYPE_VS_FRAME_UNCOMPRESSED => {
+                            if len < 26 {
+                                return None;
+                            }
+                            if let Some(ActiveVsFormat::Uncompressed {
+                                fourcc,
+                                is_ms_ir,
+                                bpp,
+                            }) = active_format
+                            {
+                                state.uncompressed_frames.push(VsUncompressedFrame {
+                                    fourcc,
+                                    is_ms_ir_guid: is_ms_ir,
+                                    bpp,
+                                    width: u16::from_le_bytes([d[5], d[6]]),
+                                    height: u16::from_le_bytes([d[7], d[8]]),
+                                    default_frame_interval_100ns: u32::from_le_bytes([
+                                        d[21], d[22], d[23], d[24],
+                                    ]),
+                                });
+                            }
+                        }
+                        SUBTYPE_VS_FORMAT_FRAME_BASED => {
+                            if len < 28 {
+                                return None;
+                            }
+                            active_format =
+                                map_vs_uncompressed_guid(&d[5..21]).map(|(fourcc, is_ms_ir)| {
+                                    ActiveVsFormat::FrameBased {
+                                        fourcc,
+                                        is_ms_ir,
+                                        bpp: d[21],
+                                    }
+                                });
+                        }
+                        SUBTYPE_VS_FRAME_FRAME_BASED => {
+                            if len < 26 {
+                                return None;
+                            }
+                            if let Some(ActiveVsFormat::FrameBased {
+                                fourcc,
+                                is_ms_ir,
+                                bpp,
+                            }) = active_format
+                            {
+                                state.uncompressed_frames.push(VsUncompressedFrame {
+                                    fourcc,
+                                    is_ms_ir_guid: is_ms_ir,
+                                    bpp,
+                                    width: u16::from_le_bytes([d[5], d[6]]),
+                                    height: u16::from_le_bytes([d[7], d[8]]),
+                                    default_frame_interval_100ns: u32::from_le_bytes([
+                                        d[17], d[18], d[19], d[20],
+                                    ]),
+                                });
+                            }
+                        }
+                        SUBTYPE_VS_FORMAT_MJPEG
+                        | SUBTYPE_VS_FORMAT_MPEG2TS
+                        | SUBTYPE_VS_FORMAT_DV
+                        | SUBTYPE_VS_FORMAT_STREAM_BASED
+                        | SUBTYPE_VS_FORMAT_H264
+                        | SUBTYPE_VS_FORMAT_H264_SIMULCAST
+                        | SUBTYPE_VS_FORMAT_VP8
+                        | SUBTYPE_VS_FORMAT_VP8_SIMULCAST => {
+                            active_format = None;
+                        }
+                        _ => {
+                            active_format = None;
+                        }
+                    }
+                }
+            }
+            DESC_ENDPOINT => {
+                active_format = None;
+                if len < 7
+                    || endpoint_count.is_none()
+                    || d[2] & 0x0f == 0
+                    || d[2] & 0x70 != 0
+                    || !endpoint_addresses.insert(d[2])
+                {
+                    return None;
+                }
+                let is_in = (d[2] & 0x80) != 0;
+                let xfer = d[3] & 0x03;
+                match current_vs {
+                    Some((vs_iface, alt)) if alt >= 1 && is_in && xfer == 0x01 => {
+                        let raw = u16::from_le_bytes([d[4], d[5]]);
+                        let base = raw & 0x07ff;
+                        let extra_tx = (raw >> 11) & 0x03;
+                        let reserved = raw >> 13;
+                        if extra_tx == 3 || base > 1024 || reserved != 0 {
+                            return None;
+                        }
+                        let hs_bytes_per_uframe = base.checked_mul(extra_tx + 1)?;
+                        let state = vs_states.entry(vs_iface).or_default();
+                        if state.alt_settings.iter().any(|a| a.alt_setting == alt) {
+                            return None;
+                        }
+                        let alt_idx = state.alt_settings.len();
+                        state.alt_settings.push(VsIsochAltSetting {
+                            alt_setting: alt,
+                            endpoint_address: d[2],
+                            raw_max_packet_size: raw,
+                            hs_bytes_per_uframe,
+                            ss_bytes_per_interval: None,
+                        });
+                        last_ep = LastEndpoint::VsIsoch { vs_iface, alt_idx };
+                    }
+                    Some((vs_iface, 0)) if is_in && xfer == 0x02 => {
+                        let max_packet_size = u16::from_le_bytes([d[4], d[5]]);
+                        if max_packet_size == 0 {
+                            return None;
+                        }
+                        let state = vs_states.entry(vs_iface).or_default();
+                        if state.bulk.is_some() {
+                            return None;
+                        }
+                        state.bulk = Some((d[2], max_packet_size, None));
+                        last_ep = LastEndpoint::VsBulk { vs_iface };
+                    }
+                    _ => {
+                        last_ep = LastEndpoint::Other;
+                    }
+                }
+            }
+            DESC_SS_ENDPOINT_COMPANION => {
+                if len < 6 {
+                    return None;
+                }
+                match last_ep {
+                    LastEndpoint::VsIsoch { vs_iface, alt_idx } => {
+                        let state = vs_states.get_mut(&vs_iface)?;
+                        let alt = state.alt_settings.get_mut(alt_idx)?;
+                        alt.ss_bytes_per_interval =
+                            Some(u32::from(u16::from_le_bytes([d[4], d[5]])));
+                        let expect_ssp = (d[3] & 0x80) != 0;
+                        last_ep = LastEndpoint::VsIsochSs {
+                            vs_iface,
+                            alt_idx,
+                            expect_ssp,
+                        };
+                    }
+                    LastEndpoint::VsBulk { vs_iface } => {
+                        if d[2] > 15 {
+                            return None;
+                        }
+                        let state = vs_states.get_mut(&vs_iface)?;
+                        let (_, _, max_burst) = state.bulk.as_mut()?;
+                        *max_burst = Some(d[2]);
+                        last_ep = LastEndpoint::None;
+                    }
+                    LastEndpoint::Other => {
+                        last_ep = LastEndpoint::OtherSs {
+                            expect_ssp: (d[3] & 0x80) != 0,
+                        };
+                    }
+                    LastEndpoint::None
+                    | LastEndpoint::VsIsochSs { .. }
+                    | LastEndpoint::OtherSs { .. } => {
+                        return None;
+                    }
+                }
+            }
+            DESC_SSP_ISOCH_ENDPOINT_COMPANION => {
+                if len < 8 {
+                    return None;
+                }
+                match last_ep {
+                    LastEndpoint::VsIsochSs {
+                        vs_iface,
+                        alt_idx,
+                        expect_ssp: true,
+                    } => {
+                        let state = vs_states.get_mut(&vs_iface)?;
+                        let alt = state.alt_settings.get_mut(alt_idx)?;
+                        alt.ss_bytes_per_interval =
+                            Some(u32::from_le_bytes([d[4], d[5], d[6], d[7]]));
+                        last_ep = LastEndpoint::None;
+                    }
+                    LastEndpoint::OtherSs { expect_ssp: true } => {
+                        last_ep = LastEndpoint::None;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                active_format = None;
+                last_ep = LastEndpoint::None;
+            }
+        }
+        i = end;
+    }
+
+    if configurations != 1 || expects_ssp_companion(last_ep) {
+        return None;
+    }
+    if endpoint_count.is_some_and(|count| count != endpoint_addresses.len()) {
+        return None;
+    }
+    let interface_count = interface_alternates
+        .iter()
+        .map(|(number, _)| number)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if interface_count != declared_interfaces || vc_interfaces.len() != vc_headers.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(vc_headers.len());
+    for (vc_iface, hdr) in vc_headers {
+        let func = video_control_function(desc, vc_iface)?;
+        if func.streaming_interfaces != hdr.streaming_interfaces {
+            return None;
+        }
+        let mut streams = Vec::with_capacity(hdr.streaming_interfaces.len());
+        for vs_iface in hdr.streaming_interfaces {
+            let mut state = vs_states.remove(&vs_iface)?;
+            let transfer_mode = match (state.bulk, state.alt_settings.is_empty()) {
+                (Some((endpoint_address, max_packet_size, ss_max_burst)), true) => {
+                    VsTransferMode::Bulk {
+                        endpoint_address,
+                        max_packet_size,
+                        ss_max_burst,
+                    }
+                }
+                (None, false) => {
+                    state.alt_settings.sort_by_key(|a| a.alt_setting);
+                    VsTransferMode::Isochronous {
+                        alt_settings: state.alt_settings,
+                    }
+                }
+                _ => return None,
+            };
+            streams.push(VsInterfaceCapabilities {
+                vs_interface: vs_iface,
+                transfer_mode,
+                color_formats: state.color_formats,
+                uncompressed_frames: state.uncompressed_frames,
+            });
+        }
+        out.push(VcStreamingCapabilities {
+            vc_interface: vc_iface,
+            uvc_version: hdr.uvc_version,
+            clock_frequency_hz: hdr.clock_frequency_hz,
+            streams,
+        });
+    }
+    Some(out)
+}
+
+/// Passively parse read-only VideoStreaming capabilities for one VideoControl
+/// interface in an active USB configuration descriptor slice.
+#[doc(hidden)]
+#[must_use]
+pub fn video_streaming_capabilities(
+    desc: &[u8],
+    vc_interface: u8,
+) -> Option<VcStreamingCapabilities> {
+    all_vc_streaming_capabilities(desc)?
+        .into_iter()
+        .find(|vc| vc.vc_interface == vc_interface)
+}
+
+/// Required USB 2.0 High-Speed bytes per 125 us microframe for one uncompressed
+/// frame mode, using exact microframe rate arithmetic (`8,000 uframes/s`,
+/// `10,000,000 / 8,000 = 1,250` 100 ns ticks per microframe) plus the 12-byte
+/// UVC payload header and `irlume`'s 30 fps (`333,333` 100 ns) cap.
+#[doc(hidden)]
+#[must_use]
+pub fn hs_uncompressed_bytes_per_uframe(frame: &VsUncompressedFrame) -> Option<u32> {
+    let min_bpp = match &frame.fourcc {
+        b"YUYV" | b"Y16 " => 16,
+        b"NV12" => 12,
+        b"GREY" => 8,
+        _ => 1,
+    };
+    if frame.width == 0
+        || frame.height == 0
+        || frame.bpp < min_bpp
+        || frame.default_frame_interval_100ns == 0
+    {
+        return None;
+    }
+    let eff_interval = u128::from(frame.default_frame_interval_100ns).max(333_333);
+    let frame_bits = u128::from(frame.width)
+        .checked_mul(u128::from(frame.height))?
+        .checked_mul(u128::from(frame.bpp))?;
+    let frame_bytes = frame_bits.div_ceil(8);
+    let bytes = frame_bytes
+        .checked_mul(1_250)?
+        .div_ceil(eff_interval)
+        .checked_add(u128::from(UVC_PAYLOAD_HEADER_BYTES))?;
+    u32::try_from(bytes).ok()
+}
+
+/// Select the smallest isochronous alternate setting whose High-Speed payload
+/// capacity covers `required_bytes_per_uframe`.
+#[doc(hidden)]
+#[must_use]
+pub fn select_hs_isoch_alt(
+    alts: &[VsIsochAltSetting],
+    required_bytes_per_uframe: u32,
+) -> Option<VsIsochAltSetting> {
+    alts.iter()
+        .copied()
+        .filter(|alt| u32::from(alt.hs_bytes_per_uframe) >= required_bytes_per_uframe)
+        .min_by_key(|alt| (alt.hs_bytes_per_uframe, alt.alt_setting))
+}
+
 #[cfg(test)]
 mod tests {
     mod t480;
+    mod vs_capabilities;
 
     #[test]
     fn budget_hint_metadata_rejects_non_usb_paths_without_opening_them() {

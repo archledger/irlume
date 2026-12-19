@@ -31,6 +31,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Add passive UVC 1.50 VideoStreaming capability, clock, colorimetry, and
+  alternate-setting bandwidth parsing (`uvc_descriptor`) with automatic
+  uncompressed `NV12` RGB preference on unqualified USB 2.0 composite RGB+IR
+  cameras where `YUYV + IR` exceeds the 3,072 B/uframe periodic budget while
+  `NV12 + IR` fits, preserving stored `ConcurrentQualified` `YUYV` records
+  (ADR-0007), never auto-selecting `MJPG` (ADR-0045), surfacing passive
+  `rgb-usb-streaming` diagnostics in `irlume doctor`, and adding
+  `IRLUME_USB2_BANDWIDTH_NV12=0` rollback.
+
 - Accelerate YuNet letterbox preprocessing with a bit-exact per-frame
   axis-separated path (and direct `FrameView::Grey` IR detection) and overlap
   Vote-4 `glintr100` identity inference across Vote 5's `capture_pair_with`

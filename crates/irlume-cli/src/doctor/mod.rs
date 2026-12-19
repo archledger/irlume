@@ -529,6 +529,80 @@ pub(crate) fn selected_stream_minimum_checks(
     stream_minimum_checks(report, &rgb_node, &ir_node);
 }
 
+pub(crate) fn format_usb_streaming_diagnostics_detail(
+    diag: &irlume_camera::UsbStreamingDiagnostics,
+) -> String {
+    let mut parts = Vec::new();
+    if diag.clock_frequency_hz > 0 && diag.clock_frequency_hz % 1_000_000 == 0 {
+        parts.push(format!("clock={}MHz", diag.clock_frequency_hz / 1_000_000));
+    } else if diag.clock_frequency_hz > 0 {
+        parts.push(format!("clock={}Hz", diag.clock_frequency_hz));
+    }
+    parts.push(if diag.is_isochronous { "isoc" } else { "bulk" }.to_string());
+    if let Some(cf) = diag.color_format {
+        parts.push(format!(
+            "color=({},{},{})",
+            cf.color_primaries, cf.transfer_characteristics, cf.matrix_coefficients
+        ));
+    }
+    if diag.speed_millimbps >= 5_000_000 {
+        if let Some(ss) = diag.max_ss_bytes_per_interval {
+            parts.push(format!("max_ss={ss}B/int"));
+        } else if let Some(hs) = diag.max_hs_bytes_per_uframe {
+            parts.push(format!("max_hs={hs}B/uf"));
+        } else if let Some(pkt) = diag.bulk_max_packet_size {
+            parts.push(format!("max_pkt={pkt}B"));
+        }
+    } else if let (Some(yuyv), Some(ir)) = (diag.yuyv_alt_bytes, diag.sibling_ir_alt_bytes) {
+        let sum = yuyv.saturating_add(ir);
+        let budget = irlume_camera::uvc_descriptor::USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME;
+        let mut bw = format!("yuyv={yuyv}B/uf + ir={ir}B/uf = {sum}/{budget} B/uf");
+        if sum > budget {
+            bw.push_str(" (exceeds USB 2.0 80% budget)");
+        }
+        if let Some(nv12) = diag.nv12_alt_bytes {
+            bw.push_str(&format!(", nv12={nv12}B/uf"));
+        }
+        parts.push(bw);
+    } else if let Some(hs) = diag.max_hs_bytes_per_uframe {
+        parts.push(format!("max_hs={hs}B/uf"));
+    } else if let Some(pkt) = diag.bulk_max_packet_size {
+        parts.push(format!("max_pkt={pkt}B"));
+    }
+    parts.join(" ")
+}
+
+pub(crate) fn format_usb_streaming_diagnostics_line(
+    diag: &irlume_camera::UsbStreamingDiagnostics,
+) -> String {
+    format!(
+        "[doctor] RGB USB streaming: {}",
+        format_usb_streaming_diagnostics_detail(diag)
+    )
+}
+
+/// Passive sysfs USB VideoStreaming summary for the selected RGB node. Always
+/// emits `rgb-usb-streaming` (`State::Info`) without opening `/dev/video*`.
+pub(crate) fn selected_rgb_usb_streaming_check(
+    report: &mut crate::doctor_report::Report,
+    pair: Option<&(String, String)>,
+) {
+    use crate::doctor_report::State;
+    if let Some((rgb_node, _)) = pair {
+        if let Some(diag) = irlume_camera::usb_streaming_diagnostics(rgb_node) {
+            let detail = format_usb_streaming_diagnostics_detail(&diag);
+            dout!(report, "{}", format_usb_streaming_diagnostics_line(&diag));
+            report.check_detail("rgb-usb-streaming", State::Info, detail);
+            return;
+        }
+    }
+    report.check_detail(
+        "rgb-usb-streaming",
+        State::Info,
+        "no selected RGB USB streaming descriptor",
+    );
+}
+
 /// One pass over the machine. Prints the human report or stays silent and
 /// records, depending on `report`.
 /// `args` carries `--user`, which doctor reports on in eight per-user lines.
@@ -1202,7 +1276,9 @@ pub(crate) fn doctor_run(
         // deliberate camera probe: doctor's job is to inspect the hardware,
         // and negotiating a stream format needs the node open. Foreground and
         // occasional, not a refresh loop, so it is not the #187 shape.
-        selected_stream_minimum_checks(report, irlume_camera::select_pair());
+        let selected_pair = irlume_camera::select_pair();
+        selected_rgb_usb_streaming_check(report, selected_pair.as_ref());
+        selected_stream_minimum_checks(report, selected_pair);
     }
 
     report_model_runtime_checks(report);

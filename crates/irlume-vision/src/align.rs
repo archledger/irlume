@@ -905,25 +905,71 @@ pub struct MotionCompensatedSubtraction {
     pub rotation_deg: f32,
 }
 
-/// Align `ambient` onto `lit` via a 2D similarity fitted from their detected
-/// 5-point landmarks, then compute saturating subtraction
-/// `lit.saturating_sub(warped_ambient)`. Returns `None` if inputs are
-/// malformed, inter-frame motion exceeds physical bounds (scale outside
-/// `[0.90, 1.11]`, rotation > 10 deg, centroid shift > 12% of max dimension),
-/// landmark reprojection error exceeds bounds relative to face size, or the
-/// mean brightness over pixels with valid ambient support falls below
-/// `min_result_mean`.
+/// Three facial centroids `[left_eye, right_eye, mouth_center]` derived from
+/// 5-point landmarks (`lm[0]`, `lm[1]`, midpoint of `lm[3]` and `lm[4]`), used
+/// for bounded 4-DOF lookahead ambient-frame motion compensation.
+pub type FaceCentroids3 = [(f32, f32); 3];
+
+/// Derive `[left_eye, right_eye, mouth_center]` from finite 5-point landmarks.
+/// Returns `None` if any input coordinate is non-finite.
 #[must_use]
-pub fn motion_compensated_ambient_subtract(
+pub fn face_centroids_3(lm: &Landmarks5) -> Option<FaceCentroids3> {
+    if !lm.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let mouth_x = ((f64::from(lm[3].0) + f64::from(lm[4].0)) * 0.5) as f32;
+    let mouth_y = ((f64::from(lm[3].1) + f64::from(lm[4].1)) * 0.5) as f32;
+    if !mouth_x.is_finite() || !mouth_y.is_finite() {
+        return None;
+    }
+    Some([lm[0], lm[1], (mouth_x, mouth_y)])
+}
+
+/// Linearly interpolate `[left_eye, right_eye, mouth_center]` between two
+/// bracketing lit frames (`lm_a` at `alpha = 0.0`, `lm_b` at `alpha = 1.0`).
+/// Returns `None` if `alpha` is outside `[0.0, 1.0]` or non-finite, or if any
+/// landmark coordinate is non-finite.
+#[must_use]
+pub fn interpolate_bracketed_centroids(
+    lm_a: &Landmarks5,
+    lm_b: &Landmarks5,
+    alpha: f32,
+) -> Option<FaceCentroids3> {
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    let ca = face_centroids_3(lm_a)?;
+    let cb = face_centroids_3(lm_b)?;
+    let a = f64::from(alpha);
+    let one_minus_a = 1.0 - a;
+    let mut out = [(0.0f32, 0.0f32); 3];
+    for i in 0..3 {
+        let x = (one_minus_a * f64::from(ca[i].0) + a * f64::from(cb[i].0)) as f32;
+        let y = (one_minus_a * f64::from(ca[i].1) + a * f64::from(cb[i].1)) as f32;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        out[i] = (x, y);
+    }
+    Some(out)
+}
+
+fn motion_compensated_ambient_subtract_points(
     lit: &[u8],
     ambient: &[u8],
     w: u32,
     h: u32,
-    lit_landmarks: &Landmarks5,
-    ambient_landmarks: &Landmarks5,
+    lit_points: &[(f32, f32)],
+    ambient_points: &[(f32, f32)],
     min_result_mean: f32,
 ) -> Option<MotionCompensatedSubtraction> {
-    if w == 0 || h == 0 || !min_result_mean.is_finite() || min_result_mean < 0.0 {
+    if lit_points.len() < 3
+        || lit_points.len() != ambient_points.len()
+        || w == 0
+        || h == 0
+        || !min_result_mean.is_finite()
+        || min_result_mean < 0.0
+    {
         return None;
     }
     let len = usize::try_from(w)
@@ -932,15 +978,15 @@ pub fn motion_compensated_ambient_subtract(
     if lit.len() != len || ambient.len() != len {
         return None;
     }
-    if !lit_landmarks
+    if !lit_points
         .iter()
-        .chain(ambient_landmarks.iter())
+        .chain(ambient_points.iter())
         .all(|&(x, y)| x.is_finite() && y.is_finite())
     {
         return None;
     }
 
-    let amb_to_lit = estimate_similarity(ambient_landmarks, lit_landmarks)?;
+    let amb_to_lit = estimate_similarity(ambient_points, lit_points)?;
     if !amb_to_lit.m.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -955,7 +1001,7 @@ pub fn motion_compensated_ambient_subtract(
         return None;
     }
 
-    let (min_x, max_x, min_y, max_y) = lit_landmarks.iter().fold(
+    let (min_x, max_x, min_y, max_y) = lit_points.iter().fold(
         (
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -973,7 +1019,7 @@ pub fn motion_compensated_ambient_subtract(
     }
     let mut reproj_sq_sum = 0.0f64;
     let mut reproj_max = 0.0f64;
-    for (&(ax, ay), &(lx, ly)) in ambient_landmarks.iter().zip(lit_landmarks.iter()) {
+    for (&(ax, ay), &(lx, ly)) in ambient_points.iter().zip(lit_points.iter()) {
         let (px, py) = amb_to_lit.apply(ax, ay);
         let dx = f64::from(px) - f64::from(lx);
         let dy = f64::from(py) - f64::from(ly);
@@ -986,7 +1032,7 @@ pub fn motion_compensated_ambient_subtract(
             reproj_max = err;
         }
     }
-    let reproj_rms = (reproj_sq_sum / lit_landmarks.len() as f64).sqrt() as f32;
+    let reproj_rms = (reproj_sq_sum / lit_points.len() as f64).sqrt() as f32;
     if !reproj_rms.is_finite()
         || reproj_rms > MAX_MOTION_COMP_REPROJ_RMS_FRAC * face_span
         || (reproj_max as f32) > MAX_MOTION_COMP_REPROJ_MAX_FRAC * face_span
@@ -994,14 +1040,14 @@ pub fn motion_compensated_ambient_subtract(
         return None;
     }
 
-    let centroid = |pts: &Landmarks5| -> (f64, f64) {
+    let centroid = |pts: &[(f32, f32)]| -> (f64, f64) {
         let (sx, sy) = pts.iter().fold((0.0f64, 0.0f64), |(ax, ay), &(x, y)| {
             (ax + f64::from(x), ay + f64::from(y))
         });
         (sx / pts.len() as f64, sy / pts.len() as f64)
     };
-    let (lcx, lcy) = centroid(lit_landmarks);
-    let (acx, acy) = centroid(ambient_landmarks);
+    let (lcx, lcy) = centroid(lit_points);
+    let (acx, acy) = centroid(ambient_points);
     let shift_px = (lcx - acx).hypot(lcy - acy) as f32;
     let max_shift = MAX_MOTION_COMP_SHIFT_FRAC * w.max(h) as f32;
     if !shift_px.is_finite() || shift_px > max_shift {
@@ -1038,6 +1084,61 @@ pub fn motion_compensated_ambient_subtract(
         shift_px,
         rotation_deg,
     })
+}
+
+/// Align `ambient` onto `lit` via a bounded 4-DOF 2D similarity fitted from
+/// their detected 5-point landmarks, then compute saturating subtraction
+/// `lit.saturating_sub(warped_ambient)`. Returns `None` if inputs are
+/// malformed, inter-frame motion exceeds physical bounds (scale outside
+/// `[0.90, 1.11]`, rotation > 10 deg, centroid shift > 12% of max dimension),
+/// landmark reprojection error exceeds bounds relative to face size, or the
+/// mean brightness over pixels with valid ambient support falls below
+/// `min_result_mean`.
+#[must_use]
+pub fn motion_compensated_ambient_subtract(
+    lit: &[u8],
+    ambient: &[u8],
+    w: u32,
+    h: u32,
+    lit_landmarks: &Landmarks5,
+    ambient_landmarks: &Landmarks5,
+    min_result_mean: f32,
+) -> Option<MotionCompensatedSubtraction> {
+    motion_compensated_ambient_subtract_points(
+        lit,
+        ambient,
+        w,
+        h,
+        lit_landmarks,
+        ambient_landmarks,
+        min_result_mean,
+    )
+}
+
+/// Align `ambient` onto `lit` via the same bounded 4-DOF 2D similarity fitted
+/// from 3 facial centroids (`[left_eye, right_eye, mouth_center]`, e.g. from
+/// [`interpolate_bracketed_centroids`]), preserving all scale (`[0.90, 1.11]`),
+/// rotation (`<= 10 deg`), centroid shift (`<= 12%`), reprojection, and
+/// supported-pixel brightness bounds (never an unbounded 3-point affine).
+#[must_use]
+pub fn motion_compensated_ambient_subtract_from_centroids(
+    lit: &[u8],
+    ambient: &[u8],
+    w: u32,
+    h: u32,
+    lit_centroids: &FaceCentroids3,
+    ambient_centroids: &FaceCentroids3,
+    min_result_mean: f32,
+) -> Option<MotionCompensatedSubtraction> {
+    motion_compensated_ambient_subtract_points(
+        lit,
+        ambient,
+        w,
+        h,
+        lit_centroids,
+        ambient_centroids,
+        min_result_mean,
+    )
 }
 
 #[cfg(test)]
@@ -2020,5 +2121,82 @@ mod tests {
         // (2,2) -> (2.25, 2.50): 0.75*0.5*240 + 0 + 0 + 0 = 90.0 -> 90
         let expected: [u8; 9] = [43, 135, 158, 80, 163, 173, 50, 90, 90];
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn interpolate_bracketed_centroids_and_bounded_similarity_subtraction() {
+        let lm_a: Landmarks5 = [
+            (36.0, 36.0),
+            (60.0, 36.0),
+            (48.0, 48.0),
+            (40.0, 62.0),
+            (56.0, 62.0),
+        ];
+        // Constant velocity motion: +8 px right, -4 px up over the full bracket span.
+        let lm_b: Landmarks5 = [
+            (44.0, 32.0),
+            (68.0, 32.0),
+            (56.0, 44.0),
+            (48.0, 58.0),
+            (64.0, 58.0),
+        ];
+
+        let ca = face_centroids_3(&lm_a).expect("valid centroids");
+        assert_eq!(ca, [(36.0, 36.0), (60.0, 36.0), (48.0, 62.0)]);
+
+        let mid = interpolate_bracketed_centroids(&lm_a, &lm_b, 0.5).expect("midpoint");
+        assert_eq!(mid, [(40.0, 34.0), (64.0, 34.0), (52.0, 60.0)]);
+
+        let q = interpolate_bracketed_centroids(&lm_a, &lm_b, 0.25).expect("quarter");
+        assert_eq!(q, [(38.0, 35.0), (62.0, 35.0), (50.0, 61.0)]);
+
+        // Invalid alpha or non-finite landmarks return None.
+        assert!(interpolate_bracketed_centroids(&lm_a, &lm_b, -0.01).is_none());
+        assert!(interpolate_bracketed_centroids(&lm_a, &lm_b, 1.01).is_none());
+        assert!(interpolate_bracketed_centroids(&lm_a, &lm_b, f32::NAN).is_none());
+        let mut bad = lm_a;
+        bad[3].0 = f32::INFINITY;
+        assert!(face_centroids_3(&bad).is_none());
+        assert!(interpolate_bracketed_centroids(&bad, &lm_b, 0.5).is_none());
+
+        // Synthetic shifted ambient frame at midpoint (t_amb = 0.5):
+        // warping ambient from `mid` onto `ca` cancels the shifted pedestal cleanly.
+        let (w, h) = (96u32, 96u32);
+        let mut ambient = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x as f32 * 0.20).sin() * 30.0 + (y as f32 * 0.15).cos() * 30.0 + 80.0)
+                    .clamp(20.0, 140.0);
+                ambient[(y * w + x) as usize] = v.round() as u8;
+            }
+        }
+        let inv = estimate_similarity(&mid, &ca)
+            .expect("similarity")
+            .invert()
+            .expect("invert");
+        let mut lit = warp_grey_affine(&ambient, w, h, &inv).expect("warp");
+        for y in 24..72 {
+            for x in 24..72 {
+                let idx = (y * w + x) as usize;
+                lit[idx] = lit[idx].saturating_add(95);
+            }
+        }
+        let res = motion_compensated_ambient_subtract_from_centroids(
+            &lit, &ambient, w, h, &ca, &mid, 12.0,
+        )
+        .expect("centroid subtraction should succeed");
+        assert!((res.shift_px - (4.0f32.hypot(2.0))).abs() < 0.05);
+        assert!(res.rotation_deg.abs() < 0.05);
+        assert!(res.mean > 20.0);
+
+        // Bounded 4-DOF similarity rejects shear/distortion (never unbounded 3-point affine).
+        let sheared = [(40.0, 34.0), (64.0, 34.0), (68.0, 60.0)];
+        assert!(
+            motion_compensated_ambient_subtract_from_centroids(
+                &lit, &ambient, w, h, &ca, &sheared, 12.0
+            )
+            .is_none(),
+            "3-centroid subtraction must reject strong shear via bounded 4-DOF similarity"
+        );
     }
 }

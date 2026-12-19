@@ -1526,14 +1526,22 @@ impl QualificationStore {
             return false;
         };
         let fingerprint = context.identity.descriptor_fingerprint();
+        let mut seen_entries = 0usize;
         let mut scanned_records = 0usize;
-        for entry in entries.take(MAX_SCAN_ENTRIES).flatten() {
+        for entry in entries.flatten() {
+            seen_entries += 1;
+            if seen_entries > MAX_SCAN_ENTRIES {
+                // Fail safe: a capped scan cannot prove no matching YUYV
+                // qualification exists, so preserve YUYV rather than risking
+                // ContextChanged demotion.
+                return true;
+            }
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
             if scanned_records >= MAX_SCAN_RECORDS {
-                break;
+                return true;
             }
             scanned_records += 1;
 
@@ -3109,5 +3117,18 @@ mod tests {
         // 4. Nonexistent directory returns false cleanly.
         let missing = QualificationStore::at(dir.path.join("does-not-exist"));
         assert!(!missing.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"));
+
+        // 5. Capped scan (> MAX_SCAN_RECORDS = 64 JSON files with no match) fails
+        //    safe returning true so NV12 preference does not demote an unscanned YUYV record.
+        let capped_dir = TempStore::new("qual-scan-cap");
+        std::fs::create_dir_all(&capped_dir.path).unwrap();
+        for idx in 0..65 {
+            std::fs::write(capped_dir.path.join(format!("filler-{idx:03}.json")), b"{}").unwrap();
+        }
+        let capped_store = capped_dir.store();
+        assert!(
+            capped_store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"),
+            "capped record scan must fail safe returning true"
+        );
     }
 }

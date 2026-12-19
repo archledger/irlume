@@ -2117,7 +2117,9 @@ fn usb_streaming_diagnostics_line_and_check_format_usb2_and_usb3() {
     assert!(line.contains("isoc"), "{line}");
     assert!(line.contains("color=(1,1,4)"), "{line}");
     assert!(
-        line.contains("yuyv=2400B/uf + ir=1280B/uf = 3680/3072 B/uf (exceeds USB 2.0 80% budget)"),
+        line.contains(
+            "yuyv=2400B/uf + ir=1280B/uf = 3680/3072 B/uf (above 3072 B/uf conservative pair threshold)"
+        ),
         "{line}"
     );
     assert!(!line.contains('\u{2014}'), "no em dash: {line}");

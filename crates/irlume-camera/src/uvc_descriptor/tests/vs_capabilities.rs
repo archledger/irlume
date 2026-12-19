@@ -6,9 +6,10 @@
 
 use super::super::{
     active_descriptor_view, all_vc_streaming_capabilities, extension_units_for_interface,
-    hs_uncompressed_bytes_per_uframe, select_hs_isoch_alt, video_control_function,
-    video_streaming_capabilities, VsColorFormat, VsIsochAltSetting, VsTransferMode,
-    VsUncompressedFrame, USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME,
+    hs_uncompressed_bytes_per_uframe, hs_uncompressed_bytes_per_uframe_at_default_interval,
+    select_hs_isoch_alt, video_control_function, video_streaming_capabilities, VsColorFormat,
+    VsIsochAltSetting, VsTransferMode, VsUncompressedFrame,
+    USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME,
 };
 
 const ASUS: &[u8] = include_bytes!("../../../tests/fixtures/asus-3277-0059.descriptors");
@@ -210,7 +211,7 @@ fn real_hardware_fixtures_parse_clock_colorimetry_alts_and_frames() {
         assert_eq!(ir_alt.hs_bytes_per_uframe, expected_ir_alt);
         assert!(
             u32::from(yuyv_alt.hs_bytes_per_uframe) + u32::from(ir_alt.hs_bytes_per_uframe)
-                > USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME
+                > USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME
         );
     }
 
@@ -258,10 +259,21 @@ fn hs_uncompressed_bandwidth_formula_matches_uvc_kernel_math_and_rejects_zeros()
         hs_uncompressed_bytes_per_uframe(&make(*b"YUYV", 16, 640, 480, 1_333_333)),
         Some(589)
     );
-    // Clamping >30fps (e.g. 60fps = 166_666) to 30fps matches irlume's 30fps cap.
+    // Clamping >30fps (e.g. 60fps = 166_666) to 30fps matches irlume's 30fps cap,
+    // while the default-interval helper preserves the exact faster streaming rate.
     assert_eq!(
         hs_uncompressed_bytes_per_uframe(&make(*b"YUYV", 16, 640, 480, 166_666)),
         Some(2317)
+    );
+    assert_eq!(
+        hs_uncompressed_bytes_per_uframe_at_default_interval(&make(
+            *b"NV12", 12, 640, 480, 250_000
+        )),
+        Some(2316)
+    );
+    assert_eq!(
+        hs_uncompressed_bytes_per_uframe(&make(*b"NV12", 12, 640, 480, 250_000)),
+        Some(1741)
     );
     // Zero dimensions, bpp below format minimum, or zero interval fail closed.
     assert_eq!(
@@ -315,8 +327,9 @@ fn synthetic_single_vc_vs(vs_tail: &[u8], alt0_num_endpoints: u8) -> Vec<u8> {
     ]);
     // Output Terminal id 2 (9 bytes, bSourceID = 1).
     cfg.extend_from_slice(&[9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0]);
-    // VS interface 1, alt 0, class 0e:02.
+    // VS interface 1, alt 0, class 0e:02 + matching VS_INPUT_HEADER naming endpoint 0x81.
     cfg.extend_from_slice(&[9, 4, 1, 0, alt0_num_endpoints, 0x0e, 0x02, 0, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
     cfg.extend_from_slice(vs_tail);
     let total = u16::try_from(cfg.len())
         .expect("len fits u16")
@@ -366,6 +379,7 @@ fn synthetic_bulk_and_ssp_isoch_companions_parse_accurately() {
             alt_settings: vec![VsIsochAltSetting {
                 alt_setting: 1,
                 endpoint_address: 0x81,
+                b_interval: 1,
                 raw_max_packet_size: 1024,
                 hs_bytes_per_uframe: 1024,
                 ss_bytes_per_interval: Some(98_304),
@@ -531,4 +545,123 @@ fn fuzz_seeds_for_vs_capabilities_exercise_positive_and_negative_paths() {
     ));
     assert!(video_streaming_capabilities(reserved, 0).is_none());
     assert!(video_streaming_capabilities(orphan, 0).is_none());
+}
+
+#[test]
+fn truncated_frame_interval_tables_mismatched_input_header_and_binterval_are_enforced() {
+    let yuy2_guid: [u8; 16] = [
+        b'Y', b'U', b'Y', b'2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
+    // 1. Truncated VS_FRAME_UNCOMPRESSED (len=26 with bFrameIntervalType=1) and
+    //    truncated continuous interval (len=34 with bFrameIntervalType=0) fail closed.
+    let mut trunc_uncomp_tail = Vec::new();
+    let mut fmt = [0u8; 27];
+    fmt[0] = 27;
+    fmt[1] = 0x24;
+    fmt[2] = 0x04;
+    fmt[3] = 1;
+    fmt[4] = 1;
+    fmt[5..21].copy_from_slice(&yuy2_guid);
+    fmt[21] = 16;
+    trunc_uncomp_tail.extend_from_slice(&fmt);
+    let mut bad_fr = [0u8; 26];
+    bad_fr[0] = 26;
+    bad_fr[1] = 0x24;
+    bad_fr[2] = 0x05;
+    bad_fr[3] = 1;
+    bad_fr[5..7].copy_from_slice(&640u16.to_le_bytes());
+    bad_fr[7..9].copy_from_slice(&480u16.to_le_bytes());
+    bad_fr[21..25].copy_from_slice(&333_333u32.to_le_bytes());
+    bad_fr[25] = 1; // declares 1 discrete interval (requires 30 bytes), truncated at 26!
+    trunc_uncomp_tail.extend_from_slice(&bad_fr);
+    trunc_uncomp_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    trunc_uncomp_tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, 1]);
+    assert!(
+        video_streaming_capabilities(&synthetic_single_vc_vs(&trunc_uncomp_tail, 0), 0).is_none()
+    );
+
+    let mut trunc_cont_tail = Vec::new();
+    trunc_cont_tail.extend_from_slice(&fmt);
+    let mut bad_cont = [0u8; 34];
+    bad_cont[0] = 34;
+    bad_cont[1] = 0x24;
+    bad_cont[2] = 0x05;
+    bad_cont[3] = 1;
+    bad_cont[5..7].copy_from_slice(&640u16.to_le_bytes());
+    bad_cont[7..9].copy_from_slice(&480u16.to_le_bytes());
+    bad_cont[21..25].copy_from_slice(&333_333u32.to_le_bytes());
+    bad_cont[25] = 0; // continuous requires 38 bytes, truncated at 34!
+    trunc_cont_tail.extend_from_slice(&bad_cont);
+    trunc_cont_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    trunc_cont_tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, 1]);
+    assert!(
+        video_streaming_capabilities(&synthetic_single_vc_vs(&trunc_cont_tail, 0), 0).is_none()
+    );
+
+    // 2. Truncated VS_FRAME_FRAME_BASED (bFrameIntervalType at offset 21 = 1, len=26 < 30).
+    let mut trunc_fb_tail = Vec::new();
+    let mut fb_fmt = [0u8; 28];
+    fb_fmt[0] = 28;
+    fb_fmt[1] = 0x24;
+    fb_fmt[2] = 0x10;
+    fb_fmt[3] = 1;
+    fb_fmt[4] = 1;
+    fb_fmt[5..21].copy_from_slice(&yuy2_guid);
+    fb_fmt[21] = 16;
+    trunc_fb_tail.extend_from_slice(&fb_fmt);
+    let mut bad_fb_fr = [0u8; 26];
+    bad_fb_fr[0] = 26;
+    bad_fb_fr[1] = 0x24;
+    bad_fb_fr[2] = 0x11;
+    bad_fb_fr[3] = 1;
+    bad_fb_fr[5..7].copy_from_slice(&640u16.to_le_bytes());
+    bad_fb_fr[7..9].copy_from_slice(&480u16.to_le_bytes());
+    bad_fb_fr[17..21].copy_from_slice(&333_333u32.to_le_bytes());
+    bad_fb_fr[21] = 1; // declares 1 discrete interval (requires 30 bytes), truncated at 26!
+    trunc_fb_tail.extend_from_slice(&bad_fb_fr);
+    trunc_fb_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    trunc_fb_tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, 1]);
+    assert!(video_streaming_capabilities(&synthetic_single_vc_vs(&trunc_fb_tail, 0), 0).is_none());
+
+    // 3. Mismatched VS_INPUT_HEADER endpoint (header names 0x81, alt 1 only declares 0x82).
+    let mut mismatch_tail = Vec::new();
+    mismatch_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    mismatch_tail.extend_from_slice(&[7, 0x05, 0x82, 0x05, 0x00, 0x04, 1]);
+    assert!(
+        video_streaming_capabilities(&synthetic_single_vc_vs(&mismatch_tail, 0), 0).is_none(),
+        "endpoint address differing from VS_INPUT_HEADER must fail closed"
+    );
+
+    // 4. Paired bInterval test: changing only bInterval from 1 to 2 excludes the
+    //    alternate from High-Speed per-uframe selection while preserving bInterval=1.
+    let make_binterval_cap = |b_interval: u8| {
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+        tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, b_interval]);
+        video_streaming_capabilities(&synthetic_single_vc_vs(&tail, 0), 0)
+            .expect("valid bInterval parses")
+    };
+    let cap_i1 = make_binterval_cap(1);
+    let cap_i2 = make_binterval_cap(2);
+    let alts_i1 = match &cap_i1.streams[0].transfer_mode {
+        VsTransferMode::Isochronous { alt_settings } => alt_settings,
+        _ => panic!("expected isoch"),
+    };
+    let alts_i2 = match &cap_i2.streams[0].transfer_mode {
+        VsTransferMode::Isochronous { alt_settings } => alt_settings,
+        _ => panic!("expected isoch"),
+    };
+    assert_eq!(alts_i1[0].b_interval, 1);
+    assert_eq!(alts_i2[0].b_interval, 2);
+    assert_eq!(
+        select_hs_isoch_alt(alts_i1, 877).map(|a| a.hs_bytes_per_uframe),
+        Some(1024)
+    );
+    assert_eq!(
+        select_hs_isoch_alt(alts_i2, 877),
+        None,
+        "bInterval=2 endpoint must not be selected as full per-uframe HS capacity"
+    );
 }

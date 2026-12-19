@@ -181,6 +181,7 @@ const DESC_SSP_ISOCH_ENDPOINT_COMPANION: u8 = 0x31;
 const SUBTYPE_VC_HEADER: u8 = 0x01;
 const SUBTYPE_PROCESSING_UNIT: u8 = 0x05;
 const SUBTYPE_EXTENSION_UNIT: u8 = 0x06;
+const SUBTYPE_VS_INPUT_HEADER: u8 = 0x01;
 const SUBTYPE_VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
 const SUBTYPE_VS_FRAME_UNCOMPRESSED: u8 = 0x05;
 const SUBTYPE_VS_FORMAT_MJPEG: u8 = 0x06;
@@ -199,9 +200,17 @@ const CLASS_VIDEO: u8 = 0x0E;
 const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
 const SUBCLASS_VIDEOSTREAMING: u8 = 0x02;
 
-/// USB 2.0 High-Speed periodic isochronous bandwidth budget (`80%` of one
-/// `125 us` microframe, matching Linux `uvcvideo` / USB 2.0 §5.6.4).
-pub const USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME: u32 = 3_072;
+/// USB 2.0 §5.6.4 maximum payload for a single High-Speed isochronous endpoint
+/// (`3 * 1024 = 3,072` bytes per `125 us` microframe).
+///
+/// Used as `irlume`'s conservative combined RGB+IR USB 2.0 pair threshold for
+/// preferring uncompressed `NV12` over `YUYV` on composite cameras: the
+/// bus-wide USB 2.0 periodic limit is 80% of microframe bus time (`100 us`),
+/// which can schedule multiple endpoints totaling more than `3,072 B/uf` on an
+/// otherwise idle bus, while capping combined RGB+IR at one full High-Speed
+/// endpoint slot preserves shared-hub headroom for audio, HID, and parallel
+/// startup.
+pub const USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME: u32 = 3_072;
 
 /// Standard UVC payload header bytes added per microframe in Linux
 /// `uvc_fixup_video_ctrl` bandwidth calculation.
@@ -2289,9 +2298,11 @@ pub struct VsUncompressedFrame {
 pub struct VsIsochAltSetting {
     pub alt_setting: u8,
     pub endpoint_address: u8,
+    /// Raw USB `bInterval` field (`1..=16`, polling period `2^(bInterval - 1)` microframes on HS).
+    pub b_interval: u8,
     /// Raw USB `wMaxPacketSize` field.
     pub raw_max_packet_size: u16,
-    /// Effective USB 2.0 High-Speed bytes per 125 us microframe:
+    /// Effective USB 2.0 High-Speed bytes per service interval:
     /// `(raw & 0x07ff) * (((raw >> 11) & 0x03) + 1)`.
     pub hs_bytes_per_uframe: u16,
     /// USB 3.0+ bytes per service interval from `DESC_SS_ENDPOINT_COMPANION` (`0x30`)
@@ -2360,6 +2371,7 @@ fn map_vs_uncompressed_guid(guid: &[u8]) -> Option<([u8; 4], bool)> {
 
 #[derive(Default)]
 struct RawVsState {
+    input_header_endpoint: Option<u8>,
     color_formats: Vec<VsColorFormat>,
     seen_color_formats: std::collections::BTreeSet<(u8, u8, u8)>,
     uncompressed_frames: Vec<VsUncompressedFrame>,
@@ -2541,6 +2553,17 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                     }
                     let state = vs_states.entry(vs_iface).or_default();
                     match d[2] {
+                        SUBTYPE_VS_INPUT_HEADER => {
+                            if len < 13 || state.input_header_endpoint.is_some() {
+                                return None;
+                            }
+                            let ep = d[6];
+                            if (ep & 0x80) == 0 || (ep & 0x0f) == 0 || (ep & 0x70) != 0 {
+                                return None;
+                            }
+                            active_format = None;
+                            state.input_header_endpoint = Some(ep);
+                        }
                         SUBTYPE_VS_COLORFORMAT => {
                             if len < 6 {
                                 return None;
@@ -2569,6 +2592,15 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                         }
                         SUBTYPE_VS_FRAME_UNCOMPRESSED => {
                             if len < 26 {
+                                return None;
+                            }
+                            let interval_type = d[25];
+                            let required_len = if interval_type == 0 {
+                                38
+                            } else {
+                                26usize.checked_add(usize::from(interval_type).checked_mul(4)?)?
+                            };
+                            if len < required_len {
                                 return None;
                             }
                             if let Some(ActiveVsFormat::Uncompressed {
@@ -2604,6 +2636,15 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                         }
                         SUBTYPE_VS_FRAME_FRAME_BASED => {
                             if len < 26 {
+                                return None;
+                            }
+                            let interval_type = d[21];
+                            let required_len = if interval_type == 0 {
+                                38
+                            } else {
+                                26usize.checked_add(usize::from(interval_type).checked_mul(4)?)?
+                            };
+                            if len < required_len {
                                 return None;
                             }
                             if let Some(ActiveVsFormat::FrameBased {
@@ -2658,7 +2699,13 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                         let base = raw & 0x07ff;
                         let extra_tx = (raw >> 11) & 0x03;
                         let reserved = raw >> 13;
-                        if extra_tx == 3 || base > 1024 || reserved != 0 {
+                        let b_interval = d[6];
+                        if extra_tx == 3
+                            || base > 1024
+                            || reserved != 0
+                            || b_interval == 0
+                            || b_interval > 16
+                        {
                             return None;
                         }
                         let hs_bytes_per_uframe = base.checked_mul(extra_tx + 1)?;
@@ -2670,6 +2717,7 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                         state.alt_settings.push(VsIsochAltSetting {
                             alt_setting: alt,
                             endpoint_address: d[2],
+                            b_interval,
                             raw_max_packet_size: raw,
                             hs_bytes_per_uframe,
                             ss_bytes_per_interval: None,
@@ -2785,8 +2833,11 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
         let mut streams = Vec::with_capacity(hdr.streaming_interfaces.len());
         for vs_iface in hdr.streaming_interfaces {
             let mut state = vs_states.remove(&vs_iface)?;
+            let expected_ep = state.input_header_endpoint?;
             let transfer_mode = match (state.bulk, state.alt_settings.is_empty()) {
-                (Some((endpoint_address, max_packet_size, ss_max_burst)), true) => {
+                (Some((endpoint_address, max_packet_size, ss_max_burst)), true)
+                    if endpoint_address == expected_ep =>
+                {
                     VsTransferMode::Bulk {
                         endpoint_address,
                         max_packet_size,
@@ -2794,6 +2845,12 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                     }
                 }
                 (None, false) => {
+                    state
+                        .alt_settings
+                        .retain(|a| a.endpoint_address == expected_ep);
+                    if state.alt_settings.is_empty() {
+                        return None;
+                    }
                     state.alt_settings.sort_by_key(|a| a.alt_setting);
                     VsTransferMode::Isochronous {
                         alt_settings: state.alt_settings,
@@ -2831,13 +2888,10 @@ pub fn video_streaming_capabilities(
         .find(|vc| vc.vc_interface == vc_interface)
 }
 
-/// Required USB 2.0 High-Speed bytes per 125 us microframe for one uncompressed
-/// frame mode, using exact microframe rate arithmetic (`8,000 uframes/s`,
-/// `10,000,000 / 8,000 = 1,250` 100 ns ticks per microframe) plus the 12-byte
-/// UVC payload header and `irlume`'s 30 fps (`333,333` 100 ns) cap.
-#[doc(hidden)]
-#[must_use]
-pub fn hs_uncompressed_bytes_per_uframe(frame: &VsUncompressedFrame) -> Option<u32> {
+fn hs_uncompressed_bytes_per_uframe_for_interval(
+    frame: &VsUncompressedFrame,
+    eff_interval_100ns: u128,
+) -> Option<u32> {
     let min_bpp = match &frame.fourcc {
         b"YUYV" | b"Y16 " => 16,
         b"NV12" => 12,
@@ -2848,23 +2902,52 @@ pub fn hs_uncompressed_bytes_per_uframe(frame: &VsUncompressedFrame) -> Option<u
         || frame.height == 0
         || frame.bpp < min_bpp
         || frame.default_frame_interval_100ns == 0
+        || eff_interval_100ns == 0
     {
         return None;
     }
-    let eff_interval = u128::from(frame.default_frame_interval_100ns).max(333_333);
     let frame_bits = u128::from(frame.width)
         .checked_mul(u128::from(frame.height))?
         .checked_mul(u128::from(frame.bpp))?;
     let frame_bytes = frame_bits.div_ceil(8);
     let bytes = frame_bytes
         .checked_mul(1_250)?
-        .div_ceil(eff_interval)
+        .div_ceil(eff_interval_100ns)
         .checked_add(u128::from(UVC_PAYLOAD_HEADER_BYTES))?;
     u32::try_from(bytes).ok()
 }
 
-/// Select the smallest isochronous alternate setting whose High-Speed payload
-/// capacity covers `required_bytes_per_uframe`.
+/// Required USB 2.0 High-Speed bytes per 125 us microframe for one uncompressed
+/// frame mode, using exact microframe rate arithmetic (`8,000 uframes/s`,
+/// `10,000,000 / 8,000 = 1,250` 100 ns ticks per microframe) plus the 12-byte
+/// UVC payload header and `irlume`'s 30 fps (`333,333` 100 ns) cap.
+#[doc(hidden)]
+#[must_use]
+pub fn hs_uncompressed_bytes_per_uframe(frame: &VsUncompressedFrame) -> Option<u32> {
+    let eff_interval = u128::from(frame.default_frame_interval_100ns).max(333_333);
+    hs_uncompressed_bytes_per_uframe_for_interval(frame, eff_interval)
+}
+
+/// Required USB 2.0 High-Speed bytes per 125 us microframe for one uncompressed
+/// frame mode at its declared `default_frame_interval_100ns` without clamping
+/// faster-than-30fps defaults down to 30 fps. Used for formats (such as `NV12`)
+/// whose stream runs at its factory-default interval rather than an explicit
+/// 30 fps cap.
+#[doc(hidden)]
+#[must_use]
+pub fn hs_uncompressed_bytes_per_uframe_at_default_interval(
+    frame: &VsUncompressedFrame,
+) -> Option<u32> {
+    hs_uncompressed_bytes_per_uframe_for_interval(
+        frame,
+        u128::from(frame.default_frame_interval_100ns),
+    )
+}
+
+/// Select the smallest `bInterval == 1` isochronous alternate setting whose
+/// High-Speed per-microframe payload capacity covers `required_bytes_per_uframe`.
+/// Alternates with `bInterval > 1` transmit less than once per microframe and
+/// are excluded from automatic High-Speed bandwidth policy selection.
 #[doc(hidden)]
 #[must_use]
 pub fn select_hs_isoch_alt(
@@ -2873,7 +2956,9 @@ pub fn select_hs_isoch_alt(
 ) -> Option<VsIsochAltSetting> {
     alts.iter()
         .copied()
-        .filter(|alt| u32::from(alt.hs_bytes_per_uframe) >= required_bytes_per_uframe)
+        .filter(|alt| {
+            alt.b_interval == 1 && u32::from(alt.hs_bytes_per_uframe) >= required_bytes_per_uframe
+        })
         .min_by_key(|alt| (alt.hs_bytes_per_uframe, alt.alt_setting))
 }
 

@@ -555,10 +555,11 @@ pub(crate) fn format_usb_streaming_diagnostics_detail(
         }
     } else if let (Some(yuyv), Some(ir)) = (diag.yuyv_alt_bytes, diag.sibling_ir_alt_bytes) {
         let sum = yuyv.saturating_add(ir);
-        let budget = irlume_camera::uvc_descriptor::USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME;
-        let mut bw = format!("yuyv={yuyv}B/uf + ir={ir}B/uf = {sum}/{budget} B/uf");
-        if sum > budget {
-            bw.push_str(" (exceeds USB 2.0 80% budget)");
+        let threshold =
+            irlume_camera::uvc_descriptor::USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME;
+        let mut bw = format!("yuyv={yuyv}B/uf + ir={ir}B/uf = {sum}/{threshold} B/uf");
+        if sum > threshold {
+            bw.push_str(" (above 3072 B/uf conservative pair threshold)");
         }
         if let Some(nv12) = diag.nv12_alt_bytes {
             bw.push_str(&format!(", nv12={nv12}B/uf"));

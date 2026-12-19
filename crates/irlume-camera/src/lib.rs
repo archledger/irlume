@@ -8737,7 +8737,7 @@ impl RgbCamera {
         {
             irlume_common::dlog!(
                 "{device}: USB streaming uvc={:#06x} clock={}Hz mode={} color={:?} \
-                 speed_mmbps={} yuyv_alt={:?} nv12_alt={:?} ir_alt={:?} budget={}",
+                 speed_mmbps={} yuyv_alt={:?} nv12_alt={:?} ir_alt={:?} threshold={}",
                 diag.uvc_version,
                 diag.clock_frequency_hz,
                 if diag.is_isochronous { "isoc" } else { "bulk" },
@@ -8746,7 +8746,7 @@ impl RgbCamera {
                 diag.yuyv_alt_bytes,
                 diag.nv12_alt_bytes,
                 diag.sibling_ir_alt_bytes,
-                uvc_descriptor::USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME,
+                uvc_descriptor::USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME,
             );
         }
         let runtime_profiles = profiles::runtime_profiles();
@@ -10063,12 +10063,32 @@ fn usb_streaming_diagnostics_from_context(
     )?;
     let vc =
         uvc_descriptor::video_streaming_capabilities(&view, context.identity.interface_number)?;
-    let primary = vc.streams.first()?;
+    let primary = match vc.streams.as_slice() {
+        [only] => only,
+        many => {
+            // On single-VC multi-VS cameras (such as Logitech BRIO, VC 0 -> VS [1, 2]),
+            // attribute RGB diagnostics only when a unique owned VS advertises
+            // uncompressed color modes (YUYV or NV12); fail closed on ambiguity.
+            let mut rgb_streams = many.iter().filter(|vs| {
+                vs.uncompressed_frames
+                    .iter()
+                    .any(|f| matches!(&f.fourcc, b"YUYV" | b"NV12"))
+            });
+            match (rgb_streams.next(), rgb_streams.next()) {
+                (Some(unique), None) => unique,
+                _ => return None,
+            }
+        }
+    };
     let (is_isochronous, max_hs_bytes_per_uframe, bulk_max_packet_size, max_ss_bytes_per_interval) =
         match &primary.transfer_mode {
             uvc_descriptor::VsTransferMode::Isochronous { alt_settings } => (
                 true,
-                alt_settings.iter().map(|a| a.hs_bytes_per_uframe).max(),
+                alt_settings
+                    .iter()
+                    .filter(|a| a.b_interval == 1)
+                    .map(|a| a.hs_bytes_per_uframe)
+                    .max(),
                 None,
                 alt_settings
                     .iter()
@@ -10171,7 +10191,8 @@ fn best_sibling_ir_frame(
 
 /// Passively evaluate whether an unqualified composite USB 2.0 RGB+IR camera
 /// should prefer uncompressed `NV12` (`12 bpp`) over `YUYV` (`16 bpp`) to stay
-/// inside the USB 2.0 80% periodic isochronous budget (`3,072 B/uframe`).
+/// within `irlume`'s conservative combined USB 2.0 pair threshold (`3,072 B/uframe`,
+/// one High-Speed isochronous endpoint maximum).
 ///
 /// Never auto-selects compressed `MJPG` (ADR-0045 §4), preserves any stored
 /// `ConcurrentQualified` `YUYV` record (ADR-0007), exempts BRIO and standalone
@@ -10226,7 +10247,12 @@ fn evaluate_usb2_rgb_bandwidth(
         *b"NV12",
         Some(USB2_MAX_NV12_FRAME_INTERVAL_100NS),
     ) {
-        if let Some(req) = uvc_descriptor::hs_uncompressed_bytes_per_uframe(&nv12_frame) {
+        // NV12 runs at its factory-default interval (no 30 fps interval cap is
+        // applied by rgb_interval_preference_for_context), so estimate its real
+        // streaming bandwidth at `default_frame_interval_100ns`.
+        if let Some(req) =
+            uvc_descriptor::hs_uncompressed_bytes_per_uframe_at_default_interval(&nv12_frame)
+        {
             out.nv12_alt_bytes = uvc_descriptor::select_hs_isoch_alt(rgb_alts, req)
                 .map(|a| u32::from(a.hs_bytes_per_uframe));
         }
@@ -10277,9 +10303,9 @@ fn evaluate_usb2_rgb_bandwidth(
         out.nv12_alt_bytes,
         out.sibling_ir_alt_bytes,
     ) {
-        let budget = uvc_descriptor::USB2_HS_PERIODIC_BUDGET_BYTES_PER_UFRAME;
-        if yuyv_alt.saturating_add(ir_alt) > budget
-            && nv12_alt.saturating_add(ir_alt) <= budget
+        let threshold = uvc_descriptor::USB2_HS_CONSERVATIVE_PAIR_THRESHOLD_BYTES_PER_UFRAME;
+        if yuyv_alt.saturating_add(ir_alt) > threshold
+            && nv12_alt.saturating_add(ir_alt) <= threshold
             && nv12_alt < yuyv_alt
         {
             out.prefers_nv12 = true;
@@ -25708,6 +25734,7 @@ mod tests {
 
         // VS 1 (RGB), alt 0.
         cfg.extend_from_slice(&[9, 4, 1, 0, u8::from(rgb_bulk), 0x0e, 0x02, 0, 0]);
+        cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
         push_uncompressed(&mut cfg, 1, yuy2_guid, 16, 640, 480, 333_333);
         if include_nv12 {
             push_uncompressed(&mut cfg, 2, nv12_guid, 12, 640, 480, nv12_interval_100ns);
@@ -25729,6 +25756,7 @@ mod tests {
         if single_vc_multi_vs {
             // VS 2 (IR under same VC 0).
             cfg.extend_from_slice(&[9, 4, 2, 0, 0, 0x0e, 0x02, 0, 0]);
+            cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x82, 0, 1, 0, 0, 0, 1, 0]);
             push_uncompressed(
                 &mut cfg,
                 1,
@@ -25755,6 +25783,7 @@ mod tests {
             ]);
             cfg.extend_from_slice(&[9, 0x24, 0x03, 2, 0x01, 0x01, 0, 1, 0]);
             cfg.extend_from_slice(&[9, 4, 3, 0, 0, 0x0e, 0x02, 0, 0]);
+            cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 14, 0, 0x82, 0, 1, 0, 0, 0, 1, 0]);
             push_uncompressed(
                 &mut cfg,
                 1,
@@ -25930,6 +25959,19 @@ mod tests {
             synthetic_composite_usb2_descriptor(false, 333_333, true, false, false),
         );
         assert!(!evaluate_usb2_rgb_bandwidth(&no_nv12, &offered, false, None).prefers_nv12);
+
+        // 7b. Faster-than-30fps NV12 (40 fps = 250_000 100ns) runs at factory
+        //     interval (2316 B/uf -> alt 2 = 2400 B/uf, 2400 + 1024 = 3424 > 3072):
+        //     must NOT clamp to 30 fps (1984 B/uf) and falsely prefer NV12.
+        let fast_nv12 = make_ctx(
+            0x04f2,
+            0xb6bf,
+            480_000,
+            synthetic_composite_usb2_descriptor(true, 250_000, true, false, false),
+        );
+        let fast_dec = evaluate_usb2_rgb_bandwidth(&fast_nv12, &offered, false, None);
+        assert_eq!(fast_dec.nv12_alt_bytes, Some(2400));
+        assert!(!fast_dec.prefers_nv12);
 
         // 8. Bulk VS interface keeps YUYV and reports bulk_max_packet_size separately.
         let bulk = make_ctx(
@@ -26154,6 +26196,27 @@ mod tests {
         assert_eq!(ad.clock_frequency_hz, 15_000_000);
         assert_eq!(ad.yuyv_alt_bytes, Some(2940));
         assert_eq!(ad.sibling_ir_alt_bytes, Some(512));
+
+        // Ambiguous single-VC multi-VS (two VS interfaces both advertising YUYV)
+        // fails closed returning None rather than guessing vc.streams.first().
+        let mut ambig_brio =
+            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors").to_vec();
+        // Patch VS 2's KSMEDIA_L8_IR GUID to standard YUY2 GUID so both VS 1 and VS 2
+        // advertise uncompressed color modes.
+        let yuy2_guid = [
+            b'Y', b'U', b'Y', b'2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let pos = ambig_brio
+            .windows(16)
+            .position(|w| w == uvc_descriptor::KSMEDIA_L8_IR)
+            .expect("BRIO VS 2 KSMEDIA_L8_IR GUID");
+        ambig_brio[pos..pos + 16].copy_from_slice(&yuy2_guid);
+        let ambig_ctx = make_ctx(0x046d, 0x085e, 5_000_000, &ambig_brio);
+        assert!(
+            usb_streaming_diagnostics_from_context(&ambig_ctx).is_none(),
+            "ambiguous multi-VS RGB attribution must fail closed"
+        );
     }
 
     #[test]

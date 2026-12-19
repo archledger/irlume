@@ -31,6 +31,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Add an IR upper flanking-band background glare check to detailed live
+  verification coaching (`CoachingReason::TooBright`) on raw unsubtracted
+  single or `Selected` burst IR frames when strictly more than 10% of stride-2
+  pixels in either upper flank exceed `face_luma + 0.2 * (255 - face_luma)`,
+  strictly gated on `Verdict::Uncertain` with zero effect on PAD verdicts or
+  match scores.
+
 - Add bounded (`10 s`) exponential (`50 -> 100 -> 200 -> 250 ms`) post-resume
   camera-open backoff during authentication for transient waking-sensor errors
   (`ENODEV`, `ENOENT`, `EIO`, `EAGAIN`, `ETIMEDOUT`, `ENOSPC`, `EPIPE`,

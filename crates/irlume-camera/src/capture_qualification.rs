@@ -1505,8 +1505,10 @@ impl QualificationStore {
     ///
     /// Used before automatically preferring uncompressed `NV12` on USB 2.0 so
     /// a camera already qualified under `YUYV` never suffers a `ContextChanged`
-    /// demotion (ADR-0007). Missing, unreadable (`EACCES`), or malformed store
-    /// state returns `false` cleanly.
+    /// demotion (ADR-0007). A missing store directory (`NotFound`) or a
+    /// completed scan with no match returns `false`; unreadable store or
+    /// candidate I/O errors (`EACCES`, `ENOTDIR`, entry/read errors) and
+    /// capped scans fail safe returning `true` to preserve `YUYV`.
     #[must_use]
     pub(crate) fn has_concurrent_qualification_for_rgb_fourcc(
         &self,

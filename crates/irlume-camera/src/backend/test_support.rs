@@ -610,6 +610,7 @@ pub fn uniform_ir_stats() -> crate::IrCaptureStats {
         ambient_partner_frame: None,
         capture_stats: None,
         illumination_metadata_inverted: false,
+        raw_frame_snapshot: None,
     }
 }
 

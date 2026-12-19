@@ -5,6 +5,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add rail-independent, eye-masked 5-pixel radius-2 flat-cross IR saturation
+  shadow telemetry (`irlume_camera::flat_cross`) operating on the raw
+  pre-decode unsubtracted `best_i` IR gate frame (`RawIrFrameSnapshot` across
+  `Grey8`, `Grey16`, `Nv12Luma`, and `YuyvLuma`, returning `None` for `MJPG`,
+  retained and evaluated only when debug logging is enabled so default runs
+  incur zero extra copies), emitting coarse share-safe telemetry alongside
+  liveness logs while keeping `clipping_white_level` and `ir_ceiling_known`
+  unchanged (`#238`, `#358`, ADR-0031).
+
 ### Fixed
 
 - Reset stale UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL` settings left behind on

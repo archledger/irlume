@@ -176,6 +176,7 @@ fn sample_scan(embed_space: &str, ir_space: &str) -> FaceScan {
         yaw: None,
         rgb_brightness: None,
         ambient_lit: None,
+        generation: None,
     }
 }
 

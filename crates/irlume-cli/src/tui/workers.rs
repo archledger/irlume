@@ -2110,6 +2110,7 @@ pub(super) fn legacy_enroll_worker(
                     // without the structured reply the #312 ambient-lit
                     // count would cover only scan 1 (Codex round).
                     report_enrollment: true,
+                    allow_generational_prune: false,
                 }
             };
             if stop.load(Ordering::Relaxed) {

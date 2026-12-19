@@ -11006,6 +11006,7 @@ fn dispatch_after_authorization(
                     profile: profile.unwrap_or_default(),
                     scans: Some(scans),
                     report_enrollment: true,
+                    allow_generational_prune: false,
                 }
             } else {
                 Request::Enroll {
@@ -11666,13 +11667,27 @@ fn dispatch_after_authorization(
             profile,
             scans,
             report_enrollment,
+            allow_generational_prune,
         } => {
             let ir_dev = engine.ir_device().to_owned();
             let preflight = |det: &mut irlume_auth::Detector| prepare_enrollment_ir(&ir_dev, det);
             let result = if let Some(observer) = session {
-                engine.add_scan_observed(&user, &profile, scans.unwrap_or(1), preflight, observer)
+                engine.add_scan_observed_with_prune(
+                    &user,
+                    &profile,
+                    scans.unwrap_or(1),
+                    allow_generational_prune,
+                    preflight,
+                    observer,
+                )
             } else {
-                engine.add_scan_with_ir_preflight(&user, &profile, scans.unwrap_or(1), preflight)
+                engine.add_scan_with_ir_preflight_and_prune(
+                    &user,
+                    &profile,
+                    scans.unwrap_or(1),
+                    allow_generational_prune,
+                    preflight,
+                )
             };
             match result {
                 // The structured reply, opted into: the TUI needs the
@@ -15447,6 +15462,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -15502,6 +15518,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -15551,6 +15568,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let mut p = FaceProfile {
             name: "P".into(),
@@ -15709,6 +15727,7 @@ mod tests {
             yaw,
             rgb_brightness,
             ambient_lit,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -17265,6 +17284,7 @@ mod tests {
             profile: "p".into(),
             scans: None,
             report_enrollment: false,
+            allow_generational_prune: false,
         },
         ListProfiles => Request::ListProfiles {
             user: u(),
@@ -18297,6 +18317,7 @@ mod tests {
             profile: "Face".into(),
             scans: Some(3),
             report_enrollment: false,
+            allow_generational_prune: false,
         };
         let enroll = Request::Enroll {
             user: SAMPLE_USER.into(),
@@ -19667,6 +19688,7 @@ mod tests {
                 profile: "primary".into(),
                 scans: None,
                 report_enrollment: false,
+                allow_generational_prune: false,
             },
             Request::RecoverySetup {
                 user: user.into(),
@@ -21820,6 +21842,7 @@ mod tests {
                 profile: "primary".into(),
                 scans: None,
                 report_enrollment: false,
+                allow_generational_prune: false,
             },
             Request::EnrollmentSession {
                 user: user.into(),
@@ -24417,6 +24440,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -29076,6 +29100,7 @@ mod tests {
                 profile: "Face Profile 1".into(),
                 scans: None,
                 report_enrollment: false,
+                allow_generational_prune: false,
             },
             &peer(0),
             &mut e,
@@ -29087,13 +29112,25 @@ mod tests {
         let max = irlume_core::storage::MAX_SCANS_PER_PROFILE;
         let names: Vec<String> = (1..=max).map(|i| format!("Face Scan {i}")).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        write_enrollment(&sb.dir, &enrollment_with("carol", &name_refs));
+        let mut two_prof = enrollment_with("carol", &name_refs);
+        two_prof.profiles.push(irlume_core::storage::FaceProfile {
+            name: "Face Profile 2".into(),
+            scans: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| rgb_scan(n, i + 100))
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        write_enrollment(&sb.dir, &two_prof);
         match dispatch(
             Request::AddScan {
                 user: "carol".into(),
                 profile: "Face Profile 1".into(),
                 scans: None,
                 report_enrollment: false,
+                allow_generational_prune: false,
             },
             &peer(0),
             &mut e,
@@ -29104,6 +29141,68 @@ mod tests {
             ),
             other => panic!("full profile must be refused, got {other:?}"),
         }
+        // With allow_generational_prune: true, a secondary profile (idx 1) is
+        // still refused cleanly before capture.
+        match dispatch(
+            Request::AddScan {
+                user: "carol".into(),
+                profile: "Face Profile 2".into(),
+                scans: Some(5),
+                report_enrollment: true,
+                allow_generational_prune: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert!(
+                msg.contains("primary profile"),
+                "secondary profile refresh must be refused before capture: {msg}"
+            ),
+            other => panic!("secondary profile refresh must be refused, got {other:?}"),
+        }
+        // With allow_generational_prune: true on the full primary profile
+        // (idx 0), the full-profile gate passes and execution reaches the
+        // capture boundary (which fails on the test engine's nonexistent camera).
+        match dispatch(
+            Request::AddScan {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+                scans: Some(5),
+                report_enrollment: true,
+                allow_generational_prune: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => {
+                assert!(
+                    !msg.contains("already has the max"),
+                    "primary generational refresh must pass the full-profile gate: {msg}"
+                );
+                assert!(
+                    !msg.contains("primary profile"),
+                    "primary profile must be accepted for refresh: {msg}"
+                );
+            }
+            other => panic!("expected nonexistent-camera capture error, got {other:?}"),
+        }
+        // Unauthorized peer is still turned away by pregate when wrapped in
+        // BackendProfileMutation with allow_generational_prune: true.
+        let refresh_bound = Request::AddScan {
+            user: "carol".into(),
+            profile: "Face Profile 1".into(),
+            scans: Some(5),
+            report_enrollment: true,
+            allow_generational_prune: true,
+        }
+        .bind_profile_generation([0; 16]);
+        assert!(
+            matches!(
+                pregate(&refresh_bound, &peer(NOBODY)),
+                Some(Response::Error(_))
+            ),
+            "unauthorized peer must be refused for guarded refresh AddScan"
+        );
     }
 
     #[test]
@@ -33387,6 +33486,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -33486,6 +33586,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -34159,6 +34260,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -34351,6 +34453,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

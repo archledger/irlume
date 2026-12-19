@@ -115,6 +115,47 @@ pub fn verify_with_detailed_guidance(
     Ok(reply)
 }
 
+/// Send an opted-in [`Request::Authenticate`] request and drain advisory
+/// verification guidance and [`Response::BrightnessBoost`] frames until the
+/// terminal reply.
+///
+/// Rejects any request other than [`Request::Authenticate`] with
+/// `brightness_boost_opt_in: true` (`InvalidInput`). Whenever a boost was
+/// raised, invokes `on_brightness_boost(false)` on every exit (terminal reply,
+/// EOF, deadline expiry, or protocol error) so callers restore display
+/// brightness unconditionally.
+///
+/// # Errors
+/// Returns [`io::ErrorKind::InvalidInput`] for non-opted-in requests or an
+/// invalid budget, and transport, deadline, or protocol errors.
+pub fn authenticate_with_brightness_boost(
+    request: &Request,
+    budget: Duration,
+    progress: impl FnMut(AuthGuidance),
+    on_brightness_boost: impl FnMut(bool),
+) -> io::Result<Response> {
+    let detailed = match request {
+        Request::Authenticate {
+            brightness_boost_opt_in: true,
+            guidance,
+            extended_guidance,
+            ..
+        } => *guidance && *extended_guidance,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "authenticate_with_brightness_boost requires Request::Authenticate with brightness_boost_opt_in: true",
+            ));
+        }
+    };
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid reply budget"))?;
+    let (reply, _) =
+        send_guided_with_boost_once(request, deadline, detailed, progress, on_brightness_boost)?;
+    Ok(reply)
+}
+
 fn send_guided_once(
     request: &Request,
     deadline: Instant,
@@ -130,6 +171,24 @@ fn send_guided_once(
         .map_err(map_connect_failure)?;
     write_before_deadline(&stream, &line, deadline)?;
     read_guided_with_flag(&stream, deadline, detailed, progress)
+}
+
+fn send_guided_with_boost_once(
+    request: &Request,
+    deadline: Instant,
+    detailed: bool,
+    progress: impl FnMut(AuthGuidance),
+    on_brightness_boost: impl FnMut(bool),
+) -> io::Result<(Response, bool)> {
+    let line = serialize_request(request)?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "daemon reply timed out"))?;
+    let stream = connect_with_timeout(&socket_path(), remaining.min(CONNECT_TIMEOUT))
+        .map_err(map_connect_failure)?;
+    write_before_deadline(&stream, &line, deadline)?;
+    read_guided_with_flag_and_boost(&stream, deadline, detailed, progress, on_brightness_boost)
 }
 
 #[cfg(test)]
@@ -268,7 +327,6 @@ fn read_guided_with_flag(
     read_guided_inner(stream, deadline, detailed, false, progress, |_| {})
 }
 
-#[cfg(test)]
 pub(super) fn read_guided_with_flag_and_boost(
     stream: &UnixStream,
     deadline: Instant,

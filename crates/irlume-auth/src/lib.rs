@@ -9653,10 +9653,7 @@ impl Engine {
         self.last_attempt_situation.map(attempt_situation_label)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "attempt loop forwards policy, held pair, diagnostics, optional RGB-only brightness boost guard, and cost accumulator"
-    )]
+    #[allow(clippy::too_many_arguments)]
     fn authentication_attempt_loop<'c, 'd>(
         &mut self,
         enr: &irlume_core::storage::Enrollment,

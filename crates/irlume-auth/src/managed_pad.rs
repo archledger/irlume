@@ -625,12 +625,13 @@ impl Engine {
             |_, _, _| {},
             diagnostics,
             now,
+            &mut 0,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "managed collector threads injectable pair owner, deadline, capture callback, ADR-0048 ROI hook, AE-oscillation reset hook, diagnostics, and clock"
+        reason = "managed collector threads injectable pair owner, deadline, capture callback, ADR-0048 ROI hook, AE-oscillation reset hook, diagnostics, clock, and request-scoped AE retry counter"
     )]
     pub(super) fn collect_concurrent_with_pair_roi_and_ae<P>(
         &mut self,
@@ -654,6 +655,7 @@ impl Engine {
         mut on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P, bool),
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
+        exposure_retries_used: &mut usize,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let mut hints = diagnostics.wants_verification_guidance().then(|| {
             guidance::ActiveGuidance::new(
@@ -668,7 +670,6 @@ impl Engine {
         let mut brightness_tracker = ae_convergence::DualStreamBrightnessTracker::default();
         let mut pending_samples = 0usize;
         let mut presence_retries = 0usize;
-        let mut exposure_retries_used = 0usize;
         let mut costliest_sample = std::time::Duration::ZERO;
         loop {
             state.engine.check_request_active()?;
@@ -729,11 +730,11 @@ impl Engine {
                     let min_budget = costliest_sample
                         .saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD);
                     if ae_convergence::ae_oscillation_retry_enabled()
-                        && exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
+                        && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
                         && brightness_tracker.is_oscillating()
                         && remaining >= min_budget
                     {
-                        exposure_retries_used += 1;
+                        *exposure_retries_used += 1;
                         pending_samples = 0;
                         state.engine.vit_scores.clear();
                         on_ae_oscillation_reset(state.engine, pair, presence_retries == 0);
@@ -771,7 +772,7 @@ impl Engine {
                     matches!(retry_kind, OutcomeKind::NoFace | OutcomeKind::Uncertain);
                 let mut ae_retry_eligible = ae_kind_allowed
                     && ae_convergence::ae_oscillation_retry_enabled()
-                    && exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
+                    && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
                     && brightness_tracker.is_oscillating()
                     && remaining >= min_ae_budget;
                 let presence_budget_ok = presence_retries < MAX_HELD_PRESENCE_RETRIES
@@ -838,7 +839,7 @@ impl Engine {
                                 }
                                 ae_retry_eligible = ae_kind_allowed
                                     && ae_convergence::ae_oscillation_retry_enabled()
-                                    && exposure_retries_used
+                                    && *exposure_retries_used
                                         < ae_convergence::MAX_AE_OSCILLATION_RETRIES
                                     && brightness_tracker.is_oscillating()
                                     && remaining >= min_ae_budget;
@@ -847,7 +848,7 @@ impl Engine {
                     }
                 }
                 if !roi_applied && ae_retry_eligible {
-                    exposure_retries_used += 1;
+                    *exposure_retries_used += 1;
                     on_ae_oscillation_reset(state.engine, pair, presence_retries == 0);
                     let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
                     brightness_tracker.clear();
@@ -899,6 +900,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         deadline: Instant,
         held_pair_failed: &mut bool,
+        exposure_retries_used: &mut usize,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -915,6 +917,7 @@ impl Engine {
             operation,
             deadline,
             held_pair_failed,
+            exposure_retries_used,
             diagnostics,
         );
         state.retain_facts = result.is_ok();
@@ -932,6 +935,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         deadline: Instant,
         held_pair_failed: &mut bool,
+        exposure_retries_used: &mut usize,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -1054,6 +1058,7 @@ impl Engine {
                         },
                         diagnostics,
                         Instant::now,
+                        exposure_retries_used,
                     )
                 },
                 diagnostics,

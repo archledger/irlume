@@ -2410,6 +2410,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
             },
             &(),
             || clock.get(),
+            &mut 0,
         )
         .ok()
         .expect("oscillating pending should settle cleanly after capped retry");
@@ -2450,6 +2451,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
             |_, _, _| steady_resets += 1,
             &(),
             || clock2.get(),
+            &mut 0,
         )
         .ok()
         .expect("steady pending should settle");
@@ -2523,6 +2525,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
             |_, _, _| roi_ae_resets += 1,
             &(),
             || clock3.get(),
+            &mut 0,
         )
         .ok()
         .expect("ROI scenario should settle");
@@ -2607,6 +2610,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 |_, _, _| bad_resets += 1,
                 &(),
                 || clk.get(),
+                &mut 0,
             )
             .ok()
             .expect("excluded refusal case must return directly");
@@ -2673,6 +2677,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 |_, _, reset_windows| prior_reset_flags.push(reset_windows),
                 &(),
                 || clk.get(),
+                &mut 0,
             )
             .ok()
             .expect("prior presence retry + AE retry should settle");
@@ -2736,6 +2741,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 |_, _, _| tight_resets += 1,
                 &(),
                 || clk.get(),
+                &mut 0,
             )
             .ok()
             .expect("tight deadline case must settle");
@@ -2773,11 +2779,58 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                 |_, _, _| off_resets += 1,
                 &(),
                 || clk_off.get(),
+                &mut 0,
             )
             .ok()
             .expect("rollback disabled should settle");
         assert_eq!(off_resets, 0);
         assert_eq!(off_calls, VIT_PAD_VOTE_N);
+    }
+
+    // 9. Request-scoped budget: two back-to-back collections in the same outer
+    // authentication request share exposure_retries_used and grant at most 1
+    // ae_oscillation_retry total across both collections.
+    {
+        let mut request_exposure_retries = 0usize;
+        let mut total_resets = 0usize;
+        let clk_req = std::cell::Cell::new(start);
+        for _collection in 0..2 {
+            let mut c_calls = 0usize;
+            let _ = engine
+                .collect_concurrent_with_pair_roi_and_ae(
+                    &mut unit,
+                    deadline,
+                    |engine, _, _| {
+                        c_calls += 1;
+                        clk_req.set(clk_req.get() + Duration::from_millis(100));
+                        let b = [80.0, 120.0, 160.0, 200.0, 240.0][(c_calls - 1) % 5];
+                        engine.last_sample_brightness =
+                            Some(crate::ae_convergence::SampleFaceBrightness {
+                                rgb: Some(b),
+                                raw_ir: Some(b),
+                            });
+                        Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::RgbPadPending,
+                            "pending",
+                        )))
+                    },
+                    |_, _, _, _, _| Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported),
+                    |_, _, _| total_resets += 1,
+                    &(),
+                    || clk_req.get(),
+                    &mut request_exposure_retries,
+                )
+                .ok()
+                .expect("request-scoped collection should settle");
+        }
+        assert_eq!(
+            request_exposure_retries, 1,
+            "shared request-scoped counter must stay at 1"
+        );
+        assert_eq!(
+            total_resets, 1,
+            "second collection in the same request must not grant a second ae_oscillation_retry"
+        );
     }
 
     engine.ir_available = previous_ir;

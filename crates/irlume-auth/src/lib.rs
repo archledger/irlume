@@ -9482,6 +9482,7 @@ impl Engine {
         Option<DeferredSessionRelease<'c, 'd>>,
     ) {
         let mut first = true;
+        let mut exposure_retries_used = 0usize;
         self.authentication_attempt_loop_with(
             deadline,
             window,
@@ -9512,6 +9513,7 @@ impl Engine {
                             camera_operation,
                             deadline,
                             &mut held_pair_failed,
+                            &mut exposure_retries_used,
                             diagnostics,
                         );
                         deferred = release.map(|mut release| {

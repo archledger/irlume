@@ -8355,7 +8355,11 @@ impl Engine {
             None
         };
         let flat_cross = if irlume_common::dbglog::on() && !stale_pair {
-            let reading = flat_cross_of(ir_stats.raw_frame_snapshot.as_ref(), ir_top.as_ref());
+            let reading = oriented_flat_cross_of(
+                ir_stats.raw_frame_snapshot.as_ref(),
+                ir_top.as_ref(),
+                ir.sensor_rotation(),
+            );
             if let Some(ref r) = reading {
                 irlume_camera::flat_cross::record_shadow_telemetry(r);
             }
@@ -14186,6 +14190,7 @@ pub fn saturated_frac_of(
 
 /// Shadow-only evaluation of the rail-independent, eye-masked radius-2
 /// flat-cross saturation detector over the raw pre-decode IR gate frame.
+/// The face coordinates must match the unrotated sensor snapshot.
 /// Never alters `ir_ceiling_known`, `ir_saturated_frac`, or any PAD/exposure
 /// decision (`#358` / ADR-0031).
 #[must_use]
@@ -14193,10 +14198,24 @@ pub fn flat_cross_of(
     raw_snapshot: Option<&irlume_camera::RawIrFrameSnapshot>,
     ir_face: Option<&irlume_vision::Detection>,
 ) -> Option<irlume_camera::FlatCrossSaturation> {
+    oriented_flat_cross_of(
+        raw_snapshot,
+        ir_face,
+        irlume_camera::sensor_mount::SensorRotation::Deg0,
+    )
+}
+
+fn oriented_flat_cross_of(
+    raw_snapshot: Option<&irlume_camera::RawIrFrameSnapshot>,
+    ir_face: Option<&irlume_vision::Detection>,
+    rotation: irlume_camera::sensor_mount::SensorRotation,
+) -> Option<irlume_camera::FlatCrossSaturation> {
     let snapshot = raw_snapshot?;
     let face = ir_face?;
     let landmarks = face.landmarks.map(|(x, y)| [x, y]);
-    irlume_camera::flat_cross::evaluate_flat_cross_saturation(snapshot, &face.bbox, &landmarks)
+    irlume_camera::flat_cross::evaluate_oriented_flat_cross_saturation(
+        snapshot, &face.bbox, &landmarks, rotation,
+    )
 }
 
 /// Face width as a fraction of frame width: the framing guide's `face_frac`,

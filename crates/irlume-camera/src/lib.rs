@@ -66,6 +66,7 @@ pub mod ir_emitter;
 pub mod ir_metadata;
 pub mod ir_roi;
 mod ir_target;
+pub mod sensor_mount;
 pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, IrTargetError};
 mod hostfs;
 pub mod lease;
@@ -320,16 +321,36 @@ pub struct Frame {
     /// BOTH sensors need this: the RGB and IR frames of one decision come from
     /// separate streams that can drift apart without it.
     pub captured: CaptureWindow,
+    sensor_rotation: sensor_mount::SensorRotation,
     provenance: frame_provenance::RuntimeFrameProvenance,
 }
 
 impl Frame {
+    #[cfg(any(test, feature = "test-support"))]
     fn from_provenance(
         width: u32,
         height: u32,
         spectrum: Spectrum,
         data: Vec<u8>,
         provenance: frame_provenance::RuntimeFrameProvenance,
+    ) -> irlume_common::Result<Self> {
+        Self::from_provenance_oriented(
+            width,
+            height,
+            spectrum,
+            data,
+            provenance,
+            sensor_mount::SensorRotation::Deg0,
+        )
+    }
+
+    fn from_provenance_oriented(
+        width: u32,
+        height: u32,
+        spectrum: Spectrum,
+        data: Vec<u8>,
+        provenance: frame_provenance::RuntimeFrameProvenance,
+        sensor_rotation: sensor_mount::SensorRotation,
     ) -> irlume_common::Result<Self> {
         let expected_role = match spectrum {
             Spectrum::Rgb => contracts::StreamRole::Rgb,
@@ -340,7 +361,9 @@ impl Frame {
                 "frame spectrum disagrees with runtime provenance role".into(),
             ));
         }
-        if (provenance.format().width(), provenance.format().height()) != (width, height) {
+        let expected_dims = sensor_rotation
+            .oriented_dims(provenance.format().width(), provenance.format().height());
+        if expected_dims != (width, height) {
             return Err(Error::Hardware(
                 "frame geometry disagrees with validated runtime format".into(),
             ));
@@ -352,8 +375,16 @@ impl Frame {
             spectrum,
             data,
             captured,
+            sensor_rotation,
             provenance,
         })
+    }
+
+    /// Counter-clockwise sensor mount rotation correction already applied to
+    /// `self.data` (from `V4L2_CID_CAMERA_SENSOR_ROTATION`, `Deg0` when absent).
+    #[must_use]
+    pub const fn sensor_rotation(&self) -> sensor_mount::SensorRotation {
+        self.sensor_rotation
     }
 
     /// Trusted runtime evidence transactionally attached to this frame.
@@ -648,6 +679,37 @@ pub struct IrCaptureStats {
     /// gate frame (`#238`), retained for rail-independent flat-cross shadow
     /// telemetry (`None` for compressed `MJPG` or synthetic fixtures).
     pub raw_frame_snapshot: Option<RawIrFrameSnapshot>,
+}
+
+impl IrCaptureStats {
+    fn orient_decoded_frames(
+        mut self,
+        rotation: sensor_mount::SensorRotation,
+        w: u32,
+        h: u32,
+        device: &str,
+    ) -> irlume_common::Result<Self> {
+        for (name, pixels) in [
+            ("saturation", self.saturation_frame.as_mut()),
+            ("ambient partner", self.ambient_partner_frame.as_mut()),
+            (
+                "ambient bracket",
+                self.ambient_bracket_partner.as_mut().map(|b| &mut b.frame),
+            ),
+        ] {
+            if let Some(buf) = pixels {
+                *buf = rotation
+                    .rotate_pixels(std::mem::take(buf), w, h, 1)
+                    .ok_or_else(|| {
+                        Error::Hardware(format!(
+                            "{device}: IR {name} frame length disagrees with {w}x{h}"
+                        ))
+                    })?
+                    .2;
+            }
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -8793,6 +8855,8 @@ pub struct RgbCamera {
     usb_endpoint: Option<UsbStreamEndpointInfo>,
     /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
     profile_parallel: Option<bool>,
+    /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
+    sensor_mount: sensor_mount::SensorMount,
 }
 
 /// Read-only USB streaming endpoint topology derived once at open from the
@@ -8946,6 +9010,7 @@ impl RgbCamera {
         let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
         let preferred_interval = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt);
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
+        let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
         let interval = negotiate_interval_after_format_with_preference(
             &state,
             device,
@@ -8968,7 +9033,14 @@ impl RgbCamera {
             accepted_interval: interval.accepted,
             usb_endpoint: fd_context.as_ref().map(usb_stream_endpoint_info),
             profile_parallel,
+            sensor_mount,
         })
+    }
+
+    /// Read-only sensor mount orientation and CCW rotation queried at open.
+    #[must_use]
+    pub const fn sensor_mount(&self) -> sensor_mount::SensorMount {
+        self.sensor_mount
     }
 
     /// Start streaming. The returned session holds the buffers and the running
@@ -9680,7 +9752,8 @@ impl<'a> RgbSession<'a> {
             frame_provenance::ValidatedFormatIdentity::from_stable_format(&self.cam.negotiated);
         let ae_satisfied = self.ae_warmup_satisfied();
         let lease = self.cam.lease.clone();
-        capture_rgb_burst_from_stream(
+        let rotation = self.cam.sensor_mount.effective_rotation();
+        capture_rgb_burst_from_stream_oriented(
             &mut self.stream,
             n,
             ae_satisfied,
@@ -9688,6 +9761,7 @@ impl<'a> RgbSession<'a> {
             chosen,
             w,
             h,
+            rotation,
             binding,
             format,
             || {
@@ -9787,6 +9861,7 @@ fn warm_up_ae_discards<S: ValidatedStream>(
 /// post-AE-warmup probe frames when fresh and floor-passing and dequeuing only
 /// the remaining frames fresh through the exact same decoder and provenance
 /// checks.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper carries stream, burst count, warmup gate, negotiated format identity, binding, and endpoint check"
@@ -9799,6 +9874,38 @@ fn capture_rgb_burst_from_stream<S: ValidatedStream>(
     chosen: [u8; 4],
     w: u32,
     h: u32,
+    binding: frame_provenance::FrameBinding,
+    format: frame_provenance::ValidatedFormatIdentity,
+    check_endpoint: impl FnMut() -> irlume_common::Result<()>,
+) -> irlume_common::Result<Vec<Frame>> {
+    capture_rgb_burst_from_stream_oriented(
+        stream,
+        n,
+        ae_warmup_satisfied,
+        device,
+        chosen,
+        w,
+        h,
+        sensor_mount::SensorRotation::Deg0,
+        binding,
+        format,
+        check_endpoint,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries stream, burst count, warmup gate, negotiated format identity, sensor rotation, binding, and endpoint check"
+)]
+fn capture_rgb_burst_from_stream_oriented<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    n: usize,
+    ae_warmup_satisfied: bool,
+    device: &str,
+    chosen: [u8; 4],
+    w: u32,
+    h: u32,
+    rotation: sensor_mount::SensorRotation,
     binding: frame_provenance::FrameBinding,
     format: frame_provenance::ValidatedFormatIdentity,
     mut check_endpoint: impl FnMut() -> irlume_common::Result<()>,
@@ -9876,12 +9983,16 @@ fn capture_rgb_burst_from_stream<S: ValidatedStream>(
             contracts::IlluminationProvenance::Unknown,
             rate_evidence,
         )?;
-        frames.push(Frame::from_provenance(
-            w,
-            h,
+        let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 3).ok_or_else(|| {
+            Error::Hardware(format!("{device}: RGB frame length disagrees with {w}x{h}"))
+        })?;
+        frames.push(Frame::from_provenance_oriented(
+            out_w,
+            out_h,
             Spectrum::Rgb,
             data,
             provenance,
+            rotation,
         )?);
     }
     Ok(frames)
@@ -11249,7 +11360,19 @@ fn median_frame(mut frames: Vec<Frame>) -> irlume_common::Result<Frame> {
     if frames.len() <= 1 {
         return Ok(frames.pop().expect("median_frame: empty burst"));
     }
-    let (w, h, spectrum) = (frames[0].width, frames[0].height, frames[0].spectrum);
+    let (w, h, spectrum, rotation) = (
+        frames[0].width,
+        frames[0].height,
+        frames[0].spectrum,
+        frames[0].sensor_rotation,
+    );
+    if frames.iter().any(|f| {
+        f.width != w || f.height != h || f.spectrum != spectrum || f.sensor_rotation != rotation
+    }) {
+        return Err(Error::Hardware(
+            "RGB median burst frames disagreed on geometry, spectrum, or sensor rotation".into(),
+        ));
+    }
     let len = frames.iter().map(|f| f.data.len()).min().unwrap_or(0);
     let mut out = vec![0u8; len];
     match frames.as_slice() {
@@ -11291,7 +11414,7 @@ fn median_frame(mut frames: Vec<Frame>) -> irlume_common::Result<Frame> {
         contributors,
         frame_provenance::ContributorSelection::ReducedOverAll,
     )?;
-    Frame::from_provenance(w, h, spectrum, out, provenance)
+    Frame::from_provenance_oriented(w, h, spectrum, out, provenance, rotation)
 }
 
 const IR_W: u32 = 640;
@@ -11482,6 +11605,8 @@ pub struct IrCamera {
     usb_endpoint: Option<UsbStreamEndpointInfo>,
     /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
     profile_parallel: Option<bool>,
+    /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
+    sensor_mount: sensor_mount::SensorMount,
 }
 
 fn nexigo_ir_recheck_contract(
@@ -11570,6 +11695,7 @@ impl IrCamera {
         let runtime_profiles = profiles::runtime_profiles();
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
+        let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -11588,7 +11714,14 @@ impl IrCamera {
             card,
             usb_endpoint,
             profile_parallel,
+            sensor_mount,
         })
+    }
+
+    /// Read-only sensor mount orientation and CCW rotation queried at open.
+    #[must_use]
+    pub const fn sensor_mount(&self) -> sensor_mount::SensorMount {
+        self.sensor_mount
     }
 
     /// The stream this open camera negotiated. See [`negotiated_stream`].
@@ -12077,10 +12210,17 @@ impl IrSession<'_> {
     }
 
     /// Lazily apply washout-only native-IR UVC 1.50 Face-AE ROI between bursts
-    /// (ADR-0048). Returns a coarse share-safe outcome without failing capture.
+    /// (ADR-0048). Maps `norm_bbox` from upright frame coordinates back into
+    /// raw sensor coordinates when `V4L2_CID_CAMERA_SENSOR_ROTATION` is non-zero.
+    /// Returns a coarse share-safe outcome without failing capture.
     pub fn apply_face_roi(&mut self, norm_bbox: [f32; 4]) -> ir_roi::RoiApplyOutcome {
         let dev = &self.cam.dev;
-        self._roi.apply_face_roi(norm_bbox, || {
+        let sensor_bbox = self
+            .cam
+            .sensor_mount
+            .effective_rotation()
+            .unrotate_norm_bbox_to_sensor(norm_bbox);
+        self._roi.apply_face_roi(sensor_bbox, || {
             privacy_permits_ir_capture(privacy_state(dev)).is_ok()
         })
     }
@@ -12774,6 +12914,10 @@ impl IrSession<'_> {
             }
         }
         let grey = best.ok_or_else(|| Error::Hardware("no IR frames captured".into()))?;
+        let rotation = self.cam.sensor_mount.effective_rotation();
+        let (out_w, out_h, grey) = rotation.rotate_pixels(grey, w, h, 1).ok_or_else(|| {
+            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
+        })?;
         let contributors = dequeue_evidence
             .into_iter()
             .zip(provenance_flags.iter().copied())
@@ -12802,7 +12946,14 @@ impl IrSession<'_> {
         );
         let provenance = checked_aggregate_provenance(contributors, selection)?;
         Ok((
-            Frame::from_provenance(w, h, Spectrum::Ir, grey, provenance)?,
+            Frame::from_provenance_oriented(
+                out_w,
+                out_h,
+                Spectrum::Ir,
+                grey,
+                provenance,
+                rotation,
+            )?,
             IrCaptureStats {
                 saturation_frame,
                 ambient_partner_frame,
@@ -12826,7 +12977,8 @@ impl IrSession<'_> {
                 capture_stats,
                 illumination_metadata_inverted: metadata_inverted,
                 raw_frame_snapshot,
-            },
+            }
+            .orient_decoded_frames(rotation, w, h, device)?,
         ))
     }
 
@@ -13949,6 +14101,7 @@ pub mod ir_probe {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let format = super::frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
         let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
+        let rotation = super::sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
         // DECLARED before the stream, ASSIGNED after it opens. Locals drop in
         // reverse declaration order, so `stream` drops first and stops the
         // stream, and only then does this guard put the control back; declaring
@@ -14017,8 +14170,21 @@ pub mod ir_probe {
                 let data = dec.decode(payload, w, h).map_err(|error| {
                     super::Error::Hardware(format!("{device}: MJPEG decode failed: {error}"))
                 })?;
+                let (out_w, out_h, data) =
+                    rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
+                        super::Error::Hardware(format!(
+                            "{device}: IR frame length disagrees with {w}x{h}"
+                        ))
+                    })?;
                 Ok((
-                    Frame::from_provenance(w, h, Spectrum::Ir, data, provenance)?,
+                    Frame::from_provenance_oriented(
+                        out_w,
+                        out_h,
+                        Spectrum::Ir,
+                        data,
+                        provenance,
+                        rotation,
+                    )?,
                     t0.elapsed().as_secs_f64() * 1000.0,
                 ))
             },
@@ -14380,6 +14546,7 @@ pub fn capture_ir_streaming<B>(
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
     let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
+    let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
     // Declare before image allocation for setup-error cleanup. Before the
     // first dequeue, IrCaptureResources takes all three owners and explicitly
     // stops image production, closes metadata, then releases the image ring.
@@ -14487,7 +14654,17 @@ pub fn capture_ir_streaming<B>(
             illumination_provenance(illumination),
             rate_evidence,
         )?;
-        let frame = Frame::from_provenance(w, h, Spectrum::Ir, data, provenance)?;
+        let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
+            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
+        })?;
+        let frame = Frame::from_provenance_oriented(
+            out_w,
+            out_h,
+            Spectrum::Ir,
+            data,
+            provenance,
+            rotation,
+        )?;
         if let std::ops::ControlFlow::Break(b) = on_frame(IrStreamFrame { frame, mean }) {
             return Ok(Some(b));
         }
@@ -14535,6 +14712,7 @@ pub fn capture_ir_sequence(
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
     let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
+    let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
     // Declare before image allocation for setup-error cleanup. Before the
     // first dequeue, IrCaptureResources takes all three owners and explicitly
     // stops image production, closes metadata, then releases the image ring.
@@ -14676,12 +14854,16 @@ pub fn capture_ir_sequence(
                 frame_provenance::ContributorSelection::Selected { index: best_index },
             )?
         };
-        frames.push(Frame::from_provenance(
-            w,
-            h,
+        let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
+            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
+        })?;
+        frames.push(Frame::from_provenance_oriented(
+            out_w,
+            out_h,
             Spectrum::Ir,
             data,
             provenance,
+            rotation,
         )?);
     }
     // A short return is a CAPTURE fault, not a quiet fact about the scene: the
@@ -23072,6 +23254,116 @@ mod tests {
         frame_at(data, std::time::Instant::now())
     }
 
+    #[test]
+    fn from_provenance_oriented_and_median_frame_handle_transposed_rotations() {
+        let make_oriented = |seq: u32,
+                             micros: i64,
+                             raw_w: u32,
+                             raw_h: u32,
+                             rot: sensor_mount::SensorRotation,
+                             fill: u8| {
+            let mut seq_tracker = frame_provenance::SequenceTracker::new();
+            let mut ts_tracker = frame_provenance::TimestampTracker::new();
+            let mut last_seq = None;
+            let mut last_ts = None;
+            for step in 1..=seq {
+                last_seq = Some(seq_tracker.observe(step).unwrap());
+                last_ts = Some(
+                    ts_tracker
+                        .observe(
+                            micros - i64::from(seq - step) * 33_000,
+                            frame_provenance::TimestampClock::Monotonic,
+                            frame_provenance::TimestampSource::EndOfFrame,
+                        )
+                        .unwrap(),
+                );
+            }
+            let raw_bytes = (raw_w * raw_h * 3) as usize;
+            let meta = v4l::buffer::Metadata {
+                bytesused: raw_bytes as u32,
+                sequence: seq,
+                timestamp: v4l::timestamp::Timestamp::new(0, micros),
+                flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                ..Default::default()
+            };
+            let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&meta, raw_bytes).unwrap();
+            let binding = frame_provenance::FrameBinding::new(
+                contracts::CameraInstanceId::new("a".repeat(32)).unwrap(),
+                contracts::CameraGeneration::new(1).unwrap(),
+                contracts::StreamRole::Rgb,
+            );
+            let mut stable = v4l::Format::new(raw_w, raw_h, v4l::FourCC::new(b"YUYV"));
+            stable.stride = raw_w * 2;
+            stable.size = raw_w * raw_h * 2;
+            let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&stable);
+            let seq_obs = last_seq.unwrap();
+            let ts_obs = last_ts.unwrap();
+            let provenance = checked_single_provenance(
+                binding,
+                format,
+                facts,
+                seq_obs,
+                ts_obs,
+                std::time::Instant::now(),
+                contracts::IlluminationProvenance::Unknown,
+                frame_provenance::DeliveredRateEvidence::new(
+                    contracts::StreamRole::Rgb,
+                    (1, 30),
+                    (1, 30),
+                    (10, 1),
+                    98,
+                    30,
+                    1_000_000,
+                    (30, 1),
+                    33_333,
+                    true,
+                    &seq_obs,
+                    &ts_obs,
+                ),
+            )
+            .unwrap();
+            let (out_w, out_h, data) = rot
+                .rotate_pixels(vec![fill; raw_bytes], raw_w, raw_h, 3)
+                .unwrap();
+            Frame::from_provenance_oriented(out_w, out_h, Spectrum::Rgb, data, provenance, rot)
+        };
+
+        // Transposed 90 deg and 270 deg CCW frames (raw 4x2 -> upright 2x4) pass
+        // provenance, split_capture::frame_contract_fault, and median_frame.
+        for rot in [
+            sensor_mount::SensorRotation::Deg90,
+            sensor_mount::SensorRotation::Deg270,
+        ] {
+            let f1 = make_oriented(1, 100_000, 4, 2, rot, 10).unwrap();
+            let f2 = make_oriented(2, 133_000, 4, 2, rot, 30).unwrap();
+            let f3 = make_oriented(3, 166_000, 4, 2, rot, 20).unwrap();
+            assert_eq!((f1.width, f1.height), (2, 4));
+            assert_eq!(f1.sensor_rotation(), rot);
+            assert_eq!(
+                split_capture::frame_contract_fault(&f1, f1.provenance().binding(), Spectrum::Rgb),
+                None,
+                "split_capture::frame_contract_fault must accept transposed {rot:?} frames"
+            );
+            let med = median_frame(vec![f1, f2, f3]).expect("transposed median succeeds");
+            assert_eq!((med.width, med.height), (2, 4));
+            assert_eq!(med.sensor_rotation(), rot);
+            assert!(med.data.iter().all(|&b| b == 20));
+            assert_eq!(
+                split_capture::frame_contract_fault(
+                    &med,
+                    med.provenance().binding(),
+                    Spectrum::Rgb,
+                ),
+                None
+            );
+        }
+
+        // Mismatched rotation between burst frames must be rejected.
+        let a = make_oriented(1, 100_000, 2, 2, sensor_mount::SensorRotation::Deg0, 10).unwrap();
+        let b = make_oriented(2, 133_000, 2, 2, sensor_mount::SensorRotation::Deg90, 20).unwrap();
+        assert!(median_frame(vec![a, b]).is_err());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn runtime_gate_frame(
         role: contracts::StreamRole,
@@ -24042,6 +24334,29 @@ mod tests {
             concurrent_measurement: None,
         };
         assert!(!unattempted.concurrent_impossible());
+    }
+
+    #[test]
+    fn rotation_keeps_decoded_ir_partners_aligned() {
+        let mut capture = stats(120.0);
+        capture.saturation_frame = Some(vec![1, 2, 3, 4, 5, 6]);
+        capture.ambient_partner_frame = Some(vec![7, 8, 9, 10, 11, 12]);
+        capture.ambient_bracket_partner = Some(AmbientBracketPartner {
+            frame: vec![13, 14, 15, 16, 17, 18],
+            alpha: 0.25,
+            span_us: 80_000,
+        });
+        let upright = capture
+            .orient_decoded_frames(sensor_mount::SensorRotation::Deg90, 3, 2, "synthetic")
+            .unwrap();
+        assert_eq!(upright.saturation_frame.unwrap(), [3, 6, 2, 5, 1, 4]);
+        assert_eq!(
+            upright.ambient_partner_frame.unwrap(),
+            [9, 12, 8, 11, 7, 10]
+        );
+        let bracket = upright.ambient_bracket_partner.unwrap();
+        assert_eq!(bracket.frame, [15, 18, 14, 17, 13, 16]);
+        assert_eq!((bracket.alpha, bracket.span_us), (0.25, 80_000));
     }
 
     fn stats(lit: f32) -> IrCaptureStats {

@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Query read-only `V4L2_CID_CAMERA_ORIENTATION` (`0x009a_0922`) and
+  `V4L2_CID_CAMERA_SENSOR_ROTATION` (`0x009a_0923`, CCW `{0, 90, 180, 270}`)
+  on already-opened capture handles (`irlume-camera::sensor_mount`), applying
+  zero-copy pass-through at `0 deg`, rotating decoded RGB and winning IR frames
+  upright after `YuyvContentLatch::observe` and decode (preserving V4L2 raw
+  format provenance), logging a diagnostic warning for `BACK` sensors, and
+  applying inverse CCW mapping in `IrSession::apply_face_roi` before ADR-0048
+  UVC 1.50 ROI computation.
+
 - Add opt-in 1-lit-frame lookahead facial-centroid interpolation across
   intervening dark ambient frames for motion-compensated IR ambient subtraction
   (`IRLUME_IR_AMBIENT_SUBTRACT=1`), using consecutive captured buffers

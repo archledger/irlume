@@ -10156,27 +10156,62 @@ fn best_rgb_640x480_frame(
 
 fn best_sibling_ir_frame(
     frames: &[uvc_descriptor::VsUncompressedFrame],
+    ir_attested: bool,
 ) -> Option<uvc_descriptor::VsUncompressedFrame> {
-    const TARGET_AREA: u64 = 640 * 480;
-    frames
+    let valid: Vec<uvc_descriptor::VsUncompressedFrame> = frames
         .iter()
         .copied()
         .filter(|f| f.width > 0 && f.height > 0 && f.default_frame_interval_100ns > 0)
-        .min_by_key(|f| {
-            let format_rank: u8 = match &f.fourcc {
-                b"GREY" => 0,
-                b"Y16 " => 1,
-                b"NV12" => 2,
-                b"YUYV" => 3,
-                _ => 4,
-            };
-            let area = u64::from(f.width) * u64::from(f.height);
-            (
-                format_rank,
-                area.abs_diff(TARGET_AREA),
-                f.default_frame_interval_100ns,
-            )
-        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    // Mirror IR_CANDIDATES priority (excluding lab-gated MJPG, which is never
+    // in `uncompressed_frames`) so we estimate the exact format capture opens.
+    let candidate_rank = |fourcc: &[u8; 4]| -> (usize, Option<IrPixel>) {
+        IR_CANDIDATES
+            .iter()
+            .enumerate()
+            .find(|(_, (cand, pix))| *cand == fourcc && *pix != IrPixel::MjpgLuma)
+            .map_or((usize::MAX, None), |(idx, (_, pix))| (idx, Some(*pix)))
+    };
+
+    let (best_rank, winning_pix) = valid
+        .iter()
+        .map(|f| candidate_rank(&f.fourcc))
+        .min_by_key(|&(rank, _)| rank)?;
+
+    let matching: Vec<uvc_descriptor::VsUncompressedFrame> = valid
+        .iter()
+        .copied()
+        .filter(|f| candidate_rank(&f.fourcc).0 == best_rank)
+        .collect();
+
+    let (req_w, req_h) = match winning_pix {
+        Some(pix) => {
+            let offered_fourccs: Vec<[u8; 4]> = valid.iter().map(|f| f.fourcc).collect();
+            let sizes: Vec<(u32, u32)> = matching
+                .iter()
+                .map(|f| (u32::from(f.width), u32::from(f.height)))
+                .collect();
+            let (req, _) = ir_candidate_request(pix, &offered_fourccs, || ir_attested, || sizes);
+            req
+        }
+        None => (IR_W, IR_H),
+    };
+
+    // Match Linux uvcvideo's `uvc_v4l2_try_format` discrete frame selection:
+    // minimize non-overlapping area `w*h + rw*rh - 2*min(w,rw)*min(h,rh)`.
+    let rw = u64::from(req_w);
+    let rh = u64::from(req_h);
+    matching.into_iter().min_by_key(|f| {
+        let w = u64::from(f.width);
+        let h = u64::from(f.height);
+        let overlap = w.min(rw) * h.min(rh);
+        let non_overlap = (w * h + rw * rh).saturating_sub(2 * overlap);
+        (non_overlap, f.default_frame_interval_100ns)
+    })
 }
 
 /// Passively evaluate whether an unqualified composite USB 2.0 RGB+IR camera
@@ -10227,7 +10262,12 @@ fn evaluate_usb2_rgb_bandwidth(
     };
 
     if let Some(yuyv_frame) = best_rgb_640x480_frame(&rgb_vs.uncompressed_frames, *b"YUYV", None) {
-        if let Some(req) = uvc_descriptor::hs_uncompressed_bytes_per_uframe(&yuyv_frame) {
+        // Non-BRIO RGB cameras retain their factory-default YUYV interval (no
+        // 30 fps interval cap is negotiated by rgb_interval_preference_for_context),
+        // so estimate YUYV bandwidth at `default_frame_interval_100ns`.
+        if let Some(req) =
+            uvc_descriptor::hs_uncompressed_bytes_per_uframe_at_default_interval(&yuyv_frame)
+        {
             out.yuyv_alt_bytes = uvc_descriptor::select_hs_isoch_alt(rgb_alts, req)
                 .map(|a| u32::from(a.hs_bytes_per_uframe));
         }
@@ -10263,12 +10303,12 @@ fn evaluate_usb2_rgb_bandwidth(
             else {
                 return None;
             };
-            let is_ir = uvc_descriptor::ir_function_evidence(&view, vc.vc_interface).is_ok()
-                || ir_vs.uncompressed_frames.iter().any(|f| f.is_ms_ir_guid);
+            let ir_attested = uvc_descriptor::ir_function_evidence(&view, vc.vc_interface).is_ok();
+            let is_ir = ir_attested || ir_vs.uncompressed_frames.iter().any(|f| f.is_ms_ir_guid);
             if !is_ir {
                 return None;
             }
-            let ir_frame = best_sibling_ir_frame(&ir_vs.uncompressed_frames)?;
+            let ir_frame = best_sibling_ir_frame(&ir_vs.uncompressed_frames, ir_attested)?;
             // Sibling IR capture keeps its factory-default interval (no 30 fps
             // cap is negotiated on IR open), so estimate its real streaming
             // bandwidth at `default_frame_interval_100ns` just like NV12.
@@ -26139,6 +26179,136 @@ mod tests {
             !fast_ir_dec.prefers_nv12,
             "60 fps sibling IR must not be underestimated with a 30 fps cap"
         );
+
+        // 10d. >30 fps YUYV on non-BRIO RGB uses its actual factory-default interval
+        //      (35 fps = 285_714 100ns -> 2,701 B/uf -> alt 3,072 B/uf; 3,072 + 512 = 3,584 > 3,072),
+        //      so NV12 (1,984 + 512 = 2,496 <= 3,072) IS preferred instead of underestimating YUYV at 2,400.
+        let mut fast_yuyv = synthetic_composite_usb2_descriptor(true, 333_333, true, false, false);
+        let yuy2_guid: [u8; 16] = [
+            b'Y', b'U', b'Y', b'2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let yuyv_guid_pos = fast_yuyv
+            .windows(16)
+            .position(|w| w == yuy2_guid)
+            .expect("RGB YUY2 GUID");
+        let yuyv_frame_start = yuyv_guid_pos - 5 + 27;
+        assert_eq!(
+            &fast_yuyv[yuyv_frame_start..yuyv_frame_start + 3],
+            &[30, 0x24, 0x05]
+        );
+        let iv35 = 285_714u32.to_le_bytes();
+        fast_yuyv[yuyv_frame_start + 21..yuyv_frame_start + 25].copy_from_slice(&iv35);
+        fast_yuyv[yuyv_frame_start + 26..yuyv_frame_start + 30].copy_from_slice(&iv35);
+        // Insert RGB alt 3 = 3,072 B/uf (3 * 1024 = (2 << 11) | 1024) right after RGB alt 2,
+        // and shrink IR alt 1 to 512 B/uf so 2,400 + 512 = 2,912 <= 3,072 while 3,072 + 512 = 3,584 > 3,072.
+        let rgb_alt2_ep: [u8; 7] = [
+            7,
+            0x05,
+            0x81,
+            0x05,
+            (((2u16 << 11) | 800u16) & 0xff) as u8,
+            (((2u16 << 11) | 800u16) >> 8) as u8,
+            1,
+        ];
+        let alt2_pos = fast_yuyv
+            .windows(7)
+            .position(|w| w == rgb_alt2_ep)
+            .expect("RGB alt 2 endpoint");
+        let alt3_mps = ((2u16 << 11) | 1024u16).to_le_bytes();
+        let mut alt3 = vec![9, 4, 1, 3, 1, 0x0e, 0x02, 0, 0];
+        alt3.extend_from_slice(&[7, 0x05, 0x81, 0x05, alt3_mps[0], alt3_mps[1], 1]);
+        fast_yuyv.splice(alt2_pos + 7..alt2_pos + 7, alt3);
+        let ir_ep_start = fast_yuyv.len() - 7;
+        assert_eq!(&fast_yuyv[ir_ep_start..ir_ep_start + 3], &[7, 0x05, 0x82]);
+        let ir_512 = 512u16.to_le_bytes();
+        fast_yuyv[ir_ep_start + 4] = ir_512[0];
+        fast_yuyv[ir_ep_start + 5] = ir_512[1];
+        // Size sibling IR to 340x340 @ 30 fps (~446 B/uf) so it fits the 512 B/uf alt.
+        let fast_yuyv_ir_guid = fast_yuyv
+            .windows(16)
+            .position(|w| w == uvc_descriptor::KSMEDIA_L8_IR)
+            .expect("fast_yuyv sibling IR GUID");
+        let fast_yuyv_ir_frame = fast_yuyv_ir_guid - 5 + 27;
+        fast_yuyv[fast_yuyv_ir_frame + 5..fast_yuyv_ir_frame + 7]
+            .copy_from_slice(&340u16.to_le_bytes());
+        fast_yuyv[fast_yuyv_ir_frame + 7..fast_yuyv_ir_frame + 9]
+            .copy_from_slice(&340u16.to_le_bytes());
+        let new_cfg_total = u16::try_from(fast_yuyv.len() - 18).unwrap().to_le_bytes();
+        fast_yuyv[20] = new_cfg_total[0];
+        fast_yuyv[21] = new_cfg_total[1];
+        let fast_yuyv_ctx = make_ctx(0x04f2, 0xb6bf, 480_000, fast_yuyv);
+        let fast_yuyv_dec = evaluate_usb2_rgb_bandwidth(&fast_yuyv_ctx, &offered, false, None);
+        assert_eq!(fast_yuyv_dec.yuyv_alt_bytes, Some(3072));
+        assert_eq!(fast_yuyv_dec.nv12_alt_bytes, Some(1984));
+        assert_eq!(fast_yuyv_dec.sibling_ir_alt_bytes, Some(512));
+        assert!(
+            fast_yuyv_dec.prefers_nv12,
+            "35 fps YUYV must use its factory interval and trigger NV12 preference"
+        );
+
+        // 10e. Sibling IR geometry selection mirrors capture's ir_request_size + uvcvideo
+        //      non-overlapping area matching: GREY offering 640x360 and 640x480 picks 640x360
+        //      for the 640x400 request (alt 1,024 B/uf, letting 1,984 B/uf NV12 fit <= 3,072),
+        //      and attested YUYV-only IR picks its smallest qualifying size (400x400 over 640x480).
+        let mut multi_ir_size =
+            synthetic_composite_usb2_descriptor(true, 333_333, true, false, false);
+        let ir_guid_pos = multi_ir_size
+            .windows(16)
+            .position(|w| w == uvc_descriptor::KSMEDIA_L8_IR)
+            .expect("sibling IR KSMEDIA_L8_IR GUID");
+        let ir_fmt_start = ir_guid_pos - 5;
+        // Advertise 2 frames (640x360 + 640x480) on sibling IR and add IR alt 2 = 1,984 B/uf.
+        multi_ir_size[ir_fmt_start + 4] = 2;
+        let ir_frame1_end = ir_fmt_start + 27 + 30;
+        let mut ir_frame2 = [0u8; 30];
+        ir_frame2[0] = 30;
+        ir_frame2[1] = 0x24;
+        ir_frame2[2] = 0x05;
+        ir_frame2[3] = 2;
+        ir_frame2[5..7].copy_from_slice(&640u16.to_le_bytes());
+        ir_frame2[7..9].copy_from_slice(&480u16.to_le_bytes());
+        ir_frame2[21..25].copy_from_slice(&333_333u32.to_le_bytes());
+        ir_frame2[25] = 1;
+        ir_frame2[26..30].copy_from_slice(&333_333u32.to_le_bytes());
+        multi_ir_size.splice(ir_frame1_end..ir_frame1_end, ir_frame2);
+        multi_ir_size.extend_from_slice(&[9, 4, 3, 2, 1, 0x0e, 0x02, 0, 0]);
+        let ir_alt2_mps = ((1u16 << 11) | 992u16).to_le_bytes();
+        multi_ir_size.extend_from_slice(&[7, 0x05, 0x82, 0x05, ir_alt2_mps[0], ir_alt2_mps[1], 1]);
+        let new_cfg_total = u16::try_from(multi_ir_size.len() - 18)
+            .unwrap()
+            .to_le_bytes();
+        multi_ir_size[20] = new_cfg_total[0];
+        multi_ir_size[21] = new_cfg_total[1];
+        let multi_ir_ctx = make_ctx(0x04f2, 0xb6bf, 480_000, multi_ir_size);
+        let multi_ir_dec = evaluate_usb2_rgb_bandwidth(&multi_ir_ctx, &offered, false, None);
+        assert_eq!(multi_ir_dec.sibling_ir_alt_bytes, Some(1024));
+        assert!(
+            multi_ir_dec.prefers_nv12,
+            "640x400 IR request selects 640x360 (1024 B/uf) over 640x480 (1984 B/uf)"
+        );
+
+        let attested_yuyv_frames = [
+            uvc_descriptor::VsUncompressedFrame {
+                fourcc: *b"YUYV",
+                bpp: 16,
+                width: 640,
+                height: 480,
+                default_frame_interval_100ns: 333_333,
+                is_ms_ir_guid: false,
+            },
+            uvc_descriptor::VsUncompressedFrame {
+                fourcc: *b"YUYV",
+                bpp: 16,
+                width: 400,
+                height: 400,
+                default_frame_interval_100ns: 333_333,
+                is_ms_ir_guid: false,
+            },
+        ];
+        let chosen_yuyv_ir =
+            best_sibling_ir_frame(&attested_yuyv_frames, true).expect("attested YUYV IR frame");
+        assert_eq!((chosen_yuyv_ir.width, chosen_yuyv_ir.height), (400, 400));
 
         // 11. Real NexiGo 3443:c803 offering YUYV + MJPG NEVER auto-selects MJPG (ADR-0045 §4).
         let nexigo_desc = include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec();

@@ -19,6 +19,7 @@ pub(super) fn legacy_guided_request(user: String) -> Request {
         guidance: true,
         extended_guidance: false,
         structured_errors: true,
+        brightness_boost_opt_in: false,
         user,
         service: None,
         intent_confirmation: None,
@@ -39,6 +40,7 @@ pub(super) fn legacy_detailed_guided_request(user: String) -> Request {
         guidance: true,
         extended_guidance: true,
         structured_errors: true,
+        brightness_boost_opt_in: false,
         user,
         service: None,
         intent_confirmation: None,
@@ -255,11 +257,42 @@ impl GuidanceReaderState {
     }
 }
 
+const MAX_BRIGHTNESS_BOOST_EVENTS: usize = 64;
+
 fn read_guided_with_flag(
     stream: &UnixStream,
     deadline: Instant,
     detailed: bool,
+    progress: impl FnMut(AuthGuidance),
+) -> io::Result<(Response, bool)> {
+    read_guided_inner(stream, deadline, detailed, false, progress, |_| {})
+}
+
+#[cfg(test)]
+pub(super) fn read_guided_with_flag_and_boost(
+    stream: &UnixStream,
+    deadline: Instant,
+    detailed: bool,
+    progress: impl FnMut(AuthGuidance),
+    on_brightness_boost: impl FnMut(bool),
+) -> io::Result<(Response, bool)> {
+    read_guided_inner(
+        stream,
+        deadline,
+        detailed,
+        true,
+        progress,
+        on_brightness_boost,
+    )
+}
+
+fn read_guided_inner(
+    stream: &UnixStream,
+    deadline: Instant,
+    detailed: bool,
+    allow_brightness_boost: bool,
     mut progress: impl FnMut(AuthGuidance),
+    mut on_brightness_boost: impl FnMut(bool),
 ) -> io::Result<(Response, bool)> {
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let mut reader = CancellableReply {
@@ -272,6 +305,8 @@ fn read_guided_with_flag(
     let mut bytes = Zeroizing::new(vec![0u8; MAX_RESPONSE_BYTES as usize]);
     let (mut start, mut end) = (0, 0);
     let mut state = GuidanceReaderState::new(detailed);
+    let mut boost_active = false;
+    let mut boost_events = 0usize;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid verification stream");
     let result = (|| loop {
         let n = reader.read(&mut bytes[end..])?;
@@ -291,6 +326,18 @@ fn read_guided_with_flag(
                 Response::AuthGuidance(hint) => {
                     state.accept(hint, &mut progress).map_err(|()| invalid())?;
                 }
+                Response::BrightnessBoost { active } => {
+                    if !allow_brightness_boost || boost_events >= MAX_BRIGHTNESS_BOOST_EVENTS {
+                        return Err(invalid());
+                    }
+                    boost_events += 1;
+                    // Advisory boost frames live on their own slot and never
+                    // consume `GuidanceReaderState`'s MAX_GUIDANCE_EVENTS budget.
+                    if boost_active != active {
+                        boost_active = active;
+                        on_brightness_boost(active);
+                    }
+                }
                 Response::AuthResult { .. }
                 | Response::OperationError { .. }
                 | Response::Error(_) => return Ok((reply, state.saw_guidance())),
@@ -302,6 +349,9 @@ fn read_guided_with_flag(
             return Err(invalid());
         }
     })();
+    if boost_active {
+        on_brightness_boost(false);
+    }
     state.finish_detailed(&mut progress);
     result
 }

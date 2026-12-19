@@ -896,6 +896,10 @@ impl Engine {
     /// presence window on slow RGB sensors, measured 2026-09-17), assess each
     /// sample, and materialize identity only on the final admissible sample.
     /// Vote arithmetic, thresholds and the grant boundary are unchanged.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "grouped RGB-only path forwards enrollment, purpose, service, open camera, deadline, diagnostics, and optional request-scoped brightness boost guard"
+    )]
     pub(super) fn authenticate_grouped_rgb_only_once(
         &mut self,
         enr: &irlume_core::storage::Enrollment,
@@ -904,6 +908,7 @@ impl Engine {
         rgb: &irlume_camera::RgbCamera,
         deadline: Instant,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
     ) -> irlume_common::Result<Outcome> {
         self.begin_grouped_attempt();
         if Instant::now() >= deadline {
@@ -937,18 +942,37 @@ impl Engine {
             frames.len(),
             started.elapsed().as_millis()
         );
+        let mut last_obs: Option<crate::guidance::BrightnessBoostObservation> = None;
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_rgb_samples_with(
                 frames,
                 deadline,
-                |engine, frame| engine.assess_rgb_only_frame_deferred(frame, diagnostics),
+                |engine, frame| {
+                    let ev = engine.assess_rgb_only_frame_deferred(frame, diagnostics)?;
+                    last_obs = Some(
+                        crate::guidance::BrightnessBoostObservation::from_assessment(
+                            &ev.assessment,
+                        ),
+                    );
+                    Ok(ev)
+                },
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
                 Instant::now,
             )
         })?;
         match prepared {
-            PreparedGroup::Refused(outcome) => Ok(outcome),
+            PreparedGroup::Refused(outcome) => {
+                // Observe once per refused grouped attempt (not per intra-batch frame)
+                // so brightness boost strictly requires `>= 4` consecutive dark retries.
+                if let (Some(guard), Some(obs)) = (boost, last_obs) {
+                    guard.observe(obs);
+                }
+                Ok(outcome)
+            }
             PreparedGroup::Ready(a) => {
+                if let Some(guard) = boost {
+                    guard.clear();
+                }
                 if Instant::now() >= deadline {
                     self.vit_scores.clear();
                     return Ok(expired());

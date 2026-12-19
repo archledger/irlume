@@ -1695,6 +1695,7 @@ fn pamwrap_privileged_yes_prompts_once_and_attests_every_service() {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user,
                 service,

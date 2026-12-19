@@ -161,6 +161,7 @@ mod split_authentication_gates {
             Entry::Authenticate => Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: false,
                 user: user.into(),
                 service: None,

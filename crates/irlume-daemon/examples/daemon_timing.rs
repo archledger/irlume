@@ -400,6 +400,7 @@ fn trial_on_stream(
     let request = encode_request(&Request::Authenticate {
         guidance: false,
         extended_guidance: false,
+        brightness_boost_opt_in: false,
         user: options.user.clone(),
         service: options.service.clone(),
         structured_errors: true,

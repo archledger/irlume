@@ -5,6 +5,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in 1-lit-frame lookahead facial-centroid interpolation across
+  intervening dark ambient frames for motion-compensated IR ambient subtraction
+  (`IRLUME_IR_AMBIENT_SUBTRACT=1`), bracketing monotonic contiguous
+  `Lit <-> Dark <-> Lit` bursts (`< 300 ms`), running single-face IoU-gated
+  (`>= 0.50`) direct `FrameView::Grey` detection on the opposite lit partner,
+  fitting bounded 4-DOF similarity over interpolated `[left_eye, right_eye,
+  mouth_center]` centroids, preserving raw unsubtracted `saturation_frame`, and
+  falling back cleanly to dark-frame detection when unbracketed or ambiguous.
+
 ### Fixed
 
 - Support binary `0..=1` `V4L2_CID_BACKLIGHT_COMPENSATION` webcams by selecting

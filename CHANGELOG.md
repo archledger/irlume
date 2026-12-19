@@ -31,6 +31,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Add bounded (`10 s`) exponential (`50 -> 100 -> 200 -> 250 ms`) post-resume
+  camera-open backoff during authentication for transient waking-sensor errors
+  (`ENODEV`, `ENOENT`, `EIO`, `EAGAIN`, `ETIMEDOUT`, `ENOSPC`, `EPIPE`,
+  `EPROTO`), coordinated between `PrepareForSleep(false)` (`notify_host_resumed`
+  + `mark_suspend_resumed`) and lazy `SuspendTracker` clock-gap detection
+  without double-arming, with `IRLUME_RESUME_OPEN_BACKOFF=0` rollback.
+
 - Add a `1000 ms` initial settle window and increase display hold hysteresis
   from `300 ms` to `600 ms` on detailed live verification coaching so fast
   unlocks stay visually calm while high-priority blocking cues

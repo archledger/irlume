@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Minimum jump in `CLOCK_BOOTTIME - CLOCK_MONOTONIC` treated as a suspend
 /// cycle rather than inter-syscall scheduling jitter.
-pub(crate) const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(5);
+pub const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub(crate) struct SuspendTracker {
@@ -39,6 +39,13 @@ impl SuspendTracker {
         } else {
             None
         }
+    }
+
+    /// Record an explicit post-resume `(boottime, monotonic)` baseline so a
+    /// subsequent lazy clock-gap check does not re-trigger for the same sleep
+    /// cycle minutes later.
+    pub(crate) fn mark_resumed(&mut self, boottime: Duration, monotonic: Duration) {
+        self.last_offset = Some(boottime.saturating_sub(monotonic));
     }
 }
 
@@ -77,6 +84,63 @@ fn check_suspend_with(
     crate::rate_amortization::invalidate_all();
     crate::ir_emitter::clear_override_memo();
     Some(slept)
+}
+
+fn mark_suspend_resumed_with(read_clocks: impl FnOnce() -> Option<(Duration, Duration)>) {
+    if let Some((boottime, monotonic)) = read_clocks() {
+        tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_resumed(boottime, monotonic);
+    }
+    crate::rate_amortization::invalidate_all();
+    crate::ir_emitter::clear_override_memo();
+}
+
+/// Read the current `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend-duration offset
+/// without modifying the suspend tracker state.
+#[must_use]
+pub fn suspend_clock_offset() -> Option<Duration> {
+    let monotonic = read_clock(libc::CLOCK_MONOTONIC)?;
+    let boottime = read_clock(libc::CLOCK_BOOTTIME)?;
+    Some(boottime.saturating_sub(monotonic))
+}
+
+/// Record an explicit host resume notification (such as `logind`
+/// `PrepareForSleep(false)`), advancing the suspend tracker baseline so a
+/// later lazy clock check does not double-trigger, and invalidating
+/// process-local camera caches without opening any device (#603).
+pub fn mark_suspend_resumed() {
+    mark_suspend_resumed_with(|| {
+        let monotonic = read_clock(libc::CLOCK_MONOTONIC)?;
+        let boottime = read_clock(libc::CLOCK_BOOTTIME)?;
+        Some((boottime, monotonic))
+    });
+}
+
+/// Whether a camera-open error reflects a transient post-resume sensor or USB
+/// enumeration delay (`ENODEV`, `ENOENT`, `EIO`, `EAGAIN`, `ETIMEDOUT`,
+/// `ENOSPC`, `EPIPE`, `EPROTO`) rather than a terminal permission, busy,
+/// privacy-shutter, lease, policy, or cancellation refusal.
+#[must_use]
+pub fn is_transient_resume_open_error(error: &irlume_common::Error) -> bool {
+    let irlume_common::Error::CameraUnavailable(msg) = error else {
+        return false;
+    };
+    const TRANSIENT_ERRNOS: [i32; 8] = [
+        libc::ENODEV,
+        libc::ENOENT,
+        libc::EIO,
+        libc::EAGAIN,
+        libc::ETIMEDOUT,
+        libc::ENOSPC,
+        libc::EPIPE,
+        libc::EPROTO,
+    ];
+    msg.split("(os error ")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')')?.0.parse::<i32>().ok())
+        .any(|code| TRANSIENT_ERRNOS.contains(&code))
 }
 
 /// Detect a host suspend-resume gap (`CLOCK_BOOTTIME - CLOCK_MONOTONIC`
@@ -245,5 +309,76 @@ mod tests {
         assert!(read_clock(libc::CLOCK_BOOTTIME).is_some());
         assert_eq!(check_suspend_and_invalidate(), None);
         assert_eq!(check_suspend_and_invalidate(), None);
+    }
+
+    #[test]
+    fn mark_suspend_resumed_advances_offset_clears_caches_and_prevents_later_false_gap() {
+        let _lock = env_lock();
+        let _env = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        reset_tracker_for_test();
+
+        let key = Key::new("/dev/video-resume-mark-test", StreamRole::Rgb);
+        rate_amortization::test_support::force_completion(key.clone(), Some(Instant::now()));
+        crate::ir_emitter::seed_override_memo_for_test(true);
+        crate::ir_emitter::seed_override_memo_for_test(false);
+
+        // Baseline awake offset (0 s).
+        assert_eq!(
+            check_suspend_with(|| Some((Duration::from_secs(100), Duration::from_secs(100)))),
+            None
+        );
+
+        // Host wakes after a 60 s suspend and logind calls mark_suspend_resumed.
+        mark_suspend_resumed_with(|| Some((Duration::from_secs(161), Duration::from_secs(101))));
+        assert!(!rate_amortization::amortizable(&key));
+        assert!(!crate::ir_emitter::override_memo_contains_for_test(true));
+        assert!(crate::ir_emitter::override_memo_contains_for_test(false));
+        crate::ir_emitter::remove_suspend_test_override_keys_for_test();
+
+        // Authentication minutes later sees the updated offset and does NOT re-trigger.
+        assert_eq!(
+            check_suspend_with(|| Some((Duration::from_secs(461), Duration::from_secs(401)))),
+            None
+        );
+    }
+
+    #[test]
+    fn transient_resume_open_error_matches_only_allowlisted_unavailable_errnos() {
+        for code in [
+            libc::ENODEV,
+            libc::ENOENT,
+            libc::EIO,
+            libc::EAGAIN,
+            libc::ETIMEDOUT,
+            libc::ENOSPC,
+            libc::EPIPE,
+            libc::EPROTO,
+        ] {
+            let err = irlume_common::Error::CameraUnavailable(format!(
+                "/dev/video0: open failed (os error {code})"
+            ));
+            assert!(is_transient_resume_open_error(&err), "errno {code}");
+        }
+        for code in [libc::EACCES, libc::EPERM, libc::EBUSY, libc::EINVAL] {
+            let err = irlume_common::Error::CameraUnavailable(format!(
+                "/dev/video0: refused (os error {code})"
+            ));
+            assert!(!is_transient_resume_open_error(&err), "errno {code}");
+        }
+        assert!(!is_transient_resume_open_error(
+            &irlume_common::Error::CameraBusy("/dev/video0: busy".into())
+        ));
+        assert!(!is_transient_resume_open_error(
+            &irlume_common::Error::Hardware("stale lease".into())
+        ));
+        assert!(!is_transient_resume_open_error(
+            &irlume_common::Error::CameraUnavailable("/dev/video0: prefix (os error 50)".into())
+        ));
+        assert!(!is_transient_resume_open_error(
+            &irlume_common::Error::CameraUnavailable("/dev/video0: unclosed (os error 19".into())
+        ));
+        assert!(!is_transient_resume_open_error(
+            &irlume_common::Error::PrivacyShutter("/dev/video0: shutter".into())
+        ));
     }
 }

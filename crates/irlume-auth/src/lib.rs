@@ -3278,11 +3278,298 @@ pub fn clear_runtime_capture_health() -> usize {
     cleared
 }
 
-fn handle_suspend_resume_with(
+/// Bounded window after host suspend-resume during which transient camera-open
+/// errors (`ENODEV`/`EIO`/etc.) retry with exponential backoff before failing.
+pub(crate) const RESUME_BACKOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+const RESUME_BACKOFF_STEPS_MS: [u64; 4] = [50, 100, 200, 250];
+const RESUME_BACKOFF_SLEEP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostResumeWindow {
+    started_at: std::time::Instant,
+    suspend_offset: Option<std::time::Duration>,
+}
+
+fn last_host_resume_slot() -> &'static std::sync::Mutex<Option<HostResumeWindow>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<HostResumeWindow>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_LAST_HOST_RESUME_AT: std::cell::Cell<Option<HostResumeWindow>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_host_resume_at(
+    slot: &std::sync::Mutex<Option<HostResumeWindow>>,
+    now: std::time::Instant,
+    suspend_offset: Option<std::time::Duration>,
+    is_explicit: bool,
+) {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !is_explicit {
+        if let Some(prev) = *guard {
+            if now.saturating_duration_since(prev.started_at) < RESUME_BACKOFF_WINDOW {
+                // Only re-arm inside an active monotonic-time window when the
+                // boottime-minus-monotonic clock offset proves a distinct new
+                // suspend cycle occurred (monotonic pauses during sleep).
+                let distinct_cycle = matches!(
+                    (prev.suspend_offset, suspend_offset),
+                    (Some(prev_off), Some(new_off))
+                        if new_off.saturating_sub(prev_off) >= irlume_camera::SUSPEND_GAP_THRESHOLD
+                );
+                if !distinct_cycle {
+                    return;
+                }
+            }
+        }
+    }
+    *guard = Some(HostResumeWindow {
+        started_at: now,
+        suspend_offset,
+    });
+}
+
+pub(crate) fn resume_backoff_deadline_at(
+    slot: &std::sync::Mutex<Option<HostResumeWindow>>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let resumed = *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    resumed
+        .and_then(|w| w.started_at.checked_add(RESUME_BACKOFF_WINDOW))
+        .filter(|&end| now < end)
+}
+
+fn resume_backoff_deadline(now: std::time::Instant) -> Option<std::time::Instant> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(end) = TEST_LAST_HOST_RESUME_AT.with(|cell| {
+        cell.get()
+            .and_then(|w| w.started_at.checked_add(RESUME_BACKOFF_WINDOW))
+            .filter(|&end| now < end)
+    }) {
+        return Some(end);
+    }
+    resume_backoff_deadline_at(last_host_resume_slot(), now)
+}
+
+fn resume_open_backoff_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_RESUME_OPEN_BACKOFF"),
+        Ok(v) if v.trim() == "0"
+    )
+}
+
+pub(crate) fn is_transient_resume_open_error(error: &irlume_common::Error) -> bool {
+    irlume_camera::is_transient_resume_open_error(error)
+}
+
+fn should_retry_pair_resume_open<R, I>(
+    rgb: &irlume_common::Result<R>,
+    ir: &irlume_common::Result<I>,
+) -> bool {
+    match (rgb, ir) {
+        (Ok(_), Ok(_)) => false,
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => is_transient_resume_open_error(err),
+        (Err(rgb_err), Err(ir_err)) => {
+            is_transient_resume_open_error(rgb_err) && is_transient_resume_open_error(ir_err)
+        }
+    }
+}
+
+pub(crate) fn open_pair_with_resume_backoff<R, I>(
+    resume_deadline: Option<std::time::Instant>,
+    auth_deadline: Option<std::time::Instant>,
+    enabled: bool,
+    mut attempt: impl FnMut() -> (irlume_common::Result<R>, irlume_common::Result<I>),
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut check_active: impl FnMut() -> irlume_common::Result<()>,
+) -> irlume_common::Result<(irlume_common::Result<R>, irlume_common::Result<I>)> {
+    if !enabled {
+        return Ok(attempt());
+    }
+    let Some(resume_end) = resume_deadline else {
+        return Ok(attempt());
+    };
+    let started = now();
+    let cap = started
+        .checked_add(RESUME_BACKOFF_WINDOW)
+        .map_or(resume_end, |hard| resume_end.min(hard));
+    let cap = auth_deadline.map_or(cap, |end| cap.min(end));
+    let mut step = 0usize;
+    loop {
+        let (rgb, ir) = attempt();
+        if !should_retry_pair_resume_open(&rgb, &ir) {
+            return Ok((rgb, ir));
+        }
+        check_active()?;
+        let remaining = cap.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Ok((rgb, ir));
+        }
+        // Release any half-opened handle before waiting so no camera fd is held
+        // across backoff sleeps.
+        drop(rgb);
+        drop(ir);
+        let delay_ms = RESUME_BACKOFF_STEPS_MS[step.min(RESUME_BACKOFF_STEPS_MS.len() - 1)];
+        step = step.saturating_add(1);
+        let delay = std::time::Duration::from_millis(delay_ms).min(remaining);
+        sleep(delay);
+        check_active()?;
+    }
+}
+
+pub(crate) fn open_rgb_with_resume_backoff<R>(
+    resume_deadline: Option<std::time::Instant>,
+    auth_deadline: Option<std::time::Instant>,
+    enabled: bool,
+    mut attempt: impl FnMut() -> irlume_common::Result<R>,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut check_active: impl FnMut() -> irlume_common::Result<()>,
+) -> irlume_common::Result<irlume_common::Result<R>> {
+    if !enabled {
+        return Ok(attempt());
+    }
+    let Some(resume_end) = resume_deadline else {
+        return Ok(attempt());
+    };
+    let started = now();
+    let cap = started
+        .checked_add(RESUME_BACKOFF_WINDOW)
+        .map_or(resume_end, |hard| resume_end.min(hard));
+    let cap = auth_deadline.map_or(cap, |end| cap.min(end));
+    let mut step = 0usize;
+    loop {
+        let res = attempt();
+        let Err(ref err) = res else {
+            return Ok(res);
+        };
+        if !is_transient_resume_open_error(err) {
+            return Ok(res);
+        }
+        check_active()?;
+        let remaining = cap.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Ok(res);
+        }
+        drop(res);
+        let delay_ms = RESUME_BACKOFF_STEPS_MS[step.min(RESUME_BACKOFF_STEPS_MS.len() - 1)];
+        step = step.saturating_add(1);
+        let delay = std::time::Duration::from_millis(delay_ms).min(remaining);
+        sleep(delay);
+        check_active()?;
+    }
+}
+
+fn sleep_cancellable(
+    delay: std::time::Duration,
+    cancelled: Option<&std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    deadline: std::time::Instant,
+) {
+    let end = std::time::Instant::now()
+        .checked_add(delay)
+        .map_or(deadline, |t| t.min(deadline));
+    loop {
+        if cancelled.is_some_and(|signal| signal()) {
+            return;
+        }
+        let remaining = end.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(RESUME_BACKOFF_SLEEP_SLICE));
+    }
+}
+
+pub(crate) fn resolve_resume_backoff_sleep_cap(
+    started: std::time::Instant,
+    resume_deadline: Option<std::time::Instant>,
+    auth_deadline: Option<std::time::Instant>,
+) -> std::time::Instant {
+    let bounded_resume = resume_deadline.map(|end| {
+        started
+            .checked_add(RESUME_BACKOFF_WINDOW)
+            .map_or(end, |hard| end.min(hard))
+    });
+    match (bounded_resume, auth_deadline) {
+        (Some(r), Some(a)) => r.min(a),
+        (Some(r), None) => r,
+        (None, Some(a)) => a,
+        (None, None) => started,
+    }
+}
+
+/// Record an explicit host suspend-resume notification (e.g. `logind`
+/// `PrepareForSleep(false)`), arming the bounded 10 s post-resume camera-open
+/// backoff window before advancing `SuspendTracker` so concurrent auth calls
+/// never observe a gapless no-backoff race, and clearing stale camera and
+/// capture-health caches without opening any camera device (#603).
+pub fn notify_host_resumed() {
+    let offset = irlume_camera::suspend_clock_offset();
+    record_host_resume_at(
+        last_host_resume_slot(),
+        std::time::Instant::now(),
+        offset,
+        true,
+    );
+    irlume_camera::mark_suspend_resumed();
+    let cleared = clear_runtime_capture_health();
+    irlume_common::dlog!(
+        "suspend: host resume notified; cleared camera caches and {} runtime capture health entry(s)",
+        cleared
+    );
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_thread_local_resume_if_distinct(
+    now: std::time::Instant,
+    suspend_offset: Option<std::time::Duration>,
+) {
+    if resume_backoff_deadline_at(last_host_resume_slot(), now).is_some() {
+        return;
+    }
+    TEST_LAST_HOST_RESUME_AT.with(|cell| {
+        let keep_existing = cell.get().is_some_and(|prev| {
+            now.saturating_duration_since(prev.started_at) < RESUME_BACKOFF_WINDOW
+                && !matches!(
+                    (prev.suspend_offset, suspend_offset),
+                    (Some(prev_off), Some(new_off))
+                        if new_off.saturating_sub(prev_off) >= irlume_camera::SUSPEND_GAP_THRESHOLD
+                )
+        });
+        if !keep_existing {
+            cell.set(Some(HostResumeWindow {
+                started_at: now,
+                suspend_offset,
+            }));
+        }
+    });
+}
+
+fn handle_suspend_resume_inner(
     detect: impl FnOnce() -> Option<std::time::Duration>,
+    #[cfg(any(test, feature = "test-support"))] thread_local_only: bool,
 ) -> Option<std::time::Duration> {
     let slept = detect()?;
     let cleared = clear_runtime_capture_health();
+    let now = std::time::Instant::now();
+    let offset = irlume_camera::suspend_clock_offset();
+    #[cfg(any(test, feature = "test-support"))]
+    if thread_local_only {
+        record_thread_local_resume_if_distinct(now, offset);
+    } else {
+        record_host_resume_at(last_host_resume_slot(), now, offset, false);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    record_host_resume_at(last_host_resume_slot(), now, offset, false);
     irlume_common::dlog!(
         "suspend: detected {} s sleep gap; cleared camera caches and {} runtime capture health entry(s)",
         slept.as_secs(),
@@ -3291,12 +3578,25 @@ fn handle_suspend_resume_with(
     Some(slept)
 }
 
+fn handle_suspend_resume_with(
+    detect: impl FnOnce() -> Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        handle_suspend_resume_inner(detect, cfg!(test))
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        handle_suspend_resume_inner(detect)
+    }
+}
+
 /// Lazily detect a host suspend-resume clock gap and invalidate stale
 /// process-local camera and runtime capture-health caches.
 pub fn handle_suspend_resume_if_needed() -> Option<std::time::Duration> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(slept) = TEST_SUSPEND_GAP.with(std::cell::Cell::take) {
-        return handle_suspend_resume_with(|| Some(slept));
+        return handle_suspend_resume_inner(|| Some(slept), true);
     }
     handle_suspend_resume_with(irlume_camera::check_suspend_and_invalidate)
 }
@@ -3308,17 +3608,20 @@ thread_local! {
 }
 
 /// RAII guard that arms a single synthetic suspend-resume gap on the current
-/// thread and clears it on drop if unconsumed.
+/// thread and restores both the gap and thread-local resume-backoff state on
+/// drop so tests never leak a live 10 s backoff window onto subsequent tests.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub struct SyntheticSuspendGapGuard {
     previous: Option<std::time::Duration>,
+    previous_resume_at: Option<HostResumeWindow>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for SyntheticSuspendGapGuard {
     fn drop(&mut self) {
         TEST_SUSPEND_GAP.with(|cell| cell.set(self.previous));
+        TEST_LAST_HOST_RESUME_AT.with(|cell| cell.set(self.previous_resume_at));
     }
 }
 
@@ -3329,7 +3632,11 @@ impl Drop for SyntheticSuspendGapGuard {
 #[must_use]
 pub fn arm_synthetic_suspend_gap_for_test(slept: std::time::Duration) -> SyntheticSuspendGapGuard {
     let previous = TEST_SUSPEND_GAP.with(|cell| cell.replace(Some(slept)));
-    SyntheticSuspendGapGuard { previous }
+    let previous_resume_at = TEST_LAST_HOST_RESUME_AT.with(std::cell::Cell::get);
+    SyntheticSuspendGapGuard {
+        previous,
+        previous_resume_at,
+    }
 }
 
 /// Trip a synthetic runtime capture degradation entry for downstream tests
@@ -8732,6 +9039,16 @@ impl Engine {
             );
         }
         let camera_open_started = std::time::Instant::now();
+        let resume_deadline = resume_backoff_deadline(camera_open_started);
+        let backoff_enabled = resume_open_backoff_enabled();
+        // Preserve absent authentication_deadline in legacy single-attempt mode
+        // (`IRLUME_GRACE_MS=0`, where `request_window.deadline == origin` is
+        // already in the past) so post-resume retries stay bounded by the
+        // resume window instead of aborting on the first transient error.
+        let auth_deadline = self.authentication_deadline;
+        let sleep_cap =
+            resolve_resume_backoff_sleep_cap(camera_open_started, resume_deadline, auth_deadline);
+        let request_cancelled = self.request_cancelled.clone();
         // On an RGB-only (convenience-tier) box the IR node may still OPEN
         // (forced-off is an engine tier, not device absence), so keying the
         // pair match on open success would consume the RGB handle into a pair
@@ -8739,12 +9056,28 @@ impl Engine {
         // keep the negotiated RGB handle for the grouped convenience
         // collector; otherwise the pair semantics are unchanged.
         let (resolved_cams, rgb_only_cam) = if self.ir_available {
-            match camera_operation.open_pair(&rgb_dev, &ir_dev) {
+            match open_pair_with_resume_backoff(
+                resume_deadline,
+                auth_deadline,
+                backoff_enabled,
+                || camera_operation.open_pair(&rgb_dev, &ir_dev),
+                std::time::Instant::now,
+                |delay| sleep_cancellable(delay, request_cancelled.as_ref(), sleep_cap),
+                || self.check_request_active(),
+            )? {
                 (Ok(rgb), Ok(ir)) => (Some((rgb, ir)), None),
                 _ => (None, None),
             }
         } else {
-            match camera_operation.open_rgb(&rgb_dev) {
+            match open_rgb_with_resume_backoff(
+                resume_deadline,
+                auth_deadline,
+                backoff_enabled,
+                || camera_operation.open_rgb(&rgb_dev),
+                std::time::Instant::now,
+                |delay| sleep_cancellable(delay, request_cancelled.as_ref(), sleep_cap),
+                || self.check_request_active(),
+            )? {
                 Ok(rgb) => (None, Some(rgb)),
                 Err(error) => {
                     // Named, not swallowed: on a host where this open fails

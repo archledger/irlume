@@ -1596,7 +1596,10 @@ fn main() {
             irlume_auth::initialize_camera_monitor();
             // Persistent systemd-logind monitor for LidClosed + PrepareForSleep
             // (skips D-Bus when IRLUME_IGNORE_LID_STATE=1 or IRLUME_LOGIND_MONITOR=0).
-            lid_state::start_monitor(std::sync::Arc::new(onnx_cache::request_model_prefetch));
+            lid_state::start_monitor(std::sync::Arc::new(|| {
+                irlume_auth::notify_host_resumed();
+                onnx_cache::request_model_prefetch();
+            }));
             jout_info!("irlumed: loading models (det={det}, model={model})…");
             let verified_models = (selection.backend == irlume_common::backend::Backend::Hybrid)
                 .then(|| verify_models([&det, &model, &mesh, &blaze], &adapter))

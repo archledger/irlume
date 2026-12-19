@@ -229,7 +229,10 @@ pub use split_capture::{
 // path grows a reader of these files.
 pub mod stream_record;
 mod suspend_epoch;
-pub use suspend_epoch::check_suspend_and_invalidate;
+pub use suspend_epoch::{
+    check_suspend_and_invalidate, is_transient_resume_open_error, mark_suspend_resumed,
+    suspend_clock_offset, SUSPEND_GAP_THRESHOLD,
+};
 pub mod uvc_descriptor;
 mod yuyv_exposure;
 mod yuyv_fd;

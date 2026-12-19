@@ -74,6 +74,7 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         sequential_pair: false,
         split_pair: false,
         paired_landmarks: None,
+        high_backlighting: false,
     }
 }
 

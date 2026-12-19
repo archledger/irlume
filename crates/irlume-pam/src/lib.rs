@@ -828,25 +828,26 @@ impl PamServiceModule for IrlumePam {
             // IGNOREs, so the password box still appears when the user did not decline).
             let deadline = Instant::now() + WAIT_BUDGET;
             loop {
-                let (attempt, delivered) = if unseal {
+                let (attempt, delivered, stop_wait) = if unseal {
                     match try_unseal(&pamh, &user, defer_wallet) {
-                        UnsealAttempt::Delivered(delivered) => (code_for(delivered), delivered),
+                        UnsealAttempt::Delivered(delivered) => {
+                            (code_for(delivered), delivered, false)
+                        }
                         // Shared login/lock services may need identity only when
                         // release was refused BEFORE any face attempt. A denial,
                         // transport error or failed delivery must not buy a new
                         // scan and deadline. Verify rechecks daemon policy.
                         UnsealAttempt::Unavailable if facefirst || ondemand => {
-                            (try_verify(&pamh, &user, None), Released::Failed)
+                            let outcome = try_verify(&pamh, &user, None);
+                            (outcome.code, Released::Failed, outcome.stop_wait)
                         }
                         UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
-                            (PamError::IGNORE, Released::Failed)
+                            (PamError::IGNORE, Released::Failed, false)
                         }
                     }
                 } else {
-                    (
-                        try_verify(&pamh, &user, intent_confirmation),
-                        Released::Failed,
-                    )
+                    let outcome = try_verify(&pamh, &user, intent_confirmation);
+                    (outcome.code, Released::Failed, outcome.stop_wait)
                 };
                 // A polkit decline is terminal (legacy daemons produced it from a
                 // head shake; current daemons never send one):
@@ -879,7 +880,7 @@ impl PamServiceModule for IrlumePam {
                     }
                     return PamError::SUCCESS;
                 }
-                if !wait || Instant::now() >= deadline {
+                if !wait || stop_wait || Instant::now() >= deadline {
                     return PamError::IGNORE;
                 }
                 std::thread::sleep(WAIT_RETRY_GAP);
@@ -1390,11 +1391,48 @@ fn situation_prompt(situation: &str) -> Option<&'static str> {
         "off-center" => Some("center your face in the frame"),
         "looking away" => Some("look directly at the camera"),
         "too dark" => Some("it is too dark to see your face; add light"),
+        "high backlighting" => Some("too much backlight"),
         "IR source" => {
             Some("an IR-bright source is overwhelming the camera; reposition or use your password")
         }
         _ => None,
     }
+}
+
+/// Outcome of one [`try_verify`] call: the PAM return code and whether a
+/// `wait` loop should stop early instead of retrying until `WAIT_BUDGET`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerifyOutcome {
+    code: PamError,
+    stop_wait: bool,
+}
+
+/// Whether a failed `AuthResult` cause is a genuinely terminal operational
+/// refusal that `wait` mode should stop retrying immediately. Never true for
+/// `CameraInUse` or other transient/contended causes.
+fn is_terminal_verify_cause(cause: Option<irlume_common::OutcomeCause>) -> bool {
+    matches!(
+        cause,
+        Some(
+            irlume_common::OutcomeCause::LidClosed
+                | irlume_common::OutcomeCause::PrivacyShutter
+                | irlume_common::OutcomeCause::StartupTimedOut
+        )
+    )
+}
+
+/// Whether a structured `OperationError` is a terminal operational refusal
+/// that `wait` mode should stop retrying immediately. Never true for
+/// `CameraBusy` / `CameraInUse`.
+fn is_terminal_operation_error(
+    code: irlume_common::OperationErrorCode,
+    cause: Option<irlume_common::OutcomeCause>,
+) -> bool {
+    matches!(
+        code,
+        irlume_common::OperationErrorCode::StartupTimedOut
+            | irlume_common::OperationErrorCode::DeadlineExpired
+    ) || is_terminal_verify_cause(cause)
 }
 
 /// One verify attempt (sudo / polkit / in-session unlock): no password released.
@@ -1407,8 +1445,12 @@ fn situation_prompt(situation: &str) -> Option<&'static str> {
 ///
 /// #616 step 3: a denial whose situation is usability-shaped also puts ONE
 /// action-oriented line at the prompt via [`situation_prompt`] before the
-/// password fallback.
-fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestation>) -> PamError {
+/// password fallback (suppressed for `OutcomeCause::LidClosed`).
+fn try_verify(
+    pamh: &Pam,
+    user: &str,
+    intent_confirmation: Option<IntentAttestation>,
+) -> VerifyOutcome {
     let service = pamh
         .get_service()
         .ok()
@@ -1421,7 +1463,7 @@ fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestat
     match request(&Request::Authenticate {
         guidance: false,
         extended_guidance: false,
-        structured_errors: false,
+        structured_errors: true,
         user: user.to_string(),
         service,
         intent_confirmation,
@@ -1430,13 +1472,19 @@ fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestat
             granted: true,
             live: true,
             ..
-        }) => PamError::SUCCESS,
+        }) => VerifyOutcome {
+            code: PamError::SUCCESS,
+            stop_wait: false,
+        },
         // Honor legacy daemons' explicit cancellation as deny-only compatibility.
         Ok(Response::AuthResult {
             granted: false,
             declined_by_gesture: true,
             ..
-        }) if is_polkit_consent => PamError::ABORT,
+        }) if is_polkit_consent => VerifyOutcome {
+            code: PamError::ABORT,
+            stop_wait: true,
+        },
         // #616 step 3: a usability situation gets ONE best-effort action
         // line at the prompt (some agents never display module info text;
         // the XFCE lesson), numbers-free by construction. Attack-shaped
@@ -1444,17 +1492,31 @@ fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestat
         // cue that fired is a free oracle for a presentation attacker
         // tuning a spoof, and no threshold value ever reaches a prompt
         // surface (the numbers live in the journal and trace, root-visible).
+        // `LidClosed` suppresses info wording for a quiet password fallback.
         Ok(Response::AuthResult {
             granted: false,
             situation,
+            cause,
             ..
         }) => {
-            if let Some(action) = situation_prompt(&situation) {
-                let _ = pamh.info(&format!("irlume: {action}"));
+            if cause != Some(irlume_common::OutcomeCause::LidClosed) {
+                if let Some(action) = situation_prompt(&situation) {
+                    let _ = pamh.info(&format!("irlume: {action}"));
+                }
             }
-            PamError::IGNORE
+            VerifyOutcome {
+                code: PamError::IGNORE,
+                stop_wait: is_terminal_verify_cause(cause),
+            }
         }
-        _ => PamError::IGNORE,
+        Ok(Response::OperationError { code, cause, .. }) => VerifyOutcome {
+            code: PamError::IGNORE,
+            stop_wait: is_terminal_operation_error(code, cause),
+        },
+        _ => VerifyOutcome {
+            code: PamError::IGNORE,
+            stop_wait: false,
+        },
     }
 }
 
@@ -2365,6 +2427,10 @@ mod tests {
             situation_prompt("too dark"),
             Some("it is too dark to see your face; add light")
         );
+        assert_eq!(
+            situation_prompt("high backlighting"),
+            Some("too much backlight")
+        );
         for silent in [
             "spoof",
             "glint below",
@@ -2414,6 +2480,7 @@ mod tests {
             "off-center",
             "looking away",
             "too dark",
+            "high backlighting",
             "IR source",
         ] {
             if let Some(text) = situation_prompt(label) {
@@ -2461,6 +2528,96 @@ mod tests {
             body[arm..].contains("let _ = "),
             "the info emission must be best-effort"
         );
+    }
+
+    #[test]
+    fn terminal_verify_outcomes_stop_wait_while_camera_contention_retries() {
+        use super::{is_terminal_operation_error, is_terminal_verify_cause};
+        use irlume_common::{OperationErrorCode, OutcomeCause};
+
+        for terminal in [
+            OutcomeCause::LidClosed,
+            OutcomeCause::PrivacyShutter,
+            OutcomeCause::StartupTimedOut,
+        ] {
+            assert!(
+                is_terminal_verify_cause(Some(terminal)),
+                "{terminal:?} must stop wait mode"
+            );
+        }
+
+        for non_terminal in [
+            None,
+            Some(OutcomeCause::CameraInUse),
+            Some(OutcomeCause::CameraUnavailable),
+            Some(OutcomeCause::NoFace),
+            Some(OutcomeCause::LivenessRefused),
+            Some(OutcomeCause::BelowThreshold),
+            Some(OutcomeCause::TimedOut),
+            Some(OutcomeCause::Cancelled),
+            Some(OutcomeCause::Policy),
+            Some(OutcomeCause::DaemonStarting),
+            Some(OutcomeCause::Other),
+            Some(OutcomeCause::Unknown),
+        ] {
+            assert!(
+                !is_terminal_verify_cause(non_terminal),
+                "{non_terminal:?} must not stop wait mode"
+            );
+        }
+
+        for (code, cause) in [
+            (
+                OperationErrorCode::StartupTimedOut,
+                Some(OutcomeCause::StartupTimedOut),
+            ),
+            (OperationErrorCode::StartupTimedOut, None),
+            (
+                OperationErrorCode::DeadlineExpired,
+                Some(OutcomeCause::TimedOut),
+            ),
+            (OperationErrorCode::DeadlineExpired, None),
+            (
+                OperationErrorCode::OperationFailed,
+                Some(OutcomeCause::PrivacyShutter),
+            ),
+            (
+                OperationErrorCode::OperationFailed,
+                Some(OutcomeCause::LidClosed),
+            ),
+            (
+                OperationErrorCode::OperationFailed,
+                Some(OutcomeCause::StartupTimedOut),
+            ),
+        ] {
+            assert!(
+                is_terminal_operation_error(code, cause),
+                "({code:?}, {cause:?}) must stop wait mode"
+            );
+        }
+
+        for (code, cause) in [
+            (
+                OperationErrorCode::CameraBusy,
+                Some(OutcomeCause::CameraInUse),
+            ),
+            (OperationErrorCode::CameraBusy, None),
+            (
+                OperationErrorCode::OperationFailed,
+                Some(OutcomeCause::CameraUnavailable),
+            ),
+            (OperationErrorCode::OperationFailed, None),
+            (
+                OperationErrorCode::NotAuthorized,
+                Some(OutcomeCause::Policy),
+            ),
+            (OperationErrorCode::Unknown, None),
+        ] {
+            assert!(
+                !is_terminal_operation_error(code, cause),
+                "({code:?}, {cause:?}) must continue waiting in wait mode"
+            );
+        }
     }
 
     /// The journal lines for a failed GNOME keyring token hand-off are fixed

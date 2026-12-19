@@ -290,6 +290,18 @@ pub(super) fn face_center(ctx: &GuidanceFrameContext<'_>) -> Option<(f32, f32)> 
     (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
 }
 
+/// Whether `(face_luma_mean, outer_lr_15pct_luma_mean)` indicates strong
+/// backlighting: a dim face (`< RGB_BACKLIGHT_FACE_MAX`) framed against a much
+/// brighter outer border (`outer - face >= RGB_BACKLIGHT_CONTRAST_MIN`).
+pub(super) fn is_rgb_backlit(contrast: Option<(f32, f32)>) -> bool {
+    contrast.is_some_and(|(face_mean, outer_mean)| {
+        face_mean.is_finite()
+            && outer_mean.is_finite()
+            && face_mean < RGB_BACKLIGHT_FACE_MAX
+            && (outer_mean - face_mean) >= RGB_BACKLIGHT_CONTRAST_MIN
+    })
+}
+
 /// Priority-ordered detailed coaching classifier.
 ///
 /// Always returns `None` for `Verdict::Live` and `Verdict::Spoof` so coaching
@@ -319,14 +331,7 @@ pub(super) fn candidate(
     let rgb_blowout = ctx.rgb_frame_mean.is_finite()
         && ctx.rgb_frame_mean > RGB_BLOWOUT_MEAN_MAX
         && !usable_frontal;
-    let backlit = ctx
-        .rgb_backlight_contrast
-        .is_some_and(|(face_mean, outer_mean)| {
-            face_mean.is_finite()
-                && outer_mean.is_finite()
-                && face_mean < RGB_BACKLIGHT_FACE_MAX
-                && (outer_mean - face_mean) >= RGB_BACKLIGHT_CONTRAST_MIN
-        });
+    let backlit = is_rgb_backlit(ctx.rgb_backlight_contrast);
     if ir_clipped || rgb_blowout || backlit || ctx.ir_upper_flank_glare {
         return Some(CoachingReason::TooBright);
     }

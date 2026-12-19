@@ -1370,8 +1370,8 @@ pub enum OutcomeCause {
     BelowThreshold,
     /// The camera's hardware privacy shutter is engaged.
     PrivacyShutter,
-    /// The camera could not be opened or used (absent, busy, refused by
-    /// the hardware layer, or a broken stream).
+    /// The camera could not be opened or used (absent, refused by the hardware
+    /// layer, internal queue contention, or a broken stream).
     CameraUnavailable,
     /// The account is enrolled, but not on the configured camera.
     NotEnrolledOnThisCamera,
@@ -1393,6 +1393,12 @@ pub enum OutcomeCause {
     RetryThrottled,
     /// The daemon was still starting when the request arrived.
     DaemonStarting,
+    /// Another application holds the camera device (`EBUSY`).
+    CameraInUse,
+    /// The laptop lid is closed and no eligible external camera is available.
+    LidClosed,
+    /// The camera did not deliver a first usable frame before startup timed out.
+    StartupTimedOut,
     /// Everything else: a refusal the vocabulary does not name.
     Other,
     /// A cause this build does not know (a newer daemon).
@@ -1572,6 +1578,11 @@ pub enum OperationErrorCode {
     /// match attempt. Distinct from OperationFailed because the prose says
     /// nothing a client can branch on and the retry decision is the opposite.
     DeadlineExpired,
+    /// The camera did not deliver a first usable frame before its startup
+    /// watchdog expired. Distinct from `CameraBusy` (contention) and
+    /// `DeadlineExpired` (overall auth budget): an immediate retry inside a
+    /// wait loop will not recover a silent stream.
+    StartupTimedOut,
     /// A code this build does not know. Present so a client compiled against an
     /// older contract can still decode a response from a newer daemon rather
     /// than failing the whole message.
@@ -2933,6 +2944,12 @@ pub enum Error {
     /// at a camera that worked. Display keeps the legacy hardware prose.
     #[error("hardware: {0}")]
     CameraUnavailable(String),
+    /// The camera did not produce its first usable frame before the startup
+    /// watchdog expired. Display keeps the legacy hardware prose so existing
+    /// readers see what they did; the type survives to callers that request
+    /// structured errors or classify attempt causes.
+    #[error("hardware: {0}")]
+    StartupTimedOut(String),
     /// The IR camera delivered its frames, but its illumination records
     /// classified none of them, so the selected frame carries no active-IR
     /// provenance and a split pair's frame contract refuses it (ADR-0032).
@@ -2956,8 +2973,9 @@ impl Error {
     pub fn cause(&self) -> OutcomeCause {
         match self {
             Error::PrivacyShutter(_) => OutcomeCause::PrivacyShutter,
+            Error::CameraBusy(_) => OutcomeCause::CameraInUse,
+            Error::StartupTimedOut(_) => OutcomeCause::StartupTimedOut,
             Error::CameraUnavailable(_)
-            | Error::CameraBusy(_)
             | Error::DeliveredRate(_)
             | Error::IrIlluminationUnreported(_) => OutcomeCause::CameraUnavailable,
             Error::Enrollment(_) => OutcomeCause::SetupUnavailable,
@@ -4619,7 +4637,15 @@ mod tests {
         );
         assert_eq!(
             Error::CameraBusy("b".into()).cause(),
-            OutcomeCause::CameraUnavailable
+            OutcomeCause::CameraInUse
+        );
+        assert_eq!(
+            Error::StartupTimedOut("first frame timed out".into()).cause(),
+            OutcomeCause::StartupTimedOut
+        );
+        assert_eq!(
+            Error::StartupTimedOut("first frame timed out".into()).to_string(),
+            "hardware: first frame timed out"
         );
         // #1063: the IR camera named none of its frames; the camera's fault,
         // with the legacy hardware prose.
@@ -4636,6 +4662,16 @@ mod tests {
         assert!(OutcomeCause::RetryThrottled.is_operational());
         assert!(!OutcomeCause::Unknown.is_operational());
         assert!(!OutcomeCause::NoFace.is_operational());
+        for (cause, wire) in [
+            (OutcomeCause::CameraInUse, r#""camera-in-use""#),
+            (OutcomeCause::LidClosed, r#""lid-closed""#),
+            (OutcomeCause::StartupTimedOut, r#""startup-timed-out""#),
+        ] {
+            assert!(!cause.is_face_verdict(), "{cause:?} is operational");
+            assert!(cause.is_operational(), "{cause:?} is operational");
+            assert_eq!(serde_json::to_string(&cause).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<OutcomeCause>(wire).unwrap(), cause);
+        }
         assert_eq!(
             Error::Preempted("c".into()).cause(),
             OutcomeCause::Cancelled
@@ -4655,6 +4691,9 @@ mod tests {
         for code in [
             OperationErrorCode::NotAuthorized,
             OperationErrorCode::OperationFailed,
+            OperationErrorCode::CameraBusy,
+            OperationErrorCode::DeadlineExpired,
+            OperationErrorCode::StartupTimedOut,
         ] {
             let wire = serde_json::to_string(&Response::OperationError {
                 code,
@@ -4684,6 +4723,12 @@ mod tests {
         assert_eq!(json, r#""not-authorized""#);
         let json = serde_json::to_string(&OperationErrorCode::OperationFailed).unwrap();
         assert_eq!(json, r#""operation-failed""#);
+        let json = serde_json::to_string(&OperationErrorCode::CameraBusy).unwrap();
+        assert_eq!(json, r#""camera-busy""#);
+        let json = serde_json::to_string(&OperationErrorCode::DeadlineExpired).unwrap();
+        assert_eq!(json, r#""deadline-expired""#);
+        let json = serde_json::to_string(&OperationErrorCode::StartupTimedOut).unwrap();
+        assert_eq!(json, r#""startup-timed-out""#);
     }
     use super::*;
 

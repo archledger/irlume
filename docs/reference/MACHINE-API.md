@@ -556,7 +556,7 @@ without `--json` prints a share-safe human summary with the same options.
   `Request::CameraDiagnostics` variant and runs sequential `"burst"` capture.
 - Passing `--concurrent`, `--rgb-format <yuyv|nv12|mjpg>`, or
   `--compare-formats` sends `Request::CameraDiagnosticsWithOptions` with
-  structured error opt-in (`camera-busy`, `not-authorized`, `deadline-expired`,
+  structured error opt-in (`camera-busy`, `startup-timed-out`, `not-authorized`, `deadline-expired`,
   and `retryable: true` preemption/cancellation). Older daemons answer
   `"bad request"`, which the CLI reports as `operation-failed` without silently
   falling back.
@@ -655,6 +655,7 @@ a camera (`--probe` is not available with `--json`). `--since N` or
 | `not-authorized` | The caller may not act on the named account. From `auth test`, it can also mean the calling account does not hold the active local session on a seat, which a request that turns the camera on needs unless it comes from root. | no |
 | `operation-failed` | The engine could not carry out a well-formed request. | no, except when the daemon is still starting, when internal camera-queue contention defers a self-test to an authentication (ADR-0046), for a pre-empted operation, and for IR frames no illumination record named, which a camera stream that has just opened can produce once ([ADR-0032](https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0032-cross-device-pairing-by-administrator-pin.md), amendment 2026-10-18) |
 | `camera-busy` | The camera driver reported contention. Close apps using the camera, then retry. Auth tests include a fixed human-readable `message`. | yes |
+| `startup-timed-out` | The camera did not deliver a first usable frame before its startup watchdog expired. Not retryable immediately; use your password or run `irlume doctor`. | no |
 | `deadline-expired` | The authentication window elapsed before a decision; the attempt ended without a verdict. Not retryable as this transaction; a fresh attempt starts a new window. | no |
 | `protocol-error` | The daemon replied with something this command did not expect. | no |
 

@@ -160,6 +160,7 @@ fn error_code(code: OperationErrorCode) -> &'static str {
         OperationErrorCode::CameraBusy => "camera-busy",
         OperationErrorCode::NotAuthorized => "not-authorized",
         OperationErrorCode::DeadlineExpired => "deadline-expired",
+        OperationErrorCode::StartupTimedOut => "startup-timed-out",
         OperationErrorCode::OperationFailed | OperationErrorCode::Unknown => "operation-failed",
     }
 }
@@ -172,6 +173,7 @@ fn error_code(code: OperationErrorCode) -> &'static str {
 fn error_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "camera-busy" => CAMERA_BUSY_MESSAGE,
+        "startup-timed-out" => "Camera did not deliver a first frame before startup timed out. Use your password or run irlume doctor.",
         "not-authorized" => "Not authorized. Run as the account owner or as root.",
         "operation-failed" => "Operation failed. Run irlume doctor for a health check.",
         "deadline-expired" => "Authentication window expired. Use your password; do not retry face.",
@@ -2897,12 +2899,17 @@ mod tests {
             error_code(OperationErrorCode::DeadlineExpired),
             "deadline-expired"
         );
+        assert_eq!(
+            error_code(OperationErrorCode::StartupTimedOut),
+            "startup-timed-out"
+        );
     }
 
     #[test]
     fn every_published_error_code_carries_an_action_message() {
         let published = [
             "camera-busy",
+            "startup-timed-out",
             "not-authorized",
             "operation-failed",
             "deadline-expired",

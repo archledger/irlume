@@ -76,7 +76,7 @@ pub(crate) const CLOSED_LID_REFUSAL: &str =
 pub(crate) fn closed_lid_refusal() -> Outcome {
     Outcome::deny_because(
         OutcomeKind::SetupUnavailable,
-        OutcomeCause::NotEnrolledOnThisCamera,
+        OutcomeCause::LidClosed,
         CLOSED_LID_REFUSAL,
     )
 }

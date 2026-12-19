@@ -986,6 +986,9 @@ fn map_identify_names_the_profile_or_the_cause_and_never_the_score() {
                 | C::Policy
                 | C::Configuration
                 | C::DaemonStarting
+                | C::CameraInUse
+                | C::LidClosed
+                | C::StartupTimedOut
                 | C::Other,
             ) => "did not complete",
         };

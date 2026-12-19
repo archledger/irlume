@@ -86,6 +86,9 @@ pub(crate) fn cause_phrase(cause: Option<OutcomeCause>) -> &'static str {
         OutcomeCause::Configuration => "configuration problem",
         OutcomeCause::RetryThrottled => "too many attempts; wait a moment",
         OutcomeCause::DaemonStarting => "the daemon was still starting",
+        OutcomeCause::CameraInUse => "camera in use by another app",
+        OutcomeCause::LidClosed => "laptop lid closed",
+        OutcomeCause::StartupTimedOut => "camera did not start in time",
         OutcomeCause::Other | OutcomeCause::Unknown => "no reason recorded",
     }
 }
@@ -375,7 +378,7 @@ pub(super) const FORBIDDEN_WORDS: [&str; 4] = ["score", "threshold", "similarity
 /// Every cause, in declaration order; the test beside `cause_phrase` keeps
 /// it complete.
 #[cfg(test)]
-pub(super) const ALL_CAUSES: [OutcomeCause; 16] = [
+pub(super) const ALL_CAUSES: [OutcomeCause; 19] = [
     OutcomeCause::NoFace,
     OutcomeCause::LivenessRefused,
     OutcomeCause::BelowThreshold,
@@ -390,6 +393,9 @@ pub(super) const ALL_CAUSES: [OutcomeCause; 16] = [
     OutcomeCause::Configuration,
     OutcomeCause::RetryThrottled,
     OutcomeCause::DaemonStarting,
+    OutcomeCause::CameraInUse,
+    OutcomeCause::LidClosed,
+    OutcomeCause::StartupTimedOut,
     OutcomeCause::Other,
     OutcomeCause::Unknown,
 ];
@@ -555,8 +561,11 @@ mod tests {
                 OutcomeCause::Configuration => 11,
                 OutcomeCause::RetryThrottled => 12,
                 OutcomeCause::DaemonStarting => 13,
-                OutcomeCause::Other => 14,
-                OutcomeCause::Unknown => 15,
+                OutcomeCause::CameraInUse => 14,
+                OutcomeCause::LidClosed => 15,
+                OutcomeCause::StartupTimedOut => 16,
+                OutcomeCause::Other => 17,
+                OutcomeCause::Unknown => 18,
             }
         }
         for (index, cause) in ALL_CAUSES.iter().enumerate() {

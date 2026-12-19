@@ -248,7 +248,7 @@ fn select_account_classified_with_lid_maps_lid_closed_and_selects_external() {
             Ok(_) => panic!("expected closed-lid refusal for built-in-only account"),
         };
         assert_eq!(refused.kind, OutcomeKind::SetupUnavailable);
-        assert_eq!(refused.cause, Some(OutcomeCause::NotEnrolledOnThisCamera));
+        assert_eq!(refused.cause, Some(OutcomeCause::LidClosed));
         assert_eq!(refused.reason, CLOSED_LID_REFUSAL);
     }
     assert!(built_in_only.calls().is_empty());
@@ -326,6 +326,7 @@ fn select_account_classified_with_lid_maps_lid_closed_and_selects_external() {
         };
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
         assert_eq!(denied.kind, OutcomeKind::SetupUnavailable);
+        assert_eq!(denied.cause, Some(OutcomeCause::LidClosed));
         assert_eq!(denied.reason, CLOSED_LID_REFUSAL);
     }
     assert!(both.calls().is_empty());
@@ -404,6 +405,7 @@ fn closed_lid_refuses_legacy_pinned_identify_and_ir_only_before_opening_camera()
             .unwrap();
         assert!(!outcome.granted);
         assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+        assert_eq!(outcome.cause, Some(OutcomeCause::LidClosed));
         assert_eq!(outcome.reason, CLOSED_LID_REFUSAL);
     }
     assert!(recorder.calls().is_empty());
@@ -423,6 +425,7 @@ fn closed_lid_refuses_legacy_pinned_identify_and_ir_only_before_opening_camera()
             .unwrap();
         assert!(!outcome.granted);
         assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+        assert_eq!(outcome.cause, Some(OutcomeCause::LidClosed));
         assert_eq!(outcome.reason, CLOSED_LID_REFUSAL);
     }
     std::env::remove_var("IRLUME_RGB_DEVICE");
@@ -439,12 +442,12 @@ fn closed_lid_refuses_legacy_pinned_identify_and_ir_only_before_opening_camera()
         let id_any = scoped.identify().unwrap();
         assert!(!id_any.live);
         assert_eq!(id_any.reason, CLOSED_LID_REFUSAL);
-        assert_eq!(id_any.cause, Some(OutcomeCause::NotEnrolledOnThisCamera));
+        assert_eq!(id_any.cause, Some(OutcomeCause::LidClosed));
 
         let id_for = scoped.identify_within(user).unwrap();
         assert!(!id_for.live);
         assert_eq!(id_for.reason, CLOSED_LID_REFUSAL);
-        assert_eq!(id_for.cause, Some(OutcomeCause::NotEnrolledOnThisCamera));
+        assert_eq!(id_for.cause, Some(OutcomeCause::LidClosed));
     }
     assert!(recorder.calls().is_empty());
 
@@ -506,6 +509,7 @@ fn closed_lid_refuses_legacy_pinned_identify_and_ir_only_before_opening_camera()
             .unwrap();
         assert!(!outcome.granted);
         assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+        assert_eq!(outcome.cause, Some(OutcomeCause::LidClosed));
         assert_eq!(outcome.reason, CLOSED_LID_REFUSAL);
     }
     assert!(recorder_ir.calls().is_empty());

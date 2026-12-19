@@ -675,6 +675,11 @@ impl Pending {
             record_in_background(uid, user, filed);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn filed(&self) -> Option<&Filed> {
+        self.0.as_ref().map(|(_, _, filed)| filed)
+    }
 }
 
 const WRITER_QUEUE: usize = 64;

@@ -76,6 +76,8 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 
 On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.
 
+Coverage lines printed by `irlume enroll`, `irlume enroll --improve`, `irlume profiles list`, and `irlume profiles add-scan` append `| pose spread yaw N/6 [b0,b1,b2,b3,b4,b5] pitch N/6 [b0,b1,b2,b3,b4,b5]` when six-bin pose histograms are available (`yaw` ordered user-frame far-left through far-right; `pitch` ordered high/up through low/down around profile neutral). Both arrays are uncalibrated heuristic 2D landmark-ratio spreads across the frontal enrollment envelope rather than degree-calibrated Euler angles, and each histogram (or the whole `pose spread` suffix) is omitted when no valid samples exist or when an older daemon does not report the fields.
+
 ## Keyring, TPM, and recovery
 
 | Command | What it does |

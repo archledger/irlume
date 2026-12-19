@@ -1364,3 +1364,678 @@ fn managed_preparation_retry_loop_reaches_identity_once_and_stops_after_a_match_
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();
 }
+
+#[test]
+fn speculative_embedder_and_adapter_are_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<irlume_vision::Embedder>();
+    assert_send::<irlume_vision::Adapter>();
+}
+
+#[test]
+fn vote4_eligibility_enforces_exact_vote4_own_pad_tight_pair_and_calibrated_ir_floor() {
+    let base = || {
+        let (_, mut a) = pad_matching_fixture(0.20, false);
+        a.verdict = Verdict::Live;
+        a.sequential_pair = false;
+        a.split_pair = false;
+        a.ir_pad = PadEvidence::Score(0.10);
+        a.ir_center_edge_ratio = 1.25;
+        a
+    };
+
+    let ok = base();
+    assert!(managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &ok,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+    assert!(managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &ok,
+        PadEvidence::Score(0.20),
+        None,
+        true,
+        true,
+    ));
+
+    // Wrong vote count (Votes 1, 2, 3, 5).
+    for count in [0, 1, 2, 3, VIT_PAD_VOTE_N] {
+        assert!(
+            !managed_pad::vote4_eligible_for_speculative(
+                count,
+                &ok,
+                PadEvidence::Score(0.20),
+                Some(1.10),
+                true,
+                true,
+            ),
+            "count {count} must not stash"
+        );
+    }
+
+    // Vote-4 own rgb_pad >= VIT_PAD_THRESHOLD, non-finite, or non-Score must NEVER stash
+    // (blocks single-frame Vote-4 spoof hiding behind 5-frame median).
+    for bad_rgb_pad in [
+        PadEvidence::Score(VIT_PAD_THRESHOLD),
+        PadEvidence::Score(0.95),
+        PadEvidence::Score(f32::NAN),
+        PadEvidence::Pending,
+        PadEvidence::Unavailable,
+        PadEvidence::InferenceFailed,
+    ] {
+        assert!(!managed_pad::vote4_eligible_for_speculative(
+            VIT_PAD_VOTE_N - 1,
+            &ok,
+            bad_rgb_pad,
+            Some(1.10),
+            true,
+            true,
+        ));
+    }
+
+    // Bad ir_pad must not stash.
+    for bad_ir_pad in [
+        PadEvidence::Score(IR_PAD_THRESHOLD),
+        PadEvidence::Score(f32::NAN),
+        PadEvidence::Pending,
+        PadEvidence::Unavailable,
+        PadEvidence::InferenceFailed,
+        PadEvidence::NotApplicable,
+    ] {
+        let mut a = base();
+        a.ir_pad = bad_ir_pad;
+        assert!(!managed_pad::vote4_eligible_for_speculative(
+            VIT_PAD_VOTE_N - 1,
+            &a,
+            PadEvidence::Score(0.20),
+            Some(1.10),
+            true,
+            true,
+        ));
+    }
+
+    // Temporally skewed or split Vote 4 must not stash (ADR-0014).
+    let mut seq = base();
+    seq.sequential_pair = true;
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &seq,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+    let mut split = base();
+    split.split_pair = true;
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &split,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+
+    // Below user calibrated ir_center_edge_ratio_floor (or NaN) must not stash.
+    let mut flat = base();
+    flat.ir_center_edge_ratio = 1.09;
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &flat,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+    flat.ir_center_edge_ratio = f32::NAN;
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &flat,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+
+    // Missing RGB or IR face or non-Live verdict must not stash.
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &ok,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        false,
+        true,
+    ));
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &ok,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        false,
+    ));
+    let mut non_live = base();
+    non_live.verdict = Verdict::Uncertain;
+    assert!(!managed_pad::vote4_eligible_for_speculative(
+        VIT_PAD_VOTE_N - 1,
+        &non_live,
+        PadEvidence::Score(0.20),
+        Some(1.10),
+        true,
+        true,
+    ));
+}
+
+#[test]
+fn vote5_acceptance_enforces_live_tight_pair_and_rgb_ir_iou_floor() {
+    let (_, mut live) = pad_matching_fixture(0.20, false);
+    live.verdict = Verdict::Live;
+    live.sequential_pair = false;
+    live.split_pair = false;
+
+    let box_a = [0.20, 0.20, 0.60, 0.60];
+    let box_close = [0.22, 0.21, 0.62, 0.61];
+    let box_far = [0.65, 0.65, 0.95, 0.95];
+
+    assert!(managed_pad::vote5_accepts_speculative(
+        &live, box_a, box_a, box_close, box_close
+    ));
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &live, box_a, box_a, box_far, box_close
+    ));
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &live, box_a, box_a, box_close, box_far
+    ));
+
+    let (_, mut skewed) = pad_matching_fixture(0.20, false);
+    skewed.verdict = Verdict::Live;
+    skewed.sequential_pair = true;
+    skewed.split_pair = false;
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &skewed, box_a, box_a, box_close, box_close
+    ));
+
+    let (_, mut spoof) = pad_matching_fixture(0.20, false);
+    spoof.verdict = Verdict::Spoof;
+    spoof.sequential_pair = false;
+    spoof.split_pair = false;
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &spoof, box_a, box_a, box_close, box_close
+    ));
+
+    let (_, mut split) = pad_matching_fixture(0.20, false);
+    split.verdict = Verdict::Live;
+    split.sequential_pair = false;
+    split.split_pair = true;
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &split, box_a, box_a, box_close, box_close
+    ));
+
+    // Exact IoU boundary (0.35), NaN, and degenerate/zero-area boxes.
+    let unit = [0.0, 0.0, 1.0, 1.0];
+    let exact_35 = [0.0, 0.0, 0.35, 1.0];
+    let below_35 = [0.0, 0.0, 0.34, 1.0];
+    assert!(managed_pad::vote5_accepts_speculative(
+        &live, unit, unit, exact_35, exact_35
+    ));
+    assert!(!managed_pad::vote5_accepts_speculative(
+        &live, unit, unit, below_35, exact_35
+    ));
+    assert_eq!(
+        managed_pad::unit_bbox_iou(unit, [f32::NAN, 0.0, 1.0, 1.0]),
+        0.0
+    );
+    assert_eq!(managed_pad::unit_bbox_iou(unit, [0.5, 0.5, 0.5, 0.8]), 0.0);
+    assert_eq!(managed_pad::unit_bbox_iou(unit, [0.8, 0.8, 0.2, 0.2]), 0.0);
+}
+
+#[test]
+fn speculative_active_check_aborts_on_cancel_and_deadline_only() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let active = managed_pad::SpeculativeActiveCheck {
+        request_cancelled: Some(Arc::new({
+            let flag = Arc::clone(&cancelled);
+            move || flag.load(Ordering::Relaxed)
+        })),
+        deadline: Some(Instant::now() + Duration::from_secs(30)),
+    };
+    assert!(active.check().is_ok());
+
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        active.check(),
+        Err(irlume_common::Error::Preempted(_))
+    ));
+
+    let expired = managed_pad::SpeculativeActiveCheck {
+        request_cancelled: None,
+        deadline: Some(Instant::now() - Duration::from_millis(1)),
+    };
+    assert!(matches!(
+        expired.check(),
+        Err(irlume_common::Error::DeadlineExpired)
+    ));
+}
+
+#[test]
+fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_closed() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    // Build 4 pending Live samples; Vote 4 must stash a SpeculativeIdentityCandidate.
+    let mut stashed: Option<managed_pad::SpeculativeIdentityCandidate> = None;
+    let mut fallback_calls = 0usize;
+    for idx in 0..4 {
+        let mut sample = visible_pair_sample(engine, idx, 0.20, false);
+        sample.assessment.sequential_pair = false;
+        sample.assessment.split_pair = false;
+        sample.assessment.ir_center_edge_ratio = 1.30;
+        let sink = RecordingSink::default();
+        let prepared = engine
+            .prepare_pair_authentication_with_speculative(
+                sample,
+                Some(1.10),
+                true,
+                &mut stashed,
+                None,
+                &sink,
+                |_, evidence| {
+                    fallback_calls += 1;
+                    Ok(materialize_synthetic_pair(evidence))
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            prepared,
+            PreparedPairAuthentication::Refused(Outcome {
+                kind: OutcomeKind::RgbPadPending,
+                ..
+            })
+        ));
+        assert!(sink.traces().is_empty());
+        if idx < 3 {
+            assert!(stashed.is_none(), "Votes 1-3 must not stash");
+        } else {
+            assert!(stashed.is_some(), "Vote 4 must stash speculative candidate");
+        }
+    }
+    assert_eq!(fallback_calls, 0);
+
+    // Run real speculative identity pass on Vote 4's candidate and verify exact
+    // bit-for-bit parity with Engine::materialize_pair_identity on the same Vote-4 sample.
+    let v4_ref_sample = visible_pair_sample(engine, 3, 0.20, false);
+    let v4_reference = engine
+        .materialize_pair_identity(v4_ref_sample, &())
+        .unwrap();
+    let candidate = stashed.take().unwrap();
+    let active = managed_pad::SpeculativeActiveCheck {
+        request_cancelled: None,
+        deadline: None,
+    };
+    let spec_result = managed_pad::run_speculative_pair_identity(
+        &mut engine.emb,
+        &mut engine.ir_adapter,
+        candidate,
+        &active,
+    );
+    let expected_embs = spec_result.outcome.as_ref().unwrap().clone();
+    assert_eq!(
+        expected_embs.0.map(f32::to_bits),
+        v4_reference.embedding.unwrap().map(f32::to_bits),
+        "speculative RGB embedding must be bit-identical to materialize_pair_identity"
+    );
+    assert_eq!(
+        expected_embs
+            .1
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        v4_reference
+            .ir_embedding
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "speculative IR embedding must be bit-identical to materialize_pair_identity"
+    );
+
+    // Vote 5 with matching bbox consumes speculative embedding without calling Vote-5 materialize
+    // and emits exactly one TraceStage::IdentityInference timing event.
+    let mut vote5 = visible_pair_sample(engine, 4, 0.20, false);
+    vote5.assessment.sequential_pair = false;
+    vote5.assessment.split_pair = false;
+    vote5.assessment.ir_center_edge_ratio = 1.30;
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            vote5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(spec_result),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fallback_calls, 0,
+        "Vote 5 must consume speculative embedding"
+    );
+    let PreparedPairAuthentication::Ready(assessment) = prepared else {
+        panic!("expected Ready on Vote 5");
+    };
+    assert_eq!(assessment.embedding, Some(expected_embs.0));
+    assert_eq!(assessment.ir_embedding, Some(expected_embs.1.clone()));
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::StageTiming {
+            stage: TraceStage::IdentityInference,
+            ..
+        }]
+    ));
+
+    // Case B: Vote 5 face shift (IoU < 0.35) discards speculative result and falls back to Vote 5.
+    engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+    let mut shifted_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    shifted_v5.assessment.sequential_pair = false;
+    shifted_v5.assessment.split_pair = false;
+    let far_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: [0.80, 0.80, 0.99, 0.99],
+        ir_norm_bbox: [0.80, 0.80, 0.99, 0.99],
+        outcome: Ok(expected_embs),
+        elapsed_us: 123_456,
+    };
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            shifted_v5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(far_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert_eq!(fallback_calls, 1, "shifted Vote 5 must fall back cleanly");
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+
+    // Case C: Vote 5 Spoof discards speculative Err without masking Spoof precedence
+    // and emits no speculative IdentityInference trace.
+    engine.vit_scores = vec![0.90, 0.90, 0.90, 0.90];
+    let mut spoof_v5 = visible_pair_sample(engine, 4, 0.95, false);
+    spoof_v5.assessment.verdict = Verdict::Spoof;
+    let err_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        ir_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        outcome: Err(irlume_common::Error::Protocol(
+            "stale vote4 align err".into(),
+        )),
+        elapsed_us: 10,
+    };
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            spoof_v5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(err_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        prepared,
+        PreparedPairAuthentication::Ready(a) if a.verdict == Verdict::Spoof
+    ));
+    assert!(sink.traces().is_empty());
+
+    // Case D: speculative_enabled = false (IRLUME_SPECULATIVE_IDENTITY=0) never stashes at Vote 4.
+    engine.vit_scores = vec![0.20, 0.20, 0.20];
+    let mut v4_disabled = visible_pair_sample(engine, 3, 0.20, false);
+    v4_disabled.assessment.sequential_pair = false;
+    v4_disabled.assessment.split_pair = false;
+    v4_disabled.assessment.ir_center_edge_ratio = 1.30;
+    let mut stashed_disabled = None;
+    let _ = engine
+        .prepare_pair_authentication_with_speculative(
+            v4_disabled,
+            Some(1.10),
+            false,
+            &mut stashed_disabled,
+            None,
+            &(),
+            |_, evidence| Ok(materialize_synthetic_pair(evidence)),
+        )
+        .unwrap();
+    assert!(stashed_disabled.is_none());
+
+    // Case E: PresenceRefused clears any stashed candidate and discards speculative Err.
+    engine.vit_scores = vec![0.20, 0.20, 0.20];
+    let mut v4_for_clear = visible_pair_sample(engine, 3, 0.20, false);
+    v4_for_clear.assessment.sequential_pair = false;
+    v4_for_clear.assessment.split_pair = false;
+    v4_for_clear.assessment.ir_center_edge_ratio = 1.30;
+    let mut stashed_for_clear = None;
+    let _ = engine
+        .prepare_pair_authentication_with_speculative(
+            v4_for_clear,
+            Some(1.10),
+            true,
+            &mut stashed_for_clear,
+            None,
+            &(),
+            |_, evidence| Ok(materialize_synthetic_pair(evidence)),
+        )
+        .unwrap();
+    assert!(stashed_for_clear.is_some());
+    let mut presence_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    presence_v5.assessment.verdict = Verdict::Uncertain;
+    presence_v5.assessment.deny_cause = irlume_liveness::DenyCause::Other;
+    let presence_err_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        ir_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        outcome: Err(irlume_common::Error::Protocol(
+            "stale speculative err on presence retry".into(),
+        )),
+        elapsed_us: 10,
+    };
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            presence_v5,
+            Some(1.10),
+            true,
+            &mut stashed_for_clear,
+            Some(presence_err_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        prepared,
+        PreparedPairAuthentication::PresenceRefused {
+            kind: OutcomeKind::Uncertain,
+            ..
+        }
+    ));
+    assert!(
+        stashed_for_clear.is_none(),
+        "PresenceRefused must clear any stashed candidate"
+    );
+    assert!(sink.traces().is_empty());
+
+    // Case F: Dark-IR (!has_rgb && has_ir) discards speculative Err and keeps eager path.
+    engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+    let mut dark_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    dark_v5.identity.0 = None;
+    let dark_err_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        ir_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+        outcome: Err(irlume_common::Error::Protocol(
+            "stale speculative err on dark ir".into(),
+        )),
+        elapsed_us: 10,
+    };
+    let calls_before = fallback_calls;
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            dark_v5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(dark_err_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert_eq!(fallback_calls, calls_before + 1);
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert!(sink.traces().is_empty());
+
+    // Case G: Live Vote 5 with speculative non-cancel Err falls back cleanly to Vote-5 materialize,
+    // while Preempted propagates immediately, and sequential_pair == true discards speculative Ok.
+    let v5_norm_box = {
+        let probe = visible_pair_sample(engine, 4, 0.20, false);
+        (
+            managed_pad::normalized_identity_bbox(probe.identity.0.as_ref().unwrap()).unwrap(),
+            managed_pad::normalized_identity_bbox(probe.identity.1.as_ref().unwrap()).unwrap(),
+        )
+    };
+    engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+    let mut live_err_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    live_err_v5.assessment.sequential_pair = false;
+    live_err_v5.assessment.split_pair = false;
+    let live_err_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: v5_norm_box.0,
+        ir_norm_bbox: v5_norm_box.1,
+        outcome: Err(irlume_common::Error::Protocol("vote4 embed failed".into())),
+        elapsed_us: 10,
+    };
+    let calls_before = fallback_calls;
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            live_err_v5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(live_err_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert_eq!(fallback_calls, calls_before + 1);
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert!(sink.traces().is_empty());
+
+    engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+    let mut live_cancel_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    live_cancel_v5.assessment.sequential_pair = false;
+    live_cancel_v5.assessment.split_pair = false;
+    let cancel_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: v5_norm_box.0,
+        ir_norm_bbox: v5_norm_box.1,
+        outcome: Err(irlume_common::Error::Preempted("cancelled".into())),
+        elapsed_us: 10,
+    };
+    let cancel_result = engine.prepare_pair_authentication_with_speculative(
+        live_cancel_v5,
+        Some(1.10),
+        true,
+        &mut stashed,
+        Some(cancel_spec),
+        &(),
+        |_, evidence| Ok(materialize_synthetic_pair(evidence)),
+    );
+    assert!(matches!(
+        cancel_result,
+        Err(irlume_common::Error::Preempted(_))
+    ));
+
+    engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+    let mut seq_v5 = visible_pair_sample(engine, 4, 0.20, false);
+    seq_v5.assessment.sequential_pair = true;
+    seq_v5.assessment.split_pair = false;
+    let ok_spec = managed_pad::SpeculativeIdentityResult {
+        rgb_norm_bbox: v5_norm_box.0,
+        ir_norm_bbox: v5_norm_box.1,
+        outcome: Ok(([0.0; 512], vec![0.0; 512])),
+        elapsed_us: 10,
+    };
+    let calls_before = fallback_calls;
+    let sink = RecordingSink::default();
+    let prepared = engine
+        .prepare_pair_authentication_with_speculative(
+            seq_v5,
+            Some(1.10),
+            true,
+            &mut stashed,
+            Some(ok_spec),
+            &sink,
+            |_, evidence| {
+                fallback_calls += 1;
+                Ok(materialize_synthetic_pair(evidence))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fallback_calls,
+        calls_before + 1,
+        "sequential Vote 5 must discard speculative Ok and materialize Vote 5"
+    );
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert!(sink.traces().is_empty());
+
+    // Case H: IRLUME_SPECULATIVE_IDENTITY rollback valve parsing.
+    {
+        let prev = std::env::var_os("IRLUME_SPECULATIVE_IDENTITY");
+        std::env::remove_var("IRLUME_SPECULATIVE_IDENTITY");
+        assert!(managed_pad::speculative_identity_enabled());
+        std::env::set_var("IRLUME_SPECULATIVE_IDENTITY", "1");
+        assert!(managed_pad::speculative_identity_enabled());
+        std::env::set_var("IRLUME_SPECULATIVE_IDENTITY", "0");
+        assert!(!managed_pad::speculative_identity_enabled());
+        std::env::set_var("IRLUME_SPECULATIVE_IDENTITY", " 0 ");
+        assert!(!managed_pad::speculative_identity_enabled());
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SPECULATIVE_IDENTITY", v),
+            None => std::env::remove_var("IRLUME_SPECULATIVE_IDENTITY"),
+        }
+    }
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}

@@ -37,7 +37,7 @@ fn managed_timing_is_emitted_inside_each_capture_callback_before_join_and_cancel
         .expect("paired capture call")
         .1;
     let (capture, after) = pair
-        .split_once("\n        );\n")
+        .split_once("\n            );\n")
         .expect("paired capture end");
     assert_eq!(capture.matches("capture_with_timing(").count(), 2);
     let compact: String = capture.chars().filter(|c| !c.is_whitespace()).collect();

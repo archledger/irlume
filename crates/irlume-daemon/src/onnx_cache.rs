@@ -22,7 +22,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const PREFETCH_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Default system cache root provisioned by `tmpfiles.d` (`0700 root:root`).
 pub(crate) const DEFAULT_CACHE_ROOT: &str = "/var/cache/irlume";
@@ -107,6 +110,11 @@ pub(crate) struct CacheLoadOutcome<T> {
     pub(crate) fsverity_active: bool,
     pub(crate) disk_bytes: u64,
     pub(crate) cache_hit: bool,
+    /// Verified read-only (`O_RDONLY | O_CLOEXEC`) descriptor for `model.onnx.data`
+    /// retained for optional RAM-headroom-gated `POSIX_FADV_WILLNEED` prefetch.
+    pub(crate) data_fd: OwnedFd,
+    /// Verified byte length of `model.onnx.data`.
+    pub(crate) data_len: u64,
 }
 
 /// Reason the prepacked cache was bypassed so callers fall back to `HashedModel`.
@@ -173,6 +181,8 @@ struct CacheReceipt {
 struct VerifiedEntry {
     fsverity_active: bool,
     disk_bytes: u64,
+    data_fd: OwnedFd,
+    data_len: u64,
 }
 
 /// Stream-hash `path` with a 256 KiB buffer (symlink-tolerant so NixOS/test
@@ -408,6 +418,8 @@ pub(crate) fn load_or_build_cached<T>(
                     fsverity_active: verified.fsverity_active,
                     disk_bytes: verified.disk_bytes,
                     cache_hit: true,
+                    data_fd: verified.data_fd,
+                    data_len: verified.data_len,
                 });
             }
             Err(load_err) => {
@@ -448,6 +460,8 @@ pub(crate) fn load_or_build_cached<T>(
                     fsverity_active: verified.fsverity_active,
                     disk_bytes: verified.disk_bytes,
                     cache_hit: true,
+                    data_fd: verified.data_fd,
+                    data_len: verified.data_len,
                 });
             }
             Err(load_err) => {
@@ -531,7 +545,7 @@ pub(crate) fn load_or_build_cached<T>(
     verify_strict_private(&model_fd, config.expected_uid, true)?;
     verify_strict_private(&data_fd, config.expected_uid, true)?;
     drop(model_fd);
-    drop(data_fd);
+    let data_fd: OwnedFd = data_fd.into();
 
     let receipt = CacheReceipt {
         schema_version: RECEIPT_SCHEMA_VERSION,
@@ -565,6 +579,8 @@ pub(crate) fn load_or_build_cached<T>(
             .saturating_add(data_len)
             .saturating_add(receipt_len),
         cache_hit: false,
+        data_fd,
+        data_len,
     })
 }
 
@@ -1072,7 +1088,287 @@ fn verify_cached_entry(
         disk_bytes: model_len
             .saturating_add(data_len)
             .saturating_add(receipt_len),
+        data_fd: data_fd.into(),
+        data_len,
     })
+}
+
+/// Runtime rollback valve for off-worker `POSIX_FADV_WILLNEED` page-cache
+/// prefetch of verified ADR-0047 prepacked `model.onnx.data` files.
+pub(crate) fn model_prefetch_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_MODEL_PREFETCH"), Ok(v) if v.trim() == "0")
+}
+
+/// Parse `MemAvailable` in bytes from `/proc/meminfo` contents. Fails closed
+/// (`None`) on missing, non-numeric, overflowing, trailing-token, or non-`kB` entries.
+pub(crate) fn mem_available_bytes_from_meminfo(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let kib = parts.next()?.parse::<u64>().ok()?;
+        let unit = parts.next()?;
+        if unit != "kB" || parts.next().is_some() {
+            return None;
+        }
+        return kib.checked_mul(1024);
+    }
+    None
+}
+
+fn read_proc_mem_available_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    mem_available_bytes_from_meminfo(&text)
+}
+
+/// Require at least `2x` the combined prepacked `model.onnx.data` byte length
+/// in kernel `MemAvailable` before issuing `POSIX_FADV_WILLNEED` so low-RAM or
+/// zram laptops never suffer page reclaim or swap thrash.
+pub(crate) fn has_prefetch_ram_headroom(
+    total_data_bytes: u64,
+    mem_available_bytes: Option<u64>,
+) -> bool {
+    if total_data_bytes == 0 {
+        return false;
+    }
+    let Some(available) = mem_available_bytes else {
+        return false;
+    };
+    let Some(required) = total_data_bytes.checked_mul(2) else {
+        return false;
+    };
+    available >= required
+}
+
+/// Linux caps the readahead initiated by a single `POSIX_FADV_WILLNEED` call
+/// (e.g. 8 MiB per call on Linux 6.18), so advising `(0, 0)` on a 297-651 MiB
+/// weight blob leaves almost the entire file cold. Advise successive 4 MiB
+/// ranges across the complete retained length so all pages actually warm.
+const PREFETCH_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+fn advise_fd_willneed_with(
+    fd: RawFd,
+    len: u64,
+    chunk_bytes: u64,
+    mut advise_range: impl FnMut(RawFd, libc::off_t, libc::off_t) -> libc::c_int,
+) {
+    if len == 0 || chunk_bytes == 0 {
+        return;
+    }
+    let mut offset = 0u64;
+    while offset < len {
+        let step = (len - offset).min(chunk_bytes);
+        let (Ok(off), Ok(chunk_len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(step))
+        else {
+            break;
+        };
+        let rc = advise_range(fd, off, chunk_len);
+        if rc != 0 {
+            irlume_common::dlog!(
+                "onnx_cache: posix_fadvise(WILLNEED) returned errno {rc} for fd {fd} at offset {offset}"
+            );
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+}
+
+fn advise_fd_willneed(fd: RawFd, len: u64) {
+    advise_fd_willneed_with(fd, len, PREFETCH_CHUNK_BYTES, |fd, off, chunk_len| {
+        // SAFETY: `fd` is a valid open read-only regular file descriptor owned by
+        // the caller's `Arc<Vec<(OwnedFd, u64)>>` snapshot for the duration of
+        // this call; `off` and `chunk_len` are non-negative `off_t` bounds inside
+        // the verified file length.
+        unsafe { libc::posix_fadvise(fd, off, chunk_len, libc::POSIX_FADV_WILLNEED) }
+    });
+}
+
+struct PrefetchShared {
+    files: Arc<Vec<(OwnedFd, u64)>>,
+    pending: bool,
+    shutdown: bool,
+}
+
+/// Single idle-sleeping background worker that issues RAM-headroom-gated
+/// `POSIX_FADV_WILLNEED` hints off the engine worker and D-Bus monitor paths.
+struct ModelPrefetchWorker {
+    shared: Arc<(Mutex<PrefetchShared>, Condvar)>,
+    #[cfg(test)]
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ModelPrefetchWorker {
+    fn spawn_with(
+        advise: Arc<dyn Fn(RawFd, u64) + Send + Sync>,
+        mem_available: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+        now: Arc<dyn Fn() -> Instant + Send + Sync>,
+        enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+        cooldown: Duration,
+    ) -> Result<Self, &'static str> {
+        let shared = Arc::new((
+            Mutex::new(PrefetchShared {
+                files: Arc::new(Vec::new()),
+                pending: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("irlume-prefetch".into())
+            .spawn(move || {
+                let mut last_prefetched: Option<Instant> = None;
+                loop {
+                    let snapshot = {
+                        let (lock, cvar) = &*worker_shared;
+                        let Ok(mut state) = lock.lock() else {
+                            return;
+                        };
+                        while !state.pending && !state.shutdown {
+                            let Ok(guard) = cvar.wait(state) else {
+                                return;
+                            };
+                            state = guard;
+                        }
+                        if state.shutdown {
+                            return;
+                        }
+                        state.pending = false;
+                        Arc::clone(&state.files)
+                    };
+
+                    if snapshot.is_empty() || !enabled() {
+                        continue;
+                    }
+                    let current = now();
+                    if let Some(prev) = last_prefetched {
+                        if current.saturating_duration_since(prev) < cooldown {
+                            continue;
+                        }
+                    }
+                    let total_bytes = snapshot
+                        .iter()
+                        .try_fold(0u64, |acc, (_, len)| acc.checked_add(*len))
+                        .unwrap_or(u64::MAX);
+                    let avail = mem_available();
+                    if !has_prefetch_ram_headroom(total_bytes, avail) {
+                        irlume_common::dlog!(
+                            "onnx_cache: skipping model prefetch (total={} MiB, MemAvailable={:?})",
+                            total_bytes / (1024 * 1024),
+                            avail.map(|b| b / (1024 * 1024))
+                        );
+                        continue;
+                    }
+                    last_prefetched = Some(current);
+                    for (fd, len) in snapshot.iter() {
+                        if worker_shared
+                            .0
+                            .lock()
+                            .map(|guard| guard.shutdown)
+                            .unwrap_or(true)
+                        {
+                            return;
+                        }
+                        advise(fd.as_raw_fd(), *len);
+                    }
+                    irlume_common::dlog!(
+                        "onnx_cache: prefetched {} prepacked weight file(s) ({} MiB)",
+                        snapshot.len(),
+                        total_bytes / (1024 * 1024)
+                    );
+                }
+            })
+            .map_err(|_| "spawn model prefetch worker failed")?;
+        #[cfg(not(test))]
+        let _ = handle;
+        Ok(Self {
+            shared,
+            #[cfg(test)]
+            handle: Some(handle),
+        })
+    }
+
+    fn set_files(&self, files: Vec<(OwnedFd, u64)>) {
+        if let Ok(mut state) = self.shared.0.lock() {
+            state.files = Arc::new(files);
+        }
+    }
+
+    fn request(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            if !state.shutdown && !state.files.is_empty() {
+                state.pending = true;
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ModelPrefetchWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static PREFETCH_WORKER: OnceLock<Option<ModelPrefetchWorker>> = OnceLock::new();
+
+fn global_prefetch_worker() -> Option<&'static ModelPrefetchWorker> {
+    PREFETCH_WORKER
+        .get_or_init(|| {
+            ModelPrefetchWorker::spawn_with(
+                Arc::new(advise_fd_willneed),
+                Arc::new(read_proc_mem_available_bytes),
+                Arc::new(Instant::now),
+                Arc::new(model_prefetch_enabled),
+                PREFETCH_COOLDOWN,
+            )
+            .ok()
+        })
+        .as_ref()
+}
+
+/// Register the daemon's current verified read-only `model.onnx.data`
+/// descriptors for RAM-headroom-gated off-worker page-cache prefetch.
+/// Replacing with a new set closes any superseded descriptors cleanly; when
+/// `IRLUME_MODEL_PREFETCH=0`, avoids spawning the worker thread or retaining fds.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "production startup registers verified cache fds; unit tests exercise ModelPrefetchWorker directly"
+    )
+)]
+pub(crate) fn register_prefetch_files(files: Vec<(OwnedFd, u64)>) {
+    if files.is_empty() || !model_prefetch_enabled() {
+        if let Some(Some(worker)) = PREFETCH_WORKER.get() {
+            worker.set_files(Vec::new());
+        }
+        return;
+    }
+    if let Some(worker) = global_prefetch_worker() {
+        worker.set_files(files);
+    }
+}
+
+/// Request an asynchronous, RAM-headroom-gated page-cache prefetch of the
+/// registered prepacked `model.onnx.data` files. Never blocks the caller.
+pub(crate) fn request_model_prefetch() {
+    if !model_prefetch_enabled() {
+        return;
+    }
+    if let Some(Some(worker)) = PREFETCH_WORKER.get() {
+        worker.request();
+    }
 }
 
 fn inspect_exported_artifact(
@@ -2714,6 +3010,274 @@ mod tests {
             beats.load(Ordering::Relaxed) >= 1,
             "lock retry loop must heartbeat watchdog while contended"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn meminfo_parser_and_ram_headroom_gate_enforce_2x_headroom_and_fail_closed() {
+        let sample = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\nBuffers:          123456 kB\n";
+        assert_eq!(
+            mem_available_bytes_from_meminfo(sample),
+            Some(8_192_000u64 * 1024)
+        );
+        assert_eq!(mem_available_bytes_from_meminfo(""), None);
+        assert_eq!(
+            mem_available_bytes_from_meminfo("MemTotal: 16384000 kB\n"),
+            None
+        );
+        assert_eq!(
+            mem_available_bytes_from_meminfo("MemAvailable: notanumber kB\n"),
+            None
+        );
+        assert_eq!(
+            mem_available_bytes_from_meminfo("MemAvailable: 8192000 MB\n"),
+            None
+        );
+        assert_eq!(
+            mem_available_bytes_from_meminfo("MemAvailable: 8192000 kB extra\n"),
+            None
+        );
+
+        let mib = 1024u64 * 1024;
+        let data_bytes = 949 * mib;
+        assert!(!has_prefetch_ram_headroom(data_bytes, Some(1536 * mib)));
+        assert!(!has_prefetch_ram_headroom(
+            data_bytes,
+            Some(data_bytes * 2 - 1)
+        ));
+        assert!(has_prefetch_ram_headroom(data_bytes, Some(data_bytes * 2)));
+        assert!(has_prefetch_ram_headroom(data_bytes, Some(4096 * mib)));
+        assert!(!has_prefetch_ram_headroom(data_bytes, None));
+        assert!(!has_prefetch_ram_headroom(0, Some(4096 * mib)));
+        assert!(!has_prefetch_ram_headroom(u64::MAX, Some(u64::MAX)));
+    }
+
+    #[test]
+    fn prefetch_worker_advises_retained_fds_respects_cooldown_ram_headroom_and_env_disable() {
+        use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-prefetch-test-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1_path = dir.join("rec.onnx.data");
+        let f2_path = dir.join("vit.onnx.data");
+        fs::write(&f1_path, vec![1u8; 4096]).unwrap();
+        fs::write(&f2_path, vec![2u8; 8192]).unwrap();
+        let fd1: OwnedFd = File::open(&f1_path).unwrap().into();
+        let fd2: OwnedFd = File::open(&f2_path).unwrap().into();
+        let raw1 = fd1.as_raw_fd();
+        let raw2 = fd2.as_raw_fd();
+
+        let advised: Arc<Mutex<Vec<(RawFd, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let advised_cb = Arc::clone(&advised);
+        let base_now = Instant::now();
+        let clock: Arc<Mutex<Instant>> = Arc::new(Mutex::new(base_now));
+        let clock_cb = Arc::clone(&clock);
+        let mem_avail: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(1024 * 1024)));
+        let mem_cb = Arc::clone(&mem_avail);
+        let enabled: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+        let enabled_cb = Arc::clone(&enabled);
+
+        let worker = ModelPrefetchWorker::spawn_with(
+            Arc::new(move |fd, len| {
+                advised_cb.lock().unwrap().push((fd, len));
+            }),
+            Arc::new(move || *mem_cb.lock().unwrap()),
+            Arc::new(move || *clock_cb.lock().unwrap()),
+            Arc::new(move || *enabled_cb.lock().unwrap()),
+            Duration::from_secs(5),
+        )
+        .expect("spawn prefetch worker");
+
+        worker.set_files(vec![(fd1, 4096), (fd2, 8192)]);
+
+        let wait_for_len = |expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if advised.lock().unwrap().len() == expected {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!(
+                "expected {expected} advised fds, got {:?}",
+                *advised.lock().unwrap()
+            );
+        };
+
+        // 1. First trigger advises both retained fds with their exact byte lengths.
+        worker.request();
+        wait_for_len(2);
+        assert_eq!(*advised.lock().unwrap(), vec![(raw1, 4096), (raw2, 8192)]);
+
+        // 2. Second trigger within 5 s cooldown is skipped.
+        *clock.lock().unwrap() = base_now + Duration::from_secs(4);
+        worker.request();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(advised.lock().unwrap().len(), 2);
+
+        // 3. Trigger after >= 5 s with low MemAvailable (< 2 * 12288) is skipped.
+        *clock.lock().unwrap() = base_now + Duration::from_secs(6);
+        *mem_avail.lock().unwrap() = Some(20_000);
+        worker.request();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(advised.lock().unwrap().len(), 2);
+
+        // 4. Trigger with disabled switch is skipped.
+        *mem_avail.lock().unwrap() = Some(1024 * 1024);
+        *enabled.lock().unwrap() = false;
+        worker.request();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(advised.lock().unwrap().len(), 2);
+
+        // 5. Re-enabled with >= 2x RAM headroom after cooldown advises both again.
+        *enabled.lock().unwrap() = true;
+        worker.request();
+        wait_for_len(4);
+        assert_eq!(
+            *advised.lock().unwrap(),
+            vec![(raw1, 4096), (raw2, 8192), (raw1, 4096), (raw2, 8192)]
+        );
+
+        // 5b. Clearing files via set_files(vec![]) releases descriptors and suppresses further calls.
+        worker.set_files(Vec::new());
+        *clock.lock().unwrap() = base_now + Duration::from_secs(20);
+        worker.request();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(advised.lock().unwrap().len(), 4);
+
+        // 6. Verify env var switch IRLUME_MODEL_PREFETCH=0 disables prefetch.
+        {
+            let _env = crate::tests::env_lock();
+            let prev = std::env::var_os("IRLUME_MODEL_PREFETCH");
+            std::env::remove_var("IRLUME_MODEL_PREFETCH");
+            assert!(model_prefetch_enabled());
+            std::env::set_var("IRLUME_MODEL_PREFETCH", "1");
+            assert!(model_prefetch_enabled());
+            std::env::set_var("IRLUME_MODEL_PREFETCH", "0");
+            assert!(!model_prefetch_enabled());
+            std::env::set_var("IRLUME_MODEL_PREFETCH", " 0 ");
+            assert!(!model_prefetch_enabled());
+            match prev {
+                Some(v) => std::env::set_var("IRLUME_MODEL_PREFETCH", v),
+                None => std::env::remove_var("IRLUME_MODEL_PREFETCH"),
+            }
+        }
+
+        drop(worker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advise_fd_willneed_chunks_large_files_in_bounded_offset_ranges() {
+        let mut calls: Vec<(RawFd, libc::off_t, libc::off_t)> = Vec::new();
+        advise_fd_willneed_with(7, 0, PREFETCH_CHUNK_BYTES, |fd, off, len| {
+            calls.push((fd, off, len));
+            0
+        });
+        assert!(
+            calls.is_empty(),
+            "empty file should issue zero fadvise calls"
+        );
+
+        let chunk = PREFETCH_CHUNK_BYTES;
+        let total = chunk * 2 + 1234;
+        advise_fd_willneed_with(9, total, chunk, |fd, off, len| {
+            calls.push((fd, off, len));
+            0
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (9, 0, chunk as libc::off_t),
+                (9, chunk as libc::off_t, chunk as libc::off_t),
+                (9, (chunk * 2) as libc::off_t, 1234),
+            ]
+        );
+
+        // Non-zero errno stops advising further ranges for that fd.
+        calls.clear();
+        advise_fd_willneed_with(11, chunk * 3, chunk, |fd, off, len| {
+            calls.push((fd, off, len));
+            if off > 0 {
+                libc::EINVAL
+            } else {
+                0
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (11, 0, chunk as libc::off_t),
+                (11, chunk as libc::off_t, chunk as libc::off_t),
+            ]
+        );
+    }
+
+    #[test]
+    fn cache_load_outcome_retains_verified_readonly_data_fd_on_cold_export_and_warm_hit() {
+        use std::os::fd::AsRawFd;
+
+        let (base, cfg) = make_trusted_tree("retain-data-fd");
+        let src = b"fake-source-model-bytes-retain-fd";
+        let sha = hex_lower(&Sha256::digest(src));
+        let proto = synthetic_model_proto(
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "Gemm+77|0;16;0"),
+            ],
+            Some(1),
+        );
+        let weights = b"prepacked-weight-blob-1234567890";
+
+        let cold = load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("cold export succeeds");
+        assert!(!cold.cache_hit);
+        assert_eq!(cold.data_len, weights.len() as u64);
+        // SAFETY: `cold.data_fd` is an open owned descriptor; F_GETFL inspects flags.
+        let cold_flags = unsafe { libc::fcntl(cold.data_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(cold_flags >= 0);
+        assert_eq!(cold_flags & libc::O_ACCMODE, libc::O_RDONLY);
+
+        let warm = load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || panic!("warm hit must not re-read source"),
+            |_, _, _| panic!("warm hit must not re-export"),
+            |_| Ok(()),
+        )
+        .expect("warm cache hit succeeds");
+        assert!(warm.cache_hit);
+        assert_eq!(warm.data_len, weights.len() as u64);
+        // SAFETY: `warm.data_fd` is an open owned descriptor; F_GETFL inspects flags.
+        let warm_flags = unsafe { libc::fcntl(warm.data_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(warm_flags >= 0);
+        assert_eq!(warm_flags & libc::O_ACCMODE, libc::O_RDONLY);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

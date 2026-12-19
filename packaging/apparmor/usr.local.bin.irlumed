@@ -321,7 +321,7 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /proc/[0-9]*/status r,
   /run/dbus/system_bus_socket rw,
   dbus (send) bus=system path=/org/freedesktop/DBus
-       interface=org.freedesktop.DBus member={Hello,StartServiceByName,GetNameOwner}
+       interface=org.freedesktop.DBus member={Hello,StartServiceByName,GetNameOwner,AddMatch,RemoveMatch}
        peer=(name=org.freedesktop.DBus),
   dbus (send) bus=system path=/org/freedesktop/PolicyKit1/Authority
        interface=org.freedesktop.PolicyKit1.Authority
@@ -340,6 +340,18 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   dbus (send) bus=system path=/org/freedesktop/login1
        interface=org.freedesktop.DBus.Properties member=Get
        peer=(name=org.freedesktop.login1),
+
+  # Persistent systemd-logind lid and resume monitoring. Signal senders carry
+  # their unique bus name on the wire rather than the well-known service name;
+  # irlumed pins the unique owner via GetNameOwner and NameOwnerChanged before
+  # trusting any PropertiesChanged or PrepareForSleep signal.
+  dbus (receive) bus=system path=/org/freedesktop/DBus
+       interface=org.freedesktop.DBus member=NameOwnerChanged
+       peer=(name=org.freedesktop.DBus),
+  dbus (receive) bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.DBus.Properties member=PropertiesChanged,
+  dbus (receive) bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=PrepareForSleep,
 
   # The daemon reads its OWN confinement label + whether AppArmor is live so it
   # can report real confinement in Health. Under enforce these reads are mediated

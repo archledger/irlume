@@ -31,6 +31,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Replace per-authentication synchronous `systemd-logind` `LidClosed` polling
+  in `irlumed` with a persistent fixed-system-bus monitor featuring unique
+  owner pinning (`NameOwnerChanged` re-sync), asymmetric `500 ms` close
+  debounce (immediate `0 ms` open), `PrepareForSleep(false)` wake hooks,
+  matching AppArmor `dbus (receive)` rules, and `IRLUME_LOGIND_MONITOR=0`
+  rollback (while keeping `IRLUME_IGNORE_LID_STATE=1` zero-D-Bus).
+
+- Add RAM-headroom-gated (`MemAvailable >= 2x` prepacked data size, `5 s`
+  cooldown) off-worker `POSIX_FADV_WILLNEED` page-cache prefetch of verified
+  read-only ADR-0047 `model.onnx.data` descriptors triggered on
+  `PrepareForSleep(false)`, `Authenticate`, `UnsealPassword`, and `Identify`,
+  with `IRLUME_MODEL_PREFETCH=0` rollback.
+
 - Default paired RGB+IR stream activation (`PairStartupOrder::ParallelWithRgbFallback`)
   on non-split UVC pairs with proven distinct streaming endpoints (dual-USB
   pairs, dual-VideoControl composite cameras, and single-VideoControl

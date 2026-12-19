@@ -31,15 +31,52 @@ pub fn process_pair_while_draining<T>(
     ir: &mut IrSession<'_>,
     process: impl FnOnce() -> T,
 ) -> Result<T> {
-    check_pair(rgb, ir)?;
+    if let Err(error) = check_pair(rgb, ir) {
+        rgb.clear_retained_probe_frames();
+        ir.clear_retained_probe_frames();
+        return Err(error);
+    }
     let rgb_lease = rgb.cam.lease.clone();
     let ir_lease = ir.cam.lease.clone();
-    let result = process_with_pair_drains(
-        process,
-        || rgb_lease.run_active(|| rgb.discard_frame()),
-        || ir_lease.run_active(|| ir.discard_frame()),
-    );
-    finish_processing(result, || check_controls(rgb, ir), || check_leases(rgb, ir))
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        process_with_pair_drains(
+            process,
+            || rgb_lease.run_active(|| rgb.discard_frame_retaining()),
+            || ir_lease.run_active(|| ir.discard_frame_retaining()),
+        )
+    }));
+    let mut pair = (rgb, ir);
+    finish_pair_while_draining(
+        &mut pair,
+        result,
+        |(rgb, ir)| check_controls(rgb, ir),
+        |(rgb, ir)| check_leases(rgb, ir),
+        |(rgb, ir)| {
+            rgb.clear_retained_probe_frames();
+            ir.clear_retained_probe_frames();
+        },
+    )
+}
+
+pub(super) fn finish_pair_while_draining<S, T>(
+    state: &mut S,
+    result: std::thread::Result<Result<T>>,
+    check_control: impl FnOnce(&S) -> Result<()>,
+    check_lease: impl FnOnce(&S) -> Result<()>,
+    clear_both: impl FnOnce(&mut S),
+) -> Result<T> {
+    let result = match result {
+        Ok(result) => result,
+        Err(panic) => {
+            clear_both(state);
+            std::panic::resume_unwind(panic);
+        }
+    };
+    let final_result = finish_processing(result, || check_control(state), || check_lease(state));
+    if final_result.is_err() {
+        clear_both(state);
+    }
+    final_result
 }
 
 fn check_pair(rgb: &RgbSession<'_>, ir: &IrSession<'_>) -> Result<()> {

@@ -446,6 +446,22 @@ const MIN_MOTION_COMP_FACE_SPAN_PX: f32 = 4.0;
 const MAX_MOTION_COMP_REPROJ_RMS_FRAC: f32 = 0.05;
 const MAX_MOTION_COMP_REPROJ_MAX_FRAC: f32 = 0.08;
 
+/// Maximum number of enrollment scans evaluated by pairwise consensus before
+/// falling back cleanly to the global L2 registration fitter (avoiding O(N^2)
+/// growth without silent truncation).
+pub const MAX_CONSENSUS_SCANS: usize = 64;
+
+/// One paired enrollment scan's normalized IR and RGB 5-point landmarks and
+/// normalized bounding boxes `[x1, y1, x2, y2]` (`0..=1`), used for
+/// cross-scan consensus registration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScanRegistrationPair {
+    pub ir_landmarks: [(f32, f32); 5],
+    pub rgb_landmarks: [(f32, f32); 5],
+    pub ir_bbox: [f32; 4],
+    pub rgb_bbox: [f32; 4],
+}
+
 /// Fitted 2D similarity mapping normalized IR coordinates `(0..=1)` into
 /// normalized RGB coordinates `(0..=1)`, stored in row-major 2x3 affine form.
 #[derive(Debug, Clone, PartialEq)]
@@ -456,6 +472,120 @@ pub struct FittedRegistration {
     pub point_pairs: u32,
     /// Normalized RMS reprojection residual over those inlier pairs.
     pub rms_error: f32,
+}
+
+fn registration_coord_valid(&(x, y): &(f32, f32)) -> bool {
+    x.is_finite() && y.is_finite() && (-0.1..=1.1).contains(&x) && (-0.1..=1.1).contains(&y)
+}
+
+fn registration_bbox_valid(b: [f32; 4]) -> bool {
+    let [x1, y1, x2, y2] = b;
+    // Allow slightly clipped real YuNet/BlazeFace bboxes outside [0, 1]
+    // (consistent with mesh_box_valid) while rejecting degenerate or absurd boxes.
+    let coord_ok = |v: f32| v.is_finite() && (-1.0..=2.0).contains(&v);
+    let area = (f64::from(x2) - f64::from(x1)) * (f64::from(y2) - f64::from(y1));
+    coord_ok(x1)
+        && coord_ok(y1)
+        && coord_ok(x2)
+        && coord_ok(y2)
+        && x1 < x2
+        && y1 < y2
+        && area.is_finite()
+        && area > 0.0
+}
+
+fn registration_transform_within_bounds(m: &[f32; 6]) -> bool {
+    if !m.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let [a, _neg_b, tx, b, _a2, ty] = *m;
+    let scale = f64::from(a).hypot(f64::from(b)) as f32;
+    let rot = f64::from(b).atan2(f64::from(a)).abs() as f32;
+    scale.is_finite()
+        && (MIN_REGISTRATION_SCALE..=MAX_REGISTRATION_SCALE).contains(&scale)
+        && rot.is_finite()
+        && rot <= MAX_REGISTRATION_ROT_RAD
+        && tx.abs() <= MAX_REGISTRATION_TRANS
+        && ty.abs() <= MAX_REGISTRATION_TRANS
+}
+
+fn projected_bbox_iou(m: &Affine2, ir_bbox: [f32; 4], rgb_bbox: [f32; 4]) -> Option<f64> {
+    let corners = [
+        (ir_bbox[0], ir_bbox[1]),
+        (ir_bbox[2], ir_bbox[1]),
+        (ir_bbox[2], ir_bbox[3]),
+        (ir_bbox[0], ir_bbox[3]),
+    ];
+    let (mut px1, mut py1, mut px2, mut py2) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (cx, cy) in corners {
+        let (px, py) = m.apply(cx, cy);
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let (px, py) = (f64::from(px), f64::from(py));
+        px1 = px1.min(px);
+        py1 = py1.min(py);
+        px2 = px2.max(px);
+        py2 = py2.max(py);
+    }
+    let area_proj = (px2 - px1) * (py2 - py1);
+    let rx1 = f64::from(rgb_bbox[0]);
+    let ry1 = f64::from(rgb_bbox[1]);
+    let rx2 = f64::from(rgb_bbox[2]);
+    let ry2 = f64::from(rgb_bbox[3]);
+    let area_rgb = (rx2 - rx1) * (ry2 - ry1);
+    if !area_proj.is_finite() || !area_rgb.is_finite() || area_proj <= 0.0 || area_rgb <= 0.0 {
+        return None;
+    }
+    let ix = (px2.min(rx2) - px1.max(rx1)).max(0.0);
+    let iy = (py2.min(ry2) - py1.max(ry1)).max(0.0);
+    let inter = ix * iy;
+    let union = area_proj + area_rgb - inter;
+    if !union.is_finite() || union <= 0.0 {
+        return None;
+    }
+    let iou = inter / union;
+    iou.is_finite().then_some(iou)
+}
+
+fn finalize_registration_fit(
+    fit: Affine2,
+    ir_norm_pts: &[(f32, f32)],
+    rgb_norm_pts: &[(f32, f32)],
+) -> Option<FittedRegistration> {
+    if !registration_transform_within_bounds(&fit.m) {
+        return None;
+    }
+    let mut inlier_count = 0usize;
+    let mut sum_sq = 0.0f64;
+    for (&(ix, iy), &(rx, ry)) in ir_norm_pts.iter().zip(rgb_norm_pts) {
+        let (px, py) = fit.apply(ix, iy);
+        let err = (px - rx).hypot(py - ry);
+        if err.is_finite() && err <= MAX_REGISTRATION_INLIER_ERR {
+            inlier_count += 1;
+            let dx = f64::from(px) - f64::from(rx);
+            let dy = f64::from(py) - f64::from(ry);
+            sum_sq += dx * dx + dy * dy;
+        }
+    }
+    if inlier_count < MIN_REGISTRATION_POINTS {
+        return None;
+    }
+    let rms_error = (sum_sq / inlier_count as f64).sqrt() as f32;
+    if !rms_error.is_finite() || rms_error > MAX_REGISTRATION_RMS {
+        return None;
+    }
+    let point_pairs = u32::try_from(inlier_count).ok()?;
+    Some(FittedRegistration {
+        matrix: fit.m,
+        point_pairs,
+        rms_error,
+    })
 }
 
 /// Fit a non-reflective 2D similarity mapping normalized IR landmarks to
@@ -471,10 +601,9 @@ pub fn fit_ir_to_rgb_registration(
     if ir_norm_pts.len() != rgb_norm_pts.len() || ir_norm_pts.len() < MIN_REGISTRATION_POINTS {
         return None;
     }
-    let valid_coord = |&(x, y): &(f32, f32)| {
-        x.is_finite() && y.is_finite() && (-0.1..=1.1).contains(&x) && (-0.1..=1.1).contains(&y)
-    };
-    if !ir_norm_pts.iter().all(valid_coord) || !rgb_norm_pts.iter().all(valid_coord) {
+    if !ir_norm_pts.iter().all(registration_coord_valid)
+        || !rgb_norm_pts.iter().all(registration_coord_valid)
+    {
         return None;
     }
 
@@ -543,51 +672,122 @@ pub fn fit_ir_to_rgb_registration(
     } else {
         initial
     };
+    finalize_registration_fit(fit, ir_norm_pts, rgb_norm_pts)
+}
 
-    if !fit.m.iter().all(|v| v.is_finite()) {
+/// Multi-pair consensus IR-to-RGB registration fitter.
+///
+/// Fits one bounded 4-DOF similarity hypothesis per enrollment scan, scores
+/// each hypothesis across all scans by projected bounding-box IoU
+/// (`inter / union`, preventing inflated-scale outliers from swallowing smaller
+/// clean boxes), tie-breaks on lower median landmark error, seeds inlier
+/// filtering at `MAX_REGISTRATION_INLIER_ERR`, and refits the final bounded
+/// 4-DOF similarity over all inliers.
+///
+/// Above [`MAX_CONSENSUS_SCANS`] scans, falls back cleanly to
+/// [`fit_ir_to_rgb_registration`] without silent truncation. Returns `None` on
+/// invalid/non-positive boxes, fewer than [`MIN_REGISTRATION_POINTS`] valid
+/// correspondences, or zero cross-pair overlap.
+#[must_use]
+pub fn fit_ir_to_rgb_registration_consensus(
+    pairs: &[ScanRegistrationPair],
+) -> Option<FittedRegistration> {
+    let total_pts = pairs.len().checked_mul(5)?;
+    if total_pts < MIN_REGISTRATION_POINTS {
         return None;
     }
-
-    let [a, _neg_b, tx, b, _a2, ty] = fit.m;
-    let scale = f64::from(a).hypot(f64::from(b)) as f32;
-    let rot = f64::from(b).atan2(f64::from(a)).abs() as f32;
-    if !scale.is_finite()
-        || !(MIN_REGISTRATION_SCALE..=MAX_REGISTRATION_SCALE).contains(&scale)
-        || !rot.is_finite()
-        || rot > MAX_REGISTRATION_ROT_RAD
-        || tx.abs() > MAX_REGISTRATION_TRANS
-        || ty.abs() > MAX_REGISTRATION_TRANS
-    {
-        return None;
+    let mut ir_pts = Vec::with_capacity(total_pts);
+    let mut rgb_pts = Vec::with_capacity(total_pts);
+    for pair in pairs {
+        if !pair.ir_landmarks.iter().all(registration_coord_valid)
+            || !pair.rgb_landmarks.iter().all(registration_coord_valid)
+            || !registration_bbox_valid(pair.ir_bbox)
+            || !registration_bbox_valid(pair.rgb_bbox)
+        {
+            return None;
+        }
+        ir_pts.extend(pair.ir_landmarks);
+        rgb_pts.extend(pair.rgb_landmarks);
+    }
+    if pairs.len() > MAX_CONSENSUS_SCANS {
+        return fit_ir_to_rgb_registration(&ir_pts, &rgb_pts);
     }
 
-    let final_errs = residuals(&fit);
-    let (final_ir, final_rgb) = filter_by_threshold(&final_errs, MAX_REGISTRATION_INLIER_ERR);
-    if final_ir.len() < MIN_REGISTRATION_POINTS {
-        return None;
+    const OVERLAP_TIE_EPS: f64 = 1e-6;
+    let mut best: Option<(Affine2, f64, f64)> = None;
+    let mut errs_buf = Vec::with_capacity(total_pts);
+
+    for pair_i in pairs {
+        let Some(candidate) = estimate_similarity(&pair_i.ir_landmarks, &pair_i.rgb_landmarks)
+        else {
+            continue;
+        };
+        if !registration_transform_within_bounds(&candidate.m) {
+            continue;
+        }
+        let mut overlap_sum = 0.0f64;
+        let mut valid_overlaps = true;
+        for pair_j in pairs {
+            let Some(ov) = projected_bbox_iou(&candidate, pair_j.ir_bbox, pair_j.rgb_bbox) else {
+                valid_overlaps = false;
+                break;
+            };
+            overlap_sum += ov;
+        }
+        if !valid_overlaps || !overlap_sum.is_finite() || overlap_sum <= 0.0 {
+            continue;
+        }
+
+        errs_buf.clear();
+        let mut all_finite = true;
+        for (&(ix, iy), &(rx, ry)) in ir_pts.iter().zip(&rgb_pts) {
+            let (px, py) = candidate.apply(ix, iy);
+            let err = (px - rx).hypot(py - ry);
+            if !err.is_finite() {
+                all_finite = false;
+                break;
+            }
+            errs_buf.push(err);
+        }
+        if !all_finite {
+            continue;
+        }
+        errs_buf.sort_by(f32::total_cmp);
+        let median_err = f64::from(errs_buf[errs_buf.len() / 2]);
+
+        let better = match best {
+            None => true,
+            Some((_, best_ov, best_med)) => {
+                if overlap_sum > best_ov + OVERLAP_TIE_EPS {
+                    true
+                } else if (overlap_sum - best_ov).abs() <= OVERLAP_TIE_EPS {
+                    median_err < best_med
+                } else {
+                    false
+                }
+            }
+        };
+        if better {
+            best = Some((candidate, overlap_sum, median_err));
+        }
     }
 
-    let sum_sq: f64 = final_ir
-        .iter()
-        .zip(&final_rgb)
-        .map(|(&(ix, iy), &(rx, ry))| {
-            let (px, py) = fit.apply(ix, iy);
-            let dx = f64::from(px) - f64::from(rx);
-            let dy = f64::from(py) - f64::from(ry);
-            dx * dx + dy * dy
-        })
-        .sum();
-    let rms_error = (sum_sq / final_ir.len() as f64).sqrt() as f32;
-    if !rms_error.is_finite() || rms_error > MAX_REGISTRATION_RMS {
+    let (best_seed, _, _) = best?;
+    let mut inlier_ir = Vec::with_capacity(total_pts);
+    let mut inlier_rgb = Vec::with_capacity(total_pts);
+    for (&(ix, iy), &(rx, ry)) in ir_pts.iter().zip(&rgb_pts) {
+        let (px, py) = best_seed.apply(ix, iy);
+        let err = (px - rx).hypot(py - ry);
+        if err.is_finite() && err <= MAX_REGISTRATION_INLIER_ERR {
+            inlier_ir.push((ix, iy));
+            inlier_rgb.push((rx, ry));
+        }
+    }
+    if inlier_ir.len() < MIN_REGISTRATION_POINTS {
         return None;
     }
-
-    let point_pairs = u32::try_from(final_ir.len()).ok()?;
-    Some(FittedRegistration {
-        matrix: fit.m,
-        point_pairs,
-        rms_error,
-    })
+    let refined = estimate_similarity(&inlier_ir, &inlier_rgb)?;
+    finalize_registration_fit(refined, &ir_pts, &rgb_pts)
 }
 
 fn warp_grey_affine_with_support(
@@ -1390,6 +1590,239 @@ mod tests {
         assert!(
             fit_ir_to_rgb_registration(&ir_pts, &with_one_outlier).is_none(),
             "10 correspondences with 1 outlier (>0.08) leaves 9 inliers and must return None"
+        );
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_consensus_recovers_transform_under_40pct_gross_outliers() {
+        let theta = 4.0f32.to_radians();
+        let scale = 1.08f32;
+        let a = scale * theta.cos();
+        let b = scale * theta.sin();
+        let tx = 0.05f32;
+        let ty = -0.03f32;
+        let apply_true = |(x, y): (f32, f32)| (a * x - b * y + tx, b * x + a * y + ty);
+
+        let make_scan = |cx: f32, cy: f32, shift_x: f32, shift_y: f32| -> ScanRegistrationPair {
+            let ir_lm = [
+                (cx - 0.06, cy - 0.05),
+                (cx + 0.06, cy - 0.05),
+                (cx, cy),
+                (cx - 0.05, cy + 0.06),
+                (cx + 0.05, cy + 0.06),
+            ];
+            let mut rgb_lm = [(0.0, 0.0); 5];
+            for i in 0..5 {
+                let (rx, ry) = apply_true(ir_lm[i]);
+                rgb_lm[i] = (rx + shift_x, ry + shift_y);
+            }
+            let ir_bbox = [cx - 0.10, cy - 0.11, cx + 0.10, cy + 0.11];
+            let corners = [
+                (ir_bbox[0], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[3]),
+                (ir_bbox[0], ir_bbox[3]),
+            ];
+            let (mut x1, mut y1, mut x2, mut y2) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for c in corners {
+                let (rx, ry) = apply_true(c);
+                let (rx, ry) = (rx + shift_x, ry + shift_y);
+                x1 = x1.min(rx);
+                y1 = y1.min(ry);
+                x2 = x2.max(rx);
+                y2 = y2.max(ry);
+            }
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: rgb_lm,
+                ir_bbox,
+                rgb_bbox: [x1, y1, x2, y2],
+            }
+        };
+
+        // 3 clean scans + 2 gross outliers (40% contamination, shifted +0.35 in x and -0.25 in y).
+        let pairs = vec![
+            make_scan(0.35, 0.45, 0.0, 0.0),
+            make_scan(0.50, 0.50, 0.0, 0.0),
+            make_scan(0.62, 0.55, 0.0, 0.0),
+            make_scan(0.42, 0.48, 0.35, -0.25),
+            make_scan(0.55, 0.42, 0.35, -0.25),
+        ];
+
+        let fit = fit_ir_to_rgb_registration_consensus(&pairs)
+            .expect("consensus must recover the 3-scan clean transform despite 40% gross outliers");
+        assert_eq!(fit.point_pairs, 15);
+        assert!(fit.rms_error < 1e-4, "rms={}", fit.rms_error);
+        assert!((fit.matrix[0] - a).abs() < 1e-3);
+        assert!((fit.matrix[3] - b).abs() < 1e-3);
+        assert!((fit.matrix[2] - tx).abs() < 1e-3);
+        assert!((fit.matrix[5] - ty).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_consensus_rejects_bad_boxes_zero_overlap_and_handles_over_64() {
+        let make_clean = |cx: f32, cy: f32| -> ScanRegistrationPair {
+            let ir_lm = [
+                (cx - 0.05, cy - 0.04),
+                (cx + 0.05, cy - 0.04),
+                (cx, cy),
+                (cx - 0.04, cy + 0.05),
+                (cx + 0.04, cy + 0.05),
+            ];
+            let rgb_lm = ir_lm.map(|(x, y)| (x + 0.03, y - 0.02));
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: rgb_lm,
+                ir_bbox: [cx - 0.08, cy - 0.08, cx + 0.08, cy + 0.08],
+                rgb_bbox: [cx - 0.05, cy - 0.10, cx + 0.11, cy + 0.06],
+            }
+        };
+
+        // 1. Fewer than 2 scans (10 points) -> None.
+        assert!(fit_ir_to_rgb_registration_consensus(&[make_clean(0.5, 0.5)]).is_none());
+
+        // 2. Non-finite or zero/negative-area bbox -> None.
+        let mut bad_area = vec![make_clean(0.4, 0.5), make_clean(0.6, 0.5)];
+        bad_area[0].ir_bbox = [0.5, 0.4, 0.5, 0.6];
+        assert!(fit_ir_to_rgb_registration_consensus(&bad_area).is_none());
+        bad_area[0].ir_bbox = [f32::NAN, 0.4, 0.6, 0.6];
+        assert!(fit_ir_to_rgb_registration_consensus(&bad_area).is_none());
+
+        // 3. Disjoint boxes with zero cross-pair overlap -> None (never defaults to index 0).
+        let mut zero_overlap = vec![make_clean(0.3, 0.3), make_clean(0.7, 0.7)];
+        zero_overlap[0].rgb_bbox = [0.80, 0.80, 0.95, 0.95];
+        zero_overlap[1].rgb_bbox = [0.05, 0.05, 0.15, 0.15];
+        assert!(fit_ir_to_rgb_registration_consensus(&zero_overlap).is_none());
+
+        // 4. Out-of-bounds single-scan candidates (>15 deg rotation) -> None.
+        let rot45 = 45.0f32.to_radians();
+        let mut oob = vec![make_clean(0.4, 0.5), make_clean(0.6, 0.5)];
+        for p in &mut oob {
+            p.rgb_landmarks = p.ir_landmarks.map(|(x, y)| {
+                let dx = x - 0.5;
+                let dy = y - 0.5;
+                (
+                    0.5 + rot45.cos() * dx - rot45.sin() * dy,
+                    0.5 + rot45.sin() * dx + rot45.cos() * dy,
+                )
+            });
+        }
+        assert!(fit_ir_to_rgb_registration_consensus(&oob).is_none());
+
+        // 5. > MAX_CONSENSUS_SCANS (65 scans) falls back cleanly without silent truncation.
+        let many: Vec<ScanRegistrationPair> = (0..65)
+            .map(|i| {
+                let cx = 0.25 + (i % 10) as f32 * 0.05;
+                let cy = 0.25 + (i / 10) as f32 * 0.06;
+                make_clean(cx, cy)
+            })
+            .collect();
+        let fit = fit_ir_to_rgb_registration_consensus(&many)
+            .expect(">64 scans must fall back to full fitter without silent truncation");
+        assert_eq!(fit.point_pairs, 65 * 5);
+        assert!(fit.rms_error < 1e-4);
+
+        // 6. Inflated-scale outlier (scale=2.3, tx=ty=-0.65) cannot beat clean identity scans
+        //    because IoU penalizes inflated projected areas instead of letting them swallow clean boxes.
+        let make_identity = |cx: f32, cy: f32| -> ScanRegistrationPair {
+            let ir_lm = [
+                (cx - 0.04, cy - 0.04),
+                (cx + 0.04, cy - 0.04),
+                (cx, cy),
+                (cx - 0.03, cy + 0.04),
+                (cx + 0.03, cy + 0.04),
+            ];
+            let bbox = [cx - 0.09, cy - 0.09, cx + 0.09, cy + 0.09];
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: ir_lm,
+                ir_bbox: bbox,
+                rgb_bbox: bbox,
+            }
+        };
+        let outlier_ir_lm = [
+            (0.35, 0.35),
+            (0.41, 0.35),
+            (0.38, 0.38),
+            (0.36, 0.41),
+            (0.40, 0.41),
+        ];
+        let inflated_outlier = ScanRegistrationPair {
+            ir_landmarks: outlier_ir_lm,
+            rgb_landmarks: outlier_ir_lm.map(|(x, y)| (2.3 * x - 0.65, 2.3 * y - 0.65)),
+            ir_bbox: [0.32, 0.32, 0.44, 0.44],
+            rgb_bbox: [0.086, 0.086, 0.362, 0.362],
+        };
+        let inflated_fit = fit_ir_to_rgb_registration_consensus(&[
+            make_identity(0.45, 0.45),
+            make_identity(0.50, 0.50),
+            make_identity(0.52, 0.48),
+            make_identity(0.55, 0.55),
+            inflated_outlier,
+        ])
+        .expect("IoU consensus must beat inflated-scale outlier");
+        assert_eq!(inflated_fit.point_pairs, 20);
+        assert!((inflated_fit.matrix[0] - 1.0).abs() < 1e-3);
+        assert!(inflated_fit.matrix[2].abs() < 1e-3);
+
+        // 7. Clipped YuNet bboxes extending slightly past [0, 1] (e.g. -0.15, 1.15) are accepted.
+        let mut clipped = vec![make_clean(0.4, 0.5), make_clean(0.6, 0.5)];
+        clipped[0].ir_bbox = [-0.15, -0.12, 0.65, 0.72];
+        clipped[0].rgb_bbox = [-0.12, -0.14, 0.68, 0.70];
+        let clipped_fit = fit_ir_to_rgb_registration_consensus(&clipped)
+            .expect("clipped positive-area YuNet bbox must not break calibration");
+        assert_eq!(clipped_fit.point_pairs, 10);
+
+        // 8. Genuine equal-IoU tie-break: cluster A (scans 0,1, tx=+0.02) and cluster B
+        //    (scans 2,3, tx=-0.10) both achieve exact IoU sum == 2.0, while scan 4 has a
+        //    disjoint box (IoU 0) whose landmarks follow cluster B, giving cluster B a
+        //    strictly lower median landmark error across all 25 correspondences.
+        let cluster_a_lm = [
+            (0.30, 0.30),
+            (0.40, 0.30),
+            (0.35, 0.35),
+            (0.31, 0.40),
+            (0.39, 0.40),
+        ];
+        let cluster_b_lm = [
+            (0.60, 0.60),
+            (0.70, 0.60),
+            (0.65, 0.65),
+            (0.61, 0.70),
+            (0.69, 0.70),
+        ];
+        let a0 = ScanRegistrationPair {
+            ir_landmarks: cluster_a_lm,
+            rgb_landmarks: cluster_a_lm.map(|(x, y)| (x + 0.02, y)),
+            ir_bbox: [0.25, 0.25, 0.45, 0.45],
+            rgb_bbox: [0.27, 0.25, 0.47, 0.45],
+        };
+        let a1 = a0;
+        let b0 = ScanRegistrationPair {
+            ir_landmarks: cluster_b_lm,
+            rgb_landmarks: cluster_b_lm.map(|(x, y)| (x - 0.10, y)),
+            ir_bbox: [0.55, 0.55, 0.75, 0.75],
+            rgb_bbox: [0.45, 0.55, 0.65, 0.75],
+        };
+        let b1 = b0;
+        let b2_tiebreak = ScanRegistrationPair {
+            ir_landmarks: cluster_b_lm,
+            rgb_landmarks: cluster_b_lm.map(|(x, y)| (x - 0.10, y)),
+            ir_bbox: [0.02, 0.02, 0.06, 0.06],
+            rgb_bbox: [0.90, 0.90, 0.94, 0.94],
+        };
+        let tie_fit = fit_ir_to_rgb_registration_consensus(&[a0, a1, b0, b1, b2_tiebreak])
+            .expect("equal-IoU tie-break must pick cluster B via lower median error");
+        assert_eq!(tie_fit.point_pairs, 15);
+        assert!(
+            (tie_fit.matrix[2] + 0.10).abs() < 1e-3,
+            "expected cluster B tx=-0.10, got {}",
+            tie_fit.matrix[2]
         );
     }
 

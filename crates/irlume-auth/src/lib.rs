@@ -359,7 +359,12 @@ pub struct Assessment {
     pub(crate) high_backlighting: bool,
 }
 
-type PairedNormLandmarks = ([(f32, f32); 5], [(f32, f32); 5]);
+#[derive(Clone, Copy, Debug)]
+struct PairedNormLandmarks {
+    ir_landmarks: [(f32, f32); 5],
+    rgb_landmarks: [(f32, f32); 5],
+    bboxes: Option<([f32; 4], [f32; 4])>,
+}
 
 impl Assessment {
     /// The admission posture every grant arm keys on: sequential for any
@@ -683,7 +688,26 @@ fn normalized_paired_landmarks(
         ir_norm[i] = (ix / iwf, iy / ihf);
         rgb_norm[i] = (rx / rwf, ry / rhf);
     }
-    Some((ir_norm, rgb_norm))
+    let norm_bbox = |b: [f32; 4], wf: f32, hf: f32| -> Option<[f32; 4]> {
+        let nb = [b[0] / wf, b[1] / hf, b[2] / wf, b[3] / hf];
+        let coord_ok = |v: f32| v.is_finite() && (-1.0..=2.0).contains(&v);
+        let area = (f64::from(nb[2]) - f64::from(nb[0])) * (f64::from(nb[3]) - f64::from(nb[1]));
+        if !nb.iter().all(|&v| coord_ok(v))
+            || nb[0] >= nb[2]
+            || nb[1] >= nb[3]
+            || !area.is_finite()
+            || area <= 0.0
+        {
+            return None;
+        }
+        Some(nb)
+    };
+    let bboxes = norm_bbox(ir.bbox, iwf, ihf).zip(norm_bbox(rgb.bbox, rwf, rhf));
+    Some(PairedNormLandmarks {
+        ir_landmarks: ir_norm,
+        rgb_landmarks: rgb_norm,
+        bboxes,
+    })
 }
 
 fn fit_registration_from_scans(
@@ -691,13 +715,29 @@ fn fit_registration_from_scans(
 ) -> Option<irlume_core::calib::IrToRgbRegistration> {
     let mut ir_pts = Vec::new();
     let mut rgb_pts = Vec::new();
+    let mut consensus_pairs = Vec::new();
+    let mut all_have_bboxes = true;
     for scan in scans {
-        if let Some((ir_lm, rgb_lm)) = scan.paired_landmarks {
-            ir_pts.extend(ir_lm);
-            rgb_pts.extend(rgb_lm);
+        if let Some(obs) = scan.paired_landmarks {
+            ir_pts.extend(obs.ir_landmarks);
+            rgb_pts.extend(obs.rgb_landmarks);
+            if let Some((ir_bbox, rgb_bbox)) = obs.bboxes {
+                consensus_pairs.push(align::ScanRegistrationPair {
+                    ir_landmarks: obs.ir_landmarks,
+                    rgb_landmarks: obs.rgb_landmarks,
+                    ir_bbox,
+                    rgb_bbox,
+                });
+            } else {
+                all_have_bboxes = false;
+            }
         }
     }
-    let fit = align::fit_ir_to_rgb_registration(&ir_pts, &rgb_pts)?;
+    let fit = if all_have_bboxes && !consensus_pairs.is_empty() {
+        align::fit_ir_to_rgb_registration_consensus(&consensus_pairs)?
+    } else {
+        align::fit_ir_to_rgb_registration(&ir_pts, &rgb_pts)?
+    };
     let reg = irlume_core::calib::IrToRgbRegistration {
         matrix: fit.matrix,
         point_pairs: fit.point_pairs,
@@ -21937,7 +21977,31 @@ mod engine_tests {
             for (i, &(x, y)) in ir_pts.iter().enumerate() {
                 rgb_pts[i] = (a * x - b * y + tx, b * x + a * y + ty);
             }
-            (ir_pts, rgb_pts)
+            let ir_bbox = [cx - 0.12, cy - 0.12, cx + 0.12, cy + 0.12];
+            let corners = [
+                (ir_bbox[0], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[3]),
+                (ir_bbox[0], ir_bbox[3]),
+            ];
+            let (mut x1, mut y1, mut x2, mut y2) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for (x, y) in corners {
+                let (rx, ry) = (a * x - b * y + tx, b * x + a * y + ty);
+                x1 = x1.min(rx);
+                y1 = y1.min(ry);
+                x2 = x2.max(rx);
+                y2 = y2.max(ry);
+            }
+            PairedNormLandmarks {
+                ir_landmarks: ir_pts,
+                rgb_landmarks: rgb_pts,
+                bboxes: Some((ir_bbox, [x1, y1, x2, y2])),
+            }
         };
 
         let distinct_face = |slot: usize| -> Vec<f32> {
@@ -22426,7 +22490,31 @@ mod engine_tests {
             for (i, &(x, y)) in ir_pts.iter().enumerate() {
                 rgb_pts[i] = (a * x - b * y + tx, b * x + a * y + ty);
             }
-            (ir_pts, rgb_pts)
+            let ir_bbox = [cx - 0.12, cy - 0.12, cx + 0.12, cy + 0.12];
+            let corners = [
+                (ir_bbox[0], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[3]),
+                (ir_bbox[0], ir_bbox[3]),
+            ];
+            let (mut x1, mut y1, mut x2, mut y2) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for (x, y) in corners {
+                let (rx, ry) = (a * x - b * y + tx, b * x + a * y + ty);
+                x1 = x1.min(rx);
+                y1 = y1.min(ry);
+                x2 = x2.max(rx);
+                y2 = y2.max(ry);
+            }
+            PairedNormLandmarks {
+                ir_landmarks: ir_pts,
+                rgb_landmarks: rgb_pts,
+                bboxes: Some((ir_bbox, [x1, y1, x2, y2])),
+            }
         };
         let mut face0 = vec![0.0f32; 512];
         face0[0] = 1.0;
@@ -22552,7 +22640,31 @@ mod engine_tests {
             for (i, &(x, y)) in ir_pts.iter().enumerate() {
                 rgb_pts[i] = (a * x - b * y + tx, b * x + a * y + ty);
             }
-            (ir_pts, rgb_pts)
+            let ir_bbox = [cx - 0.12, cy - 0.12, cx + 0.12, cy + 0.12];
+            let corners = [
+                (ir_bbox[0], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[1]),
+                (ir_bbox[2], ir_bbox[3]),
+                (ir_bbox[0], ir_bbox[3]),
+            ];
+            let (mut x1, mut y1, mut x2, mut y2) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for (x, y) in corners {
+                let (rx, ry) = (a * x - b * y + tx, b * x + a * y + ty);
+                x1 = x1.min(rx);
+                y1 = y1.min(ry);
+                x2 = x2.max(rx);
+                y2 = y2.max(ry);
+            }
+            PairedNormLandmarks {
+                ir_landmarks: ir_pts,
+                rgb_landmarks: rgb_pts,
+                bboxes: Some((ir_bbox, [x1, y1, x2, y2])),
+            }
         };
         let distinct_face = |slot: usize| -> Vec<f32> {
             let mut v = vec![0.0f32; 512];
@@ -22891,7 +23003,18 @@ mod engine_tests {
             for (i, &(x, y)) in ir_pts.iter().enumerate() {
                 rgb_pts[i] = (1.05 * x + 0.03, 1.05 * y - 0.02);
             }
-            (ir_pts, rgb_pts)
+            let ir_bbox = [cx - 0.12, cy - 0.12, cx + 0.12, cy + 0.12];
+            let rgb_bbox = [
+                1.05 * ir_bbox[0] + 0.03,
+                1.05 * ir_bbox[1] - 0.02,
+                1.05 * ir_bbox[2] + 0.03,
+                1.05 * ir_bbox[3] - 0.02,
+            ];
+            PairedNormLandmarks {
+                ir_landmarks: ir_pts,
+                rgb_landmarks: rgb_pts,
+                bboxes: Some((ir_bbox, rgb_bbox)),
+            }
         };
         let mut face0 = vec![0.0f32; 512];
         face0[0] = 1.0;
@@ -23100,5 +23223,129 @@ mod engine_tests {
             .with_vit_pad_session(vit);
         assert_eq!(engine.embed_space(), space.as_str());
         assert!(engine.has_vit_pad());
+    }
+
+    #[test]
+    fn normalized_paired_landmarks_and_fit_registration_from_scans_use_consensus() {
+        let ir_det = Detection {
+            score: 0.95,
+            bbox: [100.0, 80.0, 220.0, 200.0],
+            landmarks: [
+                (130.0, 110.0),
+                (190.0, 110.0),
+                (160.0, 140.0),
+                (135.0, 170.0),
+                (185.0, 170.0),
+            ],
+        };
+        let rgb_det = Detection {
+            score: 0.95,
+            bbox: [220.0, 140.0, 460.0, 380.0],
+            landmarks: [
+                (280.0, 200.0),
+                (400.0, 200.0),
+                (340.0, 260.0),
+                (290.0, 320.0),
+                (390.0, 320.0),
+            ],
+        };
+        let obs =
+            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&ir_det), (320, 240))
+                .expect("valid detections yield paired observation");
+        let (ir_b, rgb_b) = obs.bboxes.expect("valid bboxes normalized");
+        assert!((ir_b[0] - 100.0 / 320.0).abs() < 1e-6);
+        assert!((rgb_b[2] - 460.0 / 640.0).abs() < 1e-6);
+
+        // Clipped YuNet bbox slightly outside [0, 1] still normalizes cleanly;
+        // non-finite or absurdly out-of-range bboxes fall back to bboxes: None.
+        let mut clipped_ir = ir_det.clone();
+        clipped_ir.bbox = [-48.0, -30.0, 240.0, 260.0];
+        let obs_clipped =
+            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&clipped_ir), (320, 240))
+                .expect("clipped box still normalizes");
+        assert!(obs_clipped.bboxes.is_some());
+
+        let mut nan_box_ir = ir_det.clone();
+        nan_box_ir.bbox = [f32::NAN, 80.0, 220.0, 200.0];
+        assert!(normalized_paired_landmarks(
+            Some(&rgb_det),
+            (640, 480),
+            Some(&nan_box_ir),
+            (320, 240)
+        )
+        .expect("landmarks still normalize")
+        .bboxes
+        .is_none());
+
+        // Degenerate bbox leaves bboxes as None while preserving normalized landmarks.
+        let mut bad_box_ir = ir_det.clone();
+        bad_box_ir.bbox = [220.0, 80.0, 100.0, 200.0];
+        let obs_no_box =
+            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&bad_box_ir), (320, 240))
+                .expect("landmarks still normalize");
+        assert!(obs_no_box.bboxes.is_none());
+
+        // fit_registration_from_scans recovers clean transform despite 40% outlier scans.
+        let make_scan = |cx: f32, cy: f32, shift: f32, with_boxes: bool| -> CapturedScan {
+            let ir_lm = [
+                (cx - 0.06, cy - 0.05),
+                (cx + 0.06, cy - 0.05),
+                (cx, cy),
+                (cx - 0.05, cy + 0.06),
+                (cx + 0.05, cy + 0.06),
+            ];
+            let rgb_lm = ir_lm.map(|(x, y)| (x + 0.04 + shift, y - 0.02 - shift));
+            let bboxes = with_boxes.then_some((
+                [cx - 0.10, cy - 0.10, cx + 0.10, cy + 0.10],
+                [
+                    cx - 0.06 + shift,
+                    cy - 0.12 - shift,
+                    cx + 0.14 + shift,
+                    cy + 0.08 - shift,
+                ],
+            ));
+            CapturedScan {
+                rgb: vec![0.0; 512],
+                ir: None,
+                center_edge_ratio: 1.0,
+                brightness: 100.0,
+                pitch: 0.45,
+                ambient_share: None,
+                yaw: None,
+                rgb_brightness: None,
+                paired_landmarks: Some(PairedNormLandmarks {
+                    ir_landmarks: ir_lm,
+                    rgb_landmarks: rgb_lm,
+                    bboxes,
+                }),
+                capture_binding: None,
+            }
+        };
+        let scans = vec![
+            make_scan(0.35, 0.45, 0.0, true),
+            make_scan(0.50, 0.50, 0.0, true),
+            make_scan(0.62, 0.55, 0.0, true),
+            make_scan(0.40, 0.48, 0.30, true),
+            make_scan(0.55, 0.44, 0.30, true),
+        ];
+        let reg = fit_registration_from_scans(&scans).expect("consensus registration succeeds");
+        assert_eq!(reg.point_pairs, 15);
+        assert!((reg.matrix[2] - 0.04).abs() < 1e-3);
+        assert!((reg.matrix[5] + 0.02).abs() < 1e-3);
+
+        // Scans without bboxes (or mixed Some/None bboxes) cleanly fall back to global fitter.
+        let fallback_scans = vec![
+            make_scan(0.35, 0.45, 0.0, false),
+            make_scan(0.55, 0.52, 0.0, false),
+        ];
+        let fallback_reg = fit_registration_from_scans(&fallback_scans).expect("fallback succeeds");
+        assert_eq!(fallback_reg.point_pairs, 10);
+
+        let mixed_scans = vec![
+            make_scan(0.35, 0.45, 0.0, true),
+            make_scan(0.55, 0.52, 0.0, false),
+        ];
+        let mixed_reg = fit_registration_from_scans(&mixed_scans).expect("mixed fallback succeeds");
+        assert_eq!(mixed_reg.point_pairs, 10);
     }
 }

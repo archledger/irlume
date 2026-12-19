@@ -664,4 +664,91 @@ fn truncated_frame_interval_tables_mismatched_input_header_and_binterval_are_enf
         None,
         "bInterval=2 endpoint must not be selected as full per-uframe HS capacity"
     );
+
+    // 5. Paired truncated VS_INPUT_HEADER control table test: bNumFormats=1 and
+    //    bControlSize=1 requires 14 bytes; removing only the control byte and
+    //    adjusting bLength to 13 fails closed while 14 parses cleanly.
+    let mut valid_hdr = synthetic_single_vc_vs(
+        &[
+            9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0, // VS 1 alt 1
+            7, 0x05, 0x81, 0x05, 0x00, 0x04, 1, // isoc IN 0x81
+        ],
+        0,
+    );
+    assert!(video_streaming_capabilities(&valid_hdr, 0).is_some());
+    let hdr_pos = valid_hdr
+        .windows(7)
+        .position(|w| w == [14, 0x24, 0x01, 1, 14, 0, 0x81])
+        .expect("VS_INPUT_HEADER in synthetic descriptor");
+    valid_hdr[hdr_pos] = 13; // bLength = 13 (< 13 + 1 * 1)
+    valid_hdr.remove(hdr_pos + 13); // drop the single bmaControls byte
+    let new_total = u16::try_from(valid_hdr.len() - 18).unwrap().to_le_bytes();
+    valid_hdr[20] = new_total[0];
+    valid_hdr[21] = new_total[1];
+    assert!(
+        video_streaming_capabilities(&valid_hdr, 0).is_none(),
+        "truncated VS_INPUT_HEADER control table must fail closed"
+    );
+
+    // 6. Standard Y16/Y10/Y12 uncompressed GUIDs, MJPEG flag, and unmapped-format flag.
+    let make_std_guid = |fourcc: [u8; 4]| -> [u8; 16] {
+        [
+            fourcc[0], fourcc[1], fourcc[2], fourcc[3], 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00,
+            0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]
+    };
+    let mut fmt_tail = Vec::new();
+    for (idx, (fourcc, bpp)) in [(*b"Y16 ", 16u8), (*b"Y10 ", 16), (*b"Y12 ", 16)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = [0u8; 27];
+        f[0] = 27;
+        f[1] = 0x24;
+        f[2] = 0x04;
+        f[3] = (idx + 1) as u8;
+        f[4] = 1;
+        f[5..21].copy_from_slice(&make_std_guid(fourcc));
+        f[21] = bpp;
+        fmt_tail.extend_from_slice(&f);
+        let mut fr = [0u8; 30];
+        fr[0] = 30;
+        fr[1] = 0x24;
+        fr[2] = 0x05;
+        fr[3] = 1;
+        fr[5..7].copy_from_slice(&640u16.to_le_bytes());
+        fr[7..9].copy_from_slice(&400u16.to_le_bytes());
+        fr[21..25].copy_from_slice(&333_333u32.to_le_bytes());
+        fr[25] = 1;
+        fr[26..30].copy_from_slice(&333_333u32.to_le_bytes());
+        fmt_tail.extend_from_slice(&fr);
+    }
+    // Add VS_FORMAT_MJPEG (len=11).
+    fmt_tail.extend_from_slice(&[11, 0x24, 0x06, 4, 1, 1, 1, 0, 0, 0, 0]);
+    fmt_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    fmt_tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, 1]);
+    let cap_fmt = video_streaming_capabilities(&synthetic_single_vc_vs(&fmt_tail, 0), 0)
+        .expect("Y16/Y10/Y12 + MJPEG parses");
+    let vs = &cap_fmt.streams[0];
+    let fourccs: Vec<[u8; 4]> = vs.uncompressed_frames.iter().map(|f| f.fourcc).collect();
+    assert_eq!(fourccs, vec![*b"Y16 ", *b"Y10 ", *b"Y12 "]);
+    assert!(vs.has_mjpeg_format);
+    assert!(!vs.has_unmapped_format);
+
+    // An unknown uncompressed GUID sets has_unmapped_format = true.
+    let mut unmapped_tail = Vec::new();
+    let mut uf = [0u8; 27];
+    uf[0] = 27;
+    uf[1] = 0x24;
+    uf[2] = 0x04;
+    uf[3] = 1;
+    uf[4] = 1;
+    uf[5..21].copy_from_slice(&make_std_guid(*b"ZZ99"));
+    uf[21] = 16;
+    unmapped_tail.extend_from_slice(&uf);
+    unmapped_tail.extend_from_slice(&[9, 4, 1, 1, 1, 0x0e, 0x02, 0, 0]);
+    unmapped_tail.extend_from_slice(&[7, 0x05, 0x81, 0x05, 0x00, 0x04, 1]);
+    let cap_unmapped = video_streaming_capabilities(&synthetic_single_vc_vs(&unmapped_tail, 0), 0)
+        .expect("unmapped format descriptor parses");
+    assert!(cap_unmapped.streams[0].has_unmapped_format);
 }

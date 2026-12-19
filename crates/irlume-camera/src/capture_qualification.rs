@@ -1522,13 +1522,22 @@ impl QualificationStore {
         let Ok(wanted_fourcc) = std::str::from_utf8(&fourcc) else {
             return false;
         };
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return false;
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => {
+                // Fail safe: an unreadable store directory cannot prove no
+                // matching YUYV qualification exists, so preserve YUYV.
+                return true;
+            }
         };
         let fingerprint = context.identity.descriptor_fingerprint();
         let mut seen_entries = 0usize;
         let mut scanned_records = 0usize;
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return true;
+            };
             seen_entries += 1;
             if seen_entries > MAX_SCAN_ENTRIES {
                 // Fail safe: a capped scan cannot prove no matching YUYV
@@ -1550,9 +1559,12 @@ impl QualificationStore {
             #[cfg(unix)]
             options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let Ok(file) = options.open(&path) else {
-                continue;
+                return true;
             };
-            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            let Ok(meta) = file.metadata() else {
+                return true;
+            };
+            if !meta.is_file() {
                 continue;
             }
             let mut body = Vec::new();
@@ -1560,8 +1572,10 @@ impl QualificationStore {
                 .take((MAX_RECORD_BYTES + 1) as u64)
                 .read_to_end(&mut body)
                 .is_err()
-                || body.len() > MAX_RECORD_BYTES
             {
+                return true;
+            }
+            if body.len() > MAX_RECORD_BYTES {
                 continue;
             }
             let Ok(record) = CaptureQualificationRecord::from_json(&body) else {
@@ -3130,5 +3144,30 @@ mod tests {
             capped_store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"),
             "capped record scan must fail safe returning true"
         );
+
+        // 6. Store-open I/O error (non-directory path -> ENOTDIR) and unreadable/unopenable
+        //    candidate `.json` entry (symlink blocked by O_NOFOLLOW) both fail safe returning true.
+        let file_not_dir = dir.path.join("not-a-dir");
+        std::fs::write(&file_not_dir, b"x").unwrap();
+        let not_dir_store = QualificationStore::at(file_not_dir);
+        assert!(
+            not_dir_store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"),
+            "store read_dir I/O error must fail safe returning true"
+        );
+        #[cfg(unix)]
+        {
+            let err_dir = TempStore::new("qual-open-err");
+            std::fs::create_dir_all(&err_dir.path).unwrap();
+            std::os::unix::fs::symlink(
+                err_dir.path.join("missing-target"),
+                err_dir.path.join("broken.json"),
+            )
+            .unwrap();
+            let err_store = err_dir.store();
+            assert!(
+                err_store.has_concurrent_qualification_for_rgb_fourcc(&fd_ctx, *b"YUYV"),
+                "candidate open error must fail safe returning true"
+            );
+        }
     }
 }

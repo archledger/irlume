@@ -2333,8 +2333,15 @@ pub struct VsInterfaceCapabilities {
     pub transfer_mode: VsTransferMode,
     /// Distinct `VS_COLORFORMAT` descriptors observed on alt 0, in declaration order.
     pub color_formats: Vec<VsColorFormat>,
-    /// Uncompressed / frame-based modes observed on alt 0 (`YUYV`, `NV12`, `GREY`, `Y16 `).
+    /// Uncompressed / frame-based modes observed on alt 0
+    /// (`YUYV`, `NV12`, `GREY`, `Y16 `, `Y10 `, `Y12 `).
     pub uncompressed_frames: Vec<VsUncompressedFrame>,
+    /// Whether alt 0 declares an MJPEG format descriptor (`VS_FORMAT_MJPEG` or
+    /// frame-based `MJPG`).
+    pub has_mjpeg_format: bool,
+    /// Whether alt 0 declares any other format descriptor whose fourcc/GUID is
+    /// not modeled in `uncompressed_frames` or `has_mjpeg_format`.
+    pub has_unmapped_format: bool,
 }
 
 /// Read-only streaming and clock capabilities of one VideoControl function.
@@ -2365,8 +2372,15 @@ fn map_vs_uncompressed_guid(guid: &[u8]) -> Option<([u8; 4], bool)> {
         b"YUY2" => Some((*b"YUYV", false)),
         b"NV12" => Some((*b"NV12", false)),
         b"GREY" | b"Y800" | b"Y8  " => Some((*b"GREY", false)),
+        b"Y16 " => Some((*b"Y16 ", false)),
+        b"Y10 " => Some((*b"Y10 ", false)),
+        b"Y12 " => Some((*b"Y12 ", false)),
         _ => None,
     }
+}
+
+fn is_standard_mjpg_guid(guid: &[u8]) -> bool {
+    guid.len() == 16 && &guid[0..4] == b"MJPG" && guid[4..16] == UVC_STANDARD_GUID_TAIL
 }
 
 #[derive(Default)]
@@ -2375,6 +2389,8 @@ struct RawVsState {
     color_formats: Vec<VsColorFormat>,
     seen_color_formats: std::collections::BTreeSet<(u8, u8, u8)>,
     uncompressed_frames: Vec<VsUncompressedFrame>,
+    has_mjpeg_format: bool,
+    has_unmapped_format: bool,
     alt_settings: Vec<VsIsochAltSetting>,
     bulk: Option<(u8, u16, Option<u8>)>,
 }
@@ -2557,6 +2573,12 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                             if len < 13 || state.input_header_endpoint.is_some() {
                                 return None;
                             }
+                            let control_table_len =
+                                usize::from(d[3]).checked_mul(usize::from(d[12]))?;
+                            let required_len = 13usize.checked_add(control_table_len)?;
+                            if len < required_len {
+                                return None;
+                            }
                             let ep = d[6];
                             if (ep & 0x80) == 0 || (ep & 0x0f) == 0 || (ep & 0x70) != 0 {
                                 return None;
@@ -2581,14 +2603,17 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                             if len < 27 {
                                 return None;
                             }
-                            active_format =
-                                map_vs_uncompressed_guid(&d[5..21]).map(|(fourcc, is_ms_ir)| {
-                                    ActiveVsFormat::Uncompressed {
-                                        fourcc,
-                                        is_ms_ir,
-                                        bpp: d[21],
-                                    }
+                            let guid = &d[5..21];
+                            if let Some((fourcc, is_ms_ir)) = map_vs_uncompressed_guid(guid) {
+                                active_format = Some(ActiveVsFormat::Uncompressed {
+                                    fourcc,
+                                    is_ms_ir,
+                                    bpp: d[21],
                                 });
+                            } else {
+                                active_format = None;
+                                state.has_unmapped_format = true;
+                            }
                         }
                         SUBTYPE_VS_FRAME_UNCOMPRESSED => {
                             if len < 26 {
@@ -2625,14 +2650,21 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                             if len < 28 {
                                 return None;
                             }
-                            active_format =
-                                map_vs_uncompressed_guid(&d[5..21]).map(|(fourcc, is_ms_ir)| {
-                                    ActiveVsFormat::FrameBased {
-                                        fourcc,
-                                        is_ms_ir,
-                                        bpp: d[21],
-                                    }
+                            let guid = &d[5..21];
+                            if let Some((fourcc, is_ms_ir)) = map_vs_uncompressed_guid(guid) {
+                                active_format = Some(ActiveVsFormat::FrameBased {
+                                    fourcc,
+                                    is_ms_ir,
+                                    bpp: d[21],
                                 });
+                            } else {
+                                active_format = None;
+                                if is_standard_mjpg_guid(guid) {
+                                    state.has_mjpeg_format = true;
+                                } else {
+                                    state.has_unmapped_format = true;
+                                }
+                            }
                         }
                         SUBTYPE_VS_FRAME_FRAME_BASED => {
                             if len < 26 {
@@ -2665,8 +2697,14 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                                 });
                             }
                         }
-                        SUBTYPE_VS_FORMAT_MJPEG
-                        | SUBTYPE_VS_FORMAT_MPEG2TS
+                        SUBTYPE_VS_FORMAT_MJPEG => {
+                            if len < 11 {
+                                return None;
+                            }
+                            active_format = None;
+                            state.has_mjpeg_format = true;
+                        }
+                        SUBTYPE_VS_FORMAT_MPEG2TS
                         | SUBTYPE_VS_FORMAT_DV
                         | SUBTYPE_VS_FORMAT_STREAM_BASED
                         | SUBTYPE_VS_FORMAT_H264
@@ -2674,6 +2712,7 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                         | SUBTYPE_VS_FORMAT_VP8
                         | SUBTYPE_VS_FORMAT_VP8_SIMULCAST => {
                             active_format = None;
+                            state.has_unmapped_format = true;
                         }
                         _ => {
                             active_format = None;
@@ -2863,6 +2902,8 @@ pub fn all_vc_streaming_capabilities(desc: &[u8]) -> Option<Vec<VcStreamingCapab
                 transfer_mode,
                 color_formats: state.color_formats,
                 uncompressed_frames: state.uncompressed_frames,
+                has_mjpeg_format: state.has_mjpeg_format,
+                has_unmapped_format: state.has_unmapped_format,
             });
         }
         out.push(VcStreamingCapabilities {

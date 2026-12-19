@@ -17,9 +17,10 @@ use irlume_camera::ir_metadata::{
     ParsedFrameMetadata,
 };
 use irlume_camera::uvc_descriptor::{
-    active_descriptor_view, extension_units_for_interface, ir_format_guids_for_function,
-    ir_format_scan_for_function, unmapped_ir_streams_in_descriptors, video_control_function,
-    CameraIdentity, MS_CAMERA_CONTROL_XU,
+    active_descriptor_view, all_vc_streaming_capabilities, extension_units_for_interface,
+    hs_uncompressed_bytes_per_uframe, ir_format_guids_for_function, ir_format_scan_for_function,
+    select_hs_isoch_alt, unmapped_ir_streams_in_descriptors, video_control_function,
+    video_streaming_capabilities, CameraIdentity, VsTransferMode, MS_CAMERA_CONTROL_XU,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -101,6 +102,34 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+        let all_caps = all_vc_streaming_capabilities(view);
+        assert_eq!(all_caps, all_vc_streaming_capabilities(view));
+        if let Some(caps) = &all_caps {
+            for cap in caps {
+                let func = video_control_function(view, cap.vc_interface).expect(
+                    "all_vc_streaming_capabilities must agree with video_control_function",
+                );
+                let stream_ifaces: Vec<u8> = cap.streams.iter().map(|s| s.vs_interface).collect();
+                assert_eq!(stream_ifaces, func.streaming_interfaces);
+                for stream in &cap.streams {
+                    if let VsTransferMode::Isochronous { alt_settings } = &stream.transfer_mode {
+                        for frame in &stream.uncompressed_frames {
+                            if let Some(req) = hs_uncompressed_bytes_per_uframe(frame) {
+                                if let Some(alt) = select_hs_isoch_alt(alt_settings, req) {
+                                    assert!(u32::from(alt.hs_bytes_per_uframe) >= req);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            video_streaming_capabilities(view, data[0]),
+            all_caps
+                .as_ref()
+                .and_then(|caps| caps.iter().find(|c| c.vc_interface == data[0]).cloned())
+        );
     }
     for cfg in [data[0], 1] {
         let streams = unmapped_ir_streams_in_descriptors(data, cfg, &[0, 1, 2, 3]);

@@ -440,6 +440,7 @@ struct EngineCacheContext<'a> {
     all_fsverity: bool,
     disk_bytes: u64,
     fallback_reason: Option<String>,
+    prefetch_files: Vec<(std::os::fd::OwnedFd, u64)>,
 }
 
 impl<'a> EngineCacheContext<'a> {
@@ -453,6 +454,7 @@ impl<'a> EngineCacheContext<'a> {
                 all_fsverity: false,
                 disk_bytes: 0,
                 fallback_reason: None,
+                prefetch_files: Vec::new(),
             };
         }
         let Some(cfg) = explicit_cfg.cloned().or_else(default_model_cache_config) else {
@@ -464,6 +466,7 @@ impl<'a> EngineCacheContext<'a> {
                 all_fsverity: false,
                 disk_bytes: 0,
                 fallback_reason: None,
+                prefetch_files: Vec::new(),
             };
         };
         match onnx_cache::validate_cache_root(&cfg) {
@@ -475,6 +478,7 @@ impl<'a> EngineCacheContext<'a> {
                 all_fsverity: false,
                 disk_bytes: 0,
                 fallback_reason: None,
+                prefetch_files: Vec::new(),
             },
             Err(err) => {
                 let reason = err.to_string();
@@ -489,12 +493,20 @@ impl<'a> EngineCacheContext<'a> {
                     all_fsverity: false,
                     disk_bytes: 0,
                     fallback_reason: Some(reason),
+                    prefetch_files: Vec::new(),
                 }
             }
         }
     }
 
-    fn record_cached(&mut self, role: onnx_cache::HeavyRole, fsverity: bool, disk_bytes: u64) {
+    fn record_cached(
+        &mut self,
+        role: onnx_cache::HeavyRole,
+        fsverity: bool,
+        disk_bytes: u64,
+        data_fd: std::os::fd::OwnedFd,
+        data_len: u64,
+    ) {
         if self.cached_roles.is_empty() {
             self.all_fsverity = fsverity;
         } else {
@@ -502,6 +514,7 @@ impl<'a> EngineCacheContext<'a> {
         }
         self.cached_roles.push(role.tag().to_string());
         self.disk_bytes = self.disk_bytes.saturating_add(disk_bytes);
+        self.prefetch_files.push((data_fd, data_len));
     }
 
     fn record_fallback(&mut self, reason: impl Into<String>) {
@@ -510,8 +523,13 @@ impl<'a> EngineCacheContext<'a> {
         }
     }
 
-    fn finish(self) -> irlume_common::ModelCacheStatus {
-        if self.disabled {
+    fn finish(
+        self,
+    ) -> (
+        irlume_common::ModelCacheStatus,
+        Vec<(std::os::fd::OwnedFd, u64)>,
+    ) {
+        let status = if self.disabled {
             irlume_common::ModelCacheStatus::Disabled
         } else if !self.cached_roles.is_empty() {
             irlume_common::ModelCacheStatus::Active {
@@ -525,7 +543,8 @@ impl<'a> EngineCacheContext<'a> {
                     .fallback_reason
                     .unwrap_or_else(|| "no manifest-verified heavy models cached".into()),
             }
-        }
+        };
+        (status, self.prefetch_files)
     }
 }
 
@@ -600,6 +619,8 @@ fn load_recognizer_for_engine(
                                     onnx_cache::HeavyRole::Recognizer,
                                     outcome.fsverity_active,
                                     outcome.disk_bytes,
+                                    outcome.data_fd,
+                                    outcome.data_len,
                                 );
                                 return irlume_auth::Engine::load_with_embedder(
                                     detector,
@@ -665,6 +686,8 @@ fn load_recognizer_for_engine(
                                         onnx_cache::HeavyRole::Recognizer,
                                         outcome.fsverity_active,
                                         outcome.disk_bytes,
+                                        outcome.data_fd,
+                                        outcome.data_len,
                                     );
                                     return irlume_auth::Engine::load_with_embedder(
                                         detector,
@@ -842,6 +865,8 @@ fn try_load_warm_cached_vit_pad(
                 onnx_cache::HeavyRole::RgbPad,
                 outcome.fsverity_active,
                 outcome.disk_bytes,
+                outcome.data_fd,
+                outcome.data_len,
             );
             Some(outcome.session)
         }
@@ -911,6 +936,8 @@ fn try_build_cold_cached_vit_pad(
                 onnx_cache::HeavyRole::RgbPad,
                 outcome.fsverity_active,
                 outcome.disk_bytes,
+                outcome.data_fd,
+                outcome.data_len,
             );
             Ok(outcome.session)
         }
@@ -1186,7 +1213,12 @@ fn build_engine_from_config(
     }
     let built = load_pad_models(engine, &config.vit_pad, &config.pad_ir, &mut cache_ctx);
     trim_glibc_arenas();
-    publish_latest_model_cache_status(Some(cache_ctx.finish()));
+    let (cache_status, prefetch_files) = cache_ctx.finish();
+    publish_latest_model_cache_status(Some(cache_status));
+    #[cfg(not(test))]
+    onnx_cache::register_prefetch_files(prefetch_files);
+    #[cfg(test)]
+    drop(prefetch_files);
     Ok(built)
 }
 
@@ -1562,6 +1594,9 @@ fn main() {
             // initialization must not delay the already-bound accept loop.
             // LiveStatus only copies an existing publication; it never starts it.
             irlume_auth::initialize_camera_monitor();
+            // Persistent systemd-logind monitor for LidClosed + PrepareForSleep
+            // (skips D-Bus when IRLUME_IGNORE_LID_STATE=1 or IRLUME_LOGIND_MONITOR=0).
+            lid_state::start_monitor(std::sync::Arc::new(onnx_cache::request_model_prefetch));
             jout_info!("irlumed: loading models (det={det}, model={model})…");
             let verified_models = (selection.backend == irlume_common::backend::Backend::Hybrid)
                 .then(|| verify_models([&det, &model, &mesh, &blaze], &adapter))
@@ -10577,6 +10612,7 @@ fn authenticate_for_dispatch(
     // The account-routed authentication scope: identical to the generic one
     // while split activation is closed, and once admitted the scope in which
     // a saved selected split routes, as it does for `UnsealPassword`.
+    onnx_cache::request_model_prefetch();
     let lid = lid_state::observe();
     let mut lid_scope = engine.with_lid_state(lid);
     let mut camera_request = lid_scope.prepare_authentication_camera_request()?;
@@ -12558,6 +12594,7 @@ fn identify_reply(
     // account lookup. Only the two identify requests reach here; anything
     // else would search no one.
     let target = identify_target(req, peer).unwrap_or(IdentifyScope::NoAccount);
+    onnx_cache::request_model_prefetch();
     let lid = lid_state::observe();
     let mut lid_scope = engine.with_lid_state(lid);
     let scoped = match target {
@@ -13174,6 +13211,7 @@ fn do_unseal_password_scoped(
     let automatic = engine.may_select_account_camera();
     let mut early: Option<Response> = None;
     let engine_result = {
+        onnx_cache::request_model_prefetch();
         let lid = lid_state::observe();
         let mut lid_scope = engine.with_lid_state(lid);
         let mut deliver = |engine: &irlume_auth::Engine, outcome: &irlume_auth::Outcome| {
@@ -15007,7 +15045,9 @@ mod tests {
             ctx.config.is_none(),
             "test builds without an explicit temp CacheConfig must never bind /var/cache/irlume"
         );
-        assert_eq!(ctx.finish(), irlume_common::ModelCacheStatus::Disabled);
+        let (status, prefetch_files) = ctx.finish();
+        assert_eq!(status, irlume_common::ModelCacheStatus::Disabled);
+        assert!(prefetch_files.is_empty());
     }
 
     #[test]

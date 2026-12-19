@@ -1984,6 +1984,39 @@ fn grace_window_override_ms() -> Option<u64> {
         .filter(|v| *v <= MAX_GRACE_OVERRIDE_MS)
 }
 
+/// Upper bound on `IRLUME_FIRST_FRAME_TIMEOUT_MS` (60 seconds), matching
+/// `MAX_GRACE_OVERRIDE_MS` so `Instant::checked_add` never overflows.
+const MAX_FIRST_FRAME_TIMEOUT_MS: u64 = MAX_GRACE_OVERRIDE_MS;
+
+/// Parse `IRLUME_FIRST_FRAME_TIMEOUT_MS` for authentication captures.
+///
+/// Unset or unparseable values (including empty or negative strings) fall back
+/// to [`irlume_camera::FIRST_FRAME_TIMEOUT`] (5000 ms). `"0"` disables the
+/// first-frame watchdog (`None`). Positive values clamp to
+/// [`MAX_FIRST_FRAME_TIMEOUT_MS`].
+fn parse_first_frame_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    let Some(raw) = raw else {
+        return Some(irlume_camera::FIRST_FRAME_TIMEOUT);
+    };
+    let Ok(ms) = raw.trim().parse::<u64>() else {
+        return Some(irlume_camera::FIRST_FRAME_TIMEOUT);
+    };
+    if ms == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_millis(
+        ms.min(MAX_FIRST_FRAME_TIMEOUT_MS),
+    ))
+}
+
+fn auth_first_frame_timeout() -> Option<std::time::Duration> {
+    parse_first_frame_timeout(
+        std::env::var("IRLUME_FIRST_FRAME_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// What this authentication is FOR, which decides what has to happen on top of
 /// the face match before the outcome is granted.
 ///
@@ -2885,7 +2918,9 @@ fn concurrent_setup_error(
 ) -> CapturePathError {
     if matches!(
         error,
-        irlume_common::Error::Preempted(_) | irlume_common::Error::DeadlineExpired
+        irlume_common::Error::Preempted(_)
+            | irlume_common::Error::DeadlineExpired
+            | irlume_common::Error::StartupTimedOut(_)
     ) {
         return CapturePathError::Other(error);
     }
@@ -4329,6 +4364,47 @@ mod capture_mode_switch_tests {
         reset_runtime_capture_health("cancelled-setup-regression");
     }
 
+    #[test]
+    fn startup_timeout_does_not_emit_or_record_camera_degradation() {
+        let _health_lock = runtime_capture_health_test_lock();
+        let sink = RecordingSink::default();
+        let mut mode = unavailable_capture_mode_selection();
+        mode.sequential = false;
+        mode.source = STORED_CAPTURE_MODE_SOURCE;
+        mode.runtime_key = Some("startup-timeout-setup-regression".into());
+        reset_runtime_capture_health("startup-timeout-setup-regression");
+        for reason in [
+            RuntimeDegradation::PairArmFailure,
+            RuntimeDegradation::PairRateEstablishmentFailure,
+        ] {
+            let error = concurrent_setup_error(
+                Some(&mode),
+                &sink,
+                reason,
+                irlume_common::Error::StartupTimedOut(
+                    "/dev/video0: no frame arrived before first-frame startup timeout".into(),
+                ),
+            );
+            assert!(matches!(
+                error,
+                CapturePathError::Other(irlume_common::Error::StartupTimedOut(_))
+            ));
+            assert!(
+                sink.events().is_empty(),
+                "StartupTimedOut must fail fast without emitting fallback degradation"
+            );
+            assert!(
+                with_runtime_capture_health(|health| {
+                    health.degradation("startup-timeout-setup-regression")
+                })
+                .is_none(),
+                "StartupTimedOut must not trip process-local runtime capture health"
+            );
+            assert!(!mode.is_sequential());
+        }
+        reset_runtime_capture_health("startup-timeout-setup-regression");
+    }
+
     /// A first trip for a context, and a reset that clears it, change
     /// process-local capture health, and the count irlumed reads to tell
     /// its readers so moves with each. (Other tests trip and reset their own
@@ -5615,7 +5691,12 @@ impl Engine {
             Some(cancelled) => irlume_camera::CaptureControl::new(progress, cancelled.clone()),
             None => irlume_camera::CaptureControl::with_progress(progress),
         };
-        control.with_deadline(self.authentication_deadline)
+        let control = control.with_deadline(self.authentication_deadline);
+        if self.authentication_deadline.is_some() {
+            control.with_first_frame_timeout(auth_first_frame_timeout())
+        } else {
+            control
+        }
     }
 
     /// Run delivered-rate camera diagnostics under the engine's configured
@@ -16152,6 +16233,44 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_timeout_env_parsing_handles_default_zero_clamping_and_invalid() {
+        use std::time::Duration;
+
+        assert_eq!(
+            parse_first_frame_timeout(None),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        assert_eq!(parse_first_frame_timeout(Some("0")), None);
+        assert_eq!(parse_first_frame_timeout(Some(" 0 ")), None);
+        assert_eq!(
+            parse_first_frame_timeout(Some("2500")),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_first_frame_timeout(Some(" 7500 ")),
+            Some(Duration::from_millis(7500))
+        );
+        assert_eq!(
+            parse_first_frame_timeout(Some("60000")),
+            Some(Duration::from_millis(MAX_FIRST_FRAME_TIMEOUT_MS))
+        );
+        for excessive in ["60001", "999999999", "18446744073709551615"] {
+            assert_eq!(
+                parse_first_frame_timeout(Some(excessive)),
+                Some(Duration::from_millis(MAX_FIRST_FRAME_TIMEOUT_MS)),
+                "excessive value {excessive} must clamp safely"
+            );
+        }
+        for invalid in ["", "   ", "abc", "-5", "5s"] {
+            assert_eq!(
+                parse_first_frame_timeout(Some(invalid)),
+                Some(irlume_camera::FIRST_FRAME_TIMEOUT),
+                "invalid value {invalid:?} must fall back to default 5000 ms"
+            );
+        }
+    }
+
+    #[test]
     fn pitch_band_recentres_on_a_calibrated_neutral() {
         // Uncalibrated: the wide bootstrap band.
         assert_eq!(pitch_band(None), (FRAME_PITCH_MIN, FRAME_PITCH_MAX));
@@ -17958,6 +18077,66 @@ mod engine_tests {
         ));
         drop(scope);
         assert!(state.engine.capture_control().check().is_ok());
+    }
+
+    #[test]
+    fn capture_control_attaches_first_frame_timeout_only_during_authentication() {
+        use std::time::{Duration, Instant};
+
+        let _guard = env_guard();
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", value),
+                    None => std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(std::env::var_os("IRLUME_FIRST_FRAME_TIMEOUT_MS"));
+        let mut state = shared();
+        assert!(state.engine.authentication_deadline.is_none());
+
+        // Non-authentication paths (enroll / doctor / diagnostics) never attach the watchdog.
+        std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS");
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "3000");
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
+
+        let diag_control =
+            build_diagnostics_capture_control(irlume_camera::no_progress(), None, None, false);
+        assert_eq!(diag_control.first_frame_timeout(), None);
+
+        // Authentication scope (authentication_deadline.is_some()) attaches the configured timeout.
+        let previous = state
+            .engine
+            .authentication_deadline
+            .replace(Instant::now() + Duration::from_secs(15));
+        let scope = authentication_window::Scope {
+            engine: &mut state.engine,
+            previous,
+        };
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(Duration::from_millis(3000))
+        );
+        std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS");
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "0");
+        assert_eq!(scope.engine.capture_control().first_frame_timeout(), None);
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "not-a-number");
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        drop(scope);
+
+        // Dropping the authentication scope removes the watchdog for later non-auth work.
+        assert!(state.engine.authentication_deadline.is_none());
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
     }
 
     #[test]

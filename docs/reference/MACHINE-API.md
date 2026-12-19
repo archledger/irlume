@@ -711,9 +711,12 @@ field (`null` on clear, or one of `single-face-only`, `too-bright`, `too-dark`,
 
 Plain `--guidance` omits `coaching` and keeps its single-show, single-clear
 contract unchanged. Detailed coaching streams up to 32 bounded transitions per
-verification, debounces initial hints at 100 ms, holds equal-or-lower priority
-hints for 300 ms to avoid flicker, preempts immediately for higher-priority
-causes, and clears immediately on a `Live` or `Spoof` verdict or terminal reply.
+verification, applies a 1000 ms initial settle window before showing positioning
+hints (while high-priority blocking cues `single-face-only`, `too-bright`, and
+`too-dark` bypass the settle window after the 100 ms debounce), holds
+equal-or-lower priority hints for 600 ms to avoid flicker, preempts immediately
+for higher-priority causes, and clears immediately on a `Live` or `Spoof`
+verdict or terminal reply.
 Coaching is derived strictly from face geometry and frame lighting, never from
 PAD scores or match scores. Against an older daemon that only emits coarse
 guidance, `--guidance=detailed` maps it to `"coaching": "look-toward-camera"`

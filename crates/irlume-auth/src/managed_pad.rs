@@ -612,6 +612,7 @@ impl Engine {
                 diagnostics,
                 self.authentication_deadline
                     .map_or(deadline, |end| end.min(deadline)),
+                now(),
             )
         });
         let mut state = CollectionState::new(self);

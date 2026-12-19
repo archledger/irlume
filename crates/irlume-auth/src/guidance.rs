@@ -8,8 +8,11 @@ use irlume_vision::Detection;
 use std::time::{Duration, Instant};
 
 const SHOW_DEBOUNCE: Duration = Duration::from_millis(100);
-const FREEZE_DISPLAY_MS: u64 = 300;
+const INITIAL_SETTLE_MS: u64 = 1000;
+const INITIAL_SETTLE: Duration = Duration::from_millis(INITIAL_SETTLE_MS);
+const FREEZE_DISPLAY_MS: u64 = 600;
 const FREEZE_DISPLAY: Duration = Duration::from_millis(FREEZE_DISPLAY_MS);
+const HIGH_PRIORITY_BYPASS_MIN: u8 = CoachingReason::TooDark.priority();
 
 const IR_CLIPPED_BRIGHT_MAX: f32 = 0.25;
 const RGB_BLOWOUT_MEAN_MAX: f32 = 240.0;
@@ -367,15 +370,21 @@ impl Drop for LegacyGuidance<'_> {
 pub(super) struct Guidance<'a> {
     sink: &'a dyn DiagnosticSink,
     deadline: Instant,
+    started_at: Instant,
     streak: Option<(CoachingReason, Instant)>,
     visible: Option<(CoachingReason, Instant)>,
 }
 
 impl<'a> Guidance<'a> {
-    pub(super) fn new(sink: &'a dyn DiagnosticSink, deadline: Instant) -> Self {
+    pub(super) fn new(
+        sink: &'a dyn DiagnosticSink,
+        deadline: Instant,
+        started_at: Instant,
+    ) -> Self {
         Self {
             sink,
             deadline,
+            started_at,
             streak: None,
             visible: None,
         }
@@ -394,18 +403,21 @@ impl<'a> Guidance<'a> {
         }
         match self.visible {
             None => {
-                if let Some((previous, since)) = self.streak {
-                    if previous == current {
-                        if now.saturating_duration_since(since) >= SHOW_DEBOUNCE {
-                            self.visible = Some((current, now));
-                            self.streak = None;
-                            self.sink
-                                .verification_guidance(Some((current.to_wire(), self.deadline)));
-                        }
-                        return;
+                let since = match self.streak {
+                    Some((previous, since)) if previous == current => since,
+                    _ => {
+                        self.streak = Some((current, now));
+                        now
                     }
+                };
+                let settled = now.saturating_duration_since(self.started_at) >= INITIAL_SETTLE
+                    || current.priority() >= HIGH_PRIORITY_BYPASS_MIN;
+                if settled && now.saturating_duration_since(since) >= SHOW_DEBOUNCE {
+                    self.visible = Some((current, now));
+                    self.streak = None;
+                    self.sink
+                        .verification_guidance(Some((current.to_wire(), self.deadline)));
                 }
-                self.streak = Some((current, now));
             }
             Some((active, shown_at)) => {
                 if current == active {
@@ -426,7 +438,10 @@ impl<'a> Guidance<'a> {
                         now
                     }
                 };
-                if now.saturating_duration_since(shown_at) >= FREEZE_DISPLAY
+                let settled = now.saturating_duration_since(self.started_at) >= INITIAL_SETTLE
+                    || current.priority() >= HIGH_PRIORITY_BYPASS_MIN;
+                if settled
+                    && now.saturating_duration_since(shown_at) >= FREEZE_DISPLAY
                     && now.saturating_duration_since(since) >= SHOW_DEBOUNCE
                 {
                     self.visible = Some((current, now));
@@ -458,9 +473,13 @@ pub(super) enum ActiveGuidance<'a> {
 }
 
 impl<'a> ActiveGuidance<'a> {
-    pub(super) fn new(sink: &'a dyn DiagnosticSink, deadline: Instant) -> Self {
+    pub(super) fn new(
+        sink: &'a dyn DiagnosticSink,
+        deadline: Instant,
+        started_at: Instant,
+    ) -> Self {
         if sink.wants_extended_verification_guidance() {
-            Self::Detailed(Guidance::new(sink, deadline))
+            Self::Detailed(Guidance::new(sink, deadline, started_at))
         } else {
             Self::Legacy(LegacyGuidance::new(sink, deadline))
         }
@@ -836,50 +855,53 @@ mod tests {
             assert_eq!(face_center(&ctx), None);
         }
 
-        // Clearing during the 300 ms freeze hold happens immediately.
+        // Clearing during the 600 ms freeze hold happens immediately.
         let sink = Sink::default();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut hints = Guidance::new(&sink, at(2000));
-        hints.retry(Some(CoachingReason::MoveCloser), at(0));
-        hints.retry(Some(CoachingReason::MoveCloser), at(100));
+        let mut hints = Guidance::new(&sink, at(3000), start);
+        hints.retry(Some(CoachingReason::MoveCloser), at(900));
+        hints.retry(Some(CoachingReason::MoveCloser), at(1000));
         assert_eq!(
             *sink.0.lock().unwrap(),
-            [Some((AuthGuidance::MoveCloser, at(2000)))]
+            [Some((AuthGuidance::MoveCloser, at(3000)))]
         );
-        // Only 50 ms after show (< 300 ms freeze): None (from Live/Spoof) clears at once.
-        hints.retry(None, at(150));
+        // Only 50 ms after show (< 600 ms freeze): None (from Live/Spoof) clears at once.
+        hints.retry(None, at(1050));
         assert_eq!(
             *sink.0.lock().unwrap(),
-            [Some((AuthGuidance::MoveCloser, at(2000))), None]
+            [Some((AuthGuidance::MoveCloser, at(3000))), None]
         );
     }
 
     #[test]
-    fn coaching_hysteresis_holds_equal_or_lower_for_300ms_but_preempts_higher_priority() {
+    fn coaching_hysteresis_holds_equal_or_lower_for_600ms_but_preempts_higher_priority() {
         let sink = Sink::default();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut hints = Guidance::new(&sink, at(5000));
+        let mut hints = Guidance::new(&sink, at(5000), start);
 
-        // 100 ms show threshold.
+        // Low-priority MoveCloser (priority 4 < 6) is suppressed during the
+        // initial 1000 ms settle window even after its 100 ms streak matures,
+        // and releases as soon as the settle window completes.
         hints.retry(Some(CoachingReason::MoveCloser), at(0));
-        hints.retry(Some(CoachingReason::MoveCloser), at(99));
-        assert!(sink.0.lock().unwrap().is_empty());
         hints.retry(Some(CoachingReason::MoveCloser), at(100));
+        hints.retry(Some(CoachingReason::MoveCloser), at(999));
+        assert!(sink.0.lock().unwrap().is_empty());
+        hints.retry(Some(CoachingReason::MoveCloser), at(1000));
         assert_eq!(
             *sink.0.lock().unwrap(),
             [Some((AuthGuidance::MoveCloser, at(5000)))]
         );
 
-        // Lower priority CenterFace is held back for 300 ms from shown_at (100 -> 400).
-        hints.retry(Some(CoachingReason::CenterFace), at(150));
-        hints.retry(Some(CoachingReason::CenterFace), at(350));
+        // Lower priority CenterFace is held back for 600 ms from shown_at (1000 -> 1600).
+        hints.retry(Some(CoachingReason::CenterFace), at(1150));
+        hints.retry(Some(CoachingReason::CenterFace), at(1599));
         assert_eq!(
             *sink.0.lock().unwrap(),
             [Some((AuthGuidance::MoveCloser, at(5000)))]
         );
-        hints.retry(Some(CoachingReason::CenterFace), at(400));
+        hints.retry(Some(CoachingReason::CenterFace), at(1600));
         assert_eq!(
             *sink.0.lock().unwrap(),
             [
@@ -888,8 +910,8 @@ mod tests {
             ]
         );
 
-        // Higher priority SingleFaceOnly preempts immediately inside the new 300 ms freeze.
-        hints.retry(Some(CoachingReason::SingleFaceOnly), at(450));
+        // Higher priority SingleFaceOnly preempts immediately inside the new 600 ms freeze.
+        hints.retry(Some(CoachingReason::SingleFaceOnly), at(1650));
         assert_eq!(
             *sink.0.lock().unwrap(),
             [
@@ -900,7 +922,7 @@ mod tests {
         );
 
         // Immediate clear even 20 ms after preemption.
-        hints.retry(None, at(470));
+        hints.retry(None, at(1670));
         assert_eq!(
             *sink.0.lock().unwrap(),
             [
@@ -909,6 +931,141 @@ mod tests {
                 Some((AuthGuidance::SingleFaceOnly, at(5000))),
                 None,
             ]
+        );
+    }
+
+    #[test]
+    fn settle_window_blocks_low_priority_replacement_of_early_high_priority_cue() {
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(5000), start);
+
+        // High-priority TooBright appears at 100 ms (bypasses initial settle).
+        hints.retry(Some(CoachingReason::TooBright), at(0));
+        hints.retry(Some(CoachingReason::TooBright), at(100));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::TooBright, at(5000)))]
+        );
+
+        // Low-priority MoveCloser arrives at 200 ms and passes both 100 ms
+        // debounce and 600 ms freeze by 700 ms, yet must still wait for the
+        // 1000 ms settle window before replacing TooBright.
+        hints.retry(Some(CoachingReason::MoveCloser), at(200));
+        hints.retry(Some(CoachingReason::MoveCloser), at(700));
+        hints.retry(Some(CoachingReason::MoveCloser), at(999));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::TooBright, at(5000)))]
+        );
+
+        hints.retry(Some(CoachingReason::MoveCloser), at(1000));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                Some((AuthGuidance::TooBright, at(5000))),
+                Some((AuthGuidance::MoveCloser, at(5000))),
+            ]
+        );
+    }
+
+    #[test]
+    fn high_priority_coaching_bypasses_initial_settle_window_after_100ms_debounce() {
+        for reason in [
+            CoachingReason::SingleFaceOnly,
+            CoachingReason::TooBright,
+            CoachingReason::TooDark,
+        ] {
+            let sink = Sink::default();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut hints = Guidance::new(&sink, at(5000), start);
+
+            // Pending low-priority hint inside settle window is overridden cleanly.
+            hints.retry(Some(CoachingReason::MoveCloser), at(0));
+            hints.retry(Some(reason), at(50));
+            hints.retry(Some(reason), at(149));
+            assert!(
+                sink.0.lock().unwrap().is_empty(),
+                "{reason:?} must still respect 100 ms debounce"
+            );
+            hints.retry(Some(reason), at(150));
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((reason.to_wire(), at(5000)))],
+                "{reason:?} must bypass the 1000 ms settle window"
+            );
+            // Immediate anti-oracle clear inside settle and freeze windows.
+            hints.retry(None, at(160));
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                [Some((reason.to_wire(), at(5000))), None]
+            );
+        }
+
+        // Low-priority hint starting near end of settle window still waits full 100 ms debounce.
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(5000), start);
+        hints.retry(Some(CoachingReason::LookTowardCamera), at(950));
+        hints.retry(Some(CoachingReason::LookTowardCamera), at(1000));
+        assert!(sink.0.lock().unwrap().is_empty());
+        hints.retry(Some(CoachingReason::LookTowardCamera), at(1050));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::LookTowardCamera, at(5000)))]
+        );
+
+        // Exact boundary below HIGH_PRIORITY_BYPASS_MIN (MoveFarther, priority 5 < 6)
+        // stays suppressed during the settle window and releases at 1000 ms.
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(5000), start);
+        hints.retry(Some(CoachingReason::MoveFarther), at(0));
+        hints.retry(Some(CoachingReason::MoveFarther), at(999));
+        assert!(sink.0.lock().unwrap().is_empty());
+        hints.retry(Some(CoachingReason::MoveFarther), at(1000));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::MoveFarther, at(5000)))]
+        );
+
+        // Non-monotonic clock (now < started_at, now < since, now < shown_at) never panics.
+        let sink = Sink::default();
+        let start = Instant::now();
+        let mut hints = Guidance::new(
+            &sink,
+            start + Duration::from_millis(5000),
+            start + Duration::from_millis(500),
+        );
+        hints.retry(
+            Some(CoachingReason::MoveCloser),
+            start + Duration::from_millis(200),
+        );
+        hints.retry(Some(CoachingReason::MoveCloser), start);
+        assert!(sink.0.lock().unwrap().is_empty());
+        // Show TooBright at t+700, then step backward before shown_at while switching lower.
+        hints.retry(
+            Some(CoachingReason::TooBright),
+            start + Duration::from_millis(600),
+        );
+        hints.retry(
+            Some(CoachingReason::TooBright),
+            start + Duration::from_millis(700),
+        );
+        hints.retry(
+            Some(CoachingReason::CenterFace),
+            start + Duration::from_millis(650),
+        );
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((
+                AuthGuidance::TooBright,
+                start + Duration::from_millis(5000)
+            ))]
         );
     }
 

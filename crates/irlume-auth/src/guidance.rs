@@ -15,6 +15,10 @@ const FREEZE_DISPLAY: Duration = Duration::from_millis(FREEZE_DISPLAY_MS);
 const HIGH_PRIORITY_BYPASS_MIN: u8 = CoachingReason::TooDark.priority();
 
 const IR_CLIPPED_BRIGHT_MAX: f32 = 0.25;
+const IR_FLANK_GLARE_FACE_MAX: f32 = 250.0;
+const IR_FLANK_GLARE_HEADROOM_FRAC: f32 = 0.2;
+const IR_FLANK_GLARE_MIN_BAND_PX: usize = 8;
+const IR_FLANK_GLARE_EXCEED_DIVISOR: usize = 10;
 const RGB_BLOWOUT_MEAN_MAX: f32 = 240.0;
 const RGB_BACKLIGHT_FACE_MAX: f32 = 65.0;
 const RGB_BACKLIGHT_CONTRAST_MIN: f32 = 85.0;
@@ -107,6 +111,9 @@ pub(super) struct GuidanceFrameContext<'a> {
     pub ir_clipped_frac: Option<f32>,
     /// `(face_luma_mean, outer_lr_15pct_luma_mean)` when an RGB face is present.
     pub rgb_backlight_contrast: Option<(f32, f32)>,
+    /// Upper flanking-band IR background glare (`> 10%` of sampled pixels above
+    /// `face_luma + 0.2 * (255 - face_luma)`) measured on raw unsubtracted IR.
+    pub ir_upper_flank_glare: bool,
 }
 
 // Degenerate geometry can produce finite defaults in head_pose. Do not
@@ -138,6 +145,73 @@ pub(super) fn valid_face_box(face: &Detection, w: u32, h: u32) -> bool {
         && irlume_vision::detection_is_finite(face)
         && (irlume_liveness::MIN_FACE_SCORE..=1.0).contains(&face.score)
         && irlume_vision::mesh_box_valid(&face.bbox, w, h).is_ok()
+}
+
+/// Detect strong upper-left or upper-right background glare on a raw
+/// unsubtracted 8-bit IR frame around `face_bbox`.
+///
+/// Samples `[0..x1, 0..mid_y]` and `[x2..width, 0..mid_y]` at a 2x2 stride,
+/// skipping any band narrower than 8 px or shallower than 8 px, and returns
+/// `true` when strictly more than 10% of sampled pixels in either band exceed
+/// `face_luma + 0.2 * (255.0 - face_luma)`. Strictly coaching-only: never feeds
+/// PAD verdicts, liveness signals, or match scores.
+pub(super) fn ir_upper_flank_glare(
+    raw_ir: &[u8],
+    width: u32,
+    height: u32,
+    face_bbox: [f32; 4],
+    face_luma: f32,
+) -> bool {
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return false;
+    };
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let Some(expected_len) = w.checked_mul(h) else {
+        return false;
+    };
+    if raw_ir.len() < expected_len
+        || !face_luma.is_finite()
+        || !(0.0..IR_FLANK_GLARE_FACE_MAX).contains(&face_luma)
+    {
+        return false;
+    }
+    let [x1, y1, x2, y2] = face_bbox;
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return false;
+    }
+    if x1 >= x2 || y1 >= y2 {
+        return false;
+    }
+    let fw = w as f32;
+    let fh = h as f32;
+    let min_left = (x1.clamp(0.0, fw).floor() as usize).min(w);
+    let max_right = (x2.clamp(0.0, fw).ceil() as usize).min(w);
+    let mid_y = y1 * 0.5 + y2 * 0.5;
+    let min_mid_y = (mid_y.clamp(0.0, fh).floor() as usize).min(h);
+    if min_mid_y < IR_FLANK_GLARE_MIN_BAND_PX {
+        return false;
+    }
+    let threshold = face_luma + IR_FLANK_GLARE_HEADROOM_FRAC * (255.0 - face_luma);
+    let band_glare = |x_start: usize, x_end: usize| -> bool {
+        if x_end.saturating_sub(x_start) < IR_FLANK_GLARE_MIN_BAND_PX {
+            return false;
+        }
+        let mut total = 0usize;
+        let mut exceed = 0usize;
+        for y in (0..min_mid_y).step_by(2) {
+            let row = y * w;
+            for x in (x_start..x_end).step_by(2) {
+                total += 1;
+                if f32::from(raw_ir[row + x]) > threshold {
+                    exceed += 1;
+                }
+            }
+        }
+        total > 0 && exceed > total / IR_FLANK_GLARE_EXCEED_DIVISOR
+    };
+    band_glare(0, min_left) || band_glare(max_right, w)
 }
 
 fn edge_margins(face: &Detection, is_ir: bool) -> (f32, f32) {
@@ -253,7 +327,7 @@ pub(super) fn candidate(
                 && face_mean < RGB_BACKLIGHT_FACE_MAX
                 && (outer_mean - face_mean) >= RGB_BACKLIGHT_CONTRAST_MIN
         });
-    if ir_clipped || rgb_blowout || backlit {
+    if ir_clipped || rgb_blowout || backlit || ctx.ir_upper_flank_glare {
         return Some(CoachingReason::TooBright);
     }
 
@@ -555,6 +629,7 @@ mod tests {
             ir_brightness: 110.0,
             ir_clipped_frac: Some(0.0),
             rgb_backlight_contrast: None,
+            ir_upper_flank_glare: false,
         }
     }
 
@@ -718,6 +793,17 @@ mod tests {
         ctx.rgb_backlight_contrast = Some((50.0, 145.0)); // outer - face = 95 >= 85, face < 65
         assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooBright));
 
+        let mut ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&face),
+            Some(&face),
+        );
+        ctx.ir_upper_flank_glare = true;
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooBright));
+
         // 3. TooDark when rgb_frame_mean < 25 and ir_brightness < 25 with no usable face.
         let empty = Signals::default();
         let (_, empty_cues, _) = LivenessGate::new().evaluate(&empty);
@@ -847,6 +933,7 @@ mod tests {
             ctx.ir_clipped_frac = Some(0.95);
             ctx.rgb_frame_mean = 5.0;
             ctx.ir_brightness = 5.0;
+            ctx.ir_upper_flank_glare = true;
             assert_eq!(
                 candidate(&ctx, Some((0.1, 0.1))),
                 None,
@@ -1067,6 +1154,126 @@ mod tests {
                 start + Duration::from_millis(5000)
             ))]
         );
+    }
+
+    #[test]
+    fn ir_upper_flank_glare_detects_bright_upper_flanks_and_rejects_clean_or_degenerate_inputs() {
+        let (w, h) = (100u32, 100u32);
+        // Face centered at [30..70, 20..60]: min_left=30 (>=8), max_right=70 (right width 30>=8),
+        // min_mid_y=40 (>=8). Stride-2 grid per band: 20 rows * 15 cols = 300 sampled pixels.
+        // 10% of 300 = 30 -> 30 stays false, 31 triggers true.
+        // With face_luma = 100.0 -> t_bg = 100.0 + 0.2 * 155.0 = 131.0 (pixel 132 > 131.0).
+        let bbox = [30.0, 20.0, 70.0, 60.0];
+        let mut frame = vec![100u8; (w * h) as usize];
+        assert!(!ir_upper_flank_glare(&frame, w, h, bbox, 100.0));
+
+        // Exactly 30 sampled pixels in upper-left band (10%) does NOT trigger (strict > 10%).
+        for r in 0..2usize {
+            for c in 0..15usize {
+                frame[(r * 2) * (w as usize) + (c * 2)] = 200;
+            }
+        }
+        assert!(!ir_upper_flank_glare(&frame, w, h, bbox, 100.0));
+
+        // 31st sampled pixel in upper-left band (> 10%) triggers true.
+        frame[4 * (w as usize)] = 200;
+        assert!(ir_upper_flank_glare(&frame, w, h, bbox, 100.0));
+
+        // Upper-right flank glare alone triggers true.
+        let mut right_glare = vec![100u8; (w * h) as usize];
+        for r in 0..3usize {
+            for c in 0..15usize {
+                right_glare[(r * 2) * (w as usize) + (70 + c * 2)] = 200;
+            }
+        }
+        assert!(ir_upper_flank_glare(&right_glare, w, h, bbox, 100.0));
+
+        // Glare strictly below min_mid_y (y >= 40) or strictly inside face [30..70] does NOT trigger.
+        let mut lower_only = vec![100u8; (w * h) as usize];
+        for y in 40..100usize {
+            for x in 0..100usize {
+                lower_only[y * (w as usize) + x] = 250;
+            }
+        }
+        for y in 0..40usize {
+            for x in 30..70usize {
+                lower_only[y * (w as usize) + x] = 250;
+            }
+        }
+        assert!(!ir_upper_flank_glare(&lower_only, w, h, bbox, 100.0));
+
+        // Exact threshold boundary: face_luma = 100 -> threshold = 131.0.
+        // Pixels at 131 do not exceed 131.0; pixels at 132 do.
+        let at_thresh = vec![131u8; (w * h) as usize];
+        assert!(!ir_upper_flank_glare(&at_thresh, w, h, bbox, 100.0));
+        let above_thresh = vec![132u8; (w * h) as usize];
+        assert!(ir_upper_flank_glare(&above_thresh, w, h, bbox, 100.0));
+
+        // face_luma = 0.0 -> threshold = 51.0 (51 stays false, 52 triggers true).
+        let dark_at = vec![51u8; (w * h) as usize];
+        assert!(!ir_upper_flank_glare(&dark_at, w, h, bbox, 0.0));
+        let dark_above = vec![52u8; (w * h) as usize];
+        assert!(ir_upper_flank_glare(&dark_above, w, h, bbox, 0.0));
+
+        // Exact 8 px minimum width / depth boundaries (7 skipped, 8 included).
+        let bright = vec![255u8; (w * h) as usize];
+        assert!(!ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [7.0, 20.0, 93.0, 60.0],
+            100.0
+        ));
+        assert!(ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [8.0, 20.0, 93.0, 60.0],
+            100.0
+        ));
+        assert!(!ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [30.0, 2.0, 70.0, 12.0],
+            100.0
+        ));
+        assert!(ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [30.0, 2.0, 70.0, 14.0],
+            100.0
+        ));
+
+        // Invalid luma (>= 250, < 0, NaN, inf), zero dims, short slice, or malformed bbox fail closed.
+        assert!(!ir_upper_flank_glare(&bright, w, h, bbox, 250.0));
+        assert!(!ir_upper_flank_glare(&bright, w, h, bbox, -1.0));
+        assert!(!ir_upper_flank_glare(&bright, w, h, bbox, f32::NAN));
+        assert!(!ir_upper_flank_glare(&bright, w, h, bbox, f32::INFINITY));
+        assert!(!ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            bbox,
+            f32::NEG_INFINITY
+        ));
+        assert!(!ir_upper_flank_glare(&bright, 0, h, bbox, 100.0));
+        assert!(!ir_upper_flank_glare(&bright[..100], w, h, bbox, 100.0));
+        assert!(!ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [70.0, 20.0, 30.0, 60.0],
+            100.0
+        ));
+        assert!(!ir_upper_flank_glare(
+            &bright,
+            w,
+            h,
+            [f32::NAN, 20.0, 70.0, 60.0],
+            100.0
+        ));
     }
 
     #[test]

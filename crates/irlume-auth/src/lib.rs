@@ -7771,7 +7771,7 @@ impl Engine {
         // ir_top landmarks succeeded. Keeps saturation_frame strictly raw lit
         // while updating ir.data and ir_grey_rgb consistently for PAD and
         // downstream IdentityImage.
-        if maybe_apply_motion_compensated_ambient_subtract(
+        let ambient_subtract_applied = maybe_apply_motion_compensated_ambient_subtract(
             ambient_subtract_enabled(),
             &mut ir.data,
             ir.width,
@@ -7782,7 +7782,8 @@ impl Engine {
                 let faces = self.det.detect(amb_view)?;
                 Ok(top_detection(&faces).cloned())
             },
-        )? {
+        )?;
+        if ambient_subtract_applied {
             ir_grey_rgb = irlume_camera::grey_to_rgb(&ir.data);
         }
         self.check_request_active()?;
@@ -8212,6 +8213,23 @@ impl Engine {
                 } else {
                     None
                 };
+                let ir_selection = match ir.provenance() {
+                    irlume_camera::frame_provenance::RuntimeFrameProvenance::Single(_) => None,
+                    irlume_camera::frame_provenance::RuntimeFrameProvenance::Aggregate(agg) => {
+                        Some(agg.selection())
+                    }
+                };
+                let ir_upper_flank_glare = ir_upper_flank_glare_for_guidance(
+                    extended && verdict == Verdict::Uncertain,
+                    ambient_subtract_applied,
+                    ir_stats.saturation_frame.is_some(),
+                    ir_selection,
+                    &ir.data,
+                    ir.width,
+                    ir.height,
+                    ir_top.as_ref(),
+                    ir_brightness,
+                );
                 let ctx = guidance::GuidanceFrameContext {
                     verdict,
                     cues: &cues,
@@ -8225,6 +8243,7 @@ impl Engine {
                         .ir_saturated_frac
                         .or(signals.ir_persistent_saturated_frac),
                     rgb_backlight_contrast,
+                    ir_upper_flank_glare,
                 };
                 if extended {
                     *hint =
@@ -13639,6 +13658,51 @@ fn rgb_backlight_contrast_for_guidance(
     rgb_outer_lr_luma_mean(rgb, w, h).map(|outer_mean| (face_luma, outer_mean))
 }
 
+/// Gate IR upper flanking-band glare coaching strictly to raw unsubtracted
+/// single or `Selected` burst frames with an in-frame integer-area IR face
+/// detection so a sub-pixel bbox's `0.0` `mean_in_bbox` fallback can never
+/// fabricate `CoachingReason::TooBright` on a normal indoor frame.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure testable guard matching rgb_backlight_contrast_for_guidance"
+)]
+fn ir_upper_flank_glare_for_guidance(
+    enabled: bool,
+    ambient_subtract_applied: bool,
+    has_saturation_frame: bool,
+    aggregate_selection: Option<irlume_camera::frame_provenance::ContributorSelection>,
+    raw_ir: &[u8],
+    w: u32,
+    h: u32,
+    face: Option<&Detection>,
+    face_luma: f32,
+) -> bool {
+    let raw_unsubtracted = !ambient_subtract_applied
+        && !has_saturation_frame
+        && match aggregate_selection {
+            None => true,
+            Some(irlume_camera::frame_provenance::ContributorSelection::Selected { .. }) => true,
+            Some(
+                irlume_camera::frame_provenance::ContributorSelection::ReducedOverAll
+                | irlume_camera::frame_provenance::ContributorSelection::Subtracted { .. },
+            ) => false,
+        };
+    if !enabled || !raw_unsubtracted {
+        return false;
+    }
+    let Some(face) = face.filter(|f| guidance::valid_face_box(f, w, h)) else {
+        return false;
+    };
+    let x1 = (face.bbox[0].max(0.0) as u32).min(w);
+    let y1 = (face.bbox[1].max(0.0) as u32).min(h);
+    let x2 = (face.bbox[2].max(0.0) as u32).min(w);
+    let y2 = (face.bbox[3].max(0.0) as u32).min(h);
+    if x1 >= x2 || y1 >= y2 {
+        return false;
+    }
+    guidance::ir_upper_flank_glare(raw_ir, w, h, face.bbox, face_luma)
+}
+
 /// Mean grey level (0-255) inside `bbox` of a `w`x`h` 8-bit IR frame; the
 /// bbox is clamped to the frame. Returns 0.0 for a degenerate region or a
 /// frame shorter than `w*h`.
@@ -16283,6 +16347,133 @@ mod tests {
             rgb_backlight_contrast_for_guidance(&rgb, w, h, None, 0.0),
             None
         );
+    }
+
+    #[test]
+    fn ir_upper_flank_glare_guard_enforces_raw_provenance_and_rejects_subpixel_bboxes() {
+        use irlume_camera::frame_provenance::ContributorSelection;
+
+        let (w, h) = (100u32, 100u32);
+        let mut ir = vec![80u8; (w * h) as usize];
+        // Bright glare in upper-left flank [0..30, 0..40].
+        for y in 0..40usize {
+            for x in 0..30usize {
+                ir[y * (w as usize) + x] = 240;
+            }
+        }
+        let mk = |score, bbox| Detection {
+            score,
+            bbox,
+            landmarks: [(40., 30.), (60., 30.), (50., 40.), (42., 50.), (58., 50.)],
+        };
+        let valid = mk(0.95, [30.0, 20.0, 70.0, 60.0]);
+
+        // Allowed: raw Single (None) and raw Aggregate(Selected).
+        assert!(ir_upper_flank_glare_for_guidance(
+            true,
+            false,
+            false,
+            None,
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+        assert!(ir_upper_flank_glare_for_guidance(
+            true,
+            false,
+            false,
+            Some(ContributorSelection::Selected { index: 0 }),
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+
+        // Suppressed: extended/uncertain disabled, ambient_subtract_applied, saturation_frame,
+        // ReducedOverAll, or Subtracted provenance.
+        assert!(!ir_upper_flank_glare_for_guidance(
+            false,
+            false,
+            false,
+            None,
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+        assert!(!ir_upper_flank_glare_for_guidance(
+            true,
+            true,
+            false,
+            None,
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+        assert!(!ir_upper_flank_glare_for_guidance(
+            true,
+            false,
+            true,
+            None,
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+        assert!(!ir_upper_flank_glare_for_guidance(
+            true,
+            false,
+            false,
+            Some(ContributorSelection::ReducedOverAll),
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+        assert!(!ir_upper_flank_glare_for_guidance(
+            true,
+            false,
+            false,
+            Some(ContributorSelection::Subtracted {
+                lit_index: 1,
+                ambient_index: 0,
+            }),
+            &ir,
+            w,
+            h,
+            Some(&valid),
+            80.0
+        ));
+
+        // Sub-pixel / off-frame / low-score bboxes with 0.0 fallback luma MUST NOT
+        // fabricate glare even on a uniform indoor frame (luma 80 > 51.0).
+        let uniform_indoor = vec![80u8; (w * h) as usize];
+        for rejected in [
+            mk(0.95, [50.2, 20.0, 50.8, 60.0]), // sub-pixel width truncates to empty
+            mk(0.95, [30.0, 20.2, 70.0, 20.8]), // sub-pixel height truncates to empty
+            mk(0.95, [110.0, 20.0, 140.0, 60.0]), // off-frame
+            mk(0.2, [30.0, 20.0, 70.0, 60.0]),  // below MIN_FACE_SCORE
+        ] {
+            assert!(!ir_upper_flank_glare_for_guidance(
+                true,
+                false,
+                false,
+                None,
+                &uniform_indoor,
+                w,
+                h,
+                Some(&rejected),
+                0.0
+            ));
+        }
     }
 
     #[test]

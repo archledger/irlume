@@ -31,6 +31,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Add a `1000 ms` initial settle window and increase display hold hysteresis
+  from `300 ms` to `600 ms` on detailed live verification coaching so fast
+  unlocks stay visually calm while high-priority blocking cues
+  (`SingleFaceOnly`, `TooBright`, `TooDark`) still appear after `100 ms`,
+  higher-priority cues preempt immediately, and `Live`/`Spoof` clearances
+  remain instantaneous.
+
 - Add passive UVC 1.50 VideoStreaming capability, clock, colorimetry, and
   alternate-setting bandwidth parsing (`uvc_descriptor`) with automatic
   uncompressed `NV12` RGB preference on unqualified USB 2.0 composite RGB+IR

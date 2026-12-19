@@ -95,15 +95,33 @@ fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
     let sink = DetailedSink::default();
     let start = Instant::now();
     let clock = Cell::new(start);
-    let end = start + Duration::from_secs(2);
+    let end = start + Duration::from_secs(3);
     let mut calls = 0;
     let outcome = state.engine.collect_concurrent_with_retry_observer(
         end,
         |engine, hint| {
             calls += 1;
-            clock.set(clock.get() + Duration::from_millis(110));
             match calls {
-                1 | 2 => {
+                1 => {
+                    clock.set(start + Duration::from_millis(200));
+                    *hint = Some(RetryHint::Detailed(CoachingReason::MoveCloser));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                2 => {
+                    // Still inside the 1000 ms settle window despite >100 ms streak:
+                    // MoveCloser remains suppressed.
+                    clock.set(start + Duration::from_millis(500));
+                    assert!(
+                        sink.0.lock().unwrap().is_empty(),
+                        "low-priority guidance must stay hidden inside 1000 ms settle window"
+                    );
                     *hint = Some(RetryHint::Detailed(CoachingReason::MoveCloser));
                     let mut sample = visible_pair_sample(engine, calls, 0.2, false);
                     sample.assessment.verdict = Verdict::Uncertain;
@@ -115,8 +133,13 @@ fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
                         .map_err(Into::into)
                 }
                 3 => {
-                    // Higher priority SingleFaceOnly preempts immediately inside 300ms freeze.
-                    *hint = Some(RetryHint::Detailed(CoachingReason::SingleFaceOnly));
+                    // Past the 1000 ms settle window, MoveCloser releases with its existing streak.
+                    assert!(
+                        sink.0.lock().unwrap().is_empty(),
+                        "MoveCloser must still be hidden after the 500 ms retry"
+                    );
+                    clock.set(start + Duration::from_millis(1050));
+                    *hint = Some(RetryHint::Detailed(CoachingReason::MoveCloser));
                     let mut sample = visible_pair_sample(engine, calls, 0.2, false);
                     sample.assessment.verdict = Verdict::Uncertain;
                     sample.assessment.rgb_pad = PadEvidence::NotApplicable;
@@ -127,7 +150,21 @@ fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
                         .map_err(Into::into)
                 }
                 4 => {
+                    // Higher priority SingleFaceOnly preempts immediately inside 600ms freeze.
+                    clock.set(start + Duration::from_millis(1160));
+                    *hint = Some(RetryHint::Detailed(CoachingReason::SingleFaceOnly));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                5 => {
                     // Spoof terminates immediately and clears active guidance on drop.
+                    clock.set(start + Duration::from_millis(1270));
                     *hint = None;
                     let mut sample = visible_pair_sample(engine, calls, 0.2, false);
                     sample.assessment.verdict = Verdict::Spoof;
@@ -145,7 +182,7 @@ fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
         || clock.get(),
     );
     assert!(outcome.is_ok());
-    assert_eq!(calls, 4);
+    assert_eq!(calls, 5);
     assert_eq!(
         *sink.0.lock().unwrap(),
         [

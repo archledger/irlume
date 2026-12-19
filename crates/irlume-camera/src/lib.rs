@@ -8607,10 +8607,48 @@ pub struct RgbCamera {
     /// Immutable negotiation evidence published by the delivered-rate slice.
     requested_interval: frame_interval::FrameInterval,
     accepted_interval: frame_interval::FrameInterval,
-    /// USB video-streaming interface number from fd descriptor inspection, if known.
-    interface_number: Option<u8>,
+    /// USB video-control and streaming endpoint topology from fd descriptor inspection, if known.
+    usb_endpoint: Option<UsbStreamEndpointInfo>,
     /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
     profile_parallel: Option<bool>,
+}
+
+/// Read-only USB streaming endpoint topology derived once at open from the
+/// fd-bound [`uvc_descriptor::FdCameraContext`] (zero extra syscalls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsbStreamEndpointInfo {
+    usb_devpath: String,
+    vc_interface: u8,
+    /// Number of VideoStreaming interfaces listed in `VC_HEADER.baInterfaceNr[]`
+    /// for `vc_interface` in the active configuration (`0` if unavailable or malformed).
+    vc_streaming_interface_count: usize,
+}
+
+fn usb_stream_endpoint_info(ctx: &uvc_descriptor::FdCameraContext) -> UsbStreamEndpointInfo {
+    let vc_streaming_interface_count = uvc_descriptor::active_descriptor_view(
+        &ctx.identity.descriptors,
+        ctx.identity.active_configuration,
+    )
+    .and_then(|view| uvc_descriptor::video_control_function(&view, ctx.identity.interface_number))
+    .map_or(0, |function| {
+        let mut seen = [false; 256];
+        let mut unique = 0usize;
+        for &iface in &function.streaming_interfaces {
+            let slot = &mut seen[usize::from(iface)];
+            if *slot {
+                // Duplicate VC_HEADER.baInterfaceNr[] entry: fail closed.
+                return 0;
+            }
+            *slot = true;
+            unique += 1;
+        }
+        unique
+    });
+    UsbStreamEndpointInfo {
+        usb_devpath: ctx.identity.usb_devpath.clone(),
+        vc_interface: ctx.identity.interface_number,
+        vc_streaming_interface_count,
+    }
 }
 
 fn profile_parallel_for_context(
@@ -8728,7 +8766,7 @@ impl RgbCamera {
             negotiated: fmt,
             requested_interval: interval.requested,
             accepted_interval: interval.accepted,
-            interface_number: fd_context.as_ref().map(|ctx| ctx.identity.interface_number),
+            usb_endpoint: fd_context.as_ref().map(usb_stream_endpoint_info),
             profile_parallel,
         })
     }
@@ -10833,8 +10871,10 @@ pub struct IrCamera {
     width: u32,
     height: u32,
     card: String,
-    /// USB video-streaming interface number from fd descriptor inspection, if known.
-    interface_number: Option<u8>,
+    /// USB video-control and streaming endpoint topology from fd descriptor inspection, if known.
+    usb_endpoint: Option<UsbStreamEndpointInfo>,
+    /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
+    profile_parallel: Option<bool>,
 }
 
 fn nexigo_ir_recheck_contract(
@@ -10919,9 +10959,10 @@ impl IrCamera {
             None
         };
         let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
-        let interface_number = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd())
-            .ok()
-            .map(|ctx| ctx.identity.interface_number);
+        let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+        let runtime_profiles = profiles::runtime_profiles();
+        let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
+        let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -10938,7 +10979,8 @@ impl IrCamera {
             width: fmt.width,
             height: fmt.height,
             card,
-            interface_number,
+            usb_endpoint,
+            profile_parallel,
         })
     }
 
@@ -12253,7 +12295,8 @@ impl IrSession<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PairStartupOrder {
     /// Prime RGB (`STREAMON` + first frame) before IR starts streaming.
-    /// Default for all unprofiled, single-interface, and split pairs.
+    /// Default for split pairs, profiled opt-outs, and pairs without proven
+    /// distinct streaming endpoints.
     #[default]
     RgbBeforeIr,
     /// Start RGB and IR concurrently during paired rate establishment,
@@ -12263,8 +12306,33 @@ pub enum PairStartupOrder {
     ParallelWithRgbFallback,
 }
 
-fn distinct_interfaces(rgb_iface: Option<u8>, ir_iface: Option<u8>) -> bool {
-    matches!((rgb_iface, ir_iface), (Some(rgb), Some(ir)) if rgb != ir)
+fn has_distinct_streaming_endpoints(
+    rgb: Option<&UsbStreamEndpointInfo>,
+    ir: Option<&UsbStreamEndpointInfo>,
+) -> bool {
+    let (Some(rgb), Some(ir)) = (rgb, ir) else {
+        return false;
+    };
+    if rgb.usb_devpath.is_empty() || ir.usb_devpath.is_empty() {
+        return false;
+    }
+    if rgb.vc_streaming_interface_count == 0 || ir.vc_streaming_interface_count == 0 {
+        return false;
+    }
+    // Case 1: distinct physical USB devices (for example dual USB modules or
+    // an external USB webcam paired with an internal IR sensor).
+    if rgb.usb_devpath != ir.usb_devpath {
+        return true;
+    }
+    // Case 2: same USB device, distinct VideoControl interfaces (for example
+    // composite Hello cameras with VC 0 for RGB and VC 2 for IR).
+    if rgb.vc_interface != ir.vc_interface {
+        return true;
+    }
+    // Case 3: same USB device and shared VideoControl interface owning at least
+    // two distinct VideoStreaming interfaces (for example Logitech BRIO VC 0 -> VS [1, 2]).
+    rgb.vc_streaming_interface_count == ir.vc_streaming_interface_count
+        && rgb.vc_streaming_interface_count >= 2
 }
 
 /// Resolve the startup activation ordering for a paired RGB+IR session.
@@ -12272,13 +12340,18 @@ fn distinct_interfaces(rgb_iface: Option<u8>, ir_iface: Option<u8>) -> bool {
 /// Split pairs (ADR-0032), `IRLUME_PARALLEL_STREAM_START=0`, and pairs
 /// already blocklisted after a prior parallel startup failure in this process
 /// always use [`PairStartupOrder::RgbBeforeIr`]. Explicit
-/// `IRLUME_PARALLEL_STREAM_START=1` or a profile opt-in on distinct USB
-/// streaming interfaces selects [`PairStartupOrder::ParallelWithRgbFallback`].
+/// `IRLUME_PARALLEL_STREAM_START=1` enables
+/// [`PairStartupOrder::ParallelWithRgbFallback`]. Otherwise, an explicit
+/// schema-v2 profile opt-out (`parallel_stream_start = false`) on either the
+/// RGB or IR device selects [`PairStartupOrder::RgbBeforeIr`], and non-split
+/// UVC pairs with proven distinct streaming endpoints default to
+/// [`PairStartupOrder::ParallelWithRgbFallback`].
 fn resolve_pair_startup_order(
-    rgb_iface: Option<u8>,
-    ir_iface: Option<u8>,
+    rgb_endpoint: Option<&UsbStreamEndpointInfo>,
+    ir_endpoint: Option<&UsbStreamEndpointInfo>,
     is_split: bool,
-    profile_parallel: Option<bool>,
+    rgb_profile_parallel: Option<bool>,
+    ir_profile_parallel: Option<bool>,
     env_override: Option<&str>,
     fallback_blocklisted: bool,
 ) -> PairStartupOrder {
@@ -12295,7 +12368,10 @@ fn resolve_pair_startup_order(
     if env_trimmed == Some("1") {
         return PairStartupOrder::ParallelWithRgbFallback;
     }
-    if profile_parallel == Some(true) && distinct_interfaces(rgb_iface, ir_iface) {
+    if rgb_profile_parallel == Some(false) || ir_profile_parallel == Some(false) {
+        return PairStartupOrder::RgbBeforeIr;
+    }
+    if has_distinct_streaming_endpoints(rgb_endpoint, ir_endpoint) {
         return PairStartupOrder::ParallelWithRgbFallback;
     }
     PairStartupOrder::RgbBeforeIr
@@ -12608,10 +12684,11 @@ pub fn establish_pair_rate(
     let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
     let blocklisted = is_parallel_startup_blocklisted(&rgb.cam.device, &ir.cam.device);
     let order = resolve_pair_startup_order(
-        rgb.cam.interface_number,
-        ir.cam.interface_number,
+        rgb.cam.usb_endpoint.as_ref(),
+        ir.cam.usb_endpoint.as_ref(),
         is_split,
         rgb.cam.profile_parallel,
+        ir.cam.profile_parallel,
         env_override.as_deref(),
         blocklisted,
     );
@@ -32540,31 +32617,52 @@ mod tests {
 
     #[test]
     fn profile_parallel_preference_wires_into_pair_startup_order_resolution() {
-        let profiles = vec![profiles::CameraProfile {
-            schema_version: profiles::PROFILE_SCHEMA_VERSION_V2,
-            identity: profiles::ProfileIdentity {
-                vid: "1234".into(),
-                pid: "5678".into(),
-                model: "Dual-VC Test".into(),
+        let profiles = vec![
+            profiles::CameraProfile {
+                schema_version: profiles::PROFILE_SCHEMA_VERSION_V2,
+                identity: profiles::ProfileIdentity {
+                    vid: "1234".into(),
+                    pid: "5678".into(),
+                    model: "Dual-VC Test".into(),
+                },
+                evidence: profiles::ProfileEvidence {
+                    measured_at_unix: 1,
+                    method: "test".into(),
+                    artifact_sha256: "a".repeat(64),
+                },
+                capture: Some(profiles::ProfileCapturePreferences {
+                    preferred_rgb_format: None,
+                    preferred_rgb_bus_speed: None,
+                    parallel_stream_start: Some(true),
+                }),
             },
-            evidence: profiles::ProfileEvidence {
-                measured_at_unix: 1,
-                method: "test".into(),
-                artifact_sha256: "a".repeat(64),
+            profiles::CameraProfile {
+                schema_version: profiles::PROFILE_SCHEMA_VERSION_V2,
+                identity: profiles::ProfileIdentity {
+                    vid: "5986".into(),
+                    pid: "1141".into(),
+                    model: "IR Opt-Out Test".into(),
+                },
+                evidence: profiles::ProfileEvidence {
+                    measured_at_unix: 1,
+                    method: "test".into(),
+                    artifact_sha256: "b".repeat(64),
+                },
+                capture: Some(profiles::ProfileCapturePreferences {
+                    preferred_rgb_format: None,
+                    preferred_rgb_bus_speed: None,
+                    parallel_stream_start: Some(false),
+                }),
             },
-            capture: Some(profiles::ProfileCapturePreferences {
-                preferred_rgb_format: None,
-                preferred_rgb_bus_speed: None,
-                parallel_stream_start: Some(true),
-            }),
-        }];
+        ];
         let fd_ctx = uvc_descriptor::FdCameraContext {
             identity: uvc_descriptor::CameraIdentity {
                 vid: 0x1234,
                 pid: 0x5678,
                 active_configuration: 1,
                 interface_number: 0,
-                descriptors: Vec::new(),
+                descriptors: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors")
+                    .to_vec(),
                 serial: None,
                 usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
             },
@@ -32574,28 +32672,88 @@ mod tests {
                 driver: "uvcvideo".into(),
             },
         };
+        let ir_opt_out_ctx = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x5986,
+                pid: 0x1141,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: include_bytes!("../tests/fixtures/bison-5986-1141.descriptors")
+                    .to_vec(),
+                serial: None,
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-9".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let rgb_ep = usb_stream_endpoint_info(&fd_ctx);
+        let ir_ep = UsbStreamEndpointInfo {
+            usb_devpath: rgb_ep.usb_devpath.clone(),
+            vc_interface: 2,
+            vc_streaming_interface_count: 1,
+        };
+        let ir_other_usb = usb_stream_endpoint_info(&ir_opt_out_ctx);
+        let shared_single_vs = UsbStreamEndpointInfo {
+            usb_devpath: rgb_ep.usb_devpath.clone(),
+            vc_interface: 0,
+            vc_streaming_interface_count: 1,
+        };
         let pref = profile_parallel_for_context(Some(&fd_ctx), &profiles);
+        let ir_opt_out = profile_parallel_for_context(Some(&ir_opt_out_ctx), &profiles);
         assert_eq!(pref, Some(true));
-        // Distinct non-split interfaces with profile opt-in choose ParallelWithRgbFallback.
+        assert_eq!(ir_opt_out, Some(false));
+        // Distinct non-split interfaces choose ParallelWithRgbFallback by default and with profile opt-in.
         assert_eq!(
-            resolve_pair_startup_order(Some(0), Some(2), false, pref, None, false),
+            resolve_pair_startup_order(Some(&rgb_ep), Some(&ir_ep), false, pref, None, None, false),
             PairStartupOrder::ParallelWithRgbFallback
         );
-        // Split pairs, env=0, blocklisted pairs, and same-interface stay RgbBeforeIr.
+        // IR-side profile opt-out vetoes parallel startup even on distinct physical USB devices.
         assert_eq!(
-            resolve_pair_startup_order(Some(0), Some(2), true, pref, None, false),
+            resolve_pair_startup_order(
+                Some(&rgb_ep),
+                Some(&ir_other_usb),
+                false,
+                pref,
+                ir_opt_out,
+                None,
+                false,
+            ),
+            PairStartupOrder::RgbBeforeIr
+        );
+        // Split pairs, env=0, blocklisted pairs, and single-VS shared VC stay RgbBeforeIr.
+        assert_eq!(
+            resolve_pair_startup_order(Some(&rgb_ep), Some(&ir_ep), true, pref, None, None, false),
             PairStartupOrder::RgbBeforeIr
         );
         assert_eq!(
-            resolve_pair_startup_order(Some(0), Some(2), false, pref, Some("0"), false),
+            resolve_pair_startup_order(
+                Some(&rgb_ep),
+                Some(&ir_ep),
+                false,
+                pref,
+                None,
+                Some("0"),
+                false,
+            ),
             PairStartupOrder::RgbBeforeIr
         );
         assert_eq!(
-            resolve_pair_startup_order(Some(0), Some(2), false, pref, None, true),
+            resolve_pair_startup_order(Some(&rgb_ep), Some(&ir_ep), false, pref, None, None, true),
             PairStartupOrder::RgbBeforeIr
         );
         assert_eq!(
-            resolve_pair_startup_order(Some(0), Some(0), false, pref, None, false),
+            resolve_pair_startup_order(
+                Some(&shared_single_vs),
+                Some(&shared_single_vs),
+                false,
+                pref,
+                None,
+                None,
+                false,
+            ),
             PairStartupOrder::RgbBeforeIr
         );
         assert_eq!(profile_parallel_for_context(None, &profiles), None);

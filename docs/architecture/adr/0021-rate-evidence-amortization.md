@@ -330,3 +330,42 @@ forcing Sample 1 to pay a full fresh RGB and IR burst after Pass 2 (about
    `MAX_RETAINED_FRAME_AGE` (500 ms), live privacy boundary checks, and
    `IRLUME_RETAINED_PROBE_BURST=0` all continue to apply, and `RateEvidence`
    continues to report the priming and Pass 1 `parked_startup_buffers` count.
+
+## Amendment 2026-12-19: default parallel pair startup for distinct streaming endpoints
+
+Amends clause 3 of the 2026-12-16 amendment: non-split UVC pairs whose fd-bound
+descriptors prove distinct streaming endpoints now default to
+`PairStartupOrder::ParallelWithRgbFallback`, removing the blocking RGB-before-IR
+prime (~213-400 ms on measured Logitech BRIO and ASUS Zenbook UX5406SA pairs)
+without relying on manual env opt-in or per-model profile files:
+
+1. **Three distinct-streaming-endpoint topologies:** Default parallel startup
+   activates only when both `RgbCamera` and `IrCamera` carry fd-bound USB
+   descriptor context and satisfy one of:
+   - distinct physical USB devices (`rgb.usb_devpath != ir.usb_devpath`, for
+     example ThinkPad T480 dual USB modules or an external webcam plus internal
+     IR camera),
+   - distinct VideoControl interfaces on the same USB device (`rgb.vc_interface
+     != ir.vc_interface`, for example ASUS `3277:0059` and NexiGo `3443:c803`),
+     or
+   - the same VideoControl interface on the same USB device whose active
+     configuration `VC_HEADER.baInterfaceNr[]` lists at least two distinct
+     VideoStreaming interfaces (`vc_streaming_interface_count >= 2`, for example
+     Logitech BRIO `046d:085e` VC 0 owning VS 1 and VS 2).
+   Missing USB context, non-UVC/virtual devices, missing or malformed
+   VideoControl descriptors (`vc_streaming_interface_count == 0` on either
+   side), and shared single-VS functions remain `RgbBeforeIr` by default.
+2. **Symmetric profile opt-out and preserved safety boundaries:** An explicit
+   schema-v2 profile setting `parallel_stream_start = false` on either the RGB
+   or IR device selects `RgbBeforeIr` (unless overridden by
+   `IRLUME_PARALLEL_STREAM_START=1`). Split pairs (`ADR-0032`),
+   `IRLUME_PARALLEL_STREAM_START=0`, and process-blocklisted pairs are clamped
+   unconditionally to `RgbBeforeIr`. On an unprofiled camera that hits a
+   recoverable startup error before both streams observe a sound frame, the
+   existing once-per-process `recover_both()` (cleanly restoring and re-enabling
+   the IR emitter) + `PARALLEL_STARTUP_BLOCKLIST` + one-shot `RgbBeforeIr`
+   fallback handles recovery in place and keeps all later requests in that
+   daemon process on `RgbBeforeIr`. Privacy refusals, cancellations, deadlines,
+   shutdown faults, and lease errors never trigger fallback, and
+   `enforce_pair_retention_skew_guard` continues clearing retained IR frames
+   whenever RGB still owes AE warm-up discards.

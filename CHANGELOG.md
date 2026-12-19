@@ -31,6 +31,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Default paired RGB+IR stream activation (`PairStartupOrder::ParallelWithRgbFallback`)
+  on non-split UVC pairs with proven distinct streaming endpoints (dual-USB
+  pairs, dual-VideoControl composite cameras, and single-VideoControl
+  multi-VideoStreaming cameras such as Logitech BRIO), with symmetric RGB/IR
+  `parallel_stream_start = false` profile opt-out, automatic one-shot serial
+  fallback and process blocklisting on recoverable startup failure, and
+  `IRLUME_PARALLEL_STREAM_START=0` rollback (ADR-0021).
+
 - Upgrade live framing guidance edge-cut margins (`irlume-auth::guidance`) from
   a fixed `2.0 px` margin to resolution-independent `IOD / 5.0` for usable IR
   faces and `bbox / 15.0` for RGB and fallback detections while preserving the

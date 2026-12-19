@@ -188,69 +188,472 @@ impl PairRateTarget for TestPairRateTarget {
     }
 }
 
+fn endpoint(
+    usb_devpath: &str,
+    vc_interface: u8,
+    vc_streaming_interface_count: usize,
+) -> UsbStreamEndpointInfo {
+    UsbStreamEndpointInfo {
+        usb_devpath: usb_devpath.to_owned(),
+        vc_interface,
+        vc_streaming_interface_count,
+    }
+}
+
 #[test]
 fn resolve_pair_startup_order_truth_table() {
-    // 1. Split pairs NEVER overlap, regardless of env or profile.
+    let dual_vc_rgb = endpoint("/devices/pci/usb1/1-2", 0, 1);
+    let dual_vc_ir = endpoint("/devices/pci/usb1/1-2", 2, 1);
+    let brio_rgb = endpoint("/devices/pci/usb2/2-2", 0, 2);
+    let brio_ir = endpoint("/devices/pci/usb2/2-2", 0, 2);
+    let t480_rgb = endpoint("/devices/pci/usb1/1-8", 0, 1);
+    let t480_ir = endpoint("/devices/pci/usb1/1-9", 0, 1);
+    let shared_single_vs = endpoint("/devices/pci/usb1/1-5", 0, 1);
+    let shared_malformed = endpoint("/devices/pci/usb1/1-6", 0, 0);
+
+    // 1. Split pairs NEVER overlap, regardless of env, endpoints, or profile.
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), true, Some(true), Some("1"), false),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            true,
+            Some(true),
+            Some(true),
+            Some("1"),
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
 
     // 2. IRLUME_PARALLEL_STREAM_START=0 is a hard rollback valve.
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, Some(true), Some("0"), false),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            Some(true),
+            Some(true),
+            Some("0"),
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, Some(true), Some(" 0 "), false),
+        resolve_pair_startup_order(
+            Some(&brio_rgb),
+            Some(&brio_ir),
+            false,
+            None,
+            None,
+            Some(" 0 "),
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
 
     // 3. Blocklisted pair always stays RgbBeforeIr, even with env=1 or profile=true.
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, Some(true), Some("1"), true),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            Some(true),
+            Some(true),
+            Some("1"),
+            true,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
 
     // 4. Explicit env=1 enables ParallelWithRgbFallback on non-split, non-blocklisted pairs.
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(0), false, None, Some("1"), false),
+        resolve_pair_startup_order(
+            Some(&shared_single_vs),
+            Some(&shared_single_vs),
+            false,
+            None,
+            None,
+            Some("1"),
+            false,
+        ),
         PairStartupOrder::ParallelWithRgbFallback
     );
     assert_eq!(
-        resolve_pair_startup_order(None, None, false, Some(false), Some(" 1 "), false),
+        resolve_pair_startup_order(
+            None,
+            None,
+            false,
+            Some(false),
+            Some(false),
+            Some(" 1 "),
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            Some(false),
+            Some(false),
+            Some("1"),
+            false,
+        ),
         PairStartupOrder::ParallelWithRgbFallback
     );
 
-    // 5. Profile opt-in requires distinct USB interfaces.
+    // 5. Explicit profile opt-out on EITHER RGB or IR vetoes default parallel startup.
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, Some(true), None, false),
-        PairStartupOrder::ParallelWithRgbFallback
-    );
-    assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(0), false, Some(true), None, false),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            Some(false),
+            None,
+            None,
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
     assert_eq!(
-        resolve_pair_startup_order(Some(0), None, false, Some(true), None, false),
+        resolve_pair_startup_order(
+            Some(&t480_rgb),
+            Some(&t480_ir),
+            false,
+            None,
+            Some(false),
+            None,
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
     assert_eq!(
-        resolve_pair_startup_order(None, Some(2), false, Some(true), None, false),
+        resolve_pair_startup_order(
+            Some(&t480_rgb),
+            Some(&t480_ir),
+            false,
+            Some(true),
+            Some(false),
+            None,
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
 
-    // 6. Default (unprofiled / false / unrecognized env) stays RgbBeforeIr.
+    // 6. Default (unprofiled, profile=true, or unrecognized env) chooses ParallelWithRgbFallback
+    //    across all three real distinct-streaming-endpoint topologies:
+    //    (a) dual-VC composite (ASUS / NexiGo)
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, None, None, false),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&dual_vc_ir),
+            false,
+            Some(true),
+            None,
+            Some("auto"),
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    //    (b) single-VC multi-VS composite (Logitech BRIO: VC 0 -> VS [1, 2])
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_rgb),
+            Some(&brio_ir),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    //    (c) distinct physical USB devices (ThinkPad T480 dual USB modules)
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&t480_rgb),
+            Some(&t480_ir),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+
+    // 7. Missing descriptor context, single-VS shared VC, or malformed shared VC stay RgbBeforeIr.
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&shared_single_vs),
+            Some(&shared_single_vs),
+            false,
+            Some(true),
+            Some(true),
+            None,
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, Some(false), None, false),
+        resolve_pair_startup_order(
+            Some(&shared_malformed),
+            Some(&shared_malformed),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
         PairStartupOrder::RgbBeforeIr
     );
     assert_eq!(
-        resolve_pair_startup_order(Some(0), Some(2), false, None, Some("auto"), false),
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            None,
+            false,
+            Some(true),
+            None,
+            None,
+            false
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            None,
+            Some(&dual_vc_ir),
+            false,
+            Some(true),
+            None,
+            None,
+            false
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+
+    // Defensive fail-closed guards: empty usb_devpath and mismatched shared-VC counts.
+    let empty_devpath = endpoint("", 0, 1);
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&empty_devpath),
+            Some(&dual_vc_ir),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&dual_vc_rgb),
+            Some(&empty_devpath),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    let brio_count_three = endpoint("/devices/pci/usb2/2-2", 0, 3);
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_rgb),
+            Some(&brio_count_three),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+
+    // Unverified/malformed VideoControl topology (vc_streaming_interface_count == 0)
+    // on either side must fail closed even for distinct USB devices or distinct VC interfaces.
+    let malformed_other_dev = endpoint("/devices/pci/usb1/1-9", 0, 0);
+    let malformed_other_vc = endpoint("/devices/pci/usb1/1-2", 2, 0);
+    for (rgb_ep, ir_ep) in [
+        (&malformed_other_dev, &t480_rgb),
+        (&t480_rgb, &malformed_other_dev),
+        (&dual_vc_rgb, &malformed_other_vc),
+        (&malformed_other_vc, &dual_vc_rgb),
+    ] {
+        assert!(!has_distinct_streaming_endpoints(Some(rgb_ep), Some(ir_ep)));
+        assert_eq!(
+            resolve_pair_startup_order(Some(rgb_ep), Some(ir_ep), false, None, None, None, false),
+            PairStartupOrder::RgbBeforeIr
+        );
+    }
+}
+
+#[test]
+fn usb_stream_endpoint_info_classifies_real_hardware_topologies() {
+    let make_ctx = |vid: u16, pid: u16, iface: u8, devpath: &str, descriptors: &[u8]| {
+        uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid,
+                pid,
+                active_configuration: 1,
+                interface_number: iface,
+                descriptors: descriptors.to_vec(),
+                serial: None,
+                usb_devpath: devpath.to_owned(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        }
+    };
+
+    // Logitech BRIO: single VC (if=0) owning two VS interfaces [1, 2].
+    let brio_desc = include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors");
+    let brio_rgb =
+        usb_stream_endpoint_info(&make_ctx(0x046d, 0x085e, 0, "/dev/usb2/2-2", brio_desc));
+    let brio_ir =
+        usb_stream_endpoint_info(&make_ctx(0x046d, 0x085e, 0, "/dev/usb2/2-2", brio_desc));
+    assert_eq!(brio_rgb.vc_streaming_interface_count, 2);
+    assert!(has_distinct_streaming_endpoints(
+        Some(&brio_rgb),
+        Some(&brio_ir)
+    ));
+
+    // ASUS UX5406SA & NexiGo (both revisions): dual VC (0 and 2) on one USB device.
+    for (vid, pid, desc) in [
+        (
+            0x3277u16,
+            0x0059u16,
+            include_bytes!("../tests/fixtures/asus-3277-0059.descriptors").as_slice(),
+        ),
+        (
+            0x3443u16,
+            0xc803u16,
+            include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").as_slice(),
+        ),
+        (
+            0x3443u16,
+            0x930du16,
+            include_bytes!("../tests/fixtures/nexigo-3443-930d.descriptors").as_slice(),
+        ),
+    ] {
+        let rgb = usb_stream_endpoint_info(&make_ctx(vid, pid, 0, "/dev/usb1/1-2", desc));
+        let ir = usb_stream_endpoint_info(&make_ctx(vid, pid, 2, "/dev/usb1/1-2", desc));
+        assert_eq!(rgb.vc_streaming_interface_count, 1);
+        assert_eq!(ir.vc_streaming_interface_count, 1);
+        assert!(has_distinct_streaming_endpoints(Some(&rgb), Some(&ir)));
+    }
+
+    // ThinkPad T480: two distinct physical USB devices, both on VC interface 0.
+    let t480_rgb = usb_stream_endpoint_info(&make_ctx(
+        0x5986,
+        0x2113,
+        0,
+        "/dev/usb1/1-8",
+        include_bytes!("../tests/fixtures/bison-5986-2113.descriptors"),
+    ));
+    let t480_ir = usb_stream_endpoint_info(&make_ctx(
+        0x5986,
+        0x1141,
+        0,
+        "/dev/usb1/1-9",
+        include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+    ));
+    assert_eq!(t480_rgb.vc_streaming_interface_count, 1);
+    assert_eq!(t480_ir.vc_streaming_interface_count, 1);
+    assert!(has_distinct_streaming_endpoints(
+        Some(&t480_rgb),
+        Some(&t480_ir)
+    ));
+
+    // Truncated/malformed shared-VC descriptor fails closed (count == 0 -> RgbBeforeIr).
+    let truncated = usb_stream_endpoint_info(&make_ctx(
+        0x046d,
+        0x085e,
+        0,
+        "/dev/usb2/2-2",
+        &brio_desc[..24],
+    ));
+    assert_eq!(truncated.vc_streaming_interface_count, 0);
+    assert!(!has_distinct_streaming_endpoints(
+        Some(&truncated),
+        Some(&truncated)
+    ));
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&truncated),
+            Some(&truncated),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+
+    // Valid active descriptor view whose queried VC interface has no valid VC function
+    // fails closed (count == 0 -> RgbBeforeIr).
+    let missing_vc =
+        usb_stream_endpoint_info(&make_ctx(0x046d, 0x085e, 9, "/dev/usb2/2-2", brio_desc));
+    assert_eq!(missing_vc.vc_streaming_interface_count, 0);
+    assert!(!has_distinct_streaming_endpoints(
+        Some(&missing_vc),
+        Some(&missing_vc)
+    ));
+
+    // Malformed VC_HEADER listing duplicate baInterfaceNr = [1, 1] fails closed
+    // (count == 0 -> RgbBeforeIr) instead of treating two identical entries as two VS endpoints.
+    let mut dup_vs_desc = brio_desc.to_vec();
+    let mut offset = 0usize;
+    let mut patched = false;
+    while offset + 2 <= dup_vs_desc.len() {
+        let len = usize::from(dup_vs_desc[offset]);
+        assert!(len >= 2 && offset + len <= dup_vs_desc.len());
+        // CS_INTERFACE (0x24) VC_HEADER (0x01) with bInCollection == 2 and baInterfaceNr == [1, 2].
+        if len >= 14
+            && dup_vs_desc[offset + 1] == 0x24
+            && dup_vs_desc[offset + 2] == 0x01
+            && dup_vs_desc[offset + 11] == 2
+            && dup_vs_desc[offset + 12] == 1
+            && dup_vs_desc[offset + 13] == 2
+        {
+            dup_vs_desc[offset + 13] = 1;
+            patched = true;
+            break;
+        }
+        offset += len;
+    }
+    assert!(
+        patched,
+        "expected Logitech BRIO VC_HEADER baInterfaceNr [1, 2]"
+    );
+    let dup_vs =
+        usb_stream_endpoint_info(&make_ctx(0x046d, 0x085e, 0, "/dev/usb2/2-2", &dup_vs_desc));
+    assert_eq!(dup_vs.vc_streaming_interface_count, 0);
+    assert!(!has_distinct_streaming_endpoints(
+        Some(&dup_vs),
+        Some(&dup_vs)
+    ));
+    assert_eq!(
+        resolve_pair_startup_order(Some(&dup_vs), Some(&dup_vs), false, None, None, None, false),
         PairStartupOrder::RgbBeforeIr
     );
 }
@@ -315,10 +718,11 @@ fn parallel_startup_recoverable_errors_trigger_oneshot_fallback_and_blocklist() 
         );
         assert_eq!(
             resolve_pair_startup_order(
-                Some(0),
-                Some(2),
+                Some(&endpoint("/devices/pci/usb1/1-2", 0, 1)),
+                Some(&endpoint("/devices/pci/usb1/1-2", 2, 1)),
                 false,
                 Some(true),
+                None,
                 Some("1"),
                 is_parallel_startup_blocklisted(&rgb_node, &ir_node),
             ),

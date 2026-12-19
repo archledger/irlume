@@ -7,6 +7,7 @@
 
 struct ScriptedStartupFixture {
     initial_error: Option<std::io::Error>,
+    repeat_timeout_delay: Option<Duration>,
     fail_after_sound: Option<(usize, std::io::Error)>,
     barrier_before_initial_error: Option<std::sync::Arc<std::sync::Barrier>>,
     barrier_after_first: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -20,6 +21,7 @@ impl ScriptedStartupFixture {
     fn healthy(_frames: usize) -> Self {
         Self {
             initial_error: None,
+            repeat_timeout_delay: None,
             fail_after_sound: None,
             barrier_before_initial_error: None,
             barrier_after_first: None,
@@ -27,6 +29,13 @@ impl ScriptedStartupFixture {
             next_sequence: 1,
             next_timestamp_us: 1_000_000,
             payload: [0x80],
+        }
+    }
+
+    fn silent_timeout(delay: Duration) -> Self {
+        Self {
+            repeat_timeout_delay: Some(delay),
+            ..Self::healthy(0)
         }
     }
 
@@ -69,6 +78,15 @@ impl ValidatedStream for ScriptedStartupFixture {
                 barrier.wait();
             }
             return Err(ValidatedDequeueError::Io(error));
+        }
+        if let Some(delay) = self.repeat_timeout_delay {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            return Err(ValidatedDequeueError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "synthetic silent pair stream",
+            )));
         }
         if let Some((limit, _)) = &self.fail_after_sound {
             if self.sound_delivered >= *limit {
@@ -1132,6 +1150,162 @@ fn explicit_parallel_order_still_honors_split_and_env_zero_guards() {
             !is_parallel_startup_blocklisted(rgb_node, ir_node),
             "split pair must never enter the parallel blocklist"
         );
+    }
+
+    clear_parallel_startup_blocklist();
+}
+
+#[test]
+fn parallel_startup_never_falls_back_or_blocklists_on_first_frame_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _parallel = crate::testenv::EnvGuard::unset("IRLUME_PARALLEL_STREAM_START");
+    clear_parallel_startup_blocklist();
+
+    // 1. Direct and wrapped FirstFrameTimedOut markers classify as non-recoverable.
+    let direct = capture_control::first_frame_timed_out_io();
+    let wrapped =
+        mmap_capture::start_operation_error_for_test(capture_control::first_frame_timed_out_io());
+    assert!(is_non_recoverable_pair_boundary_error(&direct));
+    assert!(!is_recoverable_parallel_startup_error(&direct));
+    assert!(is_non_recoverable_pair_boundary_error(&wrapped));
+    assert!(!is_recoverable_parallel_startup_error(&wrapped));
+
+    for (tag, err_io) in [("direct", direct), ("wrapped", wrapped)] {
+        let rgb_node = format!("/dev/video-par-ff-rgb-{tag}");
+        let ir_node = format!("/dev/video-par-ff-ir-{tag}");
+        let mut target = TestPairRateTarget::new(
+            &rgb_node,
+            &ir_node,
+            ScriptedStartupFixture::healthy(120),
+            ScriptedStartupFixture::fail_immediately(err_io),
+        );
+        let err =
+            establish_pair_rate_target(&mut target, PairStartupOrder::ParallelWithRgbFallback)
+                .expect_err("first-frame timeout must fail");
+        assert!(
+            matches!(err, Error::StartupTimedOut(_)),
+            "{tag}: expected StartupTimedOut, got {err:?}"
+        );
+        assert_eq!(
+            target.recover_calls, 0,
+            "{tag}: first-frame timeout must not trigger recover_both()"
+        );
+        assert!(
+            !is_parallel_startup_blocklisted(&rgb_node, &ir_node),
+            "{tag}: first-frame timeout must not poison blocklist_parallel_startup"
+        );
+    }
+
+    // 2. Live auth-scoped first-frame watchdog on a silent IR stream expires cleanly
+    // without recover_both() or blocklisting, emitting watchdog heartbeats.
+    let rgb_live = "/dev/video-par-ff-live-rgb";
+    let ir_live = "/dev/video-par-ff-live-ir";
+    let heartbeats = std::sync::Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = CaptureControl::with_progress(std::sync::Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_millis(50)));
+    let mut live_target = TestPairRateTarget::new(
+        rgb_live,
+        ir_live,
+        ScriptedStartupFixture::healthy(200),
+        ScriptedStartupFixture::silent_timeout(Duration::from_millis(25)),
+    );
+    live_target.rgb.control = control.clone();
+    live_target.ir.control = control;
+    let err =
+        establish_pair_rate_target(&mut live_target, PairStartupOrder::ParallelWithRgbFallback)
+            .expect_err("silent IR stream under first-frame watchdog must fail");
+    assert!(
+        matches!(err, Error::StartupTimedOut(_)),
+        "expected StartupTimedOut, got {err:?}"
+    );
+    assert_eq!(live_target.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(rgb_live, ir_live));
+    assert!(
+        heartbeats.load(Ordering::SeqCst) >= 1,
+        "silent paired startup must emit at least one watchdog progress heartbeat"
+    );
+
+    // 3. Companion precedence: FirstFrameTimedOut beats recoverable ENOSPC,
+    // and DeadlineExpired beats FirstFrameTimedOut.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut vs_enospc = TestPairRateTarget::new(
+        "/dev/video-par-ff-enospc-rgb",
+        "/dev/video-par-ff-enospc-ir",
+        ScriptedStartupFixture::fail_immediately(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            .with_initial_error_barrier(barrier.clone()),
+        ScriptedStartupFixture::fail_immediately(capture_control::first_frame_timed_out_io())
+            .with_initial_error_barrier(barrier),
+    );
+    let err = establish_pair_rate_target(&mut vs_enospc, PairStartupOrder::ParallelWithRgbFallback)
+        .expect_err("companion first-frame timeout must win over ENOSPC");
+    assert!(matches!(err, Error::StartupTimedOut(_)), "got {err:?}");
+    assert_eq!(vs_enospc.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(
+        "/dev/video-par-ff-enospc-rgb",
+        "/dev/video-par-ff-enospc-ir"
+    ));
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut vs_expired = TestPairRateTarget::new(
+        "/dev/video-par-ff-exp-rgb",
+        "/dev/video-par-ff-exp-ir",
+        ScriptedStartupFixture::fail_immediately(capture_control::first_frame_timed_out_io())
+            .with_initial_error_barrier(barrier.clone()),
+        ScriptedStartupFixture::fail_immediately(capture_control::expired_io())
+            .with_initial_error_barrier(barrier),
+    );
+    let err =
+        establish_pair_rate_target(&mut vs_expired, PairStartupOrder::ParallelWithRgbFallback)
+            .expect_err("companion DeadlineExpired must beat FirstFrameTimedOut");
+    assert!(matches!(err, Error::DeadlineExpired), "got {err:?}");
+    assert_eq!(vs_expired.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(
+        "/dev/video-par-ff-exp-rgb",
+        "/dev/video-par-ff-exp-ir"
+    ));
+
+    // Any other non-recoverable pair boundary error (such as shutdown fault or
+    // stale lease) must also beat FirstFrameTimedOut.
+    for (tag, make_companion_err, expected_fragment) in [
+        (
+            "shutdown",
+            capture_shutdown::fault_for_test as fn() -> std::io::Error,
+            "stream stop was not confirmed",
+        ),
+        (
+            "lease",
+            || std::io::Error::other(lease::CameraLeaseError::Stale),
+            "camera lifecycle reference is stale",
+        ),
+    ] {
+        let rgb_node = format!("/dev/video-par-ff-nr-rgb-{tag}");
+        let ir_node = format!("/dev/video-par-ff-nr-ir-{tag}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut vs_nonrec = TestPairRateTarget::new(
+            &rgb_node,
+            &ir_node,
+            ScriptedStartupFixture::fail_immediately(capture_control::first_frame_timed_out_io())
+                .with_initial_error_barrier(barrier.clone()),
+            ScriptedStartupFixture::fail_immediately(make_companion_err())
+                .with_initial_error_barrier(barrier),
+        );
+        let err =
+            establish_pair_rate_target(&mut vs_nonrec, PairStartupOrder::ParallelWithRgbFallback)
+                .expect_err("companion non-recoverable boundary must beat FirstFrameTimedOut");
+        assert!(
+            matches!(&err, Error::CameraUnavailable(msg) if msg.contains(expected_fragment)),
+            "{tag}: expected companion {expected_fragment}, got {err:?}"
+        );
+        assert_eq!(vs_nonrec.recover_calls, 0);
+        assert!(!is_parallel_startup_blocklisted(&rgb_node, &ir_node));
     }
 
     clear_parallel_startup_blocklist();

@@ -117,6 +117,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add an explicit auth-scoped first-frame startup watchdog (`FIRST_FRAME_TIMEOUT`
+  = `5 s`, configurable via `IRLUME_FIRST_FRAME_TIMEOUT_MS`, `0` disables) on
+  `CaptureControl` and `TrackedStream` with dynamic per-call `MmapCapture` poll
+  timeout clipping (`min(base_timeout, remaining_first_frame, remaining_auth_deadline)`)
+  while awaiting the first usable (sound) frame, staying armed across corrupt
+  startup buffers and re-arming across `install_recovered()`. Preserves
+  `WARMUP_TRIES = 8` and `"hardware: ..."` `Display` prose for enrollment,
+  `doctor`, and `#336`/`#338` multi-window warm-up while reclassifying terminal
+  zero-frame `TimedOut` exhaustion as `Error::StartupTimedOut` (also surfaced on
+  structured `CameraDiagnosticsWithOptions` replies), keeps `DeadlineExpired`,
+  cancellation, and shutdown-fault precedence, reports watchdog progress without
+  redundant duplicate heartbeats, fails fast in `concurrent_setup_error` without
+  spurious runtime degradation or sequential reopen, and classifies
+  `FirstFrameTimedOut` as a non-recoverable parallel startup boundary without
+  triggering `recover_both()` or poisoning `blocklist_parallel_startup`.
+
 - Add additive operational error taxonomy variants (`Error::StartupTimedOut`,
   `OperationErrorCode::StartupTimedOut`, and `OutcomeCause` variants
   `CameraInUse`, `LidClosed`, and `StartupTimedOut`) plus anti-oracle

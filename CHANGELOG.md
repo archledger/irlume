@@ -31,6 +31,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Upgrade IR-to-RGB enrollment calibration (`fit_ir_to_rgb_registration_consensus`)
+  to evaluate per-scan bounded 4-DOF similarity hypotheses across all paired
+  enrollment scans by projected bounding-box IoU (`inter / union`, tie-breaking
+  on lower median landmark error), seeding inlier refitting so registration
+  survives heavy outlier contamination while preserving ADR-0024 camera-binding
+  scopes and clean fallback above 64 scans.
+
 - Add an IR upper flanking-band background glare check to detailed live
   verification coaching (`CoachingReason::TooBright`) on raw unsubtracted
   single or `Selected` burst IR frames when strictly more than 10% of stride-2

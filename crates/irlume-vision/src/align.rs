@@ -685,7 +685,11 @@ pub fn fit_ir_to_rgb_registration(
 /// 4-DOF similarity over all inliers.
 ///
 /// Above [`MAX_CONSENSUS_SCANS`] scans, falls back cleanly to
-/// [`fit_ir_to_rgb_registration`] without silent truncation. Returns `None` on
+/// [`fit_ir_to_rgb_registration`] without silent truncation. When single-scan
+/// seeds cannot gather [`MIN_REGISTRATION_POINTS`] inliers (for example two
+/// scans shifted symmetrically around a valid aggregate transform), preserves
+/// a valid [`fit_ir_to_rgb_registration`] result only if it also achieves
+/// strictly positive cross-pair projected bounding-box IoU. Returns `None` on
 /// invalid/non-positive boxes, fewer than [`MIN_REGISTRATION_POINTS`] valid
 /// correspondences, or zero cross-pair overlap.
 #[must_use]
@@ -772,22 +776,42 @@ pub fn fit_ir_to_rgb_registration_consensus(
         }
     }
 
-    let (best_seed, _, _) = best?;
-    let mut inlier_ir = Vec::with_capacity(total_pts);
-    let mut inlier_rgb = Vec::with_capacity(total_pts);
-    for (&(ix, iy), &(rx, ry)) in ir_pts.iter().zip(&rgb_pts) {
-        let (px, py) = best_seed.apply(ix, iy);
-        let err = (px - rx).hypot(py - ry);
-        if err.is_finite() && err <= MAX_REGISTRATION_INLIER_ERR {
-            inlier_ir.push((ix, iy));
-            inlier_rgb.push((rx, ry));
+    if let Some((best_seed, _, _)) = best {
+        let mut inlier_ir = Vec::with_capacity(total_pts);
+        let mut inlier_rgb = Vec::with_capacity(total_pts);
+        for (&(ix, iy), &(rx, ry)) in ir_pts.iter().zip(&rgb_pts) {
+            let (px, py) = best_seed.apply(ix, iy);
+            let err = (px - rx).hypot(py - ry);
+            if err.is_finite() && err <= MAX_REGISTRATION_INLIER_ERR {
+                inlier_ir.push((ix, iy));
+                inlier_rgb.push((rx, ry));
+            }
+        }
+        if inlier_ir.len() >= MIN_REGISTRATION_POINTS {
+            if let Some(refined) = estimate_similarity(&inlier_ir, &inlier_rgb) {
+                if let Some(fit) = finalize_registration_fit(refined, &ir_pts, &rgb_pts) {
+                    return Some(fit);
+                }
+            }
         }
     }
-    if inlier_ir.len() < MIN_REGISTRATION_POINTS {
+
+    // Single-scan seeds can miss a valid aggregate fit when paired scans sit
+    // symmetrically around the true transform (for example -0.045 and +0.045
+    // normalized units: each single-scan seed sees a 0.09 > 0.08 residual on
+    // the other scan, while the aggregate fit has 0.045 RMS <= 0.06). Fall back
+    // to the global fitter only when the resulting transform also has strictly
+    // positive cross-pair projected bounding-box IoU.
+    let fallback = fit_ir_to_rgb_registration(&ir_pts, &rgb_pts)?;
+    let fallback_affine = Affine2 { m: fallback.matrix };
+    let mut overlap_sum = 0.0f64;
+    for pair in pairs {
+        overlap_sum += projected_bbox_iou(&fallback_affine, pair.ir_bbox, pair.rgb_bbox)?;
+    }
+    if !overlap_sum.is_finite() || overlap_sum <= 0.0 {
         return None;
     }
-    let refined = estimate_similarity(&inlier_ir, &inlier_rgb)?;
-    finalize_registration_fit(refined, &ir_pts, &rgb_pts)
+    Some(fallback)
 }
 
 fn warp_grey_affine_with_support(
@@ -1824,6 +1848,51 @@ mod tests {
             "expected cluster B tx=-0.10, got {}",
             tie_fit.matrix[2]
         );
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_consensus_preserves_valid_symmetric_global_fit() {
+        // Two scans shifted symmetrically by -0.045 and +0.045 around identity:
+        // each single-scan seed sees a 0.09 residual (> 0.08 inlier threshold)
+        // on the other scan and gathers only 5 inliers (< 10), yet the aggregate
+        // similarity is identity with RMS 0.045 (<= 0.06) and strong box IoU.
+        let make_shifted = |cx: f32, cy: f32, dx: f32| -> ScanRegistrationPair {
+            let ir_lm = [
+                (cx - 0.05, cy - 0.04),
+                (cx + 0.05, cy - 0.04),
+                (cx, cy),
+                (cx - 0.04, cy + 0.05),
+                (cx + 0.04, cy + 0.05),
+            ];
+            let rgb_lm = ir_lm.map(|(x, y)| (x + dx, y));
+            ScanRegistrationPair {
+                ir_landmarks: ir_lm,
+                rgb_landmarks: rgb_lm,
+                ir_bbox: [cx - 0.09, cy - 0.09, cx + 0.09, cy + 0.09],
+                rgb_bbox: [cx - 0.09 + dx, cy - 0.09, cx + 0.09 + dx, cy + 0.09],
+            }
+        };
+        let pairs = [
+            make_shifted(0.50, 0.50, -0.045),
+            make_shifted(0.50, 0.50, 0.045),
+        ];
+        let fit = fit_ir_to_rgb_registration_consensus(&pairs)
+            .expect("valid symmetric aggregate fit must not be dropped by single-scan seeds");
+        assert_eq!(fit.point_pairs, 10);
+        assert!((fit.matrix[0] - 1.0).abs() < 1e-3);
+        assert!(fit.matrix[2].abs() < 1e-3);
+        assert!(
+            (fit.rms_error - 0.045).abs() < 1e-3,
+            "expected ~0.045 RMS, got {}",
+            fit.rms_error
+        );
+
+        // Even with valid symmetric landmarks, completely disjoint boxes with zero
+        // projected IoU under the aggregate transform must still fail closed.
+        let mut disjoint_pairs = pairs;
+        disjoint_pairs[0].rgb_bbox = [0.85, 0.85, 0.95, 0.95];
+        disjoint_pairs[1].rgb_bbox = [0.05, 0.05, 0.15, 0.15];
+        assert!(fit_ir_to_rgb_registration_consensus(&disjoint_pairs).is_none());
     }
 
     #[test]

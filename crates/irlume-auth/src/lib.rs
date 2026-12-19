@@ -8207,8 +8207,17 @@ impl Engine {
         } else {
             None
         };
+        let flat_cross = if irlume_common::dbglog::on() && !stale_pair {
+            let reading = flat_cross_of(ir_stats.raw_frame_snapshot.as_ref(), ir_top.as_ref());
+            if let Some(ref r) = reading {
+                irlume_camera::flat_cross::record_shadow_telemetry(r);
+            }
+            reading
+        } else {
+            None
+        };
         irlume_common::dlog!(
-            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} sharp={} contrast={} ir_clipped={} strobe_diff={} (face_frac #174, sharp/contrast, and strobe_diff recorded only; clipped #237, refused past the limit)",
+            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} sharp={} contrast={} ir_clipped={} flat_cross={} strobe_diff={} (face_frac #174, sharp/contrast, flat_cross shadow, and strobe_diff recorded only; clipped #237, refused past the limit)",
             signals.ir_face_brightness, signals.ir_center_edge_ratio,
             // Same "n/a" rule as ir_clipped: a peak that railed measured
             // nothing, and printing a number would claim otherwise (#222).
@@ -8229,6 +8238,16 @@ impl Engine {
             signals
                 .ir_saturated_frac
                 .map(|f| format!("{:.1}%", f * 100.0))
+                .unwrap_or_else(|| "n/a".into()),
+            flat_cross
+                .map(|fc| format!(
+                    "tight:{:.1}%/dark:{:.1}%/ext:{:.1}%/wash={}/bl={}",
+                    fc.tight_bright_frac * 100.0,
+                    fc.tight_dark_frac * 100.0,
+                    fc.extended_bright_frac * 100.0,
+                    fc.tight_washout_flagged,
+                    fc.extended_backlight_flagged
+                ))
                 .unwrap_or_else(|| "n/a".into()),
             strobe_diff
                 .map(|d| format!(
@@ -13982,6 +14001,21 @@ pub fn saturated_frac_of(
     Some(saturated_frac_in_bbox(grey, w, h, bbox?, white?))
 }
 
+/// Shadow-only evaluation of the rail-independent, eye-masked radius-2
+/// flat-cross saturation detector over the raw pre-decode IR gate frame.
+/// Never alters `ir_ceiling_known`, `ir_saturated_frac`, or any PAD/exposure
+/// decision (`#358` / ADR-0031).
+#[must_use]
+pub fn flat_cross_of(
+    raw_snapshot: Option<&irlume_camera::RawIrFrameSnapshot>,
+    ir_face: Option<&irlume_vision::Detection>,
+) -> Option<irlume_camera::FlatCrossSaturation> {
+    let snapshot = raw_snapshot?;
+    let face = ir_face?;
+    let landmarks = face.landmarks.map(|(x, y)| [x, y]);
+    irlume_camera::flat_cross::evaluate_flat_cross_saturation(snapshot, &face.bbox, &landmarks)
+}
+
 /// Face width as a fraction of frame width: the framing guide's `face_frac`,
 /// computed from a detection box so the liveness path can record the same
 /// quantity the guide judges seating distance by (#174).
@@ -16714,6 +16748,56 @@ mod tests {
             saturated_frac_of(&grey, 4, 4, Some(&bbox), Some(255)),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn flat_cross_of_reports_shadow_washout_without_altering_358_ceiling_gate() {
+        let (w, h) = (120u32, 120u32);
+        let det = Detection {
+            bbox: [20.0, 15.0, 100.0, 105.0],
+            score: 0.95,
+            landmarks: [
+                (44.0, 46.0),
+                (76.0, 46.0),
+                (60.0, 64.0),
+                (48.0, 82.0),
+                (72.0, 82.0),
+            ],
+        };
+        let mut payload = vec![0u8; (w as usize) * (h as usize) * 2];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let sample: u16 = if (20..36).contains(&y) && (32..88).contains(&x) {
+                    1023
+                } else {
+                    300 + ((x * 5 + y * 11) % 50) as u16
+                };
+                let bytes = sample.to_le_bytes();
+                let off = (y * (w as usize) + x) * 2;
+                payload[off] = bytes[0];
+                payload[off + 1] = bytes[1];
+            }
+        }
+        let snap = irlume_camera::RawIrFrameSnapshot {
+            payload,
+            pixel: irlume_camera::RawIrPixelFormat::Grey16,
+            width: w,
+            height: h,
+            stride_bytes: (w as usize) * 2,
+        };
+        // Even with white_level = None (#358), saturated_frac_of stays None while
+        // shadow flat_cross_of detects the 10-bit rail plateau on the raw Y16 snapshot.
+        let dummy_grey = vec![120u8; (w * h) as usize];
+        assert_eq!(
+            saturated_frac_of(&dummy_grey, w, h, Some(&det.bbox), None),
+            None
+        );
+        let reading = flat_cross_of(Some(&snap), Some(&det))
+            .expect("flat_cross_of should evaluate raw Grey16 snapshot");
+        assert!(reading.tight_bright_frac > 0.05);
+        assert!(reading.tight_washout_flagged);
+        assert!(flat_cross_of(None, Some(&det)).is_none());
+        assert!(flat_cross_of(Some(&snap), None).is_none());
     }
 
     /// Ambient subtraction hides the ceiling it subtracts from, so the exposure
@@ -22293,6 +22377,7 @@ mod engine_tests {
                     ambient_partner_frame: partner,
                     capture_stats: None,
                     illumination_metadata_inverted: false,
+                    raw_frame_snapshot: None,
                 }
             };
 
@@ -23175,6 +23260,7 @@ mod engine_tests {
             ambient_partner_frame: Some(amb_padded),
             capture_stats: None,
             illumination_metadata_inverted: false,
+            raw_frame_snapshot: None,
         };
         let applied = maybe_apply_motion_compensated_ambient_subtract(
             true,

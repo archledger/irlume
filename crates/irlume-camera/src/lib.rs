@@ -51,6 +51,8 @@ pub use connected::{
 /// Versioned, backend-neutral camera data contracts.
 pub mod contracts;
 pub mod emitter_journal;
+pub mod flat_cross;
+pub use flat_cross::{FlatCrossSaturation, RawIrFrameSnapshot, RawIrPixelFormat};
 pub mod frame_interval;
 pub mod frame_provenance;
 mod inventory;
@@ -611,6 +613,10 @@ pub struct IrCaptureStats {
     /// measured burst brightness (`median(dark) - median(lit) >= 20.0`), so
     /// downstream frame selection, ambient stats, and provenance ignored them.
     pub illumination_metadata_inverted: bool,
+    /// Raw pre-decode unsubtracted pixels of the single winning `best_i` IR
+    /// gate frame (`#238`), retained for rail-independent flat-cross shadow
+    /// telemetry (`None` for compressed `MJPG` or synthetic fixtures).
+    pub raw_frame_snapshot: Option<RawIrFrameSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -12125,6 +12131,32 @@ impl IrSession<'_> {
         // Every frame is decoded to 8-bit GREY at dequeue, so the means, the
         // subtraction, and everything downstream see one uniform layout.
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(IR_BURST);
+        let retain_raw_snapshot = irlume_common::dbglog::on();
+        let raw_pixel = RawIrPixelFormat::from(dec.pix);
+        let raw_min_row = flat_cross::min_row_bytes(raw_pixel, w).unwrap_or(0);
+        let raw_stride = if self.cam.negotiated.stride == 0 {
+            raw_min_row
+        } else {
+            self.cam.negotiated.stride as usize
+        };
+        let raw_min_bytes = flat_cross::min_plane_bytes(raw_pixel, w, h, raw_stride);
+        // Live V4L2 frames enforce tight row packing via `PayloadLayout::new`;
+        // checking `raw_stride > raw_min_row` defends against future padded-stride
+        // paths without copying non-MJPG buffers unless `dbglog` is active and
+        // plane bounds are valid.
+        let needs_raw_burst = retain_raw_snapshot
+            && raw_min_bytes.is_some()
+            && match raw_pixel {
+                RawIrPixelFormat::MjpgLuma => false,
+                RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => true,
+                RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => raw_stride > raw_min_row,
+            };
+        let raw_plane_cap = raw_stride.saturating_mul(h as usize);
+        let mut raw_burst: Vec<Vec<u8>> = if needs_raw_burst {
+            Vec::with_capacity(IR_BURST)
+        } else {
+            Vec::new()
+        };
         let mut means: Vec<f64> = Vec::with_capacity(IR_BURST);
         let mut taken: Vec<std::time::Instant> = Vec::with_capacity(IR_BURST);
         let mut dequeue_evidence = Vec::with_capacity(IR_BURST);
@@ -12204,7 +12236,11 @@ impl IrSession<'_> {
                     camera_text(device)
                 );
             }
+            let raw_copy = needs_raw_burst.then(|| buf[..raw_plane_cap.min(buf.len())].to_vec());
             let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
+            if let Some(raw_bytes) = raw_copy {
+                raw_burst.push(raw_bytes);
+            }
             if retained_frame.is_some() {
                 stream
                     .check_dequeue_boundary()
@@ -12419,6 +12455,17 @@ impl IrSession<'_> {
         let capture_stats = meta
             .as_deref()
             .and_then(|log| stamps.get(best_i).and_then(|&t| log.capture_stats_at(t)));
+        let raw_frame_snapshot = flat_cross::select_raw_burst_snapshot(
+            retain_raw_snapshot,
+            raw_pixel,
+            w,
+            h,
+            raw_stride,
+            needs_raw_burst,
+            raw_burst,
+            &frames,
+            best_i,
+        );
         let mut best = Some(frames[best_i].clone());
 
         // Windows-Hello-style ambient subtraction. EXPERIMENTAL, opt-in. On a
@@ -12642,6 +12689,7 @@ impl IrSession<'_> {
                 persistent_saturated_frac: paired_saturation.persistent_saturated_frac,
                 capture_stats,
                 illumination_metadata_inverted: metadata_inverted,
+                raw_frame_snapshot,
             },
         ))
     }
@@ -18078,6 +18126,7 @@ mod tests {
             ambient_partner_frame: None,
             capture_stats: None,
             illumination_metadata_inverted: false,
+            raw_frame_snapshot: None,
         };
         let state = illumination_state(Present, Some(&stats));
         assert_eq!(state.node, irlume_common::CameraIlluminationNode::Present);
@@ -23738,6 +23787,7 @@ mod tests {
             ambient_partner_frame: None,
             capture_stats: None,
             illumination_metadata_inverted: false,
+            raw_frame_snapshot: None,
         }
     }
 

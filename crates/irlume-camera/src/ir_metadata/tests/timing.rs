@@ -757,6 +757,91 @@ fn clock_telemetry_faq_2_12_slave_ratio_and_anchor_resets() {
     assert_eq!(zero_clk.snapshot().accum_sof_ms, 2000);
     assert_eq!(zero_clk.snapshot().clock_slave_ratio, None);
     assert!(!zero_clk.snapshot().clock_slope_out_of_range);
+
+    // Multi-cycle SOF alias guard: five accurate 15 MHz samples spaced 2548 ms
+    // apart wrap 11-bit SOF by +500 ms each step, yet host_ns elapsed > 750 ms
+    // must discard every wrapped delta instead of falsely flagging ratio ~5.096.
+    let mut stalled = UvcClockTelemetry::new(clk);
+    let mut s_stc = 1_000_000u32;
+    let mut s_sof = 100u16;
+    let mut s_ns = 1_000_000_000u64;
+    stalled.observe(sample(
+        0,
+        Some(s_stc),
+        s_ns,
+        s_sof,
+        Some(s_stc),
+        Some(s_sof),
+        false,
+    ));
+    for i in 1..=5u32 {
+        s_stc = s_stc.wrapping_add(2548 * 15_000);
+        s_sof = (s_sof + 2548) & 0x07FF; // wraps to +500 ms mod 2048
+        s_ns += 2_548_000_000;
+        stalled.observe(sample(
+            (i & 1) as u8,
+            Some(s_stc),
+            s_ns,
+            s_sof,
+            Some(s_stc),
+            Some(s_sof),
+            false,
+        ));
+    }
+    let stall_snap = stalled.snapshot();
+    assert_eq!(stall_snap.accum_sof_ms, 0);
+    assert_eq!(stall_snap.clock_slave_ratio, None);
+    assert!(!stall_snap.clock_slope_out_of_range);
+
+    // Exact 2048 ms wrap (d_sof == 0, host_dt == 2048 ms) resets anchor rather
+    // than retaining stale pre-stall ticks, and backward host_ns is ignored;
+    // a legitimate 500 ms step with 10 ms host jitter (510 ms) still accumulates.
+    let mut exact_wrap = UvcClockTelemetry::new(clk);
+    exact_wrap.observe(sample(
+        0,
+        Some(1_000_000),
+        10_000_000_000,
+        200,
+        Some(1_000_000),
+        Some(200),
+        false,
+    ));
+    // Exact 2048 ms stall -> d_sof == 0, must reset anchor to new STC/host_ns.
+    exact_wrap.observe(sample(
+        1,
+        Some(1_000_000 + 2048 * 15_000),
+        12_048_000_000,
+        200,
+        Some(1_000_000 + 2048 * 15_000),
+        Some(200),
+        false,
+    ));
+    // Backward host_ns -> discarded without accumulating.
+    exact_wrap.observe(sample(
+        0,
+        Some(1_000_000 + 2148 * 15_000),
+        11_000_000_000,
+        300,
+        Some(1_000_000 + 2148 * 15_000),
+        Some(300),
+        false,
+    ));
+    assert_eq!(exact_wrap.snapshot().accum_sof_ms, 0);
+    // Legitimate 500 ms SOF step with 510 ms host elapsed accumulates cleanly.
+    exact_wrap.observe(sample(
+        1,
+        Some(1_000_000 + 2648 * 15_000),
+        11_510_000_000,
+        800,
+        Some(1_000_000 + 2648 * 15_000),
+        Some(800),
+        false,
+    ));
+    assert_eq!(exact_wrap.snapshot().accum_sof_ms, 500);
+    assert_eq!(
+        exact_wrap.snapshot().accum_stc_ticks,
+        i128::from(500 * 15_000)
+    );
 }
 
 #[test]

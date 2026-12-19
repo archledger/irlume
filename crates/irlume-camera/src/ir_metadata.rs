@@ -452,6 +452,11 @@ const TRANSPORT_DELAY_MIN_MS: i64 = -50;
 const TRANSPORT_DELAY_MAX_MS: i64 = 500;
 /// Maximum consecutive-frame `SCR.SOF` step accumulated into FAQ 2.12 ratio.
 const SCR_ANCHOR_MAX_GAP_MS: i64 = 500;
+/// Maximum host monotonic elapsed time (`uvc_meta_buf.ns`) between consecutive
+/// `SCR` anchors before discarding wrapped 11-bit `SOF` (2048 ms cycle) deltas.
+/// Strictly below half a `SOF` cycle (`1024 ms`) while absorbing USB IRQ jitter
+/// around a legitimate `500 ms` frame gap.
+const SCR_ANCHOR_MAX_HOST_GAP_NS: u64 = 750_000_000;
 /// Minimum accumulated `SCR.SOF` window (ms) before evaluating FAQ 2.12 ratio.
 const SLAVE_RATIO_MIN_SOF_MS: i128 = 2000;
 
@@ -508,7 +513,7 @@ pub struct UvcClockTelemetry {
     stc_wrap: Option<u64>,
     last_pts: Option<u32>,
     last_stc: Option<u32>,
-    last_scr_anchor: Option<(u32, u16)>,
+    last_scr_anchor: Option<(u32, u16, u64)>,
     device_delay_ns: Option<i64>,
     transport_delay_ms: Option<i32>,
     accum_stc_ticks: i128,
@@ -646,38 +651,46 @@ impl UvcClockTelemetry {
         match (sample.scr_stc, sample.scr_sof) {
             (Some(stc), Some(sof)) => {
                 let sof_11 = sof & UVC_SOF_MASK;
-                if let Some((prev_stc, prev_sof)) = self.last_scr_anchor {
-                    let stc_modulus = self
-                        .stc_wrap
-                        .filter(|&m| u64::from(stc) < m && u64::from(prev_stc) < m)
-                        .unwrap_or(1u64 << 32);
-                    if let (Some(d_stc), Some(d_sof)) = (
-                        wrap_delta(stc, prev_stc, stc_modulus),
-                        wrap_delta(u32::from(sof_11), u32::from(prev_sof), 2048),
-                    ) {
-                        if d_sof == 0 && d_stc >= 0 {
-                            // Two consecutive frames inside the same 1 ms USB SOF tick:
-                            // retain the existing anchor so ticks from this interval are
-                            // accounted when SOF advances instead of being dropped.
-                            return;
-                        }
-                        if d_stc >= 0 && (1..=SCR_ANCHOR_MAX_GAP_MS).contains(&d_sof) {
-                            // Guard against single-frame STC jump glitches (> 10x nominal
-                            // clock rate) poisoning the session-wide accumulator, while
-                            // preserving genuine 0.0x..=10.0x clock drift detection.
-                            let plausible_step = self.clock_frequency_hz == 0
-                                || i128::from(d_stc) * 1000
-                                    <= i128::from(d_sof) * i128::from(self.clock_frequency_hz) * 10;
-                            if plausible_step {
-                                self.accum_stc_ticks =
-                                    self.accum_stc_ticks.saturating_add(i128::from(d_stc));
-                                self.accum_sof_ms =
-                                    self.accum_sof_ms.saturating_add(i128::from(d_sof));
+                if let Some((prev_stc, prev_sof, prev_host_ns)) = self.last_scr_anchor {
+                    let host_gap_ok = sample
+                        .host_ns
+                        .checked_sub(prev_host_ns)
+                        .is_some_and(|dt_ns| dt_ns <= SCR_ANCHOR_MAX_HOST_GAP_NS);
+                    if host_gap_ok {
+                        let stc_modulus = self
+                            .stc_wrap
+                            .filter(|&m| u64::from(stc) < m && u64::from(prev_stc) < m)
+                            .unwrap_or(1u64 << 32);
+                        if let (Some(d_stc), Some(d_sof)) = (
+                            wrap_delta(stc, prev_stc, stc_modulus),
+                            wrap_delta(u32::from(sof_11), u32::from(prev_sof), 2048),
+                        ) {
+                            if d_sof == 0 && d_stc >= 0 {
+                                // Two consecutive frames inside the same 1 ms USB SOF tick:
+                                // retain the existing anchor so ticks from this interval are
+                                // accounted when SOF advances instead of being dropped.
+                                return;
+                            }
+                            if d_stc >= 0 && (1..=SCR_ANCHOR_MAX_GAP_MS).contains(&d_sof) {
+                                // Guard against single-frame STC jump glitches (> 10x nominal
+                                // clock rate) poisoning the session-wide accumulator, while
+                                // preserving genuine 0.0x..=10.0x clock drift detection.
+                                let plausible_step = self.clock_frequency_hz == 0
+                                    || i128::from(d_stc) * 1000
+                                        <= i128::from(d_sof)
+                                            * i128::from(self.clock_frequency_hz)
+                                            * 10;
+                                if plausible_step {
+                                    self.accum_stc_ticks =
+                                        self.accum_stc_ticks.saturating_add(i128::from(d_stc));
+                                    self.accum_sof_ms =
+                                        self.accum_sof_ms.saturating_add(i128::from(d_sof));
+                                }
                             }
                         }
                     }
                 }
-                self.last_scr_anchor = Some((stc, sof_11));
+                self.last_scr_anchor = Some((stc, sof_11, sample.host_ns));
             }
             _ => {
                 self.last_scr_anchor = None;

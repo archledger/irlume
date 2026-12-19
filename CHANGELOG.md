@@ -103,6 +103,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
+  `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,
+  independent UVC FAQ 2.23 `dwClockFrequency` dual-wraparound latching, UVC FAQ 2.12
+  slave-clock ratio monitoring (`>= 2000 ms` window), reserved `SCR[47:43]`
+  invalidation isolated from `FrameIllumination`/`CaptureStats`, and a best-effort
+  `UVCH` metadata fallback (`UvchTelemetryLog`) when `UVCM` is not offered
+  during discovery on active IR sessions, without double-opening owned metadata
+  nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
+  `CLOCK_MONOTONIC` timestamps.
+
 - Add washout-only native-IR UVC 1.50 Face-AE Region-of-Interest (ROI)
   recovery on Linux `>= 6.15` (`irlume-camera::ir_roi`, `irlume-auth::ir_washout_roi`,
   `ADR-0048`) to rescue genuine users suffering overexposed/clipped IR faces

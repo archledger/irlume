@@ -13,8 +13,8 @@
 //! byte string, and burst selection must stay inside the burst and never let
 //! a camera-flagged-dark frame beat a flagged-lit one while a lit one exists.
 use irlume_camera::ir_metadata::{
-    brightest_lit, parse_frame_metadata, parse_illumination, FrameCaptureStats, Illumination,
-    ParsedFrameMetadata,
+    brightest_lit, parse_frame_metadata, parse_illumination, parse_uvc_timing_sample, wrap_delta,
+    FrameCaptureStats, Illumination, ParsedFrameMetadata, UvcClockTelemetry, UvcTimingSample,
 };
 use irlume_camera::uvc_descriptor::{
     active_descriptor_view, all_vc_streaming_capabilities, extension_units_for_interface,
@@ -57,6 +57,25 @@ fuzz_target!(|data: &[u8]| {
         parse_illumination(data),
         parsed.and_then(|meta| meta.illumination)
     );
+    let timing = parse_uvc_timing_sample(data);
+    assert_eq!(timing, parse_uvc_timing_sample(data));
+    if !data.is_empty() && timing.is_none() {
+        assert_eq!(
+            parsed, None,
+            "malformed UVC framing rejected by parse_uvc_timing_sample must also fail parse_frame_metadata"
+        );
+    }
+    if let Some(sample) = timing {
+        assert!(sample.fid <= 1);
+        assert!(sample.host_sof <= 0x07FF);
+        assert_eq!(sample.scr_stc.is_some(), sample.scr_sof.is_some());
+        if let Some(scr_sof) = sample.scr_sof {
+            assert!(scr_sof <= 0x07FF);
+        }
+        if sample.scr_reserved_nonzero {
+            assert!(sample.scr_stc.is_none() && sample.scr_sof.is_none());
+        }
+    }
 
     if data.is_empty() {
         return;
@@ -106,9 +125,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(all_caps, all_vc_streaming_capabilities(view));
         if let Some(caps) = &all_caps {
             for cap in caps {
-                let func = video_control_function(view, cap.vc_interface).expect(
-                    "all_vc_streaming_capabilities must agree with video_control_function",
-                );
+                let func = video_control_function(view, cap.vc_interface)
+                    .expect("all_vc_streaming_capabilities must agree with video_control_function");
                 let stream_ifaces: Vec<u8> = cap.streams.iter().map(|s| s.vs_interface).collect();
                 assert_eq!(stream_ifaces, func.streaming_interfaces);
                 for stream in &cap.streams {
@@ -234,6 +252,37 @@ fuzz_target!(|data: &[u8]| {
         expected
     );
 
+    // Non-zero reserved SCR[47:43] bits must invalidate ONLY SCR timing fields
+    // and never fail parse_frame_metadata's illumination decoding.
+    let quirky_pts = u32::from_le_bytes([
+        data[0],
+        *data.get(1).unwrap_or(&0),
+        *data.get(2).unwrap_or(&0),
+        *data.get(3).unwrap_or(&0),
+    ]);
+    let quirky_scr_hi = ((u16::from(data[0]) << 11) | 0x0800) | (u16::from(data[0]) & 0x07FF);
+    let quirky_flags = 0x8c | (data[0] & 1);
+    let mut quirky_frame = Vec::new();
+    for part in valid.chunks(chunk.min(243)) {
+        quirky_frame.extend_from_slice(&[0; 10]);
+        quirky_frame.push((12 + part.len()) as u8);
+        quirky_frame.push(quirky_flags);
+        quirky_frame.extend_from_slice(&quirky_pts.to_le_bytes());
+        quirky_frame.extend_from_slice(&quirky_pts.wrapping_add(150_000).to_le_bytes());
+        quirky_frame.extend_from_slice(&quirky_scr_hi.to_le_bytes());
+        quirky_frame.extend_from_slice(part);
+    }
+    assert_eq!(
+        parse_illumination(&quirky_frame),
+        expected,
+        "SCR[47:43] != 0 must preserve valid FrameIllumination"
+    );
+    let quirky_timing = parse_uvc_timing_sample(&quirky_frame)
+        .expect("SCR[47:43] != 0 still yields valid timing sample");
+    assert!(quirky_timing.scr_reserved_nonzero);
+    assert!(quirky_timing.scr_stc.is_none() && quirky_timing.scr_sof.is_none());
+    assert_eq!(quirky_timing.pts, Some(quirky_pts));
+
     // CaptureStats (id = 3, 80 B) combined with FrameIllumination must also
     // decode identically across arbitrary USB payload boundaries.
     let exposure = u64::from(data[0]) + 1;
@@ -303,6 +352,102 @@ fuzz_target!(|data: &[u8]| {
             assert!(
                 matches!(flags[best], Some(Illumination::Lit)),
                 "a lit frame exists, so a dark-flagged frame must not win"
+            );
+        }
+    }
+
+    // Exercise overflow-free wrap_delta across fixed and fuzzer-derived moduli.
+    let read_u32 = |offset: usize| -> u32 {
+        u32::from_le_bytes([
+            data[offset % data.len()],
+            data[(offset + 1) % data.len()],
+            data[(offset + 2) % data.len()],
+            data[(offset + 3) % data.len()],
+        ])
+    };
+    let a = read_u32(0);
+    let b = read_u32(4);
+    let fuzz_mod = u64::from(read_u32(8));
+    for modulus in [
+        0u64,
+        1,
+        2,
+        5,
+        2048,
+        15_000_000,
+        1u64 << 32,
+        (1u64 << 32) + 1,
+        fuzz_mod,
+    ] {
+        let d = wrap_delta(a, b, modulus);
+        assert_eq!(d, wrap_delta(a, b, modulus));
+        if let Some(delta) = d {
+            assert!((2..=(1u64 << 32)).contains(&modulus));
+            assert!(u64::from(a) < modulus && u64::from(b) < modulus);
+            let half = (modulus / 2) as i64;
+            assert!((-half..=half).contains(&delta));
+            assert_eq!(
+                (i128::from(b) + i128::from(delta)).rem_euclid(i128::from(modulus)),
+                i128::from(a)
+            );
+        }
+    }
+
+    // Exercise UvcClockTelemetry determinism and range invariants across a
+    // fuzzer-driven sequence of timing samples.
+    let mut samples = Vec::new();
+    if let Some(sample) = timing {
+        samples.push(sample);
+    }
+    for chunk_bytes in data.chunks(16).take(64) {
+        let mut raw = [0u8; 16];
+        raw[..chunk_bytes.len()].copy_from_slice(chunk_bytes);
+        let fid = raw[0] & 1;
+        let has_pts = raw[0] & 2 != 0;
+        let has_scr = raw[0] & 4 != 0;
+        let scr_res = raw[0] & 8 != 0;
+        let pts = has_pts.then_some(u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]));
+        let stc =
+            (has_scr && !scr_res).then_some(u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]));
+        let scr_sof =
+            (has_scr && !scr_res).then_some(u16::from_le_bytes([raw[9], raw[10]]) & 0x07FF);
+        let host_sof = u16::from_le_bytes([raw[11], raw[12]]) & 0x07FF;
+        let host_ns = u64::from(u32::from_le_bytes([raw[13], raw[14], raw[15], raw[0]]));
+        samples.push(UvcTimingSample {
+            fid,
+            pts,
+            host_ns,
+            host_sof,
+            scr_stc: stc,
+            scr_sof,
+            scr_reserved_nonzero: scr_res,
+        });
+    }
+    for clk in [0u32, 15_000_000, read_u32(12)] {
+        let mut t1 = UvcClockTelemetry::new(clk);
+        let mut t2 = UvcClockTelemetry::new(clk);
+        for &s in &samples {
+            t1.observe(s);
+            t2.observe(s);
+            let snap = t1.snapshot();
+            assert_eq!(snap, t2.snapshot());
+            if let Some(ns) = snap.device_delay_ns {
+                assert!(clk > 0);
+                assert!((-50_000_000..=500_000_000).contains(&ns));
+            }
+            if let Some(ms) = snap.transport_delay_ms {
+                assert!((-50..=500).contains(&ms));
+            }
+            if snap.accum_sof_ms < 2000 || clk == 0 {
+                assert!(snap.clock_slave_ratio.is_none());
+                assert!(!snap.clock_slope_out_of_range);
+            } else if let Some(ratio) = snap.clock_slave_ratio {
+                assert!(ratio.is_finite());
+                assert_eq!(snap.clock_slope_out_of_range, !(0.8..=1.2).contains(&ratio));
+            }
+            assert_eq!(
+                snap.fid_alternations + snap.fid_same_count,
+                snap.frames_observed.saturating_sub(1)
             );
         }
     }

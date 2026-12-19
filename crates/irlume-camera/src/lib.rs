@@ -3879,9 +3879,11 @@ impl CameraStateStream<'_, V4l2CameraState> {
 fn close_ir_stream<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     metadata: &mut Option<ir_metadata::IlluminationLog>,
+    uvch_telemetry: &mut Option<ir_metadata::UvchTelemetryLog>,
 ) -> std::io::Result<()> {
     let stopped = stream.quiesce();
     drop(metadata.take()); // Bound guard retains it if stop was unconfirmed.
+    drop(uvch_telemetry.take()); // Bound guard retains it if stop was unconfirmed.
     drop(stream.take());
     stopped
 }
@@ -3895,7 +3897,7 @@ struct IrCaptureResources<S: ValidatedStream> {
 
 impl<S: ValidatedStream> Drop for IrCaptureResources<S> {
     fn drop(&mut self) {
-        if let Err(error) = close_ir_stream(&mut self.stream, &mut self.meta) {
+        if let Err(error) = close_ir_stream(&mut self.stream, &mut self.meta, &mut None) {
             irlume_common::dlog!("IR producer shutdown unconfirmed: {error}");
         }
     }
@@ -8651,6 +8653,68 @@ fn usb_stream_endpoint_info(ctx: &uvc_descriptor::FdCameraContext) -> UsbStreamE
     }
 }
 
+/// Read `VC_HEADER.dwClockFrequency` (Hz) from an already-collected fd-bound
+/// USB descriptor context (`0` when unavailable or malformed).
+fn usb_clock_frequency_hz(ctx: &uvc_descriptor::FdCameraContext) -> u32 {
+    uvc_descriptor::active_descriptor_view(
+        &ctx.identity.descriptors,
+        ctx.identity.active_configuration,
+    )
+    .and_then(|view| {
+        uvc_descriptor::video_streaming_capabilities(&view, ctx.identity.interface_number)
+    })
+    .map_or(0, |vc| vc.clock_frequency_hz)
+}
+
+fn clock_frequency_hz_from_fd(fd: std::os::fd::RawFd) -> u32 {
+    uvc_descriptor::identity_and_connection_from_fd(fd)
+        .ok()
+        .map_or(0, |ctx| usb_clock_frequency_hz(&ctx))
+}
+
+/// Owned copy of [`ir_metadata::MetadataSelection`] held on [`IrSession`] so
+/// [`IrSession::recover`] preserves `Exact`, `Absent`, and `Discover` contracts
+/// without downgrading an `Exact` target to sibling discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnedMetadataSelection {
+    Discover,
+    Exact(String),
+    Absent,
+}
+
+impl OwnedMetadataSelection {
+    fn from_selection(selection: ir_metadata::MetadataSelection<'_>) -> Self {
+        match selection {
+            ir_metadata::MetadataSelection::Discover => Self::Discover,
+            ir_metadata::MetadataSelection::Exact(node) => Self::Exact(node.to_owned()),
+            ir_metadata::MetadataSelection::Absent => Self::Absent,
+        }
+    }
+
+    fn as_ref(&self) -> ir_metadata::MetadataSelection<'_> {
+        match self {
+            Self::Discover => ir_metadata::MetadataSelection::Discover,
+            Self::Exact(node) => ir_metadata::MetadataSelection::Exact(node.as_str()),
+            Self::Absent => ir_metadata::MetadataSelection::Absent,
+        }
+    }
+}
+
+/// Open best-effort `UVCH` telemetry fallback only when no `UVCM` sibling was
+/// offered (never after a `UVCM` node failed `start()` with uncertain format
+/// state, never alongside an active `IlluminationLog`, and never under
+/// `Absent` or `Exact` metadata selections).
+fn open_uvch_telemetry_fallback<U>(
+    uvcm_not_offered: bool,
+    selection: ir_metadata::MetadataSelection<'_>,
+    open_uvch: impl FnOnce(ir_metadata::MetadataSelection<'_>) -> Option<U>,
+) -> Option<U> {
+    if !uvcm_not_offered || selection != ir_metadata::MetadataSelection::Discover {
+        return None;
+    }
+    open_uvch(selection)
+}
+
 fn profile_parallel_for_context(
     fd_context: Option<&uvc_descriptor::FdCameraContext>,
     profiles: &[profiles::CameraProfile],
@@ -11269,6 +11333,8 @@ pub struct IrCamera {
     card: String,
     /// USB video-control and streaming endpoint topology from fd descriptor inspection, if known.
     usb_endpoint: Option<UsbStreamEndpointInfo>,
+    /// UVC `VC_HEADER.dwClockFrequency` (Hz) from fd descriptor inspection (`0` if unknown).
+    clock_frequency_hz: u32,
     /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
     profile_parallel: Option<bool>,
 }
@@ -11359,6 +11425,7 @@ impl IrCamera {
         let runtime_profiles = profiles::runtime_profiles();
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
+        let clock_frequency_hz = fd_context.as_ref().map_or(0, usb_clock_frequency_hz);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -11376,6 +11443,7 @@ impl IrCamera {
             height: fmt.height,
             card,
             usb_endpoint,
+            clock_frequency_hz,
             profile_parallel,
         })
     }
@@ -11659,15 +11727,37 @@ impl IrCamera {
         // buffers; STREAMON happens on the first dequeue, inside ordinary
         // warm-up below or the paired joint fill. Metadata must start here.
         let meta_started = std::time::Instant::now();
-        let meta = {
+        let (meta, uvcm_not_offered) = {
             let _timing = control.stage(Stage::Metadata);
-            ir_metadata::IlluminationLog::open_selected(&self.device, metadata)
+            match ir_metadata::IlluminationLog::open_selected_outcome(&self.device, metadata)
                 .map_err(|reason| Error::Hardware(format!("{}: {reason}", self.device)))?
+            {
+                ir_metadata::IlluminationOpenOutcome::Opened(log) => (
+                    Some(
+                        (*log)
+                            .with_clock_frequency_hz(self.clock_frequency_hz)
+                            .with_timing(capture_timing::Recorder::from_control(control))
+                            .with_producer(producer.clone()),
+                    ),
+                    false,
+                ),
+                ir_metadata::IlluminationOpenOutcome::NotOffered => (None, true),
+                ir_metadata::IlluminationOpenOutcome::FailedAfterOffer => (None, false),
+            }
+        };
+        let uvch_telemetry =
+            open_uvch_telemetry_fallback(uvcm_not_offered, metadata, |selection| {
+                let _timing = control.stage(Stage::Metadata);
+                ir_metadata::UvchTelemetryLog::open_selected(
+                    &self.device,
+                    selection,
+                    self.clock_frequency_hz,
+                )
                 .map(|log| {
                     log.with_timing(capture_timing::Recorder::from_control(control))
                         .with_producer(producer.clone())
                 })
-        };
+            });
         let metadata_ms = meta_started.elapsed().as_millis();
         // BEFORE any image dequeue, because the first dequeue is STREAMON.
         // Microsoft's sequence sets the property and THEN starts streaming, and
@@ -11735,6 +11825,8 @@ impl IrCamera {
             _roi: roi,
             _mode: mode,
             meta,
+            uvch_telemetry,
+            metadata_selection: OwnedMetadataSelection::from_selection(metadata),
             _session_slot: session_slot,
         };
         // Survive the first-capture-after-resume race (uvcvideo still
@@ -11764,6 +11856,9 @@ impl IrCamera {
                 },
                 || {
                     if let Some(log) = session.meta.as_mut() {
+                        log.drain();
+                    }
+                    if let Some(log) = session.uvch_telemetry.as_mut() {
                         log.drain();
                     }
                 },
@@ -11813,6 +11908,13 @@ pub struct IrSession<'a> {
     /// The camera's own per-frame illumination reporting, when it has any.
     /// `None` means this camera cannot say, and brightness decides as before.
     meta: Option<ir_metadata::IlluminationLog>,
+    /// Best-effort standard `UVCH` timing telemetry fallback when `meta` did
+    /// not open and metadata was not explicitly marked absent.
+    uvch_telemetry: Option<ir_metadata::UvchTelemetryLog>,
+    /// Preserved metadata selection (`Discover`, `Exact`, or `Absent`) so
+    /// [`Self::recover`] honors exact-node lease pinning and explicit absence
+    /// without downgrading to sibling discovery.
+    metadata_selection: OwnedMetadataSelection,
     /// Best-effort opt-in guard for `MSXU_CONTROL_METADATA` (`0x09`), restored
     /// after acknowledged producer shutdown and isolated from `_mode` (`0x06`).
     _metadata_opt_in: Option<ir_emitter::MetadataOptInGuard>,
@@ -11838,7 +11940,9 @@ pub struct IrSession<'a> {
 
 impl Drop for IrSession<'_> {
     fn drop(&mut self) {
-        if let Err(error) = close_ir_stream(&mut self.stream, &mut self.meta) {
+        if let Err(error) =
+            close_ir_stream(&mut self.stream, &mut self.meta, &mut self.uvch_telemetry)
+        {
             irlume_common::dlog!(
                 "{}: IR producer shutdown unconfirmed: {error}",
                 self.cam.device
@@ -11926,6 +12030,9 @@ impl IrSession<'_> {
             if let Some(log) = self.meta.as_mut() {
                 log.drain();
             }
+            if let Some(log) = self.uvch_telemetry.as_mut() {
+                log.drain();
+            }
         });
         if self.stream.take_privacy_refusal() {
             let refusal = result
@@ -11959,9 +12066,10 @@ impl IrSession<'_> {
     }
 
     fn stop_after_privacy_refusal(&mut self, refusal: Error) -> Error {
+        let mut metadata = Some((self.meta.take(), self.uvch_telemetry.take()));
         let restore = teardown_ir_after_privacy_refusal(
             &mut self.stream.stream,
-            &mut self.meta,
+            &mut metadata,
             || self._mode.restore(),
             |stream| {
                 let _ = stream.quiesce();
@@ -12021,6 +12129,9 @@ impl IrSession<'_> {
             if let Some(log) = self.meta.as_mut() {
                 log.drain();
             }
+            if let Some(log) = self.uvch_telemetry.as_mut() {
+                log.drain();
+            }
         })
         .map_err(|error| map_io(device, error))?;
         let stream = &mut self.stream;
@@ -12054,6 +12165,7 @@ impl IrSession<'_> {
         // arrived metadata instead of clearing `by_timestamp`.
         begin_ir_burst_metadata(&mut self.meta, !retained.is_empty());
         let mut meta = self.meta.as_mut();
+        let mut uvch_telemetry = self.uvch_telemetry.as_mut();
         // No re-fire mid-burst. The mode is set once before the stream starts,
         // which is the sequence Microsoft documents and tests: set the property,
         // start streaming, stop streaming, unset. Rewriting the control under a
@@ -12109,6 +12221,9 @@ impl IrSession<'_> {
             if let Some(log) = meta.as_mut() {
                 log.drain();
             }
+            if let Some(log) = uvch_telemetry.as_mut() {
+                log.drain();
+            }
             if let Some(newly) = content.as_mut().and_then(|latch| latch.observe(buf)) {
                 irlume_common::dlog!(
                     "[ir] {}: YUYV content latch set for this session, so its bursts get no clipping ceiling: {newly}",
@@ -12152,6 +12267,9 @@ impl IrSession<'_> {
                     }
                 }
             }
+        }
+        if let Some(log) = uvch_telemetry.as_mut() {
+            log.drain();
         }
         let flags: Vec<Option<ir_metadata::Illumination>> = match meta.as_mut() {
             Some(log) => {
@@ -12580,7 +12698,7 @@ impl IrSession<'_> {
             .lease
             .require_endpoint(&self.cam.device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
-        close_ir_stream(&mut self.stream, &mut self.meta)
+        close_ir_stream(&mut self.stream, &mut self.meta, &mut self.uvch_telemetry)
             .map_err(|error| map_io(&self.cam.device, error))?;
         self._metadata_opt_in = None;
         // A restore failure PROPAGATES before any replacement write:
@@ -12605,8 +12723,41 @@ impl IrSession<'_> {
             &self.cam.negotiated,
         )?;
         let producer = stream.producer();
-        let meta = ir_metadata::IlluminationLog::open(&self.cam.device)
-            .map(|log| log.with_producer(producer.clone()));
+        let recover_selection = self.metadata_selection.as_ref();
+        if let ir_metadata::MetadataSelection::Exact(endpoint) = recover_selection {
+            self.cam
+                .lease
+                .require_endpoint(endpoint)
+                .map_err(|error| Error::Hardware(error.to_string()))?;
+        }
+        let timing = capture_timing::Recorder::from_control(&self.stream.control);
+        let (meta, uvcm_not_offered) = match ir_metadata::IlluminationLog::open_selected_outcome(
+            &self.cam.device,
+            recover_selection,
+        )
+        .map_err(|reason| Error::Hardware(format!("{}: {reason}", self.cam.device)))?
+        {
+            ir_metadata::IlluminationOpenOutcome::Opened(log) => (
+                Some(
+                    (*log)
+                        .with_clock_frequency_hz(self.cam.clock_frequency_hz)
+                        .with_timing(timing.clone())
+                        .with_producer(producer.clone()),
+                ),
+                false,
+            ),
+            ir_metadata::IlluminationOpenOutcome::NotOffered => (None, true),
+            ir_metadata::IlluminationOpenOutcome::FailedAfterOffer => (None, false),
+        };
+        let uvch_telemetry =
+            open_uvch_telemetry_fallback(uvcm_not_offered, recover_selection, |selection| {
+                ir_metadata::UvchTelemetryLog::open_selected(
+                    &self.cam.device,
+                    selection,
+                    self.cam.clock_frequency_hz,
+                )
+                .map(|log| log.with_timing(timing).with_producer(producer.clone()))
+            });
         self.cam
             .lease
             .require_endpoint(&self.cam.device)
@@ -12621,9 +12772,9 @@ impl IrSession<'_> {
         )?
         .with_producer(producer.clone());
         let lit = mode.lit();
-        let (meta, mode) = install_recovered_resources(
+        let ((meta, uvch_telemetry), mode) = install_recovered_resources(
             stream,
-            meta,
+            (meta, uvch_telemetry),
             mode,
             |stream| {
                 self.cam
@@ -12656,6 +12807,7 @@ impl IrSession<'_> {
         }
         self._roi.set_producer(producer);
         self.meta = meta;
+        self.uvch_telemetry = uvch_telemetry;
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
         self.lit = lit;
@@ -12865,6 +13017,13 @@ fn should_fallback_parallel_startup(
     !both_observed_sound && !privacy_refused && is_recoverable_parallel_startup_error(error)
 }
 
+type PairRateStreams<'a, R, I> = (
+    &'a mut TrackedStream<R>,
+    &'a mut TrackedStream<I>,
+    &'a mut Option<ir_metadata::IlluminationLog>,
+    &'a mut Option<ir_metadata::UvchTelemetryLog>,
+);
+
 trait PairRateTarget {
     type RgbStream: ValidatedStream + Send;
     type IrStream: ValidatedStream + Send;
@@ -12875,13 +13034,7 @@ trait PairRateTarget {
         false
     }
     fn rgb_progress(&self) -> Progress;
-    fn streams_and_meta(
-        &mut self,
-    ) -> (
-        &mut TrackedStream<Self::RgbStream>,
-        &mut TrackedStream<Self::IrStream>,
-        &mut Option<ir_metadata::IlluminationLog>,
-    );
+    fn streams_and_meta(&mut self) -> PairRateStreams<'_, Self::RgbStream, Self::IrStream>;
     fn privacy_refused(&self) -> bool;
     fn take_ir_privacy_refusal(&mut self) -> bool {
         false
@@ -12917,14 +13070,13 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
         self.rgb.progress.clone()
     }
 
-    fn streams_and_meta(
-        &mut self,
-    ) -> (
-        &mut TrackedStream<Self::RgbStream>,
-        &mut TrackedStream<Self::IrStream>,
-        &mut Option<ir_metadata::IlluminationLog>,
-    ) {
-        (&mut self.rgb.stream, &mut self.ir.stream, &mut self.ir.meta)
+    fn streams_and_meta(&mut self) -> PairRateStreams<'_, Self::RgbStream, Self::IrStream> {
+        (
+            &mut self.rgb.stream,
+            &mut self.ir.stream,
+            &mut self.ir.meta,
+            &mut self.ir.uvch_telemetry,
+        )
     }
 
     fn privacy_refused(&self) -> bool {
@@ -12967,7 +13119,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     let order = clamp_pair_startup_order(order, target.is_split_pair(), env_override.as_deref());
 
     let (fresh_pair, rgb_sound_before, ir_sound_before) = {
-        let (rgb, ir, _) = target.streams_and_meta();
+        let (rgb, ir, _, _) = target.streams_and_meta();
         let fresh = (rgb.observations == 0 || rgb.recovery_epoch_pending)
             && (ir.observations == 0 || ir.recovery_epoch_pending);
         (fresh, rgb.sound_observations, ir.sound_observations)
@@ -12977,19 +13129,23 @@ fn establish_pair_rate_target<T: PairRateTarget>(
         && !is_parallel_startup_blocklisted(&rgb_device, &ir_device);
 
     if !try_parallel {
-        let (rgb, ir, _) = target.streams_and_meta();
+        let (rgb, ir, _, _) = target.streams_and_meta();
         start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
     }
 
     let run_concurrent = |target: &mut T| -> std::io::Result<()> {
-        let (rgb, ir, ir_meta) = target.streams_and_meta();
+        let (rgb, ir, ir_meta, ir_uvch) = target.streams_and_meta();
         if rgb.rate_window.ready() && ir.rate_window.ready() {
             return Ok(());
         }
         let ir_retaining = ir.probe_retention_enabled();
         let mut ir_meta_ref = ir_meta.as_mut();
+        let mut ir_uvch_ref = ir_uvch.as_mut();
         let mut rgb_hook = |_phase: DequeuePhase| {};
         let mut ir_hook = |phase: DequeuePhase| {
+            if let Some(uvch) = ir_uvch_ref.as_mut() {
+                uvch.drain();
+            }
             if !ir_retaining {
                 return;
             }
@@ -13015,17 +13171,20 @@ fn establish_pair_rate_target<T: PairRateTarget>(
 
     if try_parallel {
         let both_observed_sound = {
-            let (rgb, ir, _) = target.streams_and_meta();
+            let (rgb, ir, _, _) = target.streams_and_meta();
             rgb.sound_observations > rgb_sound_before && ir.sound_observations > ir_sound_before
         };
         let privacy_refused = target.privacy_refused();
         if should_fallback_parallel_startup(&result, both_observed_sound, privacy_refused) {
             {
-                let (rgb, ir, ir_meta) = target.streams_and_meta();
+                let (rgb, ir, ir_meta, ir_uvch) = target.streams_and_meta();
                 rgb.clear_retained_probe_frames();
                 ir.clear_retained_probe_frames();
                 if let Some(log) = ir_meta.as_mut() {
                     log.drain();
+                }
+                if let Some(uvch) = ir_uvch.as_mut() {
+                    uvch.drain();
                 }
             }
             target.recover_both()?;
@@ -13037,7 +13196,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                 camera_text(&ir_device),
             );
             {
-                let (rgb, ir, _) = target.streams_and_meta();
+                let (rgb, ir, _, _) = target.streams_and_meta();
                 start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
             }
             result = run_concurrent(target);
@@ -13046,7 +13205,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
 
     let privacy_refused = target.privacy_refused();
     let result = {
-        let (rgb, ir, ir_meta) = target.streams_and_meta();
+        let (rgb, ir, ir_meta, ir_uvch) = target.streams_and_meta();
         let retained_timestamps = if !privacy_refused && result.is_ok() {
             ir.retained_probe_timestamps()
         } else {
@@ -13054,7 +13213,14 @@ fn establish_pair_rate_target<T: PairRateTarget>(
             ir.clear_retained_probe_frames();
             Vec::new()
         };
-        finish_paired_rate_metadata(result, privacy_refused, &retained_timestamps, ir_meta)
+        let res =
+            finish_paired_rate_metadata(result, privacy_refused, &retained_timestamps, ir_meta);
+        if !privacy_refused {
+            if let Some(uvch) = ir_uvch.as_mut() {
+                uvch.drain();
+            }
+        }
+        res
     };
     if target.take_ir_privacy_refusal() {
         return Err(target.stop_ir_after_privacy_refusal(result.err()));
@@ -14098,8 +14264,11 @@ pub fn capture_ir_streaming<B>(
     );
     // Metadata must STREAMON before the image queue's first dequeue.
     let producer = stream.producer();
-    let meta =
-        ir_metadata::IlluminationLog::open(device).map(|log| log.with_producer(producer.clone()));
+    let clock_hz = clock_frequency_hz_from_fd(dev.handle().fd());
+    let meta = ir_metadata::IlluminationLog::open(device).map(|log| {
+        log.with_clock_frequency_hz(clock_hz)
+            .with_producer(producer.clone())
+    });
     _mode = enable_ir_emitter_privacy_bounded(
         device,
         &dev,
@@ -14253,8 +14422,11 @@ pub fn capture_ir_sequence(
     );
     // Metadata must STREAMON before the image queue's first dequeue.
     let producer = stream.producer();
-    let meta =
-        ir_metadata::IlluminationLog::open(device).map(|log| log.with_producer(producer.clone()));
+    let clock_hz = clock_frequency_hz_from_fd(dev.handle().fd());
+    let meta = ir_metadata::IlluminationLog::open(device).map(|log| {
+        log.with_clock_frequency_hz(clock_hz)
+            .with_producer(producer.clone())
+    });
     _mode = enable_ir_emitter_privacy_bounded(
         device,
         &dev,
@@ -16928,7 +17100,11 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // Start the metadata queue before the image queue's first dequeue. uvcvideo
     // otherwise produces no metadata for this stream at all.
     let producer = stream.producer();
-    let meta = ir_metadata::IlluminationLog::open(device).map(|log| log.with_producer(producer));
+    let clock_hz = clock_frequency_hz_from_fd(fd);
+    let meta = ir_metadata::IlluminationLog::open(device).map(|log| {
+        log.with_clock_frequency_hz(clock_hz)
+            .with_producer(producer)
+    });
     let mut resources = RawMetadataResources { stream, meta };
     let RawMetadataResources { stream, meta } = &mut resources;
     for _ in 0..4 {
@@ -30284,6 +30460,170 @@ mod tests {
             wait_body.contains("take_privacy_refusal()")
                 && wait_body.contains("stop_after_privacy_refusal("),
             "IrSession::wait_ready_until must run stop_after_privacy_refusal on privacy refusal"
+        );
+    }
+
+    #[test]
+    fn usb_clock_frequency_hz_and_uvch_fallback_guard_contract() {
+        let make_ctx =
+            |vid: u16, pid: u16, iface: u8, cfg: u8, raw: &[u8]| uvc_descriptor::FdCameraContext {
+                identity: uvc_descriptor::CameraIdentity {
+                    vid,
+                    pid,
+                    active_configuration: cfg,
+                    interface_number: iface,
+                    descriptors: raw.to_vec(),
+                    serial: None,
+                    usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                },
+                connection: uvc_descriptor::UsbConnectionFacts {
+                    controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                    speed_millimbps: 480_000,
+                    driver: "uvcvideo".into(),
+                },
+            };
+
+        let nexigo_ir = make_ctx(
+            0x3443,
+            0xc803,
+            2,
+            1,
+            include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors"),
+        );
+        assert_eq!(usb_clock_frequency_hz(&nexigo_ir), 15_000_000);
+
+        let brio = make_ctx(
+            0x046d,
+            0x085e,
+            0,
+            1,
+            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+        );
+        assert_eq!(usb_clock_frequency_hz(&brio), 30_000_000);
+
+        let invalid = make_ctx(0x3443, 0xc803, 99, 1, &[]);
+        assert_eq!(usb_clock_frequency_hz(&invalid), 0);
+
+        // No double-open when UVCM opened or failed after offering, and never open on
+        // Absent or Exact selections.
+        let calls = std::cell::Cell::new(0usize);
+        assert!(open_uvch_telemetry_fallback::<()>(
+            false,
+            ir_metadata::MetadataSelection::Discover,
+            |_| {
+                calls.set(calls.get() + 1);
+                Some(())
+            },
+        )
+        .is_none());
+        assert!(open_uvch_telemetry_fallback::<()>(
+            true,
+            ir_metadata::MetadataSelection::Absent,
+            |_| {
+                calls.set(calls.get() + 1);
+                Some(())
+            },
+        )
+        .is_none());
+        assert!(open_uvch_telemetry_fallback::<()>(
+            true,
+            ir_metadata::MetadataSelection::Exact("/dev/video3"),
+            |_| {
+                calls.set(calls.get() + 1);
+                Some(())
+            },
+        )
+        .is_none());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            open_uvch_telemetry_fallback(true, ir_metadata::MetadataSelection::Discover, |_| {
+                calls.set(calls.get() + 1);
+                Some(())
+            },),
+            Some(())
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn ir_session_uvch_telemetry_teardown_ordering_and_source_contract() {
+        // Privacy refusal teardown drops UVCH telemetry after image quiescence
+        // and before image release and emitter restoration.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        struct DropMark(
+            &'static str,
+            std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        );
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        let mut image = Some(DropMark("image-release", events.clone()));
+        let mut metadata = Some((
+            None::<ir_metadata::IlluminationLog>,
+            Some(ir_metadata::UvchTelemetryLog::test_sentinel(events.clone())),
+        ));
+        teardown_ir_after_privacy_refusal(
+            &mut image,
+            &mut metadata,
+            || {
+                events.lock().unwrap().push("emitter-restore");
+                Ok::<(), &str>(())
+            },
+            |_| events.lock().unwrap().push("image-stop"),
+        )
+        .expect("restore succeeds");
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            [
+                "image-stop",
+                "uvch-drop",
+                "image-release",
+                "emitter-restore"
+            ]
+        );
+
+        // Source-shape checks for IrSession field ordering, teardown, and clock wiring.
+        let lib = include_str!("lib.rs");
+        let ir_struct = source_body(lib, "\npub struct IrSession<'a> {");
+        let ir_stream_f = ir_struct.find("stream: TrackedStream").expect("ir stream");
+        let ir_uvch_f = ir_struct
+            .find("uvch_telemetry: Option<ir_metadata::UvchTelemetryLog>")
+            .expect("ir uvch_telemetry");
+        let ir_slot_f = ir_struct.find("_session_slot:").expect("ir slot");
+        assert!(
+            ir_stream_f < ir_uvch_f && ir_uvch_f < ir_slot_f,
+            "IrSession.uvch_telemetry must drop after stream and before _session_slot"
+        );
+        let ir_privacy = source_body(lib, "\n    fn stop_after_privacy_refusal(&mut self");
+        assert!(
+            ir_privacy.contains("self.uvch_telemetry.take()")
+                && ir_privacy.contains("teardown_ir_after_privacy_refusal("),
+            "IrSession::stop_after_privacy_refusal must tear down uvch_telemetry"
+        );
+        let ir_cam_impl = &lib[lib.find("\nimpl IrCamera {").expect("impl IrCamera")..];
+        let ir_open = source_body(
+            ir_cam_impl,
+            "\n    fn session_with_control_startup_metadata_inner<'a>(",
+        );
+        assert!(
+            ir_open.contains(".with_clock_frequency_hz(self.clock_frequency_hz)"),
+            "IrCamera must feed clock_frequency_hz into IlluminationLog"
+        );
+        assert!(
+            ir_open.contains("IlluminationLog::open_selected_outcome(&self.device, metadata)")
+                && ir_open.contains("open_uvch_telemetry_fallback(uvcm_not_offered, metadata"),
+            "IrCamera must open UVCH fallback only when UVCM was NotOffered under Discover"
+        );
+        let ir_session_impl = &lib[lib.find("\nimpl IrSession<'_> {").expect("impl IrSession")..];
+        let ir_recover = source_body(ir_session_impl, "\n    pub fn recover(&mut self)");
+        assert!(
+            ir_recover.contains("IlluminationLog::open_selected_outcome(")
+                && ir_recover.contains("open_uvch_telemetry_fallback(uvcm_not_offered, recover_selection")
+                && ir_recover.contains(".require_endpoint(endpoint)")
+                && ir_recover.contains(".with_timing(timing)"),
+            "IrSession::recover must re-verify Exact metadata endpoints, gate UVCH on NotOffered, and attach timing"
         );
     }
 

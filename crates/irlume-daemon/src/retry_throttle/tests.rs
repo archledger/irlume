@@ -241,6 +241,29 @@ fn rate_throttle_outcome_classes_preserve_rejection_policy() {
             );
         }
     }
+
+    // Closed-lid refusals carry OutcomeCause::LidClosed under
+    // OutcomeKind::SetupUnavailable and must remain strike-exempt.
+    let f = Fixture::new();
+    let policy = Policy { limit: 1, ..POLICY };
+    let lid_closed = irlume_auth::Outcome {
+        cause: Some(irlume_common::OutcomeCause::LidClosed),
+        ..outcome(Kind::SetupUnavailable)
+    };
+    f.store
+        .record(
+            &account_one(),
+            policy,
+            &lid_closed,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+    assert!(!f
+        .store
+        .check(&account_one(), policy, now, write_atomic_reporting)
+        .unwrap());
+    assert!(!f.path().exists());
 }
 
 #[test]

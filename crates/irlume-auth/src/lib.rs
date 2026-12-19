@@ -352,6 +352,11 @@ pub struct Assessment {
     /// this paired capture, retained only to fit camera-scoped
     /// `IrToRgbRegistration` during enrollment commit and never persisted.
     paired_landmarks: Option<PairedNormLandmarks>,
+    /// True when the RGB face box is dimly lit against a much brighter outer
+    /// border (`guidance::is_rgb_backlit`). Reporting-only for
+    /// `AttemptSituation::HighBacklighting` on `OutcomeKind::Uncertain`;
+    /// never gates, scores, or fires on spoof/mismatch verdicts.
+    pub(crate) high_backlighting: bool,
 }
 
 type PairedNormLandmarks = ([(f32, f32); 5], [(f32, f32); 5]);
@@ -1197,6 +1202,7 @@ enum AttemptSituation {
     OffCenter,
     LookingAway,
     IrSource,
+    HighBacklighting,
     TooDark,
     GlintBelow,
     BelowScore,
@@ -1215,6 +1221,7 @@ const fn attempt_situation_label(situation: AttemptSituation) -> &'static str {
         AttemptSituation::OffCenter => "off-center",
         AttemptSituation::LookingAway => "looking away",
         AttemptSituation::IrSource => "IR source",
+        AttemptSituation::HighBacklighting => "high backlighting",
         AttemptSituation::TooDark => "too dark",
         AttemptSituation::GlintBelow => "glint below",
         AttemptSituation::BelowScore => "below score",
@@ -1235,6 +1242,7 @@ struct AttemptFacts {
     glint: Option<f32>,
     ir_bright: f32,
     persistent_ir_source_overwhelms: bool,
+    pub(crate) high_backlighting: bool,
     ir_only: bool,
 }
 
@@ -1266,6 +1274,7 @@ impl AttemptFacts {
             glint: a.signals.ir_eye_glint,
             ir_bright: a.ir_brightness,
             persistent_ir_source_overwhelms: a.signals.persistent_ir_source_overwhelms(),
+            high_backlighting: a.high_backlighting,
         }
     }
 }
@@ -1303,6 +1312,12 @@ fn auth_attempt_situation(kind: OutcomeKind, f: &AttemptFacts) -> AttemptSituati
     }
     if f.persistent_ir_source_overwhelms {
         return AttemptSituation::IrSource;
+    }
+    // Checked before TooDark because DIM (55.0) < RGB_BACKLIGHT_FACE_MAX (65.0),
+    // and strictly gated on Uncertain so lighting never becomes an anti-spoof
+    // or match-score oracle.
+    if kind == OutcomeKind::Uncertain && f.high_backlighting {
+        return AttemptSituation::HighBacklighting;
     }
     if f.rgb_face.is_some() && f.rgb_face_brightness < DIM {
         return AttemptSituation::TooDark;
@@ -2062,6 +2077,7 @@ fn enrollment_unreadable(error: irlume_common::Error) -> irlume_common::Error {
         | irlume_common::Error::Preempted(_)
         | irlume_common::Error::CameraBusy(_)
         | irlume_common::Error::CameraUnavailable(_)
+        | irlume_common::Error::StartupTimedOut(_)
         | irlume_common::Error::IrIlluminationUnreported(_)
         | irlume_common::Error::PrivacyShutter(_)
         | irlume_common::Error::Enrollment(_) => error,
@@ -3783,7 +3799,8 @@ fn concurrent_pair_degradation(
 /// ORIGINAL error (message, typed payload and class preserved, ADR-0030 §5),
 /// matching the managed collector's transport. When both sides failed the
 /// most specific class wins: `PrivacyShutter` > `CameraBusy` >
-/// `CameraUnavailable` > everything else. On equal rank the RGB side wins.
+/// `CameraUnavailable` / `StartupTimedOut` > everything else. On equal rank
+/// the RGB side wins.
 fn held_pair_side_error(
     rgb_error: Option<irlume_common::Error>,
     ir_error: Option<irlume_common::Error>,
@@ -3792,7 +3809,8 @@ fn held_pair_side_error(
         match error {
             irlume_common::Error::PrivacyShutter(_) => 3,
             irlume_common::Error::CameraBusy(_) => 2,
-            irlume_common::Error::CameraUnavailable(_) => 1,
+            irlume_common::Error::CameraUnavailable(_)
+            | irlume_common::Error::StartupTimedOut(_) => 1,
             _ => 0,
         }
     }
@@ -4630,7 +4648,11 @@ mod capture_mode_switch_tests {
         );
         assert_eq!(
             CapturePathError::ConcurrentPair(Error::CameraBusy("stream busy".into())).cause(),
-            OutcomeCause::CameraUnavailable
+            OutcomeCause::CameraInUse
+        );
+        assert_eq!(
+            CapturePathError::ConcurrentPair(Error::StartupTimedOut("first frame".into())).cause(),
+            OutcomeCause::StartupTimedOut
         );
         assert_eq!(
             CapturePathError::Other(Error::Hardware("inference fault".into())).cause(),
@@ -4768,7 +4790,37 @@ mod capture_mode_switch_tests {
                 Error::CameraUnavailable("ir unavailable".into()),
                 false,
             ),
+            (
+                Error::CameraBusy("rgb busy".into()),
+                Error::StartupTimedOut("ir startup timeout".into()),
+                true,
+            ),
+            (
+                Error::StartupTimedOut("rgb startup timeout".into()),
+                Error::CameraBusy("ir busy".into()),
+                false,
+            ),
+            (
+                Error::StartupTimedOut("rgb startup timeout".into()),
+                Error::Hardware("ir boom".into()),
+                true,
+            ),
+            (
+                Error::Hardware("rgb boom".into()),
+                Error::StartupTimedOut("ir startup timeout".into()),
+                false,
+            ),
             // Equal rank: the RGB side wins.
+            (
+                Error::StartupTimedOut("rgb startup timeout".into()),
+                Error::CameraUnavailable("ir unavailable".into()),
+                true,
+            ),
+            (
+                Error::CameraUnavailable("rgb unavailable".into()),
+                Error::StartupTimedOut("ir startup timeout".into()),
+                true,
+            ),
             (
                 Error::Hardware("rgb boom".into()),
                 Error::Hardware("ir boom".into()),
@@ -6700,6 +6752,14 @@ impl Engine {
         };
         self.check_request_active()?;
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
+        let rgb_backlight_contrast = rgb_backlight_contrast_for_guidance(
+            &rgb.data,
+            rgb.width,
+            rgb.height,
+            rgb_top.as_ref(),
+            rgb_brightness,
+        );
+        let high_backlighting = guidance::is_rgb_backlit(rgb_backlight_contrast);
         let assessment = Assessment {
             verdict,
             reason,
@@ -6720,6 +6780,7 @@ impl Engine {
             sequential_pair: false, // RGB-only path: no pair exists
             split_pair: false,
             paired_landmarks: None,
+            high_backlighting,
         };
         Ok(DeferredAssessment {
             assessment,
@@ -7978,6 +8039,7 @@ impl Engine {
                     sequential_pair: false, // rejected pair: no pair survives
                     split_pair,
                     paired_landmarks: None,
+                    high_backlighting: false,
                 }, identity: (None, None), ir_washout_roi: None });
             }
         };
@@ -8194,6 +8256,14 @@ impl Engine {
         let (verdict, reason, deny_cause) =
             self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
+        let rgb_backlight_contrast = rgb_backlight_contrast_for_guidance(
+            &rgb.data,
+            rgb.width,
+            rgb.height,
+            rgb_top.as_ref(),
+            rgb_brightness,
+        );
+        let high_backlighting = guidance::is_rgb_backlit(rgb_backlight_contrast);
         if let Some(guidance::GuidanceSlot { hint, prev_center }) = hint {
             if skew <= pairing_limit {
                 let ir_brightness_for_guidance = if ir_top.is_some() {
@@ -8202,17 +8272,6 @@ impl Engine {
                     irlume_camera::frame_mean(&ir.data)
                 };
                 let extended = diagnostics.wants_extended_verification_guidance();
-                let rgb_backlight_contrast = if extended {
-                    rgb_backlight_contrast_for_guidance(
-                        &rgb.data,
-                        rgb.width,
-                        rgb.height,
-                        rgb_top.as_ref(),
-                        rgb_brightness,
-                    )
-                } else {
-                    None
-                };
                 let ir_selection = match ir.provenance() {
                     irlume_camera::frame_provenance::RuntimeFrameProvenance::Single(_) => None,
                     irlume_camera::frame_provenance::RuntimeFrameProvenance::Aggregate(agg) => {
@@ -8242,7 +8301,11 @@ impl Engine {
                     ir_clipped_frac: signals
                         .ir_saturated_frac
                         .or(signals.ir_persistent_saturated_frac),
-                    rgb_backlight_contrast,
+                    rgb_backlight_contrast: if extended {
+                        rgb_backlight_contrast
+                    } else {
+                        None
+                    },
                     ir_upper_flank_glare,
                 };
                 if extended {
@@ -8334,6 +8397,7 @@ impl Engine {
                 ir_top.as_ref(),
                 (ir.width, ir.height),
             ),
+            high_backlighting,
         };
         if split_pair {
             operation.lease().validate().map_err(lease_unavailable)?;
@@ -10515,7 +10579,7 @@ impl Engine {
                 score: 0.0,
                 live: false,
                 reason: account_selection::CLOSED_LID_REFUSAL.into(),
-                cause: Some(OutcomeCause::NotEnrolledOnThisCamera),
+                cause: Some(OutcomeCause::LidClosed),
             });
         }
         let (a, preloaded_single) = {
@@ -17544,6 +17608,7 @@ mod engine_tests {
             sequential_pair: false,
             split_pair: false,
             paired_landmarks: None,
+            high_backlighting: false,
         };
         (enr, a)
     }
@@ -20550,6 +20615,7 @@ mod engine_tests {
             glint: Some(250.0),
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
+            high_backlighting: false,
         };
         let line = |kind, score, facts: &AttemptFacts| {
             let text = attempt_situation_line(kind, score, facts);
@@ -20597,6 +20663,16 @@ mod engine_tests {
             OutcomeKind::Uncertain,
             0.0,
             &AttemptFacts {
+                rgb_face_brightness: 40.0,
+                high_backlighting: true,
+                ..frontal
+            }
+        )
+        .starts_with("attempt: high backlighting;"));
+        assert!(line(
+            OutcomeKind::Uncertain,
+            0.0,
+            &AttemptFacts {
                 rgb_face_brightness: 30.0,
                 ..frontal
             }
@@ -20621,6 +20697,88 @@ mod engine_tests {
             super::attempt_situation_label(AttemptSituation::LookingAway),
             "looking away"
         );
+        assert_eq!(
+            super::attempt_situation_label(AttemptSituation::HighBacklighting),
+            "high backlighting"
+        );
+    }
+
+    #[test]
+    fn high_backlighting_situation_precedes_too_dark_and_never_fires_as_an_oracle() {
+        use super::{auth_attempt_situation, AttemptFacts, AttemptSituation, OutcomeKind};
+        let backlit_dim = AttemptFacts {
+            ir_only: false,
+            rgb_face: Some((0.5, 0.5)),
+            face_frac: 0.30,
+            yaw_asym: 0.10,
+            // Below DIM (55.0) and below RGB_BACKLIGHT_FACE_MAX (65.0):
+            // HighBacklighting must take precedence over TooDark on Uncertain.
+            rgb_face_brightness: 40.0,
+            glint: Some(250.0),
+            ir_bright: 140.0,
+            persistent_ir_source_overwhelms: false,
+            high_backlighting: true,
+        };
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::Uncertain, &backlit_dim),
+            AttemptSituation::HighBacklighting
+        );
+        let backlit_mid = AttemptFacts {
+            rgb_face_brightness: 60.0,
+            ..backlit_dim
+        };
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::Uncertain, &backlit_mid),
+            AttemptSituation::HighBacklighting
+        );
+        // Strict anti-oracle: HighBacklighting must NEVER fire for any
+        // non-Uncertain outcome kind (Spoof, SpoofNoIrFace, BelowThreshold,
+        // operational failures, etc.).
+        for kind in [
+            OutcomeKind::Spoof,
+            OutcomeKind::SpoofNoIrFace,
+            OutcomeKind::BelowThreshold,
+            OutcomeKind::DeadlineExpired,
+            OutcomeKind::RuntimeUnavailable,
+            OutcomeKind::NoFace,
+            OutcomeKind::OtherDeny,
+            OutcomeKind::SetupUnavailable,
+            OutcomeKind::RgbPadPending,
+        ] {
+            assert_ne!(
+                auth_attempt_situation(kind, &backlit_mid),
+                AttemptSituation::HighBacklighting,
+                "HighBacklighting must not fire for {kind:?}"
+            );
+            assert_ne!(
+                auth_attempt_situation(kind, &backlit_dim),
+                AttemptSituation::HighBacklighting,
+                "HighBacklighting must not fire for dim {kind:?}"
+            );
+        }
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::Spoof, &backlit_mid),
+            AttemptSituation::Spoof
+        );
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::SpoofNoIrFace, &backlit_mid),
+            AttemptSituation::Spoof
+        );
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::BelowThreshold, &backlit_mid),
+            AttemptSituation::BelowScore
+        );
+    }
+
+    #[test]
+    fn enrollment_unreadable_passes_startup_timed_out_through() {
+        let passed = super::enrollment_unreadable(irlume_common::Error::StartupTimedOut(
+            "first frame timed out".into(),
+        ));
+        assert!(
+            matches!(passed, irlume_common::Error::StartupTimedOut(ref msg) if msg == "first frame timed out"),
+            "StartupTimedOut must pass through unchanged: {passed:?}"
+        );
     }
 
     #[test]
@@ -20638,6 +20796,7 @@ mod engine_tests {
             glint: None,
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
+            high_backlighting: false,
         };
         assert_eq!(
             attempt_situation_line(OutcomeKind::NoFace, 0.0, &facts),
@@ -20659,6 +20818,7 @@ mod engine_tests {
             glint: Some(72.0),
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
+            high_backlighting: false,
         };
         assert_eq!(
             auth_attempt_situation(OutcomeKind::Spoof, &turned),
@@ -20764,6 +20924,7 @@ mod engine_tests {
             sequential_pair: false,
             split_pair: false,
             paired_landmarks: None,
+            high_backlighting: true,
         };
         let facts = AttemptFacts::from_assessment(&a);
         assert_eq!(facts.rgb_face, Some((0.25, 0.75)));
@@ -20773,6 +20934,7 @@ mod engine_tests {
         assert_eq!(facts.glint, None);
         assert_eq!(facts.ir_bright, 150.0);
         assert!(!facts.persistent_ir_source_overwhelms);
+        assert!(facts.high_backlighting);
     }
 
     #[test]
@@ -20825,6 +20987,7 @@ mod engine_tests {
                 sequential_pair: false,
                 split_pair: false,
                 paired_landmarks: None,
+                high_backlighting: false,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
         };

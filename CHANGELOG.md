@@ -117,6 +117,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add additive operational error taxonomy variants (`Error::StartupTimedOut`,
+  `OperationErrorCode::StartupTimedOut`, and `OutcomeCause` variants
+  `CameraInUse`, `LidClosed`, and `StartupTimedOut`) plus anti-oracle
+  `AttemptSituation::HighBacklighting` (`"high backlighting"`, strictly gated
+  on `OutcomeKind::Uncertain` and checked before `"too dark"`). `irlumed`
+  attributes `StartupTimedOut` to the camera while keeping `CameraInUse` and
+  `LidClosed` camera-neutral and strike-exempt; `pam_irlume` enables
+  `structured_errors: true` on verify requests, prompts `"too much backlight"`
+  for `"high backlighting"`, suppresses `pamh.info` on `LidClosed`, and exits
+  `wait` mode early only on terminal operational outcomes (`LidClosed`,
+  `PrivacyShutter`, `StartupTimedOut`, `DeadlineExpired`) while continuing to
+  wait through `CameraInUse` / `CameraBusy` contention.
+
 - Add washout-only native-IR UVC 1.50 Face-AE Region-of-Interest (ROI)
   recovery on Linux `>= 6.15` (`irlume-camera::ir_roi`, `irlume-auth::ir_washout_roi`,
   `ADR-0048`) to rescue genuine users suffering overexposed/clipped IR faces

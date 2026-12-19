@@ -450,8 +450,17 @@ pub(super) fn refusal_outcome(failure: IrFailure) -> Outcome {
             OutcomeCause::Cancelled,
             "IR assessment was cancelled; use your password",
         ),
-        IrFailure::CameraBusy
-        | IrFailure::CameraRateRefused
+        IrFailure::CameraBusy => (
+            OutcomeKind::RuntimeUnavailable,
+            OutcomeCause::CameraInUse,
+            "IR assessment is unavailable; use your password",
+        ),
+        IrFailure::StartupTimedOut => (
+            OutcomeKind::RuntimeUnavailable,
+            OutcomeCause::StartupTimedOut,
+            "IR assessment is unavailable; use your password",
+        ),
+        IrFailure::CameraRateRefused
         | IrFailure::CameraLeaseTimeout
         | IrFailure::CameraLeaseRefused
         | IrFailure::CameraIoFailed
@@ -523,7 +532,8 @@ mod tests {
             ),
             (IrFailure::DeadlineExpired, OutcomeCause::TimedOut),
             (IrFailure::Cancelled, OutcomeCause::Cancelled),
-            (IrFailure::CameraBusy, OutcomeCause::CameraUnavailable),
+            (IrFailure::CameraBusy, OutcomeCause::CameraInUse),
+            (IrFailure::StartupTimedOut, OutcomeCause::StartupTimedOut),
             (
                 IrFailure::CameraLeaseTimeout,
                 OutcomeCause::CameraUnavailable,
@@ -537,6 +547,10 @@ mod tests {
         assert_eq!(
             super::pipeline::error_failure(irlume_common::Error::PrivacyShutter("s".into())),
             IrFailure::PrivacyShutter
+        );
+        assert_eq!(
+            super::pipeline::error_failure(irlume_common::Error::StartupTimedOut("t".into())),
+            IrFailure::StartupTimedOut
         );
     }
 
@@ -1834,6 +1848,7 @@ mod pipeline {
         CameraLeaseRefused,
         CameraIoFailed,
         CameraHardwareFailed,
+        StartupTimedOut,
         PrivacyShutter,
         CameraAuthorizationRefused,
         CameraPolicyRefused,
@@ -1854,6 +1869,7 @@ mod pipeline {
             irlume_common::Error::Hardware(_)
             | irlume_common::Error::CameraUnavailable(_)
             | irlume_common::Error::IrIlluminationUnreported(_) => IrFailure::CameraHardwareFailed,
+            irlume_common::Error::StartupTimedOut(_) => IrFailure::StartupTimedOut,
             irlume_common::Error::PrivacyShutter(_) => IrFailure::PrivacyShutter,
             irlume_common::Error::Enrollment(_) => IrFailure::IncompatibleEnrollment,
             irlume_common::Error::NotAuthorized(_) => IrFailure::CameraAuthorizationRefused,

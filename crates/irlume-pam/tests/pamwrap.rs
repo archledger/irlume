@@ -1695,7 +1695,7 @@ fn pamwrap_privileged_yes_prompts_once_and_attests_every_service() {
             Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
-                structured_errors: false,
+                structured_errors: true,
                 user,
                 service,
                 intent_confirmation,
@@ -5514,10 +5514,11 @@ const UNSEEN_HOLDER_STEPS: &str = concat!(
     "if it stays held, please report it (`irlume support-report` says where)"
 );
 
-/// What irlumed answers a PAM module, which asks for prose and not for
-/// structured errors, when another Irlume operation still holds the camera
-/// at the request's lease-acquisition deadline. It names the kind of
-/// operation that holds the camera, and no process, path or account.
+/// Legacy prose `Response::Error` fallback reply for a camera lease timeout
+/// (from an older daemon or non-structured error path) when another Irlume
+/// operation holds the camera at the request's lease-acquisition deadline. It
+/// names the kind of operation that holds the camera, and no process, path or
+/// account.
 fn camera_lease_reply() -> Response {
     Response::Error(
         irlume_common::Error::CameraUnavailable(
@@ -5720,6 +5721,157 @@ fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
     assert!(requests
         .iter()
         .all(|request| matches!(request, Request::Authenticate { .. })));
+}
+
+/// Terminal operational outcomes (`LidClosed`, `PrivacyShutter`,
+/// `StartupTimedOut`, `DeadlineExpired`) stop `wait` mode after one attempt
+/// and fall back to the password without waiting out `WAIT_BUDGET`, while
+/// `LidClosed` suppresses noisy `irlume:` info prompts. Conversely, structured
+/// `CameraBusy` / `CameraInUse` keeps retrying inside `wait` mode.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_wait_mode_stops_early_on_terminal_outcomes_and_retries_camera_in_use() {
+    use irlume_common::{OperationErrorCode, OutcomeCause};
+
+    let cases: &[(&str, Response, bool)] = &[
+        (
+            "lid-closed",
+            Response::AuthResult {
+                granted: false,
+                score: 0.0,
+                live: false,
+                reason: "laptop lid is closed".into(),
+                refused_by_policy: false,
+                declined_by_gesture: false,
+                tier: None,
+                // Even if a situation label were present, LidClosed suppresses
+                // pamh.info so password fallback stays quiet.
+                situation: "unavailable".into(),
+                cause: Some(OutcomeCause::LidClosed),
+            },
+            true,
+        ),
+        (
+            "privacy-shutter",
+            Response::OperationError {
+                code: OperationErrorCode::OperationFailed,
+                retryable: false,
+                cause: Some(OutcomeCause::PrivacyShutter),
+            },
+            false,
+        ),
+        (
+            "startup-timed-out",
+            Response::OperationError {
+                code: OperationErrorCode::StartupTimedOut,
+                retryable: false,
+                cause: Some(OutcomeCause::StartupTimedOut),
+            },
+            false,
+        ),
+        (
+            "deadline-expired",
+            Response::OperationError {
+                code: OperationErrorCode::DeadlineExpired,
+                retryable: false,
+                cause: Some(OutcomeCause::TimedOut),
+            },
+            false,
+        ),
+    ];
+
+    for (tag, reply, check_silent_info) in cases {
+        let Some(h) = Harness::try_new(&format!("wait-terminal-{tag}")) else {
+            return;
+        };
+        let checker =
+            h.write_token_checker(&format!("wait-terminal-{tag}"), FIXED_TEST_TOKEN, true);
+        let checked = checker.with_extension("passed");
+        h.write_service(
+            "irlume-lock",
+            &[
+                h.auth_line("sufficient", "wait"),
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
+            ],
+        );
+        let reply = reply.clone();
+        let log = serve(&h.socket, move |_| reply.clone());
+        let started = Instant::now();
+        let (ok, out) = h.run(
+            "irlume-lock",
+            &["authenticate"],
+            &format!("{FIXED_TEST_TOKEN}\n"),
+            None,
+        );
+        let took = started.elapsed();
+        assert!(ok, "{tag}: must fall back to password: {out}");
+        assert!(
+            checked.try_exists().unwrap(),
+            "{tag}: password checker must have run"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "{tag}: terminal outcome must stop wait early, took {took:?}"
+        );
+        if *check_silent_info {
+            assert!(
+                !out.contains("irlume:"),
+                "{tag}: LidClosed must suppress pamh.info prompt: {out}"
+            );
+        }
+        let reqs = log.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "{tag}: terminal outcome must not retry in wait mode: {reqs:?}"
+        );
+        assert!(matches!(
+            reqs[0],
+            Request::Authenticate {
+                structured_errors: true,
+                ..
+            }
+        ));
+    }
+
+    // Structured CameraBusy / CameraInUse must NOT stop wait mode early:
+    // a subsequent attempt inside the wait window succeeds.
+    let Some(h) = Harness::try_new("wait-camera-in-use-retries") else {
+        return;
+    };
+    h.write_service(
+        "irlume-lock",
+        &[
+            h.auth_line("sufficient", "wait"),
+            "auth required pam_deny.so".into(),
+        ],
+    );
+    let count = AtomicUsize::new(0);
+    let log = serve(&h.socket, move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            Response::OperationError {
+                code: OperationErrorCode::CameraBusy,
+                retryable: true,
+                cause: Some(OutcomeCause::CameraInUse),
+            }
+        } else {
+            grant()
+        }
+    });
+    let (ok, out) = h.run("irlume-lock", &["authenticate"], "", None);
+    assert!(
+        ok,
+        "CameraInUse must retry inside wait mode and grant on retry: {out}"
+    );
+    let reqs = log.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "wait mode must retry after CameraInUse: {reqs:?}"
+    );
 }
 
 // ------------------------------------------------- the bounded run's own proof

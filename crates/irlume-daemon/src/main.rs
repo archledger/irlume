@@ -7186,6 +7186,14 @@ fn authentication_error(error: irlume_common::Error, structured: bool) -> Respon
                 retryable: true,
                 cause,
             },
+            // The camera failed to produce its first usable frame before the
+            // startup watchdog expired; retrying immediately in a wait loop
+            // will not recover a silent stream.
+            irlume_common::Error::StartupTimedOut(_) => Response::OperationError {
+                code: irlume_common::OperationErrorCode::StartupTimedOut,
+                retryable: false,
+                cause,
+            },
             // The budget ending is a normal outcome with the OPPOSITE retry
             // decision of a failure, and the fixed Display string carries no
             // cause a client could branch on.
@@ -9938,13 +9946,21 @@ impl AttemptContext {
             _ => false,
         };
         let reached_camera = !pre_camera
+            && !matches!(
+                cause,
+                Some(OutcomeCause::CameraInUse | OutcomeCause::LidClosed)
+            )
             && (matches!(result, AttemptResult::Granted)
                 || capture.reached
                 || capture.capture_ms.is_some()
                 || face_verdict
                 || matches!(
                     cause,
-                    Some(OutcomeCause::CameraUnavailable | OutcomeCause::PrivacyShutter)
+                    Some(
+                        OutcomeCause::CameraUnavailable
+                            | OutcomeCause::PrivacyShutter
+                            | OutcomeCause::StartupTimedOut
+                    )
                 ));
         // A match on identify is not a grant of anything, but the record
         // shows a recognised face as the engine reported it.
@@ -13626,9 +13642,28 @@ mod tests {
             Response::OperationError {
                 code: OperationErrorCode::CameraBusy,
                 retryable: true,
-                cause: Some(OutcomeCause::CameraUnavailable),
+                cause: Some(OutcomeCause::CameraInUse),
             }
         ));
+        let resp = authentication_error(
+            irlume_common::Error::StartupTimedOut("first frame".into()),
+            true,
+        );
+        assert!(matches!(
+            resp,
+            Response::OperationError {
+                code: OperationErrorCode::StartupTimedOut,
+                retryable: false,
+                cause: Some(OutcomeCause::StartupTimedOut),
+            }
+        ));
+        match authentication_error(
+            irlume_common::Error::StartupTimedOut("first frame".into()),
+            false,
+        ) {
+            Response::Error(msg) => assert_eq!(msg, "hardware: first frame"),
+            other => panic!("legacy client got {other:?}"),
+        }
         let resp = authentication_error(irlume_common::Error::DeadlineExpired, false);
         assert!(matches!(resp, Response::Error(_)));
         // Every other engine failure is typed too when asked for, with its
@@ -16997,7 +17032,7 @@ mod tests {
             Response::OperationError {
                 code: OperationErrorCode::CameraBusy,
                 retryable: true,
-                cause: Some(irlume_common::OutcomeCause::CameraUnavailable),
+                cause: Some(irlume_common::OutcomeCause::CameraInUse),
             }
         ));
         match authentication_error(Error::CameraBusy("legacy detail".into()), false) {
@@ -17031,6 +17066,86 @@ mod tests {
                 cause: Some(irlume_common::OutcomeCause::Policy),
             }
         ));
+    }
+
+    #[test]
+    fn attempt_prepare_camera_attribution_respects_new_operational_causes() {
+        use irlume_common::{AttemptKind, AttemptSurface, OperationErrorCode, OutcomeCause};
+        let sample_camera = || irlume_auth::CameraLocation {
+            model: "1234:5678".into(),
+            port_chain: Some("1-2".into()),
+            descriptor_token: "tok".into(),
+            serial: None,
+            name: Some("Integrated Camera".into()),
+        };
+        let make_ctx = || AttemptContext {
+            uid: 1000,
+            user: "alice".into(),
+            kind: AttemptKind::Authenticate,
+            surface: AttemptSurface::Lock,
+            started: std::time::Instant::now(),
+            camera: Some(sample_camera()),
+        };
+        reset_reply_facts();
+
+        // External app contention (CameraInUse) must not blame the camera,
+        // even if capture setup had started before EBUSY.
+        let in_use = make_ctx().prepare(
+            &Response::OperationError {
+                code: OperationErrorCode::CameraBusy,
+                retryable: true,
+                cause: Some(OutcomeCause::CameraInUse),
+            },
+            diagnostics::CaptureEvidence {
+                reached: true,
+                capture_ms: Some(12),
+            },
+        );
+        let filed = in_use.filed().expect("CameraInUse files an entry");
+        assert_eq!(filed.cause, Some(OutcomeCause::CameraInUse));
+        assert!(
+            filed.camera.is_none(),
+            "CameraInUse must not attribute fault to the camera"
+        );
+        assert!(filed.capture_ms.is_none());
+
+        // LidClosed never reaches or blames a camera.
+        let lid_closed = make_ctx().prepare(
+            &Response::AuthResult {
+                granted: false,
+                score: 0.0,
+                live: false,
+                reason: "lid closed".into(),
+                refused_by_policy: false,
+                declined_by_gesture: false,
+                tier: None,
+                situation: "".into(),
+                cause: Some(OutcomeCause::LidClosed),
+            },
+            diagnostics::CaptureEvidence::NONE,
+        );
+        let filed = lid_closed.filed().expect("LidClosed files an entry");
+        assert_eq!(filed.cause, Some(OutcomeCause::LidClosed));
+        assert!(filed.camera.is_none(), "LidClosed must not blame a camera");
+
+        // StartupTimedOut is a camera fault and attributes the camera even
+        // before any frame stage reported.
+        let startup_timeout = make_ctx().prepare(
+            &Response::OperationError {
+                code: OperationErrorCode::StartupTimedOut,
+                retryable: false,
+                cause: Some(OutcomeCause::StartupTimedOut),
+            },
+            diagnostics::CaptureEvidence::NONE,
+        );
+        let filed = startup_timeout
+            .filed()
+            .expect("StartupTimedOut files an entry");
+        assert_eq!(filed.cause, Some(OutcomeCause::StartupTimedOut));
+        assert!(
+            filed.camera.is_some(),
+            "StartupTimedOut must attribute the camera"
+        );
     }
 
     fn catalog_enrollment_choice() -> Box<irlume_common::live_camera::EnrollmentCameraChoice> {

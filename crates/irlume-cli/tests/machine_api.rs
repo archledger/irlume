@@ -1552,6 +1552,62 @@ fn auth_camera_busy_is_typed_retryable_and_does_not_repeat_capture() {
     }
 }
 
+#[test]
+fn auth_startup_timed_out_is_typed_non_retryable_with_action_message() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = std::env::temp_dir().join(format!("irlume-auth-startup-to-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let socket = dir.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let reply = serde_json::json!({
+        "OperationError": {
+            "code": "startup-timed-out",
+            "retryable": false,
+            "cause": "startup-timed-out"
+        }
+    });
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut request)
+            .unwrap();
+        writeln!(stream, "{reply}").unwrap();
+        request
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["auth", "test", "--events=jsonl", "--user", "root"])
+        .env("IRLUME_SOCKET", &socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .output()
+        .unwrap();
+    let _ = server.join().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["event"], "error");
+    assert_eq!(events[2]["terminal"], true);
+    assert_eq!(events[2]["error"]["code"], "startup-timed-out");
+    assert_eq!(events[2]["error"]["retryable"], false);
+    let message = events[2]["error"]["message"].as_str().unwrap();
+    assert!(!message.is_empty());
+}
+
 /// Every accepted connection gets a quick startup reply; status must not send
 /// worker operations until the daemon says it is ready.
 #[test]

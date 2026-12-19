@@ -350,7 +350,8 @@
             "not-authorized",
             "operation-failed",
             "protocol-error",
-            "camera-busy"
+            "camera-busy",
+            "startup-timed-out"
           ]
         },
         "retryable": {

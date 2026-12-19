@@ -980,6 +980,7 @@ mod tests {
             guidance: false,
             extended_guidance: false,
             structured_errors: false,
+            brightness_boost_opt_in: false,
             user: "a".repeat(8 * 1024 * 1024),
             service: None,
             intent_confirmation: None,

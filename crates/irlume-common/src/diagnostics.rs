@@ -1372,6 +1372,16 @@ pub trait DiagnosticSink: Send + Sync {
     /// deadline show that advisory transition until then; `None` retires it.
     fn verification_guidance(&self, _state: Option<(crate::AuthGuidance, std::time::Instant)>) {}
 
+    /// Whether the opted-in authentication connection requested nonterminal
+    /// display brightness boost advisories during dark RGB retries.
+    fn wants_brightness_boost(&self) -> bool {
+        false
+    }
+
+    /// Request-local advisory display brightness boost state (`true` to request
+    /// boost, `false` to clear). Never written to trace or support snapshots.
+    fn brightness_boost(&self, _active: bool) {}
+
     fn emit_share_safe(&self, _kind: ShareSafeEventKind) {}
 
     fn emit_trace(&self, _kind: TraceEventKind) {}

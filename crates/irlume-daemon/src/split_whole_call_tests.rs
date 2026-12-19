@@ -303,6 +303,7 @@ mod split_whole_call {
         Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             user: user.into(),
             service: Some("login".into()),
             intent_confirmation: None,

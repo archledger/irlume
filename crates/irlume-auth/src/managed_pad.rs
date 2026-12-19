@@ -469,7 +469,7 @@ pub(super) fn run_speculative_pair_identity(
     }
 }
 
-fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
+pub(crate) fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
     match evidence {
         PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
         PadEvidence::Score(p) => !p.is_finite(),
@@ -614,6 +614,9 @@ impl Engine {
                     .map_or(deadline, |end| end.min(deadline)),
             )
         });
+        let mut boost = diagnostics
+            .wants_brightness_boost()
+            .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
         let mut state = CollectionState::new(self);
         let mut roi_session = ir_washout_roi::IrWashoutRoiSession::default();
         let mut pending_samples = 0usize;
@@ -654,6 +657,9 @@ impl Engine {
                     ..
                 })
             ) {
+                if let Some(boost) = &mut boost {
+                    boost.clear();
+                }
                 pending_samples += 1;
                 if pending_samples == VIT_PAD_VOTE_N {
                     state.retain_facts = true;
@@ -723,6 +729,14 @@ impl Engine {
                     }
                 }
                 if !roi_applied {
+                    if let (
+                        Some(boost),
+                        PreparedPairAuthentication::PresenceRefused { assessment, .. }
+                        | PreparedPairAuthentication::Ready(assessment),
+                    ) = (&mut boost, &prepared)
+                    {
+                        boost.observe_assessment(assessment);
+                    }
                     if let Some(hints) = &mut hints {
                         // Only a committed retry, after the final drain, may give advice.
                         hints.retry(

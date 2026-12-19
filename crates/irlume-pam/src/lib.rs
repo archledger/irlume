@@ -1421,6 +1421,7 @@ fn try_verify(pamh: &Pam, user: &str, intent_confirmation: Option<IntentAttestat
     match request(&Request::Authenticate {
         guidance: false,
         extended_guidance: false,
+        brightness_boost_opt_in: false,
         structured_errors: false,
         user: user.to_string(),
         service,

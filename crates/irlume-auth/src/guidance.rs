@@ -438,7 +438,10 @@ impl<'a> Guidance<'a> {
                         now
                     }
                 };
-                if now.saturating_duration_since(shown_at) >= FREEZE_DISPLAY
+                let settled = now.saturating_duration_since(self.started_at) >= INITIAL_SETTLE
+                    || current.priority() >= HIGH_PRIORITY_BYPASS_MIN;
+                if settled
+                    && now.saturating_duration_since(shown_at) >= FREEZE_DISPLAY
                     && now.saturating_duration_since(since) >= SHOW_DEBOUNCE
                 {
                     self.visible = Some((current, now));
@@ -927,6 +930,42 @@ mod tests {
                 Some((AuthGuidance::CenterFace, at(5000))),
                 Some((AuthGuidance::SingleFaceOnly, at(5000))),
                 None,
+            ]
+        );
+    }
+
+    #[test]
+    fn settle_window_blocks_low_priority_replacement_of_early_high_priority_cue() {
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(5000), start);
+
+        // High-priority TooBright appears at 100 ms (bypasses initial settle).
+        hints.retry(Some(CoachingReason::TooBright), at(0));
+        hints.retry(Some(CoachingReason::TooBright), at(100));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::TooBright, at(5000)))]
+        );
+
+        // Low-priority MoveCloser arrives at 200 ms and passes both 100 ms
+        // debounce and 600 ms freeze by 700 ms, yet must still wait for the
+        // 1000 ms settle window before replacing TooBright.
+        hints.retry(Some(CoachingReason::MoveCloser), at(200));
+        hints.retry(Some(CoachingReason::MoveCloser), at(700));
+        hints.retry(Some(CoachingReason::MoveCloser), at(999));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::TooBright, at(5000)))]
+        );
+
+        hints.retry(Some(CoachingReason::MoveCloser), at(1000));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                Some((AuthGuidance::TooBright, at(5000))),
+                Some((AuthGuidance::MoveCloser, at(5000))),
             ]
         );
     }

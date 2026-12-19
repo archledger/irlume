@@ -2323,29 +2323,137 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
     engine.vit_scores.clear();
 }
 
+struct RestoreAeEnv(Option<std::ffi::OsString>);
+impl RestoreAeEnv {
+    fn set(val: Option<&str>) -> Self {
+        let prev = std::env::var_os("IRLUME_AE_OSCILLATION_RETRY");
+        match val {
+            Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
+            None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
+        }
+        Self(prev)
+    }
+}
+impl Drop for RestoreAeEnv {
+    fn drop(&mut self) {
+        match self.0.as_ref() {
+            Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
+            None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
+        }
+    }
+}
+
+#[test]
+fn ae_retry_shares_the_held_pair_limit() {
+    let _guard = env_guard();
+    let _unset = RestoreAeEnv::set(None);
+    let mut state = shared();
+    let start = Instant::now();
+    // A frozen clock isolates the retry ceiling from the request deadline.
+    for (jump, pending, expected_calls, expected_resets) in
+        [(3, false, 65, 1), (65, false, 65, 0), (65, true, 69, 0)]
+    {
+        let mut calls = 0;
+        let mut resets = 0;
+        let result = state.engine.collect_concurrent_with_pair_roi_and_ae(
+            &mut (),
+            start + Duration::from_secs(10),
+            |engine, _, _| {
+                calls += 1;
+                assert!(calls <= 75, "collector failed to stop");
+                let brightness = if calls == jump { 230.0 } else { 80.0 };
+                if pending && calls >= jump {
+                    engine.last_sample_brightness = Some(ae_convergence::SampleFaceBrightness {
+                        rgb: Some(brightness),
+                        raw_ir: None,
+                    });
+                    return Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                        OutcomeKind::RgbPadPending,
+                        "pending",
+                    )));
+                }
+                let mut a = materialize_synthetic_pair(visible_pair_sample(engine, 1, 0.2, false));
+                a.verdict = Verdict::Uncertain;
+                a.raw_rgb_face_brightness = Some(brightness);
+                Ok(PreparedPairAuthentication::PresenceRefused {
+                    assessment: Box::new(a),
+                    kind: OutcomeKind::Uncertain,
+                    ir_washout_roi: None,
+                })
+            },
+            |_, _, _, _, _| unreachable!(),
+            |_, _| resets += 1,
+            &(),
+            || start,
+            &mut 0,
+        );
+        assert!(result.is_ok());
+        assert_eq!((calls, resets), (expected_calls, expected_resets));
+    }
+}
+
+#[test]
+fn ae_retry_requires_five_fresh_votes_and_precludes_ir_rate_renewal() {
+    let _guard = env_guard();
+    let _unset = RestoreAeEnv::set(None);
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    let start = Instant::now();
+    let mut windows = managed_pad::PairWindows::default();
+    let mut calls = 0u8;
+    let mut resets = 0;
+    let prepared = engine.collect_concurrent_with_pair_roi_and_ae(
+        &mut windows,
+        start + Duration::from_secs(10),
+        |engine, windows, _| {
+            calls += 1;
+            let at = start + Duration::from_millis(u64::from(calls));
+            let window = irlume_camera::CaptureWindow { start: at, end: at };
+            assert!(windows.advance(window, window));
+            let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+            sample.assessment.raw_rgb_face_brightness = Some(if calls == 3 { 230.0 } else { 80.0 });
+            if calls == 3 {
+                sample.assessment.verdict = Verdict::Uncertain;
+            }
+            engine
+                .prepare_pair_authentication_with(sample, |_, evidence| {
+                    Ok(materialize_synthetic_pair(evidence))
+                })
+                .map_err(CapturePathError::from)
+        },
+        |_, _, _, _, _| unreachable!(),
+        |_, _| resets += 1,
+        &(),
+        || start,
+        &mut 0,
+    );
+    let complete_vote = windows.complete_vote(&prepared);
+    let outcome = engine.finish_pair_authentication(
+        &paired_enrollment(),
+        AuthenticationPurpose::Verify,
+        None,
+        prepared,
+        None,
+        &(),
+    );
+    engine.ir_available = previous_ir;
+    assert_eq!((calls, resets), (8, 1));
+    assert!(outcome.as_ref().unwrap().granted);
+    assert!(!complete_vote);
+    assert!(!managed_pad::renewable(
+        &concurrent_mode(),
+        AuthenticationPurpose::Verify,
+        None,
+        complete_vote,
+        &outcome
+    ));
+}
+
 #[test]
 fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_touches_spoof_or_pad_errors(
 ) {
-    struct RestoreAeEnv(Option<std::ffi::OsString>);
-    impl RestoreAeEnv {
-        fn set(val: Option<&str>) -> Self {
-            let prev = std::env::var_os("IRLUME_AE_OSCILLATION_RETRY");
-            match val {
-                Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
-                None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
-            }
-            Self(prev)
-        }
-    }
-    impl Drop for RestoreAeEnv {
-        fn drop(&mut self) {
-            match self.0.as_ref() {
-                Some(v) => std::env::set_var("IRLUME_AE_OSCILLATION_RETRY", v),
-                None => std::env::remove_var("IRLUME_AE_OSCILLATION_RETRY"),
-            }
-        }
-    }
-
     let _guard = env_guard();
     let _unset = RestoreAeEnv::set(None);
     let mut s = shared();
@@ -2689,8 +2797,9 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
     // 7. Deadline budget check rejects AE retry when remaining < costliest_sample + 250ms,
     // including when an unsuccessful on_washout_roi call consumes remaining time.
     {
-        let tight_deadline = start + Duration::from_millis(600);
+        let tight_deadline = start + Duration::from_millis(675);
         let mut tight_resets = 0usize;
+        let mut roi_calls = 0;
         let mut idx = 0usize;
         let clk = std::cell::Cell::new(start);
         let _ = engine
@@ -2712,8 +2821,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                             "pending",
                         )));
                     }
-                    // At t=300ms, remaining=300ms (< costliest 100ms + 250ms = 350ms),
-                    // and after Rejected ROI burns 50ms remaining=250ms -> no AE retry.
+                    // Rejected ROI takes the budget from 375 ms to 325 ms, below the 350 ms minimum.
                     let mut a =
                         materialize_synthetic_pair(visible_pair_sample(engine, 3, 0.2, false));
                     a.verdict = Verdict::Uncertain;
@@ -2733,6 +2841,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
                     Ok(PreparedPairAuthentication::Ready(Box::new(a)))
                 },
                 |_, _, _, _, _| {
+                    roi_calls += 1;
                     clk.set(clk.get() + Duration::from_millis(50));
                     Ok(irlume_camera::ir_roi::RoiApplyOutcome::Rejected)
                 },
@@ -2743,6 +2852,7 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
             )
             .ok()
             .expect("tight deadline case must settle");
+        assert_eq!(roi_calls, 1);
         assert_eq!(
             tight_resets, 0,
             "AE oscillation retry must not fire when remaining < costliest_sample + settle_overhead"

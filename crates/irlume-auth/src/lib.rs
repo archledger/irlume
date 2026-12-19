@@ -13734,13 +13734,8 @@ fn colliding_profile(
     best
 }
 
-/// Mean luma (0–255) and the fraction of near-white ("hot") pixels inside `bbox`
-/// of an RGB image. The hot fraction is a basic RGB-PAD cue: emissive screens
-/// and glossy prints blow out highlights, so an unusually high fraction is a
-/// Mean RGB luma and specular fraction inside `bbox` only when `bbox` is finite,
-/// overlaps at least one in-frame integer pixel, and `rgb` holds the full
-/// `w * h * 3` buffer. Returns `None` instead of a `0.0` sentinel on absent,
-/// degenerate, off-frame, or truncated inputs.
+/// Mean luma and near-white fraction (a screen/glare cue) in the visible face box.
+/// Truncated frames and non-finite or empty regions provide no measurement.
 fn rgb_luma_stats_opt(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<(f32, f32)> {
     if !bbox.iter().all(|v| v.is_finite()) {
         return None;
@@ -13780,7 +13775,6 @@ fn rgb_luma_stats_opt(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<(f3
     (mean.is_finite() && spec.is_finite()).then_some((mean, spec))
 }
 
-/// (deterrent-grade) screen/glare signal.
 #[cfg(test)]
 fn rgb_luma_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> (f32, f32) {
     rgb_luma_stats_opt(rgb, w, h, bbox).unwrap_or((0.0, 0.0))

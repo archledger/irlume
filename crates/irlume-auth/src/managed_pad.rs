@@ -721,11 +721,13 @@ impl Engine {
                     let remaining = deadline.saturating_duration_since(now());
                     let min_budget = costliest_sample
                         .saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD);
-                    if ae_convergence::ae_oscillation_retry_enabled()
+                    if presence_retries < MAX_HELD_PRESENCE_RETRIES
+                        && ae_convergence::ae_oscillation_retry_enabled()
                         && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
                         && brightness_tracker.is_oscillating()
                         && remaining >= min_budget
                     {
+                        presence_retries += 1;
                         *exposure_retries_used += 1;
                         pending_samples = 0;
                         state.engine.vit_scores.clear();
@@ -758,88 +760,66 @@ impl Engine {
                 state.engine.vit_scores.clear();
                 pending_samples = 0;
                 let mut remaining = deadline.saturating_duration_since(now());
-                let min_ae_budget =
-                    costliest_sample.saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD);
-                let ae_kind_allowed =
-                    matches!(retry_kind, OutcomeKind::NoFace | OutcomeKind::Uncertain);
-                let mut ae_retry_eligible = ae_kind_allowed
-                    && ae_convergence::ae_oscillation_retry_enabled()
-                    && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
-                    && brightness_tracker.is_oscillating()
-                    && remaining >= min_ae_budget;
-                let presence_budget_ok = presence_retries < MAX_HELD_PRESENCE_RETRIES
-                    && !remaining.is_zero()
-                    && remaining >= costliest_sample;
-                if !presence_budget_ok && !ae_retry_eligible {
+                if presence_retries >= MAX_HELD_PRESENCE_RETRIES
+                    || remaining.is_zero()
+                    || remaining < costliest_sample
+                {
                     state.retain_facts = true;
                     return Ok(prepared);
                 }
                 let mut roi_applied = false;
-                let mut roi_invoked = false;
-                if presence_budget_ok {
-                    if let PreparedPairAuthentication::PresenceRefused {
-                        ir_washout_roi: Some(washout),
-                        ..
-                    } = &prepared
+                if let PreparedPairAuthentication::PresenceRefused {
+                    ir_washout_roi: Some(washout),
+                    ..
+                } = &prepared
+                {
+                    let roi_now = now();
+                    if let Some(settle_cap) =
+                        roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
                     {
-                        let roi_now = now();
-                        if let Some(settle_cap) =
-                            roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
-                        {
-                            roi_invoked = true;
-                            let mut guidance_cleared = false;
-                            let outcome = on_washout_roi(
-                                state.engine,
-                                pair,
-                                *washout,
-                                settle_cap,
-                                &mut || {
-                                    if let Some(hints) = &mut hints {
-                                        hints.retry(None, now());
-                                        guidance_cleared = true;
-                                    }
-                                },
-                            )?;
-                            let post_settle_now = now();
-                            let applied =
-                                roi_session.record_outcome(*washout, outcome, post_settle_now);
-                            if applied {
-                                roi_applied = true;
-                                // ADR-0048 interaction: discard pre-ROI samples so the
-                                // newly settled post-ROI exposure never trips a spurious
-                                // AE-oscillation retry.
-                                brightness_tracker.clear();
-                                if !guidance_cleared {
-                                    if let Some(hints) = &mut hints {
-                                        hints.retry(None, post_settle_now);
-                                    }
+                        let mut guidance_cleared = false;
+                        let outcome =
+                            on_washout_roi(state.engine, pair, *washout, settle_cap, &mut || {
+                                if let Some(hints) = &mut hints {
+                                    hints.retry(None, now());
+                                    guidance_cleared = true;
                                 }
-                                state.engine.vit_scores.clear();
-                                state.engine.check_request_active()?;
-                                if post_settle_now >= deadline {
-                                    state.engine.last_attempt_situation =
-                                        Some(AttemptSituation::TimedOut);
-                                    return Err(irlume_common::Error::DeadlineExpired.into());
+                            })?;
+                        let post_settle_now = now();
+                        roi_applied =
+                            roi_session.record_outcome(*washout, outcome, post_settle_now);
+                        if roi_applied {
+                            // Pre-ROI samples describe the old exposure.
+                            brightness_tracker.clear();
+                            if !guidance_cleared {
+                                if let Some(hints) = &mut hints {
+                                    hints.retry(None, post_settle_now);
                                 }
-                            } else {
-                                state.engine.check_request_active()?;
-                                remaining = deadline.saturating_duration_since(post_settle_now);
-                                if remaining.is_zero() {
-                                    state.engine.last_attempt_situation =
-                                        Some(AttemptSituation::TimedOut);
-                                    return Err(irlume_common::Error::DeadlineExpired.into());
-                                }
-                                ae_retry_eligible = ae_kind_allowed
-                                    && ae_convergence::ae_oscillation_retry_enabled()
-                                    && *exposure_retries_used
-                                        < ae_convergence::MAX_AE_OSCILLATION_RETRIES
-                                    && brightness_tracker.is_oscillating()
-                                    && remaining >= min_ae_budget;
                             }
+                            state.engine.vit_scores.clear();
+                        }
+                        state.engine.check_request_active()?;
+                        remaining = deadline.saturating_duration_since(post_settle_now);
+                        if remaining.is_zero() {
+                            state.engine.last_attempt_situation = Some(AttemptSituation::TimedOut);
+                            return Err(irlume_common::Error::DeadlineExpired.into());
+                        }
+                        if !roi_applied && remaining < costliest_sample {
+                            state.retain_facts = true;
+                            return Ok(prepared);
                         }
                     }
                 }
-                if !roi_applied && ae_retry_eligible {
+                presence_retries += 1;
+                if !roi_applied
+                    && matches!(retry_kind, OutcomeKind::NoFace | OutcomeKind::Uncertain)
+                    && ae_convergence::ae_oscillation_retry_enabled()
+                    && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
+                    && brightness_tracker.is_oscillating()
+                    && remaining
+                        >= costliest_sample
+                            .saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD)
+                {
                     *exposure_retries_used += 1;
                     on_ae_oscillation_reset(state.engine, pair);
                     let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
@@ -850,11 +830,6 @@ impl Engine {
                         costliest_sample.as_millis()
                     );
                 } else {
-                    if roi_invoked && !roi_applied && remaining < costliest_sample {
-                        state.retain_facts = true;
-                        return Ok(prepared);
-                    }
-                    presence_retries += 1;
                     irlume_common::dlog!(
                         "managed-pad: held-pair presence retry {presence_retries} after {retry_kind:?} ({}ms left, costliest sample {}ms)",
                         remaining.as_millis(),

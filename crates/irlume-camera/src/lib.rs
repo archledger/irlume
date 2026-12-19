@@ -4833,33 +4833,27 @@ fn drain_pair_frame<S: ValidatedStream>(
     drain_pair_frame_timestamp(stream, device).map(|_| ())
 }
 
-fn poll_ready_within<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+fn poll_ready_with<'a, S: CameraState>(
     stream: &mut TrackedStream<CameraStateStream<'a, S>>,
-    timeout_ms: i32,
+    wait_ready: impl FnOnce(&mut S::Claim<'a>) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     stream.control.check_io()?;
     let native = stream
         .stream
         .as_mut()
         .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?;
-    let poll = native
-        .state
-        .require_dequeue_boundary(native.dev)
-        .and_then(|()| {
-            native
-                .inner
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
-                .wait_ready_for(timeout_ms)
-        });
+    let poll = native.check_dequeue_boundary().and_then(|()| {
+        let inner = native
+            .inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?;
+        wait_ready(inner)
+    });
     // Cancellation wins, but an observed transport failure still revokes
     // the cached rate even on paths without a paired capture owner.
     let control = stream.control.check_io();
     let ready = match poll {
-        Ok(ready) if control.is_ok() => native
-            .state
-            .require_dequeue_boundary(native.dev)
-            .map(|()| ready),
+        Ok(ready) if control.is_ok() => native.check_dequeue_boundary().map(|()| ready),
         result => result,
     };
     if ready.is_err() {
@@ -4867,6 +4861,13 @@ fn poll_ready_within<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
     }
     control?;
     ready
+}
+
+fn poll_ready_within<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+    stream: &mut TrackedStream<CameraStateStream<'a, S>>,
+    timeout_ms: i32,
+) -> std::io::Result<bool> {
+    poll_ready_with(stream, |inner| inner.wait_ready_for(timeout_ms))
 }
 
 fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
@@ -28878,6 +28879,78 @@ mod tests {
             ir_recover.contains("self._roi.set_producer("),
             "IrSession::recover must refresh _roi producer"
         );
+
+        let poll_body = source_body(lib, "\nfn poll_ready_with<");
+        assert!(
+            poll_body.contains("native.check_dequeue_boundary()")
+                && !poll_body.contains("require_dequeue_boundary"),
+            "poll_ready_with must track privacy refusals via check_dequeue_boundary"
+        );
+        let wait_body = source_body(&lib[ir_impl_idx..], "\n    fn wait_ready_until(&mut self");
+        assert!(
+            wait_body.contains("take_privacy_refusal()")
+                && wait_body.contains("stop_after_privacy_refusal("),
+            "IrSession::wait_ready_until must run stop_after_privacy_refusal on privacy refusal"
+        );
+    }
+
+    #[test]
+    fn poll_ready_with_tracks_pre_and_post_poll_privacy_refusal() {
+        let format = fake_format(b"GREY");
+
+        // Pre-poll privacy refusal: sets privacy_refused, skips wait_ready, and
+        // returns the privacy boundary error.
+        let (mut state1, calls1) = FakeCameraState::new(format);
+        state1.fail_dequeue_boundary_at = Some(1);
+        let stream1 = CameraStateStream::open(state1, "/dev/fake-ir", &(), &format)
+            .expect("open fake stream");
+        let mut tracked1 = TrackedStream::new(stream1, test_rate_config(contracts::StreamRole::Ir));
+        let mut waited1 = false;
+        let err1 = poll_ready_with(&mut tracked1, |_| {
+            waited1 = true;
+            Ok(true)
+        })
+        .expect_err("pre-poll privacy refusal must fail");
+        assert!(
+            !waited1,
+            "wait_ready must not run after pre-poll privacy refusal"
+        );
+        assert!(
+            is_privacy_boundary_error(&err1),
+            "expected privacy error: {err1}"
+        );
+        assert!(
+            tracked1.stream.as_ref().unwrap().privacy_refused(),
+            "pre-poll privacy refusal must set privacy_refused"
+        );
+        assert!(tracked1.stream.as_mut().unwrap().take_privacy_refusal());
+        assert!(!tracked1.stream.as_ref().unwrap().privacy_refused());
+        assert!(calls1.borrow().contains(&"privacy_refusal"));
+
+        // Post-poll privacy refusal: wait_ready runs, post-poll check fails,
+        // privacy_refused is set so IrSession::wait_ready_until tears down.
+        let (mut state2, calls2) = FakeCameraState::new(format);
+        state2.fail_dequeue_boundary_at = Some(2);
+        let stream2 = CameraStateStream::open(state2, "/dev/fake-ir", &(), &format)
+            .expect("open fake stream");
+        let mut tracked2 = TrackedStream::new(stream2, test_rate_config(contracts::StreamRole::Ir));
+        let mut waited2 = false;
+        let err2 = poll_ready_with(&mut tracked2, |_| {
+            waited2 = true;
+            Ok(true)
+        })
+        .expect_err("post-poll privacy refusal must fail");
+        assert!(waited2, "wait_ready runs before post-poll privacy check");
+        assert!(
+            is_privacy_boundary_error(&err2),
+            "expected privacy error: {err2}"
+        );
+        assert!(
+            tracked2.stream.as_ref().unwrap().privacy_refused(),
+            "post-poll privacy refusal must set privacy_refused"
+        );
+        assert!(tracked2.stream.as_mut().unwrap().take_privacy_refusal());
+        assert!(calls2.borrow().contains(&"privacy_refusal"));
     }
 
     #[test]

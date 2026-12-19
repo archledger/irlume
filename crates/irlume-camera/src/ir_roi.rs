@@ -501,14 +501,23 @@ impl RoiStoreSlot {
             rect: rec.displaced_rect,
             auto: rec.displaced_auto,
         };
+        let applied = RoiPair {
+            rect: rec.applied_rect,
+            auto: rec.applied_auto,
+        };
         let prev_equals_displaced = rec.previous_applied().is_some_and(|prev| prev == displaced);
+        // Write #2 is allowed to target the original displaced pair while Write #1
+        // is still armed (`previous_applied.is_some()`). Reject `applied == displaced`
+        // only when no earlier distinct applied pair is being transitioned away from.
+        let invalid_applied_equals_displaced = applied == displaced
+            && !(rec.state == RoiWriteState::Prepared && rec.previous_applied().is_some());
         if rec.schema_version != SCHEMA_VERSION
             || rec.descriptor_sha256 != self.descriptor_sha256
             || rec.usb_id != self.usb_id
             || rec.interface_number != self.interface_number
             || rec.serial != self.serial
             || rec.usb_devpath != self.usb_devpath
-            || (rec.applied_rect == rec.displaced_rect && rec.applied_auto == rec.displaced_auto)
+            || invalid_applied_equals_displaced
             || prev_equals_displaced
         {
             return Err("store_conflict");
@@ -967,6 +976,16 @@ impl RoiSessionCore {
         let confirmed =
             readback_cur.is_some_and(|cur| cur.matches_masked(target_pair, caps.max_auto));
         if confirmed {
+            if target_pair.matches_masked(caps.displaced, caps.max_auto) {
+                // Write #2 moved hardware back to the original displaced ROI:
+                // nothing remains to restore on Drop or crash recovery.
+                self.armed = None;
+                if let Some(slot) = self.store.as_ref() {
+                    slot.remove_record();
+                }
+                irlume_common::dlog!("{}: roi_applied (returned to displaced)", self.endpoint);
+                return RoiApplyOutcome::Applied;
+            }
             self.armed = Some(ArmedRoi {
                 applied: target_pair,
                 displaced: caps.displaced,
@@ -2679,7 +2698,111 @@ mod tests {
         assert_eq!(mock4.cur_pair.get(), orig);
         assert!(!d4.join(format!("{}.json", filing_key(&id))).exists());
 
-        for d in [d1, d2a, d2b, d3, d4] {
+        // Case 5a: Write #2 targeting `orig` (displaced) crashed BEFORE Write #2 SET
+        // (CUR == p1 == previous_applied): reclaim_orphaned_on_open_with restores `orig`.
+        let d5a = temp_store("prepared-write2-to-displaced-before-set-open");
+        write_prepared(&d5a, orig, Some(p1));
+        let mock5a = MockRoiTransport::asus_default();
+        mock5a.cur_pair.set(p1);
+        let mut c5a = RoiSessionCore::new("/dev/video2".into());
+        assert!(c5a.reclaim_orphaned_on_open_with(
+            &mock5a,
+            &d5a,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert_eq!(mock5a.cur_pair.get(), orig);
+        assert!(!d5a.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 5b: Write #2 targeting `orig` crashed BEFORE Write #2 SET: ensure_probed
+        // also accepts the record, preserves `orig`, and restores on Drop/restore_now.
+        let d5b = temp_store("prepared-write2-to-displaced-before-set-probe");
+        write_prepared(&d5b, orig, Some(p1));
+        let mock5b = MockRoiTransport::asus_default();
+        mock5b.cur_pair.set(p1);
+        let mut c5b = RoiSessionCore::new("/dev/video2".into());
+        let caps5b = c5b
+            .ensure_probed(&mock5b, &d5b, Some(&id), Some(true))
+            .expect("probe accepts write2-to-displaced prepared record");
+        assert_eq!(caps5b.displaced, orig);
+        assert!(c5b.restore_now(&mock5b, || true));
+        assert_eq!(mock5b.cur_pair.get(), orig);
+        assert!(!d5b.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 6a & 6b: Write #2 targeting `orig` crashed AFTER Write #2 SET
+        // (CUR == orig already): both reclaim_orphaned_on_open_with and ensure_probed
+        // unlink cleanly with ZERO SET ioctls.
+        let d6a = temp_store("prepared-write2-to-displaced-after-set-open");
+        write_prepared(&d6a, orig, Some(p1));
+        let mock6a = MockRoiTransport::asus_default();
+        mock6a.cur_pair.set(orig);
+        let mut c6a = RoiSessionCore::new("/dev/video2".into());
+        assert!(!c6a.reclaim_orphaned_on_open_with(
+            &mock6a,
+            &d6a,
+            Some(&id),
+            Some(true),
+            || true,
+            || true
+        ));
+        assert!(mock6a.writes.borrow().is_empty());
+        assert!(!d6a.join(format!("{}.json", filing_key(&id))).exists());
+
+        let d6b = temp_store("prepared-write2-to-displaced-after-set-probe");
+        write_prepared(&d6b, orig, Some(p1));
+        let mock6b = MockRoiTransport::asus_default();
+        mock6b.cur_pair.set(orig);
+        let mut c6b = RoiSessionCore::new("/dev/video2".into());
+        let caps6b = c6b
+            .ensure_probed(&mock6b, &d6b, Some(&id), Some(true))
+            .expect("probe accepts already-at-displaced prepared record");
+        assert_eq!(caps6b.displaced, orig);
+        assert!(mock6b.writes.borrow().is_empty());
+        assert!(c6b.armed.is_none());
+        assert!(!d6b.join(format!("{}.json", filing_key(&id))).exists());
+
+        // Case 7: Live Write #2 moving hardware back to `orig` disarms and unlinks cleanly.
+        let d7 = temp_store("live-write2-returns-to-displaced");
+        let mock7 = MockRoiTransport::asus_default();
+        let initial_target =
+            compute_inner_face_roi([0.25, 0.25, 0.75, 0.75], mock7.max_pair.get().rect).unwrap();
+        let displaced_for_w2 = RoiPair {
+            rect: initial_target,
+            auto: V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE,
+        };
+        mock7.cur_pair.set(displaced_for_w2);
+        let mut c7 = RoiSessionCore::new("/dev/video2".into());
+        assert_eq!(
+            c7.apply_with(
+                [0.10, 0.10, 0.50, 0.50],
+                &mock7,
+                &d7,
+                Some(&id),
+                Some(true),
+                || true,
+                || true
+            ),
+            RoiApplyOutcome::Applied
+        );
+        assert!(c7.armed.is_some());
+        assert_eq!(
+            c7.apply_with(
+                [0.25, 0.25, 0.75, 0.75],
+                &mock7,
+                &d7,
+                Some(&id),
+                Some(true),
+                || true,
+                || true
+            ),
+            RoiApplyOutcome::Applied
+        );
+        assert!(c7.armed.is_none());
+        assert!(!d7.join(format!("{}.json", filing_key(&id))).exists());
+
+        for d in [d1, d2a, d2b, d3, d4, d5a, d5b, d6a, d6b, d7] {
             let _ = std::fs::remove_dir_all(&d);
         }
     }

@@ -845,6 +845,99 @@ fn clock_telemetry_faq_2_12_slave_ratio_and_anchor_resets() {
 }
 
 #[test]
+fn clock_telemetry_latched_one_second_stc_wrap_keeps_fast_forward_steps() {
+    let clk = 15_000_000u32;
+
+    // Latch the FAQ 2.23 one-second STC modulus with a 10 ms step at the
+    // driven rate, then take five 400 ms steps (2010 ms of SOF in total).
+    let drive = |ticks_per_ms: u32| -> UvcClockTelemetry {
+        let mut tel = UvcClockTelemetry::new(clk);
+        let mut stc = 14_990_000u32;
+        let mut sof = 1900u16;
+        let mut ns = 1_000_000_000u64;
+        tel.observe(sample(0, None, ns, sof, Some(stc), Some(sof), false));
+        for (idx, dt) in [10u16, 400, 400, 400, 400, 400].into_iter().enumerate() {
+            stc = (stc + ticks_per_ms * u32::from(dt)) % clk;
+            sof = (sof + dt) & 0x07FF;
+            ns += u64::from(dt) * 1_000_000;
+            tel.observe(sample(
+                ((idx + 1) & 1) as u8,
+                None,
+                ns,
+                sof,
+                Some(stc),
+                Some(sof),
+                false,
+            ));
+        }
+        tel
+    };
+
+    // A 1.5x clock advances 9_000_000 ticks per 400 ms step, past half the
+    // one-second modulus; it is forward progress, not a backward jump.
+    let fast = drive(22_500).snapshot();
+    assert_eq!(fast.stc_wrap, Some(u64::from(clk)));
+    assert_eq!(fast.accum_sof_ms, 2010);
+    assert_eq!(fast.accum_stc_ticks, 22_500 * 2010);
+    assert_eq!(fast.clock_slave_ratio, Some(1.5));
+    assert!(fast.clock_slope_out_of_range);
+
+    let near_limit = drive(28_500).snapshot();
+    assert_eq!(near_limit.accum_sof_ms, 2010);
+    assert!((near_limit.clock_slave_ratio.unwrap() - 1.9).abs() < 1e-12);
+    assert!(near_limit.clock_slope_out_of_range);
+
+    // Nominal and slow clocks read the same as before.
+    let nominal = drive(15_000).snapshot();
+    assert_eq!(nominal.stc_wrap, Some(u64::from(clk)));
+    assert_eq!(nominal.accum_sof_ms, 2010);
+    assert_eq!(nominal.clock_slave_ratio, Some(1.0));
+    assert!(!nominal.clock_slope_out_of_range);
+
+    let slow = drive(7_500).snapshot();
+    assert_eq!(slow.stc_wrap, Some(u64::from(clk)));
+    assert_eq!(slow.accum_sof_ms, 2010);
+    assert_eq!(slow.clock_slave_ratio, Some(0.5));
+    assert!(slow.clock_slope_out_of_range);
+
+    // A small backward STC step under the latched modulus is still rejected.
+    let mut glitch = drive(15_000);
+    let before = glitch.snapshot();
+    let stc = 14_990_000u32.wrapping_add(15_000 * 2010) % clk;
+    let sof = (1900 + 2010 + 100) & 0x07FF;
+    glitch.observe(sample(
+        1,
+        None,
+        1_000_000_000 + 2110 * 1_000_000,
+        sof,
+        Some((stc + clk - 50_000) % clk),
+        Some(sof),
+        false,
+    ));
+    let after = glitch.snapshot();
+    assert_eq!(after.stc_wrap, Some(u64::from(clk)));
+    assert_eq!(after.accum_sof_ms, before.accum_sof_ms);
+    assert_eq!(after.accum_stc_ticks, before.accum_stc_ticks);
+
+    // A frozen STC over a full 500 ms step is half a modulus either way from
+    // nominal; it reads as 0 ticks, not as a 2.0x clock.
+    let mut frozen = drive(15_000);
+    let sof = (1900 + 2010 + 500) & 0x07FF;
+    frozen.observe(sample(
+        1,
+        None,
+        1_000_000_000 + 2510 * 1_000_000,
+        sof,
+        Some(stc),
+        Some(sof),
+        false,
+    ));
+    let frozen = frozen.snapshot();
+    assert_eq!(frozen.accum_sof_ms, 2510);
+    assert_eq!(frozen.accum_stc_ticks, 15_000 * 2010);
+}
+
+#[test]
 fn clock_telemetry_fid_alternation_and_same_fid_counts_are_nonfatal() {
     let mut tel = UvcClockTelemetry::new(15_000_000);
     // Sequence of FIDs: 0, 1, 1 (dropped frame), 0, 1, 1, 1 ->

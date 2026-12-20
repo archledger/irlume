@@ -458,6 +458,27 @@ pub fn wrap_delta(new: u32, old: u32, modulus: u64) -> Option<i64> {
     i64::try_from(diff).ok()
 }
 
+/// Re-read a symmetric [`wrap_delta`] `SCR.STC` step around the advance the
+/// nominal clock predicts for `d_sof_ms`, so a forward step longer than half
+/// the modulus is not taken for a backward jump.
+///
+/// Under the FAQ 2.23 one-second modulus this reads rates from
+/// `1 - 500 / d_sof_ms` up to, not including, `1 + 500 / d_sof_ms` times
+/// nominal (0.0x to under 2.0x at the 500 ms anchor gap limit, so a frozen
+/// STC still reads 0); faster clocks alias and cannot be told apart from a
+/// wrap. The `2^32` modulus is unaffected in practice. The caller uses the
+/// result only for `1..=500` ms steps.
+fn stc_step_near_nominal(d_stc: i64, d_sof_ms: i64, clock_frequency_hz: u32, modulus: u64) -> i128 {
+    let d_stc = i128::from(d_stc);
+    let modulus = i128::from(modulus);
+    let nominal = i128::from(d_sof_ms) * i128::from(clock_frequency_hz) / 1000;
+    if (d_stc - nominal) * 2 < -modulus {
+        d_stc + modulus
+    } else {
+        d_stc
+    }
+}
+
 /// Accepted range for UVC device-side delay `(SCR.STC - PTS)` in nanoseconds.
 const DEVICE_DELAY_MIN_NS: i128 = -50_000_000;
 const DEVICE_DELAY_MAX_NS: i128 = 500_000_000;
@@ -685,18 +706,25 @@ impl UvcClockTelemetry {
                                 // accounted when SOF advances instead of being dropped.
                                 return;
                             }
+                            let d_stc = stc_step_near_nominal(
+                                d_stc,
+                                d_sof,
+                                self.clock_frequency_hz,
+                                stc_modulus,
+                            );
                             if d_stc >= 0 && (1..=SCR_ANCHOR_MAX_GAP_MS).contains(&d_sof) {
                                 // Guard against single-frame STC jump glitches (> 10x nominal
                                 // clock rate) poisoning the session-wide accumulator, while
-                                // preserving genuine 0.0x..=10.0x clock drift detection.
+                                // keeping 0.0x..=10.0x drift that the STC modulus can resolve
+                                // (see `stc_step_near_nominal`).
                                 let plausible_step = self.clock_frequency_hz == 0
-                                    || i128::from(d_stc) * 1000
+                                    || d_stc * 1000
                                         <= i128::from(d_sof)
                                             * i128::from(self.clock_frequency_hz)
                                             * 10;
                                 if plausible_step {
                                     self.accum_stc_ticks =
-                                        self.accum_stc_ticks.saturating_add(i128::from(d_stc));
+                                        self.accum_stc_ticks.saturating_add(d_stc);
                                     self.accum_sof_ms =
                                         self.accum_sof_ms.saturating_add(i128::from(d_sof));
                                 }

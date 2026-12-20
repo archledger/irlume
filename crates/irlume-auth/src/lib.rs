@@ -201,13 +201,8 @@ pub struct Engine {
     /// sessions have been released, reported by the guard that outlives the
     /// request's camera handles and lease.
     finalization_started: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// Asked between whole captures: "should this long operation stop now?".
-    ///
-    /// The daemon points this at its arbiter so an enrolment yields the camera
-    /// to an authentication. `None` (the CLI, tests) never stops. It is polled
-    /// only at a boundary where nothing is half-written, never mid-capture and
-    /// never mid-inference: stopping an operation is a scheduling decision, not
-    /// a way to abandon a device or a session.
+    /// Enrollment yields between captures and between driver calls during IR preflight.
+    /// Running authentication ignores scheduling yields and checks its own cancellation.
     stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// This request was abandoned, independently of higher-priority queued work.
     request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -1648,7 +1643,13 @@ pub fn apply_known_ir_emitter_subject_region(
     device: &str,
     det: &mut irlume_vision::Detector,
 ) -> irlume_common::Result<bool> {
-    let frame = irlume_camera::capture_ir(device)?;
+    ir_preflight_frame(irlume_camera::capture_ir(device)?, det)
+}
+
+fn ir_preflight_frame(
+    frame: irlume_camera::Frame,
+    det: &mut Detector,
+) -> irlume_common::Result<bool> {
     let grey_rgb = irlume_camera::grey_to_rgb(&frame.data);
     let faces = det.detect(&align::RgbView {
         data: &grey_rgb,
@@ -5640,12 +5641,8 @@ impl Engine {
         ));
     }
 
-    /// Point the engine at a signal asked between whole captures, so a long
-    /// operation can yield the camera to an authentication.
-    ///
-    /// Only the daemon sets this. It is a request, not a kill: the check happens
-    /// at boundaries where nothing is half-written, so a stopped operation
-    /// persists nothing and the caller retries.
+    /// Let long operations yield the camera to an authentication.
+    /// Checks run outside driver calls, inference and profile writes.
     pub fn set_stop_signal(&mut self, signal: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
         self.stop_requested = Some(signal);
     }
@@ -5826,6 +5823,24 @@ impl Engine {
             None => irlume_camera::CaptureControl::with_progress(progress),
         };
         control.with_deadline(self.authentication_deadline)
+    }
+
+    /// Prepare a one-shot IR check that can yield to authentication at driver boundaries.
+    /// Constructing the check only copies the worker signals; the caller controls when capture starts.
+    pub fn enrollment_ir_preflight<'a>(
+        &self,
+        device: &'a str,
+    ) -> impl FnOnce(&mut Detector) -> irlume_common::Result<bool> + 'a {
+        let control = preemptible_capture_control(
+            self.capture_progress(),
+            self.request_cancelled.clone(),
+            self.stop_requested.clone(),
+        );
+        move |det| {
+            let (frame, _) = irlume_camera::capture_ir_with_stats_and_control(device, &control)?;
+            control.check()?;
+            ir_preflight_frame(frame, det)
+        }
     }
 
     /// Run delivered-rate camera diagnostics under the engine's configured
@@ -12064,7 +12079,7 @@ impl Engine {
             }
             let added = captured.len().min(room);
             let live_binding = self.resolve_commit_binding(&captured)?;
-            let numbers = reserve_scan_numbers(&mut enr, added, false)?;
+            let mut reserved = reserve_scan_names(&mut enr, added, false)?.into_iter();
             // Merging into an existing profile updates registration only when
             // the live pair matches the enrollment's complete camera binding
             // (or backfills an unbound legacy enrollment), preserving any
@@ -12076,7 +12091,7 @@ impl Engine {
             let captured_at = irlume_core::storage::capture_time_now();
             let max_gen = enr.profiles[idx].max_generation_in(&self.embed_space);
             let merge_generation = (max_gen > 0).then_some(max_gen);
-            for (offset, s) in captured.into_iter().take(room).enumerate() {
+            for s in captured.into_iter().take(room) {
                 let scan_ambient_lit = s
                     .ambient_share
                     .filter(|v| v.is_finite())
@@ -12084,7 +12099,9 @@ impl Engine {
                 if scan_ambient_lit == Some(true) {
                     ambient_lit += 1;
                 }
-                let sname = automatic_scan_name(&enr.profiles[idx], numbers, offset);
+                let sname = reserved
+                    .next()
+                    .unwrap_or_else(|| enr.profiles[idx].next_scan_name());
                 added_scans.push(sname.clone());
                 let ir_space = s.ir.as_ref().map(|_| self.ir_space.clone());
                 enr.profiles[idx].scans.push(FaceScan {
@@ -12136,7 +12153,7 @@ impl Engine {
         let name = profile_name.unwrap_or_else(|| enr.next_profile_name());
         let fresh_enrollment = enr.profiles.is_empty();
         let live_binding = self.resolve_commit_binding(&captured)?;
-        let numbers = reserve_scan_numbers(&mut enr, captured.len(), false)?;
+        let mut reserved = reserve_scan_names(&mut enr, captured.len(), false)?.into_iter();
         // Fit IR-to-RGB registration from this capture's paired landmarks when
         // the live pair matches this enrollment's complete camera binding (or
         // binds an unbound enrollment); clear an existing registration ONLY on
@@ -12154,7 +12171,7 @@ impl Engine {
         // One capture session, one date (ADR-0030 §2); an added camera's
         // scans are captured here too and keep it in the camera store.
         let captured_at = irlume_core::storage::capture_time_now();
-        for (offset, s) in captured.into_iter().enumerate() {
+        for s in captured {
             let scan_ambient_lit = s
                 .ambient_share
                 .filter(|v| v.is_finite())
@@ -12162,7 +12179,7 @@ impl Engine {
             if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
-            let sname = automatic_scan_name(&prof, numbers, offset);
+            let sname = reserved.next().unwrap_or_else(|| prof.next_scan_name());
             let ir_space = s.ir.as_ref().map(|_| self.ir_space.clone());
             prof.scans.push(FaceScan {
                 name: sname,
@@ -12862,7 +12879,7 @@ impl Engine {
                 (captured.len(), Some(next_gen))
             }
         };
-        let numbers = reserve_scan_numbers(enr, captured.len(), evict_count > 0)?;
+        let mut reserved = reserve_scan_names(enr, captured.len(), evict_count > 0)?.into_iter();
         if evict_count > 0 {
             let evicted = enr.profiles[idx].evict_oldest_in(&self.embed_space, evict_count);
             if evicted != evict_count {
@@ -12880,7 +12897,7 @@ impl Engine {
         let mut ambient_lit = 0usize;
         // One capture session, one date (ADR-0030 §2).
         let captured_at = storage::capture_time_now();
-        for (offset, c) in captured.into_iter().enumerate() {
+        for c in captured {
             let scan_ambient_lit = c
                 .ambient_share
                 .filter(|v| v.is_finite())
@@ -12888,7 +12905,9 @@ impl Engine {
             if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
-            let sname = automatic_scan_name(&enr.profiles[idx], numbers, offset);
+            let sname = reserved
+                .next()
+                .unwrap_or_else(|| enr.profiles[idx].next_scan_name());
             let ir_space = c.ir.as_ref().map(|_| self.ir_space.clone());
             enr.profiles[idx].scans.push(FaceScan {
                 name: sname.clone(),
@@ -14024,43 +14043,35 @@ fn scan_room_in(profile: &irlume_core::storage::FaceProfile, space: &str) -> usi
     irlume_core::storage::MAX_SCANS_PER_PROFILE.saturating_sub(profile.scans_in(space))
 }
 
-// A pending deletion identifies a scan by name. Reserve the whole batch before
-// eviction, and keep numbering across recognizers even when scans are renamed.
-fn reserve_scan_numbers(
+// Pending deletions use names. Keep a separate sequence from legacy "Face Scan N"
+// and check editable labels for collisions before evicting anything.
+fn reserve_scan_names(
     enr: &mut irlume_core::storage::Enrollment,
     count: usize,
     replacing: bool,
-) -> irlume_common::Result<Option<u64>> {
+) -> irlume_common::Result<Vec<String>> {
     if !replacing && enr.last_scan_number.is_none() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let last = enr
+    let occupied: std::collections::HashSet<_> = enr
         .profiles
         .iter()
         .flat_map(|p| &p.scans)
-        .filter_map(|s| s.name.strip_prefix("Face Scan ")?.parse::<u64>().ok())
-        .chain(enr.last_scan_number)
-        .max()
-        .unwrap_or(0);
-    let end = u64::try_from(count)
-        .ok()
-        .and_then(|n| last.checked_add(n))
-        .ok_or_else(|| {
+        .map(|s| s.name.as_str())
+        .collect();
+    let mut last = enr.last_scan_number.unwrap_or(0);
+    let mut names = Vec::with_capacity(count);
+    while names.len() < count {
+        last = last.checked_add(1).ok_or_else(|| {
             irlume_common::Error::Protocol("scan numbers exhausted; no scans were saved".into())
         })?;
-    enr.last_scan_number = Some(end);
-    Ok(Some(last))
-}
-
-fn automatic_scan_name(
-    profile: &irlume_core::storage::FaceProfile,
-    numbers: Option<u64>,
-    offset: usize,
-) -> String {
-    match numbers {
-        Some(last) => format!("Face Scan {}", last + offset as u64 + 1),
-        None => profile.next_scan_name(),
+        let name = format!("Face Scan R{last}");
+        if !occupied.contains(name.as_str()) {
+            names.push(name);
+        }
     }
+    enr.last_scan_number = Some(last);
+    Ok(names)
 }
 
 /// Capture and commit plan for `Engine::add_scan_prepared`.
@@ -14725,7 +14736,17 @@ fn build_diagnostics_capture_control(
     stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     compare_formats: bool,
 ) -> irlume_camera::CaptureControl {
-    let control = match (request_cancelled, stop_requested) {
+    preemptible_capture_control(progress, request_cancelled, stop_requested).with_deadline(Some(
+        std::time::Instant::now() + diagnostics_budget(compare_formats),
+    ))
+}
+
+fn preemptible_capture_control(
+    progress: irlume_camera::Progress,
+    request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> irlume_camera::CaptureControl {
+    match (request_cancelled, stop_requested) {
         (None, None) => irlume_camera::CaptureControl::with_progress(progress),
         (Some(req), None) => irlume_camera::CaptureControl::new(progress, req),
         (None, Some(stop)) => irlume_camera::CaptureControl::new(progress, stop),
@@ -14733,10 +14754,7 @@ fn build_diagnostics_capture_control(
             progress,
             std::sync::Arc::new(move || req() || stop()),
         ),
-    };
-    control.with_deadline(Some(
-        std::time::Instant::now() + diagnostics_budget(compare_formats),
-    ))
+    }
 }
 
 #[cfg(test)]
@@ -21817,6 +21835,28 @@ mod engine_tests {
     }
 
     #[test]
+    fn enrollment_ir_preflight_honors_yield_and_disconnect_before_camera_open() {
+        let _guard = env_guard();
+        let mut s = shared();
+        for disconnect in [true, false] {
+            let old_cancel = s.engine.request_cancelled.take();
+            let old_stop = s.engine.stop_requested.take();
+            s.engine
+                .set_request_cancel_signal(std::sync::Arc::new(move || disconnect));
+            s.engine
+                .set_stop_signal(std::sync::Arc::new(move || !disconnect));
+            let probe = s.engine.enrollment_ir_preflight("/nonexistent/irlume-ir");
+            let result = probe(&mut s.engine.det);
+            s.engine.stop_requested = old_stop;
+            s.engine.request_cancelled = old_cancel;
+            assert!(
+                matches!(result, Err(irlume_common::Error::Preempted(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn subject_region_preflight_is_dark_only_for_a_present_unlit_face() {
         use super::ir_preflight_subject_lit;
         // #613's camera: the whole frame reads ~20 while the lit face reads
@@ -24820,7 +24860,31 @@ mod engine_tests {
             );
         }
 
-        enr.profiles[0].scans[0].name = format!("Face Scan {}", u64::MAX - 1);
+        // A display name can occupy a candidate, but cannot set the next number.
+        let last = enr.last_scan_number.unwrap();
+        let collision = format!("Face Scan R{}", last + 1);
+        enr.profiles[0].scans[0].name = collision.clone();
+        enr.profiles[0].scans[1].name = format!("Face Scan {}", u64::MAX - 1);
+        enr.profiles[0].scans[2].name = format!("Face Scan R{}", u64::MAX);
+        let plan = plan_add_scan(&enr, 0, 2, true, &space).unwrap();
+        let out = s
+            .engine
+            .with_test_binding(binding.clone(), |engine| {
+                engine.commit_added_scans_after_capture(
+                    &mut enr,
+                    0,
+                    "Primary",
+                    plan,
+                    captured(),
+                    &(),
+                )
+            })
+            .expect("a user-supplied number cannot exhaust the allocator");
+        assert!(!out.added_scans.contains(&collision));
+        assert_eq!(enr.last_scan_number, Some(last + 3));
+
+        // Only the persisted counter can exhaust the range.
+        enr.last_scan_number = Some(u64::MAX - 1);
         let before = enr.profiles[0]
             .scans
             .iter()
@@ -24831,6 +24895,7 @@ mod engine_tests {
             engine.commit_added_scans_after_capture(&mut enr, 0, "Primary", plan, captured(), &())
         });
         assert!(matches!(result, Err(irlume_common::Error::Protocol(_))));
+        assert_eq!(enr.last_scan_number, Some(u64::MAX - 1));
         assert!(enr.profiles[0].scans.iter().map(|s| &s.name).eq(&before));
     }
 

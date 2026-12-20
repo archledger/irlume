@@ -26,7 +26,7 @@
 //!
 //! What this deliberately does not do is preempt by force. An operation already
 //! running is ASKED to stop, through [`CancelToken`], and it answers at its own
-//! next safe boundary: between whole captures, where nothing is half-written.
+//! next safe boundary, including between driver calls during IR preflight.
 //! Nothing here unwinds a thread, closes a device out from under a capture, or
 //! interrupts an ONNX session.
 //!
@@ -245,9 +245,8 @@ impl Refusal {
 
 /// A cooperative stop signal for long camera loops.
 ///
-/// Enrolment captures many scans and may retry each one. The boundary between
-/// two whole captures is where stopping is safe, and it is the only place this
-/// is honored. A scheduling yield is separate from the current client leaving:
+/// Enrollment yields between captures and between driver calls in IR preflight.
+/// A scheduling yield is separate from the current client leaving:
 /// queued authentication must not interrupt running authentication, while a
 /// departed client's own request must stop. Neither interrupts a capture inside
 /// V4L2 or an inference session, or fires while a profile is half-written.

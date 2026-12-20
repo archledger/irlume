@@ -191,10 +191,14 @@ All notable changes to irlume are documented here. This project adheres to
   checks before evicting oldest eligible scans, and refits per-profile IR
   calibration while keeping `scaled_threshold` FAR bounds and `ADR-0017`
   auth-time immutability untouched. After the first replacement, the
-  enrollment reserves new scan numbers across profiles and recognizers
-  so automatic names do not reuse evicted ones. Keep refreshed enrollments
+  enrollment starts a `Face Scan R1`, `Face Scan R2` sequence across profiles
+  and recognizers. Display names cannot set the counter. Keep refreshed enrollments
   read-only on older daemons: their writes discard the refresh history and
   the last reserved scan number.
+
+- Let enrollment IR preflight yield to a waiting authentication or a client
+  disconnect between driver calls (#117). A failed check remains inconclusive
+  (#618).
 
 - Add additive optional six-bin heuristic frontal pose spread histograms
   (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark

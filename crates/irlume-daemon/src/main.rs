@@ -2097,7 +2097,7 @@ fn main() {
                     .spawn(move || {
                         let _status_lifetime = status_lifetime;
                         let _live_worker_lifetime = diagnostic_state.live().worker_lifetime();
-                        // The engine asks this between whole captures, so a long
+                        // The engine polls at safe boundaries, so a long
                         // enrolment yields the camera to an authentication instead of
                         // making it wait for ten scans, and the watchdog (#141) reads
                         // the same signal so both agree on what "still working" means.
@@ -3685,9 +3685,9 @@ fn first_nonroot_unseal(uid: u32) -> bool {
 // ---------------------------------------------------------------------------
 // Wedged-capture watchdog (issue #141).
 //
-// Cooperative cancellation (#117 stage 2) checks a stop signal before opening
-// the device and between whole captures, which covers everything that reaches a
-// yield point. A capture already inside a V4L2 call or an inference session has
+// Cooperative cancellation (#117 stage 2) checks before camera open, between
+// captures and between driver calls during IR preflight. A capture already
+// inside a V4L2 call or an inference session has
 // no such point: if the driver never returns, the worker never comes back, and
 // an authentication queued behind it waits indefinitely. No amount of scheduling
 // fixes that, because there is nothing to schedule against.
@@ -8687,14 +8687,19 @@ fn enrollment_capture_uses_ir<E>(emitter: &Result<bool, E>) -> bool {
     !matches!(emitter, Ok(false))
 }
 
-fn prepare_enrollment_ir(device: &str, det: &mut irlume_auth::Detector) -> bool {
-    prepare_enrollment_ir_selected(device, det, None)
+fn prepare_enrollment_ir<'a>(
+    engine: &irlume_auth::Engine,
+    device: &'a str,
+    expected: Option<&'a irlume_auth::lease::OrdinaryLeaseRequest>,
+) -> impl FnOnce(&mut irlume_auth::Detector) -> bool + 'a {
+    let probe = engine.enrollment_ir_preflight(device);
+    move |det| prepare_enrollment_ir_selected(device, expected, || probe(det))
 }
 
 fn prepare_enrollment_ir_selected(
     device: &str,
-    det: &mut irlume_auth::Detector,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    probe: impl FnOnce() -> irlume_common::Result<bool>,
 ) -> bool {
     let _ = irlume_auth::handle_suspend_resume_if_needed();
     let emitter = if let Some(expected) = expected {
@@ -8707,11 +8712,11 @@ fn prepare_enrollment_ir_selected(
         .map_err(|error| irlume_common::Error::Hardware(error.to_string()))
         .and_then(|operation| {
             operation
-                .run(|| irlume_auth::apply_known_ir_emitter_subject_region(device, det))
+                .run(probe)
                 .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
         })
     } else {
-        irlume_auth::apply_known_ir_emitter_subject_region(device, det)
+        probe()
     };
     match &emitter {
         Ok(true) => {}
@@ -11559,9 +11564,7 @@ fn dispatch_after_authorization(
                     )
                 },
                 || {
-                    let preflight = |det: &mut irlume_auth::Detector| {
-                        prepare_enrollment_ir_selected(&ir_dev, det, expected.as_ref())
-                    };
+                    let preflight = prepare_enrollment_ir(engine, &ir_dev, expected.as_ref());
                     let result = if let Some(observer) = session {
                         engine.enroll_profile_observed(
                             &user, profile, want, preflight, scope, observer,
@@ -11684,7 +11687,7 @@ fn dispatch_after_authorization(
                 _ => unreachable!(),
             };
             let ir_dev = engine.ir_device().to_owned();
-            let preflight = |det: &mut irlume_auth::Detector| prepare_enrollment_ir(&ir_dev, det);
+            let preflight = prepare_enrollment_ir(engine, &ir_dev, None);
             let result = if let Some(observer) = session {
                 engine.add_scan_observed_with_prune(
                     &user,
@@ -12919,9 +12922,7 @@ fn add_camera_group(
             )
         },
         || {
-            let preflight = |det: &mut irlume_auth::Detector| {
-                prepare_enrollment_ir_selected(&ir_dev, det, expected.as_ref())
-            };
+            let preflight = prepare_enrollment_ir(engine, &ir_dev, expected.as_ref());
             match engine.add_camera_group_observed(
                 &user,
                 profile.clone(),

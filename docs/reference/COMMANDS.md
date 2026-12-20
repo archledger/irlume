@@ -88,8 +88,9 @@ issued scan number for the whole enrollment. If that happened, the next
 refresh starts at the first round's limit. Dismiss pending confirmations
 and review your scans before requesting another replacement.
 
-After the first replacement, automatic scan numbers increase across profiles
-and recognizers. Numbers can have gaps. To select a profile or scan whose
+The first replacement starts a new sequence of automatic names (`Face Scan R1`,
+`Face Scan R2`, and so on) across profiles and recognizers. The daemon skips
+names already in use. To select a profile or scan whose
 name starts with `--`, use `--profile=NAME` or `--scan=NAME`.
 
 On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.

@@ -122,13 +122,15 @@ use (new glasses, facial hair, lighting shifts) without needing a full
     oldest-first by `(generation, scan_index)`.
   - Capture target is clamped to `count.clamp(1, evictable.min(budget))`.
   - A delete confirmation identifies a scan by its profile and name.
-    Before the first eviction, reserve numbers above the highest `Face Scan N`
-    across the enrollment. Store the last reserved number in the optional
-    `Enrollment::last_scan_number` field. Later additions, merges and refreshes
-    advance it across all profiles and recognizers, even after a rename or
-    deletion. An enrollment without a replacement keeps first-free numbering
-    and omits the field. Explicit renames and a full enrollment reset remain
-    outside this automatic numbering guarantee.
+    The first replacement starts a separate `Face Scan R1`, `Face Scan R2`,
+    ... sequence. Reserve the batch before eviction. Skip labels in use
+    across all profiles and recognizers. Only the stored counter advances
+    the sequence; a user-chosen label can occupy a name but cannot set the
+    counter. Later additions, merges and refreshes continue from the optional
+    `Enrollment::last_scan_number` even after a rename or deletion. An
+    enrollment without a replacement keeps first-free `Face Scan N` numbering
+    and omits the field. Explicit renames, deleting the entire enrollment
+    and a full reset remain outside this automatic numbering guarantee.
   - Capture, short-capture refusal, anti-mixing (`foreign_owner_in_capture`),
     cancellation (`observer.check`), preemption (`should_stop`), and
     camera-binding continuity (`captured_binding` / `resolve_commit_binding`)

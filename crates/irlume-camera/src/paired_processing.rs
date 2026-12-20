@@ -193,7 +193,7 @@ pub fn discard_pair_until_ready(
     let result = discard_until_ready(
         stop,
         budget,
-        || rgb_lease.run_active(|| rgb.discard_frame()),
+        || rgb_lease.run_active(|| rgb.discard_startup_frame()),
         || ir_lease.run_active(|| ir.discard_frame()),
     );
     finish_processing(result, || check_controls(rgb, ir), || check_leases(rgb, ir))
@@ -730,6 +730,43 @@ fn post_load_rgb_service_discards_without_the_blocking_warm_up() {
     assert!(body.contains("require_endpoint"), "{body}");
     for call in ["self.discard_frame()", "self.warm_up()", "self.burst("] {
         assert!(!body.contains(call), "the RGB service must not call {call}");
+    }
+}
+
+#[test]
+fn startup_wait_charges_one_rgb_frame_per_budget_unit() {
+    // `discard_frame` first runs any owed AE warm-up, several frames for one
+    // unit of the bound. The startup wait must dequeue one frame per unit.
+    let source = include_str!("paired_processing.rs");
+    let start = source
+        .find("pub fn discard_pair_until_ready(")
+        .expect("startup wait");
+    let body = &source[start..start + source[start..].find("\n}\n").expect("function end")];
+    assert!(body.contains("rgb.discard_startup_frame()"), "{body}");
+    assert!(!body.contains("rgb.discard_frame()"), "{body}");
+
+    let lib = include_str!("lib.rs");
+    let start = lib
+        .find("pub(crate) fn discard_startup_frame(&mut self)")
+        .expect("RGB startup discard");
+    let helper = &lib[start..start + lib[start..].find("\n    }\n").expect("method end")];
+    let reset = helper
+        .find("self.ensure_post_streamon_rgb_roi_reset();")
+        .expect("the pending stale-ROI reset still runs during the wait");
+    let drain = helper
+        .find("drain_pair_frame(&mut self.stream, &self.cam.device)")
+        .expect("one validated frame");
+    assert!(reset < drain, "{helper}");
+    assert!(helper.contains("require_endpoint"), "{helper}");
+    for call in [
+        "self.warm_up()",
+        "warm_up_ae_discards(",
+        "self.discard_frame()",
+    ] {
+        assert!(
+            !helper.contains(call),
+            "the startup discard must not call {call}"
+        );
     }
 }
 

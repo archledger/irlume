@@ -10379,6 +10379,23 @@ impl<'a> RgbSession<'a> {
         drain_pair_frame(&mut self.stream, &self.cam.device)
     }
 
+    /// Consume exactly one validated frame during the overlapped startup wait,
+    /// so each call spends one unit of the startup drain bound. A pending
+    /// stale-ROI reset runs first, as in [`Self::warm_up`], but the AE warm-up
+    /// discards do not: the frames drained here count toward them, and the
+    /// first burst discards only what remains.
+    ///
+    /// # Errors
+    /// Preserves lease, rate, continuity and transport refusals.
+    pub(crate) fn discard_startup_frame(&mut self) -> irlume_common::Result<()> {
+        self.cam
+            .lease
+            .require_endpoint(&self.cam.device)
+            .map_err(|error| Error::Hardware(error.to_string()))?;
+        self.ensure_post_streamon_rgb_roi_reset();
+        drain_pair_frame(&mut self.stream, &self.cam.device)
+    }
+
     /// Consume one validated RGB frame while paired processing runs, retaining
     /// the freshest bounded post-AE-warmup tail for the next burst (ADR-0021
     /// inter-vote drain retention).
@@ -35318,6 +35335,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_drains_count_toward_the_rgb_ae_warm_up() {
+        // The overlapped startup wait drains single frames; the first burst's
+        // warm-up then discards only the AE frames still owed.
+        for (drained, owed) in [(0_u64, 1 + AE_WARMUP), (4, AE_WARMUP - 3), (10, 0)] {
+            let mut rgb = rate_fill_fixture(contracts::StreamRole::Rgb, 64, 66_667);
+            rgb.next().unwrap(); // the rate fill's last frame starts the epoch
+            let baseline = rgb.sound_observations;
+            for _ in 0..drained {
+                drain_pair_frame(&mut rgb, "fixture").unwrap();
+            }
+            assert_eq!(rgb.sound_observations - baseline, drained);
+            let before = rgb.sound_observations;
+            warm_up_ae_discards(&mut rgb, AE_WARMUP, baseline, "fixture", || Ok(())).unwrap();
+            assert_eq!(
+                usize::try_from(rgb.sound_observations - before).unwrap(),
+                owed,
+                "after {drained} startup drains"
+            );
+        }
     }
 
     #[test]

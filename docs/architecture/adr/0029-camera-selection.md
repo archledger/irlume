@@ -593,7 +593,11 @@ publish capture context or schedule markers.
 If the loader is still running after rate establishment, discard frames from
 both queues until it finishes. Clear retained startup frames before draining.
 The existing drain bound, cancellation, privacy and lease checks apply.
-Only the subsequent join and authorization can allow collection.
+Only the subsequent join and authorization can allow collection. Each discard
+dequeues one validated frame and spends one unit of the bound. On the RGB
+queue a pending stale-ROI reset runs first, but the AE warm-up discards do
+not: the frames discarded during the wait count toward them, and the first
+burst discards only what remains.
 
 Post-load service: the join and authorization then run on the request thread
 while two scoped workers keep both queues serviced, so authorization never

@@ -595,9 +595,15 @@ impl<'a> ActiveGuidance<'a> {
 /// with `verdict != Verdict::Spoof`, no PAD failure, and no blowout or
 /// `ExposureUnmeasurable` refusal. Unconditionally clears to `active: false`
 /// on recovery, `Live`, `Spoof`, PAD failure, cancellation, or drop.
+///
+/// The managed collector reports retries it has already committed. The
+/// RGB-only paths report how an attempt ended before their retry loop
+/// decides; such a dark attempt is held until [`Self::admit_retry`].
 pub(super) struct BrightnessBoostGuard<'a> {
     sink: &'a dyn DiagnosticSink,
     dark_streak: usize,
+    /// A dark RGB-only attempt the retry loop has not yet followed with another.
+    held_dark: bool,
     active: bool,
 }
 
@@ -606,6 +612,7 @@ impl<'a> BrightnessBoostGuard<'a> {
         Self {
             sink,
             dark_streak: 0,
+            held_dark: false,
             active: false,
         }
     }
@@ -643,8 +650,35 @@ impl<'a> BrightnessBoostGuard<'a> {
         }
     }
 
+    /// The RGB-only retry loop started another attempt: a held dark attempt
+    /// becomes a dark retry now. A final attempt is never followed by this.
+    pub(super) fn admit_retry(&mut self) {
+        if std::mem::take(&mut self.held_dark) {
+            self.record_dark_retry();
+        }
+    }
+
+    /// An eager RGB-only attempt ended. Recovery clears now; a dark attempt
+    /// waits for [`Self::admit_retry`].
+    pub(super) fn observe_rgb_attempt(&mut self, assessment: &crate::Assessment) {
+        if self.observe_group_sample(assessment) {
+            self.held_dark = true;
+        }
+    }
+
+    /// A grouped RGB-only batch refused. One ending dark that the loop may
+    /// retry waits for [`Self::admit_retry`]; any other refusal clears.
+    pub(super) fn finish_rgb_group(&mut self, last_dark: bool, retryable: bool) {
+        if last_dark && retryable {
+            self.held_dark = true;
+        } else {
+            self.clear();
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.dark_streak = 0;
+        self.held_dark = false;
         if std::mem::take(&mut self.active) {
             self.sink.brightness_boost(false);
         }
@@ -1541,6 +1575,48 @@ mod tests {
             assert_eq!(*grouped_sink.0.lock().unwrap(), [true]);
             guard.observe_group_sample(&recovered);
             assert_eq!(*grouped_sink.0.lock().unwrap(), [true, false]);
+        }
+
+        // RGB-only attempts: a dark attempt counts once the loop starts the
+        // next one; a final or non-retryable one never counts.
+        let held_sink = BoostSink::default();
+        {
+            let mut guard = BrightnessBoostGuard::new(&held_sink);
+            let dark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            let lit = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                true,
+                120.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            guard.admit_retry();
+            for _ in 0..3 {
+                guard.observe_rgb_attempt(&dark);
+                guard.admit_retry();
+            }
+            guard.observe_rgb_attempt(&dark);
+            assert!(held_sink.0.lock().unwrap().is_empty(), "held, not counted");
+            // A refusal the loop will not retry drops the held attempt and streak.
+            guard.finish_rgb_group(true, false);
+            guard.admit_retry();
+            for _ in 0..3 {
+                guard.finish_rgb_group(true, true);
+                guard.admit_retry();
+            }
+            guard.finish_rgb_group(true, true);
+            assert!(held_sink.0.lock().unwrap().is_empty());
+            guard.admit_retry();
+            assert_eq!(*held_sink.0.lock().unwrap(), [true]);
+            guard.observe_rgb_attempt(&lit);
+            guard.admit_retry();
+            assert_eq!(*held_sink.0.lock().unwrap(), [true, false]);
         }
 
         let sink = BoostSink::default();

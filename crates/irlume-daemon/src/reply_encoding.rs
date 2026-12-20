@@ -78,12 +78,32 @@ pub(super) fn prepare_line<T: Serialize + ?Sized>(response: &T) -> io::Result<Ze
 ///
 /// Returns a preparation, admission, socket-write or flush error.
 pub(super) fn respond_admitted(
-    mut stream: UnixStream,
+    stream: UnixStream,
     response: &Response,
     admit: impl FnOnce(&UnixStream) -> io::Result<()>,
 ) -> io::Result<()> {
+    respond_admitted_after(stream, None, response, admit)
+}
+
+/// [`respond_admitted`], preceded by a complete nonterminal `prelude` line
+/// in the same admitted write: a refused admission sends neither line, and a
+/// failed prelude write is never followed by the response.
+///
+/// # Errors
+///
+/// Returns a preparation, admission, socket-write or flush error.
+pub(super) fn respond_admitted_after(
+    mut stream: UnixStream,
+    prelude: Option<&Response>,
+    response: &Response,
+    admit: impl FnOnce(&UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
+    let prelude = prelude.map(prepare_line).transpose()?;
     let json = prepare_line(response)?;
     admit(&stream)?;
+    if let Some(prelude) = &prelude {
+        stream.write_all(prelude)?;
+    }
     stream.write_all(&json)?;
     stream.flush()
 }

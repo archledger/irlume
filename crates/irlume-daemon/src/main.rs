@@ -135,7 +135,7 @@ mod trace_stream;
 mod users;
 mod worker_wait;
 
-use reply_encoding::respond_admitted;
+use reply_encoding::{respond_admitted, respond_admitted_after};
 
 /// Release checksums of the bundled models (models/SHA256SUMS, committed next
 /// to the weights and embedded at build time).
@@ -3353,13 +3353,24 @@ impl WorkerReply {
         }
     }
 
-    fn respond(mut self, stream: UnixStream) -> std::io::Result<()> {
+    fn respond(self, stream: UnixStream) -> std::io::Result<()> {
+        self.respond_after(stream, None)
+    }
+
+    /// [`Self::respond`], preceded by a nonterminal `prelude` line inside
+    /// this reply's own admitted write and write budget: a reply withheld at
+    /// admission sends neither line.
+    fn respond_after(
+        mut self,
+        stream: UnixStream,
+        prelude: Option<&Response>,
+    ) -> std::io::Result<()> {
         let Some(completion) = self
             .completion
             .take()
             .filter(|_| is_face_grant(&self.response))
         else {
-            let result = respond(stream, &self.response);
+            let result = respond_admitted_after(stream, prelude, &self.response, |_| Ok(()));
             if let Some(filing) = self.filing.take() {
                 filing.commit();
             }
@@ -3369,7 +3380,7 @@ impl WorkerReply {
             if let FacePublicationBoundary::Account(Err(error)) = &completion.face_publication {
                 Err(std::io::Error::other(error.to_string()))
             } else {
-                respond_admitted(stream, &self.response, |stream| {
+                respond_admitted_after(stream, prelude, &self.response, |stream| {
                     let timeout = completion
                         .window
                         .remaining()

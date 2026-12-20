@@ -9535,11 +9535,12 @@ impl Engine {
                     .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
                 let mut costliest_attempt = std::time::Duration::ZERO;
                 return self
-                    .authentication_attempt_loop_with(
+                    .boosted_attempt_loop_with(
                         deadline,
                         window,
                         &mut costliest_attempt,
-                        |engine| {
+                        boost.as_mut(),
+                        |engine, boost| {
                             emit_attempt_schedule(&capture_mode, ir_available, diagnostics);
                             (
                                 Self::run_camera_operation(&camera_operation, || {
@@ -9550,7 +9551,7 @@ impl Engine {
                                         rgb_cam,
                                         deadline,
                                         diagnostics,
-                                        boost.as_mut(),
+                                        boost,
                                     )
                                 }),
                                 false,
@@ -9665,7 +9666,7 @@ impl Engine {
         capture_mode: &CaptureModeSelection,
         camera_operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
-        mut brightness_boost: Option<&mut guidance::BrightnessBoostGuard<'d>>,
+        brightness_boost: Option<&mut guidance::BrightnessBoostGuard<'d>>,
         costliest_attempt: &mut std::time::Duration,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -9674,11 +9675,12 @@ impl Engine {
     ) {
         let mut first = true;
         let mut exposure_retries_used = 0usize;
-        self.authentication_attempt_loop_with(
+        self.boosted_attempt_loop_with(
             deadline,
             window,
             costliest_attempt,
-            |engine| {
+            brightness_boost,
+            |engine, brightness_boost| {
                 let first_attempt = std::mem::take(&mut first);
                 emit_attempt_schedule(capture_mode, engine.ir_available, diagnostics);
                 let mut held_pair_failed = false;
@@ -9729,7 +9731,7 @@ impl Engine {
                                 operation: Some(camera_operation),
                                 held_pair_failed: Some(&mut held_pair_failed),
                                 diagnostics,
-                                brightness_boost: brightness_boost.as_deref_mut(),
+                                brightness_boost,
                             },
                         )
                     })
@@ -9737,6 +9739,36 @@ impl Engine {
                 (result, held_pair_failed, deferred)
             },
             std::time::Instant::now,
+        )
+    }
+
+    /// [`Self::authentication_attempt_loop_with`] for RGB-only attempts that
+    /// carry the request's brightness boost guard. The loop starts another
+    /// attempt only after it admitted a retry and passed its cancellation and
+    /// deadline checks, so the guard learns of an admitted retry here.
+    fn boosted_attempt_loop_with<'g, D>(
+        &mut self,
+        deadline: std::time::Instant,
+        window: u64,
+        costliest_attempt: &mut std::time::Duration,
+        mut boost: Option<&mut guidance::BrightnessBoostGuard<'g>>,
+        mut capture_attempt: impl FnMut(
+            &mut Self,
+            Option<&mut guidance::BrightnessBoostGuard<'g>>,
+        ) -> (irlume_common::Result<Outcome>, bool, Option<D>),
+        now: impl Fn() -> std::time::Instant,
+    ) -> (irlume_common::Result<Outcome>, bool, Option<D>) {
+        self.authentication_attempt_loop_with(
+            deadline,
+            window,
+            costliest_attempt,
+            |engine| {
+                if let Some(guard) = boost.as_deref_mut() {
+                    guard.admit_retry();
+                }
+                capture_attempt(engine, boost.as_deref_mut())
+            },
+            now,
         )
     }
 
@@ -9977,7 +10009,7 @@ impl Engine {
                 // The one-shot helper opened and released its own sessions.
                 self.arm_finalization();
                 if let Some(guard) = brightness_boost {
-                    guard.observe_assessment(&a);
+                    guard.observe_rgb_attempt(&a);
                 }
                 self.last_attempt_facts = AttemptFacts::from_assessment(&a);
                 return self.authenticate_assessment(enr, purpose, service, a, diagnostics);

@@ -522,6 +522,47 @@ impl Engine {
         )
     }
 
+    /// One grouped RGB-only batch as the request's brightness boost guard
+    /// sees it: every sample is observed, a recovered or admitted batch
+    /// clears, and a refused batch ending on a dark sample is reported to
+    /// the guard with whether the retry loop may run another attempt.
+    pub(super) fn evaluate_grouped_rgb_batch_with<T>(
+        &mut self,
+        samples: Vec<T>,
+        deadline: Instant,
+        mut boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
+        mut assess: impl FnMut(&mut Self, T) -> irlume_common::Result<DeferredAssessment<PairIdentity>>,
+        materialize: impl FnMut(
+            &mut Self,
+            DeferredAssessment<PairIdentity>,
+        ) -> irlume_common::Result<Assessment>,
+        now: impl Fn() -> Instant,
+    ) -> irlume_common::Result<PreparedGroup> {
+        let mut last_dark = false;
+        let prepared = self.evaluate_grouped_rgb_samples_with(
+            samples,
+            deadline,
+            |engine, sample| {
+                let evidence = assess(engine, sample)?;
+                if let Some(guard) = boost.as_deref_mut() {
+                    last_dark = guard.observe_group_sample(&evidence.assessment);
+                }
+                Ok(evidence)
+            },
+            materialize,
+            now,
+        )?;
+        if let Some(guard) = boost {
+            match &prepared {
+                PreparedGroup::Refused(outcome) => {
+                    guard.finish_rgb_group(last_dark, presence_retryable(outcome));
+                }
+                PreparedGroup::Ready(_) => guard.clear(),
+            }
+        }
+        Ok(prepared)
+    }
+
     fn evaluate_grouped_samples_ex<T, I>(
         &mut self,
         samples: Vec<T>,
@@ -908,7 +949,7 @@ impl Engine {
         rgb: &irlume_camera::RgbCamera,
         deadline: Instant,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-        mut boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
+        boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
     ) -> irlume_common::Result<Outcome> {
         self.begin_grouped_attempt();
         if Instant::now() >= deadline {
@@ -942,37 +983,19 @@ impl Engine {
             frames.len(),
             started.elapsed().as_millis()
         );
-        let mut last_dark = false;
         let prepared = in_grouped_evaluation(diagnostics, || {
-            self.evaluate_grouped_rgb_samples_with(
+            self.evaluate_grouped_rgb_batch_with(
                 frames,
                 deadline,
-                |engine, frame| {
-                    let ev = engine.assess_rgb_only_frame_deferred(frame, diagnostics)?;
-                    if let Some(guard) = boost.as_deref_mut() {
-                        last_dark = guard.observe_group_sample(&ev.assessment);
-                    }
-                    Ok(ev)
-                },
+                boost,
+                |engine, frame| engine.assess_rgb_only_frame_deferred(frame, diagnostics),
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
                 Instant::now,
             )
         })?;
         match prepared {
-            PreparedGroup::Refused(outcome) => {
-                if let Some(guard) = boost {
-                    if last_dark && presence_retryable(&outcome) {
-                        guard.record_dark_retry();
-                    } else {
-                        guard.clear();
-                    }
-                }
-                Ok(outcome)
-            }
+            PreparedGroup::Refused(outcome) => Ok(outcome),
             PreparedGroup::Ready(a) => {
-                if let Some(guard) = boost {
-                    guard.clear();
-                }
                 if Instant::now() >= deadline {
                     self.vit_scores.clear();
                     return Ok(expired());

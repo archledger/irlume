@@ -2410,6 +2410,10 @@ pub struct CameraGroupProfileSummary {
 /// during a single detailed-guidance verification exchange.
 pub const MAX_GUIDANCE_EVENTS: usize = 32;
 
+/// Maximum number of `Response::BrightnessBoost` frames accepted or emitted
+/// during a single opted-in authentication, including the final clear.
+pub const MAX_BRIGHTNESS_BOOST_EVENTS: usize = 64;
+
 /// Advisory transitions for an opted-in verification. None is a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthGuidance {
@@ -2486,8 +2490,9 @@ pub enum Response {
     /// Nonterminal, only before an opted-in verification reply.
     AuthGuidance(AuthGuidance),
     /// Nonterminal advisory brightness-boost signal, emitted ONLY when
-    /// `Request::Authenticate { brightness_boost_opt_in: true, .. }` was sent
-    /// and unconditionally cleared (`active: false`) before the terminal reply.
+    /// `Request::Authenticate { brightness_boost_opt_in: true, .. }` was sent,
+    /// at most [`MAX_BRIGHTNESS_BOOST_EVENTS`] frames per request, and
+    /// unconditionally cleared (`active: false`) before the terminal reply.
     /// The daemon itself holds zero display backlight privileges; an opted-in
     /// desktop session/greeter applies and restores brightness locally.
     BrightnessBoost {

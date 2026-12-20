@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 use super::*;
-use crate::{AuthGuidance, MAX_GUIDANCE_EVENTS};
+use crate::{AuthGuidance, MAX_BRIGHTNESS_BOOST_EVENTS, MAX_GUIDANCE_EVENTS};
 use std::time::Instant;
 
 pub(super) fn guided_request(user: String) -> Request {
@@ -315,8 +315,6 @@ impl GuidanceReaderState {
         }
     }
 }
-
-const MAX_BRIGHTNESS_BOOST_EVENTS: usize = 64;
 
 fn read_guided_with_flag(
     stream: &UnixStream,

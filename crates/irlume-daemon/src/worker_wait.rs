@@ -9,7 +9,7 @@ use super::{
 };
 use crate::diagnostics::{OperationScope, VerificationHint};
 use irlume_common::AuthGuidance;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,9 @@ pub(super) struct Notification {
     /// never compete with `MAX_GUIDANCE_EVENTS` or the reserved `Clear` slot.
     brightness_boost: Option<Arc<AtomicBool>>,
     boost_shown: bool,
+    /// Boost frames written, within the reader's per-request
+    /// `MAX_BRIGHTNESS_BOOST_EVENTS`, whose last slot stays free for a clear.
+    boost_events: usize,
 }
 
 impl Notification {
@@ -58,29 +61,27 @@ impl Notification {
         if self.boost_shown == desired {
             return Ok(());
         }
+        // A raise needs a slot for its clear; the reader rejects any frame
+        // past the budget, and with it the terminal reply.
+        if desired && self.boost_events + 2 > irlume_common::MAX_BRIGHTNESS_BOOST_EVENTS {
+            return Ok(());
+        }
         if send_brightness_boost(desired, |line| {
             enrollment_session::try_write_optional(stream, line)
         })? {
             self.boost_shown = desired;
+            self.boost_events += 1;
         }
         Ok(())
     }
 
-    /// Ensure any active brightness-boost advisory is cleared to `false` on the
-    /// client stream strictly before writing a terminal reply (`AuthResult` or
-    /// error), using a blocking write so `EAGAIN` cannot drop the clear frame.
-    fn clear_brightness_boost_before_terminal(
-        &mut self,
-        mut stream: &UnixStream,
-    ) -> io::Result<()> {
-        if !self.boost_shown {
-            return Ok(());
-        }
-        let mut line = serde_json::to_vec(&Response::BrightnessBoost { active: false })?;
-        line.push(b'\n');
-        stream.write_all(&line)?;
-        self.boost_shown = false;
-        Ok(())
+    /// The clear a terminal reply must carry ahead of itself while a boost
+    /// is shown. It is written inside that reply's admitted write, so it
+    /// shares the reply's admission and write budget and never follows a
+    /// withheld reply; the client also clears on a stream end.
+    fn terminal_brightness_boost_clear(&self) -> Option<Response> {
+        self.boost_shown
+            .then_some(Response::BrightnessBoost { active: false })
     }
 
     fn pump_guidance(&mut self, stream: &UnixStream, now: Instant) -> io::Result<()> {
@@ -201,6 +202,7 @@ pub(super) fn channel(notify: bool) -> (ReplySender, Receiver<WorkerReply>, Opti
             sent_events: 0,
             brightness_boost: None,
             boost_shown: false,
+            boost_events: 0,
         }),
         _ => None,
     };
@@ -242,8 +244,7 @@ pub(super) fn wait_verification(
         let interrupted = n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
         // Preserve the normal reply's admission, single write and accounting even on a tie.
         if let Ok(reply) = answer.try_recv() {
-            wake.clear_brightness_boost_before_terminal(&stream)?;
-            return reply.respond(stream);
+            return reply.respond_after(stream, wake.terminal_brightness_boost_clear().as_ref());
         }
         if (interrupted || n == 0) && Instant::now() < deadline {
             if n == 0 && (wake.guidance.is_some() || wake.brightness_boost.is_some()) {
@@ -267,9 +268,8 @@ pub(super) fn wait_verification(
             return Ok(());
         }
         link.abandon_timed_out(stop);
-        wake.clear_brightness_boost_before_terminal(&stream)?;
         return WorkerReply::from(Response::Error("request did not complete".into()))
-            .respond(stream);
+            .respond_after(stream, wake.terminal_brightness_boost_clear().as_ref());
     }
 }
 
@@ -1265,7 +1265,7 @@ mod tests {
             assert!(matches!(read_response(&mut reader), Response::Error(_)));
         }
 
-        // 3) When boost was never shown, clear_brightness_boost_before_terminal emits nothing.
+        // 3) When boost was never shown, the terminal reply carries no clear.
         {
             let (tx, rx, wake) = channel(true);
             let mut wake = wake.unwrap();
@@ -1309,5 +1309,62 @@ mod tests {
                 Response::AuthResult { granted: true, .. }
             ));
         }
+    }
+
+    /// The opted-in reader rejects a request's frame past
+    /// `MAX_BRIGHTNESS_BOOST_EVENTS` and loses its terminal reply, so the
+    /// waiter never sends one, keeping the last slot for the clear.
+    #[test]
+    fn brightness_boost_frames_stay_within_the_reader_budget_and_end_cleared() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        use irlume_common::MAX_BRIGHTNESS_BOOST_EVENTS;
+
+        let mut scope =
+            crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
+        let (tx, rx, wake) = channel(true);
+        let mut wake = wake.unwrap();
+        wake.enable_brightness_boost(&mut scope);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for _ in 0..MAX_BRIGHTNESS_BOOST_EVENTS {
+            scope.brightness_boost(true);
+            wake.pump_brightness_boost(&server).unwrap();
+            scope.brightness_boost(false);
+            wake.pump_brightness_boost(&server).unwrap();
+        }
+        // Raised again with no slot left for its clear: never shown.
+        scope.brightness_boost(true);
+        wake.pump_brightness_boost(&server).unwrap();
+        tx.send(Response::Error("denied".into()).into()).unwrap();
+        let stop = CancelToken::new();
+        let link = ClientLink::default();
+        assert!(link.claim());
+        wait_verification(
+            server,
+            rx,
+            &link,
+            &stop,
+            wake,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let mut reader = BufReader::new(client);
+        let mut frames = Vec::new();
+        let terminal = loop {
+            match read_response(&mut reader) {
+                Response::BrightnessBoost { active } => frames.push(active),
+                other => break other,
+            }
+        };
+        assert!(matches!(terminal, Response::Error(message) if message == "denied"));
+        assert_eq!(frames.len(), MAX_BRIGHTNESS_BOOST_EVENTS);
+        assert!(frames
+            .iter()
+            .enumerate()
+            .all(|(index, active)| *active == (index % 2 == 0)));
+        assert!(reader.fill_buf().unwrap().is_empty());
     }
 }

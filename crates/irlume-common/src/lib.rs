@@ -1745,13 +1745,15 @@ pub enum OperationErrorCode {
     /// `DeadlineExpired` (overall auth budget): an immediate retry inside a
     /// wait loop will not recover a silent stream.
     StartupTimedOut,
-    /// The enrollment load did not finish while the camera streams started,
-    /// so the attempt ended before any frame was admitted (ADR-0029 amendment
-    /// 2026-12-19). Neither a camera fault nor the authentication budget.
-    /// Sent with the `SetupUnavailable` cause. Terminal for a wait loop:
+    /// The enrollment load and its authorization did not finish within the
+    /// bounded frame discard of an overlapped camera startup, so the attempt
+    /// ended before any frame was admitted (ADR-0029 amendment 2026-12-19).
+    /// Neither a camera fault nor the authentication budget. Sent with the
+    /// `SetupUnavailable` cause. Terminal for a PAM verification wait loop:
     /// another request would repeat the same slow load while it holds the
-    /// cameras. The machine API publishes it as `operation-failed`, and
-    /// clients released before it decode it as `Unknown`.
+    /// cameras. The machine API publishes it as `operation-failed`. A client
+    /// that requests structured errors but predates this code decodes it as
+    /// `Unknown`.
     EnrollmentWaitExhausted,
     /// A code this build does not know. Present so a client compiled against an
     /// older contract can still decode a response from a newer daemon rather
@@ -3194,12 +3196,12 @@ pub enum Error {
     /// error's own text so the prose reply is unchanged.
     #[error("{0}")]
     Enrollment(String),
-    /// The enrollment load outlasted the bounded frame discard after an
-    /// overlapped camera startup (ADR-0029 amendment 2026-12-19): no frame
-    /// was admitted and no biometric comparison happened. A setup failure
-    /// like `Enrollment`, typed apart so the daemon can send its own terminal
-    /// code. Display keeps the prose the reply carried before.
-    #[error("enrollment did not finish loading during camera startup; use your password")]
+    /// The enrollment load or its authorization outlasted the bounded frame
+    /// discard after an overlapped camera startup (ADR-0029 amendment
+    /// 2026-12-19): no frame was admitted and no biometric comparison
+    /// happened. A setup failure like `Enrollment`, typed apart so the daemon
+    /// can send its own terminal code.
+    #[error("enrollment was not ready before the camera wait ran out; use your password")]
     EnrollmentWaitExhausted,
 }
 
@@ -3542,9 +3544,9 @@ mod tests {
     }
 
     /// ADR-0029 amendment 2026-12-19: an exhausted enrollment wait has its
-    /// own code, keeps the setup-unavailable cause and keeps the prose an
-    /// older reader saw. A released client, whose code enum predates it,
-    /// decodes the code as `Unknown` through the arm it already has.
+    /// own code and keeps the setup-unavailable cause; a legacy reader gets
+    /// the prose. A client whose code enum predates it decodes the code as
+    /// `Unknown` through the arm it already has.
     #[test]
     fn enrollment_wait_exhaustion_is_typed_and_unknown_to_released_clients() {
         use super::{Error, OperationErrorCode, OutcomeCause, Response};
@@ -3554,7 +3556,7 @@ mod tests {
         );
         assert_eq!(
             Error::EnrollmentWaitExhausted.to_string(),
-            "enrollment did not finish loading during camera startup; use your password"
+            "enrollment was not ready before the camera wait ran out; use your password"
         );
         let wire = serde_json::to_value(Response::OperationError {
             code: OperationErrorCode::EnrollmentWaitExhausted,

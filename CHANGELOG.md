@@ -103,8 +103,10 @@ All notable changes to irlume are documented here. This project adheres to
   `PairRateEstablishmentFailure` degradation or triggering spurious sequential
   fallback, ending the attempt with a typed `enrollment-wait-exhausted`
   setup error that stops a PAM verification `wait` loop (not `wait unseal`),
-  instead of a degradation, when a still-pending load outlasts the bounded
-  startup frame discard, and joining strictly before
+  instead of a degradation, when the load or its authorization outlasts the
+  bounded startup frame discard, keeping both queues serviced with validated
+  discards during the post-load join and authorization, and joining strictly
+  before
   `calibrated_registration_for_live_pair`, frame admission, detection, PAD, or
   matching (`IRLUME_OVERLAP_TPM_UNSEAL=0` rollback; ADR-0025, ADR-0029
   amendment 2026-12-19).

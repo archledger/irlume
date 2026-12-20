@@ -367,11 +367,17 @@ requirement to updates that both authorize and select a split pair.
     degradation, keeps `held_pair_failed == false` (no spurious sequential
     fallback), drops RGB and IR sessions cleanly, joins the loader, and
     returns the loader's real refusal or error.
-  - When the post-establish startup wait reaches its drain bound while the
-    loader is still pending, attempt 1 ends with the typed
+  - The post-load join and authorization run while both queues stay
+    serviced with validated discards that retain nothing. A refusal or loader
+    failure there ends the request ahead of a coincident camera fault or
+    exhaustion. After a successful authorization a genuine fault keeps the
+    enrollment for the sequential fallback, with no second unseal.
+  - When the post-establish startup wait, or the post-load service that
+    follows it, reaches the shared drain bound before the enrollment is
+    ready, attempt 1 ends with the typed
     `EnrollmentWaitExhausted` setup error (cause `SetupUnavailable`), with no
-    degradation, no sequential fallback and no join while the cameras are
-    held. Its structured reply code, `enrollment-wait-exhausted`, stops a PAM
+    degradation, no sequential fallback, no collection and no join of a
+    still-pending loader while the cameras are held. Its structured reply code, `enrollment-wait-exhausted`, stops a PAM
     verification `wait` loop (not `wait unseal`); other setup failures keep
     retrying. A stream, privacy or lease fault keeps its camera
     classification unless a loader failure is already visible when it is
@@ -585,13 +591,31 @@ both queues until it finishes. Clear retained startup frames before draining.
 The existing drain bound, cancellation, privacy and lease checks apply.
 Only the subsequent join and authorization can allow collection.
 
-If a queue reaches that bound while the loader is still running and neither
-stream has failed, the wait returns a typed exhaustion result. Attempt 1 then
-ends with `Error::EnrollmentWaitExhausted`, a setup failure with the
+Post-load service: the join and authorization then run on the request thread
+while two scoped workers keep both queues serviced, so authorization never
+leaves the queues idle. Each worker polls for at most 10 ms at a time for a
+readable frame and discards only a frame that is already readable, so a
+finished authorization waits for the camera for at most one poll. The poll is
+not shorter because each IR readiness check reads the privacy control, which
+uvcvideo fetches from the device on every read. Discards pass the same
+validation, rate, continuity, control, lease and IR privacy checks as the
+startup wait and retain nothing. The RGB discard skips the lazy AE warm-up,
+which can block on several frames; the first burst still runs it after any
+ROI reset. A discard invalidates retained startup frames; when nothing was
+discarded they stay eligible for the first burst, and a frame that only
+becomes readable as authorization finishes stays queued for it. No frame is
+admitted, detected or matched before authorization succeeds. The service
+spends what the startup wait left of the same per-queue bound of 128 discards;
+it does not start a new one.
+
+If a queue reaches that bound while the loader or its authorization is still
+running and neither stream has failed, the wait returns a typed exhaustion
+result. Attempt 1 then ends with `Error::EnrollmentWaitExhausted`, a setup failure with the
 `SetupUnavailable` cause, and the user enters their password. The attempt
-records no degradation, does not fall back to sequential capture and does not
-join the pending loader while the cameras are held. The streams, handles and
-lease are released first, and the reply still waits for the loader to finish.
+records no degradation, does not fall back to sequential capture, publishes no
+capture schedule and does not join a pending loader while the cameras are
+held. The streams, handles and lease are released first, and the reply still
+waits for the loader to finish.
 
 Terminal reply: a client that asked for structured errors receives
 `OperationErrorCode::EnrollmentWaitExhausted` (`enrollment-wait-exhausted`,
@@ -599,8 +623,8 @@ cause `setup-unavailable`, not retryable). A PAM verification `wait` loop
 (`try_verify`) stops on it and falls to the password, because its next request
 would repeat the same slow load while holding the cameras. Other setup
 failures keep the generic `operation-failed` code and keep retrying. Legacy
-replies, including `UnsealPassword`'s, keep the prose `enrollment did not
-finish loading during camera startup; use your password`, and the machine API
+replies, including `UnsealPassword`'s, keep the prose `enrollment was not
+ready before the camera wait ran out; use your password`, and the machine API
 publishes the code as `operation-failed`. Version limits: a PAM module built
 before this change keeps retrying until its 20-second wait budget, as before.
 Releases up to v0.18.0 do not request structured errors and receive the prose.
@@ -617,6 +641,14 @@ classified, the attempt returns the loader's own result and records no
 degradation, even when a camera fault happened at the same time. User
 cancellation and request expiry take priority over the loader's result and
 the exhaustion result.
+
+During the post-load service, an authorization refusal or a loader failure
+returned by the join ends the request ahead of a coincident service fault or
+exhaustion, with no degradation. After a successful authorization, a genuine
+service fault records its degradation and requests the sequential fallback,
+which reuses the authorized enrollment without a second unseal. User
+cancellation stays first, and request expiry is checked before a fault or
+exhaustion is classified.
 
 Early cancellation and degradation isolation: the loader worker publishes a
 shared `loader_failed` flag (`Ordering::Release`, including on `Ok(None)`,

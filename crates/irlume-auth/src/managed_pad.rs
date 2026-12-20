@@ -247,8 +247,9 @@ pub(super) struct OverlappedStreamJoin<'a> {
 pub(super) enum ManagedPairError {
     Capture(CapturePathError),
     LoaderAborted,
-    /// The startup wait reached the shared drain bound while the loader was
-    /// still pending; neither stream reported a fault.
+    /// The startup wait, or the post-load service after it, reached the shared
+    /// drain bound before the enrollment was ready; neither stream reported a
+    /// fault.
     StartupWaitExhausted,
     PostJoinStop(irlume_common::Result<Outcome>),
 }
@@ -992,6 +993,11 @@ impl Engine {
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
         arm_pair: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<(R, I)>,
         establish_pair: impl FnOnce(&mut R, &mut I, &dyn Fn() -> bool) -> Result<(), ManagedPairError>,
+        serve_pair: impl FnOnce(
+            &mut R,
+            &mut I,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
         collect_pair: impl FnOnce(
             &mut Self,
             &mut R,
@@ -1040,22 +1046,53 @@ impl Engine {
                     // Strictly BEFORE calibrated_registration_for_live_pair,
                     // frame admission, detection, PAD, or matching: join any
                     // in-flight enrollment loader and enforce all authorization,
-                    // binding, and policy gates (ADR-0029 amendment 2026-12-19).
+                    // binding, and policy gates (ADR-0029 amendment 2026-12-19),
+                    // while both queues stay serviced with validated discards.
                     if let Some(join) = overlap_join.take() {
-                        match (join.finish)(self) {
-                            Ok(enr) => {
-                                resolved_enr.store(enr);
-                                // Emit deferred capture context and attempt-1
-                                // schedule only after post-establish
-                                // authorization succeeds, so loader failures or
-                                // post-establish refusals never publish support
-                                // context or capture schedules for uncaptured
-                                // attempts.
-                                emit_capture_context(mode, self.ir_available, diagnostics);
-                                emit_attempt_schedule(mode, self.ir_available, diagnostics);
-                            }
+                        let mut authorized = None;
+                        let served =
+                            serve_pair(rgb, ir, &mut || authorized = Some((join.finish)(self)));
+                        let enrollment = match authorized
+                            .expect("the pair service runs the authorization once")
+                        {
+                            Ok(enrollment) => enrollment,
+                            // A refusal or loader failure ends the request
+                            // ahead of a coincident camera fault or exhaustion.
                             Err(stop) => return Err(ManagedPairError::PostJoinStop(stop)),
+                        };
+                        match served {
+                            Ok(irlume_camera::StartupWait::Ready) => {}
+                            // The arm keeps cancellation and expiry first.
+                            Ok(irlume_camera::StartupWait::Exhausted) => {
+                                return Err(ManagedPairError::StartupWaitExhausted);
+                            }
+                            Err(error) => {
+                                if let Err(stop) = self.check_request_active() {
+                                    return Err(ManagedPairError::PostJoinStop(Err(stop)));
+                                }
+                                // A genuine camera fault keeps the authorized
+                                // enrollment for the sequential fallback, which
+                                // then needs no second unseal.
+                                resolved_enr.store(enrollment);
+                                emit_capture_context(mode, self.ir_available, diagnostics);
+                                return Err(map_managed_setup_error(
+                                    mode,
+                                    diagnostics,
+                                    RuntimeDegradation::PairRateEstablishmentFailure,
+                                    error,
+                                    false,
+                                ));
+                            }
                         }
+                        resolved_enr.store(enrollment);
+                        // Emit deferred capture context and attempt-1
+                        // schedule only after post-establish
+                        // authorization succeeds, so loader failures or
+                        // post-establish refusals never publish support
+                        // context or capture schedules for uncaptured
+                        // attempts.
+                        emit_capture_context(mode, self.ir_available, diagnostics);
+                        emit_attempt_schedule(mode, self.ir_available, diagnostics);
                     }
                     let enrollment = resolved_enr
                         .as_ref()
@@ -1113,9 +1150,11 @@ impl Engine {
             Err(ManagedPairError::StartupWaitExhausted) => {
                 // Cancellation and expiry keep precedence. Sessions already
                 // dropped inside `with_managed_pair`, no degradation was
-                // recorded and `*held_pair_failed` stays false. The loader is
-                // still pending, so it is not joined while the caller holds
-                // the cameras; the caller releases them before it drains.
+                // recorded and `*held_pair_failed` stays false. A loader still
+                // pending after the startup wait is not joined while the
+                // caller holds the cameras; the caller releases them before it
+                // drains. After the post-load service the load was already
+                // joined, and nothing is collected or retried.
                 if let Err(error) = self.check_request_active() {
                     return (Err(error), None, false);
                 }
@@ -1190,6 +1229,11 @@ impl Engine {
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
         arm_pair: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<(R, I)>,
         establish_pair: impl FnOnce(&mut R, &mut I, &dyn Fn() -> bool) -> Result<(), ManagedPairError>,
+        serve_pair: impl FnOnce(
+            &mut R,
+            &mut I,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
         collect_pair: impl FnOnce(
             &mut Self,
             &mut R,
@@ -1213,6 +1257,7 @@ impl Engine {
             diagnostics,
             arm_pair,
             establish_pair,
+            serve_pair,
             collect_pair,
         );
         state.retain_facts = result.is_ok();
@@ -1276,6 +1321,9 @@ impl Engine {
     ) {
         let mut prev_face_center: Option<(f32, f32)> = None;
         let stop_draining = overlap_join.as_ref().map(|join| join.stop_draining.clone());
+        // One per-queue discard bound covers the startup wait and the
+        // post-load authorization service.
+        let budget = std::cell::Cell::new(irlume_camera::StartupDrainBudget::default());
         let (outcome, deferred, complete_vote) = self.managed_concurrent_pair_transaction(
             resolved_enr,
             overlap_join,
@@ -1303,7 +1351,11 @@ impl Engine {
                     stop_draining
                         .as_deref()
                         .map_or(Ok(irlume_camera::StartupWait::Ready), |stop| {
-                            irlume_camera::discard_pair_until_ready(rgb, ir, stop)
+                            let mut left = budget.get();
+                            let wait =
+                                irlume_camera::discard_pair_until_ready(rgb, ir, stop, &mut left);
+                            budget.set(left);
+                            wait
                         })
                 });
                 let loader_failed = loader_aborted();
@@ -1327,6 +1379,13 @@ impl Engine {
                     )
                 })?;
                 startup_wait_result(wait, loader_failed)
+            },
+            |rgb, ir, authorize| {
+                let mut left = budget.get();
+                let ((), served) =
+                    irlume_camera::serve_pair_while_authorizing(rgb, ir, &mut left, authorize);
+                budget.set(left);
+                served
             },
             |engine, rgb, ir, enrollment, windows| {
                 let registration = crate::calibrated_registration_for_live_pair(

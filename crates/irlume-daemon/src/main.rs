@@ -13746,7 +13746,7 @@ mod tests {
         match authentication_error(irlume_common::Error::EnrollmentWaitExhausted, false) {
             Response::Error(msg) => assert_eq!(
                 msg,
-                "enrollment did not finish loading during camera startup; use your password"
+                "enrollment was not ready before the camera wait ran out; use your password"
             ),
             other => panic!("legacy client got {other:?}"),
         }

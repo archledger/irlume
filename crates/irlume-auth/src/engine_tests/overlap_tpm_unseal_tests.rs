@@ -1696,6 +1696,16 @@ fn overlap_preserves_legacy_single_attempt_mode_when_grace_ms_is_zero() {
     assert!(!sink.reached_capture_context());
 }
 
+/// Run the post-load authorization unserviced: these fakes have no queues.
+fn serve_inline<R, I>(
+    _: &mut R,
+    _: &mut I,
+    authorize: &mut dyn FnMut(),
+) -> irlume_common::Result<irlume_camera::StartupWait> {
+    authorize();
+    Ok(irlume_camera::StartupWait::Ready)
+}
+
 fn qualified_concurrent_test_mode(runtime_key: &str) -> CaptureModeSelection {
     CaptureModeSelection {
         sequential: false,
@@ -2479,6 +2489,7 @@ fn stream_startup_overlap_runs_arm_and_establish_concurrently_and_joins_before_c
                 establish_finished.store(true, Ordering::Release);
                 Ok(())
             },
+            serve_inline,
             |engine, _, _, enrollment, _| {
                 assert!(
                     join_completed_before_collect.load(Ordering::Acquire),
@@ -2686,6 +2697,7 @@ fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_
                 }
                 Ok(())
             },
+            serve_inline,
             |_, _, _, _, _| {
                 collect_ran.store(true, Ordering::Release);
                 panic!("collect must never run after loader abort");
@@ -2791,6 +2803,7 @@ fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_
                     loader_aborted(),
                 ))
             },
+            serve_inline,
             |_, _, _, _, _| unreachable!(),
         );
         assert!(matches!(result, Err(irlume_common::Error::Hardware(_))));
@@ -3015,6 +3028,7 @@ fn stream_startup_wait_exhaustion_ends_attempt_without_join_degradation_or_fallb
                     loader_aborted(),
                 ),
             },
+            serve_inline,
             |_, _, _, _, _| {
                 collect_ran.store(true, Ordering::Release);
                 panic!("collect must not run without a ready loader");
@@ -3073,7 +3087,7 @@ fn stream_startup_wait_exhaustion_ends_attempt_without_join_degradation_or_fallb
                 assert_eq!(error.cause(), OutcomeCause::SetupUnavailable);
                 assert_eq!(
                     error.to_string(),
-                    "enrollment did not finish loading during camera startup; use your password",
+                    "enrollment was not ready before the camera wait ran out; use your password",
                     "legacy readers keep the prose"
                 );
                 assert!(
@@ -3289,6 +3303,7 @@ fn stream_startup_post_establish_refusal_drops_sessions_with_zero_capture_and_ze
                             }
                             Ok(())
                         },
+                        serve_inline,
                         |_, _, _, _, _| {
                             collect_ran.store(true, Ordering::Release);
                             panic!(
@@ -3501,6 +3516,7 @@ fn grace_retry_attempt_two_reuses_single_unsealed_enrollment_with_normal_capture
                         .map_err(|err| managed_pad::ManagedPairError::Capture(err.into()))?;
                     Ok(())
                 },
+                serve_inline,
                 |_, _, _, enrollment, _| {
                     assert_eq!(enrollment.user, OVERLAP_USER);
                     if first_attempt {
@@ -3702,6 +3718,7 @@ fn stream_startup_cancellation_preserves_reverse_drop_order_sessions_handles_lea
                     cancelled.store(true, Ordering::Release);
                     Ok(())
                 },
+                serve_inline,
                 |_, _, _, _, _| unreachable!(),
             );
             res
@@ -3847,6 +3864,7 @@ fn real_camera_fault_before_join_blocks_fallback_on_refusal_and_reuses_single_un
                         loader_aborted(),
                     ))
                 },
+                serve_inline,
                 |_, _, _, _, _| unreachable!(),
             )
         };
@@ -3986,6 +4004,7 @@ fn real_camera_fault_before_join_blocks_fallback_on_refusal_and_reuses_single_un
                         loader_aborted(),
                     ))
                 },
+                serve_inline,
                 |_, _, _, _, _| unreachable!(),
             )
         };
@@ -4150,6 +4169,7 @@ fn simultaneous_user_cancel_and_deadline_expiry_take_precedence_over_loader_fail
                     loader_aborted(),
                 ))
             },
+            serve_inline,
             |_, _, _, _, _| unreachable!(),
         );
         assert!(release.is_none());
@@ -4250,6 +4270,7 @@ fn simultaneous_user_cancel_and_deadline_expiry_take_precedence_over_loader_fail
                     loader_aborted(),
                 ))
             },
+            serve_inline,
             |_, _, _, _, _| unreachable!(),
         );
         assert!(release.is_none());
@@ -4452,6 +4473,7 @@ fn coincident_camera_faults_yield_to_a_visible_loader_failure_but_not_to_cancel_
                                 loader_aborted(),
                             ))
                         },
+                        serve_inline,
                         |_, _, _, _, _| panic!("{tag}: collection must never run"),
                     )
                 };
@@ -4536,6 +4558,308 @@ fn coincident_camera_faults_yield_to_a_visible_loader_failure_but_not_to_cancel_
         }
     }
     restore.engine.request_cancelled = None;
+}
+
+/// Post-load authorization (join, account selection and policy) runs while
+/// both queues are serviced (ADR-0029 amendment 2026-12-19). A refusal ends
+/// the request ahead of a coincident camera fault or exhaustion; exhaustion
+/// after a successful authorization is the same terminal setup error as an
+/// exhausted startup wait; a genuine fault keeps the authorized enrollment for
+/// the sequential fallback. Cancellation stays first, and expiry stays ahead
+/// of a fault or exhaustion.
+#[test]
+fn post_load_authorization_runs_inside_the_pair_service_and_classifies_its_end() {
+    let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
+    let mut shared = shared();
+    let rig = OverlapRig::new("post-load-service");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE3u8; 32];
+    std::env::remove_var("IRLUME_RGB_DEVICE");
+    std::env::remove_var("IRLUME_IR_DEVICE");
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+    let restore = EngineRestore::new(&mut shared.engine);
+    let _ = clear_runtime_capture_health();
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Served {
+        Ready,
+        Exhausted,
+        Fault,
+        Cancelled,
+        Expired,
+    }
+    for refused in [false, true] {
+        for served in [
+            Served::Ready,
+            Served::Exhausted,
+            Served::Fault,
+            Served::Cancelled,
+            Served::Expired,
+        ] {
+            let tag = format!("{served:?}/refused={refused}");
+            let runtime_key = format!("post-load-service-{served:?}-{refused}");
+            let mode = qualified_concurrent_test_mode(&runtime_key);
+            restore
+                .engine
+                .set_devices("/dev/standing-initial-rgb", "/dev/standing-initial-ir");
+            restore.engine.ir_available = true;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            restore.engine.request_cancelled = Some(Arc::new({
+                let cancelled = Arc::clone(&cancelled);
+                move || cancelled.load(Ordering::Acquire)
+            }));
+            restore.engine.test_enrollment_loader = Some(Arc::new({
+                let enr = enr.clone();
+                let bytes = bytes.clone();
+                move |_, _, _| {
+                    if refused {
+                        return Ok(None);
+                    }
+                    Ok(Some(PrimarySnapshot {
+                        enrollment: enr.clone(),
+                        bytes: bytes.clone(),
+                        key: Some(UnsealedKey::new(key.to_vec())),
+                    }))
+                }
+            }));
+            let sink = TraceRecorder::new();
+            let window = AuthenticationWindow::new(5000);
+            let expiry = Instant::now() + Duration::from_millis(250);
+            let in_service = AtomicBool::new(false);
+            let authorized_in_service = AtomicBool::new(false);
+            let collect_ran = AtomicBool::new(false);
+            let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let (result, release, resolved, held_pair_failed, loader_pending, situation) = {
+                let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+                let mut req = restore
+                    .engine
+                    .prepare_authentication_camera_request()
+                    .expect("prepare auth scope");
+                let candidate = req
+                    .camera_selection
+                    .as_ref()
+                    .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+                    .expect("single ordinary candidate");
+                let mut guarded = req
+                    .bind_speculative_ordinary_candidate(candidate.clone())
+                    .expect("speculative bind");
+                guarded.authentication_deadline = if served == Served::Expired {
+                    Some(expiry)
+                } else {
+                    window.capture_deadline()
+                };
+                guarded.last_attempt_situation = None;
+                let mut pending_loader = guarded
+                    .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+                    .expect("spawn loader");
+                // The load has finished and released the startup wait.
+                let started = Instant::now();
+                while !pending_loader.stop_draining.load(Ordering::Acquire) {
+                    assert!(started.elapsed() < Duration::from_secs(5), "{tag}: loader");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let loader_failed = pending_loader.failed_flag();
+                let mut resolved_enr: Option<Enrollment> = None;
+                let mut held_pair_failed = false;
+                let (result, release) = {
+                    let mut join_fn = |engine: &mut Engine| {
+                        assert!(
+                            in_service.load(Ordering::Acquire),
+                            "{tag}: authorization runs while both queues are serviced"
+                        );
+                        authorized_in_service.store(true, Ordering::Release);
+                        engine.finish_overlapped_enrollment_load(
+                            OVERLAP_USER,
+                            &mut pending_loader,
+                            window,
+                            Some(&candidate),
+                        )
+                    };
+                    let overlap_join = managed_pad::OverlappedStreamJoin {
+                        loader_failed,
+                        stop_draining: Arc::default(),
+                        finish: &mut join_fn,
+                    };
+                    guarded.authenticate_managed_concurrent_with(
+                        &mut resolved_enr,
+                        Some(overlap_join),
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        &mode,
+                        &mut held_pair_failed,
+                        &sink,
+                        |control| {
+                            Ok((
+                                TrackedFakeSession {
+                                    label: "rgb",
+                                    dropped: Arc::clone(&dropped),
+                                    control: control.clone(),
+                                },
+                                TrackedFakeSession {
+                                    label: "ir",
+                                    dropped: Arc::clone(&dropped),
+                                    control: control.clone(),
+                                },
+                            ))
+                        },
+                        |_, _, _| Ok(()),
+                        |_, _, authorize| {
+                            in_service.store(true, Ordering::Release);
+                            authorize();
+                            in_service.store(false, Ordering::Release);
+                            match served {
+                                Served::Ready => Ok(irlume_camera::StartupWait::Ready),
+                                Served::Exhausted => Ok(irlume_camera::StartupWait::Exhausted),
+                                Served::Fault => Err(irlume_common::Error::Hardware(
+                                    "paired service stream fault".into(),
+                                )),
+                                Served::Cancelled => {
+                                    cancelled.store(true, Ordering::Release);
+                                    Err(irlume_common::Error::Preempted(
+                                        "authentication cancelled".into(),
+                                    ))
+                                }
+                                Served::Expired => {
+                                    while Instant::now() < expiry {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    Err(irlume_common::Error::DeadlineExpired)
+                                }
+                            }
+                        },
+                        |_, _, _, _, _| {
+                            collect_ran.store(true, Ordering::Release);
+                            Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                                OutcomeKind::NoFace,
+                                "synthetic collect ran after the service",
+                            )))
+                        },
+                    )
+                };
+                let situation = guarded.last_attempt_situation;
+                (
+                    result,
+                    release.is_some(),
+                    resolved_enr.is_some(),
+                    held_pair_failed,
+                    pending_loader.is_pending(),
+                    situation,
+                )
+            };
+            assert!(
+                authorized_in_service.load(Ordering::Acquire),
+                "{tag}: authorization ran"
+            );
+            assert!(!loader_pending, "{tag}: the finished load is consumed once");
+            let fell_back = sink
+                .share_safe
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, ShareSafeEventKind::CaptureFallback { .. }));
+            let degradation =
+                with_runtime_capture_health(|health| health.degradation(&runtime_key));
+            let collected = collect_ran.load(Ordering::Acquire);
+            let committed = restore.engine.rgb_device() == OVERLAP_RGB;
+            match (served, refused) {
+                (Served::Ready, false) => {
+                    let outcome = result.expect("collection outcome");
+                    assert_eq!(outcome.kind, OutcomeKind::NoFace, "{tag}");
+                    assert!(collected && resolved && release, "{tag}");
+                    assert!(sink.capture_schedule_count() >= 2, "{tag}: schedule");
+                    assert!(committed, "{tag}: the authorized candidate is kept");
+                }
+                (Served::Fault, false) => {
+                    assert!(
+                        matches!(result, Err(irlume_common::Error::Hardware(_))),
+                        "{tag}: {result:?}"
+                    );
+                    assert!(held_pair_failed, "{tag}: a genuine fault requests fallback");
+                    assert!(resolved, "{tag}: the fallback reuses the enrollment");
+                    assert!(fell_back, "{tag}: fallback recorded");
+                    assert_eq!(
+                        degradation,
+                        Some(RuntimeDegradation::PairRateEstablishmentFailure),
+                        "{tag}"
+                    );
+                    assert_eq!(
+                        sink.capture_schedule_count(),
+                        1,
+                        "{tag}: the fallback's capture context once, no attempt schedule"
+                    );
+                    assert!(!collected, "{tag}: no collection");
+                    let _ = clear_runtime_capture_health();
+                }
+                (Served::Exhausted, false) => {
+                    assert!(
+                        matches!(result, Err(irlume_common::Error::EnrollmentWaitExhausted)),
+                        "{tag}: {result:?}"
+                    );
+                    assert!(!resolved && !collected && !release, "{tag}");
+                    assert_eq!(
+                        sink.capture_schedule_count() + sink.support_context_count(),
+                        0,
+                        "{tag}: no schedule or context"
+                    );
+                }
+                (Served::Cancelled, _) => {
+                    assert!(
+                        matches!(result, Err(irlume_common::Error::Preempted(_))),
+                        "{tag}: cancellation wins: {result:?}"
+                    );
+                    assert!(!resolved && !collected, "{tag}");
+                }
+                (Served::Expired, false) => {
+                    assert!(
+                        matches!(result, Err(irlume_common::Error::DeadlineExpired)),
+                        "{tag}: expiry wins over the fault: {result:?}"
+                    );
+                    assert_eq!(situation, Some(AttemptSituation::TimedOut), "{tag}");
+                    assert!(!resolved && !collected, "{tag}");
+                }
+                (_, true) => {
+                    let outcome = result.expect("the refusal wins");
+                    assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable, "{tag}");
+                    assert_eq!(
+                        outcome.reason,
+                        format!("'{OVERLAP_USER}' is not enrolled"),
+                        "{tag}"
+                    );
+                    assert!(!resolved && !collected && !release, "{tag}");
+                    assert!(!committed, "{tag}: the speculative bind reverts");
+                }
+            }
+            if !refused {
+                // Authorization succeeded before the service ended, so the
+                // authorized candidate is committed, as on the serial path.
+                assert!(committed, "{tag}: the authorized candidate is kept");
+            }
+            if served != Served::Fault || refused {
+                assert!(!held_pair_failed, "{tag}: no sequential fallback");
+                assert!(!fell_back, "{tag}: no fallback event");
+                assert_eq!(degradation, None, "{tag}: capture health untouched");
+            }
+            if served != Served::Ready || refused {
+                assert_eq!(
+                    *dropped.lock().unwrap(),
+                    vec!["rgb", "ir"],
+                    "{tag}: sessions drop inside with_managed_pair"
+                );
+            }
+        }
+    }
+    restore.engine.request_cancelled = None;
+    restore.engine.test_enrollment_loader = None;
 }
 
 #[test]

@@ -204,6 +204,21 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add an authentication-scoped first-frame startup watchdog. While an
+  authentication window is active, a stream that delivers no sound frame
+  within `IRLUME_FIRST_FRAME_TIMEOUT_MS` (default `5000`, clipped by the
+  window) fails with `StartupTimedOut` instead of spending the full
+  multi-window warm-up budget; deadline expiry, cancellation and shutdown
+  faults keep precedence. Enrollment and camera diagnostics never arm it; a
+  warm-up that times out without any frame there also reports
+  `StartupTimedOut` with the same `hardware:` text, and camera diagnostics
+  show that role as `unknown`. A watchdog expiry during parallel stream
+  startup does not fall back to RGB-first startup or blocklist the pair, so a
+  pair that stays silent only when both streams start together can time out
+  again on later requests: set `IRLUME_PARALLEL_STREAM_START=0` to start RGB
+  first and keep the watchdog, or `IRLUME_FIRST_FRAME_TIMEOUT_MS=0` to
+  disable it (ADR-0021 amendment 2026-12-20).
+
 - Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
   `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,
   independent UVC FAQ 2.23 `dwClockFrequency` dual-wraparound latching, UVC FAQ 2.12

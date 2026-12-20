@@ -11,6 +11,8 @@ pub(super) struct FakeIo {
     queued: Vec<bool>,
     polls: VecDeque<Result<i32, i32>>,
     poll_timeouts: Vec<i32>,
+    streamon_delay: Duration,
+    poll_delay: Option<Duration>,
     dequeues: VecDeque<Result<u32, i32>>,
     events: Vec<String>,
     fail: Option<&'static str>,
@@ -32,6 +34,8 @@ impl Default for FakeIo {
             queued: Vec::new(),
             polls: VecDeque::new(),
             poll_timeouts: Vec::new(),
+            streamon_delay: Duration::ZERO,
+            poll_delay: None,
             dequeues: VecDeque::new(),
             events: Vec::new(),
             fail: None,
@@ -56,6 +60,9 @@ impl FakeIo {
     pub(super) fn poll(&mut self, timeout_ms: i32) -> io::Result<i32> {
         self.events.push("poll".into());
         self.poll_timeouts.push(timeout_ms);
+        if let Some(delay) = self.poll_delay {
+            std::thread::sleep(delay);
+        }
         self.polls
             .pop_front()
             .unwrap_or(Ok(1))
@@ -107,6 +114,9 @@ impl FakeIo {
             // SAFETY: STREAMON/OFF takes a buffer-type integer.
             assert_eq!(unsafe { *arg.cast::<u32>() }, 1);
             if request == vidioc::VIDIOC_STREAMON {
+                if !self.streamon_delay.is_zero() {
+                    std::thread::sleep(self.streamon_delay);
+                }
                 assert!(self.queued.iter().all(|q| *q));
             } else {
                 self.queued.fill(false);
@@ -538,8 +548,15 @@ impl crate::ValidatedStream for ValidatedMmap {
         &mut self,
     ) -> Result<(&[u8], crate::frame_provenance::DequeuedBufferFacts), crate::ValidatedDequeueError>
     {
+        self.next_validated_with_timeout(None)
+    }
+    fn next_validated_with_timeout(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(&[u8], crate::frame_provenance::DequeuedBufferFacts), crate::ValidatedDequeueError>
+    {
         let layout = crate::frame_provenance::PayloadLayout::new(*b"GREY", 4, 4, 4).unwrap();
-        crate::dequeue_validated_typed(&mut self.0, layout, || Ok(()))
+        crate::dequeue_validated_typed_with_timeout(&mut self.0, layout, deadline, || Ok(()))
     }
 }
 
@@ -597,13 +614,16 @@ fn silent_warmup_spends_the_bounded_budget_without_duplicate_queues() {
     }));
     let mut tracked = tracked(&fake, &control);
     let mut sleeps = 0;
-    assert!(crate::warm_up_with(
+    let result = crate::warm_up_with(
         "fake",
         || tracked.next_discarded(),
         |_| sleeps += 1,
-        &control.progress
-    )
-    .is_err());
+        &control.progress,
+    );
+    assert!(
+        matches!(result, Err(irlume_common::Error::StartupTimedOut(_))),
+        "terminal zero-frame warmup timeout exhaustion must report StartupTimedOut: {result:?}"
+    );
     assert_eq!(heartbeats.load(Ordering::SeqCst), 8);
     assert_eq!(sleeps, 7);
     assert_eq!(calls(&fake, "QBUF"), 4);
@@ -854,4 +874,336 @@ fn failed_stop_retains_all_owners_even_when_stderr_is_closed() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn first_frame_watchdog_clips_mmap_poll_timeout_and_fails_promptly_with_heartbeat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.polls = [Ok(0); 8].into();
+        io.poll_delay = Some(Duration::from_millis(95));
+    }
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_millis(60)));
+
+    let mut tracked = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked, &control.progress);
+    assert!(
+        matches!(result, Err(irlume_common::Error::StartupTimedOut(_))),
+        "expected StartupTimedOut after cumulative first-frame budget expired, got {result:?}"
+    );
+    assert_eq!(
+        calls(&fake, "poll"),
+        1,
+        "expired first-frame watchdog must not burn remaining WARMUP_TRIES"
+    );
+    assert_eq!(
+        heartbeats.load(Ordering::SeqCst),
+        1,
+        "terminal clipped silent window must emit one watchdog heartbeat"
+    );
+    let timeouts = fake.lock().unwrap().poll_timeouts.clone();
+    assert_eq!(timeouts.len(), 1);
+    assert!(
+        (1..=60).contains(&timeouts[0]),
+        "poll timeout must be dynamically clipped to remaining first-frame budget: {timeouts:?}"
+    );
+}
+
+#[test]
+fn first_frame_watchdog_waits_across_early_silent_windows_and_reports_every_heartbeat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // 1. Early silent window followed by a frame within the first-frame budget succeeds.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.polls = [Ok(0), Ok(1)].into();
+        io.poll_delay = Some(Duration::from_millis(25));
+    }
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_millis(500)));
+    let mut tracked_ok = tracked(&fake, &control);
+    crate::warm_up_stream("fake", &mut tracked_ok, &control.progress)
+        .expect("frame arriving before first-frame deadline must succeed");
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
+    let timeouts = fake.lock().unwrap().poll_timeouts.clone();
+    assert_eq!(timeouts.len(), 2);
+    assert!(
+        timeouts[0] <= 500 && timeouts[1] < timeouts[0],
+        "subsequent polls must shrink with remaining budget: {timeouts:?}"
+    );
+
+    // 2. Deadline-governed warm-up keeps retrying past WARMUP_TRIES (8) on early
+    // TimedOut returns until a frame arrives before first_frame_deadline.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.polls = std::iter::repeat_n(Ok(0), 10)
+            .chain(std::iter::once(Ok(1)))
+            .collect();
+    }
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_secs(2)));
+    let mut tracked_many = tracked(&fake, &control);
+    let deadline = tracked_many.arm_first_frame_deadline();
+    crate::warm_up_with_budget(
+        "fake",
+        deadline,
+        || tracked_many.next_discarded(),
+        |_| {},
+        || (control.progress)(),
+    )
+    .expect("deadline-governed warmup must deliver on attempt 11 inside budget");
+    assert_eq!(calls(&fake, "poll"), 11);
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 10);
+
+    // 3. Sleep crossing first_frame_deadline after an already-reported TimedOut
+    // exits with StartupTimedOut and ZERO duplicate heartbeat.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().polls = [Ok(0); 8].into();
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_millis(60)));
+    let mut tracked_no_dup = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked_no_dup, &control.progress);
+    assert!(
+        matches!(result, Err(irlume_common::Error::StartupTimedOut(_))),
+        "expected StartupTimedOut after clipped sleep crossed deadline, got {result:?}"
+    );
+    assert_eq!(
+        calls(&fake, "poll"),
+        1,
+        "clipped sleep crossing deadline must not start a second poll"
+    );
+    assert_eq!(
+        heartbeats.load(Ordering::SeqCst),
+        1,
+        "transitioning from a just-reported TimedOut into deadline expiry must not emit a duplicate heartbeat"
+    );
+}
+
+#[test]
+fn first_frame_watchdog_charges_streamon_before_polling() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().streamon_delay = Duration::from_millis(90);
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_first_frame_timeout(Some(Duration::from_millis(50)));
+    let mut tracked = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked, &control.progress);
+    assert!(matches!(
+        result,
+        Err(irlume_common::Error::StartupTimedOut(_))
+    ));
+    assert_eq!(calls(&fake, "poll"), 0);
+    assert_eq!(calls(&fake, "DQBUF"), 0);
+}
+
+#[test]
+fn first_frame_watchdog_rejects_a_late_success() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().poll_delay = Some(Duration::from_millis(90));
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_first_frame_timeout(Some(Duration::from_millis(50)));
+    let mut tracked = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked, &control.progress);
+    assert!(matches!(
+        result,
+        Err(irlume_common::Error::StartupTimedOut(_))
+    ));
+    assert!(tracked.awaiting_first_frame);
+    assert_eq!(tracked.sound_observations, 0);
+}
+
+#[test]
+fn first_frame_watchdog_preserves_auth_deadline_precedence_and_clipping() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // 1. Tighter auth_deadline clips poll timeout and returns DeadlineExpired, not StartupTimedOut.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.polls = [Ok(0); 8].into();
+        io.poll_delay = Some(Duration::from_millis(90));
+    }
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_millis(50)))
+    .with_first_frame_timeout(Some(crate::FIRST_FRAME_TIMEOUT));
+    let mut tracked_tight = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked_tight, &control.progress);
+    assert!(
+        matches!(result, Err(irlume_common::Error::DeadlineExpired)),
+        "auth_deadline must take precedence over first_frame_timeout, got {result:?}"
+    );
+    assert_eq!(calls(&fake, "poll"), 1);
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
+    let timeouts = fake.lock().unwrap().poll_timeouts.clone();
+    assert!(
+        (1..=50).contains(&timeouts[0]),
+        "poll timeout must clip to tighter auth_deadline: {timeouts:?}"
+    );
+
+    // 2. Already-expired auth_deadline beats first_frame_timeout before any poll.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_deadline(Some(Instant::now() - Duration::from_millis(1)))
+        .with_first_frame_timeout(Some(Duration::from_millis(10)));
+    let mut tracked_expired = tracked(&fake, &control);
+    let result = crate::warm_up_stream("fake", &mut tracked_expired, &control.progress);
+    assert!(matches!(result, Err(irlume_common::Error::DeadlineExpired)));
+    assert_eq!(calls(&fake, "poll"), 0);
+}
+
+#[test]
+fn first_frame_watchdog_disarms_completely_once_first_frame_arrives() {
+    use std::time::Instant;
+
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().polls = [Ok(1), Ok(0)].into();
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+        .with_first_frame_timeout(Some(Duration::from_millis(40)));
+    let mut tracked = tracked(&fake, &control);
+
+    tracked
+        .next_discarded()
+        .expect("first frame must arrive and disarm the first-frame watchdog");
+    assert_eq!(tracked.accounting().0, 1);
+
+    // Wait well past the original 40 ms first-frame budget.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let err = tracked
+        .next_discarded()
+        .expect_err("mid-stream timeout must surface as ordinary TimedOut");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        !crate::capture_control::is_first_frame_timed_out(&err),
+        "mid-stream timeout after a usable frame must not trigger FirstFrameTimedOut"
+    );
+    assert!(
+        matches!(
+            crate::map_io("fake", err),
+            irlume_common::Error::CameraUnavailable(_)
+        ),
+        "mid-stream timeout must remain CameraUnavailable, not StartupTimedOut"
+    );
+    let timeouts = fake.lock().unwrap().poll_timeouts.clone();
+    assert_eq!(timeouts.len(), 2);
+    assert!(
+        (1..=40).contains(&timeouts[0]),
+        "first poll must be clipped: {timeouts:?}"
+    );
+    assert_eq!(
+        timeouts[1], 5000,
+        "after a usable frame, poll timeout must revert to full base timeout: {timeouts:?}"
+    );
+}
+
+#[test]
+fn first_frame_watchdog_rearms_after_install_recovered_even_with_prior_observations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let fake1 = Arc::new(Mutex::new(FakeIo::default()));
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+    .with_first_frame_timeout(Some(Duration::from_millis(55)));
+    let mut tracked = tracked(&fake1, &control);
+
+    // Establish an initial sound observation (observations == 1, awaiting_first_frame == false).
+    tracked.next_discarded().expect("initial sound frame");
+    assert_eq!(tracked.accounting().0, 1);
+    assert!(!tracked.awaiting_first_frame);
+
+    // Replace the stream via install_recovered: observations survive, watchdog re-arms.
+    drop(tracked.take());
+    let fake2 = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake2.lock().unwrap();
+        io.polls = [Ok(0); 8].into();
+        io.poll_delay = Some(Duration::from_millis(90));
+    }
+    tracked
+        .install_recovered(&mut Some(ValidatedMmap(stream(&fake2))))
+        .expect("install recovered stream");
+    assert_eq!(tracked.accounting().0, 1, "prior observations stay intact");
+    assert!(
+        tracked.awaiting_first_frame,
+        "install_recovered must re-arm awaiting_first_frame for the new stream epoch"
+    );
+
+    let result = crate::warm_up_stream("fake", &mut tracked, &control.progress);
+    assert!(
+        matches!(result, Err(irlume_common::Error::StartupTimedOut(_))),
+        "recovered silent stream must trigger StartupTimedOut, got {result:?}"
+    );
+    assert_eq!(calls(&fake2, "poll"), 1);
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
+    let timeouts = fake2.lock().unwrap().poll_timeouts.clone();
+    assert_eq!(timeouts.len(), 1);
+    assert!(
+        (1..=55).contains(&timeouts[0]),
+        "recovered stream must clip poll timeout to first-frame watchdog: {timeouts:?}"
+    );
+}
+
+#[test]
+fn first_frame_watchdog_never_widens_base_mmap_poll_timeout() {
+    use std::time::Instant;
+
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let device = Device::with_path("/dev/null").unwrap();
+    let mut raw = MmapCapture::test_new(device.handle(), 1500);
+    raw.fake = Some(fake.clone());
+    raw.allocate(4).unwrap();
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_deadline(Some(Instant::now() + Duration::from_secs(15)))
+        .with_first_frame_timeout(Some(crate::FIRST_FRAME_TIMEOUT));
+    let interval = crate::frame_interval::FrameInterval::new(1, 30).unwrap();
+    let mut tracked = crate::TrackedStream::new(
+        ValidatedMmap(raw),
+        crate::rate_gate::StreamRateConfig::new(
+            crate::contracts::StreamRole::Ir,
+            interval,
+            interval,
+        ),
+    )
+    .with_control(&control);
+
+    tracked.next_discarded().unwrap();
+    assert_eq!(fake.lock().unwrap().poll_timeouts, vec![1500]);
 }

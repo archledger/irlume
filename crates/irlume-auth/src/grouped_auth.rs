@@ -908,7 +908,7 @@ impl Engine {
         rgb: &irlume_camera::RgbCamera,
         deadline: Instant,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-        boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
+        mut boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
     ) -> irlume_common::Result<Outcome> {
         self.begin_grouped_attempt();
         if Instant::now() >= deadline {
@@ -942,18 +942,16 @@ impl Engine {
             frames.len(),
             started.elapsed().as_millis()
         );
-        let mut last_obs: Option<crate::guidance::BrightnessBoostObservation> = None;
+        let mut last_dark = false;
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_rgb_samples_with(
                 frames,
                 deadline,
                 |engine, frame| {
                     let ev = engine.assess_rgb_only_frame_deferred(frame, diagnostics)?;
-                    last_obs = Some(
-                        crate::guidance::BrightnessBoostObservation::from_assessment(
-                            &ev.assessment,
-                        ),
-                    );
+                    if let Some(guard) = boost.as_deref_mut() {
+                        last_dark = guard.observe_group_sample(&ev.assessment);
+                    }
                     Ok(ev)
                 },
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
@@ -962,10 +960,12 @@ impl Engine {
         })?;
         match prepared {
             PreparedGroup::Refused(outcome) => {
-                // Observe once per refused grouped attempt (not per intra-batch frame)
-                // so brightness boost strictly requires `>= 4` consecutive dark retries.
-                if let (Some(guard), Some(obs)) = (boost, last_obs) {
-                    guard.observe(obs);
+                if let Some(guard) = boost {
+                    if last_dark && presence_retryable(&outcome) {
+                        guard.record_dark_retry();
+                    } else {
+                        guard.clear();
+                    }
                 }
                 Ok(outcome)
             }

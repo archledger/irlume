@@ -601,34 +601,6 @@ pub(super) struct BrightnessBoostGuard<'a> {
     active: bool,
 }
 
-/// Copyable summary of the assessment fields inspected by [`BrightnessBoostGuard`],
-/// allowing grouped paths to defer observation to the end of an attempt without
-/// cloning full `Assessment` payloads or embeddings.
-#[derive(Clone, Copy)]
-pub(super) struct BrightnessBoostObservation {
-    pad_failed: bool,
-    securedark_ir: bool,
-    verdict: Verdict,
-    deny_cause: irlume_liveness::DenyCause,
-    has_rgb_face: bool,
-    rgb_frame_mean: f32,
-}
-
-impl BrightnessBoostObservation {
-    pub(super) fn from_assessment(assessment: &crate::Assessment) -> Self {
-        Self {
-            pad_failed: crate::managed_pad::recorded_pad_execution_failure(assessment.rgb_pad)
-                || crate::managed_pad::recorded_pad_execution_failure(assessment.ir_pad),
-            securedark_ir: assessment.signals.rgb_face.is_none()
-                && (assessment.signals.ir_face.is_some() || assessment.ir_embedding.is_some()),
-            verdict: assessment.verdict,
-            deny_cause: assessment.deny_cause,
-            has_rgb_face: assessment.signals.rgb_face.is_some(),
-            rgb_frame_mean: assessment.rgb_frame_mean,
-        }
-    }
-}
-
 impl<'a> BrightnessBoostGuard<'a> {
     pub(super) fn new(sink: &'a dyn DiagnosticSink) -> Self {
         Self {
@@ -638,31 +610,37 @@ impl<'a> BrightnessBoostGuard<'a> {
         }
     }
 
-    pub(super) fn observe(&mut self, obs: BrightnessBoostObservation) {
-        if obs.pad_failed
-            || obs.securedark_ir
-            || !obs.rgb_frame_mean.is_finite()
-            || matches!(obs.verdict, Verdict::Spoof | Verdict::Live)
-            || obs.deny_cause == irlume_liveness::DenyCause::ExposureUnmeasurable
-            || obs.rgb_frame_mean > RGB_BLOWOUT_MEAN_MAX
-        {
+    /// Recovery clears immediately. A dark sample counts only when the group retries.
+    pub(super) fn observe_group_sample(&mut self, a: &crate::Assessment) -> bool {
+        let has_rgb = a.signals.rgb_face.is_some();
+        let secure_dark = !has_rgb && (a.signals.ir_face.is_some() || a.ir_embedding.is_some());
+        // DIM measures a face region; this measurement covers the whole RGB frame.
+        let dark = !secure_dark
+            && !crate::managed_pad::recorded_pad_execution_failure(a.rgb_pad)
+            && !crate::managed_pad::recorded_pad_execution_failure(a.ir_pad)
+            && !matches!(a.verdict, Verdict::Spoof | Verdict::Live)
+            && a.deny_cause != irlume_liveness::DenyCause::ExposureUnmeasurable
+            && a.rgb_frame_mean.is_finite()
+            && a.rgb_frame_mean <= RGB_BLOWOUT_MEAN_MAX
+            && (!has_rgb || a.rgb_frame_mean < DARK_FRAME_MEAN_MAX);
+        if !dark {
             self.clear();
-            return;
         }
-        let dark_or_unusable_rgb = !obs.has_rgb_face || obs.rgb_frame_mean < DARK_FRAME_MEAN_MAX;
-        if dark_or_unusable_rgb {
-            self.dark_streak = self.dark_streak.saturating_add(1);
-            if !self.active && self.dark_streak >= BRIGHTNESS_BOOST_STREAK_MIN {
-                self.active = true;
-                self.sink.brightness_boost(true);
-            }
-        } else {
-            self.clear();
+        dark
+    }
+
+    pub(super) fn record_dark_retry(&mut self) {
+        self.dark_streak = self.dark_streak.saturating_add(1);
+        if !self.active && self.dark_streak >= BRIGHTNESS_BOOST_STREAK_MIN {
+            self.active = true;
+            self.sink.brightness_boost(true);
         }
     }
 
     pub(super) fn observe_assessment(&mut self, assessment: &crate::Assessment) {
-        self.observe(BrightnessBoostObservation::from_assessment(assessment));
+        if self.observe_group_sample(assessment) {
+            self.record_dark_retry();
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -1516,6 +1494,9 @@ mod tests {
                 ir_brightness: 0.0,
                 ir_ambient_share: None,
                 rgb_frame_mean,
+                raw_rgb_face_brightness: None,
+                raw_ir_face_brightness: None,
+                high_backlighting: false,
                 head_yaw_signed: None,
                 rgb_sharpness: None,
                 rgb_contrast: None,
@@ -1527,6 +1508,40 @@ mod tests {
                 paired_landmarks: None,
             }
         };
+
+        let grouped_sink = BoostSink::default();
+        {
+            let mut guard = BrightnessBoostGuard::new(&grouped_sink);
+            let dark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            let recovered = make_assessment(
+                Verdict::Live,
+                irlume_liveness::DenyCause::Other,
+                true,
+                120.0,
+                crate::PadEvidence::Score(0.2),
+            );
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            // Recovery between two dark frames interrupts the streak even if the group retries.
+            for sample in [&dark, &recovered, &dark, &dark] {
+                guard.observe_group_sample(sample);
+            }
+            guard.observe_assessment(&dark);
+            assert!(grouped_sink.0.lock().unwrap().is_empty());
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            assert_eq!(*grouped_sink.0.lock().unwrap(), [true]);
+            guard.observe_group_sample(&recovered);
+            assert_eq!(*grouped_sink.0.lock().unwrap(), [true, false]);
+        }
 
         let sink = BoostSink::default();
         {

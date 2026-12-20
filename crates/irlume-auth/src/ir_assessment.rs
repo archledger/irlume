@@ -1872,7 +1872,9 @@ mod pipeline {
             | irlume_common::Error::IrIlluminationUnreported(_) => IrFailure::CameraHardwareFailed,
             irlume_common::Error::StartupTimedOut(_) => IrFailure::StartupTimedOut,
             irlume_common::Error::PrivacyShutter(_) => IrFailure::PrivacyShutter,
-            irlume_common::Error::Enrollment(_) => IrFailure::IncompatibleEnrollment,
+            irlume_common::Error::Enrollment(_) | irlume_common::Error::EnrollmentWaitExhausted => {
+                IrFailure::IncompatibleEnrollment
+            }
             irlume_common::Error::NotAuthorized(_) => IrFailure::CameraAuthorizationRefused,
             irlume_common::Error::Policy(_) => IrFailure::CameraPolicyRefused,
             irlume_common::Error::Protocol(_) | irlume_common::Error::Tpm(_) => {

@@ -253,10 +253,6 @@ pub(super) enum ManagedPairError {
     PostJoinStop(irlume_common::Result<Outcome>),
 }
 
-/// Attempt-1 reply when the startup wait outlasts its drain bound.
-const STARTUP_WAIT_EXHAUSTED: &str =
-    "enrollment did not finish loading during camera startup; use your password";
-
 pub(super) fn map_managed_setup_error(
     mode: &CaptureModeSelection,
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
@@ -1124,9 +1120,7 @@ impl Engine {
                     return (Err(error), None, false);
                 }
                 return (
-                    Err(irlume_common::Error::Enrollment(
-                        STARTUP_WAIT_EXHAUSTED.into(),
-                    )),
+                    Err(irlume_common::Error::EnrollmentWaitExhausted),
                     None,
                     false,
                 );

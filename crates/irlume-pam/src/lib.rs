@@ -1423,7 +1423,9 @@ fn is_terminal_verify_cause(cause: Option<irlume_common::OutcomeCause>) -> bool 
 
 /// Whether a structured `OperationError` is a terminal operational refusal
 /// that `wait` mode should stop retrying immediately. Never true for
-/// `CameraBusy` / `CameraInUse`.
+/// `CameraBusy` / `CameraInUse`. `EnrollmentWaitExhausted` is terminal because
+/// the next request would repeat the same slow enrollment load; other
+/// setup failures, which share its `SetupUnavailable` cause, keep retrying.
 fn is_terminal_operation_error(
     code: irlume_common::OperationErrorCode,
     cause: Option<irlume_common::OutcomeCause>,
@@ -1432,6 +1434,7 @@ fn is_terminal_operation_error(
         code,
         irlume_common::OperationErrorCode::StartupTimedOut
             | irlume_common::OperationErrorCode::DeadlineExpired
+            | irlume_common::OperationErrorCode::EnrollmentWaitExhausted
     ) || is_terminal_verify_cause(cause)
 }
 
@@ -2559,6 +2562,7 @@ mod tests {
             Some(OutcomeCause::Policy),
             Some(OutcomeCause::DaemonStarting),
             Some(OutcomeCause::Other),
+            Some(OutcomeCause::SetupUnavailable),
             Some(OutcomeCause::Unknown),
         ] {
             assert!(
@@ -2590,6 +2594,11 @@ mod tests {
                 OperationErrorCode::OperationFailed,
                 Some(OutcomeCause::StartupTimedOut),
             ),
+            (
+                OperationErrorCode::EnrollmentWaitExhausted,
+                Some(OutcomeCause::SetupUnavailable),
+            ),
+            (OperationErrorCode::EnrollmentWaitExhausted, None),
         ] {
             assert!(
                 is_terminal_operation_error(code, cause),
@@ -2608,6 +2617,16 @@ mod tests {
                 Some(OutcomeCause::CameraUnavailable),
             ),
             (OperationErrorCode::OperationFailed, None),
+            // An unreadable enrollment, or a code this build does not know
+            // (a newer daemon's), is not the exhausted wait.
+            (
+                OperationErrorCode::OperationFailed,
+                Some(OutcomeCause::SetupUnavailable),
+            ),
+            (
+                OperationErrorCode::Unknown,
+                Some(OutcomeCause::SetupUnavailable),
+            ),
             (
                 OperationErrorCode::NotAuthorized,
                 Some(OutcomeCause::Policy),

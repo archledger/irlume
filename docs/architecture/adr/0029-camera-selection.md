@@ -368,9 +368,11 @@ requirement to updates that both authorize and select a split pair.
     fallback), drops RGB and IR sessions cleanly, joins the loader, and
     returns the loader's real refusal or error.
   - When the post-establish startup wait reaches its drain bound while the
-    loader is still pending, attempt 1 ends with a setup-unavailable
-    enrollment error, with no degradation, no sequential fallback and no join
-    while the cameras are held. A stream, privacy or lease fault keeps its
+    loader is still pending, attempt 1 ends with the typed
+    `EnrollmentWaitExhausted` setup error (cause `SetupUnavailable`), with no
+    degradation, no sequential fallback and no join while the cameras are
+    held. Its structured reply code, `enrollment-wait-exhausted`, stops a PAM
+    `wait` loop; other setup failures keep retrying. A stream, privacy or lease fault keeps its
     camera classification unless a loader failure is already visible when it
     is classified; the loader's own result then wins and no degradation is
     recorded. User cancellation and expiry take priority over the loader's
@@ -584,11 +586,25 @@ Only the subsequent join and authorization can allow collection.
 
 If a queue reaches that bound while the loader is still running and neither
 stream has failed, the wait returns a typed exhaustion result. Attempt 1 then
-ends with a setup-unavailable enrollment error, and the user enters their
-password. The attempt records no degradation, does not fall back to sequential
+ends with `Error::EnrollmentWaitExhausted`, a setup failure with the
+`SetupUnavailable` cause, and the user enters their password. The attempt records no degradation, does not fall back to sequential
 capture and does not join the pending loader while the cameras are held. The
 streams, handles and lease are released first, and the reply still waits for
 the loader to finish.
+
+Terminal reply: a client that asked for structured errors receives
+`OperationErrorCode::EnrollmentWaitExhausted` (`enrollment-wait-exhausted`,
+cause `setup-unavailable`, not retryable). A PAM `wait` loop stops on it and
+falls to the password, because its next request would repeat the same slow
+load while holding the cameras. Other setup failures keep the generic
+`operation-failed` code and keep retrying. Legacy replies, including
+`UnsealPassword`'s, keep the prose `enrollment did not finish loading during
+camera startup; use your password`, and the machine API publishes the code as
+`operation-failed`. Version limits: a PAM module built before this change
+retries until its 20-second wait budget, as before. Releases up to v0.18.0
+receive the prose, and a newer module decodes the code as `Unknown`. A `wait`
+line with `unseal` also keeps retrying, because `UnsealPassword` replies carry
+no structured errors.
 
 Coincident failures: a stream, privacy or lease failure from either queue
 keeps its camera classification, with degradation and a sequential fallback

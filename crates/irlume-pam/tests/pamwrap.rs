@@ -5725,10 +5725,12 @@ fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
 }
 
 /// Terminal operational outcomes (`LidClosed`, `PrivacyShutter`,
-/// `StartupTimedOut`, `DeadlineExpired`) stop `wait` mode after one attempt
-/// and fall back to the password without waiting out `WAIT_BUDGET`, while
-/// `LidClosed` suppresses noisy `irlume:` info prompts. Conversely, structured
-/// `CameraBusy` / `CameraInUse` keeps retrying inside `wait` mode.
+/// `StartupTimedOut`, `DeadlineExpired`, `EnrollmentWaitExhausted`) stop
+/// `wait` mode after one attempt and fall back to the password without
+/// waiting out `WAIT_BUDGET`, while `LidClosed` suppresses noisy `irlume:`
+/// info prompts. Conversely, structured `CameraBusy` / `CameraInUse` and any
+/// other setup failure (`OperationFailed` with `SetupUnavailable`) keep
+/// retrying inside `wait` mode.
 #[test]
 #[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
 fn pamwrap_wait_mode_stops_early_on_terminal_outcomes_and_retries_camera_in_use() {
@@ -5776,6 +5778,15 @@ fn pamwrap_wait_mode_stops_early_on_terminal_outcomes_and_retries_camera_in_use(
                 code: OperationErrorCode::DeadlineExpired,
                 retryable: false,
                 cause: Some(OutcomeCause::TimedOut),
+            },
+            false,
+        ),
+        (
+            "enrollment-wait-exhausted",
+            Response::OperationError {
+                code: OperationErrorCode::EnrollmentWaitExhausted,
+                retryable: false,
+                cause: Some(OutcomeCause::SetupUnavailable),
             },
             false,
         ),
@@ -5872,6 +5883,43 @@ fn pamwrap_wait_mode_stops_early_on_terminal_outcomes_and_retries_camera_in_use(
         reqs.len(),
         2,
         "wait mode must retry after CameraInUse: {reqs:?}"
+    );
+    drop(reqs);
+
+    // Any other setup failure, such as an unreadable enrollment, keeps
+    // retrying: only the exhausted enrollment wait is terminal.
+    let Some(h) = Harness::try_new("wait-setup-unavailable-retries") else {
+        return;
+    };
+    h.write_service(
+        "irlume-lock",
+        &[
+            h.auth_line("sufficient", "wait"),
+            "auth required pam_deny.so".into(),
+        ],
+    );
+    let count = AtomicUsize::new(0);
+    let log = serve(&h.socket, move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            Response::OperationError {
+                code: OperationErrorCode::OperationFailed,
+                retryable: false,
+                cause: Some(OutcomeCause::SetupUnavailable),
+            }
+        } else {
+            grant()
+        }
+    });
+    let (ok, out) = h.run("irlume-lock", &["authenticate"], "", None);
+    assert!(
+        ok,
+        "a generic setup failure must retry inside wait mode and grant on retry: {out}"
+    );
+    let reqs = log.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "wait mode must retry after a generic setup failure: {reqs:?}"
     );
 }
 

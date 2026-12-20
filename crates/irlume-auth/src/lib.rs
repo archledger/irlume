@@ -2386,7 +2386,8 @@ fn enrollment_unreadable(error: irlume_common::Error) -> irlume_common::Error {
         | irlume_common::Error::StartupTimedOut(_)
         | irlume_common::Error::IrIlluminationUnreported(_)
         | irlume_common::Error::PrivacyShutter(_)
-        | irlume_common::Error::Enrollment(_) => error,
+        | irlume_common::Error::Enrollment(_)
+        | irlume_common::Error::EnrollmentWaitExhausted => error,
         other => irlume_common::Error::Enrollment(other.to_string()),
     }
 }
@@ -22400,6 +22401,15 @@ mod engine_tests {
         assert!(
             matches!(passed, irlume_common::Error::StartupTimedOut(ref msg) if msg == "first frame timed out"),
             "StartupTimedOut must pass through unchanged: {passed:?}"
+        );
+    }
+
+    #[test]
+    fn enrollment_unreadable_keeps_the_exhausted_wait_typed() {
+        let passed = super::enrollment_unreadable(irlume_common::Error::EnrollmentWaitExhausted);
+        assert!(
+            matches!(passed, irlume_common::Error::EnrollmentWaitExhausted),
+            "the exhausted wait keeps its own type and terminal code: {passed:?}"
         );
     }
 

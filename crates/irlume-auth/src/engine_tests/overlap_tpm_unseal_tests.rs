@@ -3067,10 +3067,15 @@ fn stream_startup_wait_exhaustion_ends_attempt_without_join_degradation_or_fallb
             Case::Exhausted => {
                 let error = result.expect_err("exhaustion ends the attempt");
                 assert!(
-                    matches!(error, irlume_common::Error::Enrollment(_)),
+                    matches!(error, irlume_common::Error::EnrollmentWaitExhausted),
                     "{error:?}"
                 );
                 assert_eq!(error.cause(), OutcomeCause::SetupUnavailable);
+                assert_eq!(
+                    error.to_string(),
+                    "enrollment did not finish loading during camera startup; use your password",
+                    "legacy readers keep the prose"
+                );
                 assert!(
                     !joined.load(Ordering::Acquire),
                     "a pending loader is not joined while the cameras are held"

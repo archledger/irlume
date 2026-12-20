@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add opt-in 1-lit-frame lookahead facial-centroid interpolation across
+  intervening dark ambient frames for motion-compensated IR ambient subtraction
+  (`IRLUME_IR_AMBIENT_SUBTRACT=1`), using consecutive captured buffers
+  (`Lit <-> Dark <-> Lit`, monotonic timestamps spanning less than 300 ms),
+  running single-face IoU-gated
+  (`>= 0.50`) direct `FrameView::Grey` detection on the opposite lit partner,
+  fitting bounded 4-DOF similarity over interpolated `[left_eye, right_eye,
+  mouth_center]` centroids, preserving raw unsubtracted `saturation_frame`, and
+  falling back cleanly to dark-frame detection when unbracketed or ambiguous.
+
 - During concurrent capture, allow one auto-exposure retry per request
   within the existing retry limit (ADR-0020). After three valid readings,
   Irlume checks the last ten face brightness measurements per stream

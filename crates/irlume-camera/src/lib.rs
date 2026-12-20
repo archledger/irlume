@@ -487,6 +487,30 @@ pub enum Spectrum {
     Ir,
 }
 
+/// Maximum monotonic time span (`< 300 ms`) permitted between the selected lit
+/// frame and its opposite-side lookahead lit partner for linear facial-centroid
+/// interpolation across an intervening dark ambient frame.
+pub const MAX_AMBIENT_BRACKET_SPAN_US: u64 = 300_000;
+
+/// Opposite-side `Lit` frame bracketing the selected lit frame's adjacent
+/// `Dark` ambient partner (`lit_a <-> dark <-> lit_b`), allowing linear
+/// temporal interpolation of facial centroids onto the dark frame's timestamp
+/// during opt-in motion-compensated ambient subtraction
+/// (`IRLUME_IR_AMBIENT_SUBTRACT=1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmbientBracketPartner {
+    /// Decoded 8-bit greyscale pixels of the opposite-side `Lit` frame, with
+    /// the same decoded byte length as the selected lit frame.
+    pub frame: Vec<u8>,
+    /// Temporal interpolation weight in `[0.0, 1.0]`:
+    /// `|t_amb - t_lit| / |t_bracket - t_lit|`, so
+    /// `pos(t_amb) = (1 - alpha) * pos(t_lit) + alpha * pos(t_bracket)`.
+    pub alpha: f32,
+    /// Monotonic time span in microseconds between the selected lit frame and
+    /// this opposite-side lit partner (`0 < span_us < MAX_AMBIENT_BRACKET_SPAN_US`).
+    pub span_us: u64,
+}
+
 /// Burst statistics from an IR capture. `lit_mean` is the mean of the frame
 /// capture chose to gate on: with camera illumination metadata and a known
 /// sensor ceiling that is the brightest lit frame clipping at most 5% (#221),
@@ -606,6 +630,13 @@ pub struct IrCaptureStats {
     /// ambient subtraction; `None` in default mode when both are off or D1
     /// metadata did not confirm an adjacent dark partner.
     pub ambient_partner_frame: Option<Vec<u8>>,
+    /// Opposite-side `Lit` frame bracketing `ambient_partner_frame` with the
+    /// selected `Lit` frame, retained only when `IRLUME_IR_AMBIENT_SUBTRACT=1`
+    /// is enabled, the adjacent strobe pair clears `LOW_AMBIENT_SKIP` and
+    /// `STROBE_MIN_GAP`, and contiguous monotonic timestamps span strictly less
+    /// than [`MAX_AMBIENT_BRACKET_SPAN_US`]. `None` in default mode or when no
+    /// valid bracket exists.
+    pub ambient_bracket_partner: Option<AmbientBracketPartner>,
     /// Per-frame sensor capture statistics (`MetadataId_CaptureStats`, `id = 3`)
     /// reported by the camera for the selected gate frame, when available.
     pub capture_stats: Option<ir_metadata::FrameCaptureStats>,
@@ -651,6 +682,91 @@ fn adjacent_dark_partner(
         .get(ambient_i)
         .filter(|frame| frame.len() == lit.len())?;
     Some(ambient.clone())
+}
+
+fn adjacent_bracket_lit_partner(
+    frames: &[Vec<u8>],
+    means: &[f64],
+    flags: &[Option<ir_metadata::Illumination>],
+    timestamps: &[frame_provenance::TimestampObservation],
+    lit_i: usize,
+) -> Option<AmbientBracketPartner> {
+    if !matches!(flags.get(lit_i), Some(Some(ir_metadata::Illumination::Lit))) {
+        return None;
+    }
+    let lit = frames.get(lit_i).filter(|frame| !frame.is_empty())?;
+    let ambient_i = ir_metadata::ambient_partner(lit_i, means, flags)?;
+    if !matches!(
+        flags.get(ambient_i),
+        Some(Some(ir_metadata::Illumination::Dark))
+    ) {
+        return None;
+    }
+    if frames
+        .get(ambient_i)
+        .is_none_or(|frame| frame.len() != lit.len())
+    {
+        return None;
+    }
+    let bracket_i = if ambient_i > lit_i && ambient_i - lit_i == 1 {
+        ambient_i.checked_add(1)?
+    } else if lit_i > ambient_i && lit_i - ambient_i == 1 {
+        ambient_i.checked_sub(1)?
+    } else {
+        return None;
+    };
+    if !matches!(
+        flags.get(bracket_i),
+        Some(Some(ir_metadata::Illumination::Lit))
+    ) {
+        return None;
+    }
+    let bracket = frames
+        .get(bracket_i)
+        .filter(|frame| frame.len() == lit.len())?;
+
+    let ts_lit = timestamps.get(lit_i)?;
+    let ts_amb = timestamps.get(ambient_i)?;
+    let ts_bracket = timestamps.get(bracket_i)?;
+    let lo = lit_i.min(bracket_i);
+    let hi = lit_i.max(bracket_i);
+    for idx in lo..=hi {
+        let ts = timestamps.get(idx)?;
+        if ts.clock() != frame_provenance::TimestampClock::Monotonic
+            || ts.discontinuity()
+            || ts.stream_epoch() != ts_lit.stream_epoch()
+            || ts.source() != ts_lit.source()
+        {
+            return None;
+        }
+    }
+
+    let t_lit = i128::from(ts_lit.micros());
+    let t_amb = i128::from(ts_amb.micros());
+    let t_bracket = i128::from(ts_bracket.micros());
+    let lo_t = t_lit.min(t_bracket);
+    let hi_t = t_lit.max(t_bracket);
+    if t_amb < lo_t || t_amb > hi_t {
+        return None;
+    }
+    let span_i128 = hi_t - lo_t;
+    if span_i128 <= 0 {
+        return None;
+    }
+    let span_us = u64::try_from(span_i128).ok()?;
+    if span_us >= MAX_AMBIENT_BRACKET_SPAN_US {
+        return None;
+    }
+    let dist_from_lit = (t_amb - t_lit).unsigned_abs();
+    let alpha = (dist_from_lit as f64 / span_us as f64) as f32;
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    Some(AmbientBracketPartner {
+        frame: bracket.clone(),
+        alpha,
+        span_us,
+    })
 }
 
 fn paired_saturation_evidence(
@@ -12452,6 +12568,25 @@ impl IrSession<'_> {
             } else {
                 None
             };
+        let ambient_bracket_partner = if subtract
+            && ambient_partner_frame.is_some()
+            && ir_metadata::ambient_partner(best_i, &means, &effective_flags).is_some_and(|ai| {
+                means[ai] >= LOW_AMBIENT_SKIP && (means[best_i] - means[ai]) > STROBE_MIN_GAP
+            }) {
+            let burst_timestamps: Vec<frame_provenance::TimestampObservation> = dequeue_evidence
+                .iter()
+                .map(|(_, _, timestamp, _, _)| *timestamp)
+                .collect();
+            adjacent_bracket_lit_partner(
+                &frames,
+                &means,
+                &effective_flags,
+                &burst_timestamps,
+                best_i,
+            )
+        } else {
+            None
+        };
         let capture_stats = meta
             .as_deref()
             .and_then(|log| stamps.get(best_i).and_then(|&t| log.capture_stats_at(t)));
@@ -12671,6 +12806,7 @@ impl IrSession<'_> {
             IrCaptureStats {
                 saturation_frame,
                 ambient_partner_frame,
+                ambient_bracket_partner,
                 lit_mean: lit_level as f32,
                 ambient_mean: ambient_level as f32,
                 ambient_observed: !metadata_inverted
@@ -18124,6 +18260,7 @@ mod tests {
             persistent_saturated_frac: None,
             saturation_frame: None,
             ambient_partner_frame: None,
+            ambient_bracket_partner: None,
             capture_stats: None,
             illumination_metadata_inverted: false,
             raw_frame_snapshot: None,
@@ -18220,6 +18357,142 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn adjacent_bracket_lit_partner_validates_direction_alpha_span_and_monotonic_continuity() {
+        use frame_provenance::{TimestampClock, TimestampSource, TimestampTracker};
+        use ir_metadata::Illumination::{Dark, Lit};
+
+        let make_obs = |micros: &[i64]| -> Vec<frame_provenance::TimestampObservation> {
+            let mut tracker = TimestampTracker::default();
+            micros
+                .iter()
+                .map(|&m| {
+                    tracker
+                        .observe(m, TimestampClock::Monotonic, TimestampSource::EndOfFrame)
+                        .expect("monotonic test timestamp")
+                })
+                .collect()
+        };
+
+        let lit_a = vec![120u8; 16];
+        let dark = vec![20u8; 16];
+        let lit_b = vec![115u8; 16];
+
+        // 1. Forward lookahead bracket: lit_a (0) -> dark (1) -> lit_b (2)
+        // Non-uniform spacing: 1_000_000 -> 1_030_000 -> 1_090_000 => dt=30ms, span=90ms, alpha=1/3.
+        let ts_fwd = make_obs(&[1_000_000, 1_030_000, 1_090_000]);
+        let fwd = adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), lit_b.clone()],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &ts_fwd,
+            0,
+        )
+        .expect("forward lookahead bracket should succeed");
+        assert_eq!(fwd.frame, lit_b);
+        assert_eq!(fwd.span_us, 90_000);
+        assert!((fwd.alpha - (1.0 / 3.0)).abs() < 1e-6);
+
+        // 2. Backward bracket: lit_b (0) -> dark (1) -> lit_a (2), selecting lit_i = 2.
+        // t_bracket = 1_000_000, t_amb = 1_020_000, t_lit = 1_080_000 =>
+        // dist_from_lit = 60ms, span = 80ms => alpha = 0.75 (closer to lit_b).
+        let ts_bwd = make_obs(&[1_000_000, 1_020_000, 1_080_000]);
+        let bwd = adjacent_bracket_lit_partner(
+            &[lit_b.clone(), dark.clone(), lit_a.clone()],
+            &[115.0, 20.0, 120.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &ts_bwd,
+            2,
+        )
+        .expect("backward bracket should succeed");
+        assert_eq!(bwd.frame, lit_b);
+        assert_eq!(bwd.span_us, 80_000);
+        assert!((bwd.alpha - 0.75).abs() < 1e-6);
+
+        // 3. Accept span == MAX_AMBIENT_BRACKET_SPAN_US - 1 (299_999 us) and
+        //    reject span >= MAX_AMBIENT_BRACKET_SPAN_US (300_000 us).
+        let ts_max_ok = make_obs(&[1_000_000, 1_150_000, 1_299_999]);
+        let max_ok = adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), lit_b.clone()],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &ts_max_ok,
+            0,
+        )
+        .expect("299_999 us span is strictly below 300_000 us limit");
+        assert_eq!(max_ok.span_us, 299_999);
+
+        let ts_wide = make_obs(&[1_000_000, 1_150_000, 1_300_000]);
+        assert!(adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), lit_b.clone()],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &ts_wide,
+            0,
+        )
+        .is_none());
+
+        // 4. Reject discontinuity / epoch jump on any frame in the bracket.
+        let mut tracker = TimestampTracker::default();
+        let t0 = tracker
+            .observe(
+                1_000_000,
+                TimestampClock::Monotonic,
+                TimestampSource::EndOfFrame,
+            )
+            .unwrap();
+        tracker.begin_new_epoch().unwrap();
+        let t1 = tracker
+            .observe(
+                1_033_000,
+                TimestampClock::Monotonic,
+                TimestampSource::EndOfFrame,
+            )
+            .unwrap();
+        let t2 = tracker
+            .observe(
+                1_066_000,
+                TimestampClock::Monotonic,
+                TimestampSource::EndOfFrame,
+            )
+            .unwrap();
+        assert!(adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), lit_b.clone()],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &[t0, t1, t2],
+            0,
+        )
+        .is_none());
+
+        // 5. Reject when opposite neighbor is Dark or None, or when length mismatches,
+        // or when no opposite neighbor exists at burst edge.
+        assert!(adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), lit_b.clone()],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Dark)],
+            &ts_fwd,
+            0,
+        )
+        .is_none());
+        assert!(adjacent_bracket_lit_partner(
+            &[lit_a.clone(), dark.clone(), vec![115u8; 8]],
+            &[120.0, 20.0, 115.0],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            &ts_fwd,
+            0,
+        )
+        .is_none());
+        assert!(adjacent_bracket_lit_partner(
+            &[lit_a, dark],
+            &[120.0, 20.0],
+            &[Some(Lit), Some(Dark)],
+            &ts_fwd[..2],
+            0,
+        )
+        .is_none());
     }
 
     #[test]
@@ -23785,6 +24058,7 @@ mod tests {
             persistent_saturated_frac: None,
             saturation_frame: None,
             ambient_partner_frame: None,
+            ambient_bracket_partner: None,
             capture_stats: None,
             illumination_metadata_inverted: false,
             raw_frame_snapshot: None,

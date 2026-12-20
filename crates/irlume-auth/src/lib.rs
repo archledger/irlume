@@ -30,6 +30,7 @@ pub mod ir_only_evaluation;
 #[cfg(feature = "ir-only-evaluation")]
 pub mod ir_request_evaluation;
 
+use irlume_camera::sensor_mount::SensorRotation;
 use irlume_liveness::{LivenessGate, Signals, Verdict};
 use irlume_vision::{align, Adapter, Detection, Landmarks5, EMBED_DIM};
 
@@ -677,11 +678,28 @@ struct CapturedScan {
     capture_binding: Option<irlume_core::storage::CameraBinding>,
 }
 
+// Stored registrations predate mount correction. Fit and apply them in sensor coordinates.
+#[derive(Clone, Copy, Default)]
+struct PairRotations {
+    rgb: SensorRotation,
+    ir: SensorRotation,
+}
+
+impl PairRotations {
+    fn sensor_boxes(self, ir: [f32; 4], rgb: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        (
+            self.ir.unrotate_norm_bbox_to_sensor(ir),
+            self.rgb.unrotate_norm_bbox_to_sensor(rgb),
+        )
+    }
+}
+
 fn normalized_paired_landmarks(
     rgb_top: Option<&Detection>,
     rgb_dims: (u32, u32),
     ir_top: Option<&Detection>,
     ir_dims: (u32, u32),
+    rotations: PairRotations,
 ) -> Option<PairedNormLandmarks> {
     let rgb = rgb_top?;
     let ir = ir_top?;
@@ -700,8 +718,12 @@ fn normalized_paired_landmarks(
         if !(ix.is_finite() && iy.is_finite() && rx.is_finite() && ry.is_finite()) {
             return None;
         }
-        ir_norm[i] = (ix / iwf, iy / ihf);
-        rgb_norm[i] = (rx / rwf, ry / rhf);
+        ir_norm[i] = rotations
+            .ir
+            .unrotate_norm_point_to_sensor(ix / iwf, iy / ihf);
+        rgb_norm[i] = rotations
+            .rgb
+            .unrotate_norm_point_to_sensor(rx / rwf, ry / rhf);
     }
     let norm_bbox = |b: [f32; 4], wf: f32, hf: f32| -> Option<[f32; 4]> {
         let nb = [b[0] / wf, b[1] / hf, b[2] / wf, b[3] / hf];
@@ -717,7 +739,9 @@ fn normalized_paired_landmarks(
         }
         Some(nb)
     };
-    let bboxes = norm_bbox(ir.bbox, iwf, ihf).zip(norm_bbox(rgb.bbox, rwf, rhf));
+    let bboxes = norm_bbox(ir.bbox, iwf, ihf)
+        .zip(norm_bbox(rgb.bbox, rwf, rhf))
+        .map(|(ir, rgb)| rotations.sensor_boxes(ir, rgb));
     Some(PairedNormLandmarks {
         ir_landmarks: ir_norm,
         rgb_landmarks: rgb_norm,
@@ -813,6 +837,7 @@ fn calibrated_geometry_for_pair(
     rgb_dims: (u32, u32),
     ir_top: Option<&Detection>,
     ir_dims: (u32, u32),
+    rotations: PairRotations,
 ) -> Option<irlume_liveness::CrossSpectrumGeometry> {
     let reg = registration.filter(|r| r.is_valid())?;
     let rgb = rgb_top?;
@@ -824,19 +849,23 @@ fn calibrated_geometry_for_pair(
     }
     let (rwf, rhf) = (rw as f32, rh as f32);
     let (iwf, ihf) = (iw as f32, ih as f32);
-    Some(irlume_liveness::CrossSpectrumGeometry {
-        rgb_bbox: [
-            rgb.bbox[0] / rwf,
-            rgb.bbox[1] / rhf,
-            rgb.bbox[2] / rwf,
-            rgb.bbox[3] / rhf,
-        ],
-        ir_bbox: [
+    let (ir_bbox, rgb_bbox) = rotations.sensor_boxes(
+        [
             ir.bbox[0] / iwf,
             ir.bbox[1] / ihf,
             ir.bbox[2] / iwf,
             ir.bbox[3] / ihf,
         ],
+        [
+            rgb.bbox[0] / rwf,
+            rgb.bbox[1] / rhf,
+            rgb.bbox[2] / rwf,
+            rgb.bbox[3] / rhf,
+        ],
+    );
+    Some(irlume_liveness::CrossSpectrumGeometry {
+        rgb_bbox,
+        ir_bbox,
         ir_to_rgb_affine: reg.matrix,
     })
 }
@@ -8321,12 +8350,17 @@ impl Engine {
             rgb_specular_frac: 0.0,
         };
         let liveness_started = std::time::Instant::now();
+        let rotations = PairRotations {
+            rgb: rgb.sensor_rotation(),
+            ir: ir.sensor_rotation(),
+        };
         let calibrated_geometry = calibrated_geometry_for_pair(
             ir_to_rgb_registration.as_ref(),
             rgb_top.as_ref(),
             (rgb.width, rgb.height),
             ir_top.as_ref(),
             (ir.width, ir.height),
+            rotations,
         );
         let stale_pair = stale_pair_reason.is_some();
         let (verdict, cues, reason) = match stale_pair_reason {
@@ -8355,7 +8389,11 @@ impl Engine {
             None
         };
         let flat_cross = if irlume_common::dbglog::on() && !stale_pair {
-            let reading = flat_cross_of(ir_stats.raw_frame_snapshot.as_ref(), ir_top.as_ref());
+            let reading = oriented_flat_cross_of(
+                ir_stats.raw_frame_snapshot.as_ref(),
+                ir_top.as_ref(),
+                ir.sensor_rotation(),
+            );
             if let Some(ref r) = reading {
                 irlume_camera::flat_cross::record_shadow_telemetry(r);
             }
@@ -8602,6 +8640,7 @@ impl Engine {
                 (rgb.width, rgb.height),
                 ir_top.as_ref(),
                 (ir.width, ir.height),
+                rotations,
             ),
             high_backlighting,
         };
@@ -14186,6 +14225,7 @@ pub fn saturated_frac_of(
 
 /// Shadow-only evaluation of the rail-independent, eye-masked radius-2
 /// flat-cross saturation detector over the raw pre-decode IR gate frame.
+/// The face coordinates must match the unrotated sensor snapshot.
 /// Never alters `ir_ceiling_known`, `ir_saturated_frac`, or any PAD/exposure
 /// decision (`#358` / ADR-0031).
 #[must_use]
@@ -14193,10 +14233,24 @@ pub fn flat_cross_of(
     raw_snapshot: Option<&irlume_camera::RawIrFrameSnapshot>,
     ir_face: Option<&irlume_vision::Detection>,
 ) -> Option<irlume_camera::FlatCrossSaturation> {
+    oriented_flat_cross_of(
+        raw_snapshot,
+        ir_face,
+        irlume_camera::sensor_mount::SensorRotation::Deg0,
+    )
+}
+
+fn oriented_flat_cross_of(
+    raw_snapshot: Option<&irlume_camera::RawIrFrameSnapshot>,
+    ir_face: Option<&irlume_vision::Detection>,
+    rotation: irlume_camera::sensor_mount::SensorRotation,
+) -> Option<irlume_camera::FlatCrossSaturation> {
     let snapshot = raw_snapshot?;
     let face = ir_face?;
     let landmarks = face.landmarks.map(|(x, y)| [x, y]);
-    irlume_camera::flat_cross::evaluate_flat_cross_saturation(snapshot, &face.bbox, &landmarks)
+    irlume_camera::flat_cross::evaluate_oriented_flat_cross_saturation(
+        snapshot, &face.bbox, &landmarks, rotation,
+    )
 }
 
 /// Face width as a fraction of frame width: the framing guide's `face_frac`,
@@ -22443,6 +22497,93 @@ mod engine_tests {
     }
 
     #[test]
+    fn registration_keeps_sensor_coordinates_when_mount_corrections_differ() {
+        // Both sensors are 160x80. The stored mapping shifts IR by (+20, -10) pixels.
+        let reg = irlume_core::calib::IrToRgbRegistration {
+            matrix: [1.0, 0.0, 0.125, 0.0, 1.0, -0.125],
+            point_pairs: 10,
+            rms_error: 0.0,
+        };
+        let rgb_270 = Detection {
+            bbox: [30.0, 40.0, 70.0, 80.0],
+            landmarks: [(60., 50.), (60., 70.), (50., 60.), (40., 50.), (40., 70.)],
+            score: 0.95,
+        };
+        let ir_90 = Detection {
+            bbox: [20.0, 100.0, 60.0, 140.0],
+            landmarks: [
+                (30., 130.),
+                (30., 110.),
+                (40., 120.),
+                (50., 130.),
+                (50., 110.),
+            ],
+            score: 0.95,
+        };
+        let rgb = Some(&rgb_270);
+        let ir = Some(&ir_90);
+        let rotations = PairRotations {
+            rgb: SensorRotation::Deg270,
+            ir: SensorRotation::Deg90,
+        };
+        let geom =
+            calibrated_geometry_for_pair(Some(&reg), rgb, (80, 160), ir, (80, 160), rotations)
+                .unwrap();
+        assert_eq!(geom.ir_bbox, [0.125, 0.25, 0.375, 0.75]);
+        assert_eq!(geom.rgb_bbox, [0.25, 0.125, 0.5, 0.625]);
+        assert_eq!(geom.ir_to_rgb_affine, reg.matrix);
+
+        let obs = normalized_paired_landmarks(rgb, (80, 160), ir, (80, 160), rotations).unwrap();
+        assert_eq!(obs.bboxes, Some((geom.ir_bbox, geom.rgb_bbox)));
+        assert_eq!(obs.ir_landmarks[0], (0.1875, 0.375));
+        assert_eq!(obs.rgb_landmarks[0], (0.3125, 0.25));
+        let ir_180 = Detection {
+            bbox: [100., 20., 140., 60.],
+            landmarks: [
+                (130., 50.),
+                (110., 50.),
+                (120., 40.),
+                (130., 30.),
+                (110., 30.),
+            ],
+            score: 0.95,
+        };
+        let rgb_0 = Detection {
+            bbox: [40., 10., 80., 50.],
+            landmarks: [(50., 20.), (70., 20.), (60., 30.), (50., 40.), (70., 40.)],
+            score: 0.95,
+        };
+        let second = normalized_paired_landmarks(
+            Some(&rgb_0),
+            (160, 80),
+            Some(&ir_180),
+            (160, 80),
+            PairRotations {
+                rgb: SensorRotation::Deg0,
+                ir: SensorRotation::Deg180,
+            },
+        )
+        .unwrap();
+        assert_eq!(second.bboxes, obs.bboxes);
+        let scans = [obs, second].map(|pair| CapturedScan {
+            rgb: vec![],
+            ir: None,
+            center_edge_ratio: 1.0,
+            brightness: 100.0,
+            pitch: 0.45,
+            ambient_share: None,
+            yaw: None,
+            rgb_brightness: None,
+            paired_landmarks: Some(pair),
+            capture_binding: None,
+        });
+        let fitted = fit_registration_from_scans(&scans).unwrap();
+        for (actual, expected) in fitted.matrix.into_iter().zip(reg.matrix) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn calibrated_geometry_helper_normalizes_valid_registration_and_skips_invalid() {
         let valid_reg = irlume_core::calib::IrToRgbRegistration {
             matrix: [1.05, 0.0, 0.04, 0.0, 1.05, -0.02],
@@ -22471,22 +22612,29 @@ mod engine_tests {
             (640, 480),
             Some(&ir),
             (340, 340),
+            PairRotations::default(),
         )
         .expect("valid calibrated geometry");
         assert_eq!(geom.rgb_bbox, [0.25, 0.25, 0.75, 0.75]);
         assert_eq!(geom.ir_bbox, [0.25, 0.25, 0.75, 0.75]);
         assert_eq!(geom.ir_to_rgb_affine, valid_reg.matrix);
 
-        assert!(
-            calibrated_geometry_for_pair(None, Some(&rgb), (640, 480), Some(&ir), (340, 340),)
-                .is_none()
-        );
+        assert!(calibrated_geometry_for_pair(
+            None,
+            Some(&rgb),
+            (640, 480),
+            Some(&ir),
+            (340, 340),
+            PairRotations::default()
+        )
+        .is_none());
         assert!(calibrated_geometry_for_pair(
             Some(&invalid_reg),
             Some(&rgb),
             (640, 480),
             Some(&ir),
             (340, 340),
+            PairRotations::default(),
         )
         .is_none());
         assert!(calibrated_geometry_for_pair(
@@ -22495,6 +22643,7 @@ mod engine_tests {
             (0, 480),
             Some(&ir),
             (340, 340),
+            PairRotations::default(),
         )
         .is_none());
     }
@@ -23838,9 +23987,15 @@ mod engine_tests {
                 (390.0, 320.0),
             ],
         };
-        let obs =
-            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&ir_det), (320, 240))
-                .expect("valid detections yield paired observation");
+        let rotations = PairRotations::default();
+        let obs = normalized_paired_landmarks(
+            Some(&rgb_det),
+            (640, 480),
+            Some(&ir_det),
+            (320, 240),
+            rotations,
+        )
+        .expect("valid detections yield paired observation");
         let (ir_b, rgb_b) = obs.bboxes.expect("valid bboxes normalized");
         assert!((ir_b[0] - 100.0 / 320.0).abs() < 1e-6);
         assert!((rgb_b[2] - 460.0 / 640.0).abs() < 1e-6);
@@ -23849,9 +24004,14 @@ mod engine_tests {
         // non-finite or absurdly out-of-range bboxes fall back to bboxes: None.
         let mut clipped_ir = ir_det.clone();
         clipped_ir.bbox = [-48.0, -30.0, 240.0, 260.0];
-        let obs_clipped =
-            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&clipped_ir), (320, 240))
-                .expect("clipped box still normalizes");
+        let obs_clipped = normalized_paired_landmarks(
+            Some(&rgb_det),
+            (640, 480),
+            Some(&clipped_ir),
+            (320, 240),
+            rotations,
+        )
+        .expect("clipped box still normalizes");
         assert!(obs_clipped.bboxes.is_some());
 
         let mut nan_box_ir = ir_det.clone();
@@ -23860,7 +24020,8 @@ mod engine_tests {
             Some(&rgb_det),
             (640, 480),
             Some(&nan_box_ir),
-            (320, 240)
+            (320, 240),
+            rotations
         )
         .expect("landmarks still normalize")
         .bboxes
@@ -23869,9 +24030,14 @@ mod engine_tests {
         // Degenerate bbox leaves bboxes as None while preserving normalized landmarks.
         let mut bad_box_ir = ir_det.clone();
         bad_box_ir.bbox = [220.0, 80.0, 100.0, 200.0];
-        let obs_no_box =
-            normalized_paired_landmarks(Some(&rgb_det), (640, 480), Some(&bad_box_ir), (320, 240))
-                .expect("landmarks still normalize");
+        let obs_no_box = normalized_paired_landmarks(
+            Some(&rgb_det),
+            (640, 480),
+            Some(&bad_box_ir),
+            (320, 240),
+            rotations,
+        )
+        .expect("landmarks still normalize");
         assert!(obs_no_box.bboxes.is_none());
 
         // fit_registration_from_scans recovers clean transform despite 40% outlier scans.

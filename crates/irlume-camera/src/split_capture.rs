@@ -481,7 +481,7 @@ fn validate_frame(frame: &Frame, binding: &FrameBinding, spectrum: Spectrum) -> 
 
 /// The first condition of the split frame contract `frame` fails, by name,
 /// in the order the contract checks them; `None` when it holds.
-fn frame_contract_fault(
+pub(crate) fn frame_contract_fault(
     frame: &Frame,
     binding: &FrameBinding,
     spectrum: Spectrum,
@@ -498,7 +498,9 @@ fn frame_contract_fault(
     } else if frame.spectrum != spectrum {
         Some("spectrum".into())
     } else if (frame.width, frame.height)
-        != (provenance.format().width(), provenance.format().height())
+        != frame
+            .sensor_rotation()
+            .oriented_dims(provenance.format().width(), provenance.format().height())
     {
         Some("geometry".into())
     } else if length != Some(frame.data.len()) {

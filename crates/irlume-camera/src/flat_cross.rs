@@ -14,6 +14,7 @@
 //! Strictly shadow telemetry: never alters `clipping_white_level`,
 //! `ir_ceiling_known`, or PAD/exposure grant gates (`#358` / ADR-0031).
 
+use crate::sensor_mount::SensorRotation;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Wire pixel layout of a raw pre-decode IR frame snapshot.
@@ -189,6 +190,17 @@ pub fn evaluate_flat_cross_saturation(
     face_bbox: &[f32; 4],
     landmarks: &[[f32; 2]; 5],
 ) -> Option<FlatCrossSaturation> {
+    evaluate_oriented_flat_cross_saturation(snapshot, face_bbox, landmarks, SensorRotation::Deg0)
+}
+
+/// Evaluate upright face and eye masks against the original sensor payload and stride.
+#[must_use]
+pub fn evaluate_oriented_flat_cross_saturation(
+    snapshot: &RawIrFrameSnapshot,
+    face_bbox: &[f32; 4],
+    landmarks: &[[f32; 2]; 5],
+    rotation: SensorRotation,
+) -> Option<FlatCrossSaturation> {
     if snapshot.pixel == RawIrPixelFormat::MjpgLuma || snapshot.width < 5 || snapshot.height < 5 {
         return None;
     }
@@ -216,10 +228,11 @@ pub fn evaluate_flat_cross_saturation(
         return None;
     }
 
-    let w_usize = usize::try_from(snapshot.width).ok()?;
-    let h_usize = usize::try_from(snapshot.height).ok()?;
-    let w_f = snapshot.width as f32;
-    let h_f = snapshot.height as f32;
+    let (w, h) = rotation.oriented_dims(snapshot.width, snapshot.height);
+    let w_usize = usize::try_from(w).ok()?;
+    let h_usize = usize::try_from(h).ok()?;
+    let w_f = w as f32;
+    let h_f = h as f32;
 
     let [raw_x0, raw_y0, raw_x1, raw_y1] = *face_bbox;
     if raw_x0 >= raw_x1 || raw_y0 >= raw_y1 {
@@ -283,9 +296,22 @@ pub fn evaluate_flat_cross_saturation(
         return None;
     }
 
-    let payload = snapshot.payload.as_slice();
-    let pixel = snapshot.pixel;
-    let stride = snapshot.stride_bytes;
+    // The lower-face ellipse and eye mask stay upright. Only the pixel reads use sensor axes.
+    let sample = |x: usize, y: usize| {
+        let (sx, sy) = match rotation {
+            SensorRotation::Deg0 => (x, y),
+            SensorRotation::Deg90 => (h_usize - 1 - y, x),
+            SensorRotation::Deg180 => (w_usize - 1 - x, h_usize - 1 - y),
+            SensorRotation::Deg270 => (y, w_usize - 1 - x),
+        };
+        sample_at(
+            &snapshot.payload,
+            snapshot.pixel,
+            snapshot.stride_bytes,
+            sx,
+            sy,
+        )
+    };
 
     // Pass 1: native-scale face brightness statistics inside eye-masked tight face.
     let mut sum_luma: u64 = 0;
@@ -297,7 +323,7 @@ pub fn evaluate_flat_cross_saturation(
             if in_eye_box(xf, yf) || !in_tight_face(xf, yf) {
                 continue;
             }
-            let p = sample_at(payload, pixel, stride, x, y);
+            let p = sample(x, y);
             sum_luma += u64::from(p);
             tight_samples += 1;
         }
@@ -331,11 +357,11 @@ pub fn evaluate_flat_cross_saturation(
             if in_eye_box(xf, yf) {
                 continue;
             }
-            let p = sample_at(payload, pixel, stride, x, y);
-            let is_flat = p == sample_at(payload, pixel, stride, x - 2, y)
-                && p == sample_at(payload, pixel, stride, x + 2, y)
-                && p == sample_at(payload, pixel, stride, x, y - 2)
-                && p == sample_at(payload, pixel, stride, x, y + 2);
+            let p = sample(x, y);
+            let is_flat = p == sample(x - 2, y)
+                && p == sample(x + 2, y)
+                && p == sample(x, y - 2)
+                && p == sample(x, y + 2);
             let pf = f64::from(p);
             if in_tight {
                 if is_flat {
@@ -545,6 +571,38 @@ mod tests {
             [114.0, 116.0],
         ];
         (bbox, landmarks)
+    }
+
+    #[test]
+    fn flat_cross_uses_upright_masks_on_rotated_padded_sensors() {
+        use crate::sensor_mount::SensorRotation::{Deg0, Deg180, Deg270, Deg90};
+        let (w, h) = (220, 160);
+        let (bbox, landmarks) = standard_face();
+        let mut upright = textured_luma_u8(w, h);
+        for row in upright.chunks_exact_mut(w as usize).take(60).skip(44) {
+            row[72..128].fill(235);
+        }
+        let expected = evaluate_flat_cross_saturation(
+            &pack_snapshot(&upright, w, h, RawIrPixelFormat::Grey16, 12, 4),
+            &bbox,
+            &landmarks,
+        )
+        .unwrap();
+        assert!(expected.tight_washout_flagged);
+        for (rotation, inverse) in [
+            (Deg0, Deg0),
+            (Deg90, Deg270),
+            (Deg180, Deg180),
+            (Deg270, Deg90),
+        ] {
+            let (rw, rh, pixels) = inverse.rotate_pixels(upright.clone(), w, h, 1).unwrap();
+            let raw = pack_snapshot(&pixels, rw, rh, RawIrPixelFormat::Grey16, 12, 4);
+            assert_eq!(
+                evaluate_oriented_flat_cross_saturation(&raw, &bbox, &landmarks, rotation),
+                Some(expected),
+                "{rotation:?}"
+            );
+        }
     }
 
     #[test]

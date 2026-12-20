@@ -7602,6 +7602,61 @@ fn enroll_refresh_requires_improve_and_sends_refresh_scan() {
 }
 
 #[test]
+fn refresh_rejects_ambiguous_arguments_before_dispatch() {
+    let sb = Sandbox::new("refresh-invalid");
+    for extra in [
+        &["false"][..],
+        &["--unknown"],
+        &["--profile=Other"],
+        &["--user=alice", "--user", "bob"],
+        &["--scans=3", "--scans", "4"],
+    ] {
+        let mut args = vec!["profiles", "add-scan", "--profile", "Main", "--refresh"];
+        args.extend_from_slice(extra);
+        let (code, _, err) = run(&mut sb.cmd(&args));
+        assert_eq!(code, 2, "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn add_scan_distinguishes_an_inline_profile_name_from_a_refresh_flag() {
+    let sb = Sandbox::new("scan-name");
+    let requests = serve(&sock(&sb), |_| Response::Ok("added".into()));
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "--user=tester",
+        "--profile=--refresh",
+        "add-scan",
+    ]));
+    assert_eq!(code, 0, "{err}");
+    assert!(matches!(
+        requests.lock().unwrap().as_slice(),
+        [Request::AddScan { profile, scans: None, .. }] if profile == "--refresh"
+    ));
+}
+
+#[test]
+fn refresh_scan_on_an_older_daemon_explains_the_upgrade_without_retrying() {
+    let sb = Sandbox::new("refresh-old");
+    let requests = serve(&sock(&sb), |_| Response::Error("bad request".into()));
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "Main",
+        "--refresh",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(code, 1);
+    assert!(matches!(
+        requests.lock().unwrap().as_slice(),
+        [Request::RefreshScan { .. }]
+    ));
+    assert!(err.contains("needs a newer irlumed"), "{err}");
+}
+
+#[test]
 fn profiles_add_scan_refresh_wires_flag_and_rejects_misuse() {
     let sb = Sandbox::new("profilesrefresh");
     let (code, _, err) = run(&mut sb.cmd(&["profiles", "list", "--refresh", "--user", "tester"]));

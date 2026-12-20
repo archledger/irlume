@@ -120,8 +120,23 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
         }
     }
 
-    let mut idx = usize::from(args.first().map(String::as_str) == Some("enroll"));
-    let mut seen_improve = false;
+    let (profile, scans, refresh) = parse_scan_options(args, "--improve")?;
+    Ok(Some(ImproveArgs {
+        profile,
+        scans: scans.unwrap_or(irlume_core::storage::IMPROVE_SCANS),
+        refresh,
+    }))
+}
+
+fn parse_scan_options(
+    args: &[String],
+    action: &str,
+) -> Result<(Option<String>, Option<usize>, bool), String> {
+    let mut idx = usize::from(matches!(
+        args.first().map(String::as_str),
+        Some("enroll" | "profiles")
+    ));
+    let mut seen_action = false;
     let mut seen_refresh = false;
     let mut seen_user = false;
     let mut profile: Option<String> = None;
@@ -129,11 +144,11 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
 
     while idx < args.len() {
         let token = args[idx].as_str();
-        if token == "--improve" {
-            if seen_improve {
-                return Err("--improve may be given only once".into());
+        if token == action {
+            if seen_action {
+                return Err(format!("{action} may be given only once"));
             }
-            seen_improve = true;
+            seen_action = true;
             idx += 1;
             continue;
         }
@@ -167,7 +182,7 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
             if profile.is_some() {
                 return Err("--profile may be given only once".into());
             }
-            if val.is_empty() || val.starts_with("--") {
+            if val.is_empty() {
                 return Err("--profile requires a profile name".into());
             }
             profile = Some(val.to_string());
@@ -206,14 +221,13 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
             idx += 1;
             continue;
         }
-        return Err(format!("unexpected argument '{token}' with --improve"));
+        return Err(format!("unexpected argument '{token}' with {action}"));
     }
 
-    Ok(Some(ImproveArgs {
-        profile,
-        scans: scans.unwrap_or(irlume_core::storage::IMPROVE_SCANS),
-        refresh: seen_refresh,
-    }))
+    if !seen_action {
+        return Err(format!("missing {action}"));
+    }
+    Ok((profile, scans, seen_refresh))
 }
 
 /// Resolve which existing profile `irlume enroll --improve` should add scans to.
@@ -992,22 +1006,8 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
             handles: false,
             report_backend_generation: false,
         },
-        Some("add-scan") => match flag(args, "--profile") {
-            Some(p) if !p.is_empty() && !p.starts_with("--") => {
-                if args.iter().any(|a| a.starts_with("--refresh=")) {
-                    eprintln!("[profiles] --refresh takes no value");
-                    return std::process::ExitCode::from(2);
-                }
-                let refresh_count = args.iter().filter(|a| a.as_str() == "--refresh").count();
-                if refresh_count > 1 {
-                    eprintln!("[profiles] --refresh may be given only once");
-                    return std::process::ExitCode::from(2);
-                }
-                let refresh = refresh_count == 1;
-                let scans = match scans_flag(args, "profiles") {
-                    Ok(s) => s,
-                    Err(code) => return code,
-                };
+        Some("add-scan") => match parse_scan_options(args, "add-scan") {
+            Ok((Some(p), scans, refresh)) => {
                 if !is_root() {
                     eprintln!("[profiles] approve the system authentication dialog before capture");
                 }
@@ -1031,14 +1031,14 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                 if refresh {
                     Request::RefreshScan {
                         user,
-                        profile: p.into(),
+                        profile: p,
                         scans,
                         report_enrollment: true,
                     }
                 } else {
                     Request::AddScan {
                         user,
-                        profile: p.into(),
+                        profile: p,
                         scans,
                         // Structured reply so the ambient-lit count reaches the
                         // completion note (#312); an older daemon ignores the
@@ -1047,7 +1047,11 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                     }
                 }
             }
-            Some(_) | None => return usage_profiles(),
+            Ok((None, ..)) => return usage_profiles(),
+            Err(reason) => {
+                eprintln!("[profiles] {reason}");
+                return std::process::ExitCode::from(2);
+            }
         },
         Some("forget-model") => {
             // Positional: `irlume profiles [flags] forget-model <model>`.

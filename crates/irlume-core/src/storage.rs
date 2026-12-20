@@ -721,7 +721,8 @@ impl Enrollment {
 impl FaceProfile {
     /// Default name for the next scan ("Face Scan N", first free slot).
     pub fn next_scan_name(&self) -> String {
-        for n in 1..=(MAX_SCANS_PER_PROFILE + 1) {
+        // Names span recognizers, while the scan limit applies to each recognizer.
+        for n in 1..=self.scans.len() {
             let cand = format!("Face Scan {n}");
             if !self.scans.iter().any(|s| s.name == cand) {
                 return cand;
@@ -6264,6 +6265,7 @@ mod tests {
             yaw,
             rgb_brightness: Some(120.0),
             ambient_lit: Some(false),
+            generation: None,
         };
 
         // Empty profile: both 6-bin histograms are None.
@@ -6541,6 +6543,27 @@ mod tests {
         assert_eq!(FaceProfile::generational_refresh_budget(9), 3);
         assert_eq!(FaceProfile::generational_refresh_budget(100), 3);
         assert_eq!(FaceProfile::generational_refresh_budget(u32::MAX), 3);
+    }
+
+    #[test]
+    fn refresh_reuses_free_scan_names_across_two_full_recognizers() {
+        let mut profile = FaceProfile {
+            name: "Primary".into(),
+            scans: (1..=60)
+                .map(|i| {
+                    let space = if i <= 30 { "embed:a" } else { "embed:b" };
+                    scan(&format!("Face Scan {i}"), 1.0, Some(space))
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        assert_eq!(profile.evict_oldest_in("embed:b", 5), 5);
+        for i in 41..=45 {
+            let name = profile.next_scan_name();
+            assert_eq!(name, format!("Face Scan {i}"));
+            profile.scans.push(scan(&name, 1.0, Some("embed:b")));
+        }
     }
 
     #[test]

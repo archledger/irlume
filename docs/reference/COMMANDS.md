@@ -74,6 +74,10 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | `irlume profiles eyes-open off` | One-release migration command clearing a stored legacy eyes-open blocker (cannot be enabled). |
 | `irlume identify` | 1:N match test; checks all users as root, otherwise only your account. |
 
+Refreshing scans rewrites the primary enrollment. Secondary camera groups
+bound to the previous enrollment become inactive. Check `irlume profiles list`
+and re-add those cameras as needed ([ADR-0024, section 1.1](../architecture/adr/0024-multi-camera-enrollment.md)).
+
 On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.
 
 Coverage lines printed by `irlume enroll`, `irlume enroll --improve`, `irlume profiles list`, and `irlume profiles add-scan` append `| pose spread yaw N/6 [b0,b1,b2,b3,b4,b5] pitch N/6 [b0,b1,b2,b3,b4,b5]` when six-bin pose histograms are available (`yaw` ordered user-frame far-left through far-right; `pitch` ordered high/up through low/down around profile neutral). Both arrays are uncalibrated heuristic 2D landmark-ratio spreads across the frontal enrollment envelope rather than degree-calibrated Euler angles, and each histogram (or the whole `pose spread` suffix) is omitted when no valid samples exist or when an older daemon does not report the fields.
@@ -220,7 +224,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 78aa10f213fe5718c7105a42c407f4914596e7b0e92d5e1a80c0f3ab1714e7ed -->
+<!-- parser option inventory sha256: d72b49484e0dd2042d4b1c4ce688719bff57a196438dc00081566b72c2fe7f23 -->
 
 ```text
 irlume - local face authentication

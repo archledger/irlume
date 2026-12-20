@@ -144,7 +144,7 @@ pub(crate) fn daemon_request_observed(
         .map(|reply| match reply {
             Response::Error(message)
                 if message == "bad request"
-                    && matches!(req, Request::BackendProfileMutation { .. }) =>
+                    && matches!(req, Request::BackendProfileMutation { .. } | Request::RefreshScan { .. }) =>
             {
                 Response::Error(
                     "this operation needs a newer irlumed; restart it after the upgrade and list profiles again"

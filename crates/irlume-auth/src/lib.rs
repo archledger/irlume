@@ -11897,17 +11897,7 @@ impl Engine {
         }
         self.validate_camera_request()?;
         let publish = |path: &std::path::Path, bytes: &[u8]| {
-            self.with_prepared_camera_publication(|| {
-                observer.check()?;
-                self.validate_profile_publication()?;
-                if let Some(bound) = &captured_binding {
-                    if &self.current_binding() != bound {
-                        return Err(irlume_common::Error::Hardware(
-                            "camera changed before enrollment could be saved; nothing was saved, please retry"
-                                .into(),
-                        ));
-                    }
-                }
+            self.with_captured_profile_publication(observer, captured_binding.as_ref(), || {
                 irlume_common::write_atomic_reporting(path, bytes, 0o600)
                     .map_err(|error| irlume_common::Error::Io(error.to_string()))
             })
@@ -12686,6 +12676,9 @@ impl Engine {
         if let Some(why) = short_capture_refusal(captured.len(), want, observed, solo_probe) {
             return Err(irlume_common::Error::Protocol(why));
         }
+        let binding = captured
+            .iter()
+            .find_map(|scan| scan.capture_binding.clone());
         let outcome = self.commit_added_scans_after_capture(
             &mut enr,
             idx,
@@ -12700,8 +12693,33 @@ impl Engine {
                 "enrollment stopped before publication".into(),
             ));
         }
-        self.save_profile(&enr)?;
+        self.enrollment_store
+            .save_with_publisher(&enr, |path, bytes| {
+                self.with_captured_profile_publication(observer, binding.as_ref(), || {
+                    irlume_common::write_atomic_reporting(path, bytes, 0o600)
+                        .map_err(|error| irlume_common::Error::Io(error.to_string()))
+                })
+            })?;
         Ok(outcome)
+    }
+
+    fn with_captured_profile_publication<R>(
+        &self,
+        observer: &dyn EnrollmentObserver,
+        binding: Option<&irlume_core::storage::CameraBinding>,
+        publish: impl FnOnce() -> irlume_common::Result<R>,
+    ) -> irlume_common::Result<R> {
+        self.with_prepared_camera_publication(|| {
+            observer.check()?;
+            self.validate_profile_publication()?;
+            if binding.is_some_and(|bound| &self.current_binding() != bound) {
+                return Err(irlume_common::Error::Hardware(
+                    "camera changed before enrollment could be saved; nothing was saved, please retry"
+                        .into(),
+                ));
+            }
+            publish()
+        })
     }
 
     fn commit_added_scans_after_capture(
@@ -12751,15 +12769,6 @@ impl Engine {
             return Err(irlume_common::Error::Preempted(
                 "enrollment stopped before publication".into(),
             ));
-        }
-        let captured_binding = captured.first().and_then(|s| s.capture_binding.clone());
-        if let Some(bound) = &captured_binding {
-            if &self.current_binding() != bound {
-                return Err(irlume_common::Error::Hardware(
-                    "camera changed before enrollment could be saved; nothing was saved, please retry"
-                        .into(),
-                ));
-            }
         }
         let (added, ambient_lit) = self.apply_added_scans_with_plan(enr, idx, plan, captured)?;
         let total = enr.profiles[idx].scans_in(&self.embed_space);
@@ -24725,10 +24734,24 @@ mod engine_tests {
 
         let outcome = s
             .engine
-            .with_test_binding(cam_a, |engine| {
+            .with_test_binding(cam_a.clone(), |engine| {
                 engine.commit_added_scans_after_capture(&mut enr, 0, "Primary", plan, captured, &())
             })
             .expect("generational refresh commit succeeds");
+
+        let changed = CameraBinding::Ordinary {
+            rgb: Some("usb:cam-b-rgb".into()),
+            ir: Some("usb:cam-b-ir".into()),
+        };
+        let mut published = false;
+        let late = s.engine.with_test_binding(changed, |engine| {
+            engine.with_captured_profile_publication(&(), Some(&cam_a), || {
+                published = true;
+                Ok(())
+            })
+        });
+        assert!(matches!(late, Err(irlume_common::Error::Hardware(_))));
+        assert!(!published);
 
         assert_eq!(outcome.added_scans.len(), 5);
         assert_eq!(outcome.total, MAX_SCANS_PER_PROFILE);

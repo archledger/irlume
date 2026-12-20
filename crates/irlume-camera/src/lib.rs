@@ -5434,6 +5434,22 @@ fn finish_hidden_rate_fill<E>(
     result
 }
 
+fn finish_ir_drain<E>(
+    result: Result<(), E>,
+    privacy_refused: bool,
+    meta: &mut Option<ir_metadata::IlluminationLog>,
+    uvch: &mut Option<ir_metadata::UvchTelemetryLog>,
+) -> Result<(), E> {
+    finish_hidden_rate_fill(result, privacy_refused, || {
+        if let Some(log) = meta.as_mut() {
+            log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+        }
+        if let Some(log) = uvch.as_mut() {
+            log.drain();
+        }
+    })
+}
+
 fn finish_paired_rate_metadata<E>(
     result: Result<(), E>,
     privacy_refused: bool,
@@ -12706,14 +12722,12 @@ impl IrSession<'_> {
         let result = drain_pair_frame_timestamp(&mut self.stream, &self.cam.device);
         let stamp = result.as_ref().copied().ok();
         let privacy_refused = self.stream.privacy_refused();
-        let result = finish_hidden_rate_fill(result.map(|_| ()), privacy_refused, || {
-            if let Some(log) = self.meta.as_mut() {
-                log.drain_bounded(ir_metadata::MAX_RETAINED_META);
-            }
-            if let Some(log) = self.uvch_telemetry.as_mut() {
-                log.drain();
-            }
-        });
+        let result = finish_ir_drain(
+            result.map(|_| ()),
+            privacy_refused,
+            &mut self.meta,
+            &mut self.uvch_telemetry,
+        );
         if self.stream.take_privacy_refusal() {
             let refusal = result
                 .err()
@@ -12741,11 +12755,12 @@ impl IrSession<'_> {
         }
         let result = drain_pair_frame_retaining(&mut self.stream, &self.cam.device, emitter_before);
         let privacy_refused = self.stream.privacy_refused();
-        let result = finish_hidden_rate_fill(result.map(|_| ()), privacy_refused, || {
-            if let Some(log) = self.meta.as_mut() {
-                log.drain_bounded(ir_metadata::MAX_RETAINED_META);
-            }
-        });
+        let result = finish_ir_drain(
+            result.map(|_| ()),
+            privacy_refused,
+            &mut self.meta,
+            &mut self.uvch_telemetry,
+        );
         if self.stream.take_privacy_refusal() {
             self.stream.clear_retained_probe_frames();
             let refusal = result
@@ -19404,6 +19419,17 @@ mod tests {
                 "exposed-dequeue"
             ]
         );
+    }
+
+    #[test]
+    fn inter_vote_ir_drain_services_uvch_until_privacy_refusal() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut uvch = Some(ir_metadata::UvchTelemetryLog::test_sentinel(events.clone()));
+        finish_ir_drain(Ok::<_, ()>(()), false, &mut None, &mut uvch).unwrap();
+        assert_eq!(*events.lock().unwrap(), ["uvch-drain"]);
+        let refusal = finish_ir_drain(Err("privacy"), true, &mut None, &mut uvch);
+        assert_eq!(refusal, Err("privacy"));
+        assert_eq!(*events.lock().unwrap(), ["uvch-drain"]);
     }
 
     #[test]

@@ -330,6 +330,33 @@ fn reservation_failure_precedes_admission_and_socket_bytes() {
     assert!(!observed.outstanding);
 }
 
+/// A brightness clear ahead of a secret reply: both lines are written into
+/// the first output allocation, sized exactly, and never moved.
+fn boosted_secret_output_is_one_allocation(response: &Response) {
+    let prelude = Response::BrightnessBoost { active: false };
+    let mut expected = serde_json::to_vec(&prelude).unwrap();
+    expected.push(b'\n');
+    expected.extend_from_slice(&serde_json::to_vec(response).unwrap());
+    expected.push(b'\n');
+    let observation = Observe::begin();
+
+    let mut lines = reply_encoding::prepare_lines(Some(&prelude), response).unwrap();
+    let identity = observation.owns(&lines, lines.capacity());
+    let exact_wire = lines.as_slice() == expected.as_slice();
+    let exact_size = lines.capacity() == lines.len();
+    let live_prefix = lines.windows(11).any(|bytes| bytes == b"255,255,255");
+    lines.as_mut_slice().zeroize();
+    let live_wipe = lines.iter().all(|byte| *byte == 0);
+    drop(lines);
+    let observed = observation.finish();
+
+    assert!(observed.nominated && identity && exact_wire && exact_size);
+    assert!(live_prefix && live_wipe);
+    assert_eq!(observed.bytes, expected.len());
+    assert_eq!((observed.moves, observed.releases), (0, 1));
+    assert!(!observed.outstanding);
+}
+
 #[test]
 fn prepared_secret_output_never_reallocates() {
     // Only this test arms observation. The module's pure/socket controls may
@@ -383,6 +410,7 @@ fn prepared_secret_output_never_reallocates() {
         [0, 0],
         "complete secret output preparation must not reallocate"
     );
+    boosted_secret_output_is_one_allocation(&responses[0]);
     partial_failure_releases_the_output(false);
     partial_failure_releases_the_output(true);
     reservation_failure_precedes_admission_and_socket_bytes();

@@ -200,6 +200,8 @@ fn the_experimental_latch_is_called_only_by_the_daemon() {
 /// Runs one ignored child test in a fresh test process, where nothing has
 /// latched yet, and requires that exactly that test ran and passed.
 fn run_latch_child(name: &str) {
+    // A child can inherit another test's camera lock until exec.
+    let _env = crate::testenv::env_lock();
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--ignored", "--exact", name, "--test-threads=1"])
         .output()

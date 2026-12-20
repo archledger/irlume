@@ -1095,49 +1095,6 @@ pub enum PrimaryPrecheck {
     SerialLoad,
 }
 
-struct StrProbe;
-
-impl<'de> Deserialize<'de> for StrProbe {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = StrProbe;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string")
-            }
-            fn visit_str<E: serde::de::Error>(
-                self,
-                _v: &str,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(StrProbe)
-            }
-        }
-        d.deserialize_str(Visitor)
-    }
-}
-
-struct SeqProbe;
-
-impl<'de> Deserialize<'de> for SeqProbe {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = SeqProbe;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a sequence")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(SeqProbe)
-            }
-        }
-        d.deserialize_seq(Visitor)
-    }
-}
-
 fn deserialize_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<bool, D::Error> {
@@ -1152,11 +1109,7 @@ struct PrecheckHeader {
     #[serde(default)]
     version: Option<u64>,
     #[serde(default)]
-    user: Option<StrProbe>,
-    #[serde(default)]
     uid: Option<u32>,
-    #[serde(default)]
-    profiles: Option<SeqProbe>,
 }
 
 impl EnrollmentStore {
@@ -1229,12 +1182,13 @@ impl EnrollmentStore {
                 Owner::Unknown { .. } => PrimaryPrecheck::SerialLoad,
             };
         }
-        // Plaintext primary: never consult a stale sealed key file (matches
-        // `parse_snapshot_in`), and validate top-level Enrollment shape without
-        // copying embedding vectors out of `Zeroizing`.
-        if header.user.is_some()
-            && header.profiles.is_some()
-            && matches!(account.owner(header.uid), Owner::Other { .. })
+        // Only the fast denial needs a full plaintext decode. Malformed records
+        // must reach the ordinary loader so callers see the original error.
+        if matches!(account.owner(header.uid), Owner::Other { .. })
+            && deserialize_enrollment(&data, None).is_ok_and(|enrollment| {
+                enrollment.uid == header.uid
+                    && validate_scope(self, user, &enrollment, enrollment.uid).is_ok()
+            })
         {
             return PrimaryPrecheck::AbsentOrOtherAccount;
         }
@@ -3402,6 +3356,8 @@ mod tests {
             &b"not json"[..],
             br#"{"user":123,"uid":4901,"profiles":[]}"#,
             br#"{"user":"precheck-owner","uid":4901,"profiles":123}"#,
+            br#"{"user":"precheck-owner","uid":4901,"profiles":[null]}"#,
+            br#"{"user":"precheck-owner","uid":4901,"profiles":[{"name":"Main","scans":[{}]}]}"#,
             br#"{"uid":4901}"#,
             br#"{"version":99,"enc":"AAAA"}"#,
             br#"{"version":2,"enc":123}"#,

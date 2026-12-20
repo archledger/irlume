@@ -2250,14 +2250,13 @@ type EnrollmentLoad<
     ),
 > = irlume_common::Result<Option<T>>;
 
-/// One timed enrollment-loader reply: the load result plus the pure elapsed
-/// duration measured inside the `"irlume-enrollment-load"` worker thread.
+/// The worker reports its own duration even on unwind (`None`).
 type TimedEnrollmentLoad<
     T = (
         irlume_core::storage::Enrollment,
         Option<irlume_core::template_key::UnsealedKey>,
     ),
-> = (EnrollmentLoad<T>, std::time::Duration);
+> = (Option<EnrollmentLoad<T>>, std::time::Duration);
 
 /// Own an in-flight enrollment helper until resolution consumes its result.
 /// When declared before camera handles and leases, Rust's reverse drop order
@@ -2272,7 +2271,6 @@ struct PendingEnrollmentLoad<
 > {
     receiver: Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
     diagnostics: Option<&'d dyn irlume_common::diagnostics::DiagnosticSink>,
-    spawned_at: std::time::Instant,
 }
 
 impl<T> PendingEnrollmentLoad<'_, T> {
@@ -2290,9 +2288,9 @@ impl<T> PendingEnrollmentLoad<'_, T> {
 
 impl<T> Drop for PendingEnrollmentLoad<'_, T> {
     fn drop(&mut self) {
-        let elapsed = finish_loader(&mut self.receiver);
-        let duration = elapsed.unwrap_or_else(|| self.spawned_at.elapsed());
-        self.emit_timing(duration);
+        if let Some(elapsed) = finish_loader(&mut self.receiver) {
+            self.emit_timing(elapsed);
+        }
     }
 }
 
@@ -22546,7 +22544,6 @@ mod engine_tests {
                 let _pending = PendingEnrollmentLoad {
                     receiver: Some(loader),
                     diagnostics: None,
-                    spawned_at: std::time::Instant::now(),
                 };
                 // Same ownership order as authentication setup. This models
                 // resource lifetime only; no camera or TPM is opened.
@@ -22561,7 +22558,7 @@ mod engine_tests {
         let early_return = observed.recv_timeout(Duration::from_millis(100));
         // Unblock and join even when the assertion will fail: no fixture helper
         // may escape this test on a regression.
-        let delivered = loaded.send((Ok(None), Duration::from_millis(1)));
+        let delivered = loaded.send((Some(Ok(None)), Duration::from_millis(1)));
         request.join().unwrap();
         assert!(
             matches!(early_return, Err(RecvTimeoutError::Timeout)),

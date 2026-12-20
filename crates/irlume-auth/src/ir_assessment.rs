@@ -2446,38 +2446,41 @@ impl Engine {
         let evaluation = self.request_evaluation.clone();
         #[cfg(test)]
         let test_loader = self.test_enrollment_loader.clone();
-        let spawned_at = std::time::Instant::now();
         std::thread::Builder::new()
             .name("irlume-enrollment-load".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                #[cfg(test)]
-                if let Some(loader) = test_loader {
-                    let loaded = loader(store, &user, read_only);
-                    let _ = sender.send((loaded, started.elapsed()));
-                    return;
+                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if let Some(loader) = test_loader {
+                        return loader(store, &user, read_only);
+                    }
+                    #[cfg(feature = "ir-only-evaluation")]
+                    if let Some(context) = evaluation {
+                        return crate::ir_request_evaluation::load(&context, &user);
+                    }
+                    // Keep the key and exact snapshot bytes together for request adoption.
+                    if read_only {
+                        store.load_snapshot_read_only(&user)
+                    } else {
+                        store.load_snapshot(&user)
+                    }
+                }));
+                let elapsed = started.elapsed();
+                match loaded {
+                    Ok(result) => {
+                        let _ = sender.send((Some(result), elapsed));
+                    }
+                    Err(payload) => {
+                        let _ = sender.send((None, elapsed));
+                        std::panic::resume_unwind(payload);
+                    }
                 }
-                #[cfg(feature = "ir-only-evaluation")]
-                if let Some(context) = evaluation {
-                    let loaded = crate::ir_request_evaluation::load(&context, &user);
-                    let _ = sender.send((loaded, started.elapsed()));
-                    return;
-                }
-                // The snapshot keeps the key and the bytes: the caller
-                // adopts the key into its request source and pins the
-                // scope by the bytes (ADR-0028 sections 4-5).
-                let loaded = if read_only {
-                    store.load_snapshot_read_only(&user)
-                } else {
-                    store.load_snapshot(&user)
-                };
-                let _ = sender.send((loaded, started.elapsed()));
             })
             .map_err(|_| irlume_common::Error::Io("enrollment loader unavailable".into()))?;
         Ok(PendingEnrollmentLoad {
             receiver: Some(receiver),
             diagnostics,
-            spawned_at,
         })
     }
 
@@ -2502,11 +2505,18 @@ impl Engine {
                 .recv_timeout(wait);
             match received {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Ok((result, elapsed)) => break (resolve_loader(Ok(result)), elapsed),
+                Ok((result, elapsed)) => {
+                    break (
+                        resolve_loader(
+                            result.ok_or(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                        ),
+                        elapsed,
+                    )
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break (
                         resolve_loader(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
-                        loader.spawned_at.elapsed(),
+                        std::time::Duration::ZERO,
                     );
                 }
             }

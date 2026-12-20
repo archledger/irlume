@@ -91,7 +91,7 @@ The recorder requests schema 7 (current daemons honor schemas 1 through 7; omitt
 
 #### Schema 4: `capture_setup` and `finalization`
 
-- `capture_setup`: runs from completed enrollment load until the first capture route begins arming streams (attempt enrollment resolution, secondary-camera unseals, camera lease/open, schedule dispatch, per-attempt admission). Reported once per request when a route begins.
+- `capture_setup`: ends when the first capture route begins arming streams. On the serial path it starts after enrollment loading. When loading overlaps camera acquisition, it starts just before the loader launches. `enrollment_load` reports worker time, so the two intervals can overlap.
 - `finalization`: runs from streaming session release (`stream_owner_release`) to engine return (final matching, camera handle close, lease release). Reported only when a route owned and released streaming sessions.
 - Stages nest (for example `camera_open` lies inside `capture_setup`), so do not sum stage durations; neither represents desktop-unlock latency.
 

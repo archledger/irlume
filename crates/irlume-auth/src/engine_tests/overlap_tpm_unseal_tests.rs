@@ -858,6 +858,42 @@ fn overlap_reverse_drop_releases_camera_lease_before_draining_blocked_loader() {
 }
 
 #[test]
+fn panicking_loader_timing_excludes_wait_before_join_or_drain() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let restore = EngineRestore::new(&mut shared.engine);
+    for join in [true, false] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            tx.send(()).unwrap();
+            panic!("synthetic load failure");
+        }));
+        let sink = TraceRecorder::new();
+        let window = AuthenticationWindow::new(5000);
+        let mut loader = restore
+            .engine
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let before_wait = Instant::now();
+        std::thread::sleep(Duration::from_millis(200));
+        let wait = before_wait.elapsed().as_micros();
+        if join {
+            assert!(matches!(
+                restore
+                    .engine
+                    .join_request_enrollment_load(&mut loader, window),
+                Err(irlume_common::Error::Protocol(_))
+            ));
+        }
+        drop(loader);
+        let timings = sink.stage_timings(TraceStage::EnrollmentLoad);
+        assert_eq!(timings.len(), 1);
+        assert!(u128::from(timings[0]) < wait, "join={join}: {timings:?}");
+    }
+}
+
+#[test]
 fn overlap_enrollment_load_trace_reports_pure_worker_duration_not_camera_wait() {
     let _env = env_guard();
     let mut shared = shared();

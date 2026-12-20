@@ -248,8 +248,10 @@ Set these on `irlumed.service` without rebuilding. Out-of-range or unparseable v
 With `IRLUME_LOG=debug`, an IR metadata stream that observed timing samples
 reports a `UVCM clock telemetry` or `UVCH clock telemetry` summary at teardown.
 It includes frame counts, device and transport delay estimates, clock ratio,
-and frame ID changes. UVCH supplies timing only. These measurements do not
-replace capture timestamps or determine authentication results.
+and frame ID changes. UVCH supplies timing only, and each drain takes at most
+one UVCH buffer per negotiated metadata buffer so the fallback cannot hold up
+capture. These measurements do not replace capture timestamps or determine
+authentication results.
 
 ## Developer tools, capture overlap, and stream failures
 

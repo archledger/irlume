@@ -1772,7 +1772,7 @@ impl IlluminationLog {
     /// Pull every ready metadata buffer without blocking, keeping at most
     /// `max_entries` newest timestamps in `by_timestamp`.
     pub(crate) fn drain_bounded(&mut self, max_entries: usize) {
-        self.drain_with_limit(Some(max_entries));
+        self.drain_with_limit(Some(max_entries), None);
     }
 
     fn prune_oldest(&mut self, max_entries: usize) {
@@ -1791,10 +1791,12 @@ impl IlluminationLog {
     /// queues advance together, so a drain per image frame keeps up, and a
     /// missed record costs one frame's classification rather than a stall.
     pub(crate) fn drain(&mut self) {
-        self.drain_with_limit(None);
+        self.drain_with_limit(None, None);
     }
 
-    fn drain_with_limit(&mut self, max_entries: Option<usize>) {
+    /// `max_dequeues` caps the successful `DQBUF` calls of this one drain,
+    /// counting parked ERROR and malformed buffers; `None` drains until EAGAIN.
+    fn drain_with_limit(&mut self, max_entries: Option<usize>, max_dequeues: Option<usize>) {
         if self.retired || self.producer.as_ref().is_some_and(|p| p.check().is_err()) {
             self.by_timestamp.clear();
             return;
@@ -1820,7 +1822,15 @@ impl IlluminationLog {
             }
             return;
         }
+        let mut dequeued = 0usize;
         loop {
+            if max_dequeues.is_some_and(|cap| dequeued >= cap) {
+                // Buffers still ready wait for the next drain.
+                if let Some(limit) = max_entries {
+                    self.prune_oldest(limit);
+                }
+                return;
+            }
             let mut buf = zeroed_buffer(0);
             if !self.dequeue_buffer(&mut buf) {
                 // EAGAIN simply means nothing is ready yet, which is the
@@ -1830,6 +1840,7 @@ impl IlluminationLog {
                 }
                 return;
             }
+            dequeued += 1;
             if buf.flags & v4l::buffer::Flags::ERROR.bits() != 0 {
                 // Inspect ioctl metadata before forming any mapped reference.
                 // uvcvideo copies the paired image buffer's ERROR here, so a
@@ -2232,10 +2243,16 @@ impl UvchTelemetryLog {
         self.inner.start()
     }
 
-    /// Pull every ready `UVCH` buffer without blocking, updating clock
-    /// telemetry and recycling all mmap buffers back to the kernel ring.
+    /// Pull ready `UVCH` buffers without blocking, updating clock telemetry
+    /// and recycling sound buffers back to the kernel ring.
+    ///
+    /// Takes at most one buffer per negotiated metadata buffer (at most
+    /// `META_BUFFERS`) per call, counting parked ERROR and malformed buffers,
+    /// and leaves the rest to the next drain. This optional telemetry then
+    /// returns control to capture even if the queue never reports EAGAIN.
     pub(crate) fn drain(&mut self) {
-        self.inner.drain_bounded(0);
+        let max_dequeues = self.inner.buffers.len();
+        self.inner.drain_with_limit(Some(0), Some(max_dequeues));
     }
 
     #[cfg(test)]

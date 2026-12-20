@@ -1215,6 +1215,100 @@ fn uvch_drain_skips_vendor_bytes_stripped_by_uvcvideo() {
 }
 
 #[test]
+fn uvch_drain_dequeues_at_most_one_buffer_per_slot_and_resumes_next_call() {
+    // A queue that stays ready: five buffers ready on a two-slot ring.
+    let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);
+    let frame1 = uvch_only_payload(1_033_000_000, 538, 1, 2_000_000, 2_300_000, 533);
+    let ready = |format: (u32, u32)| {
+        let device = Arc::new(Mutex::new(FakeDevice::new(format)));
+        {
+            let mut fake = device.lock().unwrap();
+            fake.count = 2;
+            fake.slot_payloads = vec![frame0.clone(), frame1.clone()];
+            fake.frame_flags = [0; 5].into();
+        }
+        device
+    };
+    let started_uvch = |device: &Arc<Mutex<FakeDevice>>| {
+        let (peer, owned) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut uvch = UvchTelemetryLog::from_fd(owned.into_raw_fd(), "fake-uvch", 15_000_000);
+        uvch.inner.lifecycle = Some(device.clone());
+        uvch.start().unwrap();
+        (uvch, peer)
+    };
+
+    let device = ready((UVCM, 32768));
+    let (mut uvch, peer) = started_uvch(&device);
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    // Control returns after two dequeues with three buffers still ready.
+    assert_eq!(count(&device, "DQBUF"), 2);
+    assert_eq!(count(&device, "QBUF"), queued + 2);
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 3);
+    assert_eq!(uvch.snapshot().frames_observed, 2);
+    // The next drains pick up where the last one stopped.
+    uvch.drain();
+    assert_eq!(uvch.snapshot().frames_observed, 4);
+    uvch.drain();
+    assert_eq!(uvch.snapshot().frames_observed, 5);
+    assert!(device.lock().unwrap().frame_flags.is_empty());
+    assert_eq!(count(&device, "DQBUF"), 6, "the last drain ends at EAGAIN");
+    assert_eq!(count(&device, "QBUF"), queued + 5);
+    assert!(uvch.inner.by_timestamp.is_empty());
+    drop(uvch);
+    assert_closed(&device, peer);
+
+    // A parked start-up ERROR buffer and a malformed buffer count toward the
+    // cap; sound buffers are still recycled.
+    let device = ready((UVCM, 32768));
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 4;
+        fake.slot_payloads = vec![
+            frame0.clone(),
+            vec![0xff; 5],
+            frame0.clone(),
+            frame1.clone(),
+        ];
+        fake.frame_flags = [0x40, 0, 0, 0, 0, 0].into();
+    }
+    let (mut uvch, peer) = started_uvch(&device);
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    assert!(!uvch.inner.retired);
+    assert_eq!(uvch.inner.parked, 1);
+    assert_eq!(count(&device, "DQBUF"), 4);
+    assert_eq!(
+        count(&device, "view"),
+        3,
+        "the parked buffer is never viewed"
+    );
+    assert_eq!(
+        count(&device, "QBUF"),
+        queued + 3,
+        "the parked buffer is never requeued"
+    );
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 2);
+    assert_eq!(uvch.snapshot().frames_observed, 2);
+    drop(uvch);
+    assert_closed(&device, peer);
+
+    // The UVCM illumination reader still drains until EAGAIN in one call.
+    let device = ready((UVCH, 10240));
+    let (log, peer) = log_for(&device);
+    let mut log = log.with_clock_frequency_hz(15_000_000);
+    log.start().unwrap();
+    log.drain();
+    assert_eq!(count(&device, "DQBUF"), 6);
+    assert!(device.lock().unwrap().frame_flags.is_empty());
+    assert_eq!(log.clock_telemetry_snapshot().frames_observed, 5);
+    drop(log);
+    assert_closed(&device, peer);
+}
+
+#[test]
 fn uvch_telemetry_log_negotiates_uvch_restores_format_and_waits_for_producer() {
     let device = Arc::new(Mutex::new(FakeDevice::new((UVCM, 32768))));
     let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);

@@ -204,7 +204,8 @@ All notable changes to irlume are documented here. This project adheres to
   during discovery on active IR sessions, without double-opening owned metadata
   nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
   `CLOCK_MONOTONIC` timestamps. The fallback follows the standard header
-  bytes copied by Linux even when the camera reports a longer header.
+  bytes copied by Linux even when the camera reports a longer header, and
+  each drain takes at most one `UVCH` buffer per negotiated metadata buffer.
 
 - Add explicit generational scan budgeting for full primary profiles via
   `irlume enroll --improve --refresh` and

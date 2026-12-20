@@ -4544,34 +4544,19 @@ fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() 
             }
 
             let cancel_checks = Arc::new(AtomicUsize::new(0));
-            let (loader_ready_tx, loader_ready_rx) = mpsc::channel::<()>();
-            let ready_tx_slot = Arc::new(Mutex::new(Some(loader_ready_tx)));
             let restore = EngineRestore::new(&mut shared.engine);
             restore
                 .engine
                 .set_devices("/dev/nested-standing-rgb", "/dev/nested-standing-ir");
             restore.engine.ir_available = true;
-            // Allow `join_request_enrollment_load`'s two active checks (pre-recv
-            // and post-recv, since the loader has already finished), then cancel
-            // on the third check right after `select_account_classified_with_lid`
-            // populates `primary_attempt` / `secondary_attempt`.
+            // Allow `join_request_enrollment_load`'s two active checks (before
+            // and after its first receive, which finds the queued result), then
+            // cancel on the third check right after
+            // `select_account_classified_with_lid` populates `primary_attempt` /
+            // `secondary_attempt`.
             restore.engine.request_cancelled = Some(Arc::new({
                 let cancel_checks = Arc::clone(&cancel_checks);
                 move || cancel_checks.fetch_add(1, Ordering::SeqCst) >= 2
-            }));
-            restore.engine.test_enrollment_loader = Some(Arc::new({
-                let enr = enr.clone();
-                let bytes = bytes.clone();
-                move |_, _, _| {
-                    if let Some(tx) = ready_tx_slot.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    Ok(Some(PrimarySnapshot {
-                        enrollment: enr.clone(),
-                        bytes: bytes.clone(),
-                        key: Some(UnsealedKey::new(key.to_vec())),
-                    }))
-                }
             }));
 
             // Outer `CameraRequestScope` stays alive across the nested refusal so
@@ -4596,17 +4581,27 @@ fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() 
                     .bind_speculative_ordinary_candidate(candidate.clone())
                     .expect("speculative bind inside outer scope");
                 guarded.authentication_deadline = window.capture_deadline();
-                let mut loader = guarded
-                    .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
-                    .expect("spawn loader");
-                loader_ready_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("loader completed before join");
-                // Ensure the worker has sent its result on the channel so
-                // `join_request_enrollment_load` performs exactly 2 active checks
-                // before `select_account_classified_with_lid`, then check #3 inside
-                // `check_request_active()` cancels right before commit.
-                std::thread::sleep(Duration::from_millis(10));
+                // A finished load whose result is already queued, so the join's
+                // first receive returns it and no worker scheduling can add a
+                // receive slice that moves the cancellation into the join.
+                let (loaded, receiver) = mpsc::channel();
+                loaded
+                    .send((
+                        Some(Ok(Some(PrimarySnapshot {
+                            enrollment: enr.clone(),
+                            bytes: bytes.clone(),
+                            key: Some(UnsealedKey::new(key.to_vec())),
+                        }))),
+                        Duration::from_millis(1),
+                    ))
+                    .expect("queue the loader result");
+                drop(loaded);
+                let mut loader = PendingEnrollmentLoad {
+                    receiver: Some(receiver),
+                    failed: Arc::new(AtomicBool::new(false)),
+                    stop_draining: Arc::new(AtomicBool::new(true)),
+                    diagnostics: Some(&sink),
+                };
                 cancel_checks.store(0, Ordering::SeqCst);
                 let stop = guarded
                     .finish_overlapped_enrollment_load(
@@ -4619,6 +4614,11 @@ fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() 
                 assert!(
                     matches!(stop, Err(irlume_common::Error::Preempted(_))),
                     "case {scope_case}: expected Preempted after selection, got {stop:?}"
+                );
+                assert_eq!(
+                    cancel_checks.load(Ordering::SeqCst),
+                    3,
+                    "case {scope_case}: the cancellation must be the post-selection check"
                 );
                 if scope_case == "primary" {
                     assert!(

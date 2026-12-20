@@ -783,12 +783,15 @@ diagnostic_enum!(TraceWarning {
     PrivilegedDiagnosticOracle,
 });
 // Schema 4 adds `CaptureSetup` (attempt preparation from the completed
-// enrollment load until the first capture route begins arming its streams:
-// attempt enrollment resolution including any secondary-camera store loads,
-// camera lease and open, schedule dispatch, per-attempt admission; reported
-// once per request by that route whether or not arming then succeeds, absent
-// when the request refused before any capture route began) and
-// `Finalization` (from the release of the owned streaming sessions to the
+// enrollment load - or from overlapped loader spawn alongside camera lease
+// acquisition and open on fixed/pinned encrypted paths - until the first
+// capture route begins arming its streams: attempt enrollment resolution
+// including any secondary-camera store loads, camera lease and open,
+// post-open loader join when overlapped, schedule dispatch, per-attempt
+// admission; reported once per request by that route whether or not arming
+// then succeeds, absent when the request refused before any capture route
+// began; `EnrollmentLoad` reports the pure worker-elapsed load/unseal time)
+// and `Finalization` (from the release of the owned streaming sessions to the
 // engine return: final matching, camera handle close, lease release; reported
 // only when a route armed and released an owner, or completed a capture that
 // opened and released its own sessions; absent otherwise).

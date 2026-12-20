@@ -2427,49 +2427,72 @@ impl Engine {
         )
     }
 
-    // Retain the existing helper lifetime rule: a cancelled/expired caller
-    // drains the loader before returning. No camera or lease is held here.
-    pub(super) fn load_request_enrollment(
+    // Spawn the background enrollment loader and return its RAII drain owner.
+    // The worker measures its pure load/unseal elapsed time so overlapping
+    // camera open work does not bloat TraceStage::EnrollmentLoad.
+    pub(super) fn spawn_request_enrollment_load<'d>(
         &self,
         user: &str,
         window: AuthenticationWindow,
         read_only: bool,
-        diagnostics: Option<&dyn irlume_common::diagnostics::DiagnosticSink>,
-    ) -> irlume_common::Result<Option<irlume_core::storage::PrimarySnapshot>> {
+        diagnostics: Option<&'d dyn irlume_common::diagnostics::DiagnosticSink>,
+    ) -> irlume_common::Result<PendingEnrollmentLoad<'d, irlume_core::storage::PrimarySnapshot>>
+    {
         self.check_authentication_completion(window)?;
-        // All sensor routes resolve protected account data before camera
-        // ownership. Include any cancellation drain; read-only probes have no sink.
-        let _timer = diagnostics.map(|sink| {
-            TraceStageTimer::new(sink, irlume_common::diagnostics::TraceStage::EnrollmentLoad)
-        });
         let (sender, receiver) = std::sync::mpsc::channel();
         let store = self.enrollment_store;
         let user = user.to_string();
         #[cfg(feature = "ir-only-evaluation")]
         let evaluation = self.request_evaluation.clone();
+        #[cfg(test)]
+        let test_loader = self.test_enrollment_loader.clone();
         std::thread::Builder::new()
             .name("irlume-enrollment-load".into())
             .spawn(move || {
-                #[cfg(feature = "ir-only-evaluation")]
-                if let Some(context) = evaluation {
-                    let _ = sender.send(crate::ir_request_evaluation::load(&context, &user));
-                    return;
+                let started = std::time::Instant::now();
+                let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if let Some(loader) = test_loader {
+                        return loader(store, &user, read_only);
+                    }
+                    #[cfg(feature = "ir-only-evaluation")]
+                    if let Some(context) = evaluation {
+                        return crate::ir_request_evaluation::load(&context, &user);
+                    }
+                    // Keep the key and exact snapshot bytes together for request adoption.
+                    if read_only {
+                        store.load_snapshot_read_only(&user)
+                    } else {
+                        store.load_snapshot(&user)
+                    }
+                }));
+                let elapsed = started.elapsed();
+                match loaded {
+                    Ok(result) => {
+                        let _ = sender.send((Some(result), elapsed));
+                    }
+                    Err(payload) => {
+                        let _ = sender.send((None, elapsed));
+                        std::panic::resume_unwind(payload);
+                    }
                 }
-                // The snapshot keeps the key and the bytes: the caller
-                // adopts the key into its request source and pins the
-                // scope by the bytes (ADR-0028 §4-5).
-                let loaded = if read_only {
-                    store.load_snapshot_read_only(&user)
-                } else {
-                    store.load_snapshot(&user)
-                };
-                let _ = sender.send(loaded);
             })
             .map_err(|_| irlume_common::Error::Io("enrollment loader unavailable".into()))?;
-        let mut loader = PendingEnrollmentLoad {
+        Ok(PendingEnrollmentLoad {
             receiver: Some(receiver),
-        };
-        let loaded = loop {
+            diagnostics,
+        })
+    }
+
+    // Join an in-flight enrollment loader in <= 50 ms slices while polling
+    // request cancellation and window expiry. Emits TraceStage::EnrollmentLoad
+    // once with the pure worker elapsed duration before returning.
+    pub(super) fn join_request_enrollment_load(
+        &self,
+        loader: &mut PendingEnrollmentLoad<'_, irlume_core::storage::PrimarySnapshot>,
+        window: AuthenticationWindow,
+    ) -> irlume_common::Result<Option<irlume_core::storage::PrimarySnapshot>> {
+        let (loaded, elapsed) = loop {
             self.check_authentication_completion(window)?;
             let wait = window
                 .remaining()
@@ -2480,18 +2503,46 @@ impl Engine {
                 .as_ref()
                 .expect("owned loader receiver")
                 .recv_timeout(wait);
-            if matches!(received, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                continue;
+            match received {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok((result, elapsed)) => {
+                    break (
+                        resolve_loader(
+                            result.ok_or(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                        ),
+                        elapsed,
+                    )
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break (
+                        resolve_loader(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+                        std::time::Duration::ZERO,
+                    );
+                }
             }
-            break resolve_loader(received);
         };
         loader.receiver.take();
+        loader.emit_timing(elapsed);
         self.check_authentication_completion(window)?;
         match loaded {
             Ok(snapshot) => Ok(Some(snapshot)),
             Err(LoaderExit::NotEnrolled) => Ok(None),
             Err(LoaderExit::Fallback(error)) => Err(error),
         }
+    }
+
+    // Retain the existing helper lifetime rule: a cancelled/expired caller
+    // drains the loader before returning. No camera or lease is held here.
+    pub(super) fn load_request_enrollment(
+        &self,
+        user: &str,
+        window: AuthenticationWindow,
+        read_only: bool,
+        diagnostics: Option<&dyn irlume_common::diagnostics::DiagnosticSink>,
+    ) -> irlume_common::Result<Option<irlume_core::storage::PrimarySnapshot>> {
+        let mut loader =
+            self.spawn_request_enrollment_load(user, window, read_only, diagnostics)?;
+        self.join_request_enrollment_load(&mut loader, window)
     }
 
     /// Check experimental IR prerequisites without opening video nodes or

@@ -1075,6 +1075,46 @@ pub fn has_enrollment_for(user: &str) -> bool {
     HYBRID.has_enrollment_for(user)
 }
 
+/// Lock-free, key-free pre-check result for an account's primary enrollment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryPrecheck {
+    /// No primary enrollment exists (`NotFound`), or a readable plaintext
+    /// enrollment or an encrypted primary's sealed template-key header names
+    /// another account's uid while no replacement of the enrollment is
+    /// pending.
+    AbsentOrOtherAccount,
+    /// The primary enrollment is a valid encrypted envelope (`EncEnvelope`
+    /// v2/v3) with a readable sealed template-key envelope owned by this
+    /// account (or unbound on Hybrid) and passes store availability checks, so
+    /// loading it will perform key unseal.
+    Encrypted,
+    /// The primary enrollment is plaintext for this account, or inspection
+    /// encountered an invalid account name, unavailable store/removal state,
+    /// non-`NotFound` error, malformed content, missing/unreadable/unbound
+    /// key, or unresolvable account ownership that the authoritative loader
+    /// must surface, or another account's uid while a replacement record is
+    /// present or its absence cannot be established, which the loader settles
+    /// first.
+    SerialLoad,
+}
+
+fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<bool, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(d)?;
+    Ok(true)
+}
+
+#[derive(Deserialize)]
+struct PrecheckHeader {
+    #[serde(default, rename = "enc", deserialize_with = "deserialize_present")]
+    has_enc: bool,
+    #[serde(default)]
+    version: Option<u64>,
+    #[serde(default)]
+    uid: Option<u32>,
+}
+
 impl EnrollmentStore {
     /// Camera-free, conservative probe used to decide whether a seal preflight is needed.
     #[must_use]
@@ -1085,6 +1125,95 @@ impl EnrollmentStore {
         let mut account = Account::new(user);
         !stored_enrollment_is_another_accounts(self, user, None, &mut account)
             && !template_key::key_is_for_another_account(self, user, &mut account)
+    }
+
+    /// Lock-free, key-free pre-check of `user`'s primary enrollment for
+    /// authentication entry.
+    ///
+    /// Validates store and account-name availability first, then performs a
+    /// bounded, symlink- and FIFO-safe read (`O_NOFOLLOW | O_NONBLOCK |
+    /// O_CLOEXEC`, regular-file check, 64 MiB cap).
+    /// Returns [`PrimaryPrecheck::AbsentOrOtherAccount`] only when the primary
+    /// file is missing (`NotFound`), when an encrypted primary's sealed
+    /// template-key header names another account's uid, or when a plaintext
+    /// primary's enrollment header names another account's uid. Either uid
+    /// denies only once the replacement record is definitely absent: a
+    /// pending replacement is settled by the serial load's state lock, which
+    /// can restore the account's own key.
+    ///
+    /// Invalid account names, broken backend layouts, pending removals,
+    /// symlinks, FIFOs, `EACCES`, oversized files, malformed envelopes or JSON,
+    /// missing/unreadable/corrupt sealed keys, unbound LiteRT keys, and
+    /// unresolvable ownership all return [`PrimaryPrecheck::SerialLoad`] so the
+    /// authoritative loader surfaces the real error without opening cameras
+    /// speculatively.
+    #[must_use]
+    pub fn inspect_primary_precheck(self, user: &str) -> PrimaryPrecheck {
+        if self.require_available(user).is_err() {
+            return PrimaryPrecheck::SerialLoad;
+        }
+        let path = self.primary_path(user);
+        let data = match crate::envelope::read_bounded(&path, RECOVERY_PRIMARY_MAX_BYTES) {
+            Ok(data) => Zeroizing::new(data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return PrimaryPrecheck::AbsentOrOtherAccount;
+            }
+            Err(_) => return PrimaryPrecheck::SerialLoad,
+        };
+        let Ok(header) = serde_json::from_slice::<PrecheckHeader>(&data) else {
+            return PrimaryPrecheck::SerialLoad;
+        };
+        let mut account = Account::new(user);
+        if header.has_enc {
+            if !matches!(
+                header.version,
+                Some(version)
+                    if version == u64::from(LEGACY_ENC_ENVELOPE_VERSION)
+                        || version == u64::from(ENC_ENVELOPE_VERSION)
+            ) {
+                return PrimaryPrecheck::SerialLoad;
+            }
+            if serde_json::from_slice::<EncEnvelope>(&data).is_err() {
+                return PrimaryPrecheck::SerialLoad;
+            }
+            let Ok(env) = crate::envelope::SealedEnvelope::load(&self.key_path(user)) else {
+                return PrimaryPrecheck::SerialLoad;
+            };
+            if self != Self::HYBRID && env.uid.is_none() {
+                return PrimaryPrecheck::SerialLoad;
+            }
+            return match account.owner(env.uid) {
+                Owner::Other { .. } if self.no_replacement_pending(user) => {
+                    PrimaryPrecheck::AbsentOrOtherAccount
+                }
+                Owner::Current | Owner::Unrecorded => PrimaryPrecheck::Encrypted,
+                Owner::Other { .. } | Owner::Unknown { .. } => PrimaryPrecheck::SerialLoad,
+            };
+        }
+        // Only the fast denial needs a full plaintext decode. Malformed records
+        // must reach the ordinary loader so callers see the original error.
+        if matches!(account.owner(header.uid), Owner::Other { .. })
+            && self.no_replacement_pending(user)
+            && deserialize_enrollment(&data, None).is_ok_and(|enrollment| {
+                enrollment.uid == header.uid
+                    && validate_scope(self, user, &enrollment, enrollment.uid).is_ok()
+            })
+        {
+            return PrimaryPrecheck::AbsentOrOtherAccount;
+        }
+        PrimaryPrecheck::SerialLoad
+    }
+
+    /// Whether no replacement of `user`'s enrollment is pending: only a
+    /// definite absence of its record counts. The serial load settles a
+    /// pending one under the state lock before it reads ownership
+    /// ([`crate::replacement::settle_interrupted`]), which can put the
+    /// account's own key back.
+    fn no_replacement_pending(self, user: &str) -> bool {
+        matches!(
+            fs::symlink_metadata(crate::replacement::record_path_in(self, user)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
     }
 }
 
@@ -3151,6 +3280,268 @@ mod tests {
         leave_uid_sandbox(&dir);
     }
 
+    #[test]
+    fn inspect_primary_precheck_preserves_errors_and_classifies_encryption() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = crate::testenv::NoTpm::set();
+        let dir = uid_sandbox("primary-precheck");
+        let user = "precheck-owner";
+        let _now = crate::account::remember(user, 4902);
+        let store = EnrollmentStore::HYBRID;
+
+        // 1. Invalid account name (path traversal) MUST return SerialLoad,
+        //    never AbsentOrOtherAccount even when the target does not exist.
+        assert_eq!(
+            store.inspect_primary_precheck("../nonexistent"),
+            PrimaryPrecheck::SerialLoad
+        );
+
+        // 2. Missing primary store (`NotFound`) for a valid user denies instantly.
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+
+        // 3. Non-NotFound read error (directory at primary path -> EISDIR) and
+        //    symlinks (valid target or dangling -> ELOOP/InvalidInput) never
+        //    deny as absent and never trigger speculative encryption overlap.
+        let primary_path = store.primary_path(user);
+        fs::create_dir(&primary_path).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad
+        );
+        fs::remove_dir(&primary_path).unwrap();
+
+        let symlink_target = dir.join("symlink-target.json");
+        fs::write(&symlink_target, br#"{"user":"x","uid":4901,"profiles":[]}"#).unwrap();
+        symlink(&symlink_target, &primary_path).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "regular-target symlink must not be followed"
+        );
+        fs::remove_file(&symlink_target).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "dangling symlink must not be reported as NotFound"
+        );
+        fs::remove_file(&primary_path).unwrap();
+
+        // 4. Plaintext enrollment owned by another uid denies instantly.
+        plant_plaintext(&dir, user, Some(4901));
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+
+        // 5. Current user's valid plaintext enrollment and legacy plaintext
+        //    (uid = None) stay on SerialLoad; a stale wrong-uid sealed key on
+        //    disk alongside a plaintext primary MUST NOT deny as absent
+        //    (matching `parse_snapshot_in`).
+        let key = template_key::key_path(user);
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        let mut envelope: crate::envelope::SealedEnvelope =
+            serde_json::from_str(r#"{"version":1,"pcrs":[7],"public":"","private":""}"#).unwrap();
+        envelope.uid = Some(4901);
+        envelope.save(&key).unwrap();
+
+        plant_plaintext(&dir, user, Some(4902));
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "plaintext primary + stale wrong-uid key must stay SerialLoad"
+        );
+        plant_plaintext(&dir, user, None);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "legacy plaintext + stale wrong-uid key must stay SerialLoad"
+        );
+
+        // 6. Corrupt JSON, malformed plaintext shapes, unsupported EncEnvelope
+        //    versions, and malformed EncEnvelope fields all return SerialLoad.
+        for bad in [
+            &b"not json"[..],
+            br#"{"user":123,"uid":4901,"profiles":[]}"#,
+            br#"{"user":"precheck-owner","uid":4901,"profiles":123}"#,
+            br#"{"user":"precheck-owner","uid":4901,"profiles":[null]}"#,
+            br#"{"user":"precheck-owner","uid":4901,"profiles":[{"name":"Main","scans":[{}]}]}"#,
+            br#"{"uid":4901}"#,
+            br#"{"version":99,"enc":"AAAA"}"#,
+            br#"{"version":2,"enc":123}"#,
+            br#"{"version":2,"key_id":99,"enc":"AAAA"}"#,
+            br#"{"enc":null,"user":"precheck-owner","uid":4901,"profiles":[]}"#,
+        ] {
+            fs::write(&primary_path, bad).unwrap();
+            assert_eq!(
+                store.inspect_primary_precheck(user),
+                PrimaryPrecheck::SerialLoad,
+                "malformed input must stay SerialLoad: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // 7. Encrypted enrollment checks sealed template key strictly:
+        //    missing or corrupt sealed key -> SerialLoad; current or unbound
+        //    Hybrid key -> Encrypted; wrong-uid key -> AbsentOrOtherAccount;
+        //    unresolvable account uid (Owner::Unknown) -> SerialLoad.
+        let mut enr = Enrollment::new(user);
+        enr.uid = Some(4902);
+        let key_bytes = [0x42u8; 32];
+        let enc_bytes = serialize_enrollment(&enr, Some(&key_bytes)).unwrap();
+        fs::write(&primary_path, &enc_bytes).unwrap();
+
+        let _ = fs::remove_file(&key);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "missing sealed key must not trigger speculative open"
+        );
+        fs::write(&key, b"not a valid sealed envelope").unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "corrupt sealed key must not trigger speculative open"
+        );
+
+        envelope.uid = Some(4902);
+        envelope.save(&key).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::Encrypted
+        );
+        envelope.uid = None;
+        envelope.save(&key).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::Encrypted,
+            "legacy unbound sealed key on Hybrid stays Encrypted"
+        );
+
+        envelope.uid = Some(4901);
+        envelope.save(&key).unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+
+        {
+            let _unknown = crate::account::remember_resolution(
+                "precheck-unknown-owner",
+                crate::account::Resolution::Unknown,
+            );
+            let unknown_enr = Enrollment::new("precheck-unknown-owner");
+            let unknown_enc = serialize_enrollment(&unknown_enr, Some(&key_bytes)).unwrap();
+            fs::write(store.primary_path("precheck-unknown-owner"), &unknown_enc).unwrap();
+            let unknown_key = store.key_path("precheck-unknown-owner");
+            envelope.uid = Some(4902);
+            envelope.save(&unknown_key).unwrap();
+            assert_eq!(
+                store.inspect_primary_precheck("precheck-unknown-owner"),
+                PrimaryPrecheck::SerialLoad,
+                "Owner::Unknown must stay SerialLoad"
+            );
+        }
+
+        // 8. Unreadable primary file (EACCES) and unsearchable parent dir
+        //    (EACCES) must NEVER be swallowed as "not enrolled", even with a
+        //    wrong-uid key on disk.
+        {
+            let _restore_file = RestoreMode(primary_path.clone(), 0o600);
+            fs::set_permissions(&primary_path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&primary_path).is_err() {
+                assert_eq!(
+                    store.inspect_primary_precheck(user),
+                    PrimaryPrecheck::SerialLoad,
+                    "file EACCES must not be reported as absent"
+                );
+            }
+        }
+        {
+            let _restore_dir = RestoreMode(dir.clone(), 0o700);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::metadata(&primary_path).is_err() {
+                assert_eq!(
+                    store.inspect_primary_precheck(user),
+                    PrimaryPrecheck::SerialLoad,
+                    "parent-dir EACCES must not be reported as absent"
+                );
+            }
+        }
+
+        // 9. Pending account-wide removal marker on an encrypted enrollment
+        //    must never be swallowed as absent or overlapped.
+        envelope.uid = Some(4902);
+        envelope.save(&key).unwrap();
+        let removal_marker = dir.join(format!(
+            ".face-removal-{}",
+            irlume_common::sha256_hex(user.as_bytes())
+        ));
+        fs::write(&removal_marker, b"removing").unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad
+        );
+        let _ = fs::remove_file(&removal_marker);
+
+        // 10. LiteRT backend store: broken layout stays SerialLoad, missing
+        //     user under valid layout denies as AbsentOrOtherAccount, unbound
+        //     sealed key (`env.uid == None`) stays SerialLoad, bound current
+        //     uid -> Encrypted, bound other uid -> AbsentOrOtherAccount.
+        let litert = EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt);
+        let litert_root = dir.join("litert-v1");
+        fs::write(&litert_root, b"not a directory").unwrap();
+        assert_eq!(
+            litert.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "broken LiteRT layout must not deny as absent"
+        );
+        fs::remove_file(&litert_root).unwrap();
+        assert_eq!(
+            litert.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+        let litert_primary = litert.primary_path(user);
+        fs::create_dir_all(litert_primary.parent().unwrap()).unwrap();
+        fs::write(&litert_primary, &enc_bytes).unwrap();
+        let litert_key = litert.key_path(user);
+        fs::create_dir_all(litert_key.parent().unwrap()).unwrap();
+        envelope.uid = None;
+        envelope.save(&litert_key).unwrap();
+        assert_eq!(
+            litert.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "LiteRT sealed key with uid = None must stay SerialLoad"
+        );
+        envelope.uid = Some(4902);
+        envelope.save(&litert_key).unwrap();
+        assert_eq!(
+            litert.inspect_primary_precheck(user),
+            PrimaryPrecheck::Encrypted
+        );
+        envelope.uid = Some(4901);
+        envelope.save(&litert_key).unwrap();
+        assert_eq!(
+            litert.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+
+        leave_uid_sandbox(&dir);
+    }
+
     /// An enrollment written before the uid was recorded loads for any uid,
     /// and its next write records the account's uid. A write for a name no
     /// account has records none (writes never fail on the lookup).
@@ -3406,6 +3797,88 @@ mod tests {
         assert!(template_key::recovery_path(user).exists());
         assert!(crate::multi_camera::secondary_store_path(user).exists());
         assert!(!record.exists(), "settled");
+        leave_uid_sandbox(&dir);
+    }
+
+    /// The lock-free precheck leaves another uid's enrollment or key to the
+    /// serial load while a replacement record is present or its absence
+    /// cannot be established: only the load's state lock settles the
+    /// replacement. Here a write for uid 6502 stopped after sealing its key,
+    /// and the account name resolves to the replaced uid 6501 again, so the
+    /// settlement puts that account's own key back.
+    #[test]
+    fn inspect_primary_precheck_leaves_a_pending_replacement_to_the_serial_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = crate::testenv::NoTpm::set();
+        let dir = uid_sandbox("precheck-replace-pending");
+        let user = "precheck-replace-pending";
+        let store = EnrollmentStore::HYBRID;
+        let key_before = plant_replaced(user, &[34u8; 32], 6501);
+        let record = crate::replacement::record_path(user);
+        {
+            let _writer = crate::account::remember(user, 6502);
+            replace_key_and_stop(user);
+        }
+        assert!(record.exists(), "the replacement is pending");
+        let _replaced = crate::account::remember(user, 6501);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "the new key's uid must not deny while the replacement is pending"
+        );
+
+        drop(template_key::UserStateLock::acquire_for_load(user).unwrap());
+        assert!(!record.exists(), "settled");
+        assert_eq!(fs::read(template_key::key_path(user)).unwrap(), key_before);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::Encrypted
+        );
+
+        // Another uid's plaintext enrollment denies at once only while no
+        // record is pending.
+        plant_plaintext(&dir, user, Some(6502));
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+        fs::write(&record, b"pending").unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "a pending plaintext replacement"
+        );
+        fs::remove_file(&record).unwrap();
+        let key_dir = record.parent().unwrap().to_path_buf();
+        let mode = fs::metadata(&key_dir).unwrap().permissions().mode() & 0o7777;
+        {
+            let _restore = RestoreMode(key_dir.clone(), mode);
+            fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::symlink_metadata(&record)
+                .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+            {
+                assert_eq!(
+                    store.inspect_primary_precheck(user),
+                    PrimaryPrecheck::SerialLoad,
+                    "a record whose absence cannot be established"
+                );
+            }
+        }
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
         leave_uid_sandbox(&dir);
     }
 

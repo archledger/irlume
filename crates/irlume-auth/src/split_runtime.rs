@@ -434,8 +434,10 @@ impl Engine {
                 )
                 .0;
         }
+        let mut slot = crate::managed_pad::AttemptEnrollment::Resolved(enrollment);
         self.authentication_attempt_loop(
-            enrollment,
+            &mut slot,
+            None,
             purpose,
             service,
             window.deadline,

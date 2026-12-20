@@ -161,7 +161,11 @@ fn error_code(code: OperationErrorCode) -> &'static str {
         OperationErrorCode::NotAuthorized => "not-authorized",
         OperationErrorCode::DeadlineExpired => "deadline-expired",
         OperationErrorCode::StartupTimedOut => "startup-timed-out",
-        OperationErrorCode::OperationFailed | OperationErrorCode::Unknown => "operation-failed",
+        // A setup failure for this contract: the daemon's own terminal code
+        // matters only to a wait loop (ADR-0029 amendment 2026-12-19).
+        OperationErrorCode::OperationFailed
+        | OperationErrorCode::EnrollmentWaitExhausted
+        | OperationErrorCode::Unknown => "operation-failed",
     }
 }
 
@@ -2903,6 +2907,12 @@ mod tests {
         assert_eq!(
             error_code(OperationErrorCode::StartupTimedOut),
             "startup-timed-out"
+        );
+        // The daemon's exhausted enrollment wait keeps the machine contract's
+        // existing code (ADR-0029 amendment 2026-12-19).
+        assert_eq!(
+            error_code(OperationErrorCode::EnrollmentWaitExhausted),
+            "operation-failed"
         );
     }
 

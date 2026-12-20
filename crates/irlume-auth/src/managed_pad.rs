@@ -199,6 +199,104 @@ fn transport_error(
     CapturePathError::ConcurrentPair(error)
 }
 
+/// Enrollment reference for one authentication attempt loop: either already
+/// resolved serially (`Resolved`) or populated once on attempt 1 after
+/// post-establish join (`Deferred`, reused across retries per ADR-0025).
+pub(crate) enum AttemptEnrollment<'a> {
+    Resolved(&'a irlume_core::storage::Enrollment),
+    Deferred(&'a mut Option<irlume_core::storage::Enrollment>),
+}
+
+impl AttemptEnrollment<'_> {
+    pub(crate) fn as_ref(&self) -> Option<&irlume_core::storage::Enrollment> {
+        match self {
+            Self::Resolved(enrollment) => Some(enrollment),
+            Self::Deferred(slot) => slot.as_ref(),
+        }
+    }
+
+    pub(crate) fn store(&mut self, enrollment: irlume_core::storage::Enrollment) {
+        match self {
+            Self::Resolved(_) => {}
+            Self::Deferred(slot) => **slot = Some(enrollment),
+        }
+    }
+}
+
+/// First-attempt post-establish join handle for overlapped TPM unseal
+/// (ADR-0029 amendment 2026-12-19). Passed ONLY on attempt 1 while
+/// `PendingEnrollmentLoad` is still in flight; subsequent retries reuse the
+/// resolved `Enrollment` with zero second unseal (ADR-0025).
+pub(super) struct OverlappedStreamJoin<'a> {
+    pub(super) loader_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) stop_draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) finish: &'a mut dyn FnMut(
+        &mut Engine,
+    ) -> Result<
+        irlume_core::storage::Enrollment,
+        irlume_common::Result<Outcome>,
+    >,
+}
+
+/// Internal managed-pair error separating real camera/capture faults from
+/// overlapped enrollment-loader aborts, an exhausted startup wait and
+/// post-establish authorization stops. Keeping these variants distinct
+/// guarantees that none of the latter enters `concurrent_setup_error` or
+/// `finish_pair_authentication`, emits `PairArmFailure` or
+/// `PairRateEstablishmentFailure` degradation, or trips `held_pair_failed`.
+pub(super) enum ManagedPairError {
+    Capture(CapturePathError),
+    LoaderAborted,
+    /// The startup wait, or the post-load service after it, reached the shared
+    /// drain bound before the enrollment was ready; neither stream reported a
+    /// fault.
+    StartupWaitExhausted,
+    PostJoinStop(irlume_common::Result<Outcome>),
+}
+
+pub(super) fn map_managed_setup_error(
+    mode: &CaptureModeSelection,
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    reason: RuntimeDegradation,
+    error: irlume_common::Error,
+    loader_aborted: bool,
+) -> ManagedPairError {
+    // Check `loader_aborted` strictly before `concurrent_setup_error` so a
+    // background enrollment-loader failure that cuts startup short via
+    // `CaptureControl` never emits `PairArmFailure` or
+    // `PairRateEstablishmentFailure` degradation or trips runtime capture
+    // health (ADR-0029 amendment 2026-12-19). Genuine user cancellation and
+    // deadline expiry are checked before returning from
+    // `managed_concurrent_pair_transaction`, keeping precedence over
+    // `LoaderAborted`.
+    if loader_aborted {
+        return ManagedPairError::LoaderAborted;
+    }
+    ManagedPairError::Capture(concurrent_setup_error(
+        Some(mode),
+        diagnostics,
+        reason,
+        error,
+        auth_first_frame_timeout().is_some(),
+    ))
+}
+
+/// Classify a startup wait that ended without a stream fault (ADR-0029
+/// amendment 2026-12-19).
+pub(super) fn startup_wait_result(
+    wait: irlume_camera::StartupWait,
+    loader_failed: bool,
+) -> Result<(), ManagedPairError> {
+    match wait {
+        irlume_camera::StartupWait::Ready => Ok(()),
+        // A loader that has failed meanwhile keeps its own abort and reply.
+        irlume_camera::StartupWait::Exhausted if loader_failed => {
+            Err(ManagedPairError::LoaderAborted)
+        }
+        irlume_camera::StartupWait::Exhausted => Err(ManagedPairError::StartupWaitExhausted),
+    }
+}
+
 /// One startup/rate boundary and one owned streaming scope per collection.
 /// Dependencies are injectable so real owner and collector behavior can be
 /// tested without opening cameras; a result cannot borrow either owner.
@@ -211,16 +309,12 @@ fn transport_error(
 /// has been delivered (ADR-0027). On an error they are released here, as
 /// before, because the request goes on to a fallback or an error reply and
 /// nothing is waiting on the decision.
-pub(super) fn with_managed_pair<'d, R, I, T>(
-    arm: impl FnOnce() -> Result<(R, I), CapturePathError>,
-    establish: impl FnOnce(&mut R, &mut I) -> Result<(), CapturePathError>,
-    collect: impl FnOnce(&mut R, &mut I) -> Result<T, CapturePathError>,
+pub(super) fn with_managed_pair<'d, R, I, T, E>(
+    arm: impl FnOnce() -> Result<(R, I), E>,
+    establish: impl FnOnce(&mut R, &mut I) -> Result<(), E>,
+    collect: impl FnOnce(&mut R, &mut I) -> Result<T, E>,
     diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
-) -> (
-    Result<T, CapturePathError>,
-    bool,
-    Option<DeferredPairRelease<'d, R, I>>,
-) {
+) -> (Result<T, E>, bool, Option<DeferredPairRelease<'d, R, I>>) {
     let armed = {
         let _timing = TraceStageTimer::new(
             diagnostics,
@@ -880,10 +974,301 @@ impl Engine {
         }
     }
 
+    /// Shared managed-pair transaction helper used by both production V4L2
+    /// sessions ([`Self::managed_concurrent_attempt`]) and deterministic unit
+    /// tests exercising `loader_failed` early-cancel, degradation isolation,
+    /// and post-establish authorization join without camera hardware.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares managed concurrent pair setup, post-establish join, and teardown across production and unit tests"
+    )]
+    pub(super) fn managed_concurrent_pair_transaction<'d, R, I>(
+        &mut self,
+        resolved_enr: &mut AttemptEnrollment<'_>,
+        mut overlap_join: Option<OverlappedStreamJoin<'_>>,
+        purpose: AuthenticationPurpose,
+        service: Option<&str>,
+        mode: &CaptureModeSelection,
+        held_pair_failed: &mut bool,
+        diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+        arm_pair: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<(R, I)>,
+        establish_pair: impl FnOnce(&mut R, &mut I, &dyn Fn() -> bool) -> Result<(), ManagedPairError>,
+        serve_pair: impl FnOnce(
+            &mut R,
+            &mut I,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        collect_pair: impl FnOnce(
+            &mut Self,
+            &mut R,
+            &mut I,
+            &irlume_core::storage::Enrollment,
+            &mut PairWindows,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+    ) -> (
+        irlume_common::Result<Outcome>,
+        Option<DeferredPairRelease<'d, R, I>>,
+        bool,
+    ) {
+        self.emit_capture_setup(diagnostics);
+        let mut owned = false;
+        let mut release = None;
+        let mut windows = PairWindows::default();
+        let loader_failed = overlap_join
+            .as_ref()
+            .map(|join| std::sync::Arc::clone(&join.loader_failed));
+        let loader_aborted = || {
+            loader_failed
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let prepared = (|| {
+            self.check_request_active()
+                .map_err(|error| ManagedPairError::Capture(error.into()))?;
+            let control = match loader_failed.as_ref() {
+                Some(flag) => self.capture_control_with_abort(std::sync::Arc::clone(flag)),
+                None => self.capture_control(),
+            };
+            let (prepared, existed, deferred) = with_managed_pair(
+                || {
+                    arm_pair(&control).map_err(|error| {
+                        map_managed_setup_error(
+                            mode,
+                            diagnostics,
+                            RuntimeDegradation::PairArmFailure,
+                            error,
+                            loader_aborted(),
+                        )
+                    })
+                },
+                |rgb, ir| establish_pair(rgb, ir, &loader_aborted),
+                |rgb, ir| {
+                    // Strictly BEFORE calibrated_registration_for_live_pair,
+                    // frame admission, detection, PAD, or matching: join any
+                    // in-flight enrollment loader and enforce all authorization,
+                    // binding, and policy gates (ADR-0029 amendment 2026-12-19),
+                    // while both queues stay serviced with validated discards.
+                    if let Some(join) = overlap_join.take() {
+                        let mut authorized = None;
+                        let served =
+                            serve_pair(rgb, ir, &mut || authorized = Some((join.finish)(self)));
+                        let enrollment = match authorized
+                            .expect("the pair service runs the authorization once")
+                        {
+                            Ok(enrollment) => enrollment,
+                            // A refusal or loader failure ends the request
+                            // ahead of a coincident camera fault or exhaustion.
+                            Err(stop) => return Err(ManagedPairError::PostJoinStop(stop)),
+                        };
+                        match served {
+                            Ok(irlume_camera::StartupWait::Ready) => {}
+                            // The arm keeps cancellation and expiry first.
+                            Ok(irlume_camera::StartupWait::Exhausted) => {
+                                return Err(ManagedPairError::StartupWaitExhausted);
+                            }
+                            Err(error) => {
+                                if let Err(stop) = self.check_request_active() {
+                                    return Err(ManagedPairError::PostJoinStop(Err(stop)));
+                                }
+                                // A genuine camera fault keeps the authorized
+                                // enrollment for the sequential fallback, which
+                                // then needs no second unseal.
+                                resolved_enr.store(enrollment);
+                                emit_capture_context(mode, self.ir_available, diagnostics);
+                                return Err(map_managed_setup_error(
+                                    mode,
+                                    diagnostics,
+                                    RuntimeDegradation::PairRateEstablishmentFailure,
+                                    error,
+                                    false,
+                                ));
+                            }
+                        }
+                        resolved_enr.store(enrollment);
+                        // Emit deferred capture context and attempt-1
+                        // schedule only after post-establish
+                        // authorization succeeds, so loader failures or
+                        // post-establish refusals never publish support
+                        // context or capture schedules for uncaptured
+                        // attempts.
+                        emit_capture_context(mode, self.ir_available, diagnostics);
+                        emit_attempt_schedule(mode, self.ir_available, diagnostics);
+                    }
+                    let enrollment = resolved_enr
+                        .as_ref()
+                        .expect("enrollment resolved before frame admission");
+                    collect_pair(self, rgb, ir, enrollment, &mut windows)
+                        .map_err(ManagedPairError::Capture)
+                },
+                diagnostics,
+            );
+            owned = existed;
+            release = deferred;
+            prepared
+        })();
+        // The processing workers have finished and no frame is dequeued from
+        // here on; the streaming owners are held, unused, until the caller
+        // has delivered the decision (ADR-0027). Admission and the identity
+        // comparison read only what was collected.
+        // Finalization starts when the owners are released (schema 4): here
+        // only when they were released here, on the error paths; a deferred
+        // pair arms it in `deliver_then_release` after its drop.
+        if owned && release.is_none() {
+            self.arm_finalization();
+        }
+        if let Err(error) = self.check_request_cancelled() {
+            return (Err(error), release, false);
+        }
+        let prepared = match prepared {
+            Ok(prepared) => Ok(prepared),
+            Err(ManagedPairError::LoaderAborted) => {
+                // Genuine user cancellation and deadline expiry take precedence
+                // over `LoaderAborted` (recording `AttemptSituation::TimedOut`
+                // on expiry).
+                if let Err(error) = self.check_request_active() {
+                    return (Err(error), None, false);
+                }
+                // Sessions already dropped inside `with_managed_pair`,
+                // zero degradation telemetry emitted, `*held_pair_failed`
+                // stays false: join the loader and return its real result.
+                let stop = match overlap_join.take() {
+                    Some(join) => match (join.finish)(self) {
+                        Ok(_) => Err(irlume_common::Error::Protocol(
+                            "enrollment loader aborted camera startup unexpectedly".into(),
+                        )),
+                        Err(stop) => stop,
+                    },
+                    None => Err(irlume_common::Error::Protocol(
+                        "enrollment loader aborted without join handle".into(),
+                    )),
+                };
+                if matches!(stop, Err(irlume_common::Error::DeadlineExpired)) {
+                    self.last_attempt_situation = Some(AttemptSituation::TimedOut);
+                }
+                return (stop, None, false);
+            }
+            Err(ManagedPairError::StartupWaitExhausted) => {
+                // Cancellation and expiry keep precedence. Sessions already
+                // dropped inside `with_managed_pair`, no degradation was
+                // recorded and `*held_pair_failed` stays false. A loader still
+                // pending after the startup wait is not joined while the
+                // caller holds the cameras; the caller releases them before it
+                // drains. After the post-load service the load was already
+                // joined, and nothing is collected or retried.
+                if let Err(error) = self.check_request_active() {
+                    return (Err(error), None, false);
+                }
+                return (
+                    Err(irlume_common::Error::EnrollmentWaitExhausted),
+                    None,
+                    false,
+                );
+            }
+            Err(ManagedPairError::PostJoinStop(stop)) => {
+                // Sessions already dropped inside `with_managed_pair`,
+                // zero degradation telemetry emitted, `*held_pair_failed`
+                // stays false. Preserve `AttemptSituation::TimedOut` when
+                // expiry ended the post-establish join.
+                if matches!(stop, Err(irlume_common::Error::DeadlineExpired)) {
+                    self.last_attempt_situation = Some(AttemptSituation::TimedOut);
+                }
+                return (stop, None, false);
+            }
+            Err(ManagedPairError::Capture(error)) => Err(error),
+        };
+        if matches!(
+            &prepared,
+            Ok(PreparedPairAuthentication::Ready(_)
+                | PreparedPairAuthentication::PresenceRefused { .. })
+        ) {
+            if let Err(error) = self.check_request_active() {
+                return (Err(error), release, false);
+            }
+        }
+        let complete_vote = windows.complete_vote(&prepared);
+        let outcome = match prepared {
+            Ok(prepared) => {
+                let enrollment = resolved_enr
+                    .as_ref()
+                    .expect("enrollment resolved before decision");
+                self.finish_pair_authentication(
+                    enrollment,
+                    purpose,
+                    service,
+                    Ok(prepared),
+                    Some(held_pair_failed),
+                    diagnostics,
+                )
+            }
+            Err(CapturePathError::ConcurrentPair(error)) => {
+                self.vit_scores.clear();
+                *held_pair_failed = true;
+                Err(error)
+            }
+            Err(CapturePathError::Other(error)) => {
+                self.vit_scores.clear();
+                Err(error)
+            }
+        };
+        (outcome, release, complete_vote)
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test entry point injects arm, establish, and collect closures for overlapped stream startup tests"
+    )]
+    pub(super) fn authenticate_managed_concurrent_with<'d, R, I>(
+        &mut self,
+        resolved_enr: &mut Option<irlume_core::storage::Enrollment>,
+        overlap_join: Option<OverlappedStreamJoin<'_>>,
+        purpose: AuthenticationPurpose,
+        service: Option<&str>,
+        mode: &CaptureModeSelection,
+        held_pair_failed: &mut bool,
+        diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+        arm_pair: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<(R, I)>,
+        establish_pair: impl FnOnce(&mut R, &mut I, &dyn Fn() -> bool) -> Result<(), ManagedPairError>,
+        serve_pair: impl FnOnce(
+            &mut R,
+            &mut I,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        collect_pair: impl FnOnce(
+            &mut Self,
+            &mut R,
+            &mut I,
+            &irlume_core::storage::Enrollment,
+            &mut PairWindows,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+    ) -> (
+        irlume_common::Result<Outcome>,
+        Option<DeferredPairRelease<'d, R, I>>,
+    ) {
+        let mut state = CollectionState::new(self);
+        let mut slot = AttemptEnrollment::Deferred(resolved_enr);
+        let (result, release, _) = state.engine.managed_concurrent_pair_transaction(
+            &mut slot,
+            overlap_join,
+            purpose,
+            service,
+            mode,
+            held_pair_failed,
+            diagnostics,
+            arm_pair,
+            establish_pair,
+            serve_pair,
+            collect_pair,
+        );
+        state.retain_facts = result.is_ok();
+        (result, release)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn authenticate_managed_concurrent_once<'c, 'd>(
         &mut self,
-        enrollment: &irlume_core::storage::Enrollment,
+        resolved_enr: &mut AttemptEnrollment<'_>,
+        overlap_join: Option<OverlappedStreamJoin<'_>>,
         purpose: AuthenticationPurpose,
         service: Option<&str>,
         cameras: &'c (irlume_camera::RgbCamera, irlume_camera::IrCamera),
@@ -900,7 +1285,8 @@ impl Engine {
         // This outer owner also covers setup, stream destruction and admission.
         let mut state = CollectionState::new(self);
         let (result, release) = state.engine.managed_concurrent_attempt(
-            enrollment,
+            resolved_enr,
+            overlap_join,
             purpose,
             service,
             cameras,
@@ -918,7 +1304,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn managed_concurrent_attempt<'c, 'd>(
         &mut self,
-        enrollment: &irlume_core::storage::Enrollment,
+        resolved_enr: &mut AttemptEnrollment<'_>,
+        overlap_join: Option<OverlappedStreamJoin<'_>>,
         purpose: AuthenticationPurpose,
         service: Option<&str>,
         cameras: &'c (irlume_camera::RgbCamera, irlume_camera::IrCamera),
@@ -932,37 +1319,48 @@ impl Engine {
         irlume_common::Result<Outcome>,
         Option<DeferredSessionRelease<'c, 'd>>,
     ) {
-        self.emit_capture_setup(diagnostics);
-        let mut owned = false;
-        let mut release = None;
-        let mut windows = PairWindows::default();
         let mut prev_face_center: Option<(f32, f32)> = None;
-        let prepared = (|| {
-            self.check_request_active()?;
-            let control = self.capture_control();
-            let (prepared, existed, deferred) = with_managed_pair(
-                || {
-                    arm_pair_transactionally(
-                        || cameras.0.session_with_control(&control),
-                        || cameras.1.session_for_pair_with_control(&control),
-                    )
-                    .map_err(|error| {
-                        concurrent_setup_error(
-                            Some(mode),
-                            diagnostics,
-                            RuntimeDegradation::PairArmFailure,
-                            error,
-                            control.first_frame_timeout().is_some(),
-                        )
-                    })
-                },
-                |rgb, ir| {
-                    rgb.enable_retained_probe_burst();
-                    ir.enable_retained_probe_burst();
-                    // Each stream's rate evidence follows its own outcome, so
-                    // a stream whose window was established before its twin
-                    // failed still reports how (ADR-0021 telemetry).
-                    let established = irlume_camera::establish_pair_rate(rgb, ir);
+        let stop_draining = overlap_join.as_ref().map(|join| join.stop_draining.clone());
+        // One per-queue discard bound covers the startup wait and the
+        // post-load authorization service.
+        let budget = std::cell::Cell::new(irlume_camera::StartupDrainBudget::default());
+        let (outcome, deferred, complete_vote) = self.managed_concurrent_pair_transaction(
+            resolved_enr,
+            overlap_join,
+            purpose,
+            service,
+            mode,
+            held_pair_failed,
+            diagnostics,
+            |control| {
+                arm_pair_transactionally(
+                    || cameras.0.session_with_control(control),
+                    || cameras.1.session_for_pair_with_control(control),
+                )
+            },
+            |rgb, ir, loader_aborted| {
+                rgb.enable_retained_probe_burst();
+                ir.enable_retained_probe_burst();
+                // Each stream's rate evidence follows its own outcome, so
+                // a stream whose window was established before its twin
+                // failed still reports how (ADR-0021 telemetry). When rate
+                // establishment aborted early because the overlapped
+                // enrollment loader failed, suppress partial rate evidence.
+                let established = irlume_camera::establish_pair_rate(rgb, ir);
+                let established = established.and_then(|()| {
+                    stop_draining
+                        .as_deref()
+                        .map_or(Ok(irlume_camera::StartupWait::Ready), |stop| {
+                            let mut left = budget.get();
+                            let wait =
+                                irlume_camera::discard_pair_until_ready(rgb, ir, stop, &mut left);
+                            budget.set(left);
+                            wait
+                        })
+                });
+                let loader_failed = loader_aborted();
+                let aborted = established.is_err() && loader_failed;
+                if !aborted {
                     emit_rate_evidence(
                         diagnostics,
                         [
@@ -970,127 +1368,101 @@ impl Engine {
                             ir.diagnostic_rate_evidence(),
                         ],
                     );
-                    established.map_err(|error| {
-                        concurrent_setup_error(
-                            Some(mode),
-                            diagnostics,
-                            RuntimeDegradation::PairRateEstablishmentFailure,
-                            error,
-                            control.first_frame_timeout().is_some(),
-                        )
-                    })
-                },
-                |rgb, ir| {
-                    let registration = crate::calibrated_registration_for_live_pair(
-                        enrollment,
-                        &self.current_binding(),
+                }
+                let wait = established.map_err(|error| {
+                    map_managed_setup_error(
+                        mode,
+                        diagnostics,
+                        RuntimeDegradation::PairRateEstablishmentFailure,
+                        error,
+                        aborted,
                     )
-                    .cloned();
-                    let ir_cer_floor = enrollment
-                        .ir_center_edge_ratio_floor()
-                        .filter(|_| self.ir_available);
-                    let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>, &mut windows);
-                    self.collect_concurrent_with_pair_roi_and_ae(
-                        &mut pair,
-                        deadline,
-                        |engine, (rgb, ir, speculative_candidate, windows), hint| {
-                            engine.prepare_managed_concurrent_sample(
-                                rgb,
-                                ir,
-                                mode,
-                                operation,
-                                windows,
-                                registration.clone(),
-                                ir_cer_floor,
-                                speculative_candidate,
-                                diagnostics,
-                                diagnostics.wants_verification_guidance().then_some(
-                                    guidance::GuidanceSlot {
-                                        hint,
-                                        prev_center: &mut prev_face_center,
-                                    },
-                                ),
-                            )
-                        },
-                        |engine,
-                         (rgb, ir, speculative_candidate, _windows),
-                         washout,
-                         settle_cap,
-                         clear_guidance| {
-                            let outcome = ir.apply_face_roi(washout.norm_bbox);
-                            if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
-                                // Clear any stale retry guidance (for example an earlier
-                                // LookTowardCamera) once ROI retry commits and before
-                                // settling, while suppressing new advice for this sample.
-                                clear_guidance();
-                                rgb.clear_retained_probe_frames();
-                                ir.clear_retained_probe_frames();
-                                engine.vit_scores.clear();
-                                *speculative_candidate = None;
-                                let settle_deadline = Instant::now() + settle_cap;
-                                irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
-                                    .map_err(|error| {
-                                        transport_error(
-                                            mode,
-                                            diagnostics,
-                                            RuntimeDegradation::ConcurrentCaptureFailure,
-                                            error,
-                                        )
-                                    })?;
-                            }
-                            Ok(outcome)
-                        },
-                        |engine, (rgb, ir, speculative_candidate, _windows)| {
+                })?;
+                startup_wait_result(wait, loader_failed)
+            },
+            |rgb, ir, authorize| {
+                let mut left = budget.get();
+                let ((), served) =
+                    irlume_camera::serve_pair_while_authorizing(rgb, ir, &mut left, authorize);
+                budget.set(left);
+                served
+            },
+            |engine, rgb, ir, enrollment, windows| {
+                let registration = crate::calibrated_registration_for_live_pair(
+                    enrollment,
+                    &engine.current_binding(),
+                )
+                .cloned();
+                let ir_cer_floor = enrollment
+                    .ir_center_edge_ratio_floor()
+                    .filter(|_| engine.ir_available);
+                let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>);
+                engine.collect_concurrent_with_pair_roi_and_ae(
+                    &mut pair,
+                    deadline,
+                    |engine, (rgb, ir, speculative_candidate), hint| {
+                        engine.prepare_managed_concurrent_sample(
+                            rgb,
+                            ir,
+                            mode,
+                            operation,
+                            windows,
+                            registration.clone(),
+                            ir_cer_floor,
+                            speculative_candidate,
+                            diagnostics,
+                            diagnostics.wants_verification_guidance().then_some(
+                                guidance::GuidanceSlot {
+                                    hint,
+                                    prev_center: &mut prev_face_center,
+                                },
+                            ),
+                        )
+                    },
+                    |engine,
+                     (rgb, ir, speculative_candidate),
+                     washout,
+                     settle_cap,
+                     clear_guidance| {
+                        let outcome = ir.apply_face_roi(washout.norm_bbox);
+                        if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
+                            // Clear any stale retry guidance (for example an earlier
+                            // LookTowardCamera) once ROI retry commits and before
+                            // settling, while suppressing new advice for this sample.
+                            clear_guidance();
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
                             engine.vit_scores.clear();
                             *speculative_candidate = None;
-                        },
-                        diagnostics,
-                        Instant::now,
-                        exposure_retries_used,
-                    )
-                },
-                diagnostics,
-            );
-            owned = existed;
-            release = deferred.map(|owners| DeferredSessionRelease {
-                owners,
-                renewal: None,
-            });
-            prepared
-        })();
-        // The processing workers have finished and no frame is dequeued from
-        // here on; the streaming owners are held, unused, until the caller
-        // has delivered the decision (ADR-0027). Admission and the identity
-        // comparison read only what was collected.
-        // Finalization starts when the owners are released (schema 4): here
-        // only when they were released here, on the error paths; a deferred
-        // pair arms it in `deliver_then_release` after its drop.
-        if owned && release.is_none() {
-            self.arm_finalization();
-        }
-        if let Err(error) = self.check_request_cancelled() {
-            return (Err(error), release);
-        }
-        if matches!(
-            &prepared,
-            Ok(PreparedPairAuthentication::Ready(_)
-                | PreparedPairAuthentication::PresenceRefused { .. })
-        ) {
-            if let Err(error) = self.check_request_active() {
-                return (Err(error), release);
-            }
-        }
-        let complete_vote = windows.complete_vote(&prepared);
-        let outcome = self.finish_pair_authentication(
-            enrollment,
-            purpose,
-            service,
-            prepared,
-            Some(held_pair_failed),
-            diagnostics,
+                            let settle_deadline = Instant::now() + settle_cap;
+                            irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
+                                .map_err(|error| {
+                                    transport_error(
+                                        mode,
+                                        diagnostics,
+                                        RuntimeDegradation::ConcurrentCaptureFailure,
+                                        error,
+                                    )
+                                })?;
+                        }
+                        Ok(outcome)
+                    },
+                    |engine, (rgb, ir, speculative_candidate)| {
+                        rgb.clear_retained_probe_frames();
+                        ir.clear_retained_probe_frames();
+                        engine.vit_scores.clear();
+                        *speculative_candidate = None;
+                    },
+                    diagnostics,
+                    Instant::now,
+                    exposure_retries_used,
+                )
+            },
         );
+        let mut release = deferred.map(|owners| DeferredSessionRelease {
+            owners,
+            renewal: None,
+        });
         if renewable(mode, purpose, service, complete_vote, &outcome) {
             if let Some(release) = &mut release {
                 release.renewal = release

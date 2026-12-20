@@ -54,7 +54,9 @@ login or locks a person out. It is critical-tier
   on `OutcomeCause::LidClosed`, adds no `PAM_ABORT` path, and sets
   `stop_wait: true` only on terminal operational outcomes (`LidClosed`,
   `PrivacyShutter`, `StartupTimedOut`, `OperationErrorCode::StartupTimedOut`,
-  `OperationErrorCode::DeadlineExpired`), never on `CameraInUse` / `CameraBusy`;
+  `OperationErrorCode::DeadlineExpired`,
+  `OperationErrorCode::EnrollmentWaitExhausted`), never on `CameraInUse` /
+  `CameraBusy` or another `SetupUnavailable` failure;
   with `facefirst` or `ondemand` an `UnsealUnavailable`
   (release refused before any face attempt) falls back to one identity-only
   `try_verify`; a denial, transport error or failed delivery never does

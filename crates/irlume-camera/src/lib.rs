@@ -36,7 +36,7 @@ pub use backend::test_support;
 mod capture_control;
 mod capture_shutdown;
 mod capture_timing;
-pub use capture_control::CaptureControl;
+pub use capture_control::{CaptureControl, FIRST_FRAME_TIMEOUT};
 use capture_timing::Stage;
 #[cfg(feature = "capture-timing")]
 pub use capture_timing::{CaptureTimings, RateFillFailure};
@@ -211,7 +211,10 @@ mod mmap_capture;
 pub mod node_access;
 mod paired_processing;
 pub mod profiles;
-pub use paired_processing::process_pair_while_draining;
+pub use paired_processing::{
+    discard_pair_until_ready, process_pair_while_draining, serve_pair_while_authorizing,
+    StartupDrainBudget, StartupWait,
+};
 mod rate_amortization;
 pub use rate_amortization::IrRateRenewal;
 mod rate_gate;
@@ -2365,6 +2368,13 @@ const MMAP_BUFFERS: u32 = 4;
 /// reference may survive another dequeue.
 trait CaptureDequeue {
     fn dequeue(&mut self) -> std::io::Result<(&[u8], v4l::buffer::Metadata)>;
+    /// The deadline includes time spent queuing buffers and starting the stream.
+    fn dequeue_with_timeout(
+        &mut self,
+        _deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<(&[u8], v4l::buffer::Metadata)> {
+        self.dequeue()
+    }
     // In-memory fixtures have no kernel producer. Native claims override this.
     fn quiesce(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -2927,9 +2937,23 @@ where
     validate_dequeued(mapped, &metadata, layout).map_err(ValidatedDequeueError::into_io)
 }
 
+#[cfg(test)]
 fn dequeue_validated_typed<S, R>(
     stream: &mut S,
     layout: frame_provenance::PayloadLayout,
+    require_endpoint: R,
+) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+where
+    S: CaptureDequeue,
+    R: FnMut() -> std::io::Result<()>,
+{
+    dequeue_validated_typed_with_timeout(stream, layout, None, require_endpoint)
+}
+
+fn dequeue_validated_typed_with_timeout<S, R>(
+    stream: &mut S,
+    layout: frame_provenance::PayloadLayout,
+    deadline: Option<std::time::Instant>,
     mut require_endpoint: R,
 ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
 where
@@ -2937,7 +2961,9 @@ where
     R: FnMut() -> std::io::Result<()>,
 {
     require_endpoint().map_err(ValidatedDequeueError::Io)?;
-    let (mapped, metadata) = stream.dequeue().map_err(ValidatedDequeueError::Io)?;
+    let (mapped, metadata) = stream
+        .dequeue_with_timeout(deadline)
+        .map_err(ValidatedDequeueError::Io)?;
     require_endpoint().map_err(ValidatedDequeueError::Io)?;
     validate_dequeued(mapped, &metadata, layout)
 }
@@ -3387,6 +3413,13 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
     fn next_typed(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+        self.next_typed_with_timeout(None)
+    }
+
+    fn next_typed_with_timeout(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
         let Self {
             inner,
             state,
@@ -3402,7 +3435,7 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
         let inner = inner.as_mut().ok_or_else(|| {
             ValidatedDequeueError::Io(std::io::Error::other(CaptureEvidenceError::StoppedStream))
         })?;
-        let dequeued = match dequeue_validated_typed(inner, *layout, || {
+        let dequeued = match dequeue_validated_typed_with_timeout(inner, *layout, deadline, || {
             state.require_dequeue_boundary(dev)
         }) {
             Ok(dequeued) => dequeued,
@@ -3474,6 +3507,13 @@ trait ValidatedStream {
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>;
+    /// Dequeue and validate under the optional first-frame deadline.
+    fn next_validated_with_timeout(
+        &mut self,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+        self.next_validated()
+    }
     // Pure frame fixtures have no kernel producer; native streams override it.
     fn quiesce(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -3496,6 +3536,12 @@ impl<S: CameraState> ValidatedStream for CameraStateStream<'_, S> {
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
         self.next_typed()
+    }
+    fn next_validated_with_timeout(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+        self.next_typed_with_timeout(deadline)
     }
 }
 
@@ -3838,6 +3884,18 @@ enum DequeuePhase {
 struct TrackedStream<S> {
     stream: Option<S>,
     control: CaptureControl,
+    /// True until this stream epoch delivers its first usable (sound) frame.
+    /// Starts `true`, resets to `true` across [`Self::install_recovered`], and
+    /// stays `true` on `ValidatedDequeueError::Corrupt` buffers.
+    awaiting_first_frame: bool,
+    /// Deadline anchored when stream startup begins with an active
+    /// `first_frame_timeout` while [`Self::awaiting_first_frame`] is `true`.
+    /// Disarmed once the first sound frame arrives.
+    first_frame_deadline: Option<std::time::Instant>,
+    /// True when the immediately preceding pre-deadline silent window already
+    /// reported a watchdog progress heartbeat, avoiding a redundant duplicate
+    /// heartbeat if the follow-up sleep crosses `first_frame_deadline`.
+    first_frame_progress_reported: bool,
     sequence: frame_provenance::SequenceTracker,
     timestamp: frame_provenance::TimestampTracker,
     rate_window: rate_gate::RateWindow,
@@ -3893,6 +3951,9 @@ impl<S> TrackedStream<S> {
         Self {
             stream: Some(stream),
             control: CaptureControl::with_progress(no_progress()),
+            awaiting_first_frame: true,
+            first_frame_deadline: None,
+            first_frame_progress_reported: false,
             sequence: frame_provenance::SequenceTracker::new(),
             timestamp: frame_provenance::TimestampTracker::new(),
             rate_window: rate_gate::RateWindow::with_capacity(rate_config.policy().window()),
@@ -4121,7 +4182,81 @@ impl<S> TrackedStream<S> {
 
     fn with_control(mut self, control: &CaptureControl) -> Self {
         self.control = control.clone();
+        self.first_frame_deadline = None;
+        self.first_frame_progress_reported = false;
         self
+    }
+
+    /// Anchor the auth-scoped first-frame startup deadline once while this
+    /// stream epoch is still awaiting its first sound frame. Disarms once a
+    /// sound frame arrives and re-arms on [`Self::install_recovered`].
+    fn arm_first_frame_deadline(&mut self) -> Option<std::time::Instant> {
+        if !self.awaiting_first_frame {
+            self.first_frame_deadline = None;
+            self.first_frame_progress_reported = false;
+            return None;
+        }
+        if self.first_frame_deadline.is_none() {
+            if let Some(limit) = self.control.first_frame_timeout() {
+                self.first_frame_deadline = std::time::Instant::now().checked_add(limit);
+                self.first_frame_progress_reported = false;
+            }
+        }
+        self.first_frame_deadline
+    }
+
+    fn first_frame_poll_deadline(&mut self) -> std::io::Result<Option<std::time::Instant>> {
+        self.control.check_io()?;
+        let Some(ff_deadline) = self.arm_first_frame_deadline() else {
+            return Ok(None);
+        };
+        let now = std::time::Instant::now();
+        if self
+            .control
+            .deadline()
+            .is_some_and(|auth_deadline| now >= auth_deadline)
+        {
+            return Err(capture_control::expired_io());
+        }
+        if now >= ff_deadline {
+            if !self.first_frame_progress_reported {
+                (self.control.progress)();
+                self.first_frame_progress_reported = true;
+            }
+            return Err(capture_control::first_frame_timed_out_io());
+        }
+        self.first_frame_progress_reported = false;
+        let effective_deadline = match self.control.deadline() {
+            Some(auth_deadline) if auth_deadline < ff_deadline => auth_deadline,
+            _ => ff_deadline,
+        };
+        Ok(Some(effective_deadline))
+    }
+
+    fn check_after_poll<T>(
+        control: &CaptureControl,
+        deadline: Option<std::time::Instant>,
+        reported: &mut bool,
+        dequeued: &Result<T, ValidatedDequeueError>,
+    ) -> std::io::Result<()> {
+        let status = control.check_io();
+        let Some(deadline) = deadline else {
+            return status;
+        };
+        let silent = matches!(dequeued, Err(ValidatedDequeueError::Io(error))
+            if error.kind() == std::io::ErrorKind::TimedOut
+                && mmap_capture::warmup_retry(error).unwrap_or(true));
+        if status.as_ref().is_err_and(capture_control::is_expired) && silent {
+            (control.progress)();
+            *reported = true;
+        }
+        status?;
+        if (silent || dequeued.is_ok()) && std::time::Instant::now() >= deadline {
+            (control.progress)();
+            *reported = true;
+            return Err(capture_control::first_frame_timed_out_io());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -4161,6 +4296,9 @@ impl<S> TrackedStream<S> {
             return Err(std::io::Error::other("replacement capture is absent"));
         }
         self.stream = stream.take();
+        self.awaiting_first_frame = true;
+        self.first_frame_deadline = None;
+        self.first_frame_progress_reported = false;
         self.recovery_epoch_pending = true;
         self.retention_epoch = self.retention_epoch.wrapping_add(1);
         self.drain_retention.reset_for_epoch(self.retention_epoch);
@@ -4458,12 +4596,18 @@ impl<S: ValidatedStream> TrackedStream<S> {
         if !retain {
             self.clear_retained_probe_frames();
         }
-        if let Err(error) = self.control.check_io() {
-            self.clear_retained_probe_frames();
-            return Err(error);
-        }
+        let poll_deadline = match self.first_frame_poll_deadline() {
+            Ok(timeout_ms) => timeout_ms,
+            Err(error) => {
+                self.clear_retained_probe_frames();
+                return Err(error);
+            }
+        };
         let Self {
             control,
+            awaiting_first_frame,
+            first_frame_deadline,
+            first_frame_progress_reported,
             stream,
             sequence,
             timestamp,
@@ -4489,14 +4633,19 @@ impl<S: ValidatedStream> TrackedStream<S> {
         let dequeued = stream
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
-            .next_validated();
+            .next_validated_with_timeout(poll_deadline);
         // Cancellation takes precedence, but the pair must still revoke
         // both admissions if this dequeue parked a buffer.
         if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
             *parked += 1;
             clear_retained(probe_retention);
         }
-        if let Err(error) = control.check_io() {
+        if let Err(error) = Self::check_after_poll(
+            control,
+            *first_frame_deadline,
+            first_frame_progress_reported,
+            &dequeued,
+        ) {
             clear_retained(probe_retention);
             return Err(error);
         }
@@ -4558,6 +4707,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 return Err(error);
             }
             *sound_observations += 1;
+            *awaiting_first_frame = false;
+            *first_frame_deadline = None;
+            *first_frame_progress_reported = false;
             if retain && *parked == 0 {
                 if let ProbeRetention::Enabled {
                     capacity,
@@ -4931,9 +5083,16 @@ impl<S: ValidatedStream> TrackedStream<S> {
             self.clear_retained_probe_frames();
             return Err(DeliveryError::Io(error));
         }
+        let poll_deadline = self.first_frame_poll_deadline().map_err(|error| {
+            self.clear_retained_probe_frames();
+            DeliveryError::Io(error)
+        })?;
 
         let Self {
             control,
+            awaiting_first_frame,
+            first_frame_deadline,
+            first_frame_progress_reported,
             stream,
             sequence,
             timestamp,
@@ -4950,7 +5109,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             ..
         } = self;
         let dequeued = match stream.as_mut() {
-            Some(stream) => stream.next_validated(),
+            Some(stream) => stream.next_validated_with_timeout(poll_deadline),
             None => {
                 drain_retention.clear();
                 return Err(DeliveryError::Io(std::io::Error::other(
@@ -4958,11 +5117,21 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 )));
             }
         };
-        if let Err(error) = control.check_io() {
+        if let Err(error) = Self::check_after_poll(
+            control,
+            *first_frame_deadline,
+            first_frame_progress_reported,
+            &dequeued,
+        ) {
             if matches!(&dequeued, Err(ValidatedDequeueError::Corrupt(_))) {
                 drain_retention.mark_corrupt();
             } else {
                 drain_retention.clear();
+            }
+            if capture_control::is_first_frame_timed_out(&error) {
+                if let Some(key) = amort_key.as_ref() {
+                    rate_amortization::invalidate(key);
+                }
             }
             return Err(DeliveryError::Io(error));
         }
@@ -5031,6 +5200,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
             return Err(DeliveryError::Io(std::io::Error::other(error)));
         }
         *sound_observations += 1;
+        *awaiting_first_frame = false;
+        *first_frame_deadline = None;
+        *first_frame_progress_reported = false;
 
         let policy = rate_config.policy();
         let meets_floor = rate_window.meets_floor(
@@ -5735,6 +5907,13 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(b),
             (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(b),
             (Err(a), Err(b))
+                if capture_control::is_first_frame_timed_out(&a)
+                    && is_non_recoverable_pair_boundary_error(&b)
+                    && !capture_control::is_first_frame_timed_out(&b) =>
+            {
+                Err(b)
+            }
+            (Err(a), Err(b))
                 if !is_non_recoverable_pair_boundary_error(&a)
                     && is_non_recoverable_pair_boundary_error(&b) =>
             {
@@ -5773,6 +5952,7 @@ fn next_paired_startup_discard<S: ValidatedStream>(
     retain: bool,
 ) -> std::io::Result<()> {
     use std::sync::atomic::Ordering;
+    let mut timeout_retries = 0u32;
     loop {
         if cancelled.load(Ordering::Acquire) {
             stream.clear_retained_probe_frames();
@@ -5800,6 +5980,41 @@ fn next_paired_startup_discard<S: ValidatedStream>(
                 stream.clear_retained_probe_frames();
                 // next_discarded checks cancellation/deadline/privacy/lease
                 // boundaries on every attempt; no sleep or hidden restart here.
+            }
+            Err(error)
+                if stream.awaiting_first_frame
+                    && stream.first_frame_deadline.is_some()
+                    && !is_non_recoverable_pair_boundary_error(&error)
+                    && error.kind() == std::io::ErrorKind::TimedOut
+                    && mmap_capture::warmup_retry(&error).unwrap_or(true) =>
+            {
+                // Completed a clipped silent window while time remains before
+                // first_frame_deadline (for example when configured > 5 s or on
+                // early driver TimedOut): emit a watchdog heartbeat, pause with
+                // deadline-clipped backoff, and keep waiting up to the budget.
+                (stream.control.progress)();
+                stream.first_frame_progress_reported = true;
+                if let Err(control_err) = stream.control.check_io() {
+                    stream.clear_retained_probe_frames();
+                    return Err(control_err);
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    stream.clear_retained_probe_frames();
+                    return Err(paired_rate_cancel_error());
+                }
+                timeout_retries += 1;
+                if timeout_retries >= FIRST_FRAME_DEADLINE_MAX_TRIES {
+                    stream.clear_retained_probe_frames();
+                    return Err(capture_control::first_frame_timed_out_io());
+                }
+                let delay = clip_warmup_sleep(
+                    WARMUP_GAP,
+                    stream.first_frame_deadline,
+                    stream.control.deadline(),
+                );
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
             }
             result => return result,
         }
@@ -6314,6 +6529,9 @@ fn map_io(device: &str, e: std::io::Error) -> Error {
     }
     if capture_control::is_cancelled(&e) {
         return Error::Preempted("camera capture cancelled".into());
+    }
+    if capture_control::is_first_frame_timed_out(&e) {
+        return Error::StartupTimedOut(format!("{device}: {e}"));
     }
     // An engaged shutter is its own cause (ADR-0030 §5); an unreadable
     // privacy control falls through to the hardware arms below.
@@ -10161,6 +10379,23 @@ impl<'a> RgbSession<'a> {
         drain_pair_frame(&mut self.stream, &self.cam.device)
     }
 
+    /// Consume exactly one validated frame during the overlapped startup wait,
+    /// so each call spends one unit of the startup drain bound. A pending
+    /// stale-ROI reset runs first, as in [`Self::warm_up`], but the AE warm-up
+    /// discards do not: the frames drained here count toward them, and the
+    /// first burst discards only what remains.
+    ///
+    /// # Errors
+    /// Preserves lease, rate, continuity and transport refusals.
+    pub(crate) fn discard_startup_frame(&mut self) -> irlume_common::Result<()> {
+        self.cam
+            .lease
+            .require_endpoint(&self.cam.device)
+            .map_err(|error| Error::Hardware(error.to_string()))?;
+        self.ensure_post_streamon_rgb_roi_reset();
+        drain_pair_frame(&mut self.stream, &self.cam.device)
+    }
+
     /// Consume one validated RGB frame while paired processing runs, retaining
     /// the freshest bounded post-AE-warmup tail for the next burst (ADR-0021
     /// inter-vote drain retention).
@@ -13790,6 +14025,7 @@ fn is_non_recoverable_pair_boundary_error(error: &std::io::Error) -> bool {
         is_privacy_boundary_error(err)
             || capture_control::is_cancelled(err)
             || capture_control::is_expired(err)
+            || capture_control::is_first_frame_timed_out(err)
             || capture_shutdown::is_fault(err)
             || err.get_ref().is_some_and(|inner| {
                 inner.is::<lease::CameraLeaseError>()
@@ -18265,17 +18501,68 @@ fn warm_up_stream<S: ValidatedStream>(
     warm_up_stream_tracking_parks(device, stream, progress).map(|_| ())
 }
 
+/// Convert a positive remaining duration into a positive `poll(2)` timeout in
+/// milliseconds, rounding sub-millisecond remainders up and clamping to
+/// `max_ms` (`STREAM_DEQUEUE_TIMEOUT`).
+fn poll_timeout_ms_for_remaining(remaining: std::time::Duration, max_ms: i32) -> i32 {
+    if remaining.is_zero() || max_ms <= 0 {
+        return 0;
+    }
+    let ceil_ms = remaining.as_nanos().saturating_add(999_999) / 1_000_000;
+    ceil_ms.clamp(1, max_ms as u128) as i32
+}
+
+/// Cap a warm-up retry pause so it never sleeps past the first-frame watchdog
+/// or authentication deadline.
+fn clip_warmup_sleep(
+    gap: std::time::Duration,
+    first_frame_deadline: Option<std::time::Instant>,
+    auth_deadline: Option<std::time::Instant>,
+) -> std::time::Duration {
+    let now = std::time::Instant::now();
+    let mut delay = gap;
+    if let Some(deadline) = first_frame_deadline {
+        delay = delay.min(deadline.saturating_duration_since(now));
+    }
+    if let Some(deadline) = auth_deadline {
+        delay = delay.min(deadline.saturating_duration_since(now));
+    }
+    delay
+}
+
+/// Defensive iteration cap for deadline-governed first-frame timeout retries
+/// (above `60_000 ms / WARMUP_GAP = 500`, guaranteeing termination even if a
+/// clock or driver never advances).
+const FIRST_FRAME_DEADLINE_MAX_TRIES: u32 = 512;
+
 fn warm_up_stream_tracking_parks<S: ValidatedStream>(
     device: &str,
     stream: &mut TrackedStream<S>,
     progress: &Progress,
 ) -> irlume_common::Result<u32> {
+    let first_frame_deadline = stream.arm_first_frame_deadline();
+    let auth_deadline = stream.control.deadline();
+    let just_reported_timeout = std::cell::Cell::new(false);
     let mut parked = 0u32;
-    warm_up_with(
+    warm_up_with_budget(
         device,
-        || stream.next_discarded_tracking_parks(&mut parked),
-        std::thread::sleep,
-        progress,
+        first_frame_deadline,
+        || {
+            if just_reported_timeout.replace(false) {
+                stream.first_frame_progress_reported = true;
+            }
+            stream.next_discarded_tracking_parks(&mut parked)
+        },
+        |gap| {
+            let delay = clip_warmup_sleep(gap, first_frame_deadline, auth_deadline);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        },
+        || {
+            progress();
+            just_reported_timeout.set(true);
+        },
     )?;
     Ok(parked)
 }
@@ -18284,25 +18571,49 @@ fn warm_up_stream_tracking_parks<S: ValidatedStream>(
 /// and the per-window progress reporting are testable without a camera: the
 /// silent-recovery and reporting contracts each have a unit test whose failure
 /// names the regression (Codex review of PR #338).
+#[cfg(test)]
 fn warm_up_with<N, S>(
     device: &str,
-    mut next: N,
-    mut sleep: S,
+    next: N,
+    sleep: S,
     progress: &Progress,
 ) -> irlume_common::Result<()>
 where
     N: FnMut() -> std::io::Result<()>,
     S: FnMut(std::time::Duration),
 {
+    warm_up_with_budget(device, None, next, sleep, || progress())
+}
+
+fn warm_up_with_budget<N, S, P>(
+    device: &str,
+    first_frame_deadline: Option<std::time::Instant>,
+    mut next: N,
+    mut sleep: S,
+    mut on_progress: P,
+) -> irlume_common::Result<()>
+where
+    N: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+    P: FnMut(),
+{
     use std::io::ErrorKind;
-    for attempt in 0..WARMUP_TRIES {
+    let mut non_timeout_attempts = 0u32;
+    let mut timeout_attempts = 0u32;
+    loop {
         match next() {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if capture_control::is_expired(&e) {
                     return Err(Error::DeadlineExpired);
                 }
+                if capture_control::is_cancelled(&e) {
+                    return Err(map_io(device, e));
+                }
                 if capture_shutdown::is_fault(&e) {
+                    return Err(map_io(device, e));
+                }
+                if capture_control::is_first_frame_timed_out(&e) {
                     return Err(map_io(device, e));
                 }
                 if is_privacy_boundary_error(&e)
@@ -18324,25 +18635,39 @@ where
                             | ErrorKind::TimedOut
                     )
                 });
+                let is_timed_out = retryable && e.kind() == ErrorKind::TimedOut;
                 // The window COMPLETED: the driver call came back, the thread
                 // was never stuck, and the watchdog clock resets before the
                 // caller spends unbounded time (inference, a retry's reopen)
                 // on the way to the next window. Reported on the terminal try
                 // too, for the same reason.
-                if retryable && e.kind() == ErrorKind::TimedOut {
-                    progress();
+                if is_timed_out {
+                    on_progress();
+                    timeout_attempts += 1;
+                } else {
+                    non_timeout_attempts += 1;
                 }
-                if attempt + 1 < WARMUP_TRIES && retryable {
+                let can_retry = if first_frame_deadline.is_some() {
+                    if is_timed_out {
+                        timeout_attempts < FIRST_FRAME_DEADLINE_MAX_TRIES
+                    } else {
+                        non_timeout_attempts < WARMUP_TRIES
+                    }
+                } else {
+                    non_timeout_attempts + timeout_attempts < WARMUP_TRIES
+                };
+                if retryable && can_retry {
                     if !mmap_capture::parked(&e) {
                         sleep(WARMUP_GAP);
                     }
+                } else if is_timed_out {
+                    return Err(Error::StartupTimedOut(format!("{device}: {e}")));
                 } else {
                     return Err(map_io(device, e));
                 }
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -34233,7 +34558,10 @@ mod tests {
             |_| {},
             &progress,
         );
-        assert!(result.is_err(), "a fully frameless warm-up must fail");
+        assert!(
+            matches!(result, Err(irlume_common::Error::StartupTimedOut(_))),
+            "a fully frameless warm-up timeout exhaustion must classify as StartupTimedOut: {result:?}"
+        );
         assert_eq!(
             calls.get(),
             WARMUP_TRIES,
@@ -34245,6 +34573,328 @@ mod tests {
             WARMUP_TRIES,
             "one heartbeat per completed silent window, terminal window included"
         );
+    }
+
+    #[test]
+    fn warm_up_keeps_non_timeout_errors_and_start_timeouts_as_camera_unavailable() {
+        use std::io::{Error as IoError, ErrorKind};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        for (tag, make_err, expected_tries) in [
+            (
+                "eio",
+                (|| IoError::from_raw_os_error(libc::EIO)) as fn() -> IoError,
+                1u32,
+            ),
+            (
+                "broken_pipe",
+                || IoError::new(ErrorKind::BrokenPipe, "synthetic pipe"),
+                WARMUP_TRIES,
+            ),
+            ("other", || IoError::other("synthetic other"), WARMUP_TRIES),
+            (
+                "start_etimedout",
+                || {
+                    mmap_capture::start_operation_error_for_test(IoError::from_raw_os_error(
+                        libc::ETIMEDOUT,
+                    ))
+                },
+                1u32,
+            ),
+        ] {
+            let calls = std::cell::Cell::new(0u32);
+            let pings = std::sync::Arc::new(AtomicU32::new(0));
+            let progress: Progress = {
+                let pings = std::sync::Arc::clone(&pings);
+                std::sync::Arc::new(move || {
+                    pings.fetch_add(1, Ordering::SeqCst);
+                })
+            };
+            let result = warm_up_with(
+                "/dev/test",
+                || {
+                    calls.set(calls.get() + 1);
+                    Err(make_err())
+                },
+                |_| {},
+                &progress,
+            );
+            assert!(
+                matches!(result, Err(Error::CameraUnavailable(_))),
+                "{tag}: non-silent-timeout error must stay CameraUnavailable, got {result:?}"
+            );
+            assert_eq!(calls.get(), expected_tries, "{tag}: unexpected try count");
+            assert_eq!(
+                pings.load(Ordering::SeqCst),
+                0,
+                "{tag}: no silent heartbeat"
+            );
+        }
+    }
+
+    #[test]
+    fn map_io_and_timeout_helpers_enforce_first_frame_watchdog_bounds() {
+        use std::time::{Duration, Instant};
+
+        let direct = map_io("/dev/video2", capture_control::first_frame_timed_out_io());
+        assert!(
+            matches!(&direct, Error::StartupTimedOut(msg) if msg.contains("/dev/video2") && msg.contains("first-frame startup timeout")),
+            "direct marker must map to StartupTimedOut: {direct:?}"
+        );
+        let wrapped = map_io(
+            "/dev/video2",
+            mmap_capture::start_operation_error_for_test(
+                capture_control::first_frame_timed_out_io(),
+            ),
+        );
+        assert!(
+            matches!(&wrapped, Error::StartupTimedOut(msg) if msg.contains("/dev/video2")),
+            "wrapped marker must map to StartupTimedOut: {wrapped:?}"
+        );
+        let raw_timeout = map_io(
+            "/dev/video2",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "VIDIOC_DQBUF"),
+        );
+        assert!(
+            matches!(raw_timeout, Error::CameraUnavailable(_)),
+            "plain driver TimedOut must remain CameraUnavailable: {raw_timeout:?}"
+        );
+
+        assert_eq!(poll_timeout_ms_for_remaining(Duration::ZERO, 5000), 0);
+        assert_eq!(
+            poll_timeout_ms_for_remaining(Duration::from_nanos(1), 5000),
+            1
+        );
+        assert_eq!(
+            poll_timeout_ms_for_remaining(Duration::from_nanos(999_999), 5000),
+            1
+        );
+        assert_eq!(
+            poll_timeout_ms_for_remaining(Duration::from_millis(1200), 5000),
+            1200
+        );
+        assert_eq!(
+            poll_timeout_ms_for_remaining(
+                Duration::from_millis(1200) + Duration::from_nanos(1),
+                5000
+            ),
+            1201
+        );
+        assert_eq!(
+            poll_timeout_ms_for_remaining(Duration::from_secs(12), 5000),
+            5000
+        );
+
+        let now = Instant::now();
+        assert_eq!(clip_warmup_sleep(WARMUP_GAP, None, None), WARMUP_GAP);
+        assert_eq!(
+            clip_warmup_sleep(
+                WARMUP_GAP,
+                Some(now - Duration::from_millis(1)),
+                Some(now + Duration::from_secs(5))
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            clip_warmup_sleep(
+                WARMUP_GAP,
+                Some(now + Duration::from_secs(5)),
+                Some(now - Duration::from_millis(1))
+            ),
+            Duration::ZERO
+        );
+        let clipped = clip_warmup_sleep(
+            WARMUP_GAP,
+            Some(now + Duration::from_millis(40)),
+            Some(now + Duration::from_secs(5)),
+        );
+        assert!(clipped <= Duration::from_millis(40), "{clipped:?}");
+    }
+
+    #[test]
+    fn first_frame_watchdog_stays_armed_after_corrupt_buffer_until_sound_frame() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        enum Step {
+            Corrupt(v4l::buffer::Metadata),
+            Sound(v4l::buffer::Metadata),
+            TimedOutAfter(Duration),
+        }
+
+        struct ScriptedCorruptStream {
+            payload: [u8; 1],
+            steps: VecDeque<Step>,
+            poll_timeouts: Vec<Option<Instant>>,
+        }
+
+        impl ValidatedStream for ScriptedCorruptStream {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                self.next_validated_with_timeout(None)
+            }
+
+            fn next_validated_with_timeout(
+                &mut self,
+                deadline: Option<Instant>,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                self.poll_timeouts.push(deadline);
+                match self.steps.pop_front().expect("scripted step") {
+                    Step::Corrupt(metadata) => {
+                        let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&metadata, 1)
+                            .expect("valid corrupt metadata");
+                        Err(ValidatedDequeueError::Corrupt(facts))
+                    }
+                    Step::Sound(metadata) => {
+                        let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&metadata, 1)
+                            .expect("valid sound metadata");
+                        Ok((&self.payload, facts))
+                    }
+                    Step::TimedOutAfter(delay) => {
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        Err(ValidatedDequeueError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "synthetic silent window after corrupt buffer",
+                        )))
+                    }
+                }
+            }
+        }
+
+        let monotonic = v4l::buffer::Flags::TIMESTAMP_MONOTONIC;
+        let corrupt = continuity_metadata(1, 1, monotonic | v4l::buffer::Flags::ERROR);
+        let sound = continuity_metadata(2, 2, monotonic);
+
+        // 1. Corrupt buffer increments observations, leaves sound_observations == 0,
+        // and keeps awaiting_first_frame == true so a subsequent timeout still triggers
+        // FirstFrameTimedOut.
+        let control = CaptureControl::with_progress(no_progress())
+            .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+            .with_first_frame_timeout(Some(Duration::from_millis(50)));
+        let mut tracked = TrackedStream::new(
+            ScriptedCorruptStream {
+                payload: [7],
+                steps: [
+                    Step::Corrupt(corrupt),
+                    Step::TimedOutAfter(Duration::from_millis(80)),
+                ]
+                .into(),
+                poll_timeouts: Vec::new(),
+            },
+            test_rate_config(contracts::StreamRole::Ir),
+        )
+        .with_control(&control);
+
+        tracked
+            .next_discarded()
+            .expect("metadata-valid corrupt buffer is discarded");
+        assert_eq!(tracked.observations, 1);
+        assert_eq!(tracked.sound_observations, 0);
+        assert!(
+            tracked.awaiting_first_frame,
+            "corrupt startup buffer must not disarm the first-frame watchdog"
+        );
+        let err = tracked
+            .next_discarded()
+            .expect_err("silent timeout after corrupt buffer must expire first-frame watchdog");
+        assert!(
+            capture_control::is_first_frame_timed_out(&err),
+            "expected FirstFrameTimedOut while awaiting first sound frame, got {err:?}"
+        );
+        let timeouts = &tracked.stream_mut().unwrap().poll_timeouts;
+        assert_eq!(timeouts.len(), 2);
+        assert!(timeouts[0].is_some() && timeouts[1].is_some());
+
+        // 2. Once a sound frame arrives after the corrupt buffer, awaiting_first_frame
+        // clears and later timeouts revert to ordinary mid-stream TimedOut.
+        let control = CaptureControl::with_progress(no_progress())
+            .with_deadline(Some(Instant::now() + Duration::from_secs(10)))
+            .with_first_frame_timeout(Some(Duration::from_millis(40)));
+        let mut tracked_ok = TrackedStream::new(
+            ScriptedCorruptStream {
+                payload: [7],
+                steps: [
+                    Step::Corrupt(corrupt),
+                    Step::Sound(sound),
+                    Step::TimedOutAfter(Duration::from_millis(70)),
+                ]
+                .into(),
+                poll_timeouts: Vec::new(),
+            },
+            test_rate_config(contracts::StreamRole::Ir),
+        )
+        .with_control(&control);
+
+        tracked_ok.next_discarded().unwrap();
+        assert!(tracked_ok.awaiting_first_frame);
+        tracked_ok.next_discarded().unwrap();
+        assert!(!tracked_ok.awaiting_first_frame);
+        assert_eq!(tracked_ok.sound_observations, 1);
+        let err = tracked_ok
+            .next_discarded()
+            .expect_err("post-sound timeout must return ordinary TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!capture_control::is_first_frame_timed_out(&err));
+        assert_eq!(tracked_ok.stream_mut().unwrap().poll_timeouts[2], None);
+    }
+
+    #[test]
+    fn deadline_governed_warm_up_retries_past_warmup_tries_and_keeps_shutdown_fault_precedence() {
+        use std::io::{Error as IoError, ErrorKind};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 1. With first_frame_deadline active, > WARMUP_TRIES early TimedOut polls
+        // keep retrying up to the deadline rather than aborting at attempt 8.
+        let calls = std::cell::Cell::new(0u32);
+        let pings = std::sync::Arc::new(AtomicU32::new(0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = warm_up_with_budget(
+            "/dev/test",
+            Some(deadline),
+            || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n <= WARMUP_TRIES + 3 {
+                    Err(IoError::new(ErrorKind::TimedOut, "early silent window"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+            || {
+                pings.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "deadline-governed warmup must keep retrying past WARMUP_TRIES until deadline: {result:?}"
+        );
+        assert_eq!(calls.get(), WARMUP_TRIES + 4);
+        assert_eq!(pings.load(Ordering::SeqCst), WARMUP_TRIES + 3);
+
+        // 2. capture_shutdown::is_fault ends warmup immediately with CameraUnavailable.
+        let fault_calls = std::cell::Cell::new(0u32);
+        let fault = warm_up_with_budget(
+            "/dev/test",
+            Some(deadline),
+            || {
+                fault_calls.set(fault_calls.get() + 1);
+                Err(capture_shutdown::fault_for_test())
+            },
+            |_| {},
+            || {},
+        );
+        assert!(
+            matches!(fault, Err(Error::CameraUnavailable(_))),
+            "shutdown fault must remain CameraUnavailable, got {fault:?}"
+        );
+        assert_eq!(fault_calls.get(), 1);
     }
 
     /// A parked start-up buffer is a completed driver return with more frames
@@ -34685,6 +35335,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_drains_count_toward_the_rgb_ae_warm_up() {
+        // The overlapped startup wait drains single frames; the first burst's
+        // warm-up then discards only the AE frames still owed.
+        for (drained, owed) in [(0_u64, 1 + AE_WARMUP), (4, AE_WARMUP - 3), (10, 0)] {
+            let mut rgb = rate_fill_fixture(contracts::StreamRole::Rgb, 64, 66_667);
+            rgb.next().unwrap(); // the rate fill's last frame starts the epoch
+            let baseline = rgb.sound_observations;
+            for _ in 0..drained {
+                drain_pair_frame(&mut rgb, "fixture").unwrap();
+            }
+            assert_eq!(rgb.sound_observations - baseline, drained);
+            let before = rgb.sound_observations;
+            warm_up_ae_discards(&mut rgb, AE_WARMUP, baseline, "fixture", || Ok(())).unwrap();
+            assert_eq!(
+                usize::try_from(rgb.sound_observations - before).unwrap(),
+                owed,
+                "after {drained} startup drains"
+            );
+        }
     }
 
     #[test]

@@ -7228,6 +7228,16 @@ fn authentication_error(error: irlume_common::Error, structured: bool) -> Respon
                 retryable: false,
                 cause,
             },
+            // The enrollment load outlasted the overlapped camera startup
+            // (ADR-0029 amendment 2026-12-19). A wait loop's next request
+            // would repeat the same load while holding the cameras, so this
+            // setup failure gets its own terminal code; any other one keeps
+            // `OperationFailed` below.
+            irlume_common::Error::EnrollmentWaitExhausted => Response::OperationError {
+                code: irlume_common::OperationErrorCode::EnrollmentWaitExhausted,
+                retryable: false,
+                cause,
+            },
             irlume_common::Error::NotAuthorized(_) => Response::OperationError {
                 code: irlume_common::OperationErrorCode::NotAuthorized,
                 retryable: false,
@@ -13721,6 +13731,35 @@ mod tests {
         }
         let resp = authentication_error(irlume_common::Error::DeadlineExpired, false);
         assert!(matches!(resp, Response::Error(_)));
+        // ADR-0029 amendment 2026-12-19: an enrollment load that outlasted
+        // the overlapped camera startup has its own terminal code and keeps
+        // the setup-unavailable cause; a legacy reply keeps its prose.
+        let resp = authentication_error(irlume_common::Error::EnrollmentWaitExhausted, true);
+        assert!(matches!(
+            resp,
+            Response::OperationError {
+                code: OperationErrorCode::EnrollmentWaitExhausted,
+                retryable: false,
+                cause: Some(OutcomeCause::SetupUnavailable),
+            }
+        ));
+        match authentication_error(irlume_common::Error::EnrollmentWaitExhausted, false) {
+            Response::Error(msg) => assert_eq!(
+                msg,
+                "enrollment was not ready before the camera wait ran out; use your password"
+            ),
+            other => panic!("legacy client got {other:?}"),
+        }
+        // Any other setup failure keeps the generic code.
+        let resp = authentication_error(irlume_common::Error::Enrollment("io: bad".into()), true);
+        assert!(matches!(
+            resp,
+            Response::OperationError {
+                code: OperationErrorCode::OperationFailed,
+                retryable: false,
+                cause: Some(OutcomeCause::SetupUnavailable),
+            }
+        ));
         // Every other engine failure is typed too when asked for, with its
         // cause; a pre-emption is the one worth retrying.
         let resp = authentication_error(irlume_common::Error::Io("boom".into()), true);
@@ -17211,6 +17250,30 @@ mod tests {
             filed.camera.is_some(),
             "StartupTimedOut must attribute the camera"
         );
+
+        // An exhausted enrollment wait files exactly as the setup failure it
+        // was before it had its own code.
+        let prepare = |code| {
+            make_ctx().prepare(
+                &Response::OperationError {
+                    code,
+                    retryable: false,
+                    cause: Some(OutcomeCause::SetupUnavailable),
+                },
+                diagnostics::CaptureEvidence {
+                    reached: true,
+                    capture_ms: Some(12),
+                },
+            )
+        };
+        let exhausted = prepare(OperationErrorCode::EnrollmentWaitExhausted);
+        let generic = prepare(OperationErrorCode::OperationFailed);
+        let exhausted = exhausted.filed().expect("a setup failure files an entry");
+        let generic = generic.filed().expect("a setup failure files an entry");
+        assert_eq!(exhausted.cause, Some(OutcomeCause::SetupUnavailable));
+        assert_eq!(exhausted.result, generic.result);
+        assert_eq!(exhausted.camera, generic.camera);
+        assert_eq!(exhausted.capture_ms, generic.capture_ms);
     }
 
     fn catalog_enrollment_choice() -> Box<irlume_common::live_camera::EnrollmentCameraChoice> {

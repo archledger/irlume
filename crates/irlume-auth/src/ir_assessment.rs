@@ -1872,7 +1872,9 @@ mod pipeline {
             | irlume_common::Error::IrIlluminationUnreported(_) => IrFailure::CameraHardwareFailed,
             irlume_common::Error::StartupTimedOut(_) => IrFailure::StartupTimedOut,
             irlume_common::Error::PrivacyShutter(_) => IrFailure::PrivacyShutter,
-            irlume_common::Error::Enrollment(_) => IrFailure::IncompatibleEnrollment,
+            irlume_common::Error::Enrollment(_) | irlume_common::Error::EnrollmentWaitExhausted => {
+                IrFailure::IncompatibleEnrollment
+            }
             irlume_common::Error::NotAuthorized(_) => IrFailure::CameraAuthorizationRefused,
             irlume_common::Error::Policy(_) => IrFailure::CameraPolicyRefused,
             irlume_common::Error::Protocol(_) | irlume_common::Error::Tpm(_) => {
@@ -2429,7 +2431,8 @@ impl Engine {
 
     // Spawn the background enrollment loader and return its RAII drain owner.
     // The worker measures its pure load/unseal elapsed time so overlapping
-    // camera open work does not bloat TraceStage::EnrollmentLoad.
+    // camera open and stream startup work do not bloat TraceStage::EnrollmentLoad.
+    // Publish failure before waking the receiver, including on worker unwind.
     pub(super) fn spawn_request_enrollment_load<'d>(
         &self,
         user: &str,
@@ -2440,6 +2443,10 @@ impl Engine {
     {
         self.check_authentication_completion(window)?;
         let (sender, receiver) = std::sync::mpsc::channel();
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_for_worker = std::sync::Arc::clone(&failed);
+        let stop_draining = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_done = std::sync::Arc::clone(&stop_draining);
         let store = self.enrollment_store;
         let user = user.to_string();
         #[cfg(feature = "ir-only-evaluation")]
@@ -2467,6 +2474,10 @@ impl Engine {
                     }
                 }));
                 let elapsed = started.elapsed();
+                if !matches!(loaded, Ok(Ok(Some(_)))) {
+                    failed_for_worker.store(true, std::sync::atomic::Ordering::Release);
+                }
+                worker_done.store(true, std::sync::atomic::Ordering::Release);
                 match loaded {
                     Ok(result) => {
                         let _ = sender.send((Some(result), elapsed));
@@ -2480,6 +2491,8 @@ impl Engine {
             .map_err(|_| irlume_common::Error::Io("enrollment loader unavailable".into()))?;
         Ok(PendingEnrollmentLoad {
             receiver: Some(receiver),
+            failed,
+            stop_draining,
             diagnostics,
         })
     }

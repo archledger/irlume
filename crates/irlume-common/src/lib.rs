@@ -1745,6 +1745,16 @@ pub enum OperationErrorCode {
     /// `DeadlineExpired` (overall auth budget): an immediate retry inside a
     /// wait loop will not recover a silent stream.
     StartupTimedOut,
+    /// The enrollment load and its authorization did not finish within the
+    /// bounded frame discard of an overlapped camera startup, so the attempt
+    /// ended before any frame was admitted (ADR-0029 amendment 2026-12-19).
+    /// Neither a camera fault nor the authentication budget. Sent with the
+    /// `SetupUnavailable` cause. Terminal for a PAM verification wait loop:
+    /// another request would repeat the same slow load while it holds the
+    /// cameras. The machine API publishes it as `operation-failed`. A client
+    /// that requests structured errors but predates this code decodes it as
+    /// `Unknown`.
+    EnrollmentWaitExhausted,
     /// A code this build does not know. Present so a client compiled against an
     /// older contract can still decode a response from a newer daemon rather
     /// than failing the whole message.
@@ -3186,6 +3196,13 @@ pub enum Error {
     /// error's own text so the prose reply is unchanged.
     #[error("{0}")]
     Enrollment(String),
+    /// The enrollment load or its authorization outlasted the bounded frame
+    /// discard after an overlapped camera startup (ADR-0029 amendment
+    /// 2026-12-19): no frame was admitted and no biometric comparison
+    /// happened. A setup failure like `Enrollment`, typed apart so the daemon
+    /// can send its own terminal code.
+    #[error("enrollment was not ready before the camera wait ran out; use your password")]
+    EnrollmentWaitExhausted,
 }
 
 impl Error {
@@ -3201,7 +3218,7 @@ impl Error {
             Error::CameraUnavailable(_)
             | Error::DeliveredRate(_)
             | Error::IrIlluminationUnreported(_) => OutcomeCause::CameraUnavailable,
-            Error::Enrollment(_) => OutcomeCause::SetupUnavailable,
+            Error::Enrollment(_) | Error::EnrollmentWaitExhausted => OutcomeCause::SetupUnavailable,
             Error::Preempted(_) => OutcomeCause::Cancelled,
             Error::DeadlineExpired => OutcomeCause::TimedOut,
             Error::Policy(_) | Error::NotAuthorized(_) => OutcomeCause::Policy,
@@ -3524,6 +3541,51 @@ mod tests {
         let future: super::OperationErrorCode =
             serde_json::from_str("\"some-future-code\"").unwrap();
         assert_eq!(future, super::OperationErrorCode::Unknown);
+    }
+
+    /// ADR-0029 amendment 2026-12-19: an exhausted enrollment wait has its
+    /// own code and keeps the setup-unavailable cause; a legacy reader gets
+    /// the prose. A client whose code enum predates it decodes the code as
+    /// `Unknown` through the arm it already has.
+    #[test]
+    fn enrollment_wait_exhaustion_is_typed_and_unknown_to_released_clients() {
+        use super::{Error, OperationErrorCode, OutcomeCause, Response};
+        assert_eq!(
+            Error::EnrollmentWaitExhausted.cause(),
+            OutcomeCause::SetupUnavailable
+        );
+        assert_eq!(
+            Error::EnrollmentWaitExhausted.to_string(),
+            "enrollment was not ready before the camera wait ran out; use your password"
+        );
+        let wire = serde_json::to_value(Response::OperationError {
+            code: OperationErrorCode::EnrollmentWaitExhausted,
+            retryable: false,
+            cause: Some(OutcomeCause::SetupUnavailable),
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"OperationError": {
+                "code": "enrollment-wait-exhausted",
+                "retryable": false,
+                "cause": "setup-unavailable"
+            }})
+        );
+        // The code set every release from v0.16.0 to v0.18.0 decodes.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum ReleasedCode {
+            NotAuthorized,
+            OperationFailed,
+            CameraBusy,
+            DeadlineExpired,
+            #[serde(other)]
+            Unknown,
+        }
+        let released: ReleasedCode =
+            serde_json::from_value(wire["OperationError"]["code"].clone()).unwrap();
+        assert_eq!(released, ReleasedCode::Unknown);
     }
 
     #[test]
@@ -5200,6 +5262,7 @@ mod tests {
             OperationErrorCode::CameraBusy,
             OperationErrorCode::DeadlineExpired,
             OperationErrorCode::StartupTimedOut,
+            OperationErrorCode::EnrollmentWaitExhausted,
         ] {
             let wire = serde_json::to_string(&Response::OperationError {
                 code,
@@ -5235,6 +5298,8 @@ mod tests {
         assert_eq!(json, r#""deadline-expired""#);
         let json = serde_json::to_string(&OperationErrorCode::StartupTimedOut).unwrap();
         assert_eq!(json, r#""startup-timed-out""#);
+        let json = serde_json::to_string(&OperationErrorCode::EnrollmentWaitExhausted).unwrap();
+        assert_eq!(json, r#""enrollment-wait-exhausted""#);
     }
     use super::*;
 

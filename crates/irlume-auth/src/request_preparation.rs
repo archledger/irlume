@@ -15,6 +15,23 @@ enum PreparedPair {
     Split(Box<PreparedSplit>),
 }
 
+/// Saved engine and prepared-selection camera state restored on drop unless
+/// post-join authorization commits a speculatively bound single ordinary
+/// candidate pair (ADR-0029 amendment 2026-12-19).
+struct SpeculativeCameraState {
+    engine_rgb: String,
+    engine_ir: String,
+    engine_ir_available: bool,
+    engine_primary_attempt: Option<crate::ir_assessment::IrOnlyScope>,
+    engine_secondary_attempt: Option<irlume_core::multi_camera::coordinator::SecondaryAuthContext>,
+    selection_rgb: String,
+    selection_ir: String,
+    selection_ir_available: bool,
+    selection_pair: Option<PreparedPair>,
+    selection_retain_standing: bool,
+    selection_active_entry: Option<SplitTrustEntry>,
+}
+
 /// Whether a privileged request may route a split that collects one grouped
 /// batch (ADR-0032, amendment 2026-10-13, section 8): split Authentication is
 /// admitted and the authorization store holds a record. Metadata only: no
@@ -128,6 +145,9 @@ pub(crate) struct PreparedSelection {
     /// authentication call's preparation retains one; that call alone
     /// declares the Authentication entry over it, for its own duration.
     pin: Option<irlume_common::split_key::SplitPairKey>,
+    /// Prior camera state saved during single-candidate speculative binding
+    /// until post-join authorization either commits it or drops the guard.
+    speculative_revert: Option<SpeculativeCameraState>,
 }
 
 impl PreparedSelection {
@@ -158,6 +178,21 @@ impl PreparedSelection {
     pub(super) fn has_account_candidates(&self) -> bool {
         self.view.ordinary.state == irlume_common::live_camera::CameraInventoryState::Current
             && (!self.view.ordinary.pairs.is_empty() || !self.view.split_pairs.is_empty())
+    }
+    /// Sole Current ordinary candidate pair eligible for bounded speculative
+    /// TPM-unseal overlap under ADR-0029 amendment 2026-12-19: automatic
+    /// selection, no retained/pending split, Current inventory, exactly 1
+    /// ordinary candidate pair, and 0 split candidates.
+    pub(super) fn single_ordinary_candidate(&self) -> Option<irlume_camera::ConnectedPair> {
+        if !self.automatic
+            || self.retains_split()
+            || self.view.ordinary.state != irlume_common::live_camera::CameraInventoryState::Current
+            || self.view.ordinary.pairs.len() != 1
+            || !self.view.split_pairs.is_empty()
+        {
+            return None;
+        }
+        self.view.ordinary.pairs.first().cloned()
     }
     pub(super) fn view(&self) -> &irlume_camera::ResolvedConnectedPairs {
         &self.view
@@ -666,6 +701,7 @@ impl PreparedSelection {
             // declares its entry, for its own scope.
             active_entry: None,
             pin,
+            speculative_revert: None,
         })
     }
 }
@@ -922,6 +958,33 @@ impl Drop for CameraRequestScope<'_> {
     }
 }
 
+/// Restores engine and prepared-selection camera state after speculative
+/// single-candidate ordinary binding unless post-join authorization commits
+/// the pair via [`Engine::commit_speculative_ordinary_candidate`] (ADR-0029
+/// amendment 2026-12-19).
+pub(super) struct SpeculativeCandidateGuard<'a> {
+    engine: &'a mut Engine,
+}
+
+impl Deref for SpeculativeCandidateGuard<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        self.engine
+    }
+}
+
+impl DerefMut for SpeculativeCandidateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.engine
+    }
+}
+
+impl Drop for SpeculativeCandidateGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.revert_speculative_ordinary_candidate();
+    }
+}
+
 impl Engine {
     /// Prepare a whole operation-scoped split choice without enabling capture.
     ///
@@ -978,6 +1041,7 @@ impl Engine {
             enrollment_choice: true,
             active_entry: None,
             pin: None,
+            speculative_revert: None,
         };
         // Canonical resolution repeats under CURRENT inventory, then config.
         // It admits passive preparation only, never a trust-operation lease.
@@ -1357,6 +1421,120 @@ impl Engine {
             .ok_or_else(|| Error::Policy("account selection has no request scope".into()))?
             .select_ordinary(pair, available);
         self.validate_camera_request()
+    }
+
+    /// Speculatively bind the sole Current ordinary candidate pair onto `self`
+    /// before `admission` (ADR-0029 amendment 2026-12-19), saving prior engine
+    /// and selection state in an RAII guard that reverts on any error, refusal,
+    /// or panic unwind unless [`Self::commit_speculative_ordinary_candidate`]
+    /// commits it after post-join account authorization.
+    pub(super) fn bind_speculative_ordinary_candidate(
+        &mut self,
+        pair: irlume_camera::ConnectedPair,
+    ) -> irlume_common::Result<SpeculativeCandidateGuard<'_>> {
+        if self
+            .camera_selection
+            .as_ref()
+            .is_some_and(PreparedSelection::retains_split)
+        {
+            return Err(split_activation_refusal());
+        }
+        let available = !irlume_camera::ir_forced_off();
+        let saved_engine_rgb = self.rgb_dev.clone();
+        let saved_engine_ir = self.ir_dev.clone();
+        let saved_engine_ir_available = self.ir_available;
+        let saved_engine_primary_attempt = self.primary_attempt.take();
+        let saved_engine_secondary_attempt = self.secondary_attempt.take();
+        {
+            let selection = match self.camera_selection.as_mut() {
+                Some(selection) => selection,
+                None => {
+                    self.primary_attempt = saved_engine_primary_attempt;
+                    self.secondary_attempt = saved_engine_secondary_attempt;
+                    return Err(Error::Policy(
+                        "account selection has no request scope".into(),
+                    ));
+                }
+            };
+            let saved = SpeculativeCameraState {
+                engine_rgb: saved_engine_rgb,
+                engine_ir: saved_engine_ir,
+                engine_ir_available: saved_engine_ir_available,
+                engine_primary_attempt: saved_engine_primary_attempt,
+                engine_secondary_attempt: saved_engine_secondary_attempt,
+                selection_rgb: selection.rgb.clone(),
+                selection_ir: selection.ir.clone(),
+                selection_ir_available: selection.ir_available,
+                selection_pair: selection.pair.take(),
+                selection_retain_standing: selection.retain_standing,
+                selection_active_entry: selection.active_entry.take(),
+            };
+            selection.speculative_revert = Some(saved);
+            selection.rgb = pair.rgb.clone();
+            selection.ir = pair.ir.clone();
+            selection.ir_available = available;
+            selection.pair = Some(PreparedPair::Ordinary(pair.clone()));
+            selection.retain_standing = false;
+            selection.active_entry = None;
+        }
+        self.rgb_dev = pair.rgb;
+        self.ir_dev = pair.ir;
+        self.ir_available = available;
+        let guard = SpeculativeCandidateGuard { engine: self };
+        guard.validate_camera_request()?;
+        Ok(guard)
+    }
+
+    /// Commit a speculatively bound single ordinary candidate pair once
+    /// post-join account selection authorizes that exact pair, retaining it as
+    /// the standing ordinary choice when the request scope exits.
+    pub(super) fn commit_speculative_ordinary_candidate(&mut self) -> irlume_common::Result<()> {
+        self.validate_camera_request()?;
+        let selection = self
+            .camera_selection
+            .as_mut()
+            .ok_or_else(|| Error::Policy("account selection has no request scope".into()))?;
+        selection.retain_standing = true;
+        selection.speculative_revert = None;
+        Ok(())
+    }
+
+    /// Prior standing camera state saved before speculative single-candidate
+    /// binding, if a speculative bind is currently uncommitted.
+    pub(super) fn speculative_standing_camera(&self) -> Option<(String, String, bool)> {
+        self.camera_selection
+            .as_ref()
+            .and_then(|selection| selection.speculative_revert.as_ref())
+            .map(|saved| {
+                (
+                    saved.engine_rgb.clone(),
+                    saved.engine_ir.clone(),
+                    saved.engine_ir_available,
+                )
+            })
+    }
+
+    fn revert_speculative_ordinary_candidate(&mut self) {
+        let Some(saved) = self
+            .camera_selection
+            .as_mut()
+            .and_then(|selection| selection.speculative_revert.take())
+        else {
+            return;
+        };
+        self.rgb_dev = saved.engine_rgb;
+        self.ir_dev = saved.engine_ir;
+        self.ir_available = saved.engine_ir_available;
+        self.primary_attempt = saved.engine_primary_attempt;
+        self.secondary_attempt = saved.engine_secondary_attempt;
+        if let Some(selection) = self.camera_selection.as_mut() {
+            selection.rgb = saved.selection_rgb;
+            selection.ir = saved.selection_ir;
+            selection.ir_available = saved.selection_ir_available;
+            selection.pair = saved.selection_pair;
+            selection.retain_standing = saved.selection_retain_standing;
+            selection.active_entry = saved.selection_active_entry;
+        }
     }
 
     /// Install a class-aware split account choice for the Authentication

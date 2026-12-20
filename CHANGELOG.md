@@ -93,6 +93,24 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Extend overlapped background TPM 2.0 template-key unseal across first-attempt
+  managed concurrent `arm_pair_transactionally` and `establish_pair_rate` on
+  pinned, environment-overridden, and single-candidate automatic ordinary
+  camera paths (keeping multi-camera automatic routing and all split routes
+  strictly serial), binding a sole automatic candidate under an RAII revert
+  guard before `admission`, wiring a `loader_failed` abort `CaptureControl`
+  that cancels startup early without emitting `PairArmFailure` or
+  `PairRateEstablishmentFailure` degradation or triggering spurious sequential
+  fallback, ending the attempt with a typed `enrollment-wait-exhausted`
+  setup error that stops a PAM verification `wait` loop (not `wait unseal`),
+  instead of a degradation, when the load or its authorization outlasts the
+  bounded startup frame discard, keeping both queues serviced with validated
+  discards during the post-load join and authorization, and joining strictly
+  before
+  `calibrated_registration_for_live_pair`, frame admission, detection, PAD, or
+  matching (`IRLUME_OVERLAP_TPM_UNSEAL=0` rollback; ADR-0025, ADR-0029
+  amendment 2026-12-19).
+
 - Overlap background TPM 2.0 template-key unseal (`PendingEnrollmentLoad`) with
   camera lease acquisition and device open on pinned or environment-overridden
   ordinary authentication paths when the primary enrollment is encrypted and
@@ -203,6 +221,21 @@ All notable changes to irlume are documented here. This project adheres to
   (ADR-0020 amendment 2026-12-18, #1399).
 
 ### Added
+
+- Add an authentication-scoped first-frame startup watchdog. While an
+  authentication window is active, a stream that delivers no sound frame
+  within `IRLUME_FIRST_FRAME_TIMEOUT_MS` (default `5000`, clipped by the
+  window) fails with `StartupTimedOut` instead of spending the full
+  multi-window warm-up budget; deadline expiry, cancellation and shutdown
+  faults keep precedence. Enrollment and camera diagnostics never arm it; a
+  warm-up that times out without any frame there also reports
+  `StartupTimedOut` with the same `hardware:` text, and camera diagnostics
+  show that role as `unknown`. A watchdog expiry during parallel stream
+  startup does not fall back to RGB-first startup or blocklist the pair, so a
+  pair that stays silent only when both streams start together can time out
+  again on later requests: set `IRLUME_PARALLEL_STREAM_START=0` to start RGB
+  first and keep the watchdog, or `IRLUME_FIRST_FRAME_TIMEOUT_MS=0` to
+  disable it (ADR-0021 amendment 2026-12-20).
 
 - Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
   `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,

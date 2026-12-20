@@ -2206,6 +2206,39 @@ fn grace_window_override_ms() -> Option<u64> {
         .filter(|v| *v <= MAX_GRACE_OVERRIDE_MS)
 }
 
+/// Upper bound on `IRLUME_FIRST_FRAME_TIMEOUT_MS` (60 seconds), matching
+/// `MAX_GRACE_OVERRIDE_MS` so `Instant::checked_add` never overflows.
+const MAX_FIRST_FRAME_TIMEOUT_MS: u64 = MAX_GRACE_OVERRIDE_MS;
+
+/// Parse `IRLUME_FIRST_FRAME_TIMEOUT_MS` for authentication captures.
+///
+/// Unset or unparseable values (including empty or negative strings) fall back
+/// to [`irlume_camera::FIRST_FRAME_TIMEOUT`] (5000 ms). `"0"` disables the
+/// first-frame watchdog (`None`). Positive values clamp to
+/// [`MAX_FIRST_FRAME_TIMEOUT_MS`].
+fn parse_first_frame_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    let Some(raw) = raw else {
+        return Some(irlume_camera::FIRST_FRAME_TIMEOUT);
+    };
+    let Ok(ms) = raw.trim().parse::<u64>() else {
+        return Some(irlume_camera::FIRST_FRAME_TIMEOUT);
+    };
+    if ms == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_millis(
+        ms.min(MAX_FIRST_FRAME_TIMEOUT_MS),
+    ))
+}
+
+fn auth_first_frame_timeout() -> Option<std::time::Duration> {
+    parse_first_frame_timeout(
+        std::env::var("IRLUME_FIRST_FRAME_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// What this authentication is FOR, which decides what has to happen on top of
 /// the face match before the outcome is granted.
 ///
@@ -2270,10 +2303,27 @@ struct PendingEnrollmentLoad<
     ),
 > {
     receiver: Option<std::sync::mpsc::Receiver<TimedEnrollmentLoad<T>>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     diagnostics: Option<&'d dyn irlume_common::diagnostics::DiagnosticSink>,
 }
 
 impl<T> PendingEnrollmentLoad<'_, T> {
+    /// Shared flag set with `Ordering::Release` by the loader worker whenever
+    /// loading ends in anything other than `Ok(Some(_))` (`Ok(None)`,
+    /// `Err(_)`, or thread panic).
+    fn failed_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.failed)
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_pending(&self) -> bool {
+        self.receiver.is_some()
+    }
+
     /// Emit `TraceStage::EnrollmentLoad` at most once, consuming the sink so
     /// neither subsequent join steps nor `Drop` can emit a duplicate record.
     /// `elapsed` is the worker's own duration, but the record is stamped at
@@ -2336,7 +2386,8 @@ fn enrollment_unreadable(error: irlume_common::Error) -> irlume_common::Error {
         | irlume_common::Error::StartupTimedOut(_)
         | irlume_common::Error::IrIlluminationUnreported(_)
         | irlume_common::Error::PrivacyShutter(_)
-        | irlume_common::Error::Enrollment(_) => error,
+        | irlume_common::Error::Enrollment(_)
+        | irlume_common::Error::EnrollmentWaitExhausted => error,
         other => irlume_common::Error::Enrollment(other.to_string()),
     }
 }
@@ -3143,11 +3194,13 @@ fn concurrent_setup_error(
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     reason: RuntimeDegradation,
     error: irlume_common::Error,
+    watchdog_armed: bool,
 ) -> CapturePathError {
     if matches!(
         error,
         irlume_common::Error::Preempted(_) | irlume_common::Error::DeadlineExpired
-    ) {
+    ) || (watchdog_armed && matches!(error, irlume_common::Error::StartupTimedOut(_)))
+    {
         return CapturePathError::Other(error);
     }
     irlume_common::dlog!("concurrent assessment setup failed ({reason:?}): {error}");
@@ -4567,6 +4620,7 @@ mod capture_mode_switch_tests {
                 &sink,
                 reason,
                 irlume_common::Error::Preempted("cancelled".into()),
+                true,
             );
             assert!(matches!(
                 error,
@@ -4584,6 +4638,7 @@ mod capture_mode_switch_tests {
             &sink,
             RuntimeDegradation::PairArmFailure,
             irlume_common::Error::Hardware("genuine camera failure".into()),
+            true,
         );
         assert!(matches!(error, CapturePathError::ConcurrentPair(_)));
         assert!(
@@ -4595,6 +4650,62 @@ mod capture_mode_switch_tests {
         )
         .is_some());
         reset_runtime_capture_health("cancelled-setup-regression");
+    }
+
+    #[test]
+    fn unarmed_startup_timeout_preserves_enrollment_fallback() {
+        let sink = RecordingSink::default();
+        let error = concurrent_setup_error(
+            None,
+            &sink,
+            RuntimeDegradation::PairArmFailure,
+            irlume_common::Error::StartupTimedOut("warmup exhausted".into()),
+            false,
+        );
+        assert!(matches!(error, CapturePathError::ConcurrentPair(_)));
+        assert!(!sink.events().is_empty());
+    }
+
+    #[test]
+    fn startup_timeout_does_not_emit_or_record_camera_degradation() {
+        let _health_lock = runtime_capture_health_test_lock();
+        let sink = RecordingSink::default();
+        let mut mode = unavailable_capture_mode_selection();
+        mode.sequential = false;
+        mode.source = STORED_CAPTURE_MODE_SOURCE;
+        mode.runtime_key = Some("startup-timeout-setup-regression".into());
+        reset_runtime_capture_health("startup-timeout-setup-regression");
+        for reason in [
+            RuntimeDegradation::PairArmFailure,
+            RuntimeDegradation::PairRateEstablishmentFailure,
+        ] {
+            let error = concurrent_setup_error(
+                Some(&mode),
+                &sink,
+                reason,
+                irlume_common::Error::StartupTimedOut(
+                    "/dev/video0: no frame arrived before first-frame startup timeout".into(),
+                ),
+                true,
+            );
+            assert!(matches!(
+                error,
+                CapturePathError::Other(irlume_common::Error::StartupTimedOut(_))
+            ));
+            assert!(
+                sink.events().is_empty(),
+                "StartupTimedOut must fail fast without emitting fallback degradation"
+            );
+            assert!(
+                with_runtime_capture_health(|health| {
+                    health.degradation("startup-timeout-setup-regression")
+                })
+                .is_none(),
+                "StartupTimedOut must not trip process-local runtime capture health"
+            );
+            assert!(!mode.is_sequential());
+        }
+        reset_runtime_capture_health("startup-timeout-setup-regression");
     }
 
     /// A first trip for a context, and a reset that clears it, change
@@ -5882,7 +5993,37 @@ impl Engine {
             Some(cancelled) => irlume_camera::CaptureControl::new(progress, cancelled.clone()),
             None => irlume_camera::CaptureControl::with_progress(progress),
         };
-        control.with_deadline(self.authentication_deadline)
+        self.with_capture_deadlines(control)
+    }
+
+    fn with_capture_deadlines(
+        &self,
+        control: irlume_camera::CaptureControl,
+    ) -> irlume_camera::CaptureControl {
+        let control = control.with_deadline(self.authentication_deadline);
+        if self.authentication_deadline.is_some() {
+            control.with_first_frame_timeout(auth_first_frame_timeout())
+        } else {
+            control
+        }
+    }
+
+    /// Build a request-scoped [`irlume_camera::CaptureControl`] that also
+    /// cancels cooperatively when `abort` flips to `true` (used to cut short
+    /// overlapped `arm_pair_transactionally` and `establish_pair_rate` as soon
+    /// as the background enrollment loader fails).
+    pub(crate) fn capture_control_with_abort(
+        &self,
+        abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> irlume_camera::CaptureControl {
+        let progress = self.capture_progress();
+        let request_cancelled = self.request_cancelled.clone();
+        let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || {
+                abort.load(std::sync::atomic::Ordering::Acquire)
+                    || request_cancelled.as_ref().is_some_and(|signal| signal())
+            });
+        self.with_capture_deadlines(irlume_camera::CaptureControl::new(progress, cancelled))
     }
 
     /// Prepare a one-shot IR check that can yield to authentication at driver boundaries.
@@ -7136,8 +7277,16 @@ impl Engine {
         roi_retry: Option<ir_washout_roi::FreshPairRoiBudget<'_>>,
         finish: impl FnOnce(&mut Self, DeferredAssessment<PairIdentity>) -> Result<T, CapturePathError>,
     ) -> Result<T, CapturePathError> {
-        let setup_error = |reason, error| concurrent_setup_error(mode, diagnostics, reason, error);
         let control = self.capture_control();
+        let setup_error = |reason, error| {
+            concurrent_setup_error(
+                mode,
+                diagnostics,
+                reason,
+                error,
+                control.first_frame_timeout().is_some(),
+            )
+        };
         let started = std::time::Instant::now();
         let pair = arm_pair_transactionally(
             || rgb.session_with_control(&control),
@@ -9286,34 +9435,328 @@ impl Engine {
             .camera_selection
             .as_ref()
             .is_some_and(|selection| selection.routes_accounts());
-        // Overlapped TPM unseal for fixed/pinned non-routed ordinary paths:
-        // when the primary store is encrypted and its sealed key is readable,
-        // overlap the background TPM unseal (single unseal, ADR-0025) with
-        // camera lease acquisition and device open, then join strictly before
-        // capture schedule selection, STREAMON, IR emitter activation, or any
-        // frame capture (preserving ADR-0029's serial automatic selection).
-        let overlap_tpm_unseal = !routes_accounts
-            && primary_precheck == irlume_core::storage::PrimaryPrecheck::Encrypted
+        // Overlapped TPM unseal (ADR-0029 amendment 2026-12-19): permitted
+        // only when IRLUME_OVERLAP_TPM_UNSEAL != "0", PrimaryPrecheck::Encrypted,
+        // LidState != Closed for built-in cameras, no pending pin or installed
+        // split key, and either `!routes_accounts` or `routes_accounts` with
+        // exactly 1 Current ordinary candidate pair and 0 split candidates
+        // (>= 2 ordinary pairs and all split routes stay strictly serial).
+        let overlap_base = primary_precheck == irlume_core::storage::PrimaryPrecheck::Encrypted
             && self
                 .camera_selection
                 .as_ref()
                 .is_none_or(|selection| selection.pending_pin().is_none())
             && self.installed_split_key().is_none()
             && overlap_tpm_unseal_enabled();
+        let speculative_candidate = if overlap_base && routes_accounts {
+            let forbid_external = irlume_common::PreferencesState::observe()
+                .forbid_external_cameras
+                .unwrap_or(true)
+                || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|value| value == "1");
+            self.camera_selection
+                .as_ref()
+                .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+                .filter(|pair| {
+                    !(self.lid_state == LidState::Closed && pair.fixed)
+                        && (pair.fixed || !forbid_external)
+                })
+        } else {
+            None
+        };
+        let overlap_tpm_unseal =
+            overlap_base && (!routes_accounts || speculative_candidate.is_some());
+        if let Some(candidate) = speculative_candidate {
+            // Bind the sole candidate pair's tier and devices under an RAII
+            // revert guard BEFORE `admission(self, request_window)?` so
+            // admission evaluates the candidate's real tier, `rgb_device()`,
+            // and `authentication_deadline`, reverting on any refusal, error,
+            // or unwind unless post-join authorization commits the pair.
+            let mut guarded = self.bind_speculative_ordinary_candidate(candidate.clone())?;
+            return guarded.authenticate_prepared_body(
+                user,
+                service,
+                purpose,
+                request_window,
+                policy,
+                diagnostics,
+                admission,
+                deliver,
+                renewal,
+                routes_accounts,
+                overlap_tpm_unseal,
+                Some(candidate),
+            );
+        }
+        self.authenticate_prepared_body(
+            user,
+            service,
+            purpose,
+            request_window,
+            policy,
+            diagnostics,
+            admission,
+            deliver,
+            renewal,
+            routes_accounts,
+            overlap_tpm_unseal,
+            None,
+        )
+    }
+
+    /// Join an in-flight overlapped `PendingEnrollmentLoad` and enforce all
+    /// mandatory authorization, binding, and policy gates strictly before
+    /// `calibrated_registration_for_live_pair`, frame admission, detection,
+    /// PAD, or matching (ADR-0025 single unseal, ADR-0029 amendment 2026-12-19).
+    ///
+    /// Returns `Ok(enrollment)` when authorized to proceed, or `Err(stop)`
+    /// carrying the exact request-ending refusal `Ok(Outcome)` or `Err(Error)`.
+    fn finish_overlapped_enrollment_load(
+        &mut self,
+        user: &str,
+        loader: &mut PendingEnrollmentLoad<'_, irlume_core::storage::PrimarySnapshot>,
+        request_window: AuthenticationWindow,
+        speculative_candidate: Option<&irlume_camera::ConnectedPair>,
+    ) -> Result<irlume_core::storage::Enrollment, irlume_common::Result<Outcome>> {
+        let mut snapshot = match self.join_request_enrollment_load(loader, request_window) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                return Err(Ok(Outcome::deny(
+                    OutcomeKind::SetupUnavailable,
+                    format!("'{user}' is not enrolled"),
+                )));
+            }
+            Err(error) => return Err(Err(error)),
+        };
+        // Re-check passive pairing authority after the overlapped load/startup
+        // so inventory drift refuses before frame admission or matching.
+        if let Err(error) = self.validate_camera_request() {
+            return Err(Err(error));
+        }
+        // Single unseal (ADR-0025): adopt the unsealed key once for this request.
+        self.request_key().adopt(user, snapshot.key.take());
+        let mut commit_speculative = false;
+        let enrollment = if let Some(candidate) = speculative_candidate {
+            let selected = {
+                let mut keys = self.request_key();
+                account_selection::select_account_classified_with_lid(
+                    self.enrollment_store,
+                    user,
+                    snapshot,
+                    self.camera_selection.as_ref().expect("prepared selection"),
+                    |enrollment| {
+                        enrollment
+                            .profiles
+                            .iter()
+                            .any(|profile| profile.scans_in(&self.embed_space) != 0)
+                    },
+                    &mut *keys,
+                    false,
+                    self.lid_state,
+                )
+            };
+            match selected {
+                Err(outcome) => return Err(Ok(outcome)),
+                Ok(account_selection::ClassifiedChoice::Ordinary {
+                    enrollment,
+                    pair,
+                    scope,
+                }) => {
+                    if pair != *candidate {
+                        return Err(Ok(Outcome::deny_because(
+                            OutcomeKind::SetupUnavailable,
+                            OutcomeCause::NotEnrolledOnThisCamera,
+                            "selected camera changed during enrollment load; use your password",
+                        )));
+                    }
+                    match scope {
+                        scope @ ir_assessment::IrOnlyScope::Primary { .. } => {
+                            self.primary_attempt = Some(scope);
+                        }
+                        ir_assessment::IrOnlyScope::Secondary(context) => {
+                            self.secondary_attempt = Some(*context);
+                        }
+                    }
+                    commit_speculative = true;
+                    enrollment
+                }
+                Ok(account_selection::ClassifiedChoice::Legacy(snapshot)) => {
+                    let standing = self.speculative_standing_camera();
+                    let matches_standing =
+                        standing
+                            .as_ref()
+                            .is_some_and(|(prev_rgb, prev_ir, prev_ir_available)| {
+                                *prev_rgb == self.rgb_dev
+                                    && *prev_ir == self.ir_dev
+                                    && *prev_ir_available == self.ir_available
+                            });
+                    if !matches_standing {
+                        // Incomplete legacy binding retains the prior standing
+                        // pair, never a different speculatively opened camera.
+                        if let Some((prev_rgb, prev_ir, prev_ir_available)) = standing.as_ref() {
+                            if self.lid_state == LidState::Closed
+                                && self.pair_nodes_are_built_in(
+                                    prev_rgb,
+                                    (*prev_ir_available).then_some(prev_ir.as_str()),
+                                )
+                            {
+                                return Err(Ok(account_selection::closed_lid_refusal()));
+                            }
+                            let standing_live_pair = (
+                                irlume_camera::device_identity(prev_rgb),
+                                irlume_camera::device_identity(prev_ir),
+                            );
+                            if let Some(refusal) = self.enrollment_policy_refusal_for(
+                                user,
+                                &snapshot.enrollment,
+                                &standing_live_pair,
+                            ) {
+                                return Err(Ok(refusal));
+                            }
+                        }
+                        return Err(Ok(Outcome::deny_because(
+                            OutcomeKind::SetupUnavailable,
+                            OutcomeCause::NotEnrolledOnThisCamera,
+                            "legacy unbound enrollment does not match the speculatively opened camera; use your password",
+                        )));
+                    }
+                    if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+                        return Err(Ok(account_selection::closed_lid_refusal()));
+                    }
+                    let live_pair = (
+                        irlume_camera::device_identity(&self.rgb_dev),
+                        irlume_camera::device_identity(&self.ir_dev),
+                    );
+                    if let Some(refusal) =
+                        self.enrollment_policy_refusal_for(user, &snapshot.enrollment, &live_pair)
+                    {
+                        return Err(Ok(refusal));
+                    }
+                    snapshot.enrollment
+                }
+                Ok(account_selection::ClassifiedChoice::Split { .. }) => {
+                    return Err(Ok(Outcome::deny_because(
+                        OutcomeKind::OtherDeny,
+                        OutcomeCause::NotEnrolledOnThisCamera,
+                        request_preparation::ORDINARY_PATH_SPLIT_REFUSAL,
+                    )));
+                }
+            }
+        } else {
+            if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
+                return Err(Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason)));
+            }
+            let live_pair = (
+                irlume_camera::device_identity(&self.rgb_dev),
+                irlume_camera::device_identity(&self.ir_dev),
+            );
+            match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
+                Ok(enrollment) => enrollment,
+                Err(outcome) => return Err(Ok(outcome)),
+            }
+        };
+        if let Some(refusal) = self.pre_open_account_refusal() {
+            return Err(Ok(refusal));
+        }
+        if let Err(error) = self.check_request_active() {
+            return Err(Err(error));
+        }
+        if commit_speculative {
+            if let Err(error) = self.commit_speculative_ordinary_candidate() {
+                return Err(Err(error));
+            }
+        }
+        Ok(enrollment)
+    }
+
+    /// Resolve a still-pending overlapped enrollment loader after attempt 1
+    /// hit a real camera fault (`held_pair_failed == true`, `loader_failed == false`)
+    /// during `arm`/`establish` before `collect` joined the loader.
+    ///
+    /// Returns `Ok(true)` with `resolved_enr` populated (and deferred
+    /// `emit_capture_context` emitted once) when authorized to evaluate
+    /// sequential fallback, `Ok(false)` when no pending loader existed, or
+    /// `Err(stop)` when loader failure, policy refusal, cancellation, or expiry
+    /// must block sequential fallback completely.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares post-arm/establish fallback join across authenticate_prepared_body and unit tests"
+    )]
+    fn resolve_held_pair_fallback_enrollment(
+        &mut self,
+        user: &str,
+        resolved_enr: &mut Option<irlume_core::storage::Enrollment>,
+        pending_loader: &mut Option<
+            PendingEnrollmentLoad<'_, irlume_core::storage::PrimarySnapshot>,
+        >,
+        request_window: AuthenticationWindow,
+        speculative_candidate: Option<&irlume_camera::ConnectedPair>,
+        capture_mode: &CaptureModeSelection,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> Result<bool, irlume_common::Result<Outcome>> {
+        if resolved_enr.is_some() {
+            return Ok(true);
+        }
+        let Some(loader) = pending_loader.as_mut().filter(|loader| loader.is_pending()) else {
+            return Ok(false);
+        };
+        match self.finish_overlapped_enrollment_load(
+            user,
+            loader,
+            request_window,
+            speculative_candidate,
+        ) {
+            Ok(enrollment) => {
+                *resolved_enr = Some(enrollment);
+                emit_capture_context(capture_mode, self.ir_available, diagnostics);
+                Ok(true)
+            }
+            Err(stop) => {
+                if matches!(stop, Err(irlume_common::Error::DeadlineExpired)) {
+                    self.last_attempt_situation = Some(AttemptSituation::TimedOut);
+                }
+                Err(stop)
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards prepared authentication request context after speculative single-candidate guard setup"
+    )]
+    fn authenticate_prepared_body(
+        &mut self,
+        user: &str,
+        service: Option<&str>,
+        purpose: AuthenticationPurpose,
+        request_window: AuthenticationWindow,
+        policy: irlume_common::config::FaceSensorPolicy,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        admission: PreparationAdmission<'_>,
+        deliver: DecisionDelivery<'_>,
+        renewal: &mut Option<IrRateRenewal>,
+        routes_accounts: bool,
+        overlap_tpm_unseal: bool,
+        speculative_candidate: Option<irlume_camera::ConnectedPair>,
+    ) -> irlume_common::Result<Outcome> {
         // CRITICAL REVERSE DROP ORDER: declare `pending_loader` BEFORE
         // `camera_operation` and `(resolved_cams, rgb_only_cam)` so any early
-        // return, cancellation, or unwind releases camera handles and the
-        // camera lease BEFORE `PendingEnrollmentLoad::drop` drains the loader.
+        // return, cancellation, or unwind releases streaming sessions, camera
+        // handles, and the camera lease BEFORE `PendingEnrollmentLoad::drop`
+        // drains the background loader thread.
         let mut pending_loader: Option<
             PendingEnrollmentLoad<'_, irlume_core::storage::PrimarySnapshot>,
         > = None;
         let mut resolved_enr: Option<irlume_core::storage::Enrollment> = None;
 
         let request_window = if overlap_tpm_unseal {
-            if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
-                return Ok(account_selection::closed_lid_refusal());
+            if speculative_candidate.is_none() {
+                if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
+                    return Ok(account_selection::closed_lid_refusal());
+                }
+                // Single-candidate speculative binds already validated camera
+                // continuity inside `bind_speculative_ordinary_candidate`.
+                self.validate_camera_request()?;
             }
-            self.validate_camera_request()?;
             let request_window = request_window.clipped_to(self.authentication_window_from(
                 request_window.origin(),
                 service,
@@ -9519,24 +9962,64 @@ impl Engine {
         let sleep_cap =
             resolve_resume_backoff_sleep_cap(camera_open_started, resume_deadline, auth_deadline);
         let request_cancelled = self.request_cancelled.clone();
+        let open_loader_failed = pending_loader
+            .as_ref()
+            .map(PendingEnrollmentLoad::failed_flag);
+        let open_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> =
+            match (request_cancelled.clone(), open_loader_failed.clone()) {
+                (Some(cancelled), Some(failed)) => Some(std::sync::Arc::new(move || {
+                    failed.load(std::sync::atomic::Ordering::Acquire) || cancelled()
+                })),
+                (None, Some(failed)) => Some(std::sync::Arc::new(move || {
+                    failed.load(std::sync::atomic::Ordering::Acquire)
+                })),
+                (cancelled, None) => cancelled,
+            };
+        let open_loader_aborted = || {
+            open_loader_failed
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let open_ir_available = self.ir_available;
+        let check_open_active = || {
+            self.check_request_active()?;
+            if open_loader_aborted() {
+                return Err(irlume_common::Error::Preempted(
+                    "enrollment loader failed during camera open".into(),
+                ));
+            }
+            Ok(())
+        };
         // On an RGB-only (convenience-tier) box the IR node may still OPEN
         // (forced-off is an engine tier, not device absence), so keying the
         // pair match on open success would consume the RGB handle into a pair
         // nobody can use. When no IR is available, never open the IR node and
         // keep the negotiated RGB handle for the grouped convenience
         // collector; otherwise the pair semantics are unchanged.
-        let (resolved_cams, rgb_only_cam) = if self.ir_available {
+        // If the background loader already failed while waiting for the camera
+        // lease, skip opening `/dev/video*` and join immediately below.
+        let (resolved_cams, rgb_only_cam) = if open_loader_aborted() {
+            (None, None)
+        } else if open_ir_available {
             match open_pair_with_resume_backoff(
                 resume_deadline,
                 auth_deadline,
                 backoff_enabled,
                 || camera_operation.open_pair(&rgb_dev, &ir_dev),
                 std::time::Instant::now,
-                |delay| sleep_cancellable(delay, request_cancelled.as_ref(), sleep_cap),
-                || self.check_request_active(),
-            )? {
-                (Ok(rgb), Ok(ir)) => (Some((rgb, ir)), None),
-                _ => (None, None),
+                |delay| sleep_cancellable(delay, open_cancelled.as_ref(), sleep_cap),
+                check_open_active,
+            ) {
+                Ok((Ok(rgb), Ok(ir))) => (Some((rgb, ir)), None),
+                Ok(_) => (None, None),
+                Err(error) => {
+                    self.check_request_active()?;
+                    if open_loader_aborted() {
+                        (None, None)
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
         } else {
             match open_rgb_with_resume_backoff(
@@ -9545,11 +10028,11 @@ impl Engine {
                 backoff_enabled,
                 || camera_operation.open_rgb(&rgb_dev),
                 std::time::Instant::now,
-                |delay| sleep_cancellable(delay, request_cancelled.as_ref(), sleep_cap),
-                || self.check_request_active(),
-            )? {
-                Ok(rgb) => (None, Some(rgb)),
-                Err(error) => {
+                |delay| sleep_cancellable(delay, open_cancelled.as_ref(), sleep_cap),
+                check_open_active,
+            ) {
+                Ok(Ok(rgb)) => (None, Some(rgb)),
+                Ok(Err(error)) => {
                     // Named, not swallowed: on a host where this open fails
                     // while the eager path's own device-path open succeeds,
                     // the convenience tier silently loses the grouped
@@ -9559,6 +10042,14 @@ impl Engine {
                     );
                     (None, None)
                 }
+                Err(error) => {
+                    self.check_request_active()?;
+                    if open_loader_aborted() {
+                        (None, None)
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
         };
         self.check_request_active()?;
@@ -9567,55 +10058,34 @@ impl Engine {
             elapsed_us: u64::try_from(camera_open_started.elapsed().as_micros())
                 .unwrap_or(u64::MAX),
         });
-        // Strict pre-stream join and post-join authorization gates: borrow
-        // `pending_loader` in place (never move it past camera handles) so an
-        // early exit still drops camera handles and lease before draining.
-        let enr = if let Some(loader) = pending_loader.as_mut() {
-            let mut snapshot = match self.join_request_enrollment_load(loader, request_window)? {
-                Some(snapshot) => snapshot,
-                None => {
-                    return Ok(Outcome::deny(
-                        OutcomeKind::SetupUnavailable,
-                        format!("'{user}' is not enrolled"),
-                    ));
+        // If the overlapped loader already failed during open, or pair open
+        // failed (`resolved_cams.is_none()`), join strictly before
+        // `capture_mode_selection_with_diagnostics`, `emit_capture_context`, or
+        // `PairOpenFailure` so a failed loader never pollutes fallback metrics.
+        // Always borrow `pending_loader` via `as_mut()` (never move it past
+        // camera handles) to preserve reverse drop order.
+        let join_before_mode_select = pending_loader.as_ref().is_some_and(|loader| {
+            loader.is_pending() && (loader.has_failed() || resolved_cams.is_none())
+        });
+        if join_before_mode_select {
+            if let Some(loader) = pending_loader.as_mut() {
+                match self.finish_overlapped_enrollment_load(
+                    user,
+                    loader,
+                    request_window,
+                    speculative_candidate.as_ref(),
+                ) {
+                    Ok(enrollment) => resolved_enr = Some(enrollment),
+                    Err(stop) => return stop,
                 }
-            };
-            // Re-check passive pairing authority after the overlapped load+open
-            // so inventory drift refuses before capture_mode_selection or STREAMON.
-            self.validate_camera_request()?;
-            self.request_key().adopt(user, snapshot.key.take());
-            if let Err(reason) = legacy_eye_policy(&snapshot.enrollment) {
-                return Ok(Outcome::deny(OutcomeKind::SetupUnavailable, reason));
             }
-            let live_pair = (
-                irlume_camera::device_identity(&self.rgb_dev),
-                irlume_camera::device_identity(&self.ir_dev),
-            );
-            let enrollment = match self.resolve_attempt_snapshot(user, snapshot, &live_pair) {
-                Ok(enrollment) => enrollment,
-                Err(outcome) => return Ok(outcome),
-            };
-            if let Some(refusal) = self.pre_open_account_refusal() {
-                return Ok(refusal);
-            }
-            self.check_request_active()?;
-            enrollment
-        } else {
-            resolved_enr.expect("serial enrollment resolved before capture")
-        };
+        }
+        let pair_opened = resolved_cams.is_some();
         let mut capture_mode = resolved_cams
             .as_ref()
             .map_or_else(unavailable_capture_mode_selection, |(rgb, ir)| {
                 capture_mode_selection_with_diagnostics(rgb, ir, diagnostics)
             });
-        emit_capture_context(&capture_mode, self.ir_available, diagnostics);
-        if resolved_cams.is_none() && self.ir_available {
-            diagnostics.emit_share_safe(
-                irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
-                    reason: irlume_common::diagnostics::RuntimeViolationLabel::PairOpenFailure,
-                },
-            );
-        }
         let sequential = capture_mode.is_sequential();
         let grouped = grouped_auth::eligible(
             &capture_mode,
@@ -9641,8 +10111,55 @@ impl Engine {
             (None, resolved_cams)
         };
         let held_cams = cameras_for_held_pair(sequential, resolved_cams);
+        let can_overlap_stream = pending_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_pending() && !loader.has_failed())
+            && held_cams.is_some()
+            && self.ir_available
+            && !grouped
+            && !grouped_rgb_only
+            && managed_pad::eligible(
+                &capture_mode,
+                self.ir_available,
+                self.has_vit_pad(),
+                self.has_pad_ir(),
+                window,
+                purpose,
+                service,
+            );
+        // Routes ineligible for managed concurrent stream overlap (grouped,
+        // grouped RGB-only, sequential, or already-failed loader) join here
+        // strictly before `emit_capture_context` and any STREAMON. When
+        // `can_overlap_stream` is true, `emit_capture_context` and attempt-1
+        // `emit_attempt_schedule` are deferred until post-establish
+        // authorization succeeds so loader failures or post-establish refusals
+        // never publish support context or schedule markers.
+        if !can_overlap_stream {
+            if let Some(loader) = pending_loader.as_mut().filter(|loader| loader.is_pending()) {
+                match self.finish_overlapped_enrollment_load(
+                    user,
+                    loader,
+                    request_window,
+                    speculative_candidate.as_ref(),
+                ) {
+                    Ok(enrollment) => resolved_enr = Some(enrollment),
+                    Err(stop) => return stop,
+                }
+            }
+            emit_capture_context(&capture_mode, self.ir_available, diagnostics);
+        }
+        if !pair_opened && self.ir_available {
+            diagnostics.emit_share_safe(
+                irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
+                    reason: irlume_common::diagnostics::RuntimeViolationLabel::PairOpenFailure,
+                },
+            );
+        }
         let ir_available = self.ir_available;
         if let Some(cameras) = grouped_cams {
+            let enr = resolved_enr
+                .as_ref()
+                .expect("enrollment resolved before grouped capture");
             let mut costliest_attempt = std::time::Duration::ZERO;
             return self
                 .authentication_attempt_loop_with(
@@ -9654,7 +10171,7 @@ impl Engine {
                         (
                             Self::run_camera_operation(&camera_operation, || {
                                 engine.authenticate_grouped_once(
-                                    &enr,
+                                    enr,
                                     purpose,
                                     service,
                                     &cameras,
@@ -9694,6 +10211,9 @@ impl Engine {
                 let mut boost = diagnostics
                     .wants_brightness_boost()
                     .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
+                let enr = resolved_enr
+                    .as_ref()
+                    .expect("enrollment resolved before grouped RGB-only capture");
                 let mut costliest_attempt = std::time::Duration::ZERO;
                 return self
                     .boosted_attempt_loop_with(
@@ -9706,7 +10226,7 @@ impl Engine {
                             (
                                 Self::run_camera_operation(&camera_operation, || {
                                     engine.authenticate_grouped_rgb_only_once(
-                                        &enr,
+                                        enr,
                                         purpose,
                                         service,
                                         rgb_cam,
@@ -9726,9 +10246,11 @@ impl Engine {
             let mut boost = (!self.ir_available && diagnostics.wants_brightness_boost())
                 .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
             let mut costliest_attempt = std::time::Duration::ZERO;
+            let mut slot = managed_pad::AttemptEnrollment::Deferred(&mut resolved_enr);
             return self
                 .authentication_attempt_loop(
-                    &enr,
+                    &mut slot,
+                    None,
                     purpose,
                     service,
                     deadline,
@@ -9743,20 +10265,62 @@ impl Engine {
                 .0;
         }
         let mut costliest_attempt = std::time::Duration::ZERO;
-        let (first_result, held_pair_failed, deferred_release) = self.authentication_attempt_loop(
-            &enr,
-            purpose,
-            service,
-            deadline,
-            window,
-            held_cams.as_ref(),
-            &capture_mode,
-            &camera_operation,
-            diagnostics,
-            None,
-            &mut costliest_attempt,
-        );
+        let (first_result, held_pair_failed, deferred_release) = {
+            let overlap_flags = pending_loader
+                .as_ref()
+                .filter(|_| can_overlap_stream)
+                .map(|loader| (loader.failed_flag(), loader.stop_draining.clone()));
+            let mut overlap_join_closure = |engine: &mut Engine| {
+                let loader = pending_loader
+                    .as_mut()
+                    .expect("overlapped stream join requires pending loader");
+                engine.finish_overlapped_enrollment_load(
+                    user,
+                    loader,
+                    request_window,
+                    speculative_candidate.as_ref(),
+                )
+            };
+            let overlap_join = overlap_flags.map(|(loader_failed, stop_draining)| {
+                managed_pad::OverlappedStreamJoin {
+                    loader_failed,
+                    stop_draining,
+                    finish: &mut overlap_join_closure,
+                }
+            });
+            let mut slot = managed_pad::AttemptEnrollment::Deferred(&mut resolved_enr);
+            self.authentication_attempt_loop(
+                &mut slot,
+                overlap_join,
+                purpose,
+                service,
+                deadline,
+                window,
+                held_cams.as_ref(),
+                &capture_mode,
+                &camera_operation,
+                diagnostics,
+                None,
+                &mut costliest_attempt,
+            )
+        };
         if !held_pair_failed {
+            // If attempt 1 stopped strictly before frame capture (overlapped
+            // loader failure or post-establish authorization/policy refusal),
+            // `resolved_enr` stayed `None` and no biometric attempt ran:
+            // preserve `AttemptSituation::TimedOut` on `DeadlineExpired`, clear
+            // any non-timeout label, and return directly (matching serial
+            // pre-capture refusals without calling `deliver`).
+            if resolved_enr.is_none() {
+                self.last_attempt_situation =
+                    if matches!(first_result, Err(irlume_common::Error::DeadlineExpired)) {
+                        Some(AttemptSituation::TimedOut)
+                    } else {
+                        None
+                    };
+                drop(deferred_release);
+                return first_result;
+            }
             let owners = deferred_release.map(|release| {
                 *renewal = release.renewal;
                 release.owners
@@ -9765,11 +10329,30 @@ impl Engine {
         }
         drop(deferred_release);
         let error = first_result.expect_err("held-pair failure must return an error");
+        drop(held_cams);
+        // If attempt 1 failed during arm/rate establishment with a real camera
+        // error before `collect` joined the in-flight enrollment loader, join
+        // and authorize strictly before deciding sequential fallback.
+        if resolved_enr.is_none() {
+            match self.resolve_held_pair_fallback_enrollment(
+                user,
+                &mut resolved_enr,
+                &mut pending_loader,
+                request_window,
+                speculative_candidate.as_ref(),
+                &capture_mode,
+                diagnostics,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Err(error),
+                Err(stop) => return stop,
+            }
+        }
         // The sequential fallback re-opens both cameras. Retain its existing
         // conservative setup-cost floor when deciding whether it fits.
         // Bound its FIRST attempt the same way the loop bounds retries: when
         // the cost of that attempt cannot finish before the deadline, do not
-        // start it — the camera is released and the password fallback answers
+        // start it - the camera is released and the password fallback answers
         // inside the window instead of the lease overrunning mid-capture
         // (ADR-0014). The estimator is the observed costliest attempt raised
         // to that floor: a concurrent attempt need not bound a sequential reopen.
@@ -9783,15 +10366,16 @@ impl Engine {
             );
             return Err(error);
         }
-        drop(held_cams);
         demote_after_concurrent_capture_failure(&mut capture_mode);
         irlume_common::dlog!(
             "auth: {error}; dropped both held streams and camera handles; retrying RGB then IR"
         );
         // Seed with the first loop's costliest attempt so the fallback's own
         // retry decisions account for what this deadline has already spent.
+        let mut slot = managed_pad::AttemptEnrollment::Deferred(&mut resolved_enr);
         self.authentication_attempt_loop(
-            &enr,
+            &mut slot,
+            None,
             purpose,
             service,
             deadline,
@@ -9818,7 +10402,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn authentication_attempt_loop<'c, 'd>(
         &mut self,
-        enr: &irlume_core::storage::Enrollment,
+        resolved_enr: &mut managed_pad::AttemptEnrollment<'_>,
+        mut overlap_join: Option<managed_pad::OverlappedStreamJoin<'_>>,
         purpose: AuthenticationPurpose,
         service: Option<&str>,
         deadline: std::time::Instant,
@@ -9843,7 +10428,16 @@ impl Engine {
             brightness_boost,
             |engine, brightness_boost| {
                 let first_attempt = std::mem::take(&mut first);
-                emit_attempt_schedule(capture_mode, engine.ir_available, diagnostics);
+                let attempt_overlap = if first_attempt {
+                    overlap_join.take()
+                } else {
+                    None
+                };
+                // Defer attempt-1 schedule emission until post-establish
+                // authorization succeeds when an enrollment loader is in flight.
+                if attempt_overlap.is_none() {
+                    emit_attempt_schedule(capture_mode, engine.ir_available, diagnostics);
+                }
                 let mut held_pair_failed = false;
                 let mut deferred = None;
                 let result = Self::run_camera_operation(camera_operation, || {
@@ -9859,7 +10453,8 @@ impl Engine {
                         )
                     }) {
                         let (result, release) = engine.authenticate_managed_concurrent_once(
-                            enr,
+                            resolved_enr,
+                            attempt_overlap,
                             purpose,
                             service,
                             cameras,
@@ -9878,6 +10473,27 @@ impl Engine {
                         });
                         return result;
                     }
+                    if let Some(join) = attempt_overlap {
+                        match (join.finish)(engine) {
+                            Ok(enrollment) => {
+                                resolved_enr.store(enrollment);
+                                emit_capture_context(
+                                    capture_mode,
+                                    engine.ir_available,
+                                    diagnostics,
+                                );
+                                emit_attempt_schedule(
+                                    capture_mode,
+                                    engine.ir_available,
+                                    diagnostics,
+                                );
+                            }
+                            Err(stop) => return stop,
+                        }
+                    }
+                    let enr = resolved_enr
+                        .as_ref()
+                        .expect("enrollment resolved before authentication attempt");
                     let live_binding = engine.current_binding();
                     let registration =
                         calibrated_registration_for_live_pair(enr, &live_binding).cloned();
@@ -17003,6 +17619,44 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_timeout_env_parsing_handles_default_zero_clamping_and_invalid() {
+        use std::time::Duration;
+
+        assert_eq!(
+            parse_first_frame_timeout(None),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        assert_eq!(parse_first_frame_timeout(Some("0")), None);
+        assert_eq!(parse_first_frame_timeout(Some(" 0 ")), None);
+        assert_eq!(
+            parse_first_frame_timeout(Some("2500")),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_first_frame_timeout(Some(" 7500 ")),
+            Some(Duration::from_millis(7500))
+        );
+        assert_eq!(
+            parse_first_frame_timeout(Some("60000")),
+            Some(Duration::from_millis(MAX_FIRST_FRAME_TIMEOUT_MS))
+        );
+        for excessive in ["60001", "999999999", "18446744073709551615"] {
+            assert_eq!(
+                parse_first_frame_timeout(Some(excessive)),
+                Some(Duration::from_millis(MAX_FIRST_FRAME_TIMEOUT_MS)),
+                "excessive value {excessive} must clamp safely"
+            );
+        }
+        for invalid in ["", "   ", "abc", "-5", "5s"] {
+            assert_eq!(
+                parse_first_frame_timeout(Some(invalid)),
+                Some(irlume_camera::FIRST_FRAME_TIMEOUT),
+                "invalid value {invalid:?} must fall back to default 5000 ms"
+            );
+        }
+    }
+
+    #[test]
     fn pitch_band_recentres_on_a_calibrated_neutral() {
         // Uncalibrated: the wide bootstrap band.
         assert_eq!(pitch_band(None), (FRAME_PITCH_MIN, FRAME_PITCH_MAX));
@@ -18865,6 +19519,66 @@ mod engine_tests {
         ));
         drop(scope);
         assert!(state.engine.capture_control().check().is_ok());
+    }
+
+    #[test]
+    fn capture_control_attaches_first_frame_timeout_only_during_authentication() {
+        use std::time::{Duration, Instant};
+
+        let _guard = env_guard();
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", value),
+                    None => std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(std::env::var_os("IRLUME_FIRST_FRAME_TIMEOUT_MS"));
+        let mut state = shared();
+        assert!(state.engine.authentication_deadline.is_none());
+
+        // Non-authentication paths (enroll / doctor / diagnostics) never attach the watchdog.
+        std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS");
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "3000");
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
+
+        let diag_control =
+            build_diagnostics_capture_control(irlume_camera::no_progress(), None, None, false);
+        assert_eq!(diag_control.first_frame_timeout(), None);
+
+        // Authentication scope (authentication_deadline.is_some()) attaches the configured timeout.
+        let previous = state
+            .engine
+            .authentication_deadline
+            .replace(Instant::now() + Duration::from_secs(15));
+        let scope = authentication_window::Scope {
+            engine: &mut state.engine,
+            previous,
+        };
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(Duration::from_millis(3000))
+        );
+        std::env::remove_var("IRLUME_FIRST_FRAME_TIMEOUT_MS");
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "0");
+        assert_eq!(scope.engine.capture_control().first_frame_timeout(), None);
+        std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "not-a-number");
+        assert_eq!(
+            scope.engine.capture_control().first_frame_timeout(),
+            Some(irlume_camera::FIRST_FRAME_TIMEOUT)
+        );
+        drop(scope);
+
+        // Dropping the authentication scope removes the watchdog for later non-auth work.
+        assert!(state.engine.authentication_deadline.is_none());
+        assert_eq!(state.engine.capture_control().first_frame_timeout(), None);
     }
 
     #[test]
@@ -21691,6 +22405,15 @@ mod engine_tests {
     }
 
     #[test]
+    fn enrollment_unreadable_keeps_the_exhausted_wait_typed() {
+        let passed = super::enrollment_unreadable(irlume_common::Error::EnrollmentWaitExhausted);
+        assert!(
+            matches!(passed, irlume_common::Error::EnrollmentWaitExhausted),
+            "the exhausted wait keeps its own type and terminal code: {passed:?}"
+        );
+    }
+
+    #[test]
     fn attempt_situation_line_is_numbers_only_and_stable() {
         use super::{attempt_situation_line, AttemptFacts, OutcomeKind};
         // One exact rendering pins the format: fixed field order, n/a for an
@@ -22549,6 +23272,8 @@ mod engine_tests {
             {
                 let _pending = PendingEnrollmentLoad {
                     receiver: Some(loader),
+                    failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    stop_draining: std::sync::Arc::default(),
                     diagnostics: None,
                 };
                 // Same ownership order as authentication setup. This models

@@ -190,7 +190,11 @@ All notable changes to irlume are documented here. This project adheres to
   preflight, runs anti-mixing, cancellation, preemption, and camera-binding
   checks before evicting oldest eligible scans, and refits per-profile IR
   calibration while keeping `scaled_threshold` FAR bounds and `ADR-0017`
-  auth-time immutability untouched.
+  auth-time immutability untouched. After the first replacement, the
+  enrollment reserves new scan numbers across profiles and recognizers
+  so automatic names do not reuse evicted ones. Keep refreshed enrollments
+  read-only on older daemons: their writes discard the refresh history and
+  the last reserved scan number.
 
 - Add additive optional six-bin heuristic frontal pose spread histograms
   (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark

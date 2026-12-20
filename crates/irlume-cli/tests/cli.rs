@@ -7588,6 +7588,10 @@ fn enroll_refresh_requires_improve_and_sends_refresh_scan() {
     let (code, out, err) =
         run(&mut sb.cmd(&["enroll", "--improve", "--refresh", "--user", "tester"]));
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        err.contains("older daemon") && err.contains("refresh history"),
+        "{err}"
+    );
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 2, "{log:?}");
     assert!(matches!(
@@ -7599,6 +7603,67 @@ fn enroll_refresh_requires_improve_and_sends_refresh_scan() {
             report_enrollment: true,
         } if user == "tester" && profile == "Main"
     ));
+}
+
+#[test]
+fn refresh_spelling_in_a_name_is_not_an_option() {
+    let sb = Sandbox::new("refresh-operand");
+    let requests = serve(&sock(&sb), |_| Response::Error("fixture reached".into()));
+    for name in ["--refresh", "--refresh=no"] {
+        for mut args in [
+            vec!["enroll", "--user", "tester"],
+            vec![
+                "profiles",
+                "rename",
+                "--profile",
+                "Main",
+                "--user",
+                "tester",
+            ],
+        ] {
+            args.extend(["--name", name]);
+            let (code, _, err) = run(&mut sb.cmd(&args));
+            assert_eq!(code, 1, "{args:?}: {err}");
+            let request = requests.lock().unwrap().pop().unwrap();
+            match (args[0], request) {
+                ("enroll", Request::Enroll { profile, .. }) => {
+                    assert_eq!(profile.as_deref(), Some(name))
+                }
+                (
+                    "profiles",
+                    Request::RenameProfile {
+                        profile, new_name, ..
+                    },
+                ) => {
+                    assert_eq!(profile, "Main");
+                    assert_eq!(new_name, name);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+            args.push("--refresh");
+            let (code, _, err) = run(&mut sb.cmd(&args));
+            assert_eq!(code, 2, "{args:?}: {err}");
+            assert!(requests.lock().unwrap().is_empty());
+        }
+        let (code, _, err) = run(&mut sb.cmd(&[
+            "profiles",
+            "rename",
+            "--profile",
+            "Main",
+            "--scan",
+            "Front",
+            "--name",
+            name,
+            "--user",
+            "tester",
+        ]));
+        assert_eq!(code, 1, "{err}");
+        assert!(matches!(
+            requests.lock().unwrap().pop(),
+            Some(Request::RenameScan { profile, scan, new_name, .. })
+                if profile == "Main" && scan == "Front" && new_name == name
+        ));
+    }
 }
 
 #[test]
@@ -7730,6 +7795,10 @@ fn profiles_add_scan_refresh_wires_flag_and_rejects_misuse() {
         "tester",
     ]));
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        err.contains("older daemon") && err.contains("refresh history"),
+        "{err}"
+    );
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(matches!(

@@ -484,6 +484,10 @@ pub struct Enrollment {
     /// even when neither the enrollment nor its key records a uid yet.
     #[serde(skip)]
     pub loaded_for: Option<u32>,
+    /// Highest automatic scan number reserved since the first refresh.
+    /// Keep it across renames and deletions so pending confirmations cannot target new scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_number: Option<u64>,
     pub profiles: Vec<FaceProfile>,
     /// Retired eyes-open policy, retained for one release so old files load and
     /// the explicit OFF cleanup can clear it. New saves omit it.
@@ -539,6 +543,7 @@ impl Enrollment {
             user: user.into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             camera_binding: None,
@@ -772,6 +777,7 @@ fn migrate(old: LegacyProfile) -> Enrollment {
         user: old.user,
         uid: None,
         loaded_for: None,
+        last_scan_number: None,
         profiles: vec![FaceProfile {
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -2813,6 +2819,7 @@ mod tests {
             user: "u".into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: vec![FaceProfile {
                 ir_calib: None,
                 ir_calibs: Default::default(),
@@ -6528,6 +6535,27 @@ mod tests {
         );
         let roundtrip: FaceScan = serde_json::from_str(&refreshed_json).unwrap();
         assert_eq!(roundtrip.generation, Some(3));
+    }
+
+    #[test]
+    fn a_profile_rename_preserves_refresh_history_and_scan_numbering() {
+        let mut enrollment = sample();
+        let legacy = serialize_enrollment(&enrollment, None).unwrap();
+        assert!(!std::str::from_utf8(&legacy)
+            .unwrap()
+            .contains("last_scan_number"));
+        enrollment.last_scan_number = Some(35);
+        enrollment.profiles[0].scans[0].generation = Some(1);
+        for key in [None, Some(&[42u8; 32][..])] {
+            let bytes = serialize_enrollment(&enrollment, key).unwrap();
+            let mut edited = deserialize_enrollment(&bytes, key).unwrap();
+            edited.profiles[0].name = "Renamed".into();
+            let written = serialize_enrollment(&edited, key).unwrap();
+            let loaded = deserialize_enrollment(&written, key).unwrap();
+            assert_eq!(loaded.last_scan_number, Some(35));
+            let next = loaded.profiles[0].next_generation_in(LEGACY_RECOGNIZER_SPACE);
+            assert_eq!(FaceProfile::generational_refresh_budget(next), 10);
+        }
     }
 
     #[test]

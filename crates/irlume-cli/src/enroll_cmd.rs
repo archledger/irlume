@@ -85,6 +85,23 @@ fn consume_global_user_flag(
     None
 }
 
+// `flag` accepts a literal `--refresh` as the value of the first `--name`.
+fn has_refresh_option(args: &[String], accepts_name: bool) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    let mut name_pending = accepts_name;
+    while let Some(arg) = args.next() {
+        if name_pending && (arg == "--name" || arg.starts_with("--name=")) {
+            name_pending = false;
+            if arg == "--name" {
+                args.next();
+            }
+        } else if arg == "--refresh" || arg.starts_with("--refresh=") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse `--improve` and its options on `irlume enroll`.
 ///
 /// Returns `Ok(None)` when `--improve` is absent and no `--improve`-only flags
@@ -94,15 +111,12 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
     if args.iter().any(|a| a.starts_with("--improve=")) {
         return Err("--improve takes no value".into());
     }
-    if args.iter().any(|a| a.starts_with("--refresh=")) {
-        return Err("--refresh takes no value".into());
-    }
     let improve = args.iter().any(|a| a == "--improve");
     if !improve {
         if flag_present(args, "--profile") {
             return Err("--profile is only valid with --improve".into());
         }
-        if flag_present(args, "--refresh") {
+        if has_refresh_option(args, true) {
             return Err("--refresh is only valid with --improve".into());
         }
         return Ok(None);
@@ -151,6 +165,9 @@ fn parse_scan_options(
             seen_action = true;
             idx += 1;
             continue;
+        }
+        if token.starts_with("--refresh=") {
+            return Err("--refresh takes no value".into());
         }
         if token == "--refresh" {
             if seen_refresh {
@@ -368,9 +385,10 @@ pub(crate) fn bind_improve_request(
     })
 }
 
-/// `irlume enroll --improve [--profile P] [--scans N]`: show current pose and
-/// lighting coverage, suggest missing conditions, and add scans through
-/// `Request::AddScan`.
+const REFRESH_WRITE_NOTICE: &str = "After replacing scans, use a daemon that supports --refresh \
+    for all profile edits. An older daemon erases refresh history on write.";
+
+/// Show pose and lighting coverage, then send `AddScan` or an explicit `RefreshScan`.
 fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
     use irlume_common::{Request, Response};
 
@@ -457,6 +475,7 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
         eprintln!("[enroll] approve the system authentication dialog before capture; each additional scan request needs approval");
     }
     if improve.refresh {
+        eprintln!("[enroll] {REFRESH_WRITE_NOTICE}");
         eprintln!(
             "[enroll] '{user}': refreshing up to {} scan(s) on '{target_profile}' (oldest eligible scans will be replaced if full); stay in frame, look at the camera…",
             improve.scans
@@ -991,11 +1010,7 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
     }
     let user = user_arg(args);
     let quoted_user = shell_single_quote(&user);
-    if sub != Some("add-scan")
-        && args
-            .iter()
-            .any(|a| a == "--refresh" || a.starts_with("--refresh="))
-    {
+    if sub != Some("add-scan") && has_refresh_option(args, sub == Some("rename")) {
         eprintln!("[profiles] --refresh is only valid with add-scan");
         return std::process::ExitCode::from(2);
     }
@@ -1029,6 +1044,7 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
                      re-enrolling as a new person."
                 );
                 if refresh {
+                    eprintln!("[profiles] {REFRESH_WRITE_NOTICE}");
                     Request::RefreshScan {
                         user,
                         profile: p,

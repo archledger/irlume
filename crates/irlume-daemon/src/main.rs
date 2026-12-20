@@ -24483,6 +24483,7 @@ mod tests {
             user: user.into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: vec![FaceProfile {
                 name: "Face Profile 1".into(),
                 ir_calib: None,
@@ -29212,6 +29213,7 @@ mod tests {
                     !msg.contains("primary profile"),
                     "primary profile must be accepted for refresh: {msg}"
                 );
+                assert!(msg.contains("no camera found"), "{msg}");
             }
             other => panic!("expected nonexistent-camera capture error, got {other:?}"),
         }

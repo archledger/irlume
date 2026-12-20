@@ -121,6 +121,14 @@ use (new glasses, facial hair, lighting shifts) without needing a full
     any legacy gen-0 scans beyond the first 10 baseline gen-0 scans, ordered
     oldest-first by `(generation, scan_index)`.
   - Capture target is clamped to `count.clamp(1, evictable.min(budget))`.
+  - A delete confirmation identifies a scan by its profile and name.
+    Before the first eviction, reserve numbers above the highest `Face Scan N`
+    across the enrollment. Store the last reserved number in the optional
+    `Enrollment::last_scan_number` field. Later additions, merges and refreshes
+    advance it across all profiles and recognizers, even after a rename or
+    deletion. An enrollment without a replacement keeps first-free numbering
+    and omits the field. Explicit renames and a full enrollment reset remain
+    outside this automatic numbering guarantee.
   - Capture, short-capture refusal, anti-mixing (`foreign_owner_in_capture`),
     cancellation (`observer.check`), preemption (`should_stop`), and
     camera-binding continuity (`captured_binding` / `resolve_commit_binding`)
@@ -128,3 +136,20 @@ use (new glasses, facial hair, lighting shifts) without needing a full
     inserting the new scans stamped `generation: Some(next_gen)`, preserving
     `scans_in_space <= MAX_SCANS_PER_PROFILE`, and refitting per-profile IR
     calibration (`refit_profile_calib`).
+
+### Rollback after a replacement
+
+Only generation-aware writers are supported after the first replacement.
+On rollback, keep the primary enrollment read-only until a daemon that
+supports `RefreshScan` is running again. This is an operational restriction:
+the previous daemon reads the enrollment but drops both the generation and
+the reserved scan number on any rewrite, even a profile rename. A normal
+load leaves the enrollment alone. A template-key reseal updates the separate
+key file. Both refresh commands warn before dispatch. Scan names and capture
+dates cannot reconstruct a lost cohort.
+
+For example, after round 1 a generation-aware rename preserves the next
+limit of 10. An older writer drops the history, so a subsequent upgrade
+sees generation 0 and a limit of 15. The first 10 baseline scans and the
+30-scan cap still apply. Avoid further refreshes after an unsupported write
+until the owner has reviewed the enrollment and accepts a fresh budget.

@@ -75,8 +75,22 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | `irlume identify` | 1:N match test; checks all users as root, otherwise only your account. |
 
 Refreshing scans rewrites the primary enrollment. Secondary camera groups
-bound to the previous enrollment become inactive. Check `irlume profiles list`
-and re-add those cameras as needed ([ADR-0024, section 1.1](../architecture/adr/0024-multi-camera-enrollment.md)).
+bound to the previous enrollment become inactive. Run `irlume profiles list`
+to find their IDs. Before adding any camera, remove **all inactive groups**
+with `irlume profiles remove-camera --group ID` for each one. Then re-add
+the cameras you use ([ADR-0024, section 1.1](../architecture/adr/0024-multi-camera-enrollment.md),
+[ADR-0028, decision 3](../architecture/adr/0028-ir-only-secondary-cameras.md)).
+
+**After a refresh, use a daemon that supports `--refresh` for all enrollment
+edits.** If you roll back, keep the enrollment read-only until you upgrade
+again. Even a rename by an older daemon drops the refresh history and last
+issued scan number for the whole enrollment. If that happened, the next
+refresh starts at the first round's limit. Dismiss pending confirmations
+and review your scans before requesting another replacement.
+
+After the first replacement, automatic scan numbers increase across profiles
+and recognizers. Numbers can have gaps. To select a profile or scan whose
+name starts with `--`, use `--profile=NAME` or `--scan=NAME`.
 
 On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.
 
@@ -224,7 +238,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: d72b49484e0dd2042d4b1c4ce688719bff57a196438dc00081566b72c2fe7f23 -->
+<!-- parser option inventory sha256: ce1bceb20009c7dd4c35aa3de43f0fdf5d9f31a571f0ae69eb384da1f92de311 -->
 
 ```text
 irlume - local face authentication

@@ -472,7 +472,7 @@ pub(super) fn run_speculative_pair_identity(
     }
 }
 
-fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
+pub(crate) fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
     match evidence {
         PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
         PadEvidence::Score(p) => !p.is_finite(),
@@ -657,6 +657,9 @@ impl Engine {
                 now(),
             )
         });
+        let mut boost = diagnostics
+            .wants_brightness_boost()
+            .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
         let mut state = CollectionState::new(self);
         let mut roi_session = ir_washout_roi::IrWashoutRoiSession::default();
         let mut brightness_tracker = ae_convergence::DualStreamBrightnessTracker::default();
@@ -711,6 +714,9 @@ impl Engine {
                     ..
                 })
             ) {
+                if let Some(boost) = &mut boost {
+                    boost.clear();
+                }
                 pending_samples += 1;
                 if pending_samples == VIT_PAD_VOTE_N {
                     // Defensive guard: in production, Vote 5 resolves to Ready
@@ -778,11 +784,16 @@ impl Engine {
                         roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
                     {
                         let mut guidance_cleared = false;
+                        let mut boost_cleared = false;
                         let outcome =
                             on_washout_roi(state.engine, pair, *washout, settle_cap, &mut || {
                                 if let Some(hints) = &mut hints {
                                     hints.retry(None, now());
                                     guidance_cleared = true;
+                                }
+                                if let Some(boost) = &mut boost {
+                                    boost.clear();
+                                    boost_cleared = true;
                                 }
                             })?;
                         let post_settle_now = now();
@@ -794,6 +805,11 @@ impl Engine {
                             if !guidance_cleared {
                                 if let Some(hints) = &mut hints {
                                     hints.retry(None, post_settle_now);
+                                }
+                            }
+                            if !boost_cleared {
+                                if let Some(boost) = &mut boost {
+                                    boost.clear();
                                 }
                             }
                             state.engine.vit_scores.clear();
@@ -837,6 +853,14 @@ impl Engine {
                     );
                 }
                 if !roi_applied {
+                    if let (
+                        Some(boost),
+                        PreparedPairAuthentication::PresenceRefused { assessment, .. }
+                        | PreparedPairAuthentication::Ready(assessment),
+                    ) = (&mut boost, &prepared)
+                    {
+                        boost.observe_assessment(assessment);
+                    }
                     if let Some(hints) = &mut hints {
                         // Only a committed retry, after the final drain, may give advice.
                         hints.retry(

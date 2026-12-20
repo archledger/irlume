@@ -23,6 +23,9 @@ const RGB_BLOWOUT_MEAN_MAX: f32 = 240.0;
 const RGB_BACKLIGHT_FACE_MAX: f32 = 65.0;
 const RGB_BACKLIGHT_CONTRAST_MIN: f32 = 85.0;
 const DARK_FRAME_MEAN_MAX: f32 = 25.0;
+/// Minimum consecutive unusable or dark RGB retries required before asserting
+/// `Response::BrightnessBoost { active: true }` to an opted-in client.
+pub(super) const BRIGHTNESS_BOOST_STREAK_MIN: usize = 4;
 const FARTHER_BBOX_FRAC_MAX: f32 = 0.78;
 const CLOSER_BBOX_HEIGHT_FRAC_MIN: f32 = 0.16;
 const CENTER_X_MIN: f32 = 0.18;
@@ -581,6 +584,110 @@ impl<'a> ActiveGuidance<'a> {
                 detailed.retry(reason, now);
             }
         }
+    }
+}
+
+/// Request-scoped RAII state machine for opt-in advisory display brightness
+/// boost (`Response::BrightnessBoost { active }`).
+///
+/// Activates only after at least [`BRIGHTNESS_BOOST_STREAK_MIN`] consecutive
+/// unusable or dark RGB retries (`rgb_face.is_none() || rgb_frame_mean < 25.0`)
+/// with `verdict != Verdict::Spoof`, no PAD failure, and no blowout or
+/// `ExposureUnmeasurable` refusal. Unconditionally clears to `active: false`
+/// on recovery, `Live`, `Spoof`, PAD failure, cancellation, or drop.
+///
+/// The managed collector reports retries it has already committed. The
+/// RGB-only paths report how an attempt ended before their retry loop
+/// decides; such a dark attempt is held until [`Self::admit_retry`].
+pub(super) struct BrightnessBoostGuard<'a> {
+    sink: &'a dyn DiagnosticSink,
+    dark_streak: usize,
+    /// A dark RGB-only attempt the retry loop has not yet followed with another.
+    held_dark: bool,
+    active: bool,
+}
+
+impl<'a> BrightnessBoostGuard<'a> {
+    pub(super) fn new(sink: &'a dyn DiagnosticSink) -> Self {
+        Self {
+            sink,
+            dark_streak: 0,
+            held_dark: false,
+            active: false,
+        }
+    }
+
+    /// Recovery clears immediately. A dark sample counts only when the group retries.
+    pub(super) fn observe_group_sample(&mut self, a: &crate::Assessment) -> bool {
+        let has_rgb = a.signals.rgb_face.is_some();
+        let secure_dark = !has_rgb && (a.signals.ir_face.is_some() || a.ir_embedding.is_some());
+        // DIM measures a face region; this measurement covers the whole RGB frame.
+        let dark = !secure_dark
+            && !crate::managed_pad::recorded_pad_execution_failure(a.rgb_pad)
+            && !crate::managed_pad::recorded_pad_execution_failure(a.ir_pad)
+            && !matches!(a.verdict, Verdict::Spoof | Verdict::Live)
+            && a.deny_cause != irlume_liveness::DenyCause::ExposureUnmeasurable
+            && a.rgb_frame_mean.is_finite()
+            && a.rgb_frame_mean <= RGB_BLOWOUT_MEAN_MAX
+            && (!has_rgb || a.rgb_frame_mean < DARK_FRAME_MEAN_MAX);
+        if !dark {
+            self.clear();
+        }
+        dark
+    }
+
+    pub(super) fn record_dark_retry(&mut self) {
+        self.dark_streak = self.dark_streak.saturating_add(1);
+        if !self.active && self.dark_streak >= BRIGHTNESS_BOOST_STREAK_MIN {
+            self.active = true;
+            self.sink.brightness_boost(true);
+        }
+    }
+
+    pub(super) fn observe_assessment(&mut self, assessment: &crate::Assessment) {
+        if self.observe_group_sample(assessment) {
+            self.record_dark_retry();
+        }
+    }
+
+    /// The RGB-only retry loop started another attempt: a held dark attempt
+    /// becomes a dark retry now. A final attempt is never followed by this.
+    pub(super) fn admit_retry(&mut self) {
+        if std::mem::take(&mut self.held_dark) {
+            self.record_dark_retry();
+        }
+    }
+
+    /// An eager RGB-only attempt ended. Recovery clears now; a dark attempt
+    /// waits for [`Self::admit_retry`].
+    pub(super) fn observe_rgb_attempt(&mut self, assessment: &crate::Assessment) {
+        if self.observe_group_sample(assessment) {
+            self.held_dark = true;
+        }
+    }
+
+    /// A grouped RGB-only batch refused. One ending dark that the loop may
+    /// retry waits for [`Self::admit_retry`]; any other refusal clears.
+    pub(super) fn finish_rgb_group(&mut self, last_dark: bool, retryable: bool) {
+        if last_dark && retryable {
+            self.held_dark = true;
+        } else {
+            self.clear();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.dark_streak = 0;
+        self.held_dark = false;
+        if std::mem::take(&mut self.active) {
+            self.sink.brightness_boost(false);
+        }
+    }
+}
+
+impl Drop for BrightnessBoostGuard<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -1383,5 +1490,329 @@ mod tests {
         let (mx, my) = edge_margins(&unusable_ir, true);
         assert!((mx - 160.0 / 15.0).abs() < 1e-4);
         assert!((my - 160.0 / 15.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn brightness_boost_guard_requires_four_consecutive_dark_retries_and_always_clears() {
+        #[derive(Default)]
+        struct BoostSink(Mutex<Vec<bool>>);
+        impl DiagnosticSink for BoostSink {
+            fn wants_brightness_boost(&self) -> bool {
+                true
+            }
+            fn brightness_boost(&self, active: bool) {
+                self.0.lock().unwrap().push(active);
+            }
+        }
+
+        let make_assessment = |verdict: Verdict,
+                               deny_cause: irlume_liveness::DenyCause,
+                               has_rgb_face: bool,
+                               rgb_frame_mean: f32,
+                               rgb_pad: crate::PadEvidence| {
+            crate::Assessment {
+                verdict,
+                reason: "test".into(),
+                deny_cause,
+                embedding: None,
+                ir_embedding: None,
+                signals: Signals {
+                    rgb_face: has_rgb_face.then_some(FaceBox {
+                        cx: 0.5,
+                        cy: 0.5,
+                        score: 0.9,
+                    }),
+                    ..Default::default()
+                },
+                ir_center_edge_ratio: 0.0,
+                ir_brightness: 0.0,
+                ir_ambient_share: None,
+                rgb_frame_mean,
+                raw_rgb_face_brightness: None,
+                raw_ir_face_brightness: None,
+                high_backlighting: false,
+                head_yaw_signed: None,
+                rgb_sharpness: None,
+                rgb_contrast: None,
+                shipped_ir_fake: None,
+                rgb_pad,
+                ir_pad: crate::PadEvidence::NotApplicable,
+                sequential_pair: false,
+                split_pair: false,
+                paired_landmarks: None,
+            }
+        };
+
+        let grouped_sink = BoostSink::default();
+        {
+            let mut guard = BrightnessBoostGuard::new(&grouped_sink);
+            let dark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            let recovered = make_assessment(
+                Verdict::Live,
+                irlume_liveness::DenyCause::Other,
+                true,
+                120.0,
+                crate::PadEvidence::Score(0.2),
+            );
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            // Recovery between two dark frames interrupts the streak even if the group retries.
+            for sample in [&dark, &recovered, &dark, &dark] {
+                guard.observe_group_sample(sample);
+            }
+            guard.observe_assessment(&dark);
+            assert!(grouped_sink.0.lock().unwrap().is_empty());
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            assert_eq!(*grouped_sink.0.lock().unwrap(), [true]);
+            guard.observe_group_sample(&recovered);
+            assert_eq!(*grouped_sink.0.lock().unwrap(), [true, false]);
+        }
+
+        // RGB-only attempts: a dark attempt counts once the loop starts the
+        // next one; a final or non-retryable one never counts.
+        let held_sink = BoostSink::default();
+        {
+            let mut guard = BrightnessBoostGuard::new(&held_sink);
+            let dark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            let lit = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                true,
+                120.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            guard.admit_retry();
+            for _ in 0..3 {
+                guard.observe_rgb_attempt(&dark);
+                guard.admit_retry();
+            }
+            guard.observe_rgb_attempt(&dark);
+            assert!(held_sink.0.lock().unwrap().is_empty(), "held, not counted");
+            // A refusal the loop will not retry drops the held attempt and streak.
+            guard.finish_rgb_group(true, false);
+            guard.admit_retry();
+            for _ in 0..3 {
+                guard.finish_rgb_group(true, true);
+                guard.admit_retry();
+            }
+            guard.finish_rgb_group(true, true);
+            assert!(held_sink.0.lock().unwrap().is_empty());
+            guard.admit_retry();
+            assert_eq!(*held_sink.0.lock().unwrap(), [true]);
+            guard.observe_rgb_attempt(&lit);
+            guard.admit_retry();
+            assert_eq!(*held_sink.0.lock().unwrap(), [true, false]);
+        }
+
+        let sink = BoostSink::default();
+        {
+            let mut guard = BrightnessBoostGuard::new(&sink);
+            let dark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            // 3 consecutive dark frames (< 4) do not trigger boost.
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            assert!(sink.0.lock().unwrap().is_empty());
+
+            // 4th consecutive dark frame activates boost once (deduplicated on 5th).
+            guard.observe_assessment(&dark);
+            guard.observe_assessment(&dark);
+            assert_eq!(*sink.0.lock().unwrap(), vec![true]);
+
+            // Recovery (usable non-dark RGB face) immediately clears boost.
+            let lit = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                true,
+                120.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            guard.observe_assessment(&lit);
+            assert_eq!(*sink.0.lock().unwrap(), vec![true, false]);
+
+            // Spoof, ExposureUnmeasurable, blowout, and PAD failure NEVER trigger boost
+            // and reset any in-progress streak.
+            for _ in 0..3 {
+                guard.observe_assessment(&dark);
+            }
+            for excluded in [
+                make_assessment(
+                    Verdict::Spoof,
+                    irlume_liveness::DenyCause::NoIrFace,
+                    false,
+                    8.0,
+                    crate::PadEvidence::NotApplicable,
+                ),
+                make_assessment(
+                    Verdict::Uncertain,
+                    irlume_liveness::DenyCause::ExposureUnmeasurable,
+                    false,
+                    8.0,
+                    crate::PadEvidence::NotApplicable,
+                ),
+                make_assessment(
+                    Verdict::Uncertain,
+                    irlume_liveness::DenyCause::Other,
+                    false,
+                    250.0,
+                    crate::PadEvidence::NotApplicable,
+                ),
+                make_assessment(
+                    Verdict::Uncertain,
+                    irlume_liveness::DenyCause::Other,
+                    false,
+                    8.0,
+                    crate::PadEvidence::InferenceFailed,
+                ),
+            ] {
+                guard.observe_assessment(&excluded);
+                guard.observe_assessment(&dark);
+            }
+            assert_eq!(*sink.0.lock().unwrap(), vec![true, false]);
+
+            // Re-activate on 4 fresh dark frames, then Drop must unconditionally clear false.
+            guard.clear();
+            for _ in 0..4 {
+                guard.observe_assessment(&dark);
+            }
+            assert_eq!(*sink.0.lock().unwrap(), vec![true, false, true]);
+
+            // Verdict::Live immediately clears an active boost.
+            let live = make_assessment(
+                Verdict::Live,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            guard.observe_assessment(&live);
+            assert_eq!(*sink.0.lock().unwrap(), vec![true, false, true, false]);
+
+            // Additional excluded cases: PAD Unavailable (RGB & IR), IR InferenceFailed,
+            // non-finite PadEvidence::Score(NaN), non-finite rgb_frame_mean, SecureDark
+            // (rgb_face=None with ir_face=Some), and exact boundary rgb_frame_mean == 25.0
+            // with visible face must NEVER activate boost.
+            let pad_unavail = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::Unavailable,
+            );
+            let mut ir_pad_unavail = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            ir_pad_unavail.ir_pad = crate::PadEvidence::Unavailable;
+            let mut ir_pad_failed = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            ir_pad_failed.ir_pad = crate::PadEvidence::InferenceFailed;
+            let pad_nan = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::Score(f32::NAN),
+            );
+            let mean_nan = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                f32::NAN,
+                crate::PadEvidence::NotApplicable,
+            );
+            let mut securedark = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                8.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            securedark.signals.ir_face = Some(FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.9,
+            });
+            let boundary_lit_25 = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                true,
+                25.0,
+                crate::PadEvidence::NotApplicable,
+            );
+            let boundary_blowout = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                false,
+                240.1,
+                crate::PadEvidence::NotApplicable,
+            );
+            for excluded in [
+                pad_unavail,
+                ir_pad_unavail,
+                ir_pad_failed,
+                pad_nan,
+                mean_nan,
+                securedark,
+                boundary_lit_25,
+                boundary_blowout,
+            ] {
+                for _ in 0..3 {
+                    guard.observe_assessment(&dark);
+                }
+                guard.observe_assessment(&excluded);
+            }
+            assert_eq!(*sink.0.lock().unwrap(), vec![true, false, true, false]);
+
+            // Visible RGB face with mean 24.9 (< 25.0) DOES count as dark RGB,
+            // activates boost on 4th consecutive retry, and Drop clears it to false.
+            let dim_face_24_9 = make_assessment(
+                Verdict::Uncertain,
+                irlume_liveness::DenyCause::Other,
+                true,
+                24.9,
+                crate::PadEvidence::NotApplicable,
+            );
+            for _ in 0..4 {
+                guard.observe_assessment(&dim_face_24_9);
+            }
+            assert_eq!(
+                *sink.0.lock().unwrap(),
+                vec![true, false, true, false, true]
+            );
+        }
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![true, false, true, false, true, false]
+        );
     }
 }

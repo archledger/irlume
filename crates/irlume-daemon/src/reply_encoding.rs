@@ -52,10 +52,50 @@ fn line_storage(json_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
 ///
 /// Returns a serialization, length-overflow, allocation or size-mismatch error.
 pub(super) fn prepare_line<T: Serialize + ?Sized>(response: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut json = line_storage(json_len(response)?)?;
+    encode_line(&mut json, response)?;
+    Ok(json)
+}
+
+/// Prepare `prelude`'s line followed by `response`'s in one buffer, reserved
+/// once at its exact final size, so one write submits both lines and no
+/// reallocation copies a secret. Without a prelude this is [`prepare_line`].
+///
+/// # Errors
+///
+/// Returns a serialization, length-overflow, allocation or size-mismatch error.
+pub(super) fn prepare_lines(
+    prelude: Option<&Response>,
+    response: &Response,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let Some(prelude) = prelude else {
+        return prepare_line(response);
+    };
+    let overflow = || io::Error::from(io::ErrorKind::InvalidData);
+    let first = json_len(prelude)?.checked_add(1).ok_or_else(overflow)?;
+    let json = first
+        .checked_add(json_len(response)?)
+        .ok_or_else(overflow)?;
+    // The storage's own final newline ends the response's line.
+    let mut lines = line_storage(json)?;
+    let (head, tail) = lines.split_at_mut(first);
+    encode_line(head, prelude)?;
+    encode_line(tail, response)?;
+    Ok(lines)
+}
+
+fn json_len<T: Serialize + ?Sized>(response: &T) -> io::Result<usize> {
     let mut counter = Counter::default();
     serde_json::to_writer(&mut counter, response)?;
-    let mut json = line_storage(counter.bytes)?;
-    let mut remaining = &mut json[..counter.bytes];
+    Ok(counter.bytes)
+}
+
+/// Fill `line` with `response`'s JSON and a newline. A length other than
+/// the first pass's is rejected without growing anything.
+fn encode_line<T: Serialize + ?Sized>(line: &mut [u8], response: &T) -> io::Result<()> {
+    let Some((newline, mut remaining)) = line.split_last_mut() else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
     serde_json::to_writer(&mut remaining, response).map_err(|error| {
         // The fixed sink's I/O failure is an internal size mismatch, not a
         // client socket failure or cancellation.
@@ -68,8 +108,8 @@ pub(super) fn prepare_line<T: Serialize + ?Sized>(response: &T) -> io::Result<Ze
     if !remaining.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    json[counter.bytes] = b'\n';
-    Ok(json)
+    *newline = b'\n';
+    Ok(())
 }
 
 /// Prepare the complete response before admission and any socket write.
@@ -78,13 +118,30 @@ pub(super) fn prepare_line<T: Serialize + ?Sized>(response: &T) -> io::Result<Ze
 ///
 /// Returns a preparation, admission, socket-write or flush error.
 pub(super) fn respond_admitted(
-    mut stream: UnixStream,
+    stream: UnixStream,
     response: &Response,
     admit: impl FnOnce(&UnixStream) -> io::Result<()>,
 ) -> io::Result<()> {
-    let json = prepare_line(response)?;
+    respond_admitted_after(stream, None, response, admit)
+}
+
+/// [`respond_admitted`], preceded by a complete nonterminal `prelude` line.
+/// Both lines are prepared as one payload before admission and sent by the
+/// single write the response alone would get, under the same write timeout:
+/// a refused admission sends neither line.
+///
+/// # Errors
+///
+/// Returns a preparation, admission, socket-write or flush error.
+pub(super) fn respond_admitted_after(
+    mut stream: UnixStream,
+    prelude: Option<&Response>,
+    response: &Response,
+    admit: impl FnOnce(&UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
+    let lines = prepare_lines(prelude, response)?;
     admit(&stream)?;
-    stream.write_all(&json)?;
+    stream.write_all(&lines)?;
     stream.flush()
 }
 
@@ -127,6 +184,20 @@ mod tests {
         let response = Response::Ok("quoted\nmessage".into());
         let line = prepare_line(&response).unwrap();
         assert_eq!(&*line, b"{\"Ok\":\"quoted\\nmessage\"}\n");
+    }
+
+    #[test]
+    fn prepared_lines_are_two_exact_lines_in_one_exact_buffer() {
+        let prelude = Response::BrightnessBoost { active: false };
+        let response = Response::Ok("quoted\nmessage".into());
+        let lines = prepare_lines(Some(&prelude), &response).unwrap();
+        assert_eq!(
+            &*lines,
+            b"{\"BrightnessBoost\":{\"active\":false}}\n{\"Ok\":\"quoted\\nmessage\"}\n"
+        );
+        assert_eq!(lines.capacity(), lines.len());
+        let alone = prepare_lines(None, &response).unwrap();
+        assert!(alone.as_slice() == prepare_line(&response).unwrap().as_slice());
     }
 
     #[test]
@@ -283,6 +354,65 @@ mod tests {
         .unwrap();
 
         assert!(admitted);
+        let mut received = Zeroizing::new(Vec::new());
+        client.read_to_end(&mut received).unwrap();
+        assert!(received.as_slice() == expected.as_slice());
+    }
+
+    /// What the kernel charges this socket for its unread output, including
+    /// each submission's own overhead (Linux `SIOCOUTQ` on a Unix socket).
+    fn queued_charge(socket: &UnixStream) -> libc::c_int {
+        use std::os::fd::AsRawFd as _;
+        let mut charge: libc::c_int = 0;
+        // SAFETY: the descriptor stays open for the call and `charge` is a
+        // writable c_int, which is what TIOCOUTQ (SIOCOUTQ) stores.
+        let status = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut charge) };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        charge
+    }
+
+    #[test]
+    fn boosted_reply_is_one_admitted_submission() {
+        run_socket_case_in_child(
+            "boosted_reply_is_one_admitted_submission",
+            assert_one_boosted_submission,
+        );
+    }
+
+    /// A clear ahead of a reply goes out as one submission of both complete
+    /// lines, so it shares the reply's single wait for socket space and can
+    /// never leave the reply a second, separate wait.
+    fn assert_one_boosted_submission() {
+        let prelude = Response::BrightnessBoost { active: false };
+        let response = Response::TokenSealed {
+            token: irlume_common::SecretBytes::new((0u8..=u8::MAX).collect()),
+            minted: false,
+        };
+        let mut expected = Zeroizing::new(serde_json::to_vec(&prelude).unwrap());
+        expected.push(b'\n');
+        expected.extend_from_slice(&serde_json::to_vec(&response).unwrap());
+        expected.push(b'\n');
+        let (control, _control_peer) = UnixStream::pair().unwrap();
+        assert_eq!((&control).write(&expected).unwrap(), expected.len());
+        let one_submission = queued_charge(&control);
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let queue = server.try_clone().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut admitted = false;
+        respond_admitted_after(server, Some(&prelude), &response, |_| {
+            admitted = true;
+            assert_eq!(
+                client.read(&mut [0u8; 1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(admitted);
+        assert_eq!(queued_charge(&queue), one_submission, "one submission");
+        drop(queue);
         let mut received = Zeroizing::new(Vec::new());
         client.read_to_end(&mut received).unwrap();
         assert!(received.as_slice() == expected.as_slice());

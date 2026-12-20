@@ -444,6 +444,7 @@ impl Engine {
             &mode,
             operation,
             diagnostics,
+            None,
             &mut costliest_attempt,
         )
         .0

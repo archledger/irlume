@@ -2319,6 +2319,140 @@ fn managed_concurrent_washout_clears_probe_frames_and_vit_scores_before_settle_d
         "committed ROI retry must clear existing guidance BEFORE settling"
     );
 
+    // Washout ROI must also clear brightness boost (and reset dark streak) BEFORE
+    // settling, so neither an active boost survives settling nor a 3-dark + ROI + 1-dark
+    // non-consecutive sequence activates boost.
+    #[derive(Default)]
+    struct BoostOrderSink(Mutex<Vec<&'static str>>);
+    impl irlume_common::diagnostics::DiagnosticSink for BoostOrderSink {
+        fn wants_brightness_boost(&self) -> bool {
+            true
+        }
+        fn brightness_boost(&self, active: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(if active { "boost_on" } else { "boost_off" });
+        }
+    }
+
+    let make_dark_no_face = |engine: &mut Engine, idx: u8| {
+        let mut ev = visible_pair_sample(engine, idx, 0.2, false);
+        ev.assessment.verdict = Verdict::Uncertain;
+        ev.assessment.reason = "no face detected".into();
+        ev.assessment.signals.rgb_face = None;
+        ev.assessment.signals.ir_face = None;
+        ev.assessment.ir_embedding = None;
+        ev.assessment.rgb_frame_mean = 5.0;
+        engine
+            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+            .map_err(CapturePathError::from)
+    };
+
+    // Case A: 4 dark retries activate boost -> washout ROI clears boost BEFORE settle.
+    let b_sink = BoostOrderSink::default();
+    let b_clock = std::cell::Cell::new(Instant::now());
+    let b_deadline = b_clock.get() + Duration::from_secs(15);
+    let mut b_idx = 0u8;
+    let _ = engine
+        .collect_concurrent_with_pair_and_roi(
+            &mut (),
+            b_deadline,
+            |engine, _, _| {
+                b_idx += 1;
+                b_clock.set(b_clock.get() + Duration::from_millis(120));
+                match b_idx {
+                    1..=4 => make_dark_no_face(engine, b_idx),
+                    5 => {
+                        let mut ev = visible_pair_sample(engine, 5, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped (30%)".into();
+                        ev.assessment.rgb_frame_mean = 5.0;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.30,
+                            raw_ir_face_brightness: 238.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        let ev = visible_pair_sample(engine, 6, 0.2, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_engine, _, _cand, _cap, clear_guidance| {
+                clear_guidance();
+                b_sink.0.lock().unwrap().push("settle");
+                b_clock.set(b_clock.get() + Duration::from_millis(200));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+            },
+            &b_sink,
+            || b_clock.get(),
+        )
+        .ok()
+        .expect("washout boost clear scenario should succeed");
+    assert_eq!(
+        *b_sink.0.lock().unwrap(),
+        vec!["boost_on", "boost_off", "settle"],
+        "committed washout ROI must clear active brightness boost BEFORE settling"
+    );
+
+    // Case B: 3 dark retries + 1 dark washout ROI + 1 dark retry must NOT activate boost.
+    let s_sink = BoostOrderSink::default();
+    let s_clock = std::cell::Cell::new(Instant::now());
+    let s_deadline = s_clock.get() + Duration::from_secs(15);
+    let mut s_idx = 0u8;
+    let _ = engine
+        .collect_concurrent_with_pair_and_roi(
+            &mut (),
+            s_deadline,
+            |engine, _, _| {
+                s_idx += 1;
+                s_clock.set(s_clock.get() + Duration::from_millis(120));
+                match s_idx {
+                    1..=3 | 5 => make_dark_no_face(engine, s_idx),
+                    4 => {
+                        let mut ev = visible_pair_sample(engine, 4, 0.2, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped (30%)".into();
+                        ev.assessment.rgb_frame_mean = 5.0;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.30,
+                            raw_ir_face_brightness: 238.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        let ev = visible_pair_sample(engine, 6, 0.2, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_engine, _, _cand, _cap, clear_guidance| {
+                clear_guidance();
+                s_clock.set(s_clock.get() + Duration::from_millis(200));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+            },
+            &s_sink,
+            || s_clock.get(),
+        )
+        .ok()
+        .expect("washout streak reset scenario should succeed");
+    assert!(
+        s_sink.0.lock().unwrap().is_empty(),
+        "washout ROI must reset dark streak so 3 dark + ROI + 1 dark does not activate boost"
+    );
+
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();
 }

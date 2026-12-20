@@ -1370,6 +1370,137 @@ fn rgb_only_group_dark_sample_refuses_with_the_rgb_reason() {
     assert!(outcome.reason.contains("too dark"));
 }
 
+/// Boost transitions and attempt starts, in the order the request saw them.
+#[derive(Default)]
+struct BoostTimeline(std::sync::Mutex<Vec<&'static str>>);
+
+impl BoostTimeline {
+    fn mark(&self, event: &'static str) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl irlume_common::diagnostics::DiagnosticSink for BoostTimeline {
+    fn wants_brightness_boost(&self) -> bool {
+        true
+    }
+
+    fn brightness_boost(&self, active: bool) {
+        self.mark(if active { "boost on" } else { "boost off" });
+    }
+}
+
+/// An RGB-only capture whose whole frame is dark and holds no face.
+fn dark_rgb_only_assessment() -> Assessment {
+    let (_, mut a) = pad_matching_fixture(0.2, false);
+    a.verdict = Verdict::Uncertain;
+    a.reason = "no face detected".into();
+    a.embedding = None;
+    a.signals.rgb_face = None;
+    a.rgb_pad = PadEvidence::NotApplicable;
+    a.rgb_frame_mean = 5.0;
+    a
+}
+
+/// Dark one-second RGB-only attempts in the production retry loop with the
+/// request's boost guard, eager or grouped as production observes them.
+fn dark_rgb_only_attempts(e: &mut Engine, window: Duration, grouped: bool) -> Vec<&'static str> {
+    let timeline = BoostTimeline::default();
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let deadline = start + window;
+    let (enr, _) = pad_matching_fixture(0.2, false);
+    let mut worst = Duration::ZERO;
+    let mut guard = crate::guidance::BrightnessBoostGuard::new(&timeline);
+    let (result, _, _) = e.boosted_attempt_loop_with(
+        deadline,
+        u64::try_from(window.as_millis()).unwrap(),
+        &mut worst,
+        Some(&mut guard),
+        |e, boost| {
+            timeline.mark("attempt");
+            let outcome = if grouped {
+                let prepared = e
+                    .evaluate_grouped_rgb_batch_with(
+                        vec![(); 5],
+                        deadline,
+                        boost,
+                        |_, ()| {
+                            Ok(DeferredAssessment {
+                                assessment: dark_rgb_only_assessment(),
+                                identity: (None, None),
+                                ir_washout_roi: None,
+                            })
+                        },
+                        |_, _| panic!("a dark group reached identity"),
+                        || clock.get(),
+                    )
+                    .unwrap();
+                let PreparedGroup::Refused(outcome) = prepared else {
+                    panic!("a dark group was admitted")
+                };
+                outcome
+            } else {
+                let a = dark_rgb_only_assessment();
+                if let Some(guard) = boost {
+                    guard.observe_rgb_attempt(&a);
+                }
+                e.authenticate_assessment(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    a,
+                    &(),
+                )
+                .unwrap()
+            };
+            assert!(presence_retryable(&outcome), "{}", outcome.reason);
+            clock.set(clock.get() + Duration::from_secs(1));
+            (Ok(outcome), false, None::<()>)
+        },
+        || clock.get(),
+    );
+    assert!(!result.unwrap().granted);
+    drop(guard);
+    e.vit_scores.clear();
+    timeline.0.into_inner().unwrap()
+}
+
+/// A dark RGB-only attempt counts toward the boost streak only once the
+/// retry loop starts the next attempt. A fourth dark attempt that the loop
+/// settles on, because no retry fits or the window closed, raises nothing;
+/// an admitted fifth attempt starts with the boost raised.
+#[test]
+fn rgb_only_boost_waits_for_the_retry_loop_to_admit_the_next_attempt() {
+    let _guard = env_guard();
+    let mut s = shared();
+    let prior_ir = s.engine.ir_available;
+    s.engine.ir_available = false;
+    for grouped in [false, true] {
+        for settles in [Duration::from_millis(4500), Duration::from_secs(4)] {
+            assert_eq!(
+                dark_rgb_only_attempts(&mut s.engine, settles, grouped),
+                ["attempt"; 4],
+                "grouped={grouped} window={settles:?}"
+            );
+        }
+        assert_eq!(
+            dark_rgb_only_attempts(&mut s.engine, Duration::from_millis(5500), grouped),
+            [
+                "attempt",
+                "attempt",
+                "attempt",
+                "attempt",
+                "boost on",
+                "attempt",
+                "boost off"
+            ],
+            "grouped={grouped}"
+        );
+    }
+    s.engine.ir_available = prior_ir;
+}
+
 #[test]
 fn rgb_only_grouped_route_requires_convenience_shape() {
     use crate::grouped_auth::rgb_only_eligible;

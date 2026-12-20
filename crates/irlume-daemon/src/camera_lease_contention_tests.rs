@@ -168,6 +168,7 @@ mod camera_lease_contention {
             let authenticate = |structured_errors: bool| Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 user: user.clone(),
                 service: Some("gdm-password".into()),
                 structured_errors,

@@ -180,6 +180,7 @@ fn verify_with_guidance_falls_back_to_authenticate_on_bad_request() {
             Request::Authenticate {
                 guidance: true,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 structured_errors: true,
                 ref user,
                 service: None,
@@ -301,6 +302,7 @@ fn detailed_guidance_streams_multi_transitions_deduplicates_and_bounds_events() 
         Request::Authenticate {
             guidance: true,
             extended_guidance: true,
+            brightness_boost_opt_in: false,
             structured_errors: true,
             ref user,
             service: None,
@@ -488,6 +490,7 @@ fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
             Request::Authenticate {
                 guidance: true,
                 extended_guidance: true,
+                brightness_boost_opt_in: false,
                 structured_errors: true,
                 ref user,
                 service: None,
@@ -516,4 +519,196 @@ fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
         }
     ));
     assert_eq!(hints, vec![LookTowardCamera, Clear]);
+}
+
+#[test]
+fn brightness_boost_frames_do_not_consume_guidance_budget_and_clear_on_drop() {
+    use crate::client::guidance::read_guided_with_flag_and_boost;
+    use crate::AuthGuidance::{CenterFace, Clear, MoveCloser};
+    use crate::MAX_GUIDANCE_EVENTS;
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // Interleave BrightnessBoost true/false with a full MAX_GUIDANCE_EVENTS (32)
+    // detailed guidance sequence: 31 alternating hints + 1 Clear = 32 guidance events,
+    // plus 2 BrightnessBoost frames that must NOT trip the 32-event ceiling.
+    let mut wire = Vec::new();
+    wire.extend_from_slice(
+        serde_json::to_string(&Response::BrightnessBoost { active: true })
+            .unwrap()
+            .as_bytes(),
+    );
+    wire.push(b'\n');
+    for i in 0..(MAX_GUIDANCE_EVENTS - 1) {
+        let hint = if i % 2 == 0 { MoveCloser } else { CenterFace };
+        wire.extend_from_slice(
+            serde_json::to_string(&Response::AuthGuidance(hint))
+                .unwrap()
+                .as_bytes(),
+        );
+        wire.push(b'\n');
+    }
+    wire.extend_from_slice(
+        serde_json::to_string(&Response::AuthGuidance(Clear))
+            .unwrap()
+            .as_bytes(),
+    );
+    wire.push(b'\n');
+    wire.extend_from_slice(
+        serde_json::to_string(&Response::BrightnessBoost { active: false })
+            .unwrap()
+            .as_bytes(),
+    );
+    wire.push(b'\n');
+    wire.extend_from_slice(RESULT);
+    server.write_all(&wire).unwrap();
+    drop(server);
+
+    let mut hints = Vec::new();
+    let mut boosts = Vec::new();
+    let (reply, saw_guidance) = read_guided_with_flag_and_boost(
+        &client,
+        deadline,
+        true,
+        |h| hints.push(h),
+        |active| boosts.push(active),
+    )
+    .expect("interleaved brightness boost must not exceed MAX_GUIDANCE_EVENTS");
+    assert!(saw_guidance);
+    assert_eq!(hints.len(), MAX_GUIDANCE_EVENTS);
+    assert_eq!(hints.last(), Some(&Clear));
+    assert_eq!(boosts, vec![true, false]);
+    assert!(matches!(reply, Response::AuthResult { granted: true, .. }));
+
+    // Abrupt EOF while boost is active still notifies false on exit.
+    let (client2, mut server2) = UnixStream::pair().unwrap();
+    let mut wire2 = serde_json::to_vec(&Response::BrightnessBoost { active: true }).unwrap();
+    wire2.push(b'\n');
+    server2.write_all(&wire2).unwrap();
+    drop(server2);
+    let mut boosts2 = Vec::new();
+    assert!(read_guided_with_flag_and_boost(
+        &client2,
+        deadline,
+        true,
+        |_| {},
+        |active| boosts2.push(active),
+    )
+    .is_err());
+    assert_eq!(boosts2, vec![true, false]);
+
+    // Legacy / non-opt-in guidance reader rejects unsolicited BrightnessBoost frames.
+    let (client3, mut server3) = UnixStream::pair().unwrap();
+    let mut wire3 = serde_json::to_vec(&Response::BrightnessBoost { active: true }).unwrap();
+    wire3.push(b'\n');
+    wire3.extend_from_slice(RESULT);
+    server3.write_all(&wire3).unwrap();
+    drop(server3);
+    let err = super::guidance::read_detailed_guided(&client3, deadline, |_| {}).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn authenticate_with_brightness_boost_round_trips_and_rejects_non_opt_in() {
+    let _guard = crate::testenv::lock();
+
+    // Rejects Authenticate without brightness_boost_opt_in: true and non-Authenticate requests.
+    let non_opt_in = Request::Authenticate {
+        guidance: false,
+        extended_guidance: false,
+        structured_errors: true,
+        brightness_boost_opt_in: false,
+        user: "alice".into(),
+        service: Some("login".into()),
+        intent_confirmation: None,
+    };
+    assert_eq!(
+        authenticate_with_brightness_boost(&non_opt_in, Duration::from_secs(1), |_| {}, |_| {})
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        authenticate_with_brightness_boost(&Request::Ping, Duration::from_secs(1), |_| {}, |_| {})
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    let path =
+        std::env::temp_dir().join(format!("irlume-boost-client-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let prev = std::env::var_os("IRLUME_SOCKET");
+    std::env::set_var("IRLUME_SOCKET", &path);
+
+    let server = std::thread::spawn(move || {
+        // Connection 1: BrightnessBoost(true) + AuthGuidance + AuthResult (terminal reply restores false).
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&s1).read_line(&mut line1).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line1).unwrap(),
+            Request::Authenticate {
+                brightness_boost_opt_in: true,
+                guidance: true,
+                extended_guidance: true,
+                ..
+            }
+        ));
+        let mut w1 = serde_json::to_vec(&Response::BrightnessBoost { active: true }).unwrap();
+        w1.push(b'\n');
+        w1.extend_from_slice(SHOW);
+        w1.extend_from_slice(RESULT);
+        s1.write_all(&w1).unwrap();
+        drop(s1);
+
+        // Connection 2: BrightnessBoost(true) followed by abrupt EOF -> restores false on exit.
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(&s2).read_line(&mut line2).unwrap();
+        let mut w2 = serde_json::to_vec(&Response::BrightnessBoost { active: true }).unwrap();
+        w2.push(b'\n');
+        s2.write_all(&w2).unwrap();
+        drop(s2);
+    });
+
+    let opt_in = Request::Authenticate {
+        guidance: true,
+        extended_guidance: true,
+        structured_errors: true,
+        brightness_boost_opt_in: true,
+        user: "alice".into(),
+        service: Some("login".into()),
+        intent_confirmation: None,
+    };
+    let mut hints = Vec::new();
+    let mut boosts = Vec::new();
+    let reply = authenticate_with_brightness_boost(
+        &opt_in,
+        Duration::from_secs(2),
+        |h| hints.push(h),
+        |b| boosts.push(b),
+    )
+    .expect("opted-in Authenticate with BrightnessBoost should complete");
+    assert!(matches!(reply, Response::AuthResult { granted: true, .. }));
+    assert_eq!(hints, vec![LookTowardCamera, Clear]);
+    assert_eq!(boosts, vec![true, false]);
+
+    let mut boosts_eof = Vec::new();
+    assert!(authenticate_with_brightness_boost(
+        &opt_in,
+        Duration::from_secs(2),
+        |_| {},
+        |b| boosts_eof.push(b),
+    )
+    .is_err());
+    assert_eq!(boosts_eof, vec![true, false]);
+
+    server.join().unwrap();
+    match prev {
+        Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+        None => std::env::remove_var("IRLUME_SOCKET"),
+    }
+    let _ = std::fs::remove_file(&path);
 }

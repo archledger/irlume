@@ -180,6 +180,7 @@ mod request_preparation_gates {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     user: user.clone(),
                     service: Some("kscreensaver".into()),
                     structured_errors: false,
@@ -656,6 +657,7 @@ mod request_preparation_gates {
         let request = |service: &str| Request::Authenticate {
             guidance: false,
             extended_guidance: false,
+            brightness_boost_opt_in: false,
             user: user.clone(), service: Some(service.into()), structured_errors: false, intent_confirmation: None,
         };
         let response = dispatch(request("gdm-password"), &peer(0), &mut engine);

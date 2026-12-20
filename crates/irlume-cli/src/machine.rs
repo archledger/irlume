@@ -2354,6 +2354,7 @@ fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Respo
             &Request::Authenticate {
                 guidance: false,
                 extended_guidance: false,
+                brightness_boost_opt_in: false,
                 user,
                 service: None,
                 intent_confirmation: None,
@@ -3084,6 +3085,7 @@ mod tests {
                 Request::Authenticate {
                     guidance: false,
                     extended_guidance: false,
+                    brightness_boost_opt_in: false,
                     structured_errors: true,
                     ref user,
                     service: None,

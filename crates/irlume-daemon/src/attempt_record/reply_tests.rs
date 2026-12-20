@@ -338,3 +338,169 @@ fn armed_early_send_error_files_once_before_ordinary_failure() {
         assert_eq!(latest.cause, Some(OutcomeCause::Cancelled));
     }
 }
+
+/// Fill the socket's send buffer, as a client that stopped reading does.
+fn fill_send_buffer(socket: &UnixStream) {
+    let mut socket = socket;
+    socket.set_nonblocking(true).unwrap();
+    let mut filled = 0usize;
+    // Large writes first, then single bytes, until not even one byte fits.
+    for chunk in [4096, 1] {
+        loop {
+            match std::io::Write::write(&mut socket, &[0; 4096][..chunk]) {
+                Ok(n) if n != 0 => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => panic!("socket fixture {other:?}"),
+            }
+            assert!(filled < 8_000_000);
+        }
+    }
+    socket.set_nonblocking(false).unwrap();
+}
+
+/// Run the waiter for an opted-in verification whose brightness boost the
+/// client has already been shown, then hand it the worker's reply. Returns
+/// the waiter's result, how long it held the reply and the later bytes.
+fn boosted_reply_delivery(
+    reply: impl FnOnce() -> crate::WorkerReply,
+    connection_timeout: Option<std::time::Duration>,
+    slow_reader: bool,
+) -> (std::io::Result<()>, std::time::Duration, Vec<u8>) {
+    use irlume_common::diagnostics::DiagnosticSink;
+    let mut scope = crate::diagnostics::DiagnosticState::default()
+        .begin(irlume_common::diagnostics::OperationClass::Authentication);
+    let (tx, rx, wake) = crate::worker_wait::channel(true);
+    let mut wake = wake.unwrap();
+    wake.enable_brightness_boost(&mut scope);
+    scope.brightness_boost(true);
+    let (server, client) = UnixStream::pair().unwrap();
+    server.set_write_timeout(connection_timeout).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let filler = server.try_clone().unwrap();
+    let link = crate::ClientLink::default();
+    assert!(link.claim());
+    let stop = crate::arbiter::CancelToken::new();
+    std::thread::scope(|threads| {
+        let waiter = threads.spawn(|| {
+            crate::worker_wait::wait_verification(
+                server,
+                rx,
+                &link,
+                &stop,
+                wake,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+        });
+        let mut reader = BufReader::new(&client);
+        let mut shown = String::new();
+        reader.read_line(&mut shown).unwrap();
+        assert_eq!(shown, "{\"BrightnessBoost\":{\"active\":true}}\n");
+        if slow_reader {
+            fill_send_buffer(&filler);
+        }
+        let reply = reply();
+        link.released();
+        let handed = Instant::now();
+        assert!(tx.send(reply).is_ok());
+        let result = waiter.join().unwrap();
+        let held = handed.elapsed();
+        drop(filler);
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+        (result, held, rest)
+    })
+}
+
+/// Build the reply under a chosen authentication window.
+fn reply_with_window(state: &ReplyState, window_ms: &str) -> crate::WorkerReply {
+    let previous = std::env::var_os("IRLUME_GRACE_MS");
+    std::env::set_var("IRLUME_GRACE_MS", window_ms);
+    let reply = state.reply(false);
+    match previous {
+        Some(value) => std::env::set_var("IRLUME_GRACE_MS", value),
+        None => std::env::remove_var("IRLUME_GRACE_MS"),
+    }
+    reply
+}
+
+/// A shown brightness boost is cleared inside the reply's own admitted
+/// write: a grant the final admission withholds leaves no byte after the
+/// boost, and a written grant follows its clear in that write.
+#[test]
+fn boosted_reply_clears_only_inside_its_admitted_write() {
+    if crate::test_support::isolated(
+        "attempt_record::reply_tests::boosted_reply_clears_only_inside_its_admitted_write",
+    ) {
+        return;
+    }
+    let _env = crate::tests::env_lock();
+    for expired in [false, true] {
+        let state = ReplyState::new("boosted-admission");
+        let before = state.saved().next_seq;
+        let (result, _, rest) = boosted_reply_delivery(
+            || {
+                let reply = reply_with_window(&state, if expired { "1" } else { "15000" });
+                if expired {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                reply
+            },
+            None,
+            false,
+        );
+        let saved = state.saved();
+        assert_eq!(saved.next_seq, before + 1);
+        let latest = saved.record.latest_authenticate.unwrap();
+        if expired {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+            assert_eq!(state.budget(), 1);
+            assert_eq!(latest.result, AttemptResult::Failed);
+            assert_eq!(latest.cause, Some(OutcomeCause::TimedOut));
+        } else {
+            result.unwrap();
+            let text = String::from_utf8(rest).unwrap();
+            let mut lines = text.lines();
+            assert_eq!(
+                lines.next(),
+                Some("{\"BrightnessBoost\":{\"active\":false}}")
+            );
+            assert!(crate::is_face_grant(
+                &serde_json::from_str(lines.next().unwrap()).unwrap()
+            ));
+            assert_eq!(lines.next(), None);
+            assert_eq!(state.budget(), 0);
+            assert_eq!(latest.result, AttemptResult::Granted);
+        }
+    }
+}
+
+/// A client that stopped reading cannot hold a decided grant behind the
+/// boost clear for the connection's longer write timeout: the clear shares
+/// the reply's write budget, which ends with the authentication window.
+#[test]
+fn boosted_reply_to_a_stalled_reader_ends_with_its_window() {
+    if crate::test_support::isolated(
+        "attempt_record::reply_tests::boosted_reply_to_a_stalled_reader_ends_with_its_window",
+    ) {
+        return;
+    }
+    let _env = crate::tests::env_lock();
+    let state = ReplyState::new("boosted-stalled");
+    let (result, held, rest) = boosted_reply_delivery(
+        || reply_with_window(&state, "800"),
+        Some(std::time::Duration::from_secs(4)),
+        true,
+    );
+    assert!(result.is_err());
+    assert!(
+        held < std::time::Duration::from_millis(2500),
+        "the waiter held the grant for {held:?}"
+    );
+    assert!(rest.iter().all(|byte| *byte == 0), "only the filler");
+    assert_eq!(state.budget(), 1);
+    let latest = state.saved().record.latest_authenticate.unwrap();
+    assert_eq!(latest.result, AttemptResult::Failed);
+}

@@ -208,6 +208,7 @@ impl DiagnosticState {
             finished: Arc::new(AtomicBool::new(false)),
             capture: Arc::new(Mutex::new(CaptureSpan::default())),
             guidance: None,
+            brightness_boost: None,
         }
     }
 
@@ -761,6 +762,7 @@ pub(crate) struct OperationScope {
     /// scope relays; see [`CaptureSpan`].
     capture: Arc<Mutex<CaptureSpan>>,
     pub(super) guidance: Option<Arc<VerificationHint>>,
+    pub(super) brightness_boost: Option<Arc<AtomicBool>>,
 }
 
 struct VerificationHintState {
@@ -976,6 +978,16 @@ impl DiagnosticSink for OperationScope {
     fn verification_guidance(&self, state: Option<(irlume_common::AuthGuidance, Instant)>) {
         if let Some(hint) = &self.guidance {
             hint.publish(state);
+        }
+    }
+
+    fn wants_brightness_boost(&self) -> bool {
+        self.brightness_boost.is_some()
+    }
+
+    fn brightness_boost(&self, active: bool) {
+        if let Some(flag) = &self.brightness_boost {
+            flag.store(active, Ordering::Release);
         }
     }
 

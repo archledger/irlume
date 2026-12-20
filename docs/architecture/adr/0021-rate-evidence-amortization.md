@@ -409,7 +409,9 @@ sizes, or PAD voting:
    timestamp discontinuity, `TimestampClock::Monotonic`, positive floor-passing
    `DeliveredRateEvidence`, RGB `ae_warmup_satisfied()`, and per-frame
    freshness `<= MAX_RETAINED_FRAME_AGE` (500 ms; older leading frames are
-   front-trimmed so only the fresh contiguous tail is consumed). Any transport,
+   front-trimmed so only the fresh contiguous tail is consumed). Recheck
+   age at each drain-frame delivery. If a frame expires after selection,
+   refuse the burst to avoid skipping a contributor mid-sequence. Any transport,
    continuity, privacy, lease, cancellation, or deadline error (or panic unwind
    in `process_pair_while_draining`), any stream recovery epoch advance, any
    washout ROI `clear_retained_probe_frames()`, or any corrupt observation

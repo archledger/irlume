@@ -3664,6 +3664,7 @@ fn probe_retention_runtime_enabled() -> bool {
 /// freshly dequeued frames.
 struct RetainedFrame {
     payload: Vec<u8>,
+    from_drain: bool,
     facts: frame_provenance::DequeuedBufferFacts,
     sequence: frame_provenance::SequenceObservation,
     timestamp: frame_provenance::TimestampObservation,
@@ -3765,6 +3766,7 @@ impl DrainRetention {
         payload.extend_from_slice(raw_bytes);
         self.frames.push_back(RetainedFrame {
             payload,
+            from_drain: true,
             facts,
             sequence,
             timestamp,
@@ -4610,6 +4612,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                                 }
                                 frames.push_back(RetainedFrame {
                                     payload: raw_bytes.to_vec(),
+                                    from_drain: false,
                                     facts,
                                     sequence: sequence_obs,
                                     timestamp: timestamp_obs,
@@ -4651,6 +4654,17 @@ impl<S: ValidatedStream> TrackedStream<S> {
             retained.clear();
             self.clear_retained_probe_frames();
             return Err(error);
+        }
+        // Dropping a contributor after the burst starts would splice two noncontiguous runs.
+        if retained.front().is_some_and(|frame| {
+            frame.from_drain && frame.observed_at.elapsed() > MAX_RETAINED_FRAME_AGE
+        }) {
+            retained.clear();
+            self.clear_retained_probe_frames();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "retained drain frame expired during capture",
+            ));
         }
         Ok(retained.pop_front())
     }

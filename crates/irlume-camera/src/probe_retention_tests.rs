@@ -1215,6 +1215,7 @@ fn retained_ir_frames_recheck_live_privacy_boundary_before_delivery() {
                 .iter()
                 .map(|f| RetainedFrame {
                     payload: f.payload.clone(),
+                    from_drain: false,
                     facts: f.facts.clone(),
                     sequence: f.sequence,
                     timestamp: f.timestamp,

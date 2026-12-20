@@ -190,6 +190,23 @@ fn drain_retention_front_trims_frames_older_than_max_age() {
 }
 
 #[test]
+fn drain_retention_refuses_expired_frames_after_the_burst_has_started() {
+    let _lock = crate::testenv::env_lock();
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
+    let device = "/dev/video-drain-delay";
+    let mut rgb = establish_full_window_raw_stream(contracts::StreamRole::Rgb, device, 60, 33_333);
+    for _ in 0..RGB_BURST {
+        drain_pair_frame_retaining(&mut rgb, device, true).unwrap();
+    }
+    let mut batch = rgb.take_retained_probe_frames(std::time::Instant::now());
+    assert!(rgb.pop_retained_probe_frame(&mut batch).unwrap().is_some());
+    batch[0].observed_at =
+        std::time::Instant::now() - MAX_RETAINED_FRAME_AGE - std::time::Duration::from_millis(1);
+    assert!(rgb.pop_retained_probe_frame(&mut batch).is_err());
+    assert!(batch.is_empty());
+}
+
+#[test]
 fn drain_retention_clears_on_next_disallowed_clear_gap_corruption_and_non_monotonic_clock() {
     let _lock = crate::testenv::env_lock();
     let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
@@ -515,6 +532,7 @@ fn probe_retention_preserves_newest_anchored_age_while_drain_front_trims() {
     for frame in &s.drain_retention.frames {
         probe_copy.push_back(RetainedFrame {
             payload: frame.payload.clone(),
+            from_drain: false,
             facts: frame.facts.clone(),
             sequence: frame.sequence,
             timestamp: frame.timestamp,
@@ -576,6 +594,22 @@ fn ir_drain_emitter_gates_avoid_ioctls_when_disabled_and_check_before_and_after(
         false
     }));
     assert_eq!(calls, 3);
+}
+
+#[test]
+fn paired_processing_clears_retention_when_final_control_panics() {
+    let mut clears = 0;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = paired_processing::finish_pair_while_draining(
+            &mut clears,
+            Ok(Ok(())),
+            |_| panic!("cancelled during final control check"),
+            |_| Ok(()),
+            |count| *count += 1,
+        );
+    }));
+    assert!(result.is_err());
+    assert_eq!(clears, 1);
 }
 
 #[test]

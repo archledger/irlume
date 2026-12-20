@@ -31,14 +31,12 @@ pub fn process_pair_while_draining<T>(
     ir: &mut IrSession<'_>,
     process: impl FnOnce() -> T,
 ) -> Result<T> {
-    if let Err(error) = check_pair(rgb, ir) {
-        rgb.clear_retained_probe_frames();
-        ir.clear_retained_probe_frames();
-        return Err(error);
-    }
-    let rgb_lease = rgb.cam.lease.clone();
-    let ir_lease = ir.cam.lease.clone();
+    let mut started = false;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_pair(rgb, ir)?;
+        started = true;
+        let rgb_lease = rgb.cam.lease.clone();
+        let ir_lease = ir.cam.lease.clone();
         process_with_pair_drains(
             process,
             || rgb_lease.run_active(|| rgb.discard_frame_retaining()),
@@ -49,7 +47,13 @@ pub fn process_pair_while_draining<T>(
     finish_pair_while_draining(
         &mut pair,
         result,
-        |(rgb, ir)| check_controls(rgb, ir),
+        |(rgb, ir)| {
+            if started {
+                check_controls(rgb, ir)
+            } else {
+                Ok(())
+            }
+        },
         |(rgb, ir)| check_leases(rgb, ir),
         |(rgb, ir)| {
             rgb.clear_retained_probe_frames();
@@ -65,18 +69,18 @@ pub(super) fn finish_pair_while_draining<S, T>(
     check_lease: impl FnOnce(&S) -> Result<()>,
     clear_both: impl FnOnce(&mut S),
 ) -> Result<T> {
-    let result = match result {
-        Ok(result) => result,
-        Err(panic) => {
-            clear_both(state);
-            std::panic::resume_unwind(panic);
-        }
-    };
-    let final_result = finish_processing(result, || check_control(state), || check_lease(state));
-    if final_result.is_err() {
+    let result = result.and_then(|processed| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish_processing(processed, || check_control(state), || check_lease(state))
+        }))
+    });
+    if !matches!(result, Ok(Ok(_))) {
         clear_both(state);
     }
-    final_result
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 fn check_pair(rgb: &RgbSession<'_>, ir: &IrSession<'_>) -> Result<()> {

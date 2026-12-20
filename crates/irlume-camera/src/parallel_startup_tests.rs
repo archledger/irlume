@@ -103,6 +103,7 @@ struct TestPairRateTarget {
     rgb: TrackedStream<ScriptedStartupFixture>,
     ir: TrackedStream<ScriptedStartupFixture>,
     ir_meta: Option<ir_metadata::IlluminationLog>,
+    ir_uvch: Option<ir_metadata::UvchTelemetryLog>,
     progress: Progress,
     privacy_refused: bool,
     recover_calls: usize,
@@ -129,6 +130,7 @@ impl TestPairRateTarget {
             rgb,
             ir,
             ir_meta: None,
+            ir_uvch: None,
             progress: no_progress(),
             privacy_refused: false,
             recover_calls: 0,
@@ -159,14 +161,13 @@ impl PairRateTarget for TestPairRateTarget {
         self.progress.clone()
     }
 
-    fn streams_and_meta(
-        &mut self,
-    ) -> (
-        &mut TrackedStream<Self::RgbStream>,
-        &mut TrackedStream<Self::IrStream>,
-        &mut Option<ir_metadata::IlluminationLog>,
-    ) {
-        (&mut self.rgb, &mut self.ir, &mut self.ir_meta)
+    fn streams_and_meta(&mut self) -> PairRateStreams<'_, Self::RgbStream, Self::IrStream> {
+        (
+            &mut self.rgb,
+            &mut self.ir,
+            &mut self.ir_meta,
+            &mut self.ir_uvch,
+        )
     }
 
     fn privacy_refused(&self) -> bool {
@@ -203,7 +204,7 @@ impl PairRateTarget for TestPairRateTarget {
         let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
             seen.push(sound_obs);
         };
-        let res = run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, &mut rgb_hook);
+        let res = run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, &mut self.ir_uvch, &mut rgb_hook);
         self.concurrent_rgb_hook_obs.extend(seen);
         res
     }
@@ -1256,4 +1257,34 @@ fn establish_pair_rate_invokes_post_streamon_rgb_roi_hooks_on_serial_and_paralle
     );
 
     clear_parallel_startup_blocklist();
+}
+
+#[test]
+fn paired_rate_establishment_drains_uvch_telemetry_fallback() {
+    let _env = crate::testenv::env_lock();
+    let _parallel = crate::testenv::EnvGuard::set("IRLUME_PARALLEL_STREAM_START", "0");
+    clear_parallel_startup_blocklist();
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let mut target = TestPairRateTarget::new(
+        "/dev/video-uvch-pair-rgb",
+        "/dev/video-uvch-pair-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120),
+    );
+    target.ir_uvch = Some(ir_metadata::UvchTelemetryLog::test_sentinel(events.clone()));
+
+    establish_pair_rate_target(&mut target, PairStartupOrder::RgbBeforeIr)
+        .expect("paired rate establishment succeeds");
+
+    let drains = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&e| e == "uvch-drain")
+        .count();
+    assert!(
+        drains >= rate_gate::RATE_WINDOW_CAPACITY,
+        "paired rate establishment must drain UVCH telemetry across frames, got {drains}"
+    );
 }

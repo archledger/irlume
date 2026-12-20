@@ -241,9 +241,17 @@ Set these on `irlumed.service` without rebuilding. Out-of-range or unparseable v
 | Variable | Effect | Default |
 |---|---|---|
 | `IRLUME_RGB_MOIRE_MAX` | Screen-replay moire ceiling (also listed in [Configuration reference](CONFIGURATION.md)) | `28` |
-| `IRLUME_NO_ILLUM_META=1` | Disables the IR illumination-metadata reader to isolate metadata-node issues | off |
+| `IRLUME_NO_ILLUM_META=1` | Disables both the UVCM illumination reader and the UVCH timing fallback to isolate metadata-node issues | off |
 | `IRLUME_DEBUG_IR` | Any value logs per-frame IR burst ambient-subtraction decisions | off |
 | `IRLUME_IR_MJPG` | Set `1` to opt in to the IR Phase A lab capture gate for bounded `mjpg_to_luma` decoding on descriptor-attested MJPEG-only IR nodes and on `GREY`/`MJPG` IR nodes falling back to `MJPG` without MJPG descriptor attestation when `GREY` is rejected; set `IRLUME_IR_MJPG=1` for `irlume camera census` too (not only on `irlumed.service`) so census includes MJPG descriptor evidence. Credential release remains refused as exposure unmeasurable until IR Phase B hardware PAD qualification ([ADR-0045](../architecture/adr/0045-bounded-rgb-mjpg-decode.md) §5, amended 2026-12-17) | off |
+
+With `IRLUME_LOG=debug`, an IR metadata stream that observed timing samples
+reports a `UVCM clock telemetry` or `UVCH clock telemetry` summary at teardown.
+It includes frame counts, device and transport delay estimates, clock ratio,
+and frame ID changes. UVCH supplies timing only, and each drain takes at most
+one UVCH buffer per negotiated metadata buffer so the fallback cannot hold up
+capture. These measurements do not replace capture timestamps or determine
+authentication results.
 
 ## Developer tools, capture overlap, and stream failures
 

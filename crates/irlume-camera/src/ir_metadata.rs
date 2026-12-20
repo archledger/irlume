@@ -68,7 +68,6 @@ const UVCM: u32 = fourcc(b"UVCM");
 /// `V4L2_META_FMT_UVC`, four character code `UVCH`. The kernel's default and
 /// what a device falls back to when it does not recognise a requested format,
 /// which makes it the value that proves a request was refused.
-#[cfg(test)]
 const UVCH: u32 = fourcc(b"UVCH");
 
 /// `MetadataId_CaptureStats` from Microsoft's UVC 1.5 extensions (section 2.2.3.4.1).
@@ -279,6 +278,502 @@ pub struct ParsedFrameMetadata {
     pub capture_stats: Option<FrameCaptureStats>,
 }
 
+/// UVC payload header `bmHeaderInfo` bit flags (UVC 1.50 Table 2-6).
+const UVC_HDR_FID: u8 = 1;
+const UVC_HDR_EOF: u8 = 1 << 1;
+const UVC_HDR_PTS: u8 = 1 << 2;
+const UVC_HDR_SCR: u8 = 1 << 3;
+const UVC_HDR_STI: u8 = 1 << 5;
+const UVC_HDR_ERR: u8 = 1 << 6;
+const UVC_HDR_EOH: u8 = 1 << 7;
+
+/// Mask for the 11-bit USB SOF counter in `uvc_meta_buf.sof` and `SCR[42:32]`.
+const UVC_SOF_MASK: u16 = 0x07FF;
+/// Mask for the 5 reserved bits `SCR[47:43]` (UVC 1.50 section 2.4.3.3).
+const UVC_SCR_RESERVED_MASK: u16 = 0xF800;
+
+/// Timing fields extracted from one UVC metadata buffer (`UVCH` or `UVCM`).
+///
+/// Public for the fuzz harness only (#568); production consumers observe
+/// timing samples through the metadata stream telemetry path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvcTimingSample {
+    /// Frame ID bit (`bmHeaderInfo & 0x01`), verified constant across all
+    /// packets in the frame.
+    pub fid: u8,
+    /// Presentation timestamp (`PTS`, 32-bit device ticks), when carried.
+    pub pts: Option<u32>,
+    /// Host kernel timestamp (`uvc_meta_buf.ns`, nanoseconds) from the anchor
+    /// packet (the first packet carrying a valid `SCR`, or else the first
+    /// packet in the frame).
+    pub host_ns: u64,
+    /// Host 11-bit USB SOF counter (`uvc_meta_buf.sof & 0x07FF`) from the
+    /// anchor packet.
+    pub host_sof: u16,
+    /// Source Clock Reference device clock (`SCR[31:0]`) from the first packet
+    /// carrying a valid `SCR`, or `None` if no valid `SCR` was present or any
+    /// packet had non-zero reserved bits `SCR[47:43]`.
+    pub scr_stc: Option<u32>,
+    /// Source Clock Reference 11-bit USB SOF token counter (`SCR[42:32]`) from
+    /// the first packet carrying a valid `SCR`, or `None` if unavailable or
+    /// invalidated by non-zero reserved bits `SCR[47:43]`.
+    pub scr_sof: Option<u16>,
+    /// `true` when any packet in the frame carried `SCR` with non-zero
+    /// reserved bits `SCR[47:43]` (UVC 1.50 section 2.4.3.3).
+    pub scr_reserved_nonzero: bool,
+}
+
+/// Extract UVC timing from a buffer of complete payload headers (`UVCM`).
+///
+/// Rejects empty buffers and malformed payload framing identically to
+/// [`parse_frame_metadata`]: `length < 2`, `ERR` (`0x40`), missing `EOH`
+/// (`0x80`), still-image `STI` (`0x20`), conflicting `FID` (`0x01`),
+/// continuation after `EOF` (`0x02`), conflicting intra-frame `PTS` (`0x04`),
+/// and truncated headers or bodies.
+///
+/// When `SCR[47:43]` reserved bits are non-zero (UVC 1.50 section 2.4.3.3),
+/// only `scr_stc` and `scr_sof` are invalidated (`None`) and
+/// `scr_reserved_nonzero` is set to `true`; [`parse_frame_metadata`] is
+/// unaffected so `FrameIllumination` and `CaptureStats` remain intact on
+/// quirky firmware.
+///
+/// Public for the fuzz harness only (#568).
+pub fn parse_uvc_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
+    parse_timing_sample(buf, UVCM)
+}
+
+/// Extract timing from `UVCH`, where the driver strips vendor extensions.
+/// Public for the fuzz harness only (#568).
+pub fn parse_uvch_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
+    parse_timing_sample(buf, UVCH)
+}
+
+fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
+    let mut at = 0usize;
+    let mut fid = None;
+    let mut frame_pts = None;
+    let mut ended = false;
+    let mut first_host: Option<(u64, u16)> = None;
+    let mut first_valid_scr: Option<(u64, u16, u32, u16)> = None;
+    let mut scr_reserved_nonzero = false;
+
+    while at < buf.len() {
+        let body_start = at.checked_add(UVC_META_BUF_HEADER)?;
+        if body_start > buf.len() {
+            return None;
+        }
+        let host_ns = u64::from_le_bytes(buf[at..at + 8].try_into().ok()?);
+        let host_sof = u16::from_le_bytes(buf[at + 8..at + 10].try_into().ok()?) & UVC_SOF_MASK;
+        let length = usize::from(buf[at + 10]);
+        let flags = buf[at + 11];
+        if length < 2
+            || flags & UVC_HDR_ERR != 0
+            || flags & UVC_HDR_EOH == 0
+            || flags & UVC_HDR_STI != 0
+        {
+            return None;
+        }
+        if ended || fid.is_some_and(|first| first != flags & UVC_HDR_FID) {
+            return None;
+        }
+        fid = Some(flags & UVC_HDR_FID);
+        ended = flags & UVC_HDR_EOF != 0;
+        if first_host.is_none() {
+            first_host = Some((host_ns, host_sof));
+        }
+
+        let scr_offset = if flags & UVC_HDR_PTS != 0 { 4 } else { 0 };
+        let standard = scr_offset + if flags & UVC_HDR_SCR != 0 { 6 } else { 0 };
+        if length - 2 < standard {
+            return None;
+        }
+        // uvc_video_decode_meta keeps the camera's bHeaderLength in UVCH
+        // even when it copies only the standard fields into the buffer.
+        let copied = if format == UVCH { standard } else { length - 2 };
+        let body_end = body_start.checked_add(copied)?;
+        let body = buf.get(body_start..body_end)?;
+        if flags & UVC_HDR_PTS != 0 {
+            let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
+            if frame_pts.is_some_and(|first| first != pts) {
+                return None;
+            }
+            frame_pts = Some(pts);
+        }
+        if flags & UVC_HDR_SCR != 0 {
+            let scr = body.get(scr_offset..scr_offset + 6)?;
+            let stc = u32::from_le_bytes(scr[0..4].try_into().ok()?);
+            let scr_hi = u16::from_le_bytes(scr[4..6].try_into().ok()?);
+            if scr_hi & UVC_SCR_RESERVED_MASK != 0 {
+                scr_reserved_nonzero = true;
+            } else if first_valid_scr.is_none() {
+                first_valid_scr = Some((host_ns, host_sof, stc, scr_hi & UVC_SOF_MASK));
+            }
+        }
+        at = body_end;
+    }
+
+    let fid = fid?;
+    let (first_host_ns, first_host_sof) = first_host?;
+    let (host_ns, host_sof, scr_stc, scr_sof) = if scr_reserved_nonzero {
+        (first_host_ns, first_host_sof, None, None)
+    } else if let Some((h_ns, h_sof, stc, s_sof)) = first_valid_scr {
+        (h_ns, h_sof, Some(stc), Some(s_sof))
+    } else {
+        (first_host_ns, first_host_sof, None, None)
+    };
+    Some(UvcTimingSample {
+        fid,
+        pts: frame_pts,
+        host_ns,
+        host_sof,
+        scr_stc,
+        scr_sof,
+        scr_reserved_nonzero,
+    })
+}
+
+/// Signed shortest wrap-safe difference `(new - old)` modulo `modulus`, in
+/// `(-(modulus / 2)..=(modulus / 2))`, computed in `i128` without overflow.
+///
+/// Returns `None` unless `2 <= modulus <= 2^32`, `new < modulus`, and
+/// `old < modulus`.
+///
+/// Public for the fuzz harness only (#568).
+#[must_use]
+pub fn wrap_delta(new: u32, old: u32, modulus: u64) -> Option<i64> {
+    if !(2..=(1u64 << 32)).contains(&modulus)
+        || u64::from(new) >= modulus
+        || u64::from(old) >= modulus
+    {
+        return None;
+    }
+    let m = i128::from(modulus);
+    let half = m / 2;
+    let mut diff = i128::from(new) - i128::from(old);
+    if diff > half {
+        diff -= m;
+    } else if diff < -half {
+        diff += m;
+    }
+    i64::try_from(diff).ok()
+}
+
+/// Re-read a symmetric [`wrap_delta`] `SCR.STC` step around the advance the
+/// nominal clock predicts for `d_sof_ms`, so a forward step longer than half
+/// the modulus is not taken for a backward jump.
+///
+/// Under the FAQ 2.23 one-second modulus this reads rates from
+/// `1 - 500 / d_sof_ms` up to, not including, `1 + 500 / d_sof_ms` times
+/// nominal (0.0x to under 2.0x at the 500 ms anchor gap limit, so a frozen
+/// STC still reads 0); faster clocks alias and cannot be told apart from a
+/// wrap. The `2^32` modulus is unaffected in practice. The caller uses the
+/// result only for `1..=500` ms steps.
+fn stc_step_near_nominal(d_stc: i64, d_sof_ms: i64, clock_frequency_hz: u32, modulus: u64) -> i128 {
+    let d_stc = i128::from(d_stc);
+    let modulus = i128::from(modulus);
+    let nominal = i128::from(d_sof_ms) * i128::from(clock_frequency_hz) / 1000;
+    if (d_stc - nominal) * 2 < -modulus {
+        d_stc + modulus
+    } else {
+        d_stc
+    }
+}
+
+/// Accepted range for UVC device-side delay `(SCR.STC - PTS)` in nanoseconds.
+const DEVICE_DELAY_MIN_NS: i128 = -50_000_000;
+const DEVICE_DELAY_MAX_NS: i128 = 500_000_000;
+/// Accepted range for USB transport delay `(host_sof - SCR.SOF)` in ms.
+const TRANSPORT_DELAY_MIN_MS: i64 = -50;
+const TRANSPORT_DELAY_MAX_MS: i64 = 500;
+/// Maximum consecutive-frame `SCR.SOF` step accumulated into FAQ 2.12 ratio.
+const SCR_ANCHOR_MAX_GAP_MS: i64 = 500;
+/// Maximum host monotonic elapsed time (`uvc_meta_buf.ns`) between consecutive
+/// `SCR` anchors before discarding wrapped 11-bit `SOF` (2048 ms cycle) deltas.
+/// Strictly below half a `SOF` cycle (`1024 ms`) while absorbing USB IRQ jitter
+/// around a legitimate `500 ms` frame gap.
+const SCR_ANCHOR_MAX_HOST_GAP_NS: u64 = 750_000_000;
+/// Minimum accumulated `SCR.SOF` window (ms) before evaluating FAQ 2.12 ratio.
+const SLAVE_RATIO_MIN_SOF_MS: i128 = 2000;
+
+/// Snapshot of diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry over a stream.
+///
+/// Strictly diagnostic; never replaces kernel `CLOCK_MONOTONIC` timestamps or
+/// fails closed on capture.
+///
+/// Public for the fuzz harness only (#568).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvcClockTelemetrySnapshot {
+    /// UVC `VC_HEADER.dwClockFrequency` in Hz (`0` when unknown).
+    pub clock_frequency_hz: u32,
+    /// Latched `PTS` wrap modulus (`Some(dwClockFrequency)` under FAQ 2.23,
+    /// or `None` for standard `2^32`).
+    pub pts_wrap: Option<u64>,
+    /// Latched `SCR.STC` wrap modulus (`Some(dwClockFrequency)` under FAQ 2.23,
+    /// or `None` for standard `2^32`).
+    pub stc_wrap: Option<u64>,
+    /// Device delay `(SCR.STC - PTS)` in nanoseconds from the most recent
+    /// frame, when valid and strictly within `[-50_000_000, 500_000_000]`.
+    pub device_delay_ns: Option<i64>,
+    /// Transport delay `(host_sof - SCR.SOF)` in milliseconds from the most
+    /// recent frame, when valid and strictly within `[-50, 500]`.
+    pub transport_delay_ms: Option<i32>,
+    /// Unwrapped `SCR.STC` ticks accumulated across consecutive valid `SCR` frames.
+    pub accum_stc_ticks: i128,
+    /// Unwrapped `SCR.SOF` milliseconds accumulated across consecutive valid `SCR` frames.
+    pub accum_sof_ms: i128,
+    /// FAQ 2.12 ratio of observed `SCR.STC` rate to `dwClockFrequency`,
+    /// evaluated strictly when `accum_sof_ms >= 2000` and `clock_frequency_hz > 0`.
+    pub clock_slave_ratio: Option<f64>,
+    /// `true` when `clock_slave_ratio` is evaluated and outside `0.8..=1.2`.
+    pub clock_slope_out_of_range: bool,
+    /// Count of cross-frame `FID` bit toggles observed.
+    pub fid_alternations: u64,
+    /// Count of consecutive frames with unchanged `FID` bit (non-fatal telemetry).
+    pub fid_same_count: u64,
+    /// Total valid [`UvcTimingSample`] frames observed.
+    pub frames_observed: u64,
+    /// Frames with non-zero reserved bits `SCR[47:43]`.
+    pub scr_reserved_nonzero_frames: u64,
+}
+
+/// Stateful, overflow-free (`i128`) UVC `PTS`/`SCR`/`FID` clock telemetry
+/// tracker implementing FAQ 2.23 dual-wraparound latching and FAQ 2.12 slave
+/// clock ratio monitoring.
+///
+/// Public for the fuzz harness only (#568).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UvcClockTelemetry {
+    clock_frequency_hz: u32,
+    pts_wrap: Option<u64>,
+    stc_wrap: Option<u64>,
+    last_pts: Option<u32>,
+    last_stc: Option<u32>,
+    last_scr_anchor: Option<(u32, u16, u64)>,
+    device_delay_ns: Option<i64>,
+    transport_delay_ms: Option<i32>,
+    accum_stc_ticks: i128,
+    accum_sof_ms: i128,
+    last_fid: Option<u8>,
+    fid_alternations: u64,
+    fid_same_count: u64,
+    frames_observed: u64,
+    scr_reserved_nonzero_frames: u64,
+}
+
+impl UvcClockTelemetry {
+    /// Create a fresh telemetry tracker for a stream whose VideoControl header
+    /// advertises `clock_frequency_hz` (`0` when unknown).
+    #[must_use]
+    pub const fn new(clock_frequency_hz: u32) -> Self {
+        Self {
+            clock_frequency_hz,
+            pts_wrap: None,
+            stc_wrap: None,
+            last_pts: None,
+            last_stc: None,
+            last_scr_anchor: None,
+            device_delay_ns: None,
+            transport_delay_ms: None,
+            accum_stc_ticks: 0,
+            accum_sof_ms: 0,
+            last_fid: None,
+            fid_alternations: 0,
+            fid_same_count: 0,
+            frames_observed: 0,
+            scr_reserved_nonzero_frames: 0,
+        }
+    }
+
+    fn update_counter_wrap(
+        wrap: &mut Option<u64>,
+        last: &mut Option<u32>,
+        new: u32,
+        clock_frequency_hz: u32,
+    ) {
+        if clock_frequency_hz >= 10 {
+            let clk = u64::from(clock_frequency_hz);
+            if u64::from(new) >= clk {
+                *wrap = None;
+            } else if let Some(old) = *last {
+                let clk128 = u128::from(clk);
+                if u128::from(old) * 10 >= clk128 * 9
+                    && u64::from(old) < clk
+                    && u128::from(new) * 10 < clk128
+                {
+                    *wrap = Some(clk);
+                }
+            }
+        }
+        *last = Some(new);
+    }
+
+    /// Observe one parsed UVC frame timing sample.
+    pub fn observe(&mut self, sample: UvcTimingSample) {
+        self.frames_observed = self.frames_observed.saturating_add(1);
+        if sample.scr_reserved_nonzero {
+            self.scr_reserved_nonzero_frames = self.scr_reserved_nonzero_frames.saturating_add(1);
+        }
+        if let Some(prev_fid) = self.last_fid {
+            if prev_fid != sample.fid {
+                self.fid_alternations = self.fid_alternations.saturating_add(1);
+            } else {
+                self.fid_same_count = self.fid_same_count.saturating_add(1);
+            }
+        }
+        self.last_fid = Some(sample.fid);
+
+        if let Some(pts) = sample.pts {
+            Self::update_counter_wrap(
+                &mut self.pts_wrap,
+                &mut self.last_pts,
+                pts,
+                self.clock_frequency_hz,
+            );
+        } else {
+            // Clear across missing PTS frames so a long absence cannot falsely
+            // trigger FAQ 2.23 1-second wraparound latching on the next frame.
+            self.last_pts = None;
+        }
+        if let Some(stc) = sample.scr_stc {
+            Self::update_counter_wrap(
+                &mut self.stc_wrap,
+                &mut self.last_stc,
+                stc,
+                self.clock_frequency_hz,
+            );
+        } else {
+            // Clear across missing/invalid SCR frames (including SCR[47:43] != 0)
+            // so a gap cannot falsely latch `stc_wrap = Some(dwClockFrequency)`.
+            self.last_stc = None;
+        }
+
+        self.device_delay_ns = if self.clock_frequency_hz > 0 {
+            match (sample.pts, sample.scr_stc) {
+                (Some(pts), Some(scr_stc)) => {
+                    let clk = u64::from(self.clock_frequency_hz);
+                    let modulus = if (self.pts_wrap.is_some() || self.stc_wrap.is_some())
+                        && u64::from(pts) < clk
+                        && u64::from(scr_stc) < clk
+                    {
+                        clk
+                    } else {
+                        1u64 << 32
+                    };
+                    wrap_delta(scr_stc, pts, modulus)
+                        .map(|delta_ticks| {
+                            (i128::from(delta_ticks) * 1_000_000_000i128)
+                                / i128::from(self.clock_frequency_hz)
+                        })
+                        .filter(|ns| (DEVICE_DELAY_MIN_NS..=DEVICE_DELAY_MAX_NS).contains(ns))
+                        .and_then(|ns| i64::try_from(ns).ok())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        self.transport_delay_ms = sample.scr_sof.and_then(|scr_sof| {
+            wrap_delta(
+                u32::from(sample.host_sof & UVC_SOF_MASK),
+                u32::from(scr_sof & UVC_SOF_MASK),
+                2048,
+            )
+            .filter(|ms| (TRANSPORT_DELAY_MIN_MS..=TRANSPORT_DELAY_MAX_MS).contains(ms))
+            .and_then(|ms| i32::try_from(ms).ok())
+        });
+
+        match (sample.scr_stc, sample.scr_sof) {
+            (Some(stc), Some(sof)) => {
+                let sof_11 = sof & UVC_SOF_MASK;
+                if let Some((prev_stc, prev_sof, prev_host_ns)) = self.last_scr_anchor {
+                    let host_gap_ok = sample
+                        .host_ns
+                        .checked_sub(prev_host_ns)
+                        .is_some_and(|dt_ns| dt_ns <= SCR_ANCHOR_MAX_HOST_GAP_NS);
+                    if host_gap_ok {
+                        let stc_modulus = self
+                            .stc_wrap
+                            .filter(|&m| u64::from(stc) < m && u64::from(prev_stc) < m)
+                            .unwrap_or(1u64 << 32);
+                        if let (Some(d_stc), Some(d_sof)) = (
+                            wrap_delta(stc, prev_stc, stc_modulus),
+                            wrap_delta(u32::from(sof_11), u32::from(prev_sof), 2048),
+                        ) {
+                            if d_sof == 0 && d_stc >= 0 {
+                                // Two consecutive frames inside the same 1 ms USB SOF tick:
+                                // retain the existing anchor so ticks from this interval are
+                                // accounted when SOF advances instead of being dropped.
+                                return;
+                            }
+                            let d_stc = stc_step_near_nominal(
+                                d_stc,
+                                d_sof,
+                                self.clock_frequency_hz,
+                                stc_modulus,
+                            );
+                            if d_stc >= 0 && (1..=SCR_ANCHOR_MAX_GAP_MS).contains(&d_sof) {
+                                // Guard against single-frame STC jump glitches (> 10x nominal
+                                // clock rate) poisoning the session-wide accumulator, while
+                                // keeping 0.0x..=10.0x drift that the STC modulus can resolve
+                                // (see `stc_step_near_nominal`).
+                                let plausible_step = self.clock_frequency_hz == 0
+                                    || d_stc * 1000
+                                        <= i128::from(d_sof)
+                                            * i128::from(self.clock_frequency_hz)
+                                            * 10;
+                                if plausible_step {
+                                    self.accum_stc_ticks =
+                                        self.accum_stc_ticks.saturating_add(d_stc);
+                                    self.accum_sof_ms =
+                                        self.accum_sof_ms.saturating_add(i128::from(d_sof));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.last_scr_anchor = Some((stc, sof_11, sample.host_ns));
+            }
+            _ => {
+                self.last_scr_anchor = None;
+            }
+        }
+    }
+
+    /// Return a summary snapshot of all accumulated UVC clock telemetry.
+    #[must_use]
+    pub fn snapshot(&self) -> UvcClockTelemetrySnapshot {
+        let (clock_slave_ratio, clock_slope_out_of_range) =
+            if self.accum_sof_ms >= SLAVE_RATIO_MIN_SOF_MS && self.clock_frequency_hz > 0 {
+                let numerator = (self.accum_stc_ticks as f64) * 1000.0;
+                let denominator = (self.accum_sof_ms as f64) * f64::from(self.clock_frequency_hz);
+                let ratio = numerator / denominator;
+                if ratio.is_finite() {
+                    (Some(ratio), !(0.8..=1.2).contains(&ratio))
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+        UvcClockTelemetrySnapshot {
+            clock_frequency_hz: self.clock_frequency_hz,
+            pts_wrap: self.pts_wrap,
+            stc_wrap: self.stc_wrap,
+            device_delay_ns: self.device_delay_ns,
+            transport_delay_ms: self.transport_delay_ms,
+            accum_stc_ticks: self.accum_stc_ticks,
+            accum_sof_ms: self.accum_sof_ms,
+            clock_slave_ratio,
+            clock_slope_out_of_range,
+            fid_alternations: self.fid_alternations,
+            fid_same_count: self.fid_same_count,
+            frames_observed: self.frames_observed,
+            scr_reserved_nonzero_frames: self.scr_reserved_nonzero_frames,
+        }
+    }
+}
+
 /// Read Microsoft UVC 1.5 metadata items out of one metadata buffer in a single pass.
 ///
 /// uvcvideo hands each buffer as `struct uvc_meta_buf`, packed:
@@ -308,13 +803,6 @@ pub struct ParsedFrameMetadata {
 /// Returns `Some(ParsedFrameMetadata { illumination: None, capture_stats: None })`
 /// for a well-formed frame carrying no recognized standard items.
 pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
-    const FID: u8 = 1;
-    const EOF: u8 = 1 << 1;
-    const PTS: u8 = 1 << 2;
-    const SCR: u8 = 1 << 3;
-    const STI: u8 = 1 << 5;
-    const ERR: u8 = 1 << 6;
-    const EOH: u8 = 1 << 7;
     // Allocation is bounded by supplied bytes, never by a device-declared item
     // size. Production passes at most one mapped metadata buffer.
     let mut extra = Vec::new();
@@ -334,27 +822,31 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
         // UVC 1.50 Table 2-6 requires EOH=1 on single-byte BFH[0] headers
         // (EOH=0 introduces extra BFH[k] bytes before PTS/SCR/TLV), and STI=1
         // marks still-image packets rather than streaming video frames.
-        if length < 2 || flags & ERR != 0 || flags & EOH == 0 || flags & STI != 0 {
+        if length < 2
+            || flags & UVC_HDR_ERR != 0
+            || flags & UVC_HDR_EOH == 0
+            || flags & UVC_HDR_STI != 0
+        {
             return None;
         }
         // An empty preceding image can leave different wire frames in one
         // kernel metadata buffer. The retained headers must agree themselves.
-        if ended || fid.is_some_and(|first| first != flags & FID) {
+        if ended || fid.is_some_and(|first| first != flags & UVC_HDR_FID) {
             return None;
         }
-        fid = Some(flags & FID);
-        ended = flags & EOF != 0;
+        fid = Some(flags & UVC_HDR_FID);
+        ended = flags & UVC_HDR_EOF != 0;
         let body_end = body_start.checked_add(length - 2)?;
         let body = buf.get(body_start..body_end)?;
-        if flags & PTS != 0 {
+        if flags & UVC_HDR_PTS != 0 {
             let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
             if frame_pts.is_some_and(|first| first != pts) {
                 return None;
             }
             frame_pts = Some(pts);
         }
-        let standard =
-            (if flags & PTS != 0 { 4 } else { 0 }) + (if flags & SCR != 0 { 6 } else { 0 });
+        let standard = (if flags & UVC_HDR_PTS != 0 { 4 } else { 0 })
+            + (if flags & UVC_HDR_SCR != 0 { 6 } else { 0 });
         extra.extend_from_slice(body.get(standard..)?);
         at = body_end;
     }
@@ -493,6 +985,14 @@ fn metadata_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<ParsedFrameMe
         return None;
     }
     parse_frame_metadata(bytes)
+}
+
+fn timing_in_dequeued_buffer(bytes: &[u8], flags: u32, format: u32) -> Option<UvcTimingSample> {
+    const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
+    if flags & V4L2_BUF_FLAG_ERROR != 0 {
+        return None;
+    }
+    parse_timing_sample(bytes, format)
 }
 
 #[cfg(test)]
@@ -807,6 +1307,9 @@ pub(crate) struct IlluminationLog {
     /// The node's path as journal-safe device text (`camera_text`); it is
     /// only ever printed, never opened.
     device: String,
+    /// Metadata fourcc negotiated on this queue (`UVCM` for illumination logs,
+    /// `UVCH` when owned by [`UvchTelemetryLog`]).
+    format_fourcc: u32,
     buffers: Vec<MappedBuffer>,
     /// Parsed standard metadata by image-buffer timestamp in microseconds.
     /// Timestamp rather than dequeue order or sequence: it was measured
@@ -814,6 +1317,9 @@ pub(crate) struct IlluminationLog {
     /// metadata buffer. Ordered by timestamp so bounded draining evicts the
     /// oldest timestamps first.
     by_timestamp: std::collections::BTreeMap<i64, ParsedFrameMetadata>,
+    /// Diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry observed across every
+    /// sound dequeued metadata buffer before TLV filtering.
+    clock_telemetry: UvcClockTelemetry,
     /// What the metadata node was set to before we changed it, so it can be
     /// put back; the format persists across close and would otherwise be left
     /// changed for the next process to open this camera.
@@ -848,6 +1354,16 @@ pub(crate) enum MetadataSelection<'a> {
     Absent,
 }
 
+/// Outcome of attempting to open a `UVCM` [`IlluminationLog`], distinguishing
+/// "no `UVCM` sibling offered" from "`UVCM` offered and failed during `start()`"
+/// so callers never reopen a node left in `FormatChange::Uncertain` for a
+/// `UVCH` fallback.
+pub(crate) enum IlluminationOpenOutcome {
+    Opened(Box<IlluminationLog>),
+    NotOffered,
+    FailedAfterOffer,
+}
+
 impl IlluminationLog {
     pub(crate) fn with_producer(mut self, producer: crate::capture_shutdown::Producer) -> Self {
         self.producer = Some(producer);
@@ -856,6 +1372,14 @@ impl IlluminationLog {
     pub(crate) fn with_timing(mut self, timing: crate::capture_timing::Recorder) -> Self {
         self.timing = timing;
         self
+    }
+    pub(crate) fn with_clock_frequency_hz(mut self, clock_frequency_hz: u32) -> Self {
+        self.clock_telemetry = UvcClockTelemetry::new(clock_frequency_hz);
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn clock_telemetry_snapshot(&self) -> UvcClockTelemetrySnapshot {
+        self.clock_telemetry.snapshot()
     }
 
     /// Set up and start the metadata queue for the IR node at `ir_device`.
@@ -876,6 +1400,34 @@ impl IlluminationLog {
         selection: MetadataSelection<'_>,
     ) -> Result<Option<Self>, String> {
         Self::open_selected_with(ir_device, selection, metadata_node_for, Self::open_node)
+    }
+
+    /// Open `UVCM` metadata while distinguishing whether a `UVCM` sibling was
+    /// offered and failed during `start()` (leaving `FormatChange::Uncertain`)
+    /// versus not offered at all.
+    pub(crate) fn open_selected_outcome(
+        ir_device: &str,
+        selection: MetadataSelection<'_>,
+    ) -> Result<IlluminationOpenOutcome, String> {
+        match selection {
+            MetadataSelection::Discover => {
+                let Some(node) = metadata_node_for(ir_device) else {
+                    return Ok(IlluminationOpenOutcome::NotOffered);
+                };
+                match Self::open_node(ir_device, &node) {
+                    Ok(log) => Ok(IlluminationOpenOutcome::Opened(Box::new(log))),
+                    Err(_) => Ok(IlluminationOpenOutcome::FailedAfterOffer),
+                }
+            }
+            MetadataSelection::Absent => Ok(IlluminationOpenOutcome::NotOffered),
+            MetadataSelection::Exact(node) => {
+                if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
+                    return Err("required illumination metadata is disabled".into());
+                }
+                Self::open_node(ir_device, node)
+                    .map(|log| IlluminationOpenOutcome::Opened(Box::new(log)))
+            }
+        }
     }
 
     fn open_selected_with<T>(
@@ -932,11 +1484,22 @@ impl IlluminationLog {
 
     // Takes sole ownership of the already-open fd, including on startup error.
     fn from_fd(fd: c_int, node: &str) -> Self {
+        Self::from_fd_with_format(fd, node, UVCM, 0)
+    }
+
+    fn from_fd_with_format(
+        fd: c_int,
+        node: &str,
+        format_fourcc: u32,
+        clock_frequency_hz: u32,
+    ) -> Self {
         Self {
             fd,
             device: crate::camera_text(node),
+            format_fourcc,
             buffers: Vec::new(),
             by_timestamp: std::collections::BTreeMap::new(),
+            clock_telemetry: UvcClockTelemetry::new(clock_frequency_hz),
             restore_format: None,
             format_change: FormatChange::Unchanged,
             buffers_requested: false,
@@ -958,7 +1521,7 @@ impl IlluminationLog {
         self.restore_format = Some(original);
         self.format_change = FormatChange::Uncertain;
         let got = self.set_format(MetadataFormat {
-            dataformat: UVCM,
+            dataformat: self.format_fourcc,
             buffersize: REQUESTED_META_BUFFER_SIZE,
         })?;
         self.format_change = if got == original {
@@ -966,10 +1529,14 @@ impl IlluminationLog {
         } else {
             FormatChange::Applied(got)
         };
-        if got.dataformat != UVCM {
+        if got.dataformat != self.format_fourcc {
             // The driver coerces an unrecognised format to UVCH rather than
             // failing, so a successful ioctl proves nothing on its own.
-            return Err("the device does not accept the UVCM metadata format".into());
+            return Err(if self.format_fourcc == UVCM {
+                "the device does not accept the UVCM metadata format".into()
+            } else {
+                "the device does not accept the UVCH metadata format".into()
+            });
         }
         if got.buffersize == 0 || got.buffersize > MAX_META_BUFFER_SIZE {
             return Err("the device negotiated an unsupported metadata buffer size".into());
@@ -1205,7 +1772,7 @@ impl IlluminationLog {
     /// Pull every ready metadata buffer without blocking, keeping at most
     /// `max_entries` newest timestamps in `by_timestamp`.
     pub(crate) fn drain_bounded(&mut self, max_entries: usize) {
-        self.drain_with_limit(Some(max_entries));
+        self.drain_with_limit(Some(max_entries), None);
     }
 
     fn prune_oldest(&mut self, max_entries: usize) {
@@ -1224,10 +1791,12 @@ impl IlluminationLog {
     /// queues advance together, so a drain per image frame keeps up, and a
     /// missed record costs one frame's classification rather than a stall.
     pub(crate) fn drain(&mut self) {
-        self.drain_with_limit(None);
+        self.drain_with_limit(None, None);
     }
 
-    fn drain_with_limit(&mut self, max_entries: Option<usize>) {
+    /// `max_dequeues` caps the successful `DQBUF` calls of this one drain,
+    /// counting parked ERROR and malformed buffers; `None` drains until EAGAIN.
+    fn drain_with_limit(&mut self, max_entries: Option<usize>, max_dequeues: Option<usize>) {
         if self.retired || self.producer.as_ref().is_some_and(|p| p.check().is_err()) {
             self.by_timestamp.clear();
             return;
@@ -1237,7 +1806,11 @@ impl IlluminationLog {
             events
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .push("metadata-drain");
+                .push(if self.format_fourcc == UVCH {
+                    "uvch-drain"
+                } else {
+                    "metadata-drain"
+                });
             if let Some(limit) = max_entries {
                 self.prune_oldest(limit);
             }
@@ -1249,7 +1822,15 @@ impl IlluminationLog {
             }
             return;
         }
+        let mut dequeued = 0usize;
         loop {
+            if max_dequeues.is_some_and(|cap| dequeued >= cap) {
+                // Buffers still ready wait for the next drain.
+                if let Some(limit) = max_entries {
+                    self.prune_oldest(limit);
+                }
+                return;
+            }
             let mut buf = zeroed_buffer(0);
             if !self.dequeue_buffer(&mut buf) {
                 // EAGAIN simply means nothing is ready yet, which is the
@@ -1259,6 +1840,7 @@ impl IlluminationLog {
                 }
                 return;
             }
+            dequeued += 1;
             if buf.flags & v4l::buffer::Flags::ERROR.bits() != 0 {
                 // Inspect ioctl metadata before forming any mapped reference.
                 // uvcvideo copies the paired image buffer's ERROR here, so a
@@ -1271,8 +1853,13 @@ impl IlluminationLog {
                 if self.delivered || self.parked >= MAX_PARKED_STARTUP_ERRORS || remaining == 0 {
                     // Said once, so "closed after 0 classified frames" can be
                     // told apart from a camera that sent no records (#1063).
+                    let label = if self.format_fourcc == UVCH {
+                        "UVCH telemetry"
+                    } else {
+                        "illumination metadata"
+                    };
                     irlume_common::dlog!(
-                        "{}: illumination metadata retired after an ERROR-marked buffer ({} parked); later frames carry no records",
+                        "{}: {label} retired after an ERROR-marked buffer ({} parked); later frames carry no records",
                         self.device,
                         self.parked
                     );
@@ -1295,16 +1882,29 @@ impl IlluminationLog {
                 // not touch it until it is re-queued below; `used` is within
                 // the mapping.
                 let bytes = unsafe { std::slice::from_raw_parts(mapped.ptr as *const u8, used) };
-                if let Some(parsed) = (buf.bytesused as usize <= mapped.len)
-                    .then(|| metadata_in_dequeued_buffer(bytes, buf.flags))
-                    .flatten()
-                    .filter(|meta| meta.illumination.is_some() || meta.capture_stats.is_some())
-                {
-                    if max_entries != Some(0) {
-                        let us = buf.timestamp.sec * 1_000_000 + buf.timestamp.usec;
-                        self.by_timestamp.insert(us, parsed);
-                        if let Some(limit) = max_entries {
-                            self.prune_oldest(limit);
+                if buf.bytesused as usize <= mapped.len {
+                    if let Some(sample) =
+                        timing_in_dequeued_buffer(bytes, buf.flags, self.format_fourcc)
+                    {
+                        self.clock_telemetry.observe(sample);
+                    }
+                    if self.format_fourcc == UVCM && max_entries != Some(0) {
+                        if let Some(parsed) =
+                            metadata_in_dequeued_buffer(bytes, buf.flags).filter(|meta| {
+                                meta.illumination.is_some() || meta.capture_stats.is_some()
+                            })
+                        {
+                            if let Some(us) = buf
+                                .timestamp
+                                .sec
+                                .checked_mul(1_000_000)
+                                .and_then(|s| s.checked_add(buf.timestamp.usec))
+                            {
+                                self.by_timestamp.insert(us, parsed);
+                                if let Some(limit) = max_entries {
+                                    self.prune_oldest(limit);
+                                }
+                            }
                         }
                     }
                 }
@@ -1389,8 +1989,10 @@ impl IlluminationLog {
         Self {
             fd: -1,
             device: "test-metadata".into(),
+            format_fourcc: UVCM,
             buffers: Vec::new(),
             by_timestamp: std::collections::BTreeMap::new(),
+            clock_telemetry: UvcClockTelemetry::new(0),
             restore_format: None,
             format_change: FormatChange::Unchanged,
             buffers_requested: false,
@@ -1431,7 +2033,11 @@ impl Drop for IlluminationLog {
             events
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .push("metadata-drop");
+                .push(if self.format_fourcc == UVCH {
+                    "uvch-drop"
+                } else {
+                    "metadata-drop"
+                });
             return;
         }
         if self.streaming {
@@ -1494,16 +2100,174 @@ impl Drop for IlluminationLog {
                 device.lock().unwrap().closed();
             }
         }
-        let classified = self
-            .by_timestamp
-            .values()
-            .filter(|meta| meta.illumination.is_some())
-            .count();
-        irlume_common::dlog!(
-            "{}: illumination metadata closed after {} classified frames",
-            self.device,
-            classified
-        );
+        if self.format_fourcc == UVCM {
+            let classified = self
+                .by_timestamp
+                .values()
+                .filter(|meta| meta.illumination.is_some())
+                .count();
+            irlume_common::dlog!(
+                "{}: illumination metadata closed after {} classified frames",
+                self.device,
+                classified
+            );
+            log_clock_telemetry_summary(&self.device, "UVCM", self.clock_telemetry.snapshot());
+        } else {
+            log_clock_telemetry_summary(&self.device, "UVCH", self.clock_telemetry.snapshot());
+        }
+    }
+}
+
+fn log_clock_telemetry_summary(device: &str, format_label: &str, snap: UvcClockTelemetrySnapshot) {
+    if snap.frames_observed == 0 {
+        return;
+    }
+    let dev_delay = snap
+        .device_delay_ns
+        .map_or_else(|| "none".to_string(), |ns| format!("{ns}ns"));
+    let xport_delay = snap
+        .transport_delay_ms
+        .map_or_else(|| "none".to_string(), |ms| format!("{ms}ms"));
+    let ratio = snap
+        .clock_slave_ratio
+        .map_or_else(|| "none".to_string(), |r| format!("{r:.4}"));
+    irlume_common::dlog!(
+        "{device}: {format_label} clock telemetry frames={} clk_hz={} dev_delay={dev_delay} \
+         xport_delay={xport_delay} ratio={ratio} slope_oor={} fid_alt={} fid_same={} \
+         scr_res_nz={} pts_wrap={:?} stc_wrap={:?}",
+        snap.frames_observed,
+        snap.clock_frequency_hz,
+        snap.clock_slope_out_of_range,
+        snap.fid_alternations,
+        snap.fid_same_count,
+        snap.scr_reserved_nonzero_frames,
+        snap.pts_wrap,
+        snap.stc_wrap,
+    );
+}
+
+/// Best-effort `V4L2_META_FMT_UVC` (`UVCH`) timing telemetry stream for active
+/// sessions where [`IlluminationLog`] (`UVCM`) did not open.
+///
+/// Shares the exact same `FormatChange` restore and producer-quiescence `Drop`
+/// discipline as [`IlluminationLog`], never populates illumination/capture
+/// stats, never opens when [`IlluminationLog`] already owns the metadata node,
+/// and never fails capture.
+pub(crate) struct UvchTelemetryLog {
+    inner: IlluminationLog,
+}
+
+impl UvchTelemetryLog {
+    pub(crate) fn with_producer(mut self, producer: crate::capture_shutdown::Producer) -> Self {
+        self.inner = self.inner.with_producer(producer);
+        self
+    }
+
+    pub(crate) fn with_timing(mut self, timing: crate::capture_timing::Recorder) -> Self {
+        self.inner = self.inner.with_timing(timing);
+        self
+    }
+
+    /// Best-effort open of a `UVCH` metadata telemetry queue before image
+    /// `STREAMON`. Respects [`MetadataSelection::Absent`] and
+    /// `IRLUME_NO_ILLUM_META=1`, and never fails capture.
+    pub(crate) fn open_selected(
+        image_device: &str,
+        selection: MetadataSelection<'_>,
+        clock_frequency_hz: u32,
+    ) -> Option<Self> {
+        Self::open_selected_with(
+            image_device,
+            selection,
+            clock_frequency_hz,
+            uvch_metadata_node_for,
+            Self::open_node,
+        )
+    }
+
+    fn open_selected_with<T>(
+        image_device: &str,
+        selection: MetadataSelection<'_>,
+        clock_frequency_hz: u32,
+        discover: impl FnOnce(&str) -> Option<String>,
+        open: impl FnOnce(&str, &str, u32) -> Result<T, String>,
+    ) -> Option<T> {
+        if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
+            return None;
+        }
+        match selection {
+            MetadataSelection::Discover => {
+                let node = discover(image_device)?;
+                open(image_device, &node, clock_frequency_hz).ok()
+            }
+            MetadataSelection::Absent => None,
+            MetadataSelection::Exact(node) => open(image_device, node, clock_frequency_hz).ok(),
+        }
+    }
+
+    fn open_node(image_device: &str, node: &str, clock_frequency_hz: u32) -> Result<Self, String> {
+        crate::hostfs::check_probe(node);
+        let path = std::ffi::CString::new(node.as_bytes())
+            .map_err(|_| "metadata node path contains NUL".to_string())?;
+        // SAFETY: `path` is a valid NUL-terminated C string built directly above.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if fd < 0 {
+            let safe_node = crate::camera_text(node);
+            irlume_common::dlog!(
+                "{}: UVCH telemetry metadata node {safe_node} would not open",
+                crate::camera_text(image_device),
+            );
+            return Err(format!("metadata node {safe_node} would not open"));
+        }
+        let mut log = Self::from_fd(fd, node, clock_frequency_hz);
+        match log.start() {
+            Ok(()) => Ok(log),
+            Err(why) => {
+                irlume_common::dlog!(
+                    "{}: no UVCH telemetry metadata from {} ({why})",
+                    crate::camera_text(image_device),
+                    crate::camera_text(node)
+                );
+                Err(why)
+            }
+        }
+    }
+
+    fn from_fd(fd: c_int, node: &str, clock_frequency_hz: u32) -> Self {
+        Self {
+            inner: IlluminationLog::from_fd_with_format(fd, node, UVCH, clock_frequency_hz),
+        }
+    }
+
+    fn start(&mut self) -> std::result::Result<(), String> {
+        self.inner.start()
+    }
+
+    /// Pull ready `UVCH` buffers without blocking, updating clock telemetry
+    /// and recycling sound buffers back to the kernel ring.
+    ///
+    /// Takes at most one buffer per negotiated metadata buffer (at most
+    /// `META_BUFFERS`) per call, counting parked ERROR and malformed buffers,
+    /// and leaves the rest to the next drain. This optional telemetry then
+    /// returns control to capture even if the queue never reports EAGAIN.
+    pub(crate) fn drain(&mut self) {
+        let max_dequeues = self.inner.buffers.len();
+        self.inner.drain_with_limit(Some(0), Some(max_dequeues));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> UvcClockTelemetrySnapshot {
+        self.inner.clock_telemetry_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sentinel(
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) -> Self {
+        let mut inner = IlluminationLog::test_sentinel(events);
+        inner.device = "test-uvch".into();
+        inner.format_fourcc = UVCH;
+        Self { inner }
     }
 }
 
@@ -1692,13 +2456,26 @@ pub(crate) fn node_number(node: &str) -> u32 {
     digits.parse().unwrap_or(u32::MAX)
 }
 
-/// Whether `node` is a metadata node that offers the Microsoft format.
+/// The `UVCH` metadata sibling paired with an active image node, if any.
+fn uvch_metadata_node_for(image_device: &str) -> Option<String> {
+    if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let sysfs = crate::hostfs::video_class_root();
+    pick_metadata_sibling(
+        image_device,
+        siblings_on_same_interface(image_device, &sysfs, &crate::hostfs::dev_root()),
+        offers_uvch,
+    )
+}
+
+/// Whether `node` is a metadata node that offers the requested fourcc.
 ///
 /// Probing by attempting the format is deliberate. `VIDIOC_ENUM_FMT` would
 /// also answer, but the set is what actually matters and the driver coerces a
 /// format it does not support instead of refusing it, so the only reliable
 /// question is whether the value sticks.
-fn offers_uvcm(node: &str) -> bool {
+fn offers_metadata_format(node: &str, dataformat: u32) -> bool {
     crate::hostfs::check_probe(node);
     let Ok(path) = std::ffi::CString::new(node.as_bytes()) else {
         return false;
@@ -1710,7 +2487,7 @@ fn offers_uvcm(node: &str) -> bool {
     }
     let mut f = zeroed_format();
     f.kind = META_CAPTURE;
-    f.dataformat = UVCM;
+    f.dataformat = dataformat;
     // SAFETY: fd is open and f is a correctly sized v4l2_format.
     let rc = unsafe {
         libc::ioctl(
@@ -1721,12 +2498,23 @@ fn offers_uvcm(node: &str) -> bool {
     };
     // SAFETY: fd was opened above and is closed exactly once.
     unsafe { libc::close(fd) };
-    rc >= 0 && f.dataformat == UVCM
+    rc >= 0 && f.dataformat == dataformat
+}
+
+/// Whether `node` is a metadata node that offers the Microsoft format (`UVCM`).
+fn offers_uvcm(node: &str) -> bool {
+    offers_metadata_format(node, UVCM)
+}
+
+/// Whether `node` is a metadata node that offers standard UVC headers (`UVCH`).
+fn offers_uvch(node: &str) -> bool {
+    offers_metadata_format(node, UVCH)
 }
 
 #[cfg(test)]
 mod tests {
     pub(super) mod lifecycle;
+    mod timing;
 
     /// The node's path is journal text in every metadata debug line, so it
     /// is stored through the camera-text sanitizer: a control character in a

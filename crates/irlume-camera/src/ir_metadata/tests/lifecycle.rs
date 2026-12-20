@@ -30,6 +30,8 @@ pub(crate) struct FakeDevice {
     /// Per-slot payloads indexed by `buffer_index % slot_payloads.len()`, when non-empty.
     slot_payloads: Vec<Vec<u8>>,
     timestamps: std::collections::VecDeque<i64>,
+    /// Optional raw `(sec, usec)` timevals consumed before `timestamps`, for overflow testing.
+    raw_timevals: std::collections::VecDeque<(i64, i64)>,
     shared_events: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
@@ -54,6 +56,7 @@ impl FakeDevice {
             payload: None,
             slot_payloads: Vec::new(),
             timestamps: std::collections::VecDeque::new(),
+            raw_timevals: std::collections::VecDeque::new(),
             shared_events: None,
         }
     }
@@ -147,7 +150,10 @@ impl FakeDevice {
                         .map_or(16, |payload| payload.len() as u32)
                 };
                 buf.flags = flags;
-                if let Some(timestamp) = self.timestamps.pop_front() {
+                if let Some((sec, usec)) = self.raw_timevals.pop_front() {
+                    buf.timestamp.sec = sec;
+                    buf.timestamp.usec = usec;
+                } else if let Some(timestamp) = self.timestamps.pop_front() {
                     buf.timestamp.sec = timestamp / 1_000_000;
                     buf.timestamp.usec = timestamp % 1_000_000;
                 }
@@ -1021,4 +1027,332 @@ fn begin_burst_preserving_retained_keeps_retained_entries_and_sentinel_contract(
         *events.lock().unwrap(),
         ["metadata-begin-burst", "metadata-begin-burst"]
     );
+}
+
+fn uvch_only_payload(
+    host_ns: u64,
+    host_sof: u16,
+    fid: u8,
+    pts: u32,
+    stc: u32,
+    scr_sof: u16,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(22);
+    b.extend_from_slice(&host_ns.to_le_bytes());
+    b.extend_from_slice(&host_sof.to_le_bytes());
+    b.push(12);
+    b.push(0x8e | (fid & 1));
+    b.extend_from_slice(&pts.to_le_bytes());
+    b.extend_from_slice(&stc.to_le_bytes());
+    b.extend_from_slice(&scr_sof.to_le_bytes());
+    b
+}
+
+#[test]
+fn illumination_log_observes_uvch_only_buffers_before_filter_and_checks_timestamp_overflow() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);
+    let frame1 = uvch_only_payload(1_033_000_000, 538, 1, 2_000_000, 2_300_000, 533);
+    let mut overflow_lit = uvch_only_payload(1_066_000_000, 571, 0, 2_500_000, 2_800_000, 566);
+    overflow_lit[10] = 28;
+    overflow_lit.extend_from_slice(&METADATA_ID_FRAME_ILLUMINATION.to_le_bytes());
+    overflow_lit.extend_from_slice(&16u32.to_le_bytes());
+    overflow_lit.extend_from_slice(&1u32.to_le_bytes());
+    overflow_lit.extend_from_slice(&[0u8; 4]);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 3;
+        fake.slot_payloads = vec![frame0, frame1, overflow_lit];
+        fake.frame_flags = [0, 0, 0].into();
+        fake.raw_timevals = [(1, 0), (2, 0), (i64::MAX, 1)].into();
+    }
+    let (log, peer) = log_for(&device);
+    let mut log = log.with_clock_frequency_hz(15_000_000);
+    log.start().unwrap();
+    let initial_qbufs = count(&device, "QBUF");
+
+    log.drain();
+    // All 3 buffers were drained and requeued cleanly, nothing empty or overflowing stored.
+    assert_eq!(count(&device, "QBUF"), initial_qbufs + 3);
+    assert!(log.by_timestamp.is_empty());
+
+    let snap = log.clock_telemetry_snapshot();
+    assert_eq!(snap.frames_observed, 3);
+    assert_eq!(snap.fid_alternations, 2);
+    assert_eq!(snap.fid_same_count, 0);
+    assert_eq!(snap.device_delay_ns, Some(20_000_000));
+    assert_eq!(snap.transport_delay_ms, Some(5));
+
+    // Even drain_bounded(0) still observes clock telemetry while keeping map empty.
+    {
+        let mut fake = device.lock().unwrap();
+        fake.frame_flags.push_back(0);
+        fake.timestamps.push_back(3_000_000);
+    }
+    log.drain_bounded(0);
+    assert_eq!(log.clock_telemetry_snapshot().frames_observed, 4);
+    assert!(log.by_timestamp.is_empty());
+
+    drop(log);
+    assert_closed(&device, peer);
+}
+
+#[test]
+fn uvch_telemetry_log_respects_absent_exact_and_env_killswitch() {
+    let _env = crate::testenv::env_lock();
+    let _enabled = crate::testenv::EnvGuard::set("IRLUME_NO_ILLUM_META", "0");
+
+    // Absent never discovers and never opens.
+    let events = std::cell::RefCell::new(Vec::<String>::new());
+    let absent = UvchTelemetryLog::open_selected_with(
+        "/dev/video2",
+        MetadataSelection::Absent,
+        15_000_000,
+        |_| {
+            events.borrow_mut().push("discover".into());
+            Some("/dev/video3".into())
+        },
+        |img, meta, clk| {
+            events.borrow_mut().push(format!("open:{img}:{meta}:{clk}"));
+            Ok(())
+        },
+    );
+    assert!(absent.is_none());
+    assert!(events.borrow().is_empty());
+
+    // Exact opens only the specified node without calling discover.
+    let exact = UvchTelemetryLog::open_selected_with(
+        "/dev/video2",
+        MetadataSelection::Exact("/dev/video3"),
+        15_000_000,
+        |_| {
+            events.borrow_mut().push("discover".into());
+            Some("/dev/video1".into())
+        },
+        |img, meta, clk| {
+            events.borrow_mut().push(format!("open:{img}:{meta}:{clk}"));
+            Ok(())
+        },
+    );
+    assert_eq!(exact, Some(()));
+    assert_eq!(*events.borrow(), ["open:/dev/video2:/dev/video3:15000000"]);
+
+    // Open error on Exact or Discover stays best-effort None (never fails capture).
+    let exact_err = UvchTelemetryLog::open_selected_with::<()>(
+        "/dev/video2",
+        MetadataSelection::Exact("/dev/video3"),
+        15_000_000,
+        |_| Some("/dev/video3".into()),
+        |_, _, _| Err("STREAMON failed".into()),
+    );
+    assert!(exact_err.is_none());
+
+    // IRLUME_NO_ILLUM_META=1 disables Discover and Exact cleanly without probing.
+    let _disabled = crate::testenv::EnvGuard::set("IRLUME_NO_ILLUM_META", "1");
+    events.borrow_mut().clear();
+    for sel in [
+        MetadataSelection::Discover,
+        MetadataSelection::Exact("/dev/video3"),
+        MetadataSelection::Absent,
+    ] {
+        let res = UvchTelemetryLog::open_selected_with(
+            "/dev/video2",
+            sel,
+            15_000_000,
+            |_| {
+                events.borrow_mut().push("discover".into());
+                Some("/dev/video3".into())
+            },
+            |_, _, _| {
+                events.borrow_mut().push("open".into());
+                Ok(())
+            },
+        );
+        assert!(res.is_none());
+    }
+    assert!(events.borrow().is_empty());
+
+    // hostfs boundary holds for offers_uvch too.
+    let _fixture = crate::hostfs::test::empty_fixture();
+    assert!(std::panic::catch_unwind(|| offers_uvch("/dev/video3")).is_err());
+}
+
+#[test]
+fn uvch_drain_skips_vendor_bytes_stripped_by_uvcvideo() {
+    // Two packets: SCR only, then PTS + SCR. The advertised lengths include
+    // 16 vendor bytes per packet that uvcvideo omits from UVCH buffers.
+    let frame =
+        include_bytes!("../../../../../fuzz/seeds/uvc_illumination/uvch-stripped-extension.bin");
+    assert_eq!(parse_frame_metadata(frame), None);
+    assert_eq!(parse_uvc_timing_sample(frame), None);
+    let mut short = *frame;
+    short[10] = 7;
+    assert_eq!(parse_uvch_timing_sample(&short), None);
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 2;
+        fake.slot_payloads = vec![frame.to_vec(), frame[..frame.len() - 1].to_vec()];
+        fake.frame_flags = [0, 0].into();
+        fake.timestamps = [10_000, 43_000].into();
+    }
+    let (peer, owned) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut uvch = UvchTelemetryLog::from_fd(owned.into_raw_fd(), "fake-uvch", 15_000_000);
+    uvch.inner.lifecycle = Some(device.clone());
+    uvch.start().unwrap();
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    let snap = uvch.snapshot();
+    assert_eq!(count(&device, "QBUF"), queued + 2);
+    assert_eq!(snap.frames_observed, 1);
+    assert_eq!(snap.device_delay_ns, Some(20_000_000));
+    assert_eq!(snap.transport_delay_ms, Some(5));
+    assert!(uvch.inner.by_timestamp.is_empty());
+    drop(uvch);
+    assert_closed(&device, peer);
+}
+
+#[test]
+fn uvch_drain_dequeues_at_most_one_buffer_per_slot_and_resumes_next_call() {
+    // A queue that stays ready: five buffers ready on a two-slot ring.
+    let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);
+    let frame1 = uvch_only_payload(1_033_000_000, 538, 1, 2_000_000, 2_300_000, 533);
+    let ready = |format: (u32, u32)| {
+        let device = Arc::new(Mutex::new(FakeDevice::new(format)));
+        {
+            let mut fake = device.lock().unwrap();
+            fake.count = 2;
+            fake.slot_payloads = vec![frame0.clone(), frame1.clone()];
+            fake.frame_flags = [0; 5].into();
+        }
+        device
+    };
+    let started_uvch = |device: &Arc<Mutex<FakeDevice>>| {
+        let (peer, owned) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut uvch = UvchTelemetryLog::from_fd(owned.into_raw_fd(), "fake-uvch", 15_000_000);
+        uvch.inner.lifecycle = Some(device.clone());
+        uvch.start().unwrap();
+        (uvch, peer)
+    };
+
+    let device = ready((UVCM, 32768));
+    let (mut uvch, peer) = started_uvch(&device);
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    // Control returns after two dequeues with three buffers still ready.
+    assert_eq!(count(&device, "DQBUF"), 2);
+    assert_eq!(count(&device, "QBUF"), queued + 2);
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 3);
+    assert_eq!(uvch.snapshot().frames_observed, 2);
+    // The next drains pick up where the last one stopped.
+    uvch.drain();
+    assert_eq!(uvch.snapshot().frames_observed, 4);
+    uvch.drain();
+    assert_eq!(uvch.snapshot().frames_observed, 5);
+    assert!(device.lock().unwrap().frame_flags.is_empty());
+    assert_eq!(count(&device, "DQBUF"), 6, "the last drain ends at EAGAIN");
+    assert_eq!(count(&device, "QBUF"), queued + 5);
+    assert!(uvch.inner.by_timestamp.is_empty());
+    drop(uvch);
+    assert_closed(&device, peer);
+
+    // A parked start-up ERROR buffer and a malformed buffer count toward the
+    // cap; sound buffers are still recycled.
+    let device = ready((UVCM, 32768));
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 4;
+        fake.slot_payloads = vec![
+            frame0.clone(),
+            vec![0xff; 5],
+            frame0.clone(),
+            frame1.clone(),
+        ];
+        fake.frame_flags = [0x40, 0, 0, 0, 0, 0].into();
+    }
+    let (mut uvch, peer) = started_uvch(&device);
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    assert!(!uvch.inner.retired);
+    assert_eq!(uvch.inner.parked, 1);
+    assert_eq!(count(&device, "DQBUF"), 4);
+    assert_eq!(
+        count(&device, "view"),
+        3,
+        "the parked buffer is never viewed"
+    );
+    assert_eq!(
+        count(&device, "QBUF"),
+        queued + 3,
+        "the parked buffer is never requeued"
+    );
+    assert_eq!(device.lock().unwrap().frame_flags.len(), 2);
+    assert_eq!(uvch.snapshot().frames_observed, 2);
+    drop(uvch);
+    assert_closed(&device, peer);
+
+    // The UVCM illumination reader still drains until EAGAIN in one call.
+    let device = ready((UVCH, 10240));
+    let (log, peer) = log_for(&device);
+    let mut log = log.with_clock_frequency_hz(15_000_000);
+    log.start().unwrap();
+    log.drain();
+    assert_eq!(count(&device, "DQBUF"), 6);
+    assert!(device.lock().unwrap().frame_flags.is_empty());
+    assert_eq!(log.clock_telemetry_snapshot().frames_observed, 5);
+    drop(log);
+    assert_closed(&device, peer);
+}
+
+#[test]
+fn uvch_telemetry_log_negotiates_uvch_restores_format_and_waits_for_producer() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCM, 32768))));
+    let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);
+    let frame1 = uvch_only_payload(1_033_000_000, 538, 1, 2_000_000, 2_300_000, 533);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 2;
+        fake.slot_payloads = vec![frame0, frame1];
+        fake.frame_flags = [0, 0].into();
+        fake.timestamps = [10_000, 43_000].into();
+    }
+    let (peer, owned) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut uvch = UvchTelemetryLog::from_fd(owned.into_raw_fd(), "fake-uvch", 15_000_000);
+    uvch.inner.lifecycle = Some(device.clone());
+    uvch.start().unwrap();
+    assert_eq!(
+        device.lock().unwrap().format,
+        (UVCH, REQUESTED_META_BUFFER_SIZE)
+    );
+
+    uvch.drain();
+    let snap = uvch.snapshot();
+    assert_eq!(snap.frames_observed, 2);
+    assert_eq!(snap.fid_alternations, 1);
+    assert_eq!(snap.device_delay_ns, Some(20_000_000));
+    assert_eq!(snap.transport_delay_ms, Some(5));
+    assert!(uvch.inner.by_timestamp.is_empty());
+
+    // Producer-quiescence discipline on drop: defers teardown until stopped().
+    let producer = crate::capture_shutdown::Producer::for_test();
+    producer.begin().unwrap();
+    drop(uvch.with_producer(producer.clone()));
+    {
+        let state = device.lock().unwrap();
+        assert_eq!(state.closes, 0);
+        assert_eq!(state.mapped, 2);
+        assert!(!state
+            .events
+            .iter()
+            .any(|e| e == "STREAMOFF" || e == "REQBUFS(0)"));
+    }
+    producer.stopped();
+    assert_closed(&device, peer);
+    assert_eq!(device.lock().unwrap().format, (UVCM, 32768));
 }

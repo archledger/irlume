@@ -195,6 +195,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
+  `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,
+  independent UVC FAQ 2.23 `dwClockFrequency` dual-wraparound latching, UVC FAQ 2.12
+  slave-clock ratio monitoring (`>= 2000 ms` window), reserved `SCR[47:43]`
+  invalidation isolated from `FrameIllumination`/`CaptureStats`, and a best-effort
+  `UVCH` metadata fallback (`UvchTelemetryLog`) when `UVCM` is not offered
+  during discovery on active IR sessions, without double-opening owned metadata
+  nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
+  `CLOCK_MONOTONIC` timestamps. The fallback follows the standard header
+  bytes copied by Linux even when the camera reports a longer header, and
+  each drain takes at most one `UVCH` buffer per negotiated metadata buffer.
+
 - Add explicit generational scan budgeting for full primary profiles via
   `irlume enroll --improve --refresh` and
   `irlume profiles add-scan --profile P --refresh` (`ADR-0005` amendment

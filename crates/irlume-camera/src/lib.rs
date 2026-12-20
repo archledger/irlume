@@ -3642,6 +3642,14 @@ fn retained_probe_burst_enabled() -> bool {
     !matches!(std::env::var("IRLUME_RETAINED_PROBE_BURST"), Ok(v) if v.trim() == "0")
 }
 
+/// Rollback valve, house style: `IRLUME_DRAIN_RETENTION=0` disables
+/// inter-vote drain-frame retention during paired processing while leaving
+/// ADR-0021 rate amortization and startup probe-frame retention intact.
+fn drain_retention_runtime_enabled() -> bool {
+    // Deliberately not cached so runtime/test toggles take effect immediately.
+    !matches!(std::env::var("IRLUME_DRAIN_RETENTION"), Ok(v) if v.trim() == "0")
+}
+
 /// Runtime gate for probe-frame retention: requires both ADR-0021 rate
 /// amortization (`IRLUME_RATE_AMORTIZATION` not `0`) and
 /// `IRLUME_RETAINED_PROBE_BURST` not `0`.
@@ -3649,12 +3657,14 @@ fn probe_retention_runtime_enabled() -> bool {
     rate_amortization::enabled() && retained_probe_burst_enabled()
 }
 
-/// One validated post-flush frame retained during a paired rate fill for
-/// optional reuse at the start of the first burst on that session (ADR-0021
-/// amendment). Stores raw V4L2 payload bytes only so every consumer runs the
-/// same decode and `YuyvContentLatch` pipeline as freshly dequeued frames.
+/// One validated post-flush frame retained during a paired rate fill or
+/// inter-vote paired drain for optional reuse at the start of the next burst
+/// on that session (ADR-0021 amendments). Stores raw V4L2 payload bytes only
+/// so every consumer runs the same decode and `YuyvContentLatch` pipeline as
+/// freshly dequeued frames.
 struct RetainedFrame {
     payload: Vec<u8>,
+    from_drain: bool,
     facts: frame_provenance::DequeuedBufferFacts,
     sequence: frame_provenance::SequenceObservation,
     timestamp: frame_provenance::TimestampObservation,
@@ -3675,8 +3685,147 @@ enum ProbeRetention {
     },
 }
 
+/// Bounded raw-payload ring populated only while paired processing drains
+/// live streams between bursts (ADR-0021 inter-vote drain retention).
+///
+/// Kept separate from [`ProbeRetention`] so ordinary `TrackedStream::next`
+/// calls wipe stale rings without interfering with drain-time retention, and
+/// so ring overwrite reuses existing `Vec<u8>` payload buffers instead of
+/// reallocating full camera frames on every drained buffer.
+struct DrainRetention {
+    capacity: usize,
+    frames: std::collections::VecDeque<RetainedFrame>,
+    epoch: u64,
+    tainted_by_corruption: bool,
+}
+
+impl DrainRetention {
+    fn new(capacity: usize, epoch: u64) -> Self {
+        Self {
+            capacity,
+            frames: std::collections::VecDeque::new(),
+            epoch,
+            tainted_by_corruption: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    fn mark_corrupt(&mut self) {
+        self.frames.clear();
+        self.tainted_by_corruption = true;
+    }
+
+    fn reset_for_epoch(&mut self, epoch: u64) {
+        self.frames.clear();
+        self.epoch = epoch;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retaining one validated V4L2 buffer requires epoch, raw payload, dequeue facts, continuity observations, arrival instant, and rate evidence"
+    )]
+    fn push(
+        &mut self,
+        epoch: u64,
+        raw_bytes: &[u8],
+        facts: frame_provenance::DequeuedBufferFacts,
+        sequence: frame_provenance::SequenceObservation,
+        timestamp: frame_provenance::TimestampObservation,
+        observed_at: std::time::Instant,
+        rate_evidence: frame_provenance::DeliveredRateEvidence,
+    ) {
+        if self.capacity == 0 || self.tainted_by_corruption {
+            self.frames.clear();
+            return;
+        }
+        if self.epoch != epoch {
+            self.frames.clear();
+            self.epoch = epoch;
+        }
+        if let Some(prev) = self.frames.back() {
+            if prev.sequence.stream_epoch() != sequence.stream_epoch()
+                || prev.timestamp.stream_epoch() != timestamp.stream_epoch()
+                || sequence.raw() != prev.sequence.raw().wrapping_add(1)
+                || facts.timestamp_micros() <= prev.facts.timestamp_micros()
+            {
+                self.frames.clear();
+            }
+        }
+        let mut payload = if self.frames.len() >= self.capacity {
+            self.frames.pop_front().map_or_else(
+                || Vec::with_capacity(raw_bytes.len()),
+                |evicted| evicted.payload,
+            )
+        } else {
+            Vec::with_capacity(raw_bytes.len())
+        };
+        payload.clear();
+        payload.extend_from_slice(raw_bytes);
+        self.frames.push_back(RetainedFrame {
+            payload,
+            from_drain: true,
+            facts,
+            sequence,
+            timestamp,
+            observed_at,
+            rate_evidence,
+        });
+    }
+}
+
 fn retained_frame_rate_ok(frame: &RetainedFrame) -> bool {
     frame.rate_evidence.window_count() > 0 && frame.rate_evidence.meets_floor()
+}
+
+/// Consume the contiguous tail of retained frames whose own measured rate
+/// evidence passes the floor, whose age is within [`MAX_RETAINED_FRAME_AGE`],
+/// and whose adjacent V4L2 epochs, sequence numbers, and timestamps advance
+/// contiguously. Clears the ring and returns empty when the newest frame is
+/// stale or below floor.
+fn take_valid_retained_suffix(
+    frames: &mut std::collections::VecDeque<RetainedFrame>,
+    now: std::time::Instant,
+    front_trim_age: bool,
+) -> std::collections::VecDeque<RetainedFrame> {
+    let newest_ok = frames.back().is_some_and(|newest| {
+        now.saturating_duration_since(newest.observed_at) <= MAX_RETAINED_FRAME_AGE
+            && retained_frame_rate_ok(newest)
+    });
+    if !newest_ok {
+        frames.clear();
+        return std::collections::VecDeque::new();
+    }
+    let mut keep_from = frames.len();
+    while keep_from > 0 {
+        let frame = &frames[keep_from - 1];
+        if !retained_frame_rate_ok(frame)
+            || (front_trim_age
+                && now.saturating_duration_since(frame.observed_at) > MAX_RETAINED_FRAME_AGE)
+        {
+            break;
+        }
+        if keep_from < frames.len() {
+            let next = &frames[keep_from];
+            if next.sequence.stream_epoch() != frame.sequence.stream_epoch()
+                || next.timestamp.stream_epoch() != frame.timestamp.stream_epoch()
+                || next.sequence.raw() != frame.sequence.raw().wrapping_add(1)
+                || next.facts.timestamp_micros() <= frame.facts.timestamp_micros()
+            {
+                break;
+            }
+        }
+        keep_from -= 1;
+    }
+    if keep_from == frames.len() {
+        frames.clear();
+        return std::collections::VecDeque::new();
+    }
+    let mut taken = std::mem::take(frames);
+    taken.drain(..keep_from);
+    taken
 }
 
 /// Phase of a paired rate fill reported to the optional per-dequeue hook.
@@ -3704,6 +3853,10 @@ struct TrackedStream<S> {
     /// Bounded raw-payload ring populated during paired post-flush rate fill
     /// when explicitly opted in by paired auth/enroll/verify-test sessions.
     probe_retention: ProbeRetention,
+    /// Bounded raw-payload ring populated only during inter-vote paired drain
+    /// (`process_pair_while_draining`), cleared on ordinary `next()`, recovery,
+    /// errors, privacy refusal, corruption, or `clear_retained_probe_frames()`.
+    drain_retention: DrainRetention,
     /// ADR-0021 amortization identity for this stream, when the session was
     /// created with one.
     amort_key: Option<rate_amortization::Key>,
@@ -3733,6 +3886,10 @@ struct TrackedStream<S> {
 
 impl<S> TrackedStream<S> {
     fn new(stream: S, rate_config: rate_gate::StreamRateConfig) -> Self {
+        let drain_capacity = match rate_config.role() {
+            contracts::StreamRole::Rgb => RGB_BURST,
+            contracts::StreamRole::Ir => IR_BURST,
+        };
         Self {
             stream: Some(stream),
             control: CaptureControl::with_progress(no_progress()),
@@ -3747,6 +3904,7 @@ impl<S> TrackedStream<S> {
             recovery_epoch_pending: false,
             retention_epoch: 0,
             probe_retention: ProbeRetention::Disabled,
+            drain_retention: DrainRetention::new(drain_capacity, 0),
             amort_key: None,
             health_admitted: false,
             admission: None,
@@ -3793,6 +3951,7 @@ impl<S> TrackedStream<S> {
     fn disable_rate_amortization(&mut self) {
         self.amort_key = None;
         self.probe_retention = ProbeRetention::Disabled;
+        self.drain_retention.clear();
     }
 
     /// Enable bounded raw-payload retention for post-flush validated frames
@@ -3819,6 +3978,13 @@ impl<S> TrackedStream<S> {
     }
 
     fn clear_retained_probe_frames(&mut self) {
+        if let ProbeRetention::Enabled { frames, .. } = &mut self.probe_retention {
+            frames.clear();
+        }
+        self.drain_retention.clear();
+    }
+
+    fn clear_probe_retention_only(&mut self) {
         if let ProbeRetention::Enabled { frames, .. } = &mut self.probe_retention {
             frames.clear();
         }
@@ -3854,18 +4020,31 @@ impl<S> TrackedStream<S> {
         )
     }
 
-    /// Consume the contiguous suffix of retained post-flush frames whose own
-    /// measured rate evidence passes the floor, if the ring is fresh,
-    /// same-epoch, corruption-free, and currently floor-passing; otherwise
-    /// clear the ring and return empty. (Frames are only buffered during a
-    /// completed paired pass that itself observed zero parked startup buffers;
-    /// `self.parked_startup_buffers` carries priming and Pass 1 telemetry per
-    /// ADR-0021 amendment 2026-12-18.)
+    /// Consume the contiguous suffix of retained post-flush probe or
+    /// inter-vote drained frames whose own measured rate evidence passes the
+    /// floor, if the ring is fresh, same-epoch, corruption-free, and currently
+    /// floor-passing; otherwise clear the ring and return empty. (Probe frames
+    /// are only buffered during a completed paired pass that itself observed
+    /// zero parked startup buffers; `self.parked_startup_buffers` carries
+    /// priming and Pass 1 telemetry per ADR-0021 amendment 2026-12-18.)
     fn take_retained_probe_frames(
         &mut self,
         now: std::time::Instant,
     ) -> std::collections::VecDeque<RetainedFrame> {
         let current_meets_floor = self.current_window_meets_floor();
+        if !self.drain_retention.frames.is_empty() {
+            self.clear_probe_retention_only();
+            if !drain_retention_runtime_enabled()
+                || self.drain_retention.epoch != self.retention_epoch
+                || self.recovery_epoch_pending
+                || self.drain_retention.tainted_by_corruption
+                || !current_meets_floor
+            {
+                self.drain_retention.clear();
+                return std::collections::VecDeque::new();
+            }
+            return take_valid_retained_suffix(&mut self.drain_retention.frames, now, true);
+        }
         let ProbeRetention::Enabled {
             frames,
             epoch,
@@ -3886,25 +4065,7 @@ impl<S> TrackedStream<S> {
             frames.clear();
             return std::collections::VecDeque::new();
         }
-        let newest_ok = frames.back().is_some_and(|newest| {
-            now.saturating_duration_since(newest.observed_at) <= MAX_RETAINED_FRAME_AGE
-                && retained_frame_rate_ok(newest)
-        });
-        if !newest_ok {
-            frames.clear();
-            return std::collections::VecDeque::new();
-        }
-        let mut keep_from = frames.len();
-        while keep_from > 0 && retained_frame_rate_ok(&frames[keep_from - 1]) {
-            keep_from -= 1;
-        }
-        if keep_from == frames.len() {
-            frames.clear();
-            return std::collections::VecDeque::new();
-        }
-        let mut taken = std::mem::take(frames);
-        taken.drain(..keep_from);
-        taken
+        take_valid_retained_suffix(frames, now, false)
     }
 
     /// Number of faulty startup buffers parked during paired concurrent rate
@@ -4002,6 +4163,7 @@ impl<S> TrackedStream<S> {
         self.stream = stream.take();
         self.recovery_epoch_pending = true;
         self.retention_epoch = self.retention_epoch.wrapping_add(1);
+        self.drain_retention.reset_for_epoch(self.retention_epoch);
         self.invalidate_rate_evidence();
         // Drop the pre-recovery rate window immediately. The recovered stream
         // has its own STREAMON transient and its timestamps may move to a new
@@ -4312,9 +4474,11 @@ impl<S: ValidatedStream> TrackedStream<S> {
             recovery_epoch_pending,
             retention_epoch,
             probe_retention,
+            drain_retention,
             amort_key,
             ..
         } = self;
+        drain_retention.clear();
         let clear_retained = |retention: &mut ProbeRetention| {
             if let ProbeRetention::Enabled { frames, .. } = retention {
                 frames.clear();
@@ -4348,6 +4512,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 (Some(payload), facts, true)
             }
             Err(ValidatedDequeueError::Corrupt(facts)) => {
+                drain_retention.mark_corrupt();
                 if let ProbeRetention::Enabled {
                     frames,
                     tainted_by_corruption,
@@ -4447,6 +4612,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                                 }
                                 frames.push_back(RetainedFrame {
                                     payload: raw_bytes.to_vec(),
+                                    from_drain: false,
                                     facts,
                                     sequence: sequence_obs,
                                     timestamp: timestamp_obs,
@@ -4488,6 +4654,17 @@ impl<S: ValidatedStream> TrackedStream<S> {
             retained.clear();
             self.clear_retained_probe_frames();
             return Err(error);
+        }
+        // Dropping a contributor after the burst starts would splice two noncontiguous runs.
+        if retained.front().is_some_and(|frame| {
+            frame.from_drain && frame.observed_at.elapsed() > MAX_RETAINED_FRAME_AGE
+        }) {
+            retained.clear();
+            self.clear_retained_probe_frames();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "retained drain frame expired during capture",
+            ));
         }
         Ok(retained.pop_front())
     }
@@ -4725,10 +4902,33 @@ impl<S: ValidatedStream> TrackedStream<S> {
         ),
         DeliveryError,
     > {
+        self.next_inner(None)
+    }
+
+    fn next_inner(
+        &mut self,
+        retain_for_drain: Option<bool>,
+    ) -> Result<
+        (
+            &[u8],
+            frame_provenance::DequeuedBufferFacts,
+            frame_provenance::SequenceObservation,
+            frame_provenance::TimestampObservation,
+            frame_provenance::DeliveredRateEvidence,
+        ),
+        DeliveryError,
+    > {
         // A failed delivery must not leave a previous checked window eligible.
         let mut admission = self.admission.take();
-        self.clear_retained_probe_frames();
-        self.fill_rate_evidence().map_err(DeliveryError::Io)?;
+        if retain_for_drain.is_none() {
+            self.clear_retained_probe_frames();
+        } else {
+            self.clear_probe_retention_only();
+        }
+        if let Err(error) = self.fill_rate_evidence() {
+            self.clear_retained_probe_frames();
+            return Err(DeliveryError::Io(error));
+        }
 
         let Self {
             control,
@@ -4742,18 +4942,32 @@ impl<S: ValidatedStream> TrackedStream<S> {
             discarded_observations,
             sequence_span_sum,
             recovery_epoch_pending,
+            retention_epoch,
+            drain_retention,
             amort_key,
             ..
         } = self;
-        let dequeued = stream
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))
-            .map_err(DeliveryError::Io)?
-            .next_validated();
-        control.check_io().map_err(DeliveryError::Io)?;
+        let dequeued = match stream.as_mut() {
+            Some(stream) => stream.next_validated(),
+            None => {
+                drain_retention.clear();
+                return Err(DeliveryError::Io(std::io::Error::other(
+                    CaptureEvidenceError::MissingStream,
+                )));
+            }
+        };
+        if let Err(error) = control.check_io() {
+            if matches!(&dequeued, Err(ValidatedDequeueError::Corrupt(_))) {
+                drain_retention.mark_corrupt();
+            } else {
+                drain_retention.clear();
+            }
+            return Err(DeliveryError::Io(error));
+        }
         let (payload, facts) = match dequeued {
             Ok(frame) => frame,
             Err(ValidatedDequeueError::Corrupt(facts)) => {
+                drain_retention.mark_corrupt();
                 if let Some(key) = amort_key.as_ref() {
                     rate_amortization::invalidate(key);
                 }
@@ -4772,6 +4986,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 ));
             }
             Err(error) => {
+                drain_retention.clear();
                 if let Some(key) = amort_key.as_ref() {
                     rate_amortization::invalidate(key);
                 }
@@ -4781,9 +4996,16 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 return Err(DeliveryError::Io(error.into_io()));
             }
         };
-        begin_recovered_continuity_epoch(recovery_epoch_pending, sequence, timestamp, rate_window)
-            .map_err(DeliveryError::Io)?;
-        let (sequence_observation, timestamp_observation) = observe_continuity_facts(
+        if let Err(error) = begin_recovered_continuity_epoch(
+            recovery_epoch_pending,
+            sequence,
+            timestamp,
+            rate_window,
+        ) {
+            drain_retention.clear();
+            return Err(DeliveryError::Io(error));
+        }
+        let (sequence_observation, timestamp_observation) = match observe_continuity_facts(
             sequence,
             timestamp,
             observations,
@@ -4791,17 +5013,21 @@ impl<S: ValidatedStream> TrackedStream<S> {
             sequence_span_sum,
             &facts,
             false,
-        )
-        .map_err(DeliveryError::Io)?;
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                drain_retention.clear();
+                return Err(DeliveryError::Io(error));
+            }
+        };
 
-        rate_window
-            .observe_success(facts.timestamp_micros())
-            .inspect_err(|_| {
-                if let Some(key) = amort_key.as_ref() {
-                    rate_amortization::invalidate(key);
-                }
-            })
-            .map_err(|error| DeliveryError::Io(std::io::Error::other(error)))?;
+        if let Err(error) = rate_window.observe_success(facts.timestamp_micros()) {
+            drain_retention.clear();
+            if let Some(key) = amort_key.as_ref() {
+                rate_amortization::invalidate(key);
+            }
+            return Err(DeliveryError::Io(std::io::Error::other(error)));
+        }
         *sound_observations += 1;
 
         let policy = rate_config.policy();
@@ -4827,6 +5053,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             &timestamp_observation,
         );
         if !meets_floor {
+            drain_retention.clear();
             return Err(DeliveryError::BelowFloor(Box::new(
                 rate_evidence_to_common(&rate_evidence),
             )));
@@ -4834,6 +5061,31 @@ impl<S: ValidatedStream> TrackedStream<S> {
         if rate_window.ready() {
             if let Some(record) = &mut admission {
                 record.checked = Some(std::time::Instant::now());
+            }
+        }
+        if let Some(allow_retain) = retain_for_drain {
+            if allow_retain
+                && drain_retention_runtime_enabled()
+                && !*recovery_epoch_pending
+                && !drain_retention.tainted_by_corruption
+                && sequence_observation.gap() == 0
+                && !sequence_observation.discontinuity()
+                && !timestamp_observation.discontinuity()
+                && timestamp_observation.clock() == frame_provenance::TimestampClock::Monotonic
+                && rate_evidence.window_count() > 0
+                && rate_evidence.meets_floor()
+            {
+                drain_retention.push(
+                    *retention_epoch,
+                    payload,
+                    facts.clone(),
+                    sequence_observation,
+                    timestamp_observation,
+                    std::time::Instant::now(),
+                    rate_evidence,
+                );
+            } else {
+                drain_retention.clear();
             }
         }
         self.admission = admission;
@@ -5015,14 +5267,21 @@ fn drain_pair_frame_timestamp<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     device: &str,
 ) -> irlume_common::Result<i64> {
-    let (_, bmeta, sequence, timestamp, _) =
-        stream.next().map_err(|error| map_delivery(device, error))?;
-    if sequence.gap() != 0 || sequence.discontinuity() || timestamp.discontinuity() {
+    let (timestamp_us, continuity_ok) = {
+        let (_, bmeta, sequence, timestamp, _) =
+            stream.next().map_err(|error| map_delivery(device, error))?;
+        (
+            bmeta.timestamp_micros(),
+            sequence.gap() == 0 && !sequence.discontinuity() && !timestamp.discontinuity(),
+        )
+    };
+    if !continuity_ok {
+        stream.admission = None;
         return Err(Error::Hardware(format!(
             "{device}: continuity failed while draining paired capture"
         )));
     }
-    Ok(bmeta.timestamp_micros())
+    Ok(timestamp_us)
 }
 
 fn drain_pair_frame<S: ValidatedStream>(
@@ -5030,6 +5289,34 @@ fn drain_pair_frame<S: ValidatedStream>(
     device: &str,
 ) -> irlume_common::Result<()> {
     drain_pair_frame_timestamp(stream, device).map(|_| ())
+}
+
+// Drain one validated frame during inter-vote paired processing, retaining a
+// bounded raw-payload tail for the next burst when continuity, rate floor,
+// monotonicity, and caller gates hold. Any continuity or transport failure
+// clears the drain ring and revokes admission immediately.
+fn drain_pair_frame_retaining<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    device: &str,
+    allow_retain: bool,
+) -> irlume_common::Result<i64> {
+    let (timestamp_us, continuity_ok) = {
+        let (_, bmeta, sequence, timestamp, _) = stream
+            .next_inner(Some(allow_retain))
+            .map_err(|error| map_delivery(device, error))?;
+        (
+            bmeta.timestamp_micros(),
+            sequence.gap() == 0 && !sequence.discontinuity() && !timestamp.discontinuity(),
+        )
+    };
+    if !continuity_ok {
+        stream.admission = None;
+        stream.clear_retained_probe_frames();
+        return Err(Error::Hardware(format!(
+            "{device}: continuity failed while draining paired capture"
+        )));
+    }
+    Ok(timestamp_us)
 }
 
 fn poll_ready_with<'a, S: CameraState>(
@@ -9794,6 +10081,27 @@ impl<'a> RgbSession<'a> {
         drain_pair_frame(&mut self.stream, &self.cam.device)
     }
 
+    /// Consume one validated RGB frame while paired processing runs, retaining
+    /// the freshest bounded post-AE-warmup tail for the next burst (ADR-0021
+    /// inter-vote drain retention).
+    pub(crate) fn discard_frame_retaining(&mut self) -> irlume_common::Result<()> {
+        if let Err(error) = self.warm_up() {
+            self.stream.clear_retained_probe_frames();
+            return Err(error);
+        }
+        if let Err(error) = self
+            .cam
+            .lease
+            .require_endpoint(&self.cam.device)
+            .map_err(|error| Error::Hardware(error.to_string()))
+        {
+            self.stream.clear_retained_probe_frames();
+            return Err(error);
+        }
+        let allow_retain = self.ae_warmup_satisfied();
+        drain_pair_frame_retaining(&mut self.stream, &self.cam.device, allow_retain).map(|_| ())
+    }
+
     /// Process a fresh frame while this thread continues servicing the stream.
     /// The processing worker is scoped to this call and always joined.
     ///
@@ -12124,6 +12432,27 @@ impl IrCamera {
     }
 }
 
+/// Pre-dequeue emitter check for IR drain retention: avoids USB control
+/// ioctls when drain retention is disabled (`IRLUME_DRAIN_RETENTION=0`) or
+/// when the stream does not require attested-YUYV emitter tracking.
+fn ir_drain_emitter_gate(
+    retain_enabled: bool,
+    require_emitter: bool,
+    still_active: impl FnOnce() -> bool,
+) -> bool {
+    retain_enabled && (!require_emitter || still_active())
+}
+
+/// Post-dequeue emitter check for IR drain retention: only runs when the
+/// pre-dequeue gate allowed retention on an attested-YUYV stream.
+fn ir_drain_post_emitter_ok(
+    emitter_before: bool,
+    require_emitter: bool,
+    still_active: impl FnOnce() -> bool,
+) -> bool {
+    !emitter_before || !require_emitter || still_active()
+}
+
 /// Prepare IR metadata correlation for one burst: clear prior burst records
 /// when starting fresh, or preserve timestamped probe records when reusing
 /// retained post-flush probe frames.
@@ -12275,7 +12604,7 @@ impl IrSession<'_> {
         let privacy_refused = self.stream.privacy_refused();
         let result = finish_hidden_rate_fill(result.map(|_| ()), privacy_refused, || {
             if let Some(log) = self.meta.as_mut() {
-                log.drain();
+                log.drain_bounded(ir_metadata::MAX_RETAINED_META);
             }
         });
         if self.stream.take_privacy_refusal() {
@@ -12286,6 +12615,47 @@ impl IrSession<'_> {
         }
         result?;
         Ok(stamp.and_then(|s| self.meta.as_ref().and_then(|log| log.illumination_at(s))))
+    }
+
+    /// Consume one validated IR frame while paired processing runs, retaining
+    /// the freshest bounded raw-payload tail and bounded metadata records for
+    /// the next burst (ADR-0021 inter-vote drain retention). For attested YUYV
+    /// streams, verifies `_mode.still_active()` before and after each dequeue
+    /// when retention is enabled and clears retention immediately if the
+    /// emitter control moved.
+    pub(crate) fn discard_frame_retaining(&mut self) -> irlume_common::Result<()> {
+        let require_emitter = self.cam.format_evidence.is_some();
+        let retain_enabled = drain_retention_runtime_enabled();
+        let emitter_before = ir_drain_emitter_gate(retain_enabled, require_emitter, || {
+            self._mode.still_active()
+        });
+        if !emitter_before {
+            self.stream.clear_retained_probe_frames();
+        }
+        let result = drain_pair_frame_retaining(&mut self.stream, &self.cam.device, emitter_before);
+        let privacy_refused = self.stream.privacy_refused();
+        let result = finish_hidden_rate_fill(result.map(|_| ()), privacy_refused, || {
+            if let Some(log) = self.meta.as_mut() {
+                log.drain_bounded(ir_metadata::MAX_RETAINED_META);
+            }
+        });
+        if self.stream.take_privacy_refusal() {
+            self.stream.clear_retained_probe_frames();
+            let refusal = result
+                .err()
+                .unwrap_or_else(|| Error::Hardware("IR privacy refused paired drain".into()));
+            return Err(self.stop_after_privacy_refusal(refusal));
+        }
+        if result.is_err() {
+            self.stream.clear_retained_probe_frames();
+            return result;
+        }
+        if !ir_drain_post_emitter_ok(emitter_before, require_emitter, || {
+            self._mode.still_active()
+        }) {
+            self.stream.clear_retained_probe_frames();
+        }
+        Ok(())
     }
 
     /// One IR capture: a burst, the gate frame, and the burst statistics.
@@ -12310,6 +12680,7 @@ impl IrSession<'_> {
     }
 
     fn stop_after_privacy_refusal(&mut self, refusal: Error) -> Error {
+        self.stream.clear_retained_probe_frames();
         let restore = teardown_ir_after_privacy_refusal(
             &mut self.stream.stream,
             &mut self.meta,
@@ -12368,12 +12739,17 @@ impl IrSession<'_> {
         }
         let rate_fill = self.stream.fill_rate_evidence();
         let privacy_refused = self.stream.privacy_refused();
-        finish_hidden_rate_fill(rate_fill, privacy_refused, || {
+        if let Err(error) = finish_hidden_rate_fill(rate_fill, privacy_refused, || {
             if let Some(log) = self.meta.as_mut() {
                 log.drain();
             }
-        })
-        .map_err(|error| map_io(device, error))?;
+        }) {
+            self.stream.clear_retained_probe_frames();
+            return Err(map_io(device, error));
+        }
+        if self.cam.format_evidence.is_some() && !emitter_before {
+            self.stream.clear_retained_probe_frames();
+        }
         let stream = &mut self.stream;
         let dec = &mut self.dec;
         let content = &mut self.content;
@@ -17782,6 +18158,7 @@ mod tests {
     include!("rate_evidence_tests.rs");
     include!("probe_retention_tests.rs");
     include!("parallel_startup_tests.rs");
+    include!("drain_retention_tests.rs");
     mod ir_rate_renewal {
         include!("ir_rate_renewal_tests.rs");
     }

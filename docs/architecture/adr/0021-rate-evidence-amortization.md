@@ -369,3 +369,60 @@ without relying on manual env opt-in or per-model profile files:
    shutdown faults, and lease errors never trigger fallback, and
    `enforce_pair_retention_skew_guard` continues clearing retained IR frames
    whenever RGB still owes AE warm-up discards.
+
+## Amendment 2026-12-19: inter-vote drain retention during paired processing
+
+Between consecutive votes of the 5-sample RGB PAD vote (`VIT_PAD_VOTE_N = 5`),
+`irlume_camera::process_pair_while_draining` already runs two scoped threads
+draining the held `RgbSession` and `IrSession` while CPU inference (YuNet,
+ViT-PAD, and IR assessment) runs on Sample `k`. Previously, every validated
+frame dequeued during that ~200-400 ms inference window was discarded, forcing
+Sample `k + 1` to wait serially after inference for another concurrent
+`RGB_BURST` (5 frames) / `IR_BURST` (10 frames) capture window.
+
+Retaining the freshest bounded raw-payload tail from those already-validated
+drain dequeues overlaps Sample `k + 1`'s camera capture directly behind
+Sample `k`'s inference with zero changes to model weights, thresholds, burst
+sizes, or PAD voting:
+
+1. **Dedicated `DrainRetention` ring with recycled payload slots:**
+   `TrackedStream` carries a `DrainRetention` ring (`RGB_BURST = 5` for RGB,
+   `IR_BURST = 10` for IR) strictly separate from `ProbeRetention`. Ordinary
+   `TrackedStream::next()` calls clear both rings, while
+   `drain_pair_frame_retaining` preserves `DrainRetention` across consecutive
+   drain dequeues and reuses the evicted oldest `Vec<u8>` buffer on ring
+   overwrite to avoid steady-state full-frame heap churn.
+2. **Metadata correlation and attested-emitter parity:**
+   `IrSession::discard_frame_retaining` drains kernel metadata via
+   `log.drain_bounded(MAX_RETAINED_META)` (`32` entries, exceeding both the
+   8-buffer kernel ring and `IR_BURST = 10`), and `capture_with_stats_inner`
+   consumes those retained records through `begin_ir_burst_metadata` ->
+   `begin_burst_preserving_retained()`. On attested YUYV IR streams
+   (`ADR-0031` section 4), `discard_frame_retaining` verifies
+   `self._mode.still_active()` both before and after each dequeue and clears
+   the ring immediately if the emitter control moved, and every consumed raw
+   payload still passes through `YuyvContentLatch::observe` in contiguous
+   sequence order before decode. `IrSession::discard_frame_with_illumination`
+   also drains bounded to `MAX_RETAINED_META`.
+3. **Fail-closed invalidation and independent rollback:**
+   Every retained frame must satisfy `sequence.gap() == 0`, no sequence or
+   timestamp discontinuity, `TimestampClock::Monotonic`, positive floor-passing
+   `DeliveredRateEvidence`, RGB `ae_warmup_satisfied()`, and per-frame
+   freshness `<= MAX_RETAINED_FRAME_AGE` (500 ms; older leading frames are
+   front-trimmed so only the fresh contiguous tail is consumed). Recheck
+   age at each drain-frame delivery. If a frame expires after selection,
+   refuse the burst to avoid skipping a contributor mid-sequence. Any transport,
+   continuity, privacy, lease, cancellation, or deadline error (or panic unwind
+   in `process_pair_while_draining`), any stream recovery epoch advance, any
+   washout ROI `clear_retained_probe_frames()`, or any corrupt observation
+   clears retention immediately (with corruption tainting the session). Every
+   popped retained frame still passes `pop_retained_probe_frame`
+   (`control.check_io()` and `check_dequeue_boundary()` / `V4L2_CID_PRIVACY`).
+   `IRLUME_DRAIN_RETENTION=0` disables inter-vote drain retention independently
+   of `IRLUME_RATE_AMORTIZATION` and `IRLUME_RETAINED_PROBE_BURST`.
+4. **Honest P3 inference boundary (Tier 2.2):**
+   This change leaves `RGB_BURST = 5`, `IR_BURST = 10`, `VIT_PAD_VOTE_N = 5`,
+   `heavy_pool()`, and `liveness_vit.onnx` completely untouched. Replacing or
+   quantizing `liveness_vit.onnx` (for example via own-rig distillation or
+   static INT8/QDQ quantization) remains gated on clean-BOM model weights and
+   full P3 FMR/IAPAR qualification before shipping.

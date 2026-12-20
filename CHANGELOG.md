@@ -93,6 +93,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Retain a bounded, buffer-recycled raw-payload tail (`RGB_BURST = 5`,
+  `IR_BURST = 10`) of validated frames drained during inter-vote paired
+  processing (`process_pair_while_draining`) so consecutive PAD votes overlap
+  V4L2 capture behind CPU inference without changing burst sizes, PAD voting,
+  or model weights, with per-frame `500 ms` age front-trimming, bounded
+  `MAX_RETAINED_META` IR metadata draining, pre/post emitter checks on attested
+  YUYV streams, fail-closed error/panic clearing, and independent
+  `IRLUME_DRAIN_RETENTION=0` rollback (ADR-0021).
+
 - Upgrade IR-to-RGB enrollment calibration (`fit_ir_to_rgb_registration_consensus`)
   to evaluate per-scan bounded 4-DOF similarity hypotheses across all paired
   enrollment scans by projected bounding-box IoU (`inter / union`, tie-breaking

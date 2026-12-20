@@ -203,7 +203,8 @@ All notable changes to irlume are documented here. This project adheres to
   `UVCH` metadata fallback (`UvchTelemetryLog`) when `UVCM` is not offered
   during discovery on active IR sessions, without double-opening owned metadata
   nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
-  `CLOCK_MONOTONIC` timestamps.
+  `CLOCK_MONOTONIC` timestamps. The fallback follows the standard header
+  bytes copied by Linux even when the camera reports a longer header.
 
 - Add explicit generational scan budgeting for full primary profiles via
   `irlume enroll --improve --refresh` and

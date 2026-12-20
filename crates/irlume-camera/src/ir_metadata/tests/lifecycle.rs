@@ -1178,6 +1178,43 @@ fn uvch_telemetry_log_respects_absent_exact_and_env_killswitch() {
 }
 
 #[test]
+fn uvch_drain_skips_vendor_bytes_stripped_by_uvcvideo() {
+    // Two packets: SCR only, then PTS + SCR. The advertised lengths include
+    // 16 vendor bytes per packet that uvcvideo omits from UVCH buffers.
+    let frame =
+        include_bytes!("../../../../../fuzz/seeds/uvc_illumination/uvch-stripped-extension.bin");
+    assert_eq!(parse_frame_metadata(frame), None);
+    assert_eq!(parse_uvc_timing_sample(frame), None);
+    let mut short = *frame;
+    short[10] = 7;
+    assert_eq!(parse_uvch_timing_sample(&short), None);
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = 2;
+        fake.slot_payloads = vec![frame.to_vec(), frame[..frame.len() - 1].to_vec()];
+        fake.frame_flags = [0, 0].into();
+        fake.timestamps = [10_000, 43_000].into();
+    }
+    let (peer, owned) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut uvch = UvchTelemetryLog::from_fd(owned.into_raw_fd(), "fake-uvch", 15_000_000);
+    uvch.inner.lifecycle = Some(device.clone());
+    uvch.start().unwrap();
+    let queued = count(&device, "QBUF");
+    uvch.drain();
+    let snap = uvch.snapshot();
+    assert_eq!(count(&device, "QBUF"), queued + 2);
+    assert_eq!(snap.frames_observed, 1);
+    assert_eq!(snap.device_delay_ns, Some(20_000_000));
+    assert_eq!(snap.transport_delay_ms, Some(5));
+    assert!(uvch.inner.by_timestamp.is_empty());
+    drop(uvch);
+    assert_closed(&device, peer);
+}
+
+#[test]
 fn uvch_telemetry_log_negotiates_uvch_restores_format_and_waits_for_producer() {
     let device = Arc::new(Mutex::new(FakeDevice::new((UVCM, 32768))));
     let frame0 = uvch_only_payload(1_000_000_000, 505, 0, 1_500_000, 1_800_000, 500);

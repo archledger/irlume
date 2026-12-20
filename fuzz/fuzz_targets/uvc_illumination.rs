@@ -13,8 +13,9 @@
 //! byte string, and burst selection must stay inside the burst and never let
 //! a camera-flagged-dark frame beat a flagged-lit one while a lit one exists.
 use irlume_camera::ir_metadata::{
-    brightest_lit, parse_frame_metadata, parse_illumination, parse_uvc_timing_sample, wrap_delta,
-    FrameCaptureStats, Illumination, ParsedFrameMetadata, UvcClockTelemetry, UvcTimingSample,
+    brightest_lit, parse_frame_metadata, parse_illumination, parse_uvc_timing_sample,
+    parse_uvch_timing_sample, wrap_delta, FrameCaptureStats, Illumination, ParsedFrameMetadata,
+    UvcClockTelemetry, UvcTimingSample,
 };
 use irlume_camera::uvc_descriptor::{
     active_descriptor_view, all_vc_streaming_capabilities, extension_units_for_interface,
@@ -65,7 +66,10 @@ fuzz_target!(|data: &[u8]| {
             "malformed UVC framing rejected by parse_uvc_timing_sample must also fail parse_frame_metadata"
         );
     }
-    if let Some(sample) = timing {
+    for sample in [timing, parse_uvch_timing_sample(data)]
+        .into_iter()
+        .flatten()
+    {
         assert!(sample.fid <= 1);
         assert!(sample.host_sof <= 0x07FF);
         assert_eq!(sample.scr_stc.is_some(), sample.scr_sof.is_some());

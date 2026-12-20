@@ -323,8 +323,7 @@ pub struct UvcTimingSample {
     pub scr_reserved_nonzero: bool,
 }
 
-/// Extract UVC `PTS`, `SCR`, `FID`, and host anchor timing fields from one
-/// metadata buffer (`UVCH` or `UVCM`) in a single zero-allocation pass.
+/// Extract UVC timing from a buffer of complete payload headers (`UVCM`).
 ///
 /// Rejects empty buffers and malformed payload framing identically to
 /// [`parse_frame_metadata`]: `length < 2`, `ERR` (`0x40`), missing `EOH`
@@ -340,6 +339,16 @@ pub struct UvcTimingSample {
 ///
 /// Public for the fuzz harness only (#568).
 pub fn parse_uvc_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
+    parse_timing_sample(buf, UVCM)
+}
+
+/// Extract timing from `UVCH`, where the driver strips vendor extensions.
+/// Public for the fuzz harness only (#568).
+pub fn parse_uvch_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
+    parse_timing_sample(buf, UVCH)
+}
+
+fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
     let mut at = 0usize;
     let mut fid = None;
     let mut frame_pts = None;
@@ -373,7 +382,15 @@ pub fn parse_uvc_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
             first_host = Some((host_ns, host_sof));
         }
 
-        let body_end = body_start.checked_add(length - 2)?;
+        let scr_offset = if flags & UVC_HDR_PTS != 0 { 4 } else { 0 };
+        let standard = scr_offset + if flags & UVC_HDR_SCR != 0 { 6 } else { 0 };
+        if length - 2 < standard {
+            return None;
+        }
+        // uvc_video_decode_meta keeps the camera's bHeaderLength in UVCH
+        // even when it copies only the standard fields into the buffer.
+        let copied = if format == UVCH { standard } else { length - 2 };
+        let body_end = body_start.checked_add(copied)?;
         let body = buf.get(body_start..body_end)?;
         if flags & UVC_HDR_PTS != 0 {
             let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
@@ -382,9 +399,6 @@ pub fn parse_uvc_timing_sample(buf: &[u8]) -> Option<UvcTimingSample> {
             }
             frame_pts = Some(pts);
         }
-        let scr_offset = if flags & UVC_HDR_PTS != 0 { 4 } else { 0 };
-        let standard = scr_offset + if flags & UVC_HDR_SCR != 0 { 6 } else { 0 };
-        let _extra = body.get(standard..)?;
         if flags & UVC_HDR_SCR != 0 {
             let scr = body.get(scr_offset..scr_offset + 6)?;
             let stc = u32::from_le_bytes(scr[0..4].try_into().ok()?);
@@ -945,12 +959,12 @@ fn metadata_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<ParsedFrameMe
     parse_frame_metadata(bytes)
 }
 
-fn timing_in_dequeued_buffer(bytes: &[u8], flags: u32) -> Option<UvcTimingSample> {
+fn timing_in_dequeued_buffer(bytes: &[u8], flags: u32, format: u32) -> Option<UvcTimingSample> {
     const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
     if flags & V4L2_BUF_FLAG_ERROR != 0 {
         return None;
     }
-    parse_uvc_timing_sample(bytes)
+    parse_timing_sample(bytes, format)
 }
 
 #[cfg(test)]
@@ -1830,7 +1844,9 @@ impl IlluminationLog {
                 // the mapping.
                 let bytes = unsafe { std::slice::from_raw_parts(mapped.ptr as *const u8, used) };
                 if buf.bytesused as usize <= mapped.len {
-                    if let Some(sample) = timing_in_dequeued_buffer(bytes, buf.flags) {
+                    if let Some(sample) =
+                        timing_in_dequeued_buffer(bytes, buf.flags, self.format_fourcc)
+                    {
                         self.clock_telemetry.observe(sample);
                     }
                     if self.format_fourcc == UVCM && max_entries != Some(0) {

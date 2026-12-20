@@ -1080,7 +1080,8 @@ pub fn has_enrollment_for(user: &str) -> bool {
 pub enum PrimaryPrecheck {
     /// No primary enrollment exists (`NotFound`), or a readable plaintext
     /// enrollment or an encrypted primary's sealed template-key header names
-    /// another account's uid.
+    /// another account's uid while no replacement of the enrollment is
+    /// pending.
     AbsentOrOtherAccount,
     /// The primary enrollment is a valid encrypted envelope (`EncEnvelope`
     /// v2/v3) with a readable sealed template-key envelope owned by this
@@ -1091,7 +1092,9 @@ pub enum PrimaryPrecheck {
     /// encountered an invalid account name, unavailable store/removal state,
     /// non-`NotFound` error, malformed content, missing/unreadable/unbound
     /// key, or unresolvable account ownership that the authoritative loader
-    /// must surface.
+    /// must surface, or another account's uid while a replacement record is
+    /// present or its absence cannot be established, which the loader settles
+    /// first.
     SerialLoad,
 }
 
@@ -1133,7 +1136,10 @@ impl EnrollmentStore {
     /// Returns [`PrimaryPrecheck::AbsentOrOtherAccount`] only when the primary
     /// file is missing (`NotFound`), when an encrypted primary's sealed
     /// template-key header names another account's uid, or when a plaintext
-    /// primary's enrollment header names another account's uid.
+    /// primary's enrollment header names another account's uid. Either uid
+    /// denies only once the replacement record is definitely absent: a
+    /// pending replacement is settled by the serial load's state lock, which
+    /// can restore the account's own key.
     ///
     /// Invalid account names, broken backend layouts, pending removals,
     /// symlinks, FIFOs, `EACCES`, oversized files, malformed envelopes or JSON,
@@ -1177,14 +1183,17 @@ impl EnrollmentStore {
                 return PrimaryPrecheck::SerialLoad;
             }
             return match account.owner(env.uid) {
-                Owner::Other { .. } => PrimaryPrecheck::AbsentOrOtherAccount,
+                Owner::Other { .. } if self.no_replacement_pending(user) => {
+                    PrimaryPrecheck::AbsentOrOtherAccount
+                }
                 Owner::Current | Owner::Unrecorded => PrimaryPrecheck::Encrypted,
-                Owner::Unknown { .. } => PrimaryPrecheck::SerialLoad,
+                Owner::Other { .. } | Owner::Unknown { .. } => PrimaryPrecheck::SerialLoad,
             };
         }
         // Only the fast denial needs a full plaintext decode. Malformed records
         // must reach the ordinary loader so callers see the original error.
         if matches!(account.owner(header.uid), Owner::Other { .. })
+            && self.no_replacement_pending(user)
             && deserialize_enrollment(&data, None).is_ok_and(|enrollment| {
                 enrollment.uid == header.uid
                     && validate_scope(self, user, &enrollment, enrollment.uid).is_ok()
@@ -1193,6 +1202,18 @@ impl EnrollmentStore {
             return PrimaryPrecheck::AbsentOrOtherAccount;
         }
         PrimaryPrecheck::SerialLoad
+    }
+
+    /// Whether no replacement of `user`'s enrollment is pending: only a
+    /// definite absence of its record counts. The serial load settles a
+    /// pending one under the state lock before it reads ownership
+    /// ([`crate::replacement::settle_interrupted`]), which can put the
+    /// account's own key back.
+    fn no_replacement_pending(self, user: &str) -> bool {
+        matches!(
+            fs::symlink_metadata(crate::replacement::record_path_in(self, user)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
     }
 }
 
@@ -3776,6 +3797,88 @@ mod tests {
         assert!(template_key::recovery_path(user).exists());
         assert!(crate::multi_camera::secondary_store_path(user).exists());
         assert!(!record.exists(), "settled");
+        leave_uid_sandbox(&dir);
+    }
+
+    /// The lock-free precheck leaves another uid's enrollment or key to the
+    /// serial load while a replacement record is present or its absence
+    /// cannot be established: only the load's state lock settles the
+    /// replacement. Here a write for uid 6502 stopped after sealing its key,
+    /// and the account name resolves to the replaced uid 6501 again, so the
+    /// settlement puts that account's own key back.
+    #[test]
+    fn inspect_primary_precheck_leaves_a_pending_replacement_to_the_serial_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = crate::testenv::NoTpm::set();
+        let dir = uid_sandbox("precheck-replace-pending");
+        let user = "precheck-replace-pending";
+        let store = EnrollmentStore::HYBRID;
+        let key_before = plant_replaced(user, &[34u8; 32], 6501);
+        let record = crate::replacement::record_path(user);
+        {
+            let _writer = crate::account::remember(user, 6502);
+            replace_key_and_stop(user);
+        }
+        assert!(record.exists(), "the replacement is pending");
+        let _replaced = crate::account::remember(user, 6501);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "the new key's uid must not deny while the replacement is pending"
+        );
+
+        drop(template_key::UserStateLock::acquire_for_load(user).unwrap());
+        assert!(!record.exists(), "settled");
+        assert_eq!(fs::read(template_key::key_path(user)).unwrap(), key_before);
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::Encrypted
+        );
+
+        // Another uid's plaintext enrollment denies at once only while no
+        // record is pending.
+        plant_plaintext(&dir, user, Some(6502));
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
+        fs::write(&record, b"pending").unwrap();
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::SerialLoad,
+            "a pending plaintext replacement"
+        );
+        fs::remove_file(&record).unwrap();
+        let key_dir = record.parent().unwrap().to_path_buf();
+        let mode = fs::metadata(&key_dir).unwrap().permissions().mode() & 0o7777;
+        {
+            let _restore = RestoreMode(key_dir.clone(), mode);
+            fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::symlink_metadata(&record)
+                .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+            {
+                assert_eq!(
+                    store.inspect_primary_precheck(user),
+                    PrimaryPrecheck::SerialLoad,
+                    "a record whose absence cannot be established"
+                );
+            }
+        }
+        assert_eq!(
+            store.inspect_primary_precheck(user),
+            PrimaryPrecheck::AbsentOrOtherAccount
+        );
         leave_uid_sandbox(&dir);
     }
 

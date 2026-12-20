@@ -213,10 +213,16 @@ The boundary vocabulary and what each interval covers:
   the deferred TPM unseal join or early-exit drain) completes, including a
   synchronous load error. The `"irlume-enrollment-load"` worker records its own
   pure load/unseal elapsed duration so overlapping camera lease acquisition and
-  device open on encrypted non-routed paths does not inflate this interval with
-  camera wait time. A user with no store at all, or a store/sealed key whose
-  header belongs to another account's uid, denies at the pre-check before any
-  load starts and emits nothing here.
+  device open on encrypted non-routed paths does not inflate it with camera
+  wait time. On those paths the record is emitted at the join or drain, which
+  can come after the worker finished, so `irlume trace analyze` places the
+  interval ending at the join: treat it as a duration, not as when the load
+  ran. The placed interval lies between the loader's launch and the join,
+  inside `EngineAuthenticate`, so the stage union, residual and gaps do not
+  change. A user with no store at all, or a
+  store/sealed key whose header belongs to another account's uid while no
+  replacement of that enrollment is pending, denies at the pre-check before
+  any load starts and emits nothing here.
   The experimental IR-only route uses the same worker timing helper before
   camera acquisition.
   Missing/corrupt stores still emit a boundary when that loader was attempted;

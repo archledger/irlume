@@ -2276,6 +2276,10 @@ struct PendingEnrollmentLoad<
 impl<T> PendingEnrollmentLoad<'_, T> {
     /// Emit `TraceStage::EnrollmentLoad` at most once, consuming the sink so
     /// neither subsequent join steps nor `Drop` can emit a duplicate record.
+    /// `elapsed` is the worker's own duration, but the record is stamped at
+    /// this join or drain, so a trace places it ending here: a duration, not
+    /// when the load ran. It still lies inside the daemon's
+    /// `EngineAuthenticate` interval.
     fn emit_timing(&mut self, elapsed: std::time::Duration) {
         if let Some(diagnostics) = self.diagnostics.take() {
             diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
@@ -9264,7 +9268,9 @@ impl Engine {
         // Preserve the no-store and wrong-uid instant deny without starting a
         // loader, creating lock files, or touching cameras (#603). Non-NotFound
         // metadata/read errors (such as EACCES) and backend unavailability
-        // stay on the serial load so the authoritative error surfaces.
+        // stay on the serial load so the authoritative error surfaces, and a
+        // wrong uid beside a pending replacement record stays there too: the
+        // load's state lock settles the replacement before ownership counts.
         let primary_precheck = self.enrollment_store.inspect_primary_precheck(user);
         if primary_precheck == irlume_core::storage::PrimaryPrecheck::AbsentOrOtherAccount {
             return Ok(Outcome::deny(

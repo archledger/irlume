@@ -571,6 +571,82 @@ fn precheck_denies_unenrolled_and_wrong_uid_before_loader_or_camera() {
     }
 }
 
+/// A replacement record beside another uid's enrollment or key leaves the
+/// decision to the serial load, whose state lock settles the replacement
+/// first: the loader runs once before any camera work, and its answer
+/// decides.
+#[test]
+fn precheck_defers_wrong_uid_to_the_serial_load_while_a_replacement_is_pending() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("precheck-replacement");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let record = irlume_core::template_key::key_path(OVERLAP_USER)
+        .with_file_name(format!("{OVERLAP_USER}.replacing"));
+
+    let loader_calls = Arc::new(AtomicUsize::new(0));
+    let restore = EngineRestore::new(&mut shared.engine);
+    restore.engine.test_enrollment_loader = Some(Arc::new({
+        let calls = Arc::clone(&loader_calls);
+        move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }));
+
+    for (index, case) in ["wrong-uid-plaintext", "wrong-uid-sealed-key"]
+        .into_iter()
+        .enumerate()
+    {
+        let enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID - 1),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        if case == "wrong-uid-plaintext" {
+            rig.write_plaintext_primary(&enr);
+        } else {
+            rig.write_encrypted_primary(&enr, &[0x56u8; 32], Some(OVERLAP_UID - 1));
+        }
+        std::fs::create_dir_all(record.parent().unwrap()).expect("mkdir key dir");
+        std::fs::write(&record, b"pending").expect("plant replacement record");
+        let sink = TraceRecorder::new();
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("serial load deny returns Ok(Outcome)");
+        assert!(!outcome.granted, "{case}");
+        assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable, "{case}");
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            index + 1,
+            "{case}: the serial load decides"
+        );
+        assert_eq!(
+            sink.stage_timings(TraceStage::EnrollmentLoad).len(),
+            1,
+            "{case}"
+        );
+        assert!(
+            rig.recorder.calls().is_empty(),
+            "{case}: the serial load runs before any camera call: {:?}",
+            rig.recorder.calls()
+        );
+        std::fs::remove_file(&record).expect("remove replacement record");
+    }
+}
+
 #[test]
 fn closed_lid_and_admission_refusal_deny_before_loader_or_camera_on_overlap_path() {
     let _env = env_guard();

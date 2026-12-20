@@ -370,8 +370,11 @@ requirement to updates that both authorize and select a split pair.
   - When the post-establish startup wait reaches its drain bound while the
     loader is still pending, attempt 1 ends with a setup-unavailable
     enrollment error, with no degradation, no sequential fallback and no join
-    while the cameras are held. A stream, privacy or lease fault from either
-    queue, cancellation, expiry and a failed loader keep their own results.
+    while the cameras are held. A stream, privacy or lease fault keeps its
+    camera classification unless a loader failure is already visible when it
+    is classified; the loader's own result then wins and no degradation is
+    recorded. User cancellation and expiry take priority over the loader's
+    result and the exhaustion result.
   - Grace-window retries (`attempt >= 2`) and sequential fallbacks reuse the
     single unsealed enrollment from attempt 1 with zero second TPM unseal
     (ADR-0025), and cancellation or expiry during overlapped stream startup
@@ -585,16 +588,26 @@ ends with a setup-unavailable enrollment error, and the user enters their
 password. The attempt records no degradation, does not fall back to sequential
 capture and does not join the pending loader while the cameras are held. The
 streams, handles and lease are released first, and the reply still waits for
-the loader to finish. A stream, privacy or lease failure from either queue,
-cancellation, expiry and a failed loader keep their own results.
+the loader to finish.
+
+Coincident failures: a stream, privacy or lease failure from either queue
+keeps its camera classification, with degradation and a sequential fallback
+request, while the loader has not failed. The loader is still joined before
+any fallback capture, so a loader refusal there ends the request. If a loader
+failure is already visible when a startup failure or an exhausted wait is
+classified, the attempt returns the loader's own result and records no
+degradation, even when a camera fault happened at the same time. User
+cancellation and request expiry take priority over the loader's result and
+the exhaustion result.
 
 Early cancellation and degradation isolation: the loader worker publishes a
 shared `loader_failed` flag (`Ordering::Release`, including on `Ok(None)`,
 `Err(_)`, and thread panic before resuming unwind) wired into a scoped
 `CaptureControl` during attempt-1 `arm_pair_transactionally` and
 `establish_pair_rate` (and during post-resume open backoff). If startup fails
-while `loader_failed` is set, the managed concurrent path intercepts the
-failure strictly before `concurrent_setup_error` and
+while `loader_failed` is set, including with a genuine stream, privacy or
+lease fault, the managed concurrent path intercepts the failure strictly
+before `concurrent_setup_error` and
 `finish_pair_authentication`, suppresses `PairArmFailure` and
 `PairRateEstablishmentFailure` degradation telemetry and runtime capture-health
 tripping, leaves `held_pair_failed == false` (no spurious sequential fallback),

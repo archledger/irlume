@@ -4262,6 +4262,277 @@ fn simultaneous_user_cancel_and_deadline_expiry_take_precedence_over_loader_fail
     }
 }
 
+/// ADR-0029 B3 precedence for coincident failures. A loader failure already
+/// visible when a startup failure is classified returns the loader's own
+/// result even when a stream, privacy or lease fault happened at the same
+/// time, with no degradation, health trip or sequential fallback. User
+/// cancellation and deadline expiry take priority over that result. Control:
+/// the same faults while the loader is still pending keep their own typed
+/// results, degradation and fallback.
+#[test]
+fn coincident_camera_faults_yield_to_a_visible_loader_failure_but_not_to_cancel_or_expiry() {
+    let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
+    let mut shared = shared();
+    let rig = OverlapRig::new("coincident-fault-precedence");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    rig.write_encrypted_primary(&enr, &[0xE9u8; 32], Some(OVERLAP_UID));
+    let restore = EngineRestore::new(&mut shared.engine);
+    let _ = clear_runtime_capture_health();
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stage {
+        Arm,
+        Establish,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Failed,
+        FailedThenCancelled,
+        FailedThenExpired,
+        StillPending,
+    }
+    type Fault = (&'static str, fn() -> irlume_common::Error);
+    let faults: [Fault; 3] = [
+        ("stream", || {
+            irlume_common::Error::Hardware("paired processing stream fault".into())
+        }),
+        ("privacy", || {
+            irlume_common::Error::PrivacyShutter("privacy shutter engaged".into())
+        }),
+        ("lease", || {
+            irlume_common::Error::CameraUnavailable("camera lease lost".into())
+        }),
+    ];
+
+    for (fault_name, fault) in faults {
+        for stage in [Stage::Arm, Stage::Establish] {
+            for case in [
+                Case::Failed,
+                Case::FailedThenCancelled,
+                Case::FailedThenExpired,
+                Case::StillPending,
+            ] {
+                let tag = format!("{fault_name}/{stage:?}/{case:?}");
+                let runtime_key = format!("coincident-{fault_name}-{stage:?}-{case:?}");
+                let mode = qualified_concurrent_test_mode(&runtime_key);
+                let reason = match stage {
+                    Stage::Arm => RuntimeDegradation::PairArmFailure,
+                    Stage::Establish => RuntimeDegradation::PairRateEstablishmentFailure,
+                };
+                let cancelled = Arc::new(AtomicBool::new(false));
+                restore.engine.request_cancelled = Some(Arc::new({
+                    let cancelled = Arc::clone(&cancelled);
+                    move || cancelled.load(Ordering::Acquire)
+                }));
+                let sink = TraceRecorder::new();
+                let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+                let window = AuthenticationWindow::new(5000);
+                let mut req = restore
+                    .engine
+                    .prepare_authentication_camera_request()
+                    .expect("prepare auth scope");
+                // Expiry cases end the deadline while the fault is raised; the
+                // transaction's own first check runs well before it.
+                let expiry = Instant::now() + Duration::from_millis(250);
+                req.authentication_deadline = if case == Case::FailedThenExpired {
+                    Some(expiry)
+                } else {
+                    window.capture_deadline()
+                };
+                req.last_attempt_situation = None;
+
+                // The loader's outcome is fixed before startup: a failure
+                // already queued and published, or a load still pending whose
+                // sender is held until the transaction returns.
+                let loader_failed = case != Case::StillPending;
+                let (loaded, receiver) = mpsc::channel();
+                if loader_failed {
+                    loaded
+                        .send((
+                            Some(Err(irlume_common::Error::Io(
+                                "simulated unseal failure".into(),
+                            ))),
+                            Duration::from_millis(1),
+                        ))
+                        .expect("queue the loader failure");
+                }
+                let failed = Arc::new(AtomicBool::new(loader_failed));
+                let mut pending_loader = PendingEnrollmentLoad {
+                    receiver: Some(receiver),
+                    failed: Arc::clone(&failed),
+                    stop_draining: Arc::new(AtomicBool::new(loader_failed)),
+                    diagnostics: Some(&sink),
+                };
+                let mut resolved_enr: Option<Enrollment> = None;
+                let mut held_pair_failed = false;
+                let raised = Arc::new(AtomicBool::new(false));
+                let raise = || {
+                    assert_eq!(
+                        failed.load(Ordering::Acquire),
+                        loader_failed,
+                        "{tag}: the loader state is visible at classification"
+                    );
+                    match case {
+                        Case::FailedThenCancelled => cancelled.store(true, Ordering::Release),
+                        Case::FailedThenExpired => {
+                            while Instant::now() < expiry {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        Case::Failed | Case::StillPending => {}
+                    }
+                    raised.store(true, Ordering::Release);
+                    fault()
+                };
+                let (result, release) = {
+                    let mut join_fn = |engine: &mut Engine| {
+                        engine.finish_overlapped_enrollment_load(
+                            OVERLAP_USER,
+                            &mut pending_loader,
+                            window,
+                            None,
+                        )
+                    };
+                    let overlap_join = managed_pad::OverlappedStreamJoin {
+                        loader_failed: Arc::clone(&failed),
+                        stop_draining: Arc::default(),
+                        finish: &mut join_fn,
+                    };
+                    req.authenticate_managed_concurrent_with(
+                        &mut resolved_enr,
+                        Some(overlap_join),
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        &mode,
+                        &mut held_pair_failed,
+                        &sink,
+                        |control| {
+                            // An arm fault is classified by the transaction
+                            // itself, with its own read of the loader flag.
+                            if stage == Stage::Arm {
+                                return Err(raise());
+                            }
+                            Ok((
+                                TrackedFakeSession {
+                                    label: "rgb",
+                                    dropped: Arc::clone(&dropped),
+                                    control: control.clone(),
+                                },
+                                TrackedFakeSession {
+                                    label: "ir",
+                                    dropped: Arc::clone(&dropped),
+                                    control: control.clone(),
+                                },
+                            ))
+                        },
+                        |_, _, loader_aborted| {
+                            // Classified as the production establish closure
+                            // does: a failed establish with the flag set aborts.
+                            let error = raise();
+                            Err(managed_pad::map_managed_setup_error(
+                                &mode,
+                                &sink,
+                                RuntimeDegradation::PairRateEstablishmentFailure,
+                                error,
+                                loader_aborted(),
+                            ))
+                        },
+                        |_, _, _, _, _| panic!("{tag}: collection must never run"),
+                    )
+                };
+                drop(loaded);
+                drop(pending_loader);
+
+                assert!(
+                    raised.load(Ordering::Acquire),
+                    "{tag}: the fault was raised"
+                );
+                assert!(release.is_none(), "{tag}: no deferred release");
+                if stage == Stage::Establish {
+                    assert_eq!(
+                        *dropped.lock().unwrap(),
+                        vec!["rgb", "ir"],
+                        "{tag}: armed sessions drop inside with_managed_pad"
+                    );
+                }
+                let fell_back = sink
+                    .share_safe
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, ShareSafeEventKind::CaptureFallback { .. }));
+                let degradation =
+                    with_runtime_capture_health(|health| health.degradation(&runtime_key));
+                if case == Case::StillPending {
+                    // Control: a real camera failure keeps its typed result,
+                    // records degradation and requests the sequential fallback.
+                    let kept = matches!(
+                        (&result, fault_name),
+                        (Err(irlume_common::Error::Hardware(_)), "stream")
+                            | (Err(irlume_common::Error::PrivacyShutter(_)), "privacy")
+                            | (Err(irlume_common::Error::CameraUnavailable(_)), "lease")
+                    );
+                    assert!(kept, "{tag}: the fault keeps its own result: {result:?}");
+                    assert!(held_pair_failed, "{tag}: a real fault requests fallback");
+                    assert!(fell_back, "{tag}: a real fault records the fallback");
+                    assert_eq!(degradation, Some(reason), "{tag}: health degradation");
+                    let _ = clear_runtime_capture_health();
+                    continue;
+                }
+                assert!(!held_pair_failed, "{tag}: no sequential fallback");
+                assert!(!fell_back, "{tag}: no fallback event");
+                assert_eq!(degradation, None, "{tag}: capture health untouched");
+                assert!(!sink.reached_capture_context(), "{tag}: no capture context");
+                match case {
+                    Case::Failed => {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(irlume_common::Error::Enrollment(ref text)) if text.starts_with("io:")
+                            ),
+                            "{tag}: the loader's own result wins: {result:?}"
+                        );
+                        assert_eq!(req.last_attempt_situation_label(), None, "{tag}");
+                    }
+                    Case::FailedThenCancelled => {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(irlume_common::Error::Preempted(ref msg)) if msg == "authentication cancelled"
+                            ),
+                            "{tag}: user cancellation wins: {result:?}"
+                        );
+                        assert_eq!(req.last_attempt_situation_label(), None, "{tag}");
+                    }
+                    Case::FailedThenExpired => {
+                        assert!(
+                            matches!(result, Err(irlume_common::Error::DeadlineExpired)),
+                            "{tag}: deadline expiry wins: {result:?}"
+                        );
+                        assert_eq!(
+                            req.last_attempt_situation_label(),
+                            Some("timed out"),
+                            "{tag}"
+                        );
+                    }
+                    Case::StillPending => unreachable!(),
+                }
+            }
+        }
+    }
+    restore.engine.request_cancelled = None;
+}
+
 #[test]
 fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() {
     let _env = env_guard();

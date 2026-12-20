@@ -63,7 +63,9 @@ authorize a split pair. ADR-0032 also extends section 6's coherent-publication
 requirement to updates that both authorize and select a split pair.
 
 1. **Selection is per request, from the requesting account's enrollment,
-   before any device is opened.** The order of an authentication request
+   before any device is opened.** (Amended 2026-12-19 for bounded TPM-unseal
+   overlap on fixed/pinned ordinary paths and single-candidate automatic
+   ordinary paths; see the amendment of that date below.) The order of an authentication request
    in `automatic` mode is: enumerate the connected candidates **camera-
    free** from the daemon's passive inventory — the lifecycle supervisor
    classifies each node's role (RGB / IR) when the device appears, on the
@@ -243,7 +245,10 @@ requirement to updates that both authorize and select a split pair.
    name is never compared. No movement to another pair after a refusal,
    no pooling, no auto-rebind of an inactive store (ADR-0024 §5, §6;
    ADR-0028 §3). Selection never opens a device that is not going to be
-   used for the attempt.
+   used for the attempt (subject to the bounded 2026-12-19 TPM-unseal overlap
+   amendment below, which admits speculative startup only on a single
+   unambiguous ordinary pair and still forbids any frame admission,
+   detection, PAD, or matching before enrollment authorization completes).
 
 ## Consequences
 
@@ -333,6 +338,41 @@ requirement to updates that both authorize and select a split pair.
 - Hardware: on the reference desk, automatic mode chooses the BRIO with both
   connected and the NexiGo with the BRIO unplugged, in the dual and IR-only
   policies, each attended attempt recorded on the shared ledger.
+- Bounded TPM-unseal stream-startup overlap (2026-12-19 amendment):
+  - When `IRLUME_OVERLAP_TPM_UNSEAL != "0"`, `inspect_primary_precheck(user)`
+    returns `PrimaryPrecheck::Encrypted`, `LidState != Closed` for built-in
+    cameras, and either `!routes_accounts` (no pending pin or installed split
+    key) or `routes_accounts` with exactly 1 Current ordinary candidate pair
+    and 0 split candidates (and permitted by external-camera policy),
+    `open_pair` plus managed concurrent `arm_pair_transactionally` and
+    `establish_pair_rate` may run concurrently with `PendingEnrollmentLoad` on
+    attempt 1; `PendingEnrollmentLoad` joins and runs all authorization,
+    binding, and policy gates strictly before
+    `calibrated_registration_for_live_pair`, frame admission, detection, PAD,
+    or matching.
+  - Multi-candidate automatic routing (`>= 2` Current ordinary pairs), any
+    split-candidate or `pending_pin` configuration, `IRLUME_OVERLAP_TPM_UNSEAL=0`,
+    non-encrypted or unreadable/missing-key prechecks, and closed built-in
+    lids remain strictly serial with zero camera opens before enrollment
+    selection.
+  - Single-candidate `routes_accounts` binds the sole candidate pair's tier
+    and devices onto `Engine` under an RAII revert guard before calling
+    `admission(self, request_window)` so Convenience-on-privileged refuses
+    before opening `/dev/video*` and restores standing engine camera state on
+    any refusal, error, or panic unwind.
+  - When the background enrollment loader fails (`NotEnrolled`, unseal error,
+    or worker panic) during overlapped `arm_pair_transactionally` or
+    `establish_pair_rate`, the scoped abort `CaptureControl` aborts startup
+    early without emitting `PairArmFailure` or `PairRateEstablishmentFailure`
+    degradation, keeps `held_pair_failed == false` (no spurious sequential
+    fallback), drops RGB and IR sessions cleanly, joins the loader, and
+    returns the loader's real refusal or error.
+  - Grace-window retries (`attempt >= 2`) and sequential fallbacks reuse the
+    single unsealed enrollment from attempt 1 with zero second TPM unseal
+    (ADR-0025), and cancellation or expiry during overlapped stream startup
+    drops sessions, handles, and the camera lease strictly before
+    `PendingEnrollmentLoad::drop` drains the worker thread.
+
 ## Amendment 2026-10-05: guarded ordinary operation choices
 
 `EnrollOn` and `AddCameraGroupOn` carry a closed `EnrollmentCameraChoice`
@@ -468,3 +508,92 @@ camera requests), and an authentication that account routing serves in that
 time is refused to the password. Keeping a camera's roles across a `change`
 event whose rescan finds the same device would remove that window; it changes
 how item 1 keys the roles and is not decided here.
+
+## Amendment 2026-12-19: bounded TPM-unseal overlap with stream startup
+
+Hardware TPM 2.0 template-key unseal takes roughly 400 to 424 ms per
+authentication request (ADR-0025 single unseal), and cold UVC stream arming
+plus delivered-rate establishment (`arm_pair_transactionally` and
+`establish_pair_rate`) takes comparable time on ordinary RGB+IR pairs. Running
+them strictly back to back adds the full unseal latency to the critical path
+even when only one ordinary camera pair can be used.
+
+This amendment amends item 1, item 9, and the Acceptance tests to permit
+speculative `open_pair` plus managed concurrent `arm_pair_transactionally` and
+`establish_pair_rate` overlap with `PendingEnrollmentLoad` on attempt 1 of an
+active authorized dual-policy authentication request **only** when all six
+conditions hold:
+
+1. `IRLUME_OVERLAP_TPM_UNSEAL` is not set to `"0"` (enabled by default;
+   setting `"0"` restores strictly serial load-before-open on both pinned and
+   automatic paths).
+2. `EnrollmentStore::inspect_primary_precheck(user)` returned
+   `PrimaryPrecheck::Encrypted` (ensuring `NotFound`, wrong-uid stores,
+   `EACCES`, symlinks, invalid account names, malformed envelopes, missing or
+   corrupt sealed keys, and plaintext stores never speculatively open
+   `/dev/video*` or fire IR emitters, preserving `#603` and `#1030`).
+3. `LidState != Closed` for built-in cameras (checked against the standing
+   pair for `!routes_accounts`, or against the sole candidate pair for
+   single-candidate `routes_accounts`; forbidden external single candidates
+   also remain strictly serial).
+4. Either `!routes_accounts` (pinned `cameras.conf` or `IRLUME_RGB_DEVICE` +
+   `IRLUME_IR_DEVICE` override, with `pending_pin().is_none()` and
+   `installed_split_key().is_none()`) **or** `routes_accounts` with exactly 1
+   Current ordinary candidate pair and 0 split candidates (and no
+   `pending_pin`). Multi-candidate automatic routing (`>= 2` ordinary pairs)
+   and all split routes remain permanently serial.
+5. For single-candidate `routes_accounts`, the sole candidate pair's tier and
+   devices are bound onto `Engine` under an RAII revert guard (saving prior
+   engine and selection state and restoring on any refusal, error, or panic
+   unwind unless post-join authorization commits the pair) **before** calling
+   `admission(self, request_window)`, so admission evaluates the candidate
+   pair's real tier, `rgb_device()`, and `authentication_deadline` and refuses
+   Convenience-on-privileged before opening `/dev/video*`.
+6. `PendingEnrollmentLoad` is joined and all authorization, binding, and
+   policy gates (`validate_camera_request`, single-unseal
+   `request_key().adopt`, `legacy_eye_policy`,
+   `select_account_classified_with_lid` verifying exact candidate match or
+   `resolve_attempt_snapshot` verifying `camera_binding`,
+   `pre_open_account_refusal`, and `check_request_active`) complete **strictly
+   before** `calibrated_registration_for_live_pair`, frame admission, face
+   detection, PAD, or matching. If `select_account_classified_with_lid` returns
+   `ClassifiedChoice::Legacy` (an incomplete or unbound legacy enrollment) and
+   the speculatively opened single candidate differs from the prior standing
+   camera, the request fails closed without capturing and restores the prior
+   standing camera state.
+
+Non-managed routes (grouped, grouped RGB-only, sequential, `open_pair`
+failure) continue to join `PendingEnrollmentLoad` before `emit_capture_context`
+and before any `STREAMON`. On managed concurrent attempt 1,
+`emit_capture_context` and `emit_attempt_schedule` are likewise deferred until
+post-establish authorization succeeds so aborted or refused attempts never
+publish capture context or schedule markers.
+
+If the loader is still running after rate establishment, discard frames from
+both queues until it finishes. Clear retained startup frames before draining.
+The existing drain bound, cancellation, privacy and lease checks apply.
+Only the subsequent join and authorization can allow collection.
+
+Early cancellation and degradation isolation: the loader worker publishes a
+shared `loader_failed` flag (`Ordering::Release`, including on `Ok(None)`,
+`Err(_)`, and thread panic before resuming unwind) wired into a scoped
+`CaptureControl` during attempt-1 `arm_pair_transactionally` and
+`establish_pair_rate` (and during post-resume open backoff). If startup fails
+while `loader_failed` is set, the managed concurrent path intercepts the
+failure strictly before `concurrent_setup_error` and
+`finish_pair_authentication`, suppresses `PairArmFailure` and
+`PairRateEstablishmentFailure` degradation telemetry and runtime capture-health
+tripping, leaves `held_pair_failed == false` (no spurious sequential fallback),
+drops RGB and IR sessions cleanly, joins the loader, and returns the loader's
+real refusal or error. Genuine user cancellation (`request_cancelled`) and
+`DeadlineExpired` always take precedence over `loader_failed`, preserving
+cancellation semantics and `AttemptSituation::TimedOut` reporting.
+
+Resource lifetime and single unseal: `PendingEnrollmentLoad` stays declared
+before the camera operation lease and camera handles (borrowed in place, never
+moved into an inner scope), so any cancellation, expiry, refusal, or unwind
+releases streaming sessions, handles, and the camera lease strictly before
+`PendingEnrollmentLoad::drop` drains the loader thread. Once attempt 1
+authorizes and stores the unsealed `Enrollment`, subsequent grace-window
+retries (`attempt >= 2`) and any later sequential fallback reuse that
+enrollment with zero second TPM unseal (ADR-0025).

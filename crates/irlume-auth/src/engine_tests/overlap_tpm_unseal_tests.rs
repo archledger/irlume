@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Overlapped TPM unseal tests for pinned and environment-overridden
-//! `!routes_accounts` ordinary authentication paths.
+//! Overlapped TPM unseal tests for pinned, environment-overridden, and
+//! single-candidate automatic ordinary authentication paths across camera open
+//! and managed concurrent stream startup (ADR-0025, ADR-0029 amendment
+//! 2026-12-19).
 
 use super::*;
 use irlume_camera::test_support::{Call, Camera, Endpoint, Guard};
@@ -56,6 +58,7 @@ impl OverlapRig {
             "IRLUME_GRACE_MS",
             "IRLUME_TCTI",
             "IRLUME_OVERLAP_TPM_UNSEAL",
+            "IRLUME_FIRST_FRAME_TIMEOUT_MS",
             "IRLUME_METHOD_CONF",
             "IRLUME_CAMERA_REQUIRE_FIXED",
             "IRLUME_FORBID_EXTERNAL_CAMERAS",
@@ -152,6 +155,7 @@ struct EngineRestore<'a> {
     prev_rgb: String,
     prev_ir: String,
     prev_ir_available: bool,
+    prev_deadline: Option<Instant>,
 }
 
 impl<'a> EngineRestore<'a> {
@@ -159,6 +163,7 @@ impl<'a> EngineRestore<'a> {
         let prev_rgb = engine.rgb_dev.clone();
         let prev_ir = engine.ir_dev.clone();
         let prev_ir_available = engine.ir_available;
+        let prev_deadline = engine.authentication_deadline;
         engine.set_devices(OVERLAP_RGB, OVERLAP_IR);
         engine.ir_available = true;
         Self {
@@ -166,6 +171,7 @@ impl<'a> EngineRestore<'a> {
             prev_rgb,
             prev_ir,
             prev_ir_available,
+            prev_deadline,
         }
     }
 }
@@ -175,6 +181,7 @@ impl Drop for EngineRestore<'_> {
         self.engine.rgb_dev = std::mem::take(&mut self.prev_rgb);
         self.engine.ir_dev = std::mem::take(&mut self.prev_ir);
         self.engine.ir_available = self.prev_ir_available;
+        self.engine.authentication_deadline = self.prev_deadline;
         self.engine.test_enrollment_loader = None;
         self.engine.request_cancelled = None;
         self.engine.standing_built_in_override = None;
@@ -230,6 +237,7 @@ fn ordinary_overlap_binding() -> CameraBinding {
 struct TraceRecorder {
     traces: Mutex<Vec<TraceEventKind>>,
     share_safe: Mutex<Vec<ShareSafeEventKind>>,
+    support_context_publishes: AtomicUsize,
     on_camera_open: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -238,6 +246,7 @@ impl TraceRecorder {
         Self {
             traces: Mutex::new(Vec::new()),
             share_safe: Mutex::new(Vec::new()),
+            support_context_publishes: AtomicUsize::new(0),
             on_camera_open: None,
         }
     }
@@ -246,6 +255,7 @@ impl TraceRecorder {
         Self {
             traces: Mutex::new(Vec::new()),
             share_safe: Mutex::new(Vec::new()),
+            support_context_publishes: AtomicUsize::new(0),
             on_camera_open: Some(Box::new(hook)),
         }
     }
@@ -276,14 +286,28 @@ impl TraceRecorder {
             .collect()
     }
 
+    fn capture_schedule_count(&self) -> usize {
+        self.share_safe
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, ShareSafeEventKind::CaptureScheduleSelected { .. }))
+            .count()
+    }
+
+    fn support_context_count(&self) -> usize {
+        self.support_context_publishes.load(Ordering::Acquire)
+    }
+
     fn reached_capture_context(&self) -> bool {
-        self.share_safe.lock().unwrap().iter().any(|event| {
-            matches!(
-                event,
-                ShareSafeEventKind::CaptureScheduleSelected { .. }
-                    | ShareSafeEventKind::CaptureFallback { .. }
-            )
-        })
+        self.support_context_count() > 0
+            || self.share_safe.lock().unwrap().iter().any(|event| {
+                matches!(
+                    event,
+                    ShareSafeEventKind::CaptureScheduleSelected { .. }
+                        | ShareSafeEventKind::CaptureFallback { .. }
+                )
+            })
     }
 }
 
@@ -306,6 +330,15 @@ impl DiagnosticSink for TraceRecorder {
 
     fn emit_share_safe(&self, kind: ShareSafeEventKind) {
         self.share_safe.lock().unwrap().push(kind);
+    }
+
+    fn publish_support_context(
+        &self,
+        _capture: irlume_common::diagnostics::CaptureStatus,
+        _cameras: Vec<irlume_common::diagnostics::SanitizedCameraContext>,
+    ) {
+        self.support_context_publishes
+            .fetch_add(1, Ordering::Release);
     }
 }
 
@@ -490,6 +523,34 @@ fn overlap_tpm_unseal_env_rollback_forces_serial_load_before_camera_acquire() {
         rig.recorder.calls()
     );
     assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+
+    // Also verify IRLUME_OVERLAP_TPM_UNSEAL=0 keeps single-candidate
+    // `routes_accounts` strictly serial with zero camera calls before load.
+    std::env::remove_var("IRLUME_RGB_DEVICE");
+    std::env::remove_var("IRLUME_IR_DEVICE");
+    let sink_auto = TraceRecorder::new();
+    let outcome_auto = restore
+        .engine
+        .authenticate_for_in_window_with_policy(
+            OVERLAP_USER,
+            Some("login"),
+            AuthenticationPurpose::Verify,
+            AuthenticationWindow::new(5000),
+            FaceSensorPolicy::Dual,
+            &sink_auto,
+        )
+        .expect("serial single-candidate automatic deny under rollback=0");
+    assert!(!outcome_auto.granted);
+    assert_eq!(outcome_auto.kind, OutcomeKind::SetupUnavailable);
+    assert!(
+        rig.recorder.calls().is_empty(),
+        "rollback=0 must keep single-candidate routes_accounts serial: {:?}",
+        rig.recorder.calls()
+    );
+    assert_eq!(
+        sink_auto.stages_in_order(),
+        vec![TraceStage::EnrollmentLoad]
+    );
 }
 
 #[test]
@@ -1635,19 +1696,44 @@ fn overlap_preserves_legacy_single_attempt_mode_when_grace_ms_is_zero() {
     assert!(!sink.reached_capture_context());
 }
 
+fn qualified_concurrent_test_mode(runtime_key: &str) -> CaptureModeSelection {
+    CaptureModeSelection {
+        sequential: false,
+        source: STORED_CAPTURE_MODE_SOURCE,
+        runtime_key: Some(runtime_key.into()),
+        runtime_contract: None,
+        qualification_state: irlume_common::diagnostics::QualificationState::QualifiedConcurrent,
+        qualification_reason: None,
+        authoritative_rate_shortfalls: None,
+        latest_attempt_rate_shortfalls: None,
+        operation_demoted: std::cell::Cell::new(false),
+    }
+}
+
+struct TrackedFakeSession {
+    label: &'static str,
+    dropped: Arc<Mutex<Vec<&'static str>>>,
+    control: irlume_camera::CaptureControl,
+}
+
+impl Drop for TrackedFakeSession {
+    fn drop(&mut self) {
+        self.dropped.lock().unwrap().push(self.label);
+    }
+}
+
 #[test]
-fn routes_accounts_stays_strictly_serial_even_for_encrypted_primary() {
+fn single_candidate_routes_accounts_overlaps_while_multi_candidate_and_split_stay_serial() {
     let _env = env_guard();
     let mut shared = shared();
-    let rig = OverlapRig::new("routes-accounts-serial");
+    let rig = OverlapRig::new("routes-accounts-gating");
     let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
     let embed_space = shared.engine.embed_space().to_owned();
     let ir_space = shared.engine.ir_space().to_owned();
     let key = [0xDDu8; 32];
 
-    // Remove env overrides and leave cameras.conf absent (Fresh -> automatic ->
-    // routes_accounts == true). Even with an encrypted primary and valid key,
-    // automatic account routing must remain strictly serial (ADR-0029).
+    // Clear explicit env overrides and leave cameras.conf absent (Fresh ->
+    // automatic -> routes_accounts == true).
     std::env::remove_var("IRLUME_RGB_DEVICE");
     std::env::remove_var("IRLUME_IR_DEVICE");
 
@@ -1661,19 +1747,648 @@ fn routes_accounts_stays_strictly_serial_even_for_encrypted_primary() {
     enr.require_eyes_open = true;
     let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
 
-    let counts = rig.recorder.lease_counts_observer();
-    let sink = TraceRecorder::new();
-    let restore = EngineRestore::new(&mut shared.engine);
-    restore.engine.test_enrollment_loader = Some(Arc::new({
-        let enr = enr.clone();
-        let bytes = bytes.clone();
-        move |_, _, _| {
-            std::thread::sleep(Duration::from_millis(20));
+    // 1. Single Current ordinary candidate pair + 0 split candidates overlaps
+    //    acquire + open concurrently with PendingEnrollmentLoad and reverts
+    //    standing engine camera state on post-join refusal.
+    {
+        let camera_open_seen = Arc::new(AtomicBool::new(false));
+        let observed_overlap = Arc::new(AtomicBool::new(false));
+        let sink = TraceRecorder::with_on_camera_open({
+            let flag = Arc::clone(&camera_open_seen);
+            move || flag.store(true, Ordering::Release)
+        });
+        let counts = rig.recorder.lease_counts_observer();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore
+            .engine
+            .set_devices("/dev/standing-before-rgb", "/dev/standing-before-ir");
+        restore.engine.ir_available = true;
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let flag = Arc::clone(&camera_open_seen);
+            let observed = Arc::clone(&observed_overlap);
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !flag.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "single-candidate routes_accounts did not overlap open with loader"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(counts().0 > 0, "camera lease must be held during overlap");
+                observed.store(true, Ordering::Release);
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("single-candidate post-join deny returns Outcome");
+        assert!(!outcome.granted);
+        assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+        assert!(observed_overlap.load(Ordering::Acquire));
+        assert_eq!(
+            sink.stages_in_order(),
+            vec![TraceStage::CameraOpen, TraceStage::EnrollmentLoad]
+        );
+        // Post-join refusal must revert speculative bind back to prior standing devices.
+        assert_eq!(restore.engine.rgb_device(), "/dev/standing-before-rgb");
+        assert_eq!(restore.engine.ir_device(), "/dev/standing-before-ir");
+        assert!(restore.engine.ir_available());
+    }
+
+    // 2. Single-candidate routes_accounts with LidState::Closed on built-in
+    //    camera stays strictly serial with zero camera acquire/open.
+    {
+        let counts = rig.recorder.lease_counts_observer();
+        let before = rig.recorder.calls().len();
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        let mut bound_enr = enr.clone();
+        bound_enr.require_eyes_open = false;
+        let bound_bytes = rig.write_encrypted_primary(&bound_enr, &key, Some(OVERLAP_UID));
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            std::thread::sleep(Duration::from_millis(15));
             assert_eq!(
                 counts(),
                 (0, 0),
-                "routes_accounts must not acquire a camera lease during enrollment load"
+                "closed lid on built-in single candidate must stay serial"
             );
+            Ok(Some(PrimarySnapshot {
+                enrollment: bound_enr.clone(),
+                bytes: bound_bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }));
+        let mut scoped = restore.engine.with_lid_state(LidState::Closed);
+        let outcome = scoped
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("closed lid returns refusal");
+        assert!(!outcome.granted);
+        assert_eq!(outcome.reason, account_selection::CLOSED_LID_REFUSAL);
+        assert_eq!(rig.recorder.calls().len(), before);
+        assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+    }
+
+    // 3. Single-candidate routes_accounts with Legacy (unbound) primary when
+    //    standing != sole candidate refuses fail-closed and reverts standing devices.
+    {
+        let legacy_enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            None,
+            &embed_space,
+            &ir_space,
+        );
+        let legacy_bytes = rig.write_encrypted_primary(&legacy_enr, &key, Some(OVERLAP_UID));
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore
+            .engine
+            .set_devices("/dev/standing-legacy-rgb", "/dev/standing-legacy-ir");
+        restore.engine.ir_available = true;
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            Ok(Some(PrimarySnapshot {
+                enrollment: legacy_enr.clone(),
+                bytes: legacy_bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }));
+        let sink = TraceRecorder::new();
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("legacy standing mismatch returns Outcome");
+        assert!(!outcome.granted);
+        assert_eq!(outcome.cause, Some(OutcomeCause::NotEnrolledOnThisCamera));
+        assert!(!sink.reached_capture_context());
+        assert_eq!(restore.engine.rgb_device(), "/dev/standing-legacy-rgb");
+        assert_eq!(restore.engine.ir_device(), "/dev/standing-legacy-ir");
+    }
+
+    // Restore encrypted primary with require_eyes_open = true for serial tests.
+    let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    // 4. >= 2 Current ordinary candidates stays strictly serial.
+    {
+        let two_cams = Guard::install(&[
+            Camera {
+                topology: "/devices/overlap/ordinary-a".into(),
+                identity: OVERLAP_ID.into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![2],
+                endpoints: vec![
+                    Endpoint {
+                        path: OVERLAP_RGB.into(),
+                        formats: vec![*b"YUYV"],
+                    },
+                    Endpoint {
+                        path: OVERLAP_IR.into(),
+                        formats: vec![*b"GREY"],
+                    },
+                ],
+            },
+            Camera {
+                topology: "/devices/overlap/ordinary-b".into(),
+                identity: "1234:9999:second-unit".into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![3],
+                endpoints: vec![
+                    Endpoint {
+                        path: "/dev/irlume-overlap-rgb-2".into(),
+                        formats: vec![*b"YUYV"],
+                    },
+                    Endpoint {
+                        path: "/dev/irlume-overlap-ir-2".into(),
+                        formats: vec![*b"GREY"],
+                    },
+                ],
+            },
+        ])
+        .expect("install two ordinary cameras");
+        let counts = two_cams.lease_counts_observer();
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(
+                    counts(),
+                    (0, 0),
+                    ">= 2 ordinary candidates must stay strictly serial"
+                );
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("multi-candidate serial policy deny");
+        assert!(!outcome.granted);
+        assert!(two_cams.calls().is_empty());
+        assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+    }
+
+    // 5. Forbidden external single candidate stays strictly serial.
+    {
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "1");
+        let ext_cam = Guard::install(&[Camera {
+            topology: "/devices/overlap/external".into(),
+            identity: OVERLAP_ID.into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: SplitDomain::Usb2,
+            ports: vec![4],
+            endpoints: vec![
+                Endpoint {
+                    path: OVERLAP_RGB.into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: OVERLAP_IR.into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .expect("install external ordinary camera");
+        let counts = ext_cam.lease_counts_observer();
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(
+                    counts(),
+                    (0, 0),
+                    "forbidden external single candidate must stay strictly serial"
+                );
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("forbidden external serial deny");
+        assert!(!outcome.granted);
+        assert!(ext_cam.calls().is_empty());
+        assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+    }
+
+    // 6. Split candidate present alongside 1 ordinary camera AND pending_pin
+    //    both stay strictly serial (zero camera acquire/open during loader).
+    {
+        use irlume_common::split_schema::{AuthorizationRecord, SideFields};
+        let split_rgb = "/dev/irlume-overlap-split-rgb";
+        let split_ir = "/dev/irlume-overlap-split-ir";
+        let split_key_str =
+            "split1;1234:0001:rgb|0000:00:14.0|usb2|8;1234:0002:ir|0000:00:14.0|usb2|5";
+        let split_key =
+            irlume_common::split_key::SplitPairKey::parse_canonical(split_key_str).unwrap();
+        let record = AuthorizationRecord {
+            rgb: SideFields {
+                identity: "1234:0001:rgb".into(),
+                path: split_rgb.into(),
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![8],
+            },
+            ir: SideFields {
+                identity: "1234:0002:ir".into(),
+                path: split_ir.into(),
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![5],
+            },
+        };
+        let split_guard = Guard::install(&[
+            Camera {
+                topology: "/devices/overlap/ordinary".into(),
+                identity: OVERLAP_ID.into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![2],
+                endpoints: vec![
+                    Endpoint {
+                        path: OVERLAP_RGB.into(),
+                        formats: vec![*b"YUYV"],
+                    },
+                    Endpoint {
+                        path: OVERLAP_IR.into(),
+                        formats: vec![*b"GREY"],
+                    },
+                ],
+            },
+            Camera {
+                topology: "/devices/overlap/split-rgb".into(),
+                identity: "1234:0001:rgb".into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![8],
+                endpoints: vec![Endpoint {
+                    path: split_rgb.into(),
+                    formats: vec![*b"YUYV"],
+                }],
+            },
+            Camera {
+                topology: "/devices/overlap/split-ir".into(),
+                identity: "1234:0002:ir".into(),
+                fixed: true,
+                controller: "0000:00:14.0".into(),
+                domain: SplitDomain::Usb2,
+                ports: vec![5],
+                endpoints: vec![Endpoint {
+                    path: split_ir.into(),
+                    formats: vec![*b"GREY"],
+                }],
+            },
+        ])
+        .expect("install ordinary + split cameras");
+
+        for pinned in [false, true] {
+            let _admitted = pinned.then(|| {
+                split_guard
+                    .admit_split_trust(&[irlume_camera::lease::CameraOperationKind::Authentication])
+            });
+            irlume_common::split_publish::publish_split(
+                std::slice::from_ref(&record),
+                pinned.then_some(&split_key),
+            )
+            .expect("publish split records");
+            let counts = split_guard.lease_counts_observer();
+            let sink = TraceRecorder::new();
+            let restore = EngineRestore::new(&mut shared.engine);
+            restore.engine.test_enrollment_loader = Some(Arc::new({
+                let enr = enr.clone();
+                let bytes = bytes.clone();
+                move |_, _, _| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    assert_eq!(
+                        counts(),
+                        (0, 0),
+                        "split candidates / pending_pin (pinned={pinned}) must stay strictly serial"
+                    );
+                    Ok(Some(PrimarySnapshot {
+                        enrollment: enr.clone(),
+                        bytes: bytes.clone(),
+                        key: Some(UnsealedKey::new(key.to_vec())),
+                    }))
+                }
+            }));
+            let outcome = restore
+                .engine
+                .authenticate_for_in_window_with_policy(
+                    OVERLAP_USER,
+                    Some("login"),
+                    AuthenticationPurpose::Verify,
+                    AuthenticationWindow::new(5000),
+                    FaceSensorPolicy::Dual,
+                    &sink,
+                )
+                .expect("split-present serial deny");
+            assert!(!outcome.granted, "pinned={pinned}");
+            assert!(
+                split_guard.calls().is_empty(),
+                "split-present (pinned={pinned}) must not touch cameras: {:?}",
+                split_guard.calls()
+            );
+            assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+        }
+    }
+}
+
+#[test]
+fn single_candidate_routes_accounts_binds_tier_before_admission_and_reverts_on_refusal_and_unwind()
+{
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("single-candidate-admission");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE1u8; 32];
+
+    std::env::remove_var("IRLUME_RGB_DEVICE");
+    std::env::remove_var("IRLUME_IR_DEVICE");
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let loader_calls = Arc::new(AtomicUsize::new(0));
+    let restore = EngineRestore::new(&mut shared.engine);
+    restore.engine.test_enrollment_loader = Some(Arc::new({
+        let calls = Arc::clone(&loader_calls);
+        move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            panic!("admission refusal must run before loader spawn or camera open");
+        }
+    }));
+
+    // Standing engine state differs from the sole candidate pair and has Tier::Secure.
+    restore
+        .engine
+        .set_devices("/dev/standing-secure-rgb", "/dev/standing-secure-ir");
+    restore.engine.ir_available = true;
+    assert_eq!(restore.engine.tier(), Tier::Secure);
+
+    // 1. With IRLUME_FORCE_NO_IR=1, the sole candidate pair resolves to
+    //    Tier::Convenience. Admission must evaluate the candidate's real
+    //    tier, rgb_device(), and authentication_deadline BEFORE touching
+    //    /dev/video*, refuse Convenience-on-privileged, and restore prior
+    //    standing state cleanly.
+    std::env::set_var("IRLUME_FORCE_NO_IR", "1");
+    let window = AuthenticationWindow::new(5000);
+    let mut observed = None;
+    let err = restore
+        .engine
+        .authenticate_for_in_window_with_policy_preparing_delivering(
+            OVERLAP_USER,
+            Some("sudo"),
+            AuthenticationPurpose::Verify,
+            window,
+            FaceSensorPolicy::Dual,
+            &(),
+            &mut |engine, final_window| {
+                observed = Some((
+                    engine.rgb_device().to_owned(),
+                    engine.ir_device().to_owned(),
+                    engine.tier(),
+                    engine.authentication_deadline,
+                    final_window.capture_deadline(),
+                ));
+                assert_eq!(engine.rgb_device(), OVERLAP_RGB);
+                assert_eq!(engine.ir_device(), OVERLAP_IR);
+                assert_eq!(engine.tier(), Tier::Convenience);
+                assert_eq!(
+                    engine.authentication_deadline,
+                    final_window.capture_deadline()
+                );
+                Err(irlume_common::Error::Policy(
+                    "convenience tier refused on privileged prompt".into(),
+                ))
+            },
+            &mut |_, _| panic!("admission refusal cannot deliver"),
+        )
+        .expect_err("Convenience-on-privileged must refuse before open");
+    assert!(
+        err.to_string().contains("convenience tier refused"),
+        "{err}"
+    );
+    assert!(observed.is_some());
+    assert_eq!(loader_calls.load(Ordering::SeqCst), 0);
+    assert!(rig.recorder.calls().is_empty());
+    // Prior standing camera state and tier MUST be restored.
+    assert_eq!(restore.engine.rgb_device(), "/dev/standing-secure-rgb");
+    assert_eq!(restore.engine.ir_device(), "/dev/standing-secure-ir");
+    assert_eq!(restore.engine.tier(), Tier::Secure);
+    assert!(restore.engine.camera_selection.is_none());
+
+    // 2. Inside a nested `prepare_authentication_camera_request()` scope
+    //    (where the nested CameraRequestScope has `previous == None`),
+    //    SpeculativeCandidateGuard must STILL restore standing devices and tier!
+    {
+        let mut outer = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("outer request scope");
+        let nested_err = outer
+            .authenticate_for_in_window_with_policy_preparing_delivering(
+                OVERLAP_USER,
+                Some("sudo"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &(),
+                &mut |engine, _| {
+                    assert_eq!(engine.rgb_device(), OVERLAP_RGB);
+                    assert_eq!(engine.tier(), Tier::Convenience);
+                    Err(irlume_common::Error::Policy(
+                        "nested admission refusal".into(),
+                    ))
+                },
+                &mut |_, _| {},
+            )
+            .expect_err("nested admission refusal");
+        assert!(nested_err.to_string().contains("nested admission refusal"));
+        assert_eq!(outer.rgb_device(), "/dev/standing-secure-rgb");
+        assert_eq!(outer.ir_device(), "/dev/standing-secure-ir");
+        assert_eq!(outer.tier(), Tier::Secure);
+        assert!(outer.camera_selection.is_some());
+    }
+    assert_eq!(restore.engine.rgb_device(), "/dev/standing-secure-rgb");
+    assert_eq!(restore.engine.tier(), Tier::Secure);
+
+    // 3. Panic unwind inside admission must also revert standing camera state.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = restore
+            .engine
+            .authenticate_for_in_window_with_policy_preparing_delivering(
+                OVERLAP_USER,
+                Some("sudo"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &(),
+                &mut |engine, _| {
+                    assert_eq!(engine.rgb_device(), OVERLAP_RGB);
+                    assert_eq!(engine.tier(), Tier::Convenience);
+                    panic!("simulated admission panic");
+                },
+                &mut |_, _| {},
+            );
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(restore.engine.rgb_device(), "/dev/standing-secure-rgb");
+    assert_eq!(restore.engine.ir_device(), "/dev/standing-secure-ir");
+    assert_eq!(restore.engine.tier(), Tier::Secure);
+    assert!(restore.engine.camera_selection.is_none());
+    assert_eq!(loader_calls.load(Ordering::SeqCst), 0);
+    assert!(rig.recorder.calls().is_empty());
+    std::env::remove_var("IRLUME_FORCE_NO_IR");
+}
+
+#[test]
+fn overlap_capture_preserves_the_watchdog_and_restores_the_engine_deadline() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let _rig = OverlapRig::new("watchdog");
+    std::env::set_var("IRLUME_FIRST_FRAME_TIMEOUT_MS", "3000");
+    let previous = shared.engine.authentication_deadline;
+    let timeout_matches;
+    {
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.authentication_deadline = Some(Instant::now() + Duration::from_secs(10));
+        let expected = restore.engine.capture_control().first_frame_timeout();
+        let control = restore
+            .engine
+            .capture_control_with_abort(Arc::new(AtomicBool::new(false)));
+        timeout_matches =
+            expected == Some(Duration::from_secs(3)) && control.first_frame_timeout() == expected;
+    }
+    assert_eq!(shared.engine.authentication_deadline, previous);
+    assert!(timeout_matches);
+}
+
+#[test]
+fn stream_startup_overlap_runs_arm_and_establish_concurrently_and_joins_before_collect() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("stream-startup-overlap");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE2u8; 32];
+
+    std::env::remove_var("IRLUME_RGB_DEVICE");
+    std::env::remove_var("IRLUME_IR_DEVICE");
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let restore = EngineRestore::new(&mut shared.engine);
+    restore
+        .engine
+        .set_devices("/dev/standing-initial-rgb", "/dev/standing-initial-ir");
+    restore.engine.ir_available = true;
+
+    let arm_started = Arc::new(AtomicBool::new(false));
+    let establish_finished = Arc::new(AtomicBool::new(false));
+    let worker_observed_stream_overlap = Arc::new(AtomicBool::new(false));
+    let join_completed_before_collect = Arc::new(AtomicBool::new(false));
+    let collect_ran = Arc::new(AtomicBool::new(false));
+    let dropped_sessions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    restore.engine.test_enrollment_loader = Some(Arc::new({
+        let arm_started = Arc::clone(&arm_started);
+        let establish_finished = Arc::clone(&establish_finished);
+        let worker_observed = Arc::clone(&worker_observed_stream_overlap);
+        let enr = enr.clone();
+        let bytes = bytes.clone();
+        move |_, _, _| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // Wait until arm_pair has started AND establish_pair has finished,
+            // proving BOTH StreamArm and RateEstablishment ran concurrently
+            // while PendingEnrollmentLoad was still in flight!
+            while !(arm_started.load(Ordering::Acquire)
+                && establish_finished.load(Ordering::Acquire))
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "arm_pair + establish_pair did not overlap with PendingEnrollmentLoad"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            worker_observed.store(true, Ordering::Release);
             Ok(Some(PrimarySnapshot {
                 enrollment: enr.clone(),
                 bytes: bytes.clone(),
@@ -1682,30 +2397,2004 @@ fn routes_accounts_stays_strictly_serial_even_for_encrypted_primary() {
         }
     }));
 
-    let outcome = restore
-        .engine
-        .authenticate_for_in_window_with_policy(
-            OVERLAP_USER,
-            Some("login"),
-            AuthenticationPurpose::Verify,
-            AuthenticationWindow::new(5000),
-            FaceSensorPolicy::Dual,
-            &sink,
-        )
-        .expect("serial automatic-routing policy deny");
+    let sink = TraceRecorder::new();
+    let mode = qualified_concurrent_test_mode("overlap-stream-startup-key");
+    let window = AuthenticationWindow::new(5000);
 
-    assert!(!outcome.granted);
-    assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
-    assert!(
-        rig.recorder.calls().is_empty(),
-        "routes_accounts must never open cameras before enrollment selection: {:?}",
-        rig.recorder.calls()
+    {
+        let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        let candidate = req
+            .camera_selection
+            .as_ref()
+            .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+            .expect("single ordinary candidate");
+        let mut guarded = req
+            .bind_speculative_ordinary_candidate(candidate.clone())
+            .expect("speculative bind");
+        guarded.authentication_deadline = window.capture_deadline();
+        let mut pending_loader = guarded
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+
+        let loader_failed = pending_loader.failed_flag();
+        let mut join_fn = |engine: &mut Engine| {
+            let res = engine.finish_overlapped_enrollment_load(
+                OVERLAP_USER,
+                &mut pending_loader,
+                window,
+                Some(&candidate),
+            );
+            assert!(
+                !collect_ran.load(Ordering::Acquire),
+                "join must complete strictly before collect / detection / PAD / matching"
+            );
+            if res.is_ok() {
+                join_completed_before_collect.store(true, Ordering::Release);
+            }
+            res
+        };
+        let overlap_join = managed_pad::OverlappedStreamJoin {
+            loader_failed,
+            stop_draining: Arc::default(),
+            finish: &mut join_fn,
+        };
+
+        let (result, release) = guarded.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            Some(overlap_join),
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                control.check()?;
+                arm_started.store(true, Ordering::Release);
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |rgb, ir, _| {
+                rgb.control
+                    .check()
+                    .map_err(|err| managed_pad::ManagedPairError::Capture(err.into()))?;
+                ir.control
+                    .check()
+                    .map_err(|err| managed_pad::ManagedPairError::Capture(err.into()))?;
+                establish_finished.store(true, Ordering::Release);
+                Ok(())
+            },
+            |engine, _, _, enrollment, _| {
+                assert!(
+                    join_completed_before_collect.load(Ordering::Acquire),
+                    "collect must never run before post-establish join completes"
+                );
+                assert!(engine.request_key().holds_key());
+                assert_eq!(enrollment.user, OVERLAP_USER);
+                collect_ran.store(true, Ordering::Release);
+                Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                    OutcomeKind::NoFace,
+                    "synthetic collect ran after join",
+                )))
+            },
+        );
+        let outcome = result.expect("post-join collect returns Outcome");
+        assert_eq!(outcome.kind, OutcomeKind::NoFace);
+        assert!(!held_pair_failed);
+        assert!(resolved_enr.is_some());
+        assert!(
+            release.is_some(),
+            "completed attempt defers session release"
+        );
+        drop(release);
+    }
+
+    assert!(worker_observed_stream_overlap.load(Ordering::Acquire));
+    assert!(join_completed_before_collect.load(Ordering::Acquire));
+    assert!(collect_ran.load(Ordering::Acquire));
+    assert_eq!(
+        *dropped_sessions.lock().unwrap(),
+        vec!["rgb", "ir"],
+        "sessions drop RGB then IR"
     );
-    assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+    // Authorized Ordinary single candidate commits as standing pair!
+    assert_eq!(restore.engine.rgb_device(), OVERLAP_RGB);
+    assert_eq!(restore.engine.ir_device(), OVERLAP_IR);
+    assert!(!restore.engine.request_key().holds_key());
+    assert!(
+        sink.capture_schedule_count() >= 2,
+        "deferred emit_capture_context + emit_attempt_schedule must fire after post-establish join succeeds"
+    );
+    let stages = sink.stages_in_order();
+    assert_eq!(
+        stages,
+        vec![
+            TraceStage::StreamArm,
+            TraceStage::RateEstablishment,
+            TraceStage::EnrollmentLoad,
+            TraceStage::StreamOwnerRelease,
+        ],
+        "StreamArm and RateEstablishment finish before EnrollmentLoad join and StreamOwnerRelease: {stages:?}"
+    );
 }
 
 #[test]
-fn overlap_source_shape_preserves_reverse_drop_order_and_pre_stream_join() {
+fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_fallback() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("loader-early-cancel");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE3u8; 32];
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let restore = EngineRestore::new(&mut shared.engine);
+    let _ = clear_runtime_capture_health();
+
+    #[derive(Clone, Copy)]
+    enum LoaderFailureMode {
+        NotEnrolled,
+        UnsealErr,
+        Panic,
+    }
+    #[derive(Clone, Copy)]
+    enum AbortStage {
+        DuringArm,
+        DuringEstablish,
+    }
+
+    for (idx, (failure_mode, abort_stage)) in [
+        (LoaderFailureMode::NotEnrolled, AbortStage::DuringArm),
+        (LoaderFailureMode::UnsealErr, AbortStage::DuringArm),
+        (LoaderFailureMode::Panic, AbortStage::DuringArm),
+        (LoaderFailureMode::NotEnrolled, AbortStage::DuringEstablish),
+        (LoaderFailureMode::UnsealErr, AbortStage::DuringEstablish),
+        (LoaderFailureMode::Panic, AbortStage::DuringEstablish),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let runtime_key = format!("loader-abort-key-{idx}");
+        let mode = qualified_concurrent_test_mode(&runtime_key);
+        let (stage_entered_tx, stage_entered_rx) = mpsc::channel::<()>();
+        let stage_entered_rx = Arc::new(Mutex::new(Some(stage_entered_rx)));
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let rx_slot = Arc::clone(&stage_entered_rx);
+            move |_, _, _| {
+                if let Some(rx) = rx_slot.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                match failure_mode {
+                    LoaderFailureMode::NotEnrolled => Ok(None),
+                    LoaderFailureMode::UnsealErr => Err(irlume_common::Error::Io(
+                        "simulated tpm unseal error".into(),
+                    )),
+                    LoaderFailureMode::Panic => panic!("simulated worker panic"),
+                }
+            }
+        }));
+
+        let sink = TraceRecorder::new();
+        let dropped_sessions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let collect_ran = Arc::new(AtomicBool::new(false));
+        let window = AuthenticationWindow::new(5000);
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = window.capture_deadline();
+        let mut pending_loader = req
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        let loader_failed = pending_loader.failed_flag();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let mut join_fn = |engine: &mut Engine| {
+            engine.finish_overlapped_enrollment_load(
+                OVERLAP_USER,
+                &mut pending_loader,
+                window,
+                None,
+            )
+        };
+        let overlap_join = managed_pad::OverlappedStreamJoin {
+            loader_failed: Arc::clone(&loader_failed),
+            stop_draining: Arc::default(),
+            finish: &mut join_fn,
+        };
+
+        let (result, release) = req.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            Some(overlap_join),
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                if matches!(abort_stage, AbortStage::DuringArm) {
+                    let _ = stage_entered_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        control.check()?;
+                        assert!(
+                            Instant::now() < deadline,
+                            "loader_failed did not abort CaptureControl during arm"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |rgb, _ir, loader_aborted| {
+                if matches!(abort_stage, AbortStage::DuringEstablish) {
+                    let _ = stage_entered_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let err = loop {
+                        if let Err(err) = rgb.control.check() {
+                            break err;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "loader_failed did not abort CaptureControl during establish"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    };
+                    return Err(managed_pad::map_managed_setup_error(
+                        &mode,
+                        &sink,
+                        RuntimeDegradation::PairRateEstablishmentFailure,
+                        err,
+                        loader_aborted(),
+                    ));
+                }
+                Ok(())
+            },
+            |_, _, _, _, _| {
+                collect_ran.store(true, Ordering::Release);
+                panic!("collect must never run after loader abort");
+            },
+        );
+
+        assert!(
+            release.is_none(),
+            "case {idx}: no deferred release on abort"
+        );
+        assert!(
+            !held_pair_failed,
+            "case {idx}: loader abort must NEVER trip held_pair_failed"
+        );
+        assert!(
+            !collect_ran.load(Ordering::Acquire),
+            "case {idx}: collect must not run"
+        );
+        if matches!(abort_stage, AbortStage::DuringEstablish) {
+            assert_eq!(
+                *dropped_sessions.lock().unwrap(),
+                vec!["rgb", "ir"],
+                "case {idx}: armed sessions must drop cleanly inside with_managed_pair"
+            );
+        }
+        assert!(
+            !sink.reached_capture_context(),
+            "case {idx}: loader abort must emit ZERO CaptureScheduleSelected / publish_support_context / CaptureFallback events: share_safe={:?} support_context={}",
+            sink.share_safe.lock().unwrap(),
+            sink.support_context_count()
+        );
+        assert_eq!(
+            with_runtime_capture_health(|health| health.degradation(&runtime_key)),
+            None,
+            "case {idx}: loader abort must never poison runtime capture health"
+        );
+        match failure_mode {
+            LoaderFailureMode::NotEnrolled => {
+                let outcome = result.expect("NotEnrolled returns Ok(Outcome)");
+                assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+                assert_eq!(outcome.reason, format!("'{OVERLAP_USER}' is not enrolled"));
+            }
+            LoaderFailureMode::UnsealErr => {
+                let err = result.expect_err("unseal error propagates");
+                assert!(
+                    matches!(err, irlume_common::Error::Enrollment(_)),
+                    "{err:?}"
+                );
+            }
+            LoaderFailureMode::Panic => {
+                let err = result.expect_err("worker panic fails closed");
+                assert!(
+                    matches!(err, irlume_common::Error::Protocol(ref msg) if msg.contains("loader failed")),
+                    "{err:?}"
+                );
+            }
+        }
+        assert_eq!(
+            sink.stage_timings(TraceStage::EnrollmentLoad).len(),
+            1,
+            "case {idx}: EnrollmentLoad emitted strictly once"
+        );
+    }
+
+    // Contrast: a real hardware failure while loader_failed == false DOES emit
+    // PairRateEstablishmentFailure degradation, trips runtime health, and sets
+    // held_pair_failed = true.
+    {
+        let runtime_key = "real-camera-fault-key";
+        let mode = qualified_concurrent_test_mode(runtime_key);
+        let sink = TraceRecorder::new();
+        let dropped_sessions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let mut resolved_enr = Some(enr.clone());
+        let mut held_pair_failed = false;
+        let (result, release) = restore.engine.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            None,
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped_sessions),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |_, _, loader_aborted| {
+                Err(managed_pad::map_managed_setup_error(
+                    &mode,
+                    &sink,
+                    RuntimeDegradation::PairRateEstablishmentFailure,
+                    irlume_common::Error::Hardware("real v4l2 EIO".into()),
+                    loader_aborted(),
+                ))
+            },
+            |_, _, _, _, _| unreachable!(),
+        );
+        assert!(matches!(result, Err(irlume_common::Error::Hardware(_))));
+        assert!(release.is_none());
+        assert!(held_pair_failed, "real camera fault must trigger fallback");
+        assert!(sink.share_safe.lock().unwrap().iter().any(|event| matches!(
+            event,
+            ShareSafeEventKind::CaptureFallback {
+                reason:
+                    irlume_common::diagnostics::RuntimeViolationLabel::PairRateEstablishmentFailure
+            }
+        )));
+        assert_eq!(
+            with_runtime_capture_health(|health| health.degradation(runtime_key)),
+            Some(RuntimeDegradation::PairRateEstablishmentFailure)
+        );
+        let _ = clear_runtime_capture_health();
+    }
+
+    // Post-resume open backoff early abort: when loader fails during a
+    // post-resume sleep window, `open_pair_with_resume_backoff` aborts quickly
+    // and returns the loader's real NotEnrolled outcome with zero PairOpenFailure.
+    {
+        let _resume = ResumeBackoffTestReset;
+        record_thread_local_resume_if_distinct(Instant::now(), None);
+        let started = Instant::now();
+        let sink = TraceRecorder::new();
+        restore.engine.test_enrollment_loader = Some(Arc::new(|_, _, _| {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(None)
+        }));
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("fast loader NotEnrolled aborts resume backoff cleanly");
+        assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+        assert_eq!(outcome.reason, format!("'{OVERLAP_USER}' is not enrolled"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "loader failure should abort open backoff early, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !sink.share_safe.lock().unwrap().iter().any(|event| matches!(
+                event,
+                ShareSafeEventKind::CaptureFallback {
+                    reason: irlume_common::diagnostics::RuntimeViolationLabel::PairOpenFailure
+                }
+            )),
+            "PairOpenFailure must not emit on loader abort"
+        );
+    }
+}
+
+struct ResumeBackoffTestReset;
+
+impl Drop for ResumeBackoffTestReset {
+    fn drop(&mut self) {
+        TEST_LAST_HOST_RESUME_AT.with(|cell| cell.set(None));
+    }
+}
+
+#[test]
+fn stream_startup_post_establish_refusal_drops_sessions_with_zero_capture_and_zero_degradation() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("post-establish-refusal");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE4u8; 32];
+
+    let restore = EngineRestore::new(&mut shared.engine);
+    let mode = qualified_concurrent_test_mode("post-establish-refusal-key");
+
+    for case in [
+        "legacy-eye-policy",
+        "binding-mismatch",
+        "single-candidate-refusal",
+        "pre-open-secondary-revoked",
+        "inventory-drift",
+    ] {
+        let single_candidate_mode = case == "single-candidate-refusal";
+        if single_candidate_mode {
+            std::env::remove_var("IRLUME_RGB_DEVICE");
+            std::env::remove_var("IRLUME_IR_DEVICE");
+            restore
+                .engine
+                .set_devices("/dev/standing-prior-rgb", "/dev/standing-prior-ir");
+            restore.engine.ir_available = true;
+        } else {
+            std::env::set_var("IRLUME_RGB_DEVICE", OVERLAP_RGB);
+            std::env::set_var("IRLUME_IR_DEVICE", OVERLAP_IR);
+            restore.engine.set_devices(OVERLAP_RGB, OVERLAP_IR);
+            restore.engine.ir_available = true;
+        }
+
+        let mut enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        if case == "legacy-eye-policy" {
+            enr.require_eyes_open = true;
+        } else if case == "binding-mismatch"
+            || case == "single-candidate-refusal"
+            || case == "pre-open-secondary-revoked"
+        {
+            enr.camera_binding = Some(CameraBinding::Ordinary {
+                rgb: Some("9999:9999:other-camera".into()),
+                ir: Some("9999:9999:other-camera".into()),
+            });
+        }
+        let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+        if case == "pre-open-secondary-revoked" {
+            let secondary_store = SecondaryStore {
+                format_version: SECONDARY_STORE_VERSION,
+                owner: OVERLAP_USER.into(),
+                generation: 1,
+                primary_snapshot_sha256: irlume_common::sha256_hex(&bytes),
+                groups: vec![SecondaryGroup {
+                    id: CameraGroupId::new("cam-post-est".into()).unwrap(),
+                    pair: GroupPair::Ordinary {
+                        rgb: Some(OVERLAP_ID.into()),
+                        ir: Some(OVERLAP_ID.into()),
+                    },
+                    profiles: vec![SecondaryProfileScans {
+                        profile: "default".into(),
+                        scans: vec![sample_overlap_scan(&embed_space, &ir_space)],
+                        ir_calibs: Default::default(),
+                    }],
+                    ir_to_rgb_registration: None,
+                }],
+            };
+            save_secondary_resolved(
+                &secondary_store_path(OVERLAP_USER),
+                &secondary_store,
+                |_| Ok(Some(UnsealedKey::new(key.to_vec()))),
+            )
+            .expect("save encrypted secondary");
+        } else {
+            let _ = std::fs::remove_file(secondary_store_path(OVERLAP_USER));
+        }
+
+        let primary_path = rig.dir.join(format!("{OVERLAP_USER}.json"));
+        let invalidate = rig.recorder.invalidation_observer();
+        let drift_case = case == "inventory-drift";
+        let revoke_case = case == "pre-open-secondary-revoked";
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                if revoke_case {
+                    std::fs::remove_file(&primary_path).expect("revoke primary on disk");
+                }
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+
+        let sink = TraceRecorder::new();
+        let dropped_sessions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let collect_ran = Arc::new(AtomicBool::new(false));
+        let window = AuthenticationWindow::new(5000);
+
+        let result = {
+            let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+            let mut req = restore
+                .engine
+                .prepare_authentication_camera_request()
+                .expect("prepare auth scope");
+            let candidate = single_candidate_mode.then(|| {
+                req.camera_selection
+                    .as_ref()
+                    .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+                    .expect("sole ordinary candidate")
+            });
+            let run_case =
+                |engine_ref: &mut Engine, candidate: Option<&irlume_camera::ConnectedPair>| {
+                    engine_ref.authentication_deadline = window.capture_deadline();
+                    let mut pending_loader = engine_ref
+                        .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+                        .expect("spawn loader");
+                    let loader_failed = pending_loader.failed_flag();
+                    let mut resolved_enr: Option<Enrollment> = None;
+                    let mut held_pair_failed = false;
+                    let mut join_fn = |engine: &mut Engine| {
+                        engine.finish_overlapped_enrollment_load(
+                            OVERLAP_USER,
+                            &mut pending_loader,
+                            window,
+                            candidate,
+                        )
+                    };
+                    let overlap_join = managed_pad::OverlappedStreamJoin {
+                        loader_failed,
+                        stop_draining: Arc::default(),
+                        finish: &mut join_fn,
+                    };
+                    let (res, release) = engine_ref.authenticate_managed_concurrent_with(
+                        &mut resolved_enr,
+                        Some(overlap_join),
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        &mode,
+                        &mut held_pair_failed,
+                        &sink,
+                        |control| {
+                            Ok((
+                                TrackedFakeSession {
+                                    label: "rgb",
+                                    dropped: Arc::clone(&dropped_sessions),
+                                    control: control.clone(),
+                                },
+                                TrackedFakeSession {
+                                    label: "ir",
+                                    dropped: Arc::clone(&dropped_sessions),
+                                    control: control.clone(),
+                                },
+                            ))
+                        },
+                        |_, _, _| {
+                            if drift_case {
+                                invalidate();
+                            }
+                            Ok(())
+                        },
+                        |_, _, _, _, _| {
+                            collect_ran.store(true, Ordering::Release);
+                            panic!(
+                                "case {case}: collect must never run after post-establish refusal"
+                            );
+                        },
+                    );
+                    assert!(release.is_none(), "case {case}: sessions must not defer");
+                    assert!(
+                        !held_pair_failed,
+                        "case {case}: post-establish refusal must not trip held_pair_failed"
+                    );
+                    assert!(
+                        resolved_enr.is_none(),
+                        "case {case}: resolved_enr stays None"
+                    );
+                    res
+                };
+            if let Some(pair) = candidate {
+                let mut guarded = req
+                    .bind_speculative_ordinary_candidate(pair.clone())
+                    .expect("bind speculative candidate");
+                run_case(&mut guarded, Some(&pair))
+            } else {
+                run_case(&mut req, None)
+            }
+        };
+
+        assert!(
+            !collect_ran.load(Ordering::Acquire),
+            "case {case}: zero detection/PAD/matching"
+        );
+        assert_eq!(
+            *dropped_sessions.lock().unwrap(),
+            vec!["rgb", "ir"],
+            "case {case}: sessions dropped cleanly RGB then IR"
+        );
+        assert!(
+            !sink.reached_capture_context(),
+            "case {case}: post-establish refusal must emit ZERO CaptureScheduleSelected / publish_support_context / CaptureFallback events"
+        );
+        assert!(
+            !restore.engine.request_key().holds_key(),
+            "case {case}: request_key cleared"
+        );
+        match case {
+            "legacy-eye-policy" => {
+                let outcome = result.expect("Outcome");
+                assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+                assert!(outcome.reason.contains("require-eyes-open"));
+            }
+            "binding-mismatch" | "single-candidate-refusal" => {
+                let outcome = result.expect("Outcome");
+                assert_eq!(outcome.cause, Some(OutcomeCause::NotEnrolledOnThisCamera));
+                if single_candidate_mode {
+                    assert_eq!(restore.engine.rgb_device(), "/dev/standing-prior-rgb");
+                    assert_eq!(restore.engine.ir_device(), "/dev/standing-prior-ir");
+                }
+            }
+            "pre-open-secondary-revoked" => {
+                let outcome = result.expect("Outcome");
+                assert_eq!(outcome.cause, Some(OutcomeCause::SetupUnavailable));
+                assert!(outcome
+                    .reason
+                    .contains("secondary camera preparation refused at the boundary"));
+            }
+            "inventory-drift" => {
+                let err = result.expect_err("inventory drift returns Policy error");
+                assert!(err.to_string().contains("no longer Current"), "{err}");
+            }
+            _ => unreachable!(),
+        }
+        // Reinstall fresh inventory after invalidation case so later cases stay Current.
+        if drift_case {
+            drop(
+                Guard::install(&[Camera {
+                    topology: "/devices/overlap/ordinary".into(),
+                    identity: OVERLAP_ID.into(),
+                    fixed: true,
+                    controller: "0000:00:14.0".into(),
+                    domain: SplitDomain::Usb2,
+                    ports: vec![2],
+                    endpoints: vec![
+                        Endpoint {
+                            path: OVERLAP_RGB.into(),
+                            formats: vec![*b"YUYV"],
+                        },
+                        Endpoint {
+                            path: OVERLAP_IR.into(),
+                            formats: vec![*b"GREY"],
+                        },
+                    ],
+                }])
+                .unwrap(),
+            );
+        }
+    }
+    let _ = std::fs::remove_file(secondary_store_path(OVERLAP_USER));
+}
+
+#[test]
+fn grace_retry_attempt_two_reuses_single_unsealed_enrollment_with_normal_capture_control() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("grace-retry-single-unseal");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE5u8; 32];
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let unseal_count = Arc::new(AtomicUsize::new(0));
+    let restore = EngineRestore::new(&mut shared.engine);
+    restore.engine.test_enrollment_loader = Some(Arc::new({
+        let unseal_count = Arc::clone(&unseal_count);
+        let enr = enr.clone();
+        let bytes = bytes.clone();
+        move |_, _, _| {
+            unseal_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(PrimarySnapshot {
+                enrollment: enr.clone(),
+                bytes: bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }
+    }));
+
+    let sink = TraceRecorder::new();
+    let mode = qualified_concurrent_test_mode("grace-retry-key");
+    let window = AuthenticationWindow::new(5000);
+    let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+    let mut req = restore
+        .engine
+        .prepare_authentication_camera_request()
+        .expect("prepare auth scope");
+    req.authentication_deadline = window.capture_deadline();
+    let mut pending_loader = req
+        .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+        .expect("spawn single loader");
+    let attempt1_failed_flag = pending_loader.failed_flag();
+    let mut resolved_enr: Option<Enrollment> = None;
+    let mut first = true;
+    let mut attempts = 0usize;
+    let mut costliest_attempt = Duration::ZERO;
+    let dropped_sessions = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let mut overlap_join_closure = |engine: &mut Engine| {
+        engine.finish_overlapped_enrollment_load(OVERLAP_USER, &mut pending_loader, window, None)
+    };
+    let mut overlap_join = Some(managed_pad::OverlappedStreamJoin {
+        loader_failed: Arc::clone(&attempt1_failed_flag),
+        stop_draining: Arc::default(),
+        finish: &mut overlap_join_closure,
+    });
+
+    let (result, held_pair_failed, deferred) = req.authentication_attempt_loop_with(
+        window.deadline,
+        window.milliseconds,
+        &mut costliest_attempt,
+        |engine| {
+            attempts += 1;
+            let first_attempt = std::mem::take(&mut first);
+            let attempt_overlap = if first_attempt {
+                overlap_join.take()
+            } else {
+                // Simulate mutating the stale attempt-1 abort flag before
+                // attempt 2: attempt 2 MUST use plain `self.capture_control()`
+                // and NEVER be aborted by the old attempt-1 flag!
+                attempt1_failed_flag.store(true, Ordering::Release);
+                None
+            };
+            let mut failed = false;
+            let (res, release) = engine.authenticate_managed_concurrent_with(
+                &mut resolved_enr,
+                attempt_overlap,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                &mode,
+                &mut failed,
+                &sink,
+                |control| {
+                    control.check()?;
+                    Ok((
+                        TrackedFakeSession {
+                            label: "rgb",
+                            dropped: Arc::clone(&dropped_sessions),
+                            control: control.clone(),
+                        },
+                        TrackedFakeSession {
+                            label: "ir",
+                            dropped: Arc::clone(&dropped_sessions),
+                            control: control.clone(),
+                        },
+                    ))
+                },
+                |rgb, ir, _| {
+                    rgb.control
+                        .check()
+                        .map_err(|err| managed_pad::ManagedPairError::Capture(err.into()))?;
+                    ir.control
+                        .check()
+                        .map_err(|err| managed_pad::ManagedPairError::Capture(err.into()))?;
+                    Ok(())
+                },
+                |_, _, _, enrollment, _| {
+                    assert_eq!(enrollment.user, OVERLAP_USER);
+                    if first_attempt {
+                        Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::NoFace,
+                            "no face on attempt 1",
+                        )))
+                    } else {
+                        Ok(PreparedPairAuthentication::Refused(Outcome::deny(
+                            OutcomeKind::BelowThreshold,
+                            "settled on attempt 2",
+                        )))
+                    }
+                },
+            );
+            (res, failed, release)
+        },
+        Instant::now,
+    );
+    drop(deferred);
+
+    let outcome = result.expect("retry loop settles cleanly");
+    assert_eq!(outcome.kind, OutcomeKind::BelowThreshold);
+    assert!(!held_pair_failed);
+    assert_eq!(
+        attempts, 2,
+        "must run both attempt 1 and grace retry attempt 2"
+    );
+    assert_eq!(
+        unseal_count.load(Ordering::SeqCst),
+        1,
+        "grace retry must reuse single unsealed Enrollment with ZERO second unseal (ADR-0025)"
+    );
+    assert_eq!(sink.stage_timings(TraceStage::EnrollmentLoad).len(), 1);
+}
+
+#[test]
+fn stream_startup_cancellation_preserves_reverse_drop_order_sessions_handles_lease_then_loader() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("stream-cancel-reverse-drop");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE6u8; 32];
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let auth_returned = Arc::new(AtomicBool::new(false));
+    let (loader_started_tx, loader_started_rx) = mpsc::channel::<()>();
+    let (release_loader_tx, release_loader_rx) = mpsc::channel::<()>();
+    let loader_started_tx = Arc::new(Mutex::new(Some(loader_started_tx)));
+    let release_loader_rx = Arc::new(Mutex::new(Some(release_loader_rx)));
+
+    let counts = rig.recorder.lease_counts_observer();
+    let restore = EngineRestore::new(&mut shared.engine);
+    restore.engine.request_cancelled = Some(Arc::new({
+        let cancelled = Arc::clone(&cancelled);
+        move || cancelled.load(Ordering::Acquire)
+    }));
+    restore.engine.test_enrollment_loader = Some(Arc::new({
+        let enr = enr.clone();
+        let bytes = bytes.clone();
+        let started = Arc::clone(&loader_started_tx);
+        let release = Arc::clone(&release_loader_rx);
+        let events = Arc::clone(&events);
+        move |_, _, _| {
+            if let Some(tx) = started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            events.lock().unwrap().push("loader-finished");
+            Ok(Some(PrimarySnapshot {
+                enrollment: enr.clone(),
+                bytes: bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }
+    }));
+
+    struct FakeHandle {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Drop for FakeHandle {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("handles-dropped");
+        }
+    }
+
+    let sink = TraceRecorder::new();
+    let mode = qualified_concurrent_test_mode("stream-cancel-reverse-drop-key");
+    let window = AuthenticationWindow::new(5000);
+
+    let result = std::thread::scope(|threads| {
+        let events_coord = Arc::clone(&events);
+        let returned_coord = Arc::clone(&auth_returned);
+        let counts_ref = &counts;
+        let coordinator = threads.spawn(move || {
+            loader_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("loader started");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // Wait until sessions, handles, AND the camera lease are ALL released
+            // while the enrollment loader thread is still blocked!
+            while counts_ref() != (0, 0)
+                || !events_coord.lock().unwrap().contains(&"handles-dropped")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "sessions/handles/lease did not drop before loader drain: events={:?} counts={:?}",
+                    events_coord.lock().unwrap(),
+                    counts_ref()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !returned_coord.load(Ordering::Acquire),
+                "request returned without PendingEnrollmentLoad::drop draining loader"
+            );
+            release_loader_tx.send(()).expect("unblock loader");
+        });
+
+        let res = (|| -> irlume_common::Result<Outcome> {
+            let mut req = restore
+                .engine
+                .prepare_authentication_camera_request()
+                .expect("prepare auth scope");
+            req.authentication_deadline = window.capture_deadline();
+            // Exact production declaration order:
+            // pending_loader -> camera_operation -> handles -> (rgb, ir) sessions.
+            let mut pending_loader = Some(req.spawn_request_enrollment_load(
+                OVERLAP_USER,
+                window,
+                false,
+                Some(&sink),
+            )?);
+            let _camera_operation = req
+                .acquire_account_camera(
+                    &[OVERLAP_RGB, OVERLAP_IR],
+                    irlume_camera::lease::CameraOperationKind::Authentication,
+                    Duration::from_secs(2),
+                )
+                .map_err(lease_unavailable)?;
+            let _handles = FakeHandle {
+                events: Arc::clone(&events),
+            };
+            let loader_failed = pending_loader
+                .as_ref()
+                .map(PendingEnrollmentLoad::failed_flag)
+                .unwrap();
+            let mut resolved_enr: Option<Enrollment> = None;
+            let mut held_pair_failed = false;
+            let mut join_fn = |engine: &mut Engine| {
+                let loader = pending_loader.as_mut().unwrap();
+                engine.finish_overlapped_enrollment_load(OVERLAP_USER, loader, window, None)
+            };
+            let overlap_join = managed_pad::OverlappedStreamJoin {
+                loader_failed,
+                stop_draining: Arc::default(),
+                finish: &mut join_fn,
+            };
+            let (res, _release) = req.authenticate_managed_concurrent_with(
+                &mut resolved_enr,
+                Some(overlap_join),
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                &mode,
+                &mut held_pair_failed,
+                &sink,
+                |control| {
+                    Ok((
+                        TrackedFakeSession {
+                            label: "rgb-session-dropped",
+                            dropped: Arc::clone(&events),
+                            control: control.clone(),
+                        },
+                        TrackedFakeSession {
+                            label: "ir-session-dropped",
+                            dropped: Arc::clone(&events),
+                            control: control.clone(),
+                        },
+                    ))
+                },
+                |_, _, _| {
+                    // Cancel right as rate establishment completes so post-establish
+                    // join observes cancellation while the loader is still blocked.
+                    cancelled.store(true, Ordering::Release);
+                    Ok(())
+                },
+                |_, _, _, _, _| unreachable!(),
+            );
+            res
+        })();
+        auth_returned.store(true, Ordering::Release);
+        coordinator.join().unwrap();
+        res
+    });
+
+    assert!(
+        matches!(result, Err(irlume_common::Error::Preempted(_))),
+        "expected Preempted on cancellation, got: {result:?}"
+    );
+    assert_eq!(counts(), (0, 0));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "rgb-session-dropped",
+            "ir-session-dropped",
+            "handles-dropped",
+            "loader-finished",
+        ],
+        "strict reverse drop order violated: sessions -> handles -> lease -> loader drain"
+    );
+    assert_eq!(sink.stage_timings(TraceStage::EnrollmentLoad).len(), 1);
+}
+
+#[test]
+fn real_camera_fault_before_join_blocks_fallback_on_refusal_and_reuses_single_unseal_on_valid_enrollment(
+) {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("real-fault-fallback-join");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE7u8; 32];
+
+    let restore = EngineRestore::new(&mut shared.engine);
+    let _ = clear_runtime_capture_health();
+
+    // Part A: Real camera fault during establish (`held_pair_failed == true`,
+    // `loader_failed == false` while loader is still running -> loader resolves
+    // with `legacy_eye_policy` refusal or unseal `Err`): fallback join MUST
+    // block sequential fallback completely with zero CaptureScheduleSelected.
+    for is_err in [false, true] {
+        let runtime_key = format!("fault-blocks-fallback-{is_err}");
+        let mode = qualified_concurrent_test_mode(&runtime_key);
+        let mut enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        enr.require_eyes_open = true;
+        let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+        let (establish_failed_tx, establish_failed_rx) = mpsc::channel::<()>();
+        let rx_slot = Arc::new(Mutex::new(Some(establish_failed_rx)));
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                if let Some(rx) = rx_slot.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                if is_err {
+                    Err(irlume_common::Error::Io("late unseal error".into()))
+                } else {
+                    Ok(Some(PrimarySnapshot {
+                        enrollment: enr.clone(),
+                        bytes: bytes.clone(),
+                        key: Some(UnsealedKey::new(key.to_vec())),
+                    }))
+                }
+            }
+        }));
+
+        let sink = TraceRecorder::new();
+        let window = AuthenticationWindow::new(5000);
+        let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = window.capture_deadline();
+        let mut pending_loader = Some(
+            req.spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+                .expect("spawn loader"),
+        );
+        let loader_failed = pending_loader
+            .as_ref()
+            .map(PendingEnrollmentLoad::failed_flag)
+            .unwrap();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let (attempt_res, release) = {
+            let mut join_fn = |engine: &mut Engine| {
+                let loader = pending_loader.as_mut().unwrap();
+                engine.finish_overlapped_enrollment_load(OVERLAP_USER, loader, window, None)
+            };
+            let overlap_join = managed_pad::OverlappedStreamJoin {
+                loader_failed,
+                stop_draining: Arc::default(),
+                finish: &mut join_fn,
+            };
+            req.authenticate_managed_concurrent_with(
+                &mut resolved_enr,
+                Some(overlap_join),
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                &mode,
+                &mut held_pair_failed,
+                &sink,
+                |control| {
+                    Ok((
+                        TrackedFakeSession {
+                            label: "rgb",
+                            dropped: Arc::clone(&dropped),
+                            control: control.clone(),
+                        },
+                        TrackedFakeSession {
+                            label: "ir",
+                            dropped: Arc::clone(&dropped),
+                            control: control.clone(),
+                        },
+                    ))
+                },
+                |_, _, loader_aborted| {
+                    assert!(
+                        !loader_aborted(),
+                        "loader must still be running during real camera fault"
+                    );
+                    Err(managed_pad::map_managed_setup_error(
+                        &mode,
+                        &sink,
+                        RuntimeDegradation::PairRateEstablishmentFailure,
+                        irlume_common::Error::Hardware("real v4l2 fault".into()),
+                        loader_aborted(),
+                    ))
+                },
+                |_, _, _, _, _| unreachable!(),
+            )
+        };
+        assert!(matches!(
+            attempt_res,
+            Err(irlume_common::Error::Hardware(_))
+        ));
+        assert!(release.is_none());
+        assert!(held_pair_failed);
+        assert!(resolved_enr.is_none());
+        assert_eq!(sink.capture_schedule_count(), 0);
+        assert_eq!(sink.support_context_count(), 0);
+
+        // Unblock loader after the real camera fault and run the fallback join gate.
+        let _ = establish_failed_tx.send(());
+        let fallback_gate = req.resolve_held_pair_fallback_enrollment(
+            OVERLAP_USER,
+            &mut resolved_enr,
+            &mut pending_loader,
+            window,
+            None,
+            &mode,
+            &sink,
+        );
+        let stop = fallback_gate
+            .expect_err("refusal/error after real camera fault must block sequential fallback");
+        if is_err {
+            assert!(matches!(stop, Err(irlume_common::Error::Enrollment(_))));
+        } else {
+            let outcome = stop.expect("legacy_eye_policy returns Ok(Outcome)");
+            assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+            assert!(outcome.reason.contains("require-eyes-open"));
+        }
+        assert!(resolved_enr.is_none());
+        assert_eq!(
+            sink.capture_schedule_count(),
+            0,
+            "blocked sequential fallback must emit zero CaptureScheduleSelected"
+        );
+        assert_eq!(sink.support_context_count(), 0);
+    }
+
+    // Part B: Real camera fault during establish (`held_pair_failed == true`,
+    // `loader_failed == false`) followed by a valid enrollment: fallback join
+    // resolves `resolved_enr` once (`unseal_count == 1`), emits deferred
+    // `emit_capture_context` once, and passes that single unsealed `Enrollment`
+    // to sequential fallback with zero second unseal (ADR-0025).
+    {
+        let runtime_key = "fault-passes-to-sequential-fallback";
+        let mode = qualified_concurrent_test_mode(runtime_key);
+        let enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+        let unseal_count = Arc::new(AtomicUsize::new(0));
+        let (establish_failed_tx, establish_failed_rx) = mpsc::channel::<()>();
+        let rx_slot = Arc::new(Mutex::new(Some(establish_failed_rx)));
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let unseal_count = Arc::clone(&unseal_count);
+            let enr = enr.clone();
+            let bytes = bytes.clone();
+            move |_, _, _| {
+                if let Some(rx) = rx_slot.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                unseal_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+
+        let sink = TraceRecorder::new();
+        let window = AuthenticationWindow::new(5000);
+        let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = window.capture_deadline();
+        let mut pending_loader = Some(
+            req.spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+                .expect("spawn loader"),
+        );
+        let loader_failed = pending_loader
+            .as_ref()
+            .map(PendingEnrollmentLoad::failed_flag)
+            .unwrap();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let (attempt_res, _) = {
+            let mut join_fn = |engine: &mut Engine| {
+                let loader = pending_loader.as_mut().unwrap();
+                engine.finish_overlapped_enrollment_load(OVERLAP_USER, loader, window, None)
+            };
+            let overlap_join = managed_pad::OverlappedStreamJoin {
+                loader_failed,
+                stop_draining: Arc::default(),
+                finish: &mut join_fn,
+            };
+            req.authenticate_managed_concurrent_with(
+                &mut resolved_enr,
+                Some(overlap_join),
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                &mode,
+                &mut held_pair_failed,
+                &sink,
+                |control| {
+                    Ok((
+                        TrackedFakeSession {
+                            label: "rgb",
+                            dropped: Arc::clone(&dropped),
+                            control: control.clone(),
+                        },
+                        TrackedFakeSession {
+                            label: "ir",
+                            dropped: Arc::clone(&dropped),
+                            control: control.clone(),
+                        },
+                    ))
+                },
+                |_, _, loader_aborted| {
+                    Err(managed_pad::map_managed_setup_error(
+                        &mode,
+                        &sink,
+                        RuntimeDegradation::PairRateEstablishmentFailure,
+                        irlume_common::Error::Hardware("real v4l2 fault".into()),
+                        loader_aborted(),
+                    ))
+                },
+                |_, _, _, _, _| unreachable!(),
+            )
+        };
+        assert!(matches!(
+            attempt_res,
+            Err(irlume_common::Error::Hardware(_))
+        ));
+        assert!(held_pair_failed);
+        assert!(resolved_enr.is_none());
+        assert_eq!(sink.capture_schedule_count(), 0);
+
+        let _ = establish_failed_tx.send(());
+        let resolved = req
+            .resolve_held_pair_fallback_enrollment(
+                OVERLAP_USER,
+                &mut resolved_enr,
+                &mut pending_loader,
+                window,
+                None,
+                &mode,
+                &sink,
+            )
+            .expect("valid enrollment authorizes sequential fallback");
+        assert!(resolved);
+        assert_eq!(
+            sink.capture_schedule_count(),
+            1,
+            "deferred emit_capture_context fires once upon authorizing fallback"
+        );
+        let fallback_enr = resolved_enr
+            .as_ref()
+            .expect("resolved_enr populated for sequential fallback");
+        assert_eq!(fallback_enr.user, OVERLAP_USER);
+        assert_eq!(
+            unseal_count.load(Ordering::SeqCst),
+            1,
+            "single unseal reused by sequential fallback (ADR-0025)"
+        );
+        // Calling the gate again after resolved_enr is populated is a no-op with zero second unseal.
+        assert!(req
+            .resolve_held_pair_fallback_enrollment(
+                OVERLAP_USER,
+                &mut resolved_enr,
+                &mut pending_loader,
+                window,
+                None,
+                &mode,
+                &sink,
+            )
+            .unwrap());
+        assert_eq!(unseal_count.load(Ordering::SeqCst), 1);
+    }
+    let _ = clear_runtime_capture_health();
+}
+
+#[test]
+fn simultaneous_user_cancel_and_deadline_expiry_take_precedence_over_loader_failed() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("cancel-deadline-precedence");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE8u8; 32];
+
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+
+    let restore = EngineRestore::new(&mut shared.engine);
+    let mode = qualified_concurrent_test_mode("cancel-deadline-precedence-key");
+
+    // Part A: Simultaneous `request_cancelled == true` AND `loader_failed == true`
+    // during `establish` -> user cancellation `Error::Preempted("authentication cancelled")`
+    // wins over `LoaderAborted`, `last_attempt_situation_label() == None`, zero degradation.
+    {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        restore.engine.request_cancelled = Some(Arc::new({
+            let cancelled = Arc::clone(&cancelled);
+            move || cancelled.load(Ordering::Acquire)
+        }));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let rx_slot = Arc::new(Mutex::new(Some(entered_rx)));
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            if let Some(rx) = rx_slot.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(None)
+        }));
+
+        let sink = TraceRecorder::new();
+        let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let window = AuthenticationWindow::new(5000);
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = window.capture_deadline();
+        req.last_attempt_situation = None;
+        let mut pending_loader = req
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        let loader_failed = pending_loader.failed_flag();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let mut join_fn = |engine: &mut Engine| {
+            engine.finish_overlapped_enrollment_load(
+                OVERLAP_USER,
+                &mut pending_loader,
+                window,
+                None,
+            )
+        };
+        let overlap_join = managed_pad::OverlappedStreamJoin {
+            loader_failed: Arc::clone(&loader_failed),
+            stop_draining: Arc::default(),
+            finish: &mut join_fn,
+        };
+
+        let (result, release) = req.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            Some(overlap_join),
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |rgb, _, loader_aborted| {
+                let _ = entered_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !loader_aborted() {
+                    assert!(Instant::now() < deadline, "loader_failed never tripped");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // User cancellation is ALSO active at the same moment.
+                cancelled.store(true, Ordering::Release);
+                let err = rgb.control.check().unwrap_err();
+                Err(managed_pad::map_managed_setup_error(
+                    &mode,
+                    &sink,
+                    RuntimeDegradation::PairRateEstablishmentFailure,
+                    err,
+                    loader_aborted(),
+                ))
+            },
+            |_, _, _, _, _| unreachable!(),
+        );
+        assert!(release.is_none());
+        assert!(!held_pair_failed);
+        assert!(
+            matches!(
+                result,
+                Err(irlume_common::Error::Preempted(ref msg)) if msg == "authentication cancelled"
+            ),
+            "user cancel must win over LoaderAborted, got: {result:?}"
+        );
+        assert_eq!(req.last_attempt_situation_label(), None);
+        assert!(!sink.reached_capture_context());
+    }
+
+    // Part B: Simultaneous `DeadlineExpired` AND `loader_failed == true` during
+    // `establish` -> `Error::DeadlineExpired` wins AND
+    // `engine.last_attempt_situation_label() == Some("timed out")`.
+    {
+        restore.engine.request_cancelled = None;
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let rx_slot = Arc::new(Mutex::new(Some(entered_rx)));
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            if let Some(rx) = rx_slot.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            Ok(None)
+        }));
+
+        let sink = TraceRecorder::new();
+        let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        // Short live window that expires while `establish` waits for `loader_failed`.
+        let window = AuthenticationWindow::new(80);
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = window.capture_deadline();
+        req.last_attempt_situation = None;
+        let mut pending_loader = req
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        let loader_failed = pending_loader.failed_flag();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let mut join_fn = |engine: &mut Engine| {
+            engine.finish_overlapped_enrollment_load(
+                OVERLAP_USER,
+                &mut pending_loader,
+                window,
+                None,
+            )
+        };
+        let overlap_join = managed_pad::OverlappedStreamJoin {
+            loader_failed: Arc::clone(&loader_failed),
+            stop_draining: Arc::default(),
+            finish: &mut join_fn,
+        };
+
+        let (result, release) = req.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            Some(overlap_join),
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |rgb, _, loader_aborted| {
+                let _ = entered_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !loader_aborted() || Instant::now() < window.deadline {
+                    assert!(
+                        Instant::now() < deadline,
+                        "expected both loader_failed and window expiry"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let err = rgb.control.check().unwrap_err();
+                Err(managed_pad::map_managed_setup_error(
+                    &mode,
+                    &sink,
+                    RuntimeDegradation::PairRateEstablishmentFailure,
+                    err,
+                    loader_aborted(),
+                ))
+            },
+            |_, _, _, _, _| unreachable!(),
+        );
+        assert!(release.is_none());
+        assert!(!held_pair_failed);
+        assert!(
+            matches!(result, Err(irlume_common::Error::DeadlineExpired)),
+            "DeadlineExpired must win over LoaderAborted, got: {result:?}"
+        );
+        assert_eq!(
+            req.last_attempt_situation_label(),
+            Some("timed out"),
+            "DeadlineExpired during overlapped startup must preserve AttemptSituation::TimedOut"
+        );
+        assert!(!sink.reached_capture_context());
+    }
+}
+
+#[test]
+fn single_candidate_eligibility_and_nested_scope_state_restoration_edge_cases() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("eligibility-and-nested-restore");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let key = [0xE9u8; 32];
+
+    std::env::remove_var("IRLUME_RGB_DEVICE");
+    std::env::remove_var("IRLUME_IR_DEVICE");
+
+    // 1. IRLUME_CAMERA_REQUIRE_FIXED=1 with forbid_external_cameras=0 on a
+    //    single external candidate stays strictly serial (zero camera lease/open).
+    {
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
+        std::env::set_var("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+        let ext_cam = Guard::install(&[Camera {
+            topology: "/devices/overlap/ext-req-fixed".into(),
+            identity: OVERLAP_ID.into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: SplitDomain::Usb2,
+            ports: vec![6],
+            endpoints: vec![
+                Endpoint {
+                    path: OVERLAP_RGB.into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: OVERLAP_IR.into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .expect("install external camera");
+        let mut enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        enr.require_eyes_open = true;
+        let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+        let counts = ext_cam.lease_counts_observer();
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(
+                counts(),
+                (0, 0),
+                "IRLUME_CAMERA_REQUIRE_FIXED=1 must keep external single candidate serial"
+            );
+            Ok(Some(PrimarySnapshot {
+                enrollment: enr.clone(),
+                bytes: bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }));
+        let outcome = restore
+            .engine
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("serial deny");
+        assert!(!outcome.granted);
+        assert!(ext_cam.calls().is_empty());
+        assert_eq!(sink.stages_in_order(), vec![TraceStage::EnrollmentLoad]);
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+    }
+
+    // 2. Single external candidate with forbid_external_cameras=0 + LidState::Closed
+    //    OVERLAPS cleanly (docked laptop with external camera only).
+    {
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
+        let ext_cam = Guard::install(&[Camera {
+            topology: "/devices/overlap/ext-closed-lid".into(),
+            identity: OVERLAP_ID.into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: SplitDomain::Usb2,
+            ports: vec![7],
+            endpoints: vec![
+                Endpoint {
+                    path: OVERLAP_RGB.into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: OVERLAP_IR.into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .expect("install external camera");
+        let mut enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            Some(ordinary_overlap_binding()),
+            &embed_space,
+            &ir_space,
+        );
+        enr.require_eyes_open = true;
+        let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+        let camera_open_seen = Arc::new(AtomicBool::new(false));
+        let observed_overlap = Arc::new(AtomicBool::new(false));
+        let sink = TraceRecorder::with_on_camera_open({
+            let flag = Arc::clone(&camera_open_seen);
+            move || flag.store(true, Ordering::Release)
+        });
+        let counts = ext_cam.lease_counts_observer();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.test_enrollment_loader = Some(Arc::new({
+            let flag = Arc::clone(&camera_open_seen);
+            let observed = Arc::clone(&observed_overlap);
+            move |_, _, _| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !flag.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "allowed external single candidate under LidState::Closed must overlap"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(counts().0 > 0);
+                observed.store(true, Ordering::Release);
+                Ok(Some(PrimarySnapshot {
+                    enrollment: enr.clone(),
+                    bytes: bytes.clone(),
+                    key: Some(UnsealedKey::new(key.to_vec())),
+                }))
+            }
+        }));
+        let mut scoped = restore.engine.with_lid_state(LidState::Closed);
+        let outcome = scoped
+            .authenticate_for_in_window_with_policy(
+                OVERLAP_USER,
+                Some("login"),
+                AuthenticationPurpose::Verify,
+                AuthenticationWindow::new(5000),
+                FaceSensorPolicy::Dual,
+                &sink,
+            )
+            .expect("external closed-lid overlap post-join deny");
+        assert!(!outcome.granted);
+        assert!(outcome.reason.contains("require-eyes-open"));
+        assert!(observed_overlap.load(Ordering::Acquire));
+        assert_eq!(
+            sink.stages_in_order(),
+            vec![TraceStage::CameraOpen, TraceStage::EnrollmentLoad]
+        );
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+    }
+
+    // Reinstall built-in single ordinary camera for subcases 3 & 4.
+    let _builtin = Guard::install(&[Camera {
+        topology: "/devices/overlap/ordinary".into(),
+        identity: OVERLAP_ID.into(),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: SplitDomain::Usb2,
+        ports: vec![2],
+        endpoints: vec![
+            Endpoint {
+                path: OVERLAP_RGB.into(),
+                formats: vec![*b"YUYV"],
+            },
+            Endpoint {
+                path: OVERLAP_IR.into(),
+                formats: vec![*b"GREY"],
+            },
+        ],
+    }])
+    .expect("reinstall built-in camera");
+
+    // 3. Legacy unbound enrollment (`camera_binding: None`) when standing == sole
+    //    candidate PROCEEDS through `finish_overlapped_enrollment_load` cleanly.
+    {
+        let legacy_enr = sample_overlap_enrollment(
+            OVERLAP_USER,
+            Some(OVERLAP_UID),
+            None,
+            &embed_space,
+            &ir_space,
+        );
+        let legacy_bytes = rig.write_encrypted_primary(&legacy_enr, &key, Some(OVERLAP_UID));
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.set_devices(OVERLAP_RGB, OVERLAP_IR);
+        restore.engine.ir_available = true;
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            Ok(Some(PrimarySnapshot {
+                enrollment: legacy_enr.clone(),
+                bytes: legacy_bytes.clone(),
+                key: Some(UnsealedKey::new(key.to_vec())),
+            }))
+        }));
+
+        let sink = TraceRecorder::new();
+        let window = AuthenticationWindow::new(5000);
+        let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        let candidate = req
+            .camera_selection
+            .as_ref()
+            .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+            .expect("single ordinary candidate");
+        let mut guarded = req
+            .bind_speculative_ordinary_candidate(candidate.clone())
+            .expect("speculative bind");
+        guarded.authentication_deadline = window.capture_deadline();
+        let mut loader = guarded
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        let resolved = guarded
+            .finish_overlapped_enrollment_load(OVERLAP_USER, &mut loader, window, Some(&candidate))
+            .expect("legacy unbound enrollment matching standing camera must proceed");
+        assert_eq!(resolved.user, OVERLAP_USER);
+        assert!(resolved.camera_binding.is_none());
+    }
+
+    // 4. Inside a nested `CameraRequestScope`, when `finish_overlapped_enrollment_load`
+    //    runs `select_account_classified_with_lid` (populating `primary_attempt`
+    //    in case A and `secondary_attempt` in case B) and then `check_request_active`
+    //    cancels before `commit_speculative_ordinary_candidate`, dropping the
+    //    uncommitted `SpeculativeCandidateGuard` restores `primary_attempt`,
+    //    `secondary_attempt`, and standing camera state to zero leaked state.
+    {
+        for scope_case in ["primary", "secondary"] {
+            let mut enr = sample_overlap_enrollment(
+                OVERLAP_USER,
+                Some(OVERLAP_UID),
+                Some(ordinary_overlap_binding()),
+                &embed_space,
+                &ir_space,
+            );
+            if scope_case == "secondary" {
+                enr.camera_binding = Some(CameraBinding::Ordinary {
+                    rgb: Some("9999:9999:other-camera".into()),
+                    ir: Some("9999:9999:other-camera".into()),
+                });
+            }
+            let bytes = rig.write_encrypted_primary(&enr, &key, Some(OVERLAP_UID));
+            let secondary_path = secondary_store_path(OVERLAP_USER);
+            if scope_case == "secondary" {
+                let secondary_store = SecondaryStore {
+                    format_version: SECONDARY_STORE_VERSION,
+                    owner: OVERLAP_USER.into(),
+                    generation: 1,
+                    primary_snapshot_sha256: irlume_common::sha256_hex(&bytes),
+                    groups: vec![SecondaryGroup {
+                        id: CameraGroupId::new("cam-nested".into()).unwrap(),
+                        pair: GroupPair::Ordinary {
+                            rgb: Some(OVERLAP_ID.into()),
+                            ir: Some(OVERLAP_ID.into()),
+                        },
+                        profiles: vec![SecondaryProfileScans {
+                            profile: "default".into(),
+                            scans: vec![sample_overlap_scan(&embed_space, &ir_space)],
+                            ir_calibs: Default::default(),
+                        }],
+                        ir_to_rgb_registration: None,
+                    }],
+                };
+                save_secondary_resolved(&secondary_path, &secondary_store, |_| {
+                    Ok(Some(UnsealedKey::new(key.to_vec())))
+                })
+                .expect("save encrypted secondary");
+            } else {
+                let _ = std::fs::remove_file(&secondary_path);
+            }
+
+            let cancel_checks = Arc::new(AtomicUsize::new(0));
+            let (loader_ready_tx, loader_ready_rx) = mpsc::channel::<()>();
+            let ready_tx_slot = Arc::new(Mutex::new(Some(loader_ready_tx)));
+            let restore = EngineRestore::new(&mut shared.engine);
+            restore
+                .engine
+                .set_devices("/dev/nested-standing-rgb", "/dev/nested-standing-ir");
+            restore.engine.ir_available = true;
+            // Allow `join_request_enrollment_load`'s two active checks (pre-recv
+            // and post-recv, since the loader has already finished), then cancel
+            // on the third check right after `select_account_classified_with_lid`
+            // populates `primary_attempt` / `secondary_attempt`.
+            restore.engine.request_cancelled = Some(Arc::new({
+                let cancel_checks = Arc::clone(&cancel_checks);
+                move || cancel_checks.fetch_add(1, Ordering::SeqCst) >= 2
+            }));
+            restore.engine.test_enrollment_loader = Some(Arc::new({
+                let enr = enr.clone();
+                let bytes = bytes.clone();
+                move |_, _, _| {
+                    if let Some(tx) = ready_tx_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(Some(PrimarySnapshot {
+                        enrollment: enr.clone(),
+                        bytes: bytes.clone(),
+                        key: Some(UnsealedKey::new(key.to_vec())),
+                    }))
+                }
+            }));
+
+            // Outer `CameraRequestScope` stays alive across the nested refusal so
+            // only `SpeculativeCandidateGuard::drop` restores `primary_attempt` /
+            // `secondary_attempt` and standing camera state.
+            let sink = TraceRecorder::new();
+            let window = AuthenticationWindow::new(5000);
+            let _request_key = RequestKeyGuard(Arc::clone(&restore.engine.request_key));
+            let mut outer = restore
+                .engine
+                .prepare_authentication_camera_request()
+                .expect("outer scope");
+            assert!(outer.primary_attempt.is_none());
+            assert!(outer.secondary_attempt.is_none());
+            let candidate = outer
+                .camera_selection
+                .as_ref()
+                .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
+                .expect("sole candidate");
+            {
+                let mut guarded = outer
+                    .bind_speculative_ordinary_candidate(candidate.clone())
+                    .expect("speculative bind inside outer scope");
+                guarded.authentication_deadline = window.capture_deadline();
+                let mut loader = guarded
+                    .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+                    .expect("spawn loader");
+                loader_ready_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("loader completed before join");
+                // Ensure the worker has sent its result on the channel so
+                // `join_request_enrollment_load` performs exactly 2 active checks
+                // before `select_account_classified_with_lid`, then check #3 inside
+                // `check_request_active()` cancels right before commit.
+                std::thread::sleep(Duration::from_millis(10));
+                cancel_checks.store(0, Ordering::SeqCst);
+                let stop = guarded
+                    .finish_overlapped_enrollment_load(
+                        OVERLAP_USER,
+                        &mut loader,
+                        window,
+                        Some(&candidate),
+                    )
+                    .expect_err("post-selection cancel must stop before commit");
+                assert!(
+                    matches!(stop, Err(irlume_common::Error::Preempted(_))),
+                    "case {scope_case}: expected Preempted after selection, got {stop:?}"
+                );
+                if scope_case == "primary" {
+                    assert!(
+                        guarded.primary_attempt.is_some(),
+                        "primary_attempt must have been populated before post-selection cancel"
+                    );
+                } else {
+                    assert!(
+                        guarded.secondary_attempt.is_some(),
+                        "secondary_attempt must have been populated before post-selection cancel"
+                    );
+                }
+                // Drop `guarded` uncommitted on refusal.
+            }
+            assert!(
+                outer.primary_attempt.is_none(),
+                "case {scope_case}: SpeculativeCandidateGuard::drop must restore primary_attempt inside nested scope"
+            );
+            assert!(
+                outer.secondary_attempt.is_none(),
+                "case {scope_case}: SpeculativeCandidateGuard::drop must restore secondary_attempt inside nested scope"
+            );
+            assert_eq!(outer.rgb_device(), "/dev/nested-standing-rgb");
+            assert_eq!(outer.ir_device(), "/dev/nested-standing-ir");
+            assert!(outer.ir_available());
+            let _ = std::fs::remove_file(&secondary_path);
+        }
+    }
+}
+
+#[test]
+fn overlap_source_shape_preserves_reverse_drop_order_and_pre_capture_join() {
     let source = include_str!("../lib.rs");
     let start = source
         .find("    fn authenticate_prepared(")
@@ -1725,20 +4414,13 @@ fn overlap_source_shape_preserves_reverse_drop_order_and_pre_stream_join() {
     let open_cams = body
         .find("let (resolved_cams, rgb_only_cam) =")
         .expect("camera handles opened");
-    let join_pos = body
-        .find("self.join_request_enrollment_load(")
-        .expect("join_request_enrollment_load called");
     let mode_select = body
         .find("capture_mode_selection_with_diagnostics(")
-        .expect("capture_mode_selection_with_diagnostics follows join");
+        .expect("capture_mode_selection_with_diagnostics present");
 
     assert!(
-        pending_decl < camera_op && camera_op < open_cams,
+        pending_decl < camera_op && camera_op < open_cams && open_cams < mode_select,
         "pending_loader must be declared before camera_operation and camera handles for reverse drop order"
-    );
-    assert!(
-        open_cams < join_pos && join_pos < mode_select,
-        "overlapped loader must join after open_pair and strictly before capture_mode_selection/STREAMON"
     );
     assert!(
         body.contains("pending_loader.as_mut()"),
@@ -1748,18 +4430,111 @@ fn overlap_source_shape_preserves_reverse_drop_order_and_pre_stream_join() {
         !body.contains("pending_loader.take()"),
         "moving pending_loader into an inner scope after camera handles breaks reverse drop order"
     );
-    let post_join = &body[join_pos..mode_select];
+    // Single-candidate speculative binding must precede admission.
+    let spec_bind = body
+        .find("self.bind_speculative_ordinary_candidate(")
+        .expect("single-candidate speculative bind exists");
+    let admission_pos = body
+        .find("admission(self, request_window)?;")
+        .expect("admission exists");
+    assert!(
+        spec_bind < admission_pos,
+        "single-candidate speculative bind must run before admission"
+    );
+    // Deferred capture context on overlapped stream startup must stay guarded
+    // by `if !can_overlap_stream`.
+    let not_overlap_guard = body
+        .find("if !can_overlap_stream {")
+        .expect("non-overlapped guard exists");
+    let emit_ctx_in_body = body[not_overlap_guard..]
+        .find("emit_capture_context(&capture_mode, self.ir_available, diagnostics);")
+        .expect("emit_capture_context sits inside !can_overlap_stream guard");
+    let pair_open_fallback = body[not_overlap_guard..]
+        .find("if !pair_opened && self.ir_available {")
+        .expect("PairOpenFailure guard follows");
+    assert!(
+        emit_ctx_in_body < pair_open_fallback,
+        "emit_capture_context must remain gated inside !can_overlap_stream"
+    );
+
+    // Verify all mandatory post-join gates live in finish_overlapped_enrollment_load
+    // without pinning lint attributes on the following function signature.
+    let helper_start = body
+        .find("    fn finish_overlapped_enrollment_load(")
+        .expect("finish_overlapped_enrollment_load exists");
+    let helper_end = body[helper_start..]
+        .find("\n    fn authenticate_prepared_body(")
+        .map(|offset| helper_start + offset)
+        .expect("authenticate_prepared_body follows finish_overlapped_enrollment_load");
+    let post_join = &body[helper_start..helper_end];
     for gate in [
-        "self.validate_camera_request()?;",
+        "self.join_request_enrollment_load(",
+        "self.validate_camera_request()",
         "self.request_key().adopt(",
+        "account_selection::select_account_classified_with_lid(",
         "legacy_eye_policy(",
         "self.resolve_attempt_snapshot(",
         "self.pre_open_account_refusal()",
-        "self.check_request_active()?;",
+        "self.check_request_active()",
+        "self.commit_speculative_ordinary_candidate()",
     ] {
         assert!(
             post_join.contains(gate),
-            "post-join pre-stream region missing mandatory gate `{gate}`"
+            "finish_overlapped_enrollment_load missing mandatory gate `{gate}`"
         );
     }
+
+    // Verify managed_pad.rs intercepts loader_aborted before concurrent_setup_error,
+    // joins overlap_join + emits deferred capture context/schedule strictly before
+    // collect_pair, and returns LoaderAborted/PostJoinStop before finish_pair_authentication.
+    let managed = include_str!("../managed_pad.rs");
+    let map_fn = managed
+        .split("pub(super) fn map_managed_setup_error(")
+        .nth(1)
+        .expect("map_managed_setup_error exists")
+        .split("\n/// One startup/rate boundary")
+        .next()
+        .expect("map_managed_setup_error end");
+    assert!(
+        map_fn.find("if loader_aborted").unwrap() < map_fn.find("concurrent_setup_error(").unwrap(),
+        "loader_aborted must intercept strictly before concurrent_setup_error"
+    );
+
+    let tx_start = managed
+        .find("    pub(super) fn managed_concurrent_pair_transaction<")
+        .expect("managed_concurrent_pair_transaction exists");
+    let tx_end = managed[tx_start..]
+        .find("\n    #[cfg(test)]")
+        .map(|offset| tx_start + offset)
+        .expect("test helper follows managed_concurrent_pair_transaction");
+    let tx = &managed[tx_start..tx_end];
+    let join_take = tx
+        .find("if let Some(join) = overlap_join.take()")
+        .expect("post-establish overlap_join.take() exists");
+    let emit_ctx = tx
+        .find("emit_capture_context(mode, self.ir_available, diagnostics);")
+        .expect("deferred emit_capture_context exists in managed_concurrent_pair_transaction");
+    let emit_sched = tx
+        .find("emit_attempt_schedule(mode, self.ir_available, diagnostics);")
+        .expect("deferred emit_attempt_schedule exists in managed_concurrent_pair_transaction");
+    let collect_call = tx
+        .find("collect_pair(self, rgb, ir, enrollment, &mut windows)")
+        .expect("collect_pair follows post-establish join");
+    let loader_abort_arm = tx
+        .find("Err(ManagedPairError::LoaderAborted)")
+        .expect("LoaderAborted arm exists");
+    let post_join_stop_arm = tx
+        .find("Err(ManagedPairError::PostJoinStop(stop))")
+        .expect("PostJoinStop arm exists");
+    let finish_pair = tx
+        .find("self.finish_pair_authentication(")
+        .expect("finish_pair_authentication exists");
+    assert!(
+        join_take < emit_ctx && emit_ctx < emit_sched && emit_sched < collect_call,
+        "post-establish enrollment join -> deferred emit_capture_context -> emit_attempt_schedule -> collect_pair order violated"
+    );
+    assert!(
+        loader_abort_arm < finish_pair && post_join_stop_arm < finish_pair,
+        "LoaderAborted and PostJoinStop must return strictly before finish_pair_authentication"
+    );
 }

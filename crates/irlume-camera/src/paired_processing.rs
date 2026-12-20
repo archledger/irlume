@@ -136,6 +136,89 @@ fn prefer_control_error(first: Error, second: Error) -> Error {
     }
 }
 
+/// Discard frames on both queues until the startup worker signals completion.
+/// A drain failure also sets `stop` to release the other queue.
+///
+/// # Errors
+/// Returns control, lease or stream failures, including a bounded drain overrun.
+///
+/// # Panics
+/// Propagates a drain panic after the companion worker exits.
+pub fn discard_pair_until_ready(
+    rgb: &mut RgbSession<'_>,
+    ir: &mut IrSession<'_>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    rgb.clear_retained_probe_frames();
+    ir.clear_retained_probe_frames();
+    check_pair(rgb, ir)?;
+    let rgb_lease = rgb.cam.lease.clone();
+    let ir_lease = ir.cam.lease.clone();
+    let result = discard_until_ready(
+        stop,
+        || rgb_lease.run_active(|| rgb.discard_frame()),
+        || ir_lease.run_active(|| ir.discard_frame()),
+    );
+    finish_processing(result, || check_controls(rgb, ir), || check_leases(rgb, ir))
+}
+
+fn discard_until_ready(
+    stop: &AtomicBool,
+    rgb: impl FnMut() -> Result<()> + Send,
+    ir: impl FnMut() -> Result<()> + Send,
+) -> Result<()> {
+    std::thread::scope(|scope| {
+        let rgb = scope.spawn(crate::hostfs::inherit(|| drain_until_finished(stop, rgb)));
+        let ir = drain_until_finished(stop, ir);
+        let rgb = rgb
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        merge_checks(rgb, ir)
+    })
+}
+
+#[test]
+fn startup_wait_services_both_queues_until_ready_or_failed() {
+    let stop = AtomicBool::new(false);
+    let mut rgb = 0;
+    let mut ir = 0;
+    let (rgb_tx, rgb_rx) = std::sync::mpsc::channel();
+    let (ir_tx, ir_rx) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    let (rgb_count, ir_count, signal) = (&mut rgb, &mut ir, &stop);
+    discard_until_ready(
+        &stop,
+        move || {
+            *rgb_count += 1;
+            rgb_tx.send(()).unwrap();
+            ir_rx.recv_timeout(timeout).unwrap();
+            signal.store(true, Ordering::Release);
+            Ok(())
+        },
+        move || {
+            *ir_count += 1;
+            ir_tx.send(()).unwrap();
+            rgb_rx.recv_timeout(timeout).unwrap();
+            signal.store(true, Ordering::Release);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!((rgb, ir), (1, 1));
+    discard_until_ready(&stop, || unreachable!(), || unreachable!()).unwrap();
+    stop.store(false, Ordering::Release);
+    let error = discard_until_ready(
+        &stop,
+        || Err(Error::DeadlineExpired),
+        || Err(Error::DeadlineExpired),
+    );
+    assert!(matches!(error, Err(Error::DeadlineExpired)));
+    assert!(stop.load(Ordering::Acquire));
+}
+
 struct Finished<'a>(&'a AtomicBool);
 
 impl Drop for Finished<'_> {

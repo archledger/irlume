@@ -93,6 +93,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Extend overlapped background TPM 2.0 template-key unseal across first-attempt
+  managed concurrent `arm_pair_transactionally` and `establish_pair_rate` on
+  pinned, environment-overridden, and single-candidate automatic ordinary
+  camera paths (keeping multi-camera automatic routing and all split routes
+  strictly serial), binding a sole automatic candidate under an RAII revert
+  guard before `admission`, wiring a `loader_failed` abort `CaptureControl`
+  that cancels startup early without emitting `PairArmFailure` or
+  `PairRateEstablishmentFailure` degradation or triggering spurious sequential
+  fallback, and joining strictly before `calibrated_registration_for_live_pair`,
+  frame admission, detection, PAD, or matching (`IRLUME_OVERLAP_TPM_UNSEAL=0`
+  rollback; ADR-0025, ADR-0029 amendment 2026-12-19).
+
 - Overlap background TPM 2.0 template-key unseal (`PendingEnrollmentLoad`) with
   camera lease acquisition and device open on pinned or environment-overridden
   ordinary authentication paths when the primary enrollment is encrypted and

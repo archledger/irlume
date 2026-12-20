@@ -952,6 +952,7 @@ impl Engine {
                             diagnostics,
                             RuntimeDegradation::PairArmFailure,
                             error,
+                            control.first_frame_timeout().is_some(),
                         )
                     })
                 },
@@ -975,6 +976,7 @@ impl Engine {
                             diagnostics,
                             RuntimeDegradation::PairRateEstablishmentFailure,
                             error,
+                            control.first_frame_timeout().is_some(),
                         )
                     })
                 },

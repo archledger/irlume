@@ -2365,12 +2365,10 @@ const MMAP_BUFFERS: u32 = 4;
 /// reference may survive another dequeue.
 trait CaptureDequeue {
     fn dequeue(&mut self) -> std::io::Result<(&[u8], v4l::buffer::Metadata)>;
-    /// Dequeue with an optional poll timeout cap in milliseconds. Native
-    /// transport claims clip their poll wait to this bound; in-memory fixtures
-    /// ignore it and delegate to [`Self::dequeue`].
+    /// The deadline includes time spent queuing buffers and starting the stream.
     fn dequeue_with_timeout(
         &mut self,
-        _timeout_ms: Option<i32>,
+        _deadline: Option<std::time::Instant>,
     ) -> std::io::Result<(&[u8], v4l::buffer::Metadata)> {
         self.dequeue()
     }
@@ -2952,7 +2950,7 @@ where
 fn dequeue_validated_typed_with_timeout<S, R>(
     stream: &mut S,
     layout: frame_provenance::PayloadLayout,
-    timeout_ms: Option<i32>,
+    deadline: Option<std::time::Instant>,
     mut require_endpoint: R,
 ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
 where
@@ -2961,7 +2959,7 @@ where
 {
     require_endpoint().map_err(ValidatedDequeueError::Io)?;
     let (mapped, metadata) = stream
-        .dequeue_with_timeout(timeout_ms)
+        .dequeue_with_timeout(deadline)
         .map_err(ValidatedDequeueError::Io)?;
     require_endpoint().map_err(ValidatedDequeueError::Io)?;
     validate_dequeued(mapped, &metadata, layout)
@@ -3417,7 +3415,7 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
 
     fn next_typed_with_timeout(
         &mut self,
-        timeout_ms: Option<i32>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
         let Self {
             inner,
@@ -3434,12 +3432,9 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
         let inner = inner.as_mut().ok_or_else(|| {
             ValidatedDequeueError::Io(std::io::Error::other(CaptureEvidenceError::StoppedStream))
         })?;
-        let dequeued = match dequeue_validated_typed_with_timeout(
-            inner,
-            *layout,
-            timeout_ms,
-            || state.require_dequeue_boundary(dev),
-        ) {
+        let dequeued = match dequeue_validated_typed_with_timeout(inner, *layout, deadline, || {
+            state.require_dequeue_boundary(dev)
+        }) {
             Ok(dequeued) => dequeued,
             Err(error) => {
                 if matches!(&error, ValidatedDequeueError::Io(io) if is_privacy_boundary_error(io))
@@ -3509,10 +3504,10 @@ trait ValidatedStream {
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>;
-    /// Dequeue and validate using an optional poll timeout cap in milliseconds.
+    /// Dequeue and validate under the optional first-frame deadline.
     fn next_validated_with_timeout(
         &mut self,
-        _timeout_ms: Option<i32>,
+        _deadline: Option<std::time::Instant>,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
         self.next_validated()
     }
@@ -3541,9 +3536,9 @@ impl<S: CameraState> ValidatedStream for CameraStateStream<'_, S> {
     }
     fn next_validated_with_timeout(
         &mut self,
-        timeout_ms: Option<i32>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
-        self.next_typed_with_timeout(timeout_ms)
+        self.next_typed_with_timeout(deadline)
     }
 }
 
@@ -4207,10 +4202,7 @@ impl<S> TrackedStream<S> {
         self.first_frame_deadline
     }
 
-    /// Compute the per-call poll timeout cap in milliseconds while waiting for
-    /// the stream's first usable frame, honoring cancellation and
-    /// authentication deadline precedence over the first-frame watchdog.
-    fn first_frame_poll_timeout_ms(&mut self) -> std::io::Result<Option<i32>> {
+    fn first_frame_poll_deadline(&mut self) -> std::io::Result<Option<std::time::Instant>> {
         self.control.check_io()?;
         let Some(ff_deadline) = self.arm_first_frame_deadline() else {
             return Ok(None);
@@ -4235,25 +4227,33 @@ impl<S> TrackedStream<S> {
             Some(auth_deadline) if auth_deadline < ff_deadline => auth_deadline,
             _ => ff_deadline,
         };
-        let remaining = effective_deadline.saturating_duration_since(now);
-        let base_ms = STREAM_DEQUEUE_TIMEOUT.as_millis() as i32;
-        Ok(Some(poll_timeout_ms_for_remaining(remaining, base_ms)))
+        Ok(Some(effective_deadline))
     }
 
-    fn first_frame_timed_out_after_poll(
-        awaiting_first_frame: bool,
-        first_frame_deadline: Option<std::time::Instant>,
-        error: &std::io::Error,
-    ) -> bool {
-        if !awaiting_first_frame {
-            return false;
-        }
-        let Some(deadline) = first_frame_deadline else {
-            return false;
+    fn check_after_poll<T>(
+        control: &CaptureControl,
+        deadline: Option<std::time::Instant>,
+        reported: &mut bool,
+        dequeued: &Result<T, ValidatedDequeueError>,
+    ) -> std::io::Result<()> {
+        let status = control.check_io();
+        let Some(deadline) = deadline else {
+            return status;
         };
-        error.kind() == std::io::ErrorKind::TimedOut
-            && mmap_capture::warmup_retry(error).unwrap_or(true)
-            && std::time::Instant::now() >= deadline
+        let silent = matches!(dequeued, Err(ValidatedDequeueError::Io(error))
+            if error.kind() == std::io::ErrorKind::TimedOut
+                && mmap_capture::warmup_retry(error).unwrap_or(true));
+        if status.as_ref().is_err_and(capture_control::is_expired) && silent {
+            (control.progress)();
+            *reported = true;
+        }
+        status?;
+        if (silent || dequeued.is_ok()) && std::time::Instant::now() >= deadline {
+            (control.progress)();
+            *reported = true;
+            return Err(capture_control::first_frame_timed_out_io());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -4593,7 +4593,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
         if !retain {
             self.clear_retained_probe_frames();
         }
-        let poll_timeout_ms = match self.first_frame_poll_timeout_ms() {
+        let poll_deadline = match self.first_frame_poll_deadline() {
             Ok(timeout_ms) => timeout_ms,
             Err(error) => {
                 self.clear_retained_probe_frames();
@@ -4630,30 +4630,21 @@ impl<S: ValidatedStream> TrackedStream<S> {
         let dequeued = stream
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
-            .next_validated_with_timeout(poll_timeout_ms);
+            .next_validated_with_timeout(poll_deadline);
         // Cancellation takes precedence, but the pair must still revoke
         // both admissions if this dequeue parked a buffer.
         if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
             *parked += 1;
             clear_retained(probe_retention);
         }
-        if let Err(error) = control.check_io() {
-            clear_retained(probe_retention);
-            return Err(error);
-        }
-        if matches!(
+        if let Err(error) = Self::check_after_poll(
+            control,
+            *first_frame_deadline,
+            first_frame_progress_reported,
             &dequeued,
-            Err(ValidatedDequeueError::Io(error))
-                if Self::first_frame_timed_out_after_poll(
-                    *awaiting_first_frame,
-                    *first_frame_deadline,
-                    error,
-                )
         ) {
             clear_retained(probe_retention);
-            (control.progress)();
-            *first_frame_progress_reported = true;
-            return Err(capture_control::first_frame_timed_out_io());
+            return Err(error);
         }
         let (payload, facts, delivered) = match dequeued {
             Ok((payload, facts)) => {
@@ -5089,7 +5080,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             self.clear_retained_probe_frames();
             return Err(DeliveryError::Io(error));
         }
-        let poll_timeout_ms = self.first_frame_poll_timeout_ms().map_err(|error| {
+        let poll_deadline = self.first_frame_poll_deadline().map_err(|error| {
             self.clear_retained_probe_frames();
             DeliveryError::Io(error)
         })?;
@@ -5115,7 +5106,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             ..
         } = self;
         let dequeued = match stream.as_mut() {
-            Some(stream) => stream.next_validated_with_timeout(poll_timeout_ms),
+            Some(stream) => stream.next_validated_with_timeout(poll_deadline),
             None => {
                 drain_retention.clear();
                 return Err(DeliveryError::Io(std::io::Error::other(
@@ -5123,32 +5114,23 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 )));
             }
         };
-        if let Err(error) = control.check_io() {
+        if let Err(error) = Self::check_after_poll(
+            control,
+            *first_frame_deadline,
+            first_frame_progress_reported,
+            &dequeued,
+        ) {
             if matches!(&dequeued, Err(ValidatedDequeueError::Corrupt(_))) {
                 drain_retention.mark_corrupt();
             } else {
                 drain_retention.clear();
             }
-            return Err(DeliveryError::Io(error));
-        }
-        if matches!(
-            &dequeued,
-            Err(ValidatedDequeueError::Io(error))
-                if Self::first_frame_timed_out_after_poll(
-                    *awaiting_first_frame,
-                    *first_frame_deadline,
-                    error,
-                )
-        ) {
-            drain_retention.clear();
-            if let Some(key) = amort_key.as_ref() {
-                rate_amortization::invalidate(key);
+            if capture_control::is_first_frame_timed_out(&error) {
+                if let Some(key) = amort_key.as_ref() {
+                    rate_amortization::invalidate(key);
+                }
             }
-            (control.progress)();
-            *first_frame_progress_reported = true;
-            return Err(DeliveryError::Io(
-                capture_control::first_frame_timed_out_io(),
-            ));
+            return Err(DeliveryError::Io(error));
         }
         let (payload, facts) = match dequeued {
             Ok(frame) => frame,
@@ -34723,7 +34705,7 @@ mod tests {
         struct ScriptedCorruptStream {
             payload: [u8; 1],
             steps: VecDeque<Step>,
-            poll_timeouts: Vec<Option<i32>>,
+            poll_timeouts: Vec<Option<Instant>>,
         }
 
         impl ValidatedStream for ScriptedCorruptStream {
@@ -34736,10 +34718,10 @@ mod tests {
 
             fn next_validated_with_timeout(
                 &mut self,
-                timeout_ms: Option<i32>,
+                deadline: Option<Instant>,
             ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
             {
-                self.poll_timeouts.push(timeout_ms);
+                self.poll_timeouts.push(deadline);
                 match self.steps.pop_front().expect("scripted step") {
                     Step::Corrupt(metadata) => {
                         let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&metadata, 1)

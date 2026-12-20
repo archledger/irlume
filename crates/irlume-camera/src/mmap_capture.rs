@@ -354,14 +354,24 @@ impl MmapCapture {
             .map_err(|error| operation_error(Operation::Wait, error))
     }
 
-    fn dequeue_inner(&mut self, poll_timeout_ms: i32) -> io::Result<(&[u8], Metadata)> {
+    fn dequeue_inner(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(&[u8], Metadata)> {
         self.prepare_wait()?;
+        let poll_timeout_ms = deadline.map_or(self.timeout_ms, |end| {
+            crate::poll_timeout_ms_for_remaining(
+                end.saturating_duration_since(std::time::Instant::now()),
+                self.timeout_ms,
+            )
+        });
         // No userspace-owned buffer exists past this point until DQBUF succeeds.
         // A timeout, interruption or EAGAIN therefore retries only the wait/DQ.
         // EIO may even consume an unidentified buffer: never guess its index.
-        if !self
-            .poll_ready(poll_timeout_ms)
-            .map_err(|error| operation_error(Operation::Wait, error))?
+        if (deadline.is_some() && poll_timeout_ms == 0)
+            || !self
+                .poll_ready(poll_timeout_ms)
+                .map_err(|error| operation_error(Operation::Wait, error))?
         {
             return Err(operation_error(
                 Operation::Wait,
@@ -438,15 +448,14 @@ impl MmapCapture {
 
 impl CaptureDequeue for MmapCapture {
     fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
-        self.dequeue_inner(self.timeout_ms)
+        self.dequeue_inner(None)
     }
 
-    fn dequeue_with_timeout(&mut self, timeout_ms: Option<i32>) -> io::Result<(&[u8], Metadata)> {
-        let effective = match timeout_ms {
-            Some(limit) => limit.clamp(0, self.timeout_ms),
-            None => self.timeout_ms,
-        };
-        self.dequeue_inner(effective)
+    fn dequeue_with_timeout(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(&[u8], Metadata)> {
+        self.dequeue_inner(deadline)
     }
 
     fn quiesce(&mut self) -> io::Result<()> {

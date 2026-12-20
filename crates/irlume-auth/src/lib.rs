@@ -3176,13 +3176,13 @@ fn concurrent_setup_error(
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     reason: RuntimeDegradation,
     error: irlume_common::Error,
+    watchdog_armed: bool,
 ) -> CapturePathError {
     if matches!(
         error,
-        irlume_common::Error::Preempted(_)
-            | irlume_common::Error::DeadlineExpired
-            | irlume_common::Error::StartupTimedOut(_)
-    ) {
+        irlume_common::Error::Preempted(_) | irlume_common::Error::DeadlineExpired
+    ) || (watchdog_armed && matches!(error, irlume_common::Error::StartupTimedOut(_)))
+    {
         return CapturePathError::Other(error);
     }
     irlume_common::dlog!("concurrent assessment setup failed ({reason:?}): {error}");
@@ -4602,6 +4602,7 @@ mod capture_mode_switch_tests {
                 &sink,
                 reason,
                 irlume_common::Error::Preempted("cancelled".into()),
+                true,
             );
             assert!(matches!(
                 error,
@@ -4619,6 +4620,7 @@ mod capture_mode_switch_tests {
             &sink,
             RuntimeDegradation::PairArmFailure,
             irlume_common::Error::Hardware("genuine camera failure".into()),
+            true,
         );
         assert!(matches!(error, CapturePathError::ConcurrentPair(_)));
         assert!(
@@ -4630,6 +4632,20 @@ mod capture_mode_switch_tests {
         )
         .is_some());
         reset_runtime_capture_health("cancelled-setup-regression");
+    }
+
+    #[test]
+    fn unarmed_startup_timeout_preserves_enrollment_fallback() {
+        let sink = RecordingSink::default();
+        let error = concurrent_setup_error(
+            None,
+            &sink,
+            RuntimeDegradation::PairArmFailure,
+            irlume_common::Error::StartupTimedOut("warmup exhausted".into()),
+            false,
+        );
+        assert!(matches!(error, CapturePathError::ConcurrentPair(_)));
+        assert!(!sink.events().is_empty());
     }
 
     #[test]
@@ -4652,6 +4668,7 @@ mod capture_mode_switch_tests {
                 irlume_common::Error::StartupTimedOut(
                     "/dev/video0: no frame arrived before first-frame startup timeout".into(),
                 ),
+                true,
             );
             assert!(matches!(
                 error,
@@ -7217,8 +7234,16 @@ impl Engine {
         roi_retry: Option<ir_washout_roi::FreshPairRoiBudget<'_>>,
         finish: impl FnOnce(&mut Self, DeferredAssessment<PairIdentity>) -> Result<T, CapturePathError>,
     ) -> Result<T, CapturePathError> {
-        let setup_error = |reason, error| concurrent_setup_error(mode, diagnostics, reason, error);
         let control = self.capture_control();
+        let setup_error = |reason, error| {
+            concurrent_setup_error(
+                mode,
+                diagnostics,
+                reason,
+                error,
+                control.first_frame_timeout().is_some(),
+            )
+        };
         let started = std::time::Instant::now();
         let pair = arm_pair_transactionally(
             || rgb.session_with_control(&control),

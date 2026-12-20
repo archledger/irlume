@@ -426,3 +426,34 @@ sizes, or PAD voting:
    quantizing `liveness_vit.onnx` (for example via own-rig distillation or
    static INT8/QDQ quantization) remains gated on clean-BOM model weights and
    full P3 FMR/IAPAR qualification before shipping.
+
+## Amendment 2026-12-20: first-frame watchdog expiry ends parallel startup
+
+Clarifies clause 3 of the 2026-12-16 amendment and clause 2 of the first
+2026-12-19 amendment. While an authentication window is active, a first-frame
+startup watchdog (`IRLUME_FIRST_FRAME_TIMEOUT_MS`, 5 s by default, clipped by
+the window) bounds each stream's wait for its first sound frame. Its expiry
+is a typed `FirstFrameTimedOut` boundary, not one of the recoverable UVC
+startup errors those clauses list:
+
+1. **No fallback on watchdog expiry:** A `ParallelWithRgbFallback` startup
+   that ends in this expiry does not run `recover_both()`, does not add the
+   pair to `PARALLEL_STARTUP_BLOCKLIST` and does not retry `RgbBeforeIr`; the
+   request fails with `StartupTimedOut`. Silence alone does not show that the
+   startup order caused it, and a second watchdog budget would extend the wait
+   on a camera that delivers nothing.
+2. **Recoverable errors keep the fallback:** A recoverable startup error the
+   driver reports before both streams observe a sound frame (for example
+   `ENOSPC`, `EIO`, `EBUSY` or `EPIPE`) keeps the one-shot `RgbBeforeIr`
+   fallback and the process-local blocklist.
+3. **Operator action for order-sensitive pairs:** A pair that stays silent
+   only when both streams start together can therefore time out again on
+   later requests. `IRLUME_PARALLEL_STREAM_START=0` starts RGB first for such
+   devices and keeps the watchdog. `IRLUME_FIRST_FRAME_TIMEOUT_MS=0` disables
+   the watchdog and restores the multi-window warm-up budget and the
+   timeout-driven fallback. Startup order is separate from the capture
+   schedule: neither setting switches a pair between concurrent and
+   sequential capture.
+4. **Cooperative bound:** The watchdog clips poll waits and is checked when
+   driver calls return. It does not interrupt a blocked driver call, so it
+   gives no absolute wall-clock bound.

@@ -2536,6 +2536,7 @@ fn stream_startup_overlap_runs_arm_and_establish_concurrently_and_joins_before_c
 #[test]
 fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_fallback() {
     let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
     let mut shared = shared();
     let rig = OverlapRig::new("loader-early-cancel");
     let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
@@ -2858,6 +2859,7 @@ fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_
 #[test]
 fn stream_startup_wait_exhaustion_ends_attempt_without_join_degradation_or_fallback() {
     let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
     let mut shared = shared();
     let rig = OverlapRig::new("startup-wait-exhausted");
     let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
@@ -3726,6 +3728,7 @@ fn stream_startup_cancellation_preserves_reverse_drop_order_sessions_handles_lea
 fn real_camera_fault_before_join_blocks_fallback_on_refusal_and_reuses_single_unseal_on_valid_enrollment(
 ) {
     let _env = env_guard();
+    let _health_lock = crate::runtime_capture_health_test_lock();
     let mut shared = shared();
     let rig = OverlapRig::new("real-fault-fallback-join");
     let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);

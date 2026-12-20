@@ -14,7 +14,9 @@ All notable changes to irlume are documented here. This project adheres to
   upright after `YuyvContentLatch::observe` and decode (preserving V4L2 raw
   format provenance), logging a diagnostic warning for `BACK` sensors, and
   applying inverse CCW mapping in `IrSession::apply_face_roi` before ADR-0048
-  UVC 1.50 ROI computation.
+  UVC 1.50 ROI computation. Enrollment and liveness use the original sensor
+  coordinates for IR-to-RGB calibration so saved mappings survive upgrades
+  and rollbacks.
 
 - Add opt-in 1-lit-frame lookahead facial-centroid interpolation across
   intervening dark ambient frames for motion-compensated IR ambient subtraction

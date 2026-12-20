@@ -143,9 +143,19 @@ impl SensorRotation {
         Some((out_w_u32, out_h_u32, dst))
     }
 
-    /// Map a normalized `[x0, y0, x1, y1]` bounding box expressed in the
-    /// upright (CCW-rotated) frame back into raw sensor normalized coordinates
-    /// before computing a hardware UVC 1.50 ROI rectangle (ADR-0048).
+    /// Map a continuous, normalized landmark from the upright frame to the sensor.
+    #[must_use]
+    pub const fn unrotate_norm_point_to_sensor(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Self::Deg0 => (x, y),
+            Self::Deg90 => (1.0 - y, x),
+            Self::Deg180 => (1.0 - x, 1.0 - y),
+            Self::Deg270 => (y, 1.0 - x),
+        }
+    }
+
+    /// Map an upright normalized `[x0, y0, x1, y1]` box to sensor coordinates
+    /// for camera registration and hardware ROI selection (ADR-0048).
     #[must_use]
     pub const fn unrotate_norm_bbox_to_sensor(self, norm_bbox: [f32; 4]) -> [f32; 4] {
         let [x0, y0, x1, y1] = norm_bbox;

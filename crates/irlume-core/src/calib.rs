@@ -47,8 +47,8 @@ pub const MAX_REGISTRATION_DET: f64 = 10.0;
 /// [`IrToRgbRegistration`].
 pub const MAX_REGISTRATION_TRANSLATION: f32 = 0.75;
 
-/// Camera-scoped 2D affine mapping normalized IR coordinates (0..=1) into
-/// normalized RGB coordinates (0..=1), fitted from paired enrollment scans
+/// Camera-scoped 2D affine mapping normalized IR sensor coordinates (0..=1) into
+/// normalized RGB sensor coordinates before mount correction. Fitted from paired scans
 /// (ADR-0024: strictly scoped to one physical camera pair).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

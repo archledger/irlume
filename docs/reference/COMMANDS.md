@@ -63,9 +63,9 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | Command | What it does |
 |---|---|
 | `irlume enroll [--name N] [--scans K] [--reset] [--add-camera] [--camera-choice JSON] [--split-camera-choice JSON]` | Capture a face profile. `--reset` replaces profiles and camera binding after capture succeeds (keeping template key and recovery setup). `--add-camera` ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)) enrolls a secondary camera group in its own store (measuring unmeasured ordinary pairs first). `--camera-choice` / `--split-camera-choice` ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md)) pick a guarded pair for this call without changing `cameras.conf`. |
-| `irlume enroll --improve [--profile P] [--scans K]` | Show current pose and lighting bucket coverage and suggested next conditions, then add scans (default `5`) to existing profile `P` (auto-selected when only one profile exists). Cannot combine with `--reset`, `--add-camera`, `--name`, `--camera-choice`, or `--split-camera-choice`. |
+| `irlume enroll --improve [--profile P] [--scans K] [--refresh]` | Show current pose and lighting bucket coverage and suggested next conditions, then add scans (default `5`) to existing profile `P` (auto-selected when only one profile exists). With `--refresh` ([ADR-0005](../architecture/adr/0005-enroll-merge-protocol.md) amendment 2026-12-19), a full primary profile replaces oldest eligible scans within a decaying generational budget while permanently keeping the first `10` baseline scans (primary profile only; `--refresh` requires `--improve`). Cannot combine with `--reset`, `--add-camera`, `--name`, `--camera-choice`, or `--split-camera-choice`. |
 | `irlume profiles` (or `profiles list [--json]`) | List profiles and scans (`--json` uses [Machine API](MACHINE-API.md)). |
-| `irlume profiles add-scan --profile P [--scans N]` | Add scans to profile `P` for new lighting/angles or a newly loaded recognizer (existing scans from other models stay preserved). |
+| `irlume profiles add-scan --profile P [--scans N] [--refresh]` | Add scans to profile `P` for new lighting/angles or a newly loaded recognizer (existing scans from other models stay preserved). `--refresh` opts into decaying generational replacement on a full primary profile while preserving the first `10` baseline scans (refused on secondary profiles). |
 | `irlume profiles remove-camera --group ID` | Delete one secondary camera group (find `ID` in `profiles list`); primary and other groups stay intact. |
 | `irlume profiles rename --profile P [--scan S] --name N` | Rename a profile, or one scan inside it. |
 | `irlume profiles delete --profile P [--scan S]` | Delete a profile, or one scan inside it. |
@@ -73,6 +73,25 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | `irlume profiles forget-model <model>` | Remove one recognizer's scans and calibrations (`shipped` or `embed:<sha256>` from `profiles list`, [ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)); empties delete the profile. |
 | `irlume profiles eyes-open off` | One-release migration command clearing a stored legacy eyes-open blocker (cannot be enabled). |
 | `irlume identify` | 1:N match test; checks all users as root, otherwise only your account. |
+
+Refreshing scans rewrites the primary enrollment. Secondary camera groups
+bound to the previous enrollment become inactive. Run `irlume profiles list`
+to find their IDs. Before adding any camera, remove **all inactive groups**
+with `irlume profiles remove-camera --group ID` for each one. Then re-add
+the cameras you use ([ADR-0024, section 1.1](../architecture/adr/0024-multi-camera-enrollment.md),
+[ADR-0028, decision 3](../architecture/adr/0028-ir-only-secondary-cameras.md)).
+
+**After a refresh, use a daemon that supports `--refresh` for all enrollment
+edits.** If you roll back, keep the enrollment read-only until you upgrade
+again. Even a rename by an older daemon drops the refresh history and last
+issued scan number for the whole enrollment. If that happened, the next
+refresh starts at the first round's limit. Dismiss pending confirmations
+and review your scans before requesting another replacement.
+
+The first replacement starts a new sequence of automatic names (`Face Scan R1`,
+`Face Scan R2`, and so on) across profiles and recognizers. The daemon skips
+names already in use. To select a profile or scan whose
+name starts with `--`, use `--profile=NAME` or `--scan=NAME`.
 
 On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.
 
@@ -220,7 +239,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: ef05ce2f0bcce934f738926ca85dbef02ae441adda1b72ac7c7be616c88a43e2 -->
+<!-- parser option inventory sha256: ce1bceb20009c7dd4c35aa3de43f0fdf5d9f31a571f0ae69eb384da1f92de311 -->
 
 ```text
 irlume - local face authentication
@@ -258,12 +277,17 @@ ENROLLMENT & AUTH
                         ADR-0024); a choice flag names a guarded ordinary
                         or authorized split pair for this operation only
                         (split stays refused until activation)
-  enroll --improve [--profile P] [--scans K]
-                        add coverage scans to an existing profile (default 5)
+  enroll --improve [--profile P] [--scans K] [--refresh]
+                        add coverage scans to an existing profile (default 5;
+                        --refresh replaces oldest eligible scans on a full
+                        primary profile while keeping the 10-scan baseline)
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)
   profiles delete --all [--user U]            remove both face enrollment stores for one account
+  profiles add-scan --profile P [--scans N] [--refresh]
+                        add scans to P (--refresh replaces oldest eligible scans
+                        on a full primary profile while keeping the 10-scan baseline)
   identify              1:N "who is this?" (all users as root; else scoped to you)
 KEYRING / TPM
   keyring <arm|status|forget>     TPM-sealed secret so a login opens your wallet

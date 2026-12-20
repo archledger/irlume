@@ -56,6 +56,7 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         | Request::AddSplitCameraGroupOn { .. } => (ACTION, "enroll a face on another camera"),
         // Removal deletes that camera's templates and binding together.
         Request::RemoveCameraGroup { .. } => (ACTION, "remove an enrolled camera"),
+        Request::RefreshScan { .. } => (ACTION, "add or replace face scans"),
         Request::AddScan { .. } | Request::EnrollmentSession { improve: true, .. } => {
             (ACTION, "add face scans")
         }
@@ -477,6 +478,24 @@ mod tests {
             profile: None,
             scans: None,
             reset: false,
+        }
+    }
+
+    #[test]
+    fn refresh_approval_discloses_replacement_with_or_without_a_generation() {
+        let refresh = Request::RefreshScan {
+            user: "tester".into(),
+            profile: "Main".into(),
+            scans: None,
+            report_enrollment: true,
+        };
+        let bound = refresh.clone().bind_profile_generation([1; 16]);
+        assert!(matches!(bound, Request::BackendProfileMutation { .. }));
+        for request in [&refresh, &bound] {
+            assert_eq!(
+                approval_operation(request),
+                Some((ACTION, "add or replace face scans"))
+            );
         }
     }
 

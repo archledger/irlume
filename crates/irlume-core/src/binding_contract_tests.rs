@@ -72,6 +72,7 @@ fn secondary(pair: GroupPair, primary: &[u8]) -> SecondaryStore {
                     yaw: None,
                     rgb_brightness: None,
                     ambient_lit: None,
+                    generation: None,
                 }],
                 ir_calibs: Default::default(),
             }],

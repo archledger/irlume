@@ -7541,6 +7541,278 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
 }
 
 #[test]
+fn enroll_refresh_requires_improve_and_sends_refresh_scan() {
+    use irlume_common::ProfileSummary;
+
+    let sb = Sandbox::new("enrollrefresh");
+    // Bare `irlume enroll --refresh` without `--improve` is a usage error (exit 2).
+    let (code, _, err) = run(&mut sb.cmd(&["enroll", "--refresh", "--user", "tester"]));
+    assert_eq!(code, 2, "bare --refresh must exit 2: {err}");
+    assert!(
+        err.contains("--refresh is only valid with --improve"),
+        "{err}"
+    );
+
+    // `irlume enroll --improve --refresh` sends Request::RefreshScan.
+    let log = serve(&sock(&sb), move |req| match req {
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: vec![ProfileSummary {
+                name: "Main".into(),
+                scans: vec!["Face Scan 1".into()],
+                scans_by_recognizer: Default::default(),
+                live_recognizer: None,
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: None,
+            }],
+            backend_generation: None,
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::RefreshScan { .. } => Response::Enrolled {
+            profile: "Main".into(),
+            created: false,
+            added: 5,
+            total: 30,
+            room: Some(0),
+            added_scans: vec!["Face Scan 11".into()],
+            ambient_lit: Some(0),
+            coverage: None,
+        },
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let (code, out, err) =
+        run(&mut sb.cmd(&["enroll", "--improve", "--refresh", "--user", "tester"]));
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        err.contains("older daemon") && err.contains("refresh history"),
+        "{err}"
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(matches!(
+        &log[1],
+        Request::RefreshScan {
+            user,
+            profile,
+            scans: Some(5),
+            report_enrollment: true,
+        } if user == "tester" && profile == "Main"
+    ));
+}
+
+#[test]
+fn refresh_spelling_in_a_name_is_not_an_option() {
+    let sb = Sandbox::new("refresh-operand");
+    let requests = serve(&sock(&sb), |_| Response::Error("fixture reached".into()));
+    for name in ["--refresh", "--refresh=no"] {
+        for mut args in [
+            vec!["enroll", "--user", "tester"],
+            vec![
+                "profiles",
+                "rename",
+                "--profile",
+                "Main",
+                "--user",
+                "tester",
+            ],
+        ] {
+            args.extend(["--name", name]);
+            let (code, _, err) = run(&mut sb.cmd(&args));
+            assert_eq!(code, 1, "{args:?}: {err}");
+            let request = requests.lock().unwrap().pop().unwrap();
+            match (args[0], request) {
+                ("enroll", Request::Enroll { profile, .. }) => {
+                    assert_eq!(profile.as_deref(), Some(name))
+                }
+                (
+                    "profiles",
+                    Request::RenameProfile {
+                        profile, new_name, ..
+                    },
+                ) => {
+                    assert_eq!(profile, "Main");
+                    assert_eq!(new_name, name);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+            args.push("--refresh");
+            let (code, _, err) = run(&mut sb.cmd(&args));
+            assert_eq!(code, 2, "{args:?}: {err}");
+            assert!(requests.lock().unwrap().is_empty());
+        }
+        let (code, _, err) = run(&mut sb.cmd(&[
+            "profiles",
+            "rename",
+            "--profile",
+            "Main",
+            "--scan",
+            "Front",
+            "--name",
+            name,
+            "--user",
+            "tester",
+        ]));
+        assert_eq!(code, 1, "{err}");
+        assert!(matches!(
+            requests.lock().unwrap().pop(),
+            Some(Request::RenameScan { profile, scan, new_name, .. })
+                if profile == "Main" && scan == "Front" && new_name == name
+        ));
+    }
+}
+
+#[test]
+fn refresh_rejects_ambiguous_arguments_before_dispatch() {
+    let sb = Sandbox::new("refresh-invalid");
+    for extra in [
+        &["false"][..],
+        &["--unknown"],
+        &["--profile=Other"],
+        &["--user=alice", "--user", "bob"],
+        &["--scans=3", "--scans", "4"],
+    ] {
+        let mut args = vec!["profiles", "add-scan", "--profile", "Main", "--refresh"];
+        args.extend_from_slice(extra);
+        let (code, _, err) = run(&mut sb.cmd(&args));
+        assert_eq!(code, 2, "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn add_scan_distinguishes_an_inline_profile_name_from_a_refresh_flag() {
+    let sb = Sandbox::new("scan-name");
+    let requests = serve(&sock(&sb), |_| Response::Ok("added".into()));
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "--user=tester",
+        "--profile=--refresh",
+        "add-scan",
+    ]));
+    assert_eq!(code, 0, "{err}");
+    assert!(matches!(
+        requests.lock().unwrap().as_slice(),
+        [Request::AddScan { profile, scans: None, .. }] if profile == "--refresh"
+    ));
+}
+
+#[test]
+fn refresh_scan_on_an_older_daemon_explains_the_upgrade_without_retrying() {
+    let sb = Sandbox::new("refresh-old");
+    let requests = serve(&sock(&sb), |_| Response::Error("bad request".into()));
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "Main",
+        "--refresh",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(code, 1);
+    assert!(matches!(
+        requests.lock().unwrap().as_slice(),
+        [Request::RefreshScan { .. }]
+    ));
+    assert!(err.contains("needs a newer irlumed"), "{err}");
+}
+
+#[test]
+fn profiles_add_scan_refresh_wires_flag_and_rejects_misuse() {
+    let sb = Sandbox::new("profilesrefresh");
+    let (code, _, err) = run(&mut sb.cmd(&["profiles", "list", "--refresh", "--user", "tester"]));
+    assert_eq!(code, 2, "profiles list --refresh must exit 2: {err}");
+    assert!(err.contains("--refresh"), "{err}");
+
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "Main",
+        "--refresh=yes",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(
+        code, 2,
+        "profiles add-scan --refresh=yes must exit 2: {err}"
+    );
+
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "--refresh",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(
+        code, 2,
+        "profiles add-scan --profile --refresh must exit 2 instead of using --refresh as name: {err}"
+    );
+
+    let (code, _, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "Main",
+        "--refresh",
+        "--refresh",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(
+        code, 2,
+        "duplicate --refresh on profiles add-scan must exit 2: {err}"
+    );
+
+    let log = serve(&sock(&sb), move |req| match req {
+        Request::RefreshScan { .. } => Response::Enrolled {
+            profile: "Main".into(),
+            created: false,
+            added: 3,
+            total: 30,
+            room: Some(0),
+            added_scans: vec!["Face Scan 11".into()],
+            ambient_lit: Some(0),
+            coverage: None,
+        },
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let (code, out, err) = run(&mut sb.cmd(&[
+        "profiles",
+        "add-scan",
+        "--profile",
+        "Main",
+        "--scans",
+        "3",
+        "--refresh",
+        "--user",
+        "tester",
+    ]));
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        err.contains("older daemon") && err.contains("refresh history"),
+        "{err}"
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(matches!(
+        &log[0],
+        Request::RefreshScan {
+            user,
+            profile,
+            scans: Some(3),
+            report_enrollment: true,
+        } if user == "tester" && profile == "Main"
+    ));
+}
+
+#[test]
 fn enroll_improve_binds_listed_backend_generation_without_relisting() {
     use irlume_common::{BackendProfileMutation, ProfileSummary};
 

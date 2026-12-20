@@ -138,6 +138,12 @@ mod request_preparation_gates {
                 scans: Some(1),
                 report_enrollment: true,
             },
+            Request::RefreshScan {
+                user: user.clone(),
+                profile: "fixture".into(),
+                scans: Some(1),
+                report_enrollment: true,
+            },
             Request::AddCameraGroup {
                 user: user.clone(),
                 profile: None,

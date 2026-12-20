@@ -144,7 +144,7 @@ pub(crate) fn daemon_request_observed(
         .map(|reply| match reply {
             Response::Error(message)
                 if message == "bad request"
-                    && matches!(req, Request::BackendProfileMutation { .. }) =>
+                    && matches!(req, Request::BackendProfileMutation { .. } | Request::RefreshScan { .. }) =>
             {
                 Response::Error(
                     "this operation needs a newer irlumed; restart it after the upgrade and list profiles again"
@@ -181,6 +181,7 @@ pub(crate) fn request_timeout_secs(req: &irlume_common::Request) -> u64 {
             | irlume_common::Request::EnrollOn { .. }
             | irlume_common::Request::EnrollSplitOn { .. }
             | irlume_common::Request::AddScan { .. }
+            | irlume_common::Request::RefreshScan { .. }
             | irlume_common::Request::AddCameraGroup { .. }
             | irlume_common::Request::AddCameraGroupOn { .. }
             | irlume_common::Request::AddSplitCameraGroupOn { .. }

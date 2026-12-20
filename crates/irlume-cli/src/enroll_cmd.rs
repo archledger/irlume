@@ -34,11 +34,12 @@ pub(crate) fn scans_flag(
     }
 }
 
-/// Parsed arguments for `irlume enroll --improve [--profile P] [--scans N]`.
+/// Parsed arguments for `irlume enroll --improve [--profile P] [--scans N] [--refresh]`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ImproveArgs {
     pub(crate) profile: Option<String>,
     pub(crate) scans: usize,
+    pub(crate) refresh: bool,
 }
 
 /// Resolution of a target profile for `irlume enroll --improve`.
@@ -84,6 +85,23 @@ fn consume_global_user_flag(
     None
 }
 
+// `flag` accepts a literal `--refresh` as the value of the first `--name`.
+fn has_refresh_option(args: &[String], accepts_name: bool) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    let mut name_pending = accepts_name;
+    while let Some(arg) = args.next() {
+        if name_pending && (arg == "--name" || arg.starts_with("--name=")) {
+            name_pending = false;
+            if arg == "--name" {
+                args.next();
+            }
+        } else if arg == "--refresh" || arg.starts_with("--refresh=") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse `--improve` and its options on `irlume enroll`.
 ///
 /// Returns `Ok(None)` when `--improve` is absent and no `--improve`-only flags
@@ -97,6 +115,9 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
     if !improve {
         if flag_present(args, "--profile") {
             return Err("--profile is only valid with --improve".into());
+        }
+        if has_refresh_option(args, true) {
+            return Err("--refresh is only valid with --improve".into());
         }
         return Ok(None);
     }
@@ -113,19 +134,46 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
         }
     }
 
-    let mut idx = usize::from(args.first().map(String::as_str) == Some("enroll"));
-    let mut seen_improve = false;
+    let (profile, scans, refresh) = parse_scan_options(args, "--improve")?;
+    Ok(Some(ImproveArgs {
+        profile,
+        scans: scans.unwrap_or(irlume_core::storage::IMPROVE_SCANS),
+        refresh,
+    }))
+}
+
+fn parse_scan_options(
+    args: &[String],
+    action: &str,
+) -> Result<(Option<String>, Option<usize>, bool), String> {
+    let mut idx = usize::from(matches!(
+        args.first().map(String::as_str),
+        Some("enroll" | "profiles")
+    ));
+    let mut seen_action = false;
+    let mut seen_refresh = false;
     let mut seen_user = false;
     let mut profile: Option<String> = None;
     let mut scans: Option<usize> = None;
 
     while idx < args.len() {
         let token = args[idx].as_str();
-        if token == "--improve" {
-            if seen_improve {
-                return Err("--improve may be given only once".into());
+        if token == action {
+            if seen_action {
+                return Err(format!("{action} may be given only once"));
             }
-            seen_improve = true;
+            seen_action = true;
+            idx += 1;
+            continue;
+        }
+        if token.starts_with("--refresh=") {
+            return Err("--refresh takes no value".into());
+        }
+        if token == "--refresh" {
+            if seen_refresh {
+                return Err("--refresh may be given only once".into());
+            }
+            seen_refresh = true;
             idx += 1;
             continue;
         }
@@ -151,7 +199,7 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
             if profile.is_some() {
                 return Err("--profile may be given only once".into());
             }
-            if val.is_empty() || val.starts_with("--") {
+            if val.is_empty() {
                 return Err("--profile requires a profile name".into());
             }
             profile = Some(val.to_string());
@@ -190,13 +238,13 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
             idx += 1;
             continue;
         }
-        return Err(format!("unexpected argument '{token}' with --improve"));
+        return Err(format!("unexpected argument '{token}' with {action}"));
     }
 
-    Ok(Some(ImproveArgs {
-        profile,
-        scans: scans.unwrap_or(irlume_core::storage::IMPROVE_SCANS),
-    }))
+    if !seen_action {
+        return Err(format!("missing {action}"));
+    }
+    Ok((profile, scans, seen_refresh))
 }
 
 /// Resolve which existing profile `irlume enroll --improve` should add scans to.
@@ -292,6 +340,7 @@ pub(crate) fn bind_improve_request(
     user: &str,
     profile: String,
     scans: usize,
+    allow_generational_prune: bool,
     listed_generation: Option<[u8; 16]>,
     configured_selection: Option<
         Result<irlume_common::backend::Selection, irlume_common::backend::SelectionError>,
@@ -299,11 +348,20 @@ pub(crate) fn bind_improve_request(
 ) -> Result<irlume_common::Request, String> {
     use irlume_common::Request;
 
-    let request = Request::AddScan {
-        user: user.to_string(),
-        profile,
-        scans: Some(scans),
-        report_enrollment: true,
+    let request = if allow_generational_prune {
+        Request::RefreshScan {
+            user: user.to_string(),
+            profile,
+            scans: Some(scans),
+            report_enrollment: true,
+        }
+    } else {
+        Request::AddScan {
+            user: user.to_string(),
+            profile,
+            scans: Some(scans),
+            report_enrollment: true,
+        }
     };
     if let Some(selected) = configured_selection {
         let selected = selected.map_err(|error| error.to_string())?;
@@ -327,9 +385,10 @@ pub(crate) fn bind_improve_request(
     })
 }
 
-/// `irlume enroll --improve [--profile P] [--scans N]`: show current pose and
-/// lighting coverage, suggest missing conditions, and add scans through
-/// `Request::AddScan`.
+const REFRESH_WRITE_NOTICE: &str = "After replacing scans, use a daemon that supports --refresh \
+    for all profile edits. An older daemon erases refresh history on write.";
+
+/// Show pose and lighting coverage, then send `AddScan` or an explicit `RefreshScan`.
 fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
     use irlume_common::{Request, Response};
 
@@ -391,6 +450,7 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
         user,
         target_profile.clone(),
         improve.scans,
+        improve.refresh,
         backend_generation,
         configured_selection,
     ) {
@@ -414,10 +474,18 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
     if !is_root() {
         eprintln!("[enroll] approve the system authentication dialog before capture; each additional scan request needs approval");
     }
-    eprintln!(
-        "[enroll] '{user}': adding {} scan(s) to '{target_profile}'; stay in frame, look at the camera…",
-        improve.scans
-    );
+    if improve.refresh {
+        eprintln!("[enroll] {REFRESH_WRITE_NOTICE}");
+        eprintln!(
+            "[enroll] '{user}': refreshing up to {} scan(s) on '{target_profile}' (oldest eligible scans will be replaced if full); stay in frame, look at the camera…",
+            improve.scans
+        );
+    } else {
+        eprintln!(
+            "[enroll] '{user}': adding {} scan(s) to '{target_profile}'; stay in frame, look at the camera…",
+            improve.scans
+        );
+    }
     match daemon_request_observed(&request) {
         Ok(Response::Enrolled {
             profile,
@@ -942,6 +1010,10 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
     }
     let user = user_arg(args);
     let quoted_user = shell_single_quote(&user);
+    if sub != Some("add-scan") && has_refresh_option(args, sub == Some("rename")) {
+        eprintln!("[profiles] --refresh is only valid with add-scan");
+        return std::process::ExitCode::from(2);
+    }
     let req = match sub {
         None | Some("list") => Request::ListProfiles {
             user,
@@ -949,37 +1021,53 @@ pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::Exit
             handles: false,
             report_backend_generation: false,
         },
-        Some("add-scan") => match flag(args, "--profile") {
-            Some(p) => {
-                let scans = match scans_flag(args, "profiles") {
-                    Ok(s) => s,
-                    Err(code) => return code,
-                };
+        Some("add-scan") => match parse_scan_options(args, "add-scan") {
+            Ok((Some(p), scans, refresh)) => {
                 if !is_root() {
                     eprintln!("[profiles] approve the system authentication dialog before capture");
                 }
-                match scans {
-                    Some(n) if n > 1 => eprintln!(
+                match (scans, refresh) {
+                    (Some(n), true) if n > 1 => eprintln!(
+                        "[profiles] refreshing up to {n} scans on '{p}' (oldest eligible scans will be replaced if full); stay in frame, vary your pose slightly…"
+                    ),
+                    (_, true) => eprintln!(
+                        "[profiles] refreshing a scan on '{p}' (oldest eligible scan will be replaced if full); stay in frame…"
+                    ),
+                    (Some(n), false) if n > 1 => eprintln!(
                         "[profiles] adding {n} scans to '{p}'; stay in frame, vary your pose slightly…"
                     ),
-                    _ => eprintln!("[profiles] adding a scan to '{p}'; stay in frame…"),
+                    (_, false) => eprintln!("[profiles] adding a scan to '{p}'; stay in frame…"),
                 }
                 eprintln!(
                     "[profiles] scans are recorded for the recognizer the daemon has loaded; \
                      this is also how a profile gains templates for a second model without \
                      re-enrolling as a new person."
                 );
-                Request::AddScan {
-                    user,
-                    profile: p.into(),
-                    scans,
-                    // Structured reply so the ambient-lit count reaches the
-                    // completion note (#312); an older daemon ignores the
-                    // flag and answers the legacy Ok prose, handled below.
-                    report_enrollment: true,
+                if refresh {
+                    eprintln!("[profiles] {REFRESH_WRITE_NOTICE}");
+                    Request::RefreshScan {
+                        user,
+                        profile: p,
+                        scans,
+                        report_enrollment: true,
+                    }
+                } else {
+                    Request::AddScan {
+                        user,
+                        profile: p,
+                        scans,
+                        // Structured reply so the ambient-lit count reaches the
+                        // completion note (#312); an older daemon ignores the
+                        // flag and answers the legacy Ok prose, handled below.
+                        report_enrollment: true,
+                    }
                 }
             }
-            None => return usage_profiles(),
+            Ok((None, ..)) => return usage_profiles(),
+            Err(reason) => {
+                eprintln!("[profiles] {reason}");
+                return std::process::ExitCode::from(2);
+            }
         },
         Some("forget-model") => {
             // Positional: `irlume profiles [flags] forget-model <model>`.
@@ -1645,8 +1733,10 @@ pub(crate) fn usage_profiles() -> std::process::ExitCode {
     eprintln!(
         "usage: irlume profiles [--user U] <subcommand>\n  \
         (no sub) | list                         list profiles + scans + cameras\n  \
-        add-scan --profile P [--scans N]         add scans to P (improve recognition, or\n  \
-                                                add templates for a second model)\n  \
+        add-scan --profile P [--scans N] [--refresh]\n  \
+                                                add scans to P (improve recognition, replace\n  \
+                                                oldest eligible scans on a full primary profile,\n  \
+                                                or add templates for a second model)\n  \
         remove-camera --group ID                remove an enrolled camera group\n  \
                                                 (add one with: irlume enroll --add-camera)\n  \
         rename --profile P [--scan S] --name N  rename a profile or a scan\n  \
@@ -1693,6 +1783,15 @@ mod tests {
             Ok(Some(ImproveArgs {
                 profile: None,
                 scans: irlume_core::storage::IMPROVE_SCANS,
+                refresh: false,
+            }))
+        );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&["enroll", "--improve", "--refresh"])),
+            Ok(Some(ImproveArgs {
+                profile: None,
+                scans: irlume_core::storage::IMPROVE_SCANS,
+                refresh: true,
             }))
         );
         assert_eq!(
@@ -1707,6 +1806,7 @@ mod tests {
             Ok(Some(ImproveArgs {
                 profile: Some("Main".into()),
                 scans: 3,
+                refresh: false,
             }))
         );
         assert_eq!(
@@ -1714,11 +1814,13 @@ mod tests {
                 "enroll",
                 "--improve",
                 "--profile=Work",
-                "--scans=7"
+                "--scans=7",
+                "--refresh",
             ])),
             Ok(Some(ImproveArgs {
                 profile: Some("Work".into()),
                 scans: 7,
+                refresh: true,
             }))
         );
         assert_eq!(
@@ -1735,6 +1837,7 @@ mod tests {
             Ok(Some(ImproveArgs {
                 profile: Some("Main".into()),
                 scans: 4,
+                refresh: false,
             }))
         );
         assert_eq!(
@@ -1742,12 +1845,18 @@ mod tests {
             Ok(Some(ImproveArgs {
                 profile: None,
                 scans: irlume_core::storage::IMPROVE_SCANS,
+                refresh: false,
             }))
         );
 
         for bad in [
             args(&["enroll", "--improve=yes"]),
             args(&["enroll", "--improve", "--improve"]),
+            args(&["enroll", "--refresh"]),
+            args(&["enroll", "--refresh", "--scans", "5"]),
+            args(&["enroll", "--refresh=yes"]),
+            args(&["enroll", "--improve", "--refresh=yes"]),
+            args(&["enroll", "--improve", "--refresh", "--refresh"]),
             args(&["enroll", "--improve", "--reset"]),
             args(&["enroll", "--improve", "--add-camera"]),
             args(&["enroll", "--improve", "--name", "Other"]),
@@ -1936,8 +2045,19 @@ mod tests {
 
         // Untouched host with legacy daemon (no generation reported): plain AddScan.
         assert!(matches!(
-            bind_improve_request("alice", "Main".into(), 5, None, None),
+            bind_improve_request("alice", "Main".into(), 5, false, None, None),
             Ok(Request::AddScan {
+                user,
+                profile,
+                scans: Some(5),
+                report_enrollment: true,
+            }) if user == "alice" && profile == "Main"
+        ));
+
+        // Explicit --refresh uses the separate Request::RefreshScan variant.
+        assert!(matches!(
+            bind_improve_request("alice", "Main".into(), 5, true, None, None),
+            Ok(Request::RefreshScan {
                 user,
                 profile,
                 scans: Some(5),
@@ -1947,7 +2067,7 @@ mod tests {
 
         // Untouched host with generation-reporting daemon: retains listed generation.
         assert!(matches!(
-            bind_improve_request("alice", "Main".into(), 5, Some([0; 16]), None),
+            bind_improve_request("alice", "Main".into(), 5, false, Some([0; 16]), None),
             Ok(Request::BackendProfileMutation {
                 generation,
                 mutation: BackendProfileMutation::AddScan {
@@ -1959,12 +2079,12 @@ mod tests {
             }) if generation == [0; 16] && user == "alice" && profile == "Main"
         ));
 
-        // Configured host with matching generation binds that exact generation.
+        // Configured host with matching generation binds that exact generation with RefreshScan.
         assert!(matches!(
-            bind_improve_request("alice", "Main".into(), 5, Some(gen_a), Some(Ok(sel_a))),
+            bind_improve_request("alice", "Main".into(), 5, true, Some(gen_a), Some(Ok(sel_a))),
             Ok(Request::BackendProfileMutation {
                 generation,
-                mutation: BackendProfileMutation::AddScan {
+                mutation: BackendProfileMutation::RefreshScan {
                     user,
                     profile,
                     scans: Some(5),
@@ -1974,15 +2094,29 @@ mod tests {
         ));
 
         // Configured host refuses if backend switched between listing and mutation.
-        let err = bind_improve_request("alice", "Main".into(), 5, Some(gen_a), Some(Ok(sel_b)))
-            .unwrap_err();
+        let err = bind_improve_request(
+            "alice",
+            "Main".into(),
+            5,
+            false,
+            Some(gen_a),
+            Some(Ok(sel_b)),
+        )
+        .unwrap_err();
         assert!(err.contains("configured backend is not the one"), "{err}");
 
         // Configured host refuses missing or zero generation from listing.
-        assert!(bind_improve_request("alice", "Main".into(), 5, None, Some(Ok(sel_a))).is_err());
         assert!(
-            bind_improve_request("alice", "Main".into(), 5, Some([0; 16]), Some(Ok(sel_a)))
-                .is_err()
+            bind_improve_request("alice", "Main".into(), 5, false, None, Some(Ok(sel_a))).is_err()
         );
+        assert!(bind_improve_request(
+            "alice",
+            "Main".into(),
+            5,
+            false,
+            Some([0; 16]),
+            Some(Ok(sel_a))
+        )
+        .is_err());
     }
 }

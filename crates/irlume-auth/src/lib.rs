@@ -201,13 +201,8 @@ pub struct Engine {
     /// sessions have been released, reported by the guard that outlives the
     /// request's camera handles and lease.
     finalization_started: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// Asked between whole captures: "should this long operation stop now?".
-    ///
-    /// The daemon points this at its arbiter so an enrolment yields the camera
-    /// to an authentication. `None` (the CLI, tests) never stops. It is polled
-    /// only at a boundary where nothing is half-written, never mid-capture and
-    /// never mid-inference: stopping an operation is a scheduling decision, not
-    /// a way to abandon a device or a session.
+    /// Enrollment yields between captures and between driver calls during IR preflight.
+    /// Running authentication ignores scheduling yields and checks its own cancellation.
     stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// This request was abandoned, independently of higher-priority queued work.
     request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -1648,7 +1643,13 @@ pub fn apply_known_ir_emitter_subject_region(
     device: &str,
     det: &mut irlume_vision::Detector,
 ) -> irlume_common::Result<bool> {
-    let frame = irlume_camera::capture_ir(device)?;
+    ir_preflight_frame(irlume_camera::capture_ir(device)?, det)
+}
+
+fn ir_preflight_frame(
+    frame: irlume_camera::Frame,
+    det: &mut Detector,
+) -> irlume_common::Result<bool> {
     let grey_rgb = irlume_camera::grey_to_rgb(&frame.data);
     let faces = det.detect(&align::RgbView {
         data: &grey_rgb,
@@ -2625,6 +2626,7 @@ mod adapter_match_tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -5639,12 +5641,8 @@ impl Engine {
         ));
     }
 
-    /// Point the engine at a signal asked between whole captures, so a long
-    /// operation can yield the camera to an authentication.
-    ///
-    /// Only the daemon sets this. It is a request, not a kill: the check happens
-    /// at boundaries where nothing is half-written, so a stopped operation
-    /// persists nothing and the caller retries.
+    /// Let long operations yield the camera to an authentication.
+    /// Checks run outside driver calls, inference and profile writes.
     pub fn set_stop_signal(&mut self, signal: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
         self.stop_requested = Some(signal);
     }
@@ -5825,6 +5823,24 @@ impl Engine {
             None => irlume_camera::CaptureControl::with_progress(progress),
         };
         control.with_deadline(self.authentication_deadline)
+    }
+
+    /// Prepare a one-shot IR check that can yield to authentication at driver boundaries.
+    /// Constructing the check only copies the worker signals; the caller controls when capture starts.
+    pub fn enrollment_ir_preflight<'a>(
+        &self,
+        device: &'a str,
+    ) -> impl FnOnce(&mut Detector) -> irlume_common::Result<bool> + 'a {
+        let control = preemptible_capture_control(
+            self.capture_progress(),
+            self.request_cancelled.clone(),
+            self.stop_requested.clone(),
+        );
+        move |det| {
+            let (frame, _) = irlume_camera::capture_ir_with_stats_and_control(device, &control)?;
+            control.check()?;
+            ir_preflight_frame(frame, det)
+        }
     }
 
     /// Run delivered-rate camera diagnostics under the engine's configured
@@ -11896,17 +11912,7 @@ impl Engine {
         }
         self.validate_camera_request()?;
         let publish = |path: &std::path::Path, bytes: &[u8]| {
-            self.with_prepared_camera_publication(|| {
-                observer.check()?;
-                self.validate_profile_publication()?;
-                if let Some(bound) = &captured_binding {
-                    if &self.current_binding() != bound {
-                        return Err(irlume_common::Error::Hardware(
-                            "camera changed before enrollment could be saved; nothing was saved, please retry"
-                                .into(),
-                        ));
-                    }
-                }
+            self.with_captured_profile_publication(observer, captured_binding.as_ref(), || {
                 irlume_common::write_atomic_reporting(path, bytes, 0o600)
                     .map_err(|error| irlume_common::Error::Io(error.to_string()))
             })
@@ -12073,6 +12079,7 @@ impl Engine {
             }
             let added = captured.len().min(room);
             let live_binding = self.resolve_commit_binding(&captured)?;
+            let mut reserved = reserve_scan_names(&mut enr, added, false)?.into_iter();
             // Merging into an existing profile updates registration only when
             // the live pair matches the enrollment's complete camera binding
             // (or backfills an unbound legacy enrollment), preserving any
@@ -12082,6 +12089,8 @@ impl Engine {
             let mut ambient_lit = 0usize;
             // One capture session, one date (ADR-0030 §2).
             let captured_at = irlume_core::storage::capture_time_now();
+            let max_gen = enr.profiles[idx].max_generation_in(&self.embed_space);
+            let merge_generation = (max_gen > 0).then_some(max_gen);
             for s in captured.into_iter().take(room) {
                 let scan_ambient_lit = s
                     .ambient_share
@@ -12090,7 +12099,9 @@ impl Engine {
                 if scan_ambient_lit == Some(true) {
                     ambient_lit += 1;
                 }
-                let sname = enr.profiles[idx].next_scan_name();
+                let sname = reserved
+                    .next()
+                    .unwrap_or_else(|| enr.profiles[idx].next_scan_name());
                 added_scans.push(sname.clone());
                 let ir_space = s.ir.as_ref().map(|_| self.ir_space.clone());
                 enr.profiles[idx].scans.push(FaceScan {
@@ -12108,6 +12119,7 @@ impl Engine {
                         .rgb_brightness
                         .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
                     ambient_lit: scan_ambient_lit,
+                    generation: merge_generation,
                 });
             }
             self.refit_profile_calib(&mut enr.profiles[idx]);
@@ -12141,6 +12153,7 @@ impl Engine {
         let name = profile_name.unwrap_or_else(|| enr.next_profile_name());
         let fresh_enrollment = enr.profiles.is_empty();
         let live_binding = self.resolve_commit_binding(&captured)?;
+        let mut reserved = reserve_scan_names(&mut enr, captured.len(), false)?.into_iter();
         // Fit IR-to-RGB registration from this capture's paired landmarks when
         // the live pair matches this enrollment's complete camera binding (or
         // binds an unbound enrollment); clear an existing registration ONLY on
@@ -12166,7 +12179,7 @@ impl Engine {
             if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
-            let sname = prof.next_scan_name();
+            let sname = reserved.next().unwrap_or_else(|| prof.next_scan_name());
             let ir_space = s.ir.as_ref().map(|_| self.ir_space.clone());
             prof.scans.push(FaceScan {
                 name: sname,
@@ -12183,6 +12196,7 @@ impl Engine {
                     .rgb_brightness
                     .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
                 ambient_lit: scan_ambient_lit,
+                generation: None,
             });
         }
         let n = prof.scans.len();
@@ -12530,6 +12544,31 @@ impl Engine {
         self.add_scan_with_capture_policy(user, profile_name, count, ir_preflight)
     }
 
+    /// Run a user-present IR readiness check after validating the target
+    /// profile and room, optionally allowing generational scan pruning on a
+    /// full primary profile (ADR-0005 amendment 2026-12-19).
+    ///
+    /// # Errors
+    /// Returns protocol, capture, cross-profile validation, cancellation,
+    /// camera-binding, or storage errors.
+    pub fn add_scan_with_ir_preflight_and_prune(
+        &mut self,
+        user: &str,
+        profile_name: &str,
+        count: usize,
+        allow_generational_prune: bool,
+        ir_preflight: impl FnOnce(&mut irlume_vision::Detector) -> bool,
+    ) -> irlume_common::Result<AddScanOutcome> {
+        self.add_scan_observed_with_prune(
+            user,
+            profile_name,
+            count,
+            allow_generational_prune,
+            ir_preflight,
+            &(),
+        )
+    }
+
     fn add_scan_with_capture_policy(
         &mut self,
         user: &str,
@@ -12552,8 +12591,34 @@ impl Engine {
         ir_preflight: impl FnOnce(&mut irlume_vision::Detector) -> bool,
         observer: &dyn EnrollmentObserver,
     ) -> irlume_common::Result<AddScanOutcome> {
+        self.add_scan_observed_with_prune(user, profile_name, count, false, ir_preflight, observer)
+    }
+
+    /// Add a complete capture with progress, cancellation, and opt-in
+    /// generational pruning on a full primary profile (ADR-0005 amendment
+    /// 2026-12-19).
+    ///
+    /// # Errors
+    /// Returns protocol, capture, cross-profile validation, cancellation,
+    /// camera-binding, or storage errors.
+    pub fn add_scan_observed_with_prune(
+        &mut self,
+        user: &str,
+        profile_name: &str,
+        count: usize,
+        allow_generational_prune: bool,
+        ir_preflight: impl FnOnce(&mut irlume_vision::Detector) -> bool,
+        observer: &dyn EnrollmentObserver,
+    ) -> irlume_common::Result<AddScanOutcome> {
         let mut request = self.prepare_camera_request()?;
-        request.add_scan_prepared(user, profile_name, count, ir_preflight, observer)
+        request.add_scan_prepared(
+            user,
+            profile_name,
+            count,
+            allow_generational_prune,
+            ir_preflight,
+            observer,
+        )
     }
 
     fn add_scan_prepared(
@@ -12561,11 +12626,11 @@ impl Engine {
         user: &str,
         profile_name: &str,
         count: usize,
+        allow_generational_prune: bool,
         ir_preflight: impl FnOnce(&mut irlume_vision::Detector) -> bool,
         observer: &dyn EnrollmentObserver,
     ) -> irlume_common::Result<AddScanOutcome> {
         observer.check()?;
-        use irlume_core::storage::MAX_SCANS_PER_PROFILE;
         let mut enr = self
             .enrollment_store
             .load_unmoved(user)?
@@ -12580,13 +12645,13 @@ impl Engine {
         // Counted for THIS recognizer: a profile holding another model's
         // scans must still accept this one's, and the limit's false-accept
         // rationale is about templates compared in one operation (#288).
-        let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
-        if room == 0 {
-            return Err(irlume_common::Error::Protocol(format!(
-                "'{profile_name}' already has the max {MAX_SCANS_PER_PROFILE} scans for the \
-                loaded recognizer"
-            )));
-        }
+        let plan = plan_add_scan(
+            &enr,
+            idx,
+            count,
+            allow_generational_prune,
+            &self.embed_space,
+        )?;
         // Same gate as enrollment (#618): a dark preflight on a
         // non-concurrent pair would add RGB-only scans to a profile that
         // authenticates by IR.
@@ -12600,7 +12665,7 @@ impl Engine {
             })?;
         }
         let force_rgb_only = !self.ir_available || preflight_dark;
-        let want = count.clamp(1, room);
+        let want = plan.want();
         let mut observed = CaptureShape::default();
         let captured = self.capture_scans_observed(
             EnrollmentScanTarget {
@@ -12630,10 +12695,72 @@ impl Engine {
         if let Some(why) = short_capture_refusal(captured.len(), want, observed, solo_probe) {
             return Err(irlume_common::Error::Protocol(why));
         }
-        // Anti-mixing: reject scans whose face belongs to a different profile.
+        let binding = captured
+            .iter()
+            .find_map(|scan| scan.capture_binding.clone());
+        let outcome = self.commit_added_scans_after_capture(
+            &mut enr,
+            idx,
+            profile_name,
+            plan,
+            captured,
+            observer,
+        )?;
+        observer.check()?;
+        if self.should_stop() {
+            return Err(irlume_common::Error::Preempted(
+                "enrollment stopped before publication".into(),
+            ));
+        }
+        self.enrollment_store
+            .save_with_publisher(&enr, |path, bytes| {
+                self.with_captured_profile_publication(observer, binding.as_ref(), || {
+                    irlume_common::write_atomic_reporting(path, bytes, 0o600)
+                        .map_err(|error| irlume_common::Error::Io(error.to_string()))
+                })
+            })?;
+        Ok(outcome)
+    }
+
+    fn with_captured_profile_publication<R>(
+        &self,
+        observer: &dyn EnrollmentObserver,
+        binding: Option<&irlume_core::storage::CameraBinding>,
+        publish: impl FnOnce() -> irlume_common::Result<R>,
+    ) -> irlume_common::Result<R> {
+        self.with_prepared_camera_publication(|| {
+            observer.check()?;
+            self.validate_profile_publication()?;
+            if binding.is_some_and(|bound| &self.current_binding() != bound) {
+                return Err(irlume_common::Error::Hardware(
+                    "camera changed before enrollment could be saved; nothing was saved, please retry"
+                        .into(),
+                ));
+            }
+            publish()
+        })
+    }
+
+    fn commit_added_scans_after_capture(
+        &self,
+        enr: &mut irlume_core::storage::Enrollment,
+        idx: usize,
+        profile_name: &str,
+        plan: AddScanPlan,
+        captured: Vec<CapturedScan>,
+        observer: &dyn EnrollmentObserver,
+    ) -> irlume_common::Result<AddScanOutcome> {
+        use irlume_core::storage::MAX_SCANS_PER_PROFILE;
+        if captured.is_empty() {
+            return Err(irlume_common::Error::Protocol(
+                "no usable face scans were captured".into(),
+            ));
+        }
+        // Anti-mixing: reject scans whose face belongs to a different profile
+        // BEFORE any eviction or mutation.
         let rgbs: Vec<&[f32]> = captured.iter().map(|c| c.rgb.as_slice()).collect();
         if let Some((other, score)) = foreign_owner_in_capture(
-            &enr,
+            enr,
             &rgbs,
             profile_name,
             &self.embed_space,
@@ -12654,26 +12781,18 @@ impl Engine {
                  Scans of different faces can't be mixed in one profile."
             )));
         }
-        let captured_binding = captured.first().and_then(|s| s.capture_binding.clone());
-        let (added, ambient_lit) = self.apply_added_scans(&mut enr, idx, captured)?;
-        let total = enr.profiles[idx].scans_in(&self.embed_space);
-        let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
-        let coverage = enr.profiles[idx].coverage_in(&self.embed_space);
+        // Cancellation, preemption, and camera-binding continuity checks MUST
+        // pass before generational eviction removes any existing scan.
         observer.check()?;
         if self.should_stop() {
             return Err(irlume_common::Error::Preempted(
                 "enrollment stopped before publication".into(),
             ));
         }
-        if let Some(bound) = &captured_binding {
-            if &self.current_binding() != bound {
-                return Err(irlume_common::Error::Hardware(
-                    "camera changed before enrollment could be saved; nothing was saved, please retry"
-                        .into(),
-                ));
-            }
-        }
-        self.save_profile(&enr)?;
+        let (added, ambient_lit) = self.apply_added_scans_with_plan(enr, idx, plan, captured)?;
+        let total = enr.profiles[idx].scans_in(&self.embed_space);
+        let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
+        let coverage = enr.profiles[idx].coverage_in(&self.embed_space);
         Ok(AddScanOutcome {
             added_scans: added,
             total,
@@ -12683,14 +12802,92 @@ impl Engine {
         })
     }
 
+    #[cfg(test)]
     fn apply_added_scans(
         &self,
         enr: &mut irlume_core::storage::Enrollment,
         idx: usize,
         captured: Vec<CapturedScan>,
     ) -> irlume_common::Result<(Vec<String>, usize)> {
-        use irlume_core::storage::{self, FaceScan};
+        let plan = AddScanPlan::Append {
+            want: captured.len().max(1),
+            generation: None,
+        };
+        self.apply_added_scans_with_plan(enr, idx, plan, captured)
+    }
+
+    fn apply_added_scans_with_plan(
+        &self,
+        enr: &mut irlume_core::storage::Enrollment,
+        idx: usize,
+        plan: AddScanPlan,
+        captured: Vec<CapturedScan>,
+    ) -> irlume_common::Result<(Vec<String>, usize)> {
+        use irlume_core::storage::{self, FaceScan, MAX_SCANS_PER_PROFILE};
+        if captured.is_empty() {
+            return Err(irlume_common::Error::Protocol(
+                "no usable face scans were captured".into(),
+            ));
+        }
         let live_binding = self.resolve_commit_binding(&captured)?;
+        let (evict_count, scan_generation) = match plan {
+            AddScanPlan::Append { generation, .. } => {
+                let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
+                if captured.len() > room {
+                    return Err(irlume_common::Error::Protocol(format!(
+                        "captured {} scans, exceeding remaining room {room} on '{}'",
+                        captured.len(),
+                        enr.profiles[idx].name
+                    )));
+                }
+                (0usize, generation)
+            }
+            AddScanPlan::GenerationalRefresh {
+                next_gen, budget, ..
+            } => {
+                if idx != 0 {
+                    return Err(irlume_common::Error::Protocol(format!(
+                        "generational refresh (--refresh) is only allowed on the primary profile, \
+                         not '{}'",
+                        enr.profiles[idx].name
+                    )));
+                }
+                if captured.len() > budget {
+                    return Err(irlume_common::Error::Protocol(format!(
+                        "captured {} scans, exceeding generational refresh budget {budget}",
+                        captured.len()
+                    )));
+                }
+                let current_in_space = enr.profiles[idx].scans_in(&self.embed_space);
+                if current_in_space > MAX_SCANS_PER_PROFILE {
+                    return Err(irlume_common::Error::Protocol(format!(
+                        "'{}' exceeds the max {MAX_SCANS_PER_PROFILE} scans for the loaded \
+                         recognizer; delete scans before refreshing",
+                        enr.profiles[idx].name
+                    )));
+                }
+                let evictable = enr.profiles[idx]
+                    .evictable_indices_in(&self.embed_space)
+                    .len();
+                if evictable < captured.len() {
+                    return Err(irlume_common::Error::Protocol(format!(
+                        "'{}' already has the max {MAX_SCANS_PER_PROFILE} scans for the loaded \
+                         recognizer",
+                        enr.profiles[idx].name
+                    )));
+                }
+                (captured.len(), Some(next_gen))
+            }
+        };
+        let mut reserved = reserve_scan_names(enr, captured.len(), evict_count > 0)?.into_iter();
+        if evict_count > 0 {
+            let evicted = enr.profiles[idx].evict_oldest_in(&self.embed_space, evict_count);
+            if evicted != evict_count {
+                return Err(irlume_common::Error::Protocol(
+                    "generational refresh could not evict the planned scans".into(),
+                ));
+            }
+        }
         // Adding scans to an existing profile updates registration only when
         // the live pair matches the enrollment's complete camera binding (or
         // backfills an unbound legacy enrollment), preserving any existing
@@ -12708,7 +12905,9 @@ impl Engine {
             if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
-            let sname = enr.profiles[idx].next_scan_name();
+            let sname = reserved
+                .next()
+                .unwrap_or_else(|| enr.profiles[idx].next_scan_name());
             let ir_space = c.ir.as_ref().map(|_| self.ir_space.clone());
             enr.profiles[idx].scans.push(FaceScan {
                 name: sname.clone(),
@@ -12725,6 +12924,7 @@ impl Engine {
                     .rgb_brightness
                     .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
                 ambient_lit: scan_ambient_lit,
+                generation: scan_generation,
             });
             added.push(sname);
         }
@@ -13843,6 +14043,127 @@ fn scan_room_in(profile: &irlume_core::storage::FaceProfile, space: &str) -> usi
     irlume_core::storage::MAX_SCANS_PER_PROFILE.saturating_sub(profile.scans_in(space))
 }
 
+// Pending deletions use names. Keep a separate sequence from legacy "Face Scan N"
+// and check editable labels for collisions before evicting anything.
+fn reserve_scan_names(
+    enr: &mut irlume_core::storage::Enrollment,
+    count: usize,
+    replacing: bool,
+) -> irlume_common::Result<Vec<String>> {
+    if !replacing && enr.last_scan_number.is_none() {
+        return Ok(Vec::new());
+    }
+    let occupied: std::collections::HashSet<_> = enr
+        .profiles
+        .iter()
+        .flat_map(|p| &p.scans)
+        .map(|s| s.name.as_str())
+        .collect();
+    let mut last = enr.last_scan_number.unwrap_or(0);
+    let mut names = Vec::with_capacity(count);
+    while names.len() < count {
+        last = last.checked_add(1).ok_or_else(|| {
+            irlume_common::Error::Protocol("scan numbers exhausted; no scans were saved".into())
+        })?;
+        let name = format!("Face Scan R{last}");
+        if !occupied.contains(name.as_str()) {
+            names.push(name);
+        }
+    }
+    enr.last_scan_number = Some(last);
+    Ok(names)
+}
+
+/// Capture and commit plan for `Engine::add_scan_prepared`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddScanPlan {
+    /// Append into free room (`room > 0`) without evicting any existing scan.
+    Append {
+        want: usize,
+        generation: Option<u32>,
+    },
+    /// Replace oldest eligible scans on a full primary profile (`room == 0`,
+    /// `allow_generational_prune == true`, `idx == 0`, ADR-0005 amendment
+    /// 2026-12-19).
+    GenerationalRefresh {
+        want: usize,
+        next_gen: u32,
+        budget: usize,
+    },
+}
+
+impl AddScanPlan {
+    fn want(self) -> usize {
+        match self {
+            Self::Append { want, .. } | Self::GenerationalRefresh { want, .. } => want,
+        }
+    }
+}
+
+/// Validate room, primary-profile scope, and generational refresh budget before
+/// touching the IR emitter or opening a camera.
+fn plan_add_scan(
+    enr: &irlume_core::storage::Enrollment,
+    idx: usize,
+    count: usize,
+    allow_generational_prune: bool,
+    embed_space: &str,
+) -> irlume_common::Result<AddScanPlan> {
+    use irlume_core::storage::{FaceProfile, MAX_SCANS_PER_PROFILE};
+    let prof = &enr.profiles[idx];
+    let scans_in_space = prof.scans_in(embed_space);
+    let room = scan_room_in(prof, embed_space);
+    if room > 0 {
+        if allow_generational_prune && idx != 0 {
+            return Err(irlume_common::Error::Protocol(format!(
+                "generational refresh (--refresh) is only allowed on the primary profile, \
+                 not '{}'",
+                prof.name
+            )));
+        }
+        let max_gen = prof.max_generation_in(embed_space);
+        return Ok(AddScanPlan::Append {
+            want: count.clamp(1, room),
+            generation: (max_gen > 0).then_some(max_gen),
+        });
+    }
+    if !allow_generational_prune {
+        return Err(irlume_common::Error::Protocol(format!(
+            "'{}' already has the max {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer",
+            prof.name
+        )));
+    }
+    if idx != 0 {
+        return Err(irlume_common::Error::Protocol(format!(
+            "generational refresh (--refresh) is only allowed on the primary profile, \
+             not '{}'",
+            prof.name
+        )));
+    }
+    if scans_in_space > MAX_SCANS_PER_PROFILE {
+        return Err(irlume_common::Error::Protocol(format!(
+            "'{}' exceeds the max {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer; \
+             delete scans before refreshing",
+            prof.name
+        )));
+    }
+    let next_gen = prof.next_generation_in(embed_space);
+    let budget = FaceProfile::generational_refresh_budget(next_gen);
+    let evictable = prof.evictable_indices_in(embed_space).len();
+    if evictable == 0 {
+        return Err(irlume_common::Error::Protocol(format!(
+            "'{}' already has the max {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer",
+            prof.name
+        )));
+    }
+    let want = count.clamp(1, evictable.min(budget));
+    Ok(AddScanPlan::GenerationalRefresh {
+        want,
+        next_gen,
+        budget,
+    })
+}
+
 /// The first captured scan whose face belongs to a DIFFERENT profile, if any.
 ///
 /// Every capture is checked, not just the first, so a second person stepping
@@ -14415,7 +14736,17 @@ fn build_diagnostics_capture_control(
     stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     compare_formats: bool,
 ) -> irlume_camera::CaptureControl {
-    let control = match (request_cancelled, stop_requested) {
+    preemptible_capture_control(progress, request_cancelled, stop_requested).with_deadline(Some(
+        std::time::Instant::now() + diagnostics_budget(compare_formats),
+    ))
+}
+
+fn preemptible_capture_control(
+    progress: irlume_camera::Progress,
+    request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    stop_requested: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> irlume_camera::CaptureControl {
+    match (request_cancelled, stop_requested) {
         (None, None) => irlume_camera::CaptureControl::with_progress(progress),
         (Some(req), None) => irlume_camera::CaptureControl::new(progress, req),
         (None, Some(stop)) => irlume_camera::CaptureControl::new(progress, stop),
@@ -14423,10 +14754,7 @@ fn build_diagnostics_capture_control(
             progress,
             std::sync::Arc::new(move || req() || stop()),
         ),
-    };
-    control.with_deadline(Some(
-        std::time::Instant::now() + diagnostics_budget(compare_formats),
-    ))
+    }
 }
 
 #[cfg(test)]
@@ -14560,6 +14888,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             })
             .collect();
         // an unseen genuine IR probe: same identity base, fresh noise
@@ -15477,6 +15806,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -15579,6 +15909,7 @@ mod tests {
             user: "u".into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             require_eyes_open: false,
             camera_binding: None,
             ir_to_rgb_registration: None,
@@ -16624,6 +16955,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
         };
         let mut enr = Enrollment::new("u");
@@ -17915,6 +18247,7 @@ mod engine_tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -17939,6 +18272,7 @@ mod engine_tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -20621,6 +20955,7 @@ mod engine_tests {
                     yaw: Some(pose.yaw_signed),
                     rgb_brightness: Some(120.0),
                     ambient_lit: Some(false),
+                    generation: None,
                 },
                 FaceScan {
                     name: "s2".into(),
@@ -20635,6 +20970,7 @@ mod engine_tests {
                     yaw: Some(0.0),
                     rgb_brightness: Some(120.0),
                     ambient_lit: Some(false),
+                    generation: None,
                 },
             ],
             ir_calib: None,
@@ -21499,6 +21835,28 @@ mod engine_tests {
     }
 
     #[test]
+    fn enrollment_ir_preflight_honors_yield_and_disconnect_before_camera_open() {
+        let _guard = env_guard();
+        let mut s = shared();
+        for disconnect in [true, false] {
+            let old_cancel = s.engine.request_cancelled.take();
+            let old_stop = s.engine.stop_requested.take();
+            s.engine
+                .set_request_cancel_signal(std::sync::Arc::new(move || disconnect));
+            s.engine
+                .set_stop_signal(std::sync::Arc::new(move || !disconnect));
+            let probe = s.engine.enrollment_ir_preflight("/nonexistent/irlume-ir");
+            let result = probe(&mut s.engine.det);
+            s.engine.stop_requested = old_stop;
+            s.engine.request_cancelled = old_cancel;
+            assert!(
+                matches!(result, Err(irlume_common::Error::Preempted(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn subject_region_preflight_is_dark_only_for_a_present_unlit_face() {
         use super::ir_preflight_subject_lit;
         // #613's camera: the whole frame reads ~20 while the lit face reads
@@ -21870,6 +22228,7 @@ mod engine_tests {
                 user: "lbuser".into(),
                 uid: None,
                 loaded_for: None,
+                last_scan_number: None,
                 require_eyes_open: false,
                 camera_binding: None,
                 ir_to_rgb_registration: None,
@@ -22960,6 +23319,7 @@ mod engine_tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -23504,6 +23864,7 @@ mod engine_tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -24102,5 +24463,629 @@ mod engine_tests {
         ];
         let mixed_reg = fit_registration_from_scans(&mixed_scans).expect("mixed fallback succeeds");
         assert_eq!(mixed_reg.point_pairs, 10);
+    }
+
+    #[test]
+    fn generational_refresh_plan_enforces_primary_only_budget_and_non_refresh_refusal() {
+        use irlume_core::storage::{DEFAULT_ENROLL_SCANS, MAX_SCANS_PER_PROFILE};
+
+        let space = "embed:gen-plan";
+        let mk_scan = |i: usize, gen: Option<u32>| FaceScan {
+            name: format!("Scan {i}"),
+            embed_space: Some(space.into()),
+            generation: gen,
+            ..scan512(i, false, None)
+        };
+        let mut enr = Enrollment::new("plan-user");
+        // Primary profile (idx 0): 30 legacy gen-0 scans.
+        enr.profiles.push(FaceProfile {
+            name: "Primary".into(),
+            scans: (0..MAX_SCANS_PER_PROFILE)
+                .map(|i| mk_scan(i, None))
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        // Secondary profile (idx 1): 30 legacy gen-0 scans.
+        enr.profiles.push(FaceProfile {
+            name: "Secondary".into(),
+            scans: (0..MAX_SCANS_PER_PROFILE)
+                .map(|i| mk_scan(i + 100, None))
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+
+        // Without allow_generational_prune, full primary profile keeps exact refusal.
+        let err = plan_add_scan(&enr, 0, 5, false, space).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "already has the max {MAX_SCANS_PER_PROFILE} scans"
+            )),
+            "{err}"
+        );
+
+        // With allow_generational_prune on secondary profile (idx 1): refused cleanly
+        // both when full (room == 0) and when non-full (room > 0).
+        let err_sec = plan_add_scan(&enr, 1, 5, true, space).unwrap_err();
+        assert!(
+            err_sec.to_string().contains("primary profile"),
+            "expected primary-profile refusal, got {err_sec}"
+        );
+        let mut non_full_sec = enr.clone();
+        non_full_sec.profiles[1].scans.truncate(5);
+        let err_sec_room = plan_add_scan(&non_full_sec, 1, 5, true, space).unwrap_err();
+        assert!(
+            err_sec_room.to_string().contains("primary profile"),
+            "expected primary-profile refusal even with room > 0, got {err_sec_room}"
+        );
+
+        // With allow_generational_prune on full primary profile:
+        // gen 1 budget = 15, evictable = 20, count 25 clamps to 15.
+        let plan1 = plan_add_scan(&enr, 0, 25, true, space).expect("primary refresh plan");
+        assert_eq!(
+            plan1,
+            AddScanPlan::GenerationalRefresh {
+                want: 15,
+                next_gen: 1,
+                budget: 15,
+            }
+        );
+
+        // After advancing to gen 9 (10 baseline + 20 gen-9):
+        // next_gen = 10, budget = 3, count 5 clamps to 3.
+        for scan in &mut enr.profiles[0].scans[DEFAULT_ENROLL_SCANS..] {
+            scan.generation = Some(9);
+        }
+        let plan10 = plan_add_scan(&enr, 0, 5, true, space).expect("gen-10 refresh plan");
+        assert_eq!(
+            plan10,
+            AddScanPlan::GenerationalRefresh {
+                want: 3,
+                next_gen: 10,
+                budget: 3,
+            }
+        );
+
+        // When room > 0 on primary profile, append into free room without pruning,
+        // keeping generation = Some(max_gen) when max_gen > 0.
+        enr.profiles[0].scans.truncate(28);
+        let append = plan_add_scan(&enr, 0, 5, true, space).expect("append plan");
+        assert_eq!(
+            append,
+            AddScanPlan::Append {
+                want: 2,
+                generation: Some(9),
+            }
+        );
+    }
+
+    #[test]
+    fn generational_refresh_commit_checks_anti_mixing_stop_and_binding_before_eviction() {
+        use irlume_core::storage::{CameraBinding, MAX_SCANS_PER_PROFILE};
+
+        let _g = env_guard();
+        let mut s = shared();
+        let space = s.engine.embed_space.clone();
+        let cam_a = CameraBinding::Ordinary {
+            rgb: Some("usb:cam-a-rgb".into()),
+            ir: Some("usb:cam-a-ir".into()),
+        };
+        let cam_b = CameraBinding::Ordinary {
+            rgb: Some("usb:cam-b-rgb".into()),
+            ir: Some("usb:cam-b-ir".into()),
+        };
+
+        let mut primary_rgb = vec![0.0_f32; EMBED_DIM];
+        primary_rgb[0] = 1.0;
+        let mut foreign_rgb = vec![0.0_f32; EMBED_DIM];
+        foreign_rgb[1] = 1.0;
+
+        let mut base_enr = Enrollment::new("guard-user");
+        base_enr.camera_binding = Some(cam_a.clone());
+        base_enr.profiles.push(FaceProfile {
+            name: "Primary".into(),
+            scans: (0..MAX_SCANS_PER_PROFILE)
+                .map(|i| FaceScan {
+                    name: format!("Face Scan {}", i + 1),
+                    rgb: primary_rgb.clone(),
+                    ir: None,
+                    ir_space: None,
+                    embed_space: Some(space.clone()),
+                    ir_center_edge_ratio: 1.3,
+                    ir_brightness: 90.0,
+                    pitch: 0.5,
+                    captured_at: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    ambient_lit: None,
+                    generation: None,
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        base_enr.profiles.push(FaceProfile {
+            name: "Partner".into(),
+            scans: vec![FaceScan {
+                name: "Face Scan 1".into(),
+                rgb: foreign_rgb.clone(),
+                ir: None,
+                ir_space: None,
+                embed_space: Some(space.clone()),
+                ir_center_edge_ratio: 1.3,
+                ir_brightness: 90.0,
+                pitch: 0.5,
+                captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
+                generation: None,
+            }],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+
+        let make_captured = |rgb: Vec<f32>, binding: Option<CameraBinding>| {
+            (0..3)
+                .map(|_| CapturedScan {
+                    rgb: rgb.clone(),
+                    ir: None,
+                    center_edge_ratio: 1.3,
+                    brightness: 90.0,
+                    pitch: 0.5,
+                    ambient_share: Some(0.1),
+                    yaw: Some(0.0),
+                    rgb_brightness: Some(120.0),
+                    paired_landmarks: None,
+                    capture_binding: binding.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let plan = plan_add_scan(&base_enr, 0, 3, true, &space).expect("refresh plan");
+        let original_names: Vec<String> = base_enr.profiles[0]
+            .scans
+            .iter()
+            .map(|sc| sc.name.clone())
+            .collect();
+
+        // 1. Foreign owner in capture fails BEFORE evicting anything.
+        let mut enr_foreign = base_enr.clone();
+        let err = s.engine.with_test_binding(cam_a.clone(), |engine| {
+            engine.commit_added_scans_after_capture(
+                &mut enr_foreign,
+                0,
+                "Primary",
+                plan,
+                make_captured(foreign_rgb.clone(), Some(cam_a.clone())),
+                &(),
+            )
+        });
+        assert!(err.is_err(), "foreign face must be refused");
+        assert_eq!(
+            enr_foreign.profiles[0]
+                .scans
+                .iter()
+                .map(|sc| sc.name.clone())
+                .collect::<Vec<_>>(),
+            original_names,
+            "foreign-owner refusal must evict zero scans"
+        );
+
+        // 2. Preemption (should_stop) fails BEFORE evicting anything.
+        let mut enr_stop = base_enr.clone();
+        s.engine.stop_requested = Some(std::sync::Arc::new(|| true));
+        let err_stop = s.engine.with_test_binding(cam_a.clone(), |engine| {
+            engine.commit_added_scans_after_capture(
+                &mut enr_stop,
+                0,
+                "Primary",
+                plan,
+                make_captured(primary_rgb.clone(), Some(cam_a.clone())),
+                &(),
+            )
+        });
+        s.engine.stop_requested = None;
+        assert!(
+            matches!(err_stop, Err(irlume_common::Error::Preempted(_))),
+            "expected Preempted, got {err_stop:?}"
+        );
+        assert_eq!(
+            enr_stop.profiles[0]
+                .scans
+                .iter()
+                .map(|sc| sc.name.clone())
+                .collect::<Vec<_>>(),
+            original_names,
+            "should_stop refusal must evict zero scans"
+        );
+
+        // 3. Camera binding swap fails BEFORE evicting anything.
+        let mut enr_swap = base_enr.clone();
+        let err_swap = s.engine.with_test_binding(cam_b, |engine| {
+            engine.commit_added_scans_after_capture(
+                &mut enr_swap,
+                0,
+                "Primary",
+                plan,
+                make_captured(primary_rgb.clone(), Some(cam_a.clone())),
+                &(),
+            )
+        });
+        assert!(
+            matches!(err_swap, Err(irlume_common::Error::Hardware(_))),
+            "expected Hardware binding mismatch, got {err_swap:?}"
+        );
+        assert_eq!(
+            enr_swap.profiles[0]
+                .scans
+                .iter()
+                .map(|sc| sc.name.clone())
+                .collect::<Vec<_>>(),
+            original_names,
+            "camera-swap refusal must evict zero scans"
+        );
+
+        // 4. Empty captured slice fails BEFORE evicting anything.
+        let mut enr_empty = base_enr;
+        let err_empty = s.engine.with_test_binding(cam_a, |engine| {
+            engine.commit_added_scans_after_capture(
+                &mut enr_empty,
+                0,
+                "Primary",
+                plan,
+                Vec::new(),
+                &(),
+            )
+        });
+        assert!(err_empty.is_err(), "empty capture must refuse");
+        assert_eq!(
+            enr_empty.profiles[0]
+                .scans
+                .iter()
+                .map(|sc| sc.name.clone())
+                .collect::<Vec<_>>(),
+            original_names,
+            "empty capture refusal must evict zero scans"
+        );
+    }
+
+    #[test]
+    fn generational_refresh_does_not_retarget_pending_scan_deletions() {
+        use irlume_core::storage::{DEFAULT_ENROLL_SCANS, MAX_SCANS_PER_PROFILE};
+
+        let _g = env_guard();
+        let mut s = shared();
+        let space = s.engine.embed_space.clone();
+        let binding = CameraBinding::Ordinary {
+            rgb: Some("usb:rgb".into()),
+            ir: Some("usb:ir".into()),
+        };
+        let mut enr = Enrollment::new("refresh-user");
+        enr.camera_binding = Some(binding.clone());
+        enr.profiles.push(FaceProfile {
+            name: "Primary".into(),
+            scans: (1..=MAX_SCANS_PER_PROFILE)
+                .map(|i| FaceScan {
+                    embed_space: Some(space.clone()),
+                    ..scan512(i, false, None)
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        let mut previous: Vec<_> = enr.profiles[0]
+            .scans
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let pending_delete = previous[DEFAULT_ENROLL_SCANS].clone();
+        let captured = || {
+            (0..2)
+                .map(|i| CapturedScan {
+                    rgb: unit512(100 + i),
+                    ir: None,
+                    center_edge_ratio: 1.3,
+                    brightness: 90.0,
+                    pitch: 0.5,
+                    ambient_share: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    paired_landmarks: None,
+                    capture_binding: Some(binding.clone()),
+                })
+                .collect()
+        };
+        for _ in 0..12 {
+            let plan = plan_add_scan(&enr, 0, 2, true, &space).unwrap();
+            let out = s
+                .engine
+                .with_test_binding(binding.clone(), |engine| {
+                    engine.commit_added_scans_after_capture(
+                        &mut enr,
+                        0,
+                        "Primary",
+                        plan,
+                        captured(),
+                        &(),
+                    )
+                })
+                .unwrap();
+            assert!(!enr.profiles[0]
+                .scans
+                .iter()
+                .any(|s| s.name == pending_delete));
+            assert_eq!(out.added_scans.len(), 2);
+            for name in out.added_scans {
+                assert!(!previous.contains(&name), "reused {name}");
+                previous.push(name);
+            }
+        }
+
+        // A later ordinary add must not fill a gap, even after a rename and reload.
+        let latest = enr.profiles[0].scans.last_mut().unwrap();
+        latest.name = "Renamed".into();
+        let saved = serde_json::to_vec(&enr).unwrap();
+        for other_recognizer in [false, true] {
+            let mut reloaded: Enrollment = serde_json::from_slice(&saved).unwrap();
+            if other_recognizer {
+                for scan in &mut reloaded.profiles[0].scans {
+                    scan.embed_space = Some("embed:previous".into());
+                }
+            } else {
+                reloaded.profiles[0].scans.remove(DEFAULT_ENROLL_SCANS);
+            }
+            let plan = plan_add_scan(&reloaded, 0, 1, false, &space).unwrap();
+            let mut extra = captured();
+            extra.truncate(1);
+            let out = s
+                .engine
+                .with_test_binding(binding.clone(), |engine| {
+                    engine.commit_added_scans_after_capture(
+                        &mut reloaded,
+                        0,
+                        "Primary",
+                        plan,
+                        extra,
+                        &(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(out.added_scans.len(), 1);
+            assert!(
+                !previous.contains(&out.added_scans[0]),
+                "reused {}",
+                out.added_scans[0]
+            );
+        }
+
+        // A display name can occupy a candidate, but cannot set the next number.
+        let last = enr.last_scan_number.unwrap();
+        let collision = format!("Face Scan R{}", last + 1);
+        enr.profiles[0].scans[0].name = collision.clone();
+        enr.profiles[0].scans[1].name = format!("Face Scan {}", u64::MAX - 1);
+        enr.profiles[0].scans[2].name = format!("Face Scan R{}", u64::MAX);
+        let plan = plan_add_scan(&enr, 0, 2, true, &space).unwrap();
+        let out = s
+            .engine
+            .with_test_binding(binding.clone(), |engine| {
+                engine.commit_added_scans_after_capture(
+                    &mut enr,
+                    0,
+                    "Primary",
+                    plan,
+                    captured(),
+                    &(),
+                )
+            })
+            .expect("a user-supplied number cannot exhaust the allocator");
+        assert!(!out.added_scans.contains(&collision));
+        assert_eq!(enr.last_scan_number, Some(last + 3));
+
+        // Only the persisted counter can exhaust the range.
+        enr.last_scan_number = Some(u64::MAX - 1);
+        let before = enr.profiles[0]
+            .scans
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>();
+        let plan = plan_add_scan(&enr, 0, 2, true, &space).unwrap();
+        let result = s.engine.with_test_binding(binding.clone(), |engine| {
+            engine.commit_added_scans_after_capture(&mut enr, 0, "Primary", plan, captured(), &())
+        });
+        assert!(matches!(result, Err(irlume_common::Error::Protocol(_))));
+        assert_eq!(enr.last_scan_number, Some(u64::MAX - 1));
+        assert!(enr.profiles[0].scans.iter().map(|s| &s.name).eq(&before));
+    }
+
+    #[test]
+    fn generational_refresh_commit_evicts_oldest_preserves_baseline_and_other_spaces_and_refits_calib(
+    ) {
+        use irlume_core::storage::{CameraBinding, DEFAULT_ENROLL_SCANS, MAX_SCANS_PER_PROFILE};
+
+        let _g = env_guard();
+        let mut s = shared();
+        let space = s.engine.embed_space.clone();
+        let other_space = "embed:other-model";
+        let cam_a = CameraBinding::Ordinary {
+            rgb: Some("usb:cam-a-rgb".into()),
+            ir: Some("usb:cam-a-ir".into()),
+        };
+
+        let mut enr = Enrollment::new("refresh-user");
+        enr.camera_binding = Some(cam_a.clone());
+        let mut scans = Vec::new();
+        // Other recognizer's scan must survive every refresh untouched.
+        scans.push(FaceScan {
+            name: "Other Model Scan".into(),
+            embed_space: Some(other_space.into()),
+            ..scan512(999, true, Some("raw"))
+        });
+        // 30 legacy gen-0 scans in the loaded recognizer space (with IR pairs so calib fits).
+        for i in 0..MAX_SCANS_PER_PROFILE {
+            scans.push(FaceScan {
+                name: format!("Orig {i}"),
+                embed_space: Some(space.clone()),
+                generation: None,
+                ..scan512(i + 1, true, Some("raw"))
+            });
+        }
+        enr.profiles.push(FaceProfile {
+            name: "Primary".into(),
+            scans,
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        assert!(enr.profiles[0].calib_for(&space).is_none());
+
+        let plan = plan_add_scan(&enr, 0, 5, true, &space).expect("gen-1 plan");
+        assert_eq!(
+            plan,
+            AddScanPlan::GenerationalRefresh {
+                want: 5,
+                next_gen: 1,
+                budget: 15,
+            }
+        );
+
+        let captured: Vec<CapturedScan> = (0..5)
+            .map(|i| CapturedScan {
+                rgb: unit512(200 + i),
+                ir: Some(unit512(300 + i)),
+                center_edge_ratio: 1.4,
+                brightness: 95.0,
+                pitch: 0.5,
+                ambient_share: Some(0.05),
+                yaw: Some(0.0),
+                rgb_brightness: Some(115.0),
+                paired_landmarks: None,
+                capture_binding: Some(cam_a.clone()),
+            })
+            .collect();
+
+        let outcome = s
+            .engine
+            .with_test_binding(cam_a.clone(), |engine| {
+                engine.commit_added_scans_after_capture(&mut enr, 0, "Primary", plan, captured, &())
+            })
+            .expect("generational refresh commit succeeds");
+
+        let changed = CameraBinding::Ordinary {
+            rgb: Some("usb:cam-b-rgb".into()),
+            ir: Some("usb:cam-b-ir".into()),
+        };
+        let mut published = false;
+        let late = s.engine.with_test_binding(changed, |engine| {
+            engine.with_captured_profile_publication(&(), Some(&cam_a), || {
+                published = true;
+                Ok(())
+            })
+        });
+        assert!(matches!(late, Err(irlume_common::Error::Hardware(_))));
+        assert!(!published);
+
+        assert_eq!(outcome.added_scans.len(), 5);
+        assert_eq!(outcome.total, MAX_SCANS_PER_PROFILE);
+        assert_eq!(outcome.room, 0);
+        assert_eq!(enr.profiles[0].scans_in(&space), MAX_SCANS_PER_PROFILE);
+        assert_eq!(enr.profiles[0].scans_in(other_space), 1);
+        assert!(
+            enr.profiles[0]
+                .scans
+                .iter()
+                .any(|sc| sc.name == "Other Model Scan"),
+            "other recognizer scans must never be evicted"
+        );
+        // Baseline first 10 gen-0 scans ("Orig 0".."Orig 9") MUST still be present.
+        for i in 0..DEFAULT_ENROLL_SCANS {
+            assert!(
+                enr.profiles[0]
+                    .scans
+                    .iter()
+                    .any(|sc| sc.name == format!("Orig {i}") && sc.generation.is_none()),
+                "baseline scan Orig {i} must be preserved"
+            );
+        }
+        // Oldest 5 eligible scans ("Orig 10".."Orig 14") MUST have been evicted.
+        for i in DEFAULT_ENROLL_SCANS..(DEFAULT_ENROLL_SCANS + 5) {
+            assert!(
+                !enr.profiles[0]
+                    .scans
+                    .iter()
+                    .any(|sc| sc.name == format!("Orig {i}")),
+                "eligible scan Orig {i} should have been evicted"
+            );
+        }
+        // Newly added scans carry generation == Some(1).
+        let gen1_count = enr.profiles[0]
+            .scans
+            .iter()
+            .filter(|sc| sc.generation == Some(1))
+            .count();
+        assert_eq!(gen1_count, 5);
+        // IR calibration was refitted over the updated scan set.
+        assert_eq!(
+            enr.profiles[0]
+                .calib_for(&space)
+                .expect("calibration refitted after generational refresh")
+                .fitted_pairs,
+            MAX_SCANS_PER_PROFILE
+        );
+    }
+
+    #[test]
+    fn add_scan_with_prune_refuses_secondary_profile_before_emitter_preflight() {
+        let _g = env_guard();
+        let mut s = shared();
+        let dir = state_sandbox("addscan_gen_sec");
+        let space = s.engine.embed_space.clone();
+        let mut e = Enrollment::new("irlume-test-gensec");
+        e.profiles.push(FaceProfile {
+            name: "Primary".into(),
+            scans: (0..irlume_core::storage::MAX_SCANS_PER_PROFILE)
+                .map(|i| FaceScan {
+                    embed_space: Some(space.clone()),
+                    ..scan512(i, false, None)
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        e.profiles.push(FaceProfile {
+            name: "Secondary".into(),
+            scans: (0..irlume_core::storage::MAX_SCANS_PER_PROFILE)
+                .map(|i| FaceScan {
+                    embed_space: Some(space.clone()),
+                    ..scan512(i + 100, false, None)
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        write_enrollment(&dir, &e);
+        let emitter_touched = std::cell::Cell::new(false);
+        let err = s
+            .engine
+            .add_scan_with_ir_preflight_and_prune(
+                "irlume-test-gensec",
+                "Secondary",
+                5,
+                true,
+                |_| {
+                    emitter_touched.set(true);
+                    true
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("primary profile"),
+            "expected primary-profile refusal, got {err}"
+        );
+        assert!(
+            !emitter_touched.get(),
+            "secondary profile refresh refusal must happen before emitter preflight"
+        );
+        teardown_sandbox(&dir);
     }
 }

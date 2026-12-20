@@ -2097,7 +2097,7 @@ fn main() {
                     .spawn(move || {
                         let _status_lifetime = status_lifetime;
                         let _live_worker_lifetime = diagnostic_state.live().worker_lifetime();
-                        // The engine asks this between whole captures, so a long
+                        // The engine polls at safe boundaries, so a long
                         // enrolment yields the camera to an authentication instead of
                         // making it wait for ten scans, and the watchdog (#141) reads
                         // the same signal so both agree on what "still working" means.
@@ -3685,9 +3685,9 @@ fn first_nonroot_unseal(uid: u32) -> bool {
 // ---------------------------------------------------------------------------
 // Wedged-capture watchdog (issue #141).
 //
-// Cooperative cancellation (#117 stage 2) checks a stop signal before opening
-// the device and between whole captures, which covers everything that reaches a
-// yield point. A capture already inside a V4L2 call or an inference session has
+// Cooperative cancellation (#117 stage 2) checks before camera open, between
+// captures and between driver calls during IR preflight. A capture already
+// inside a V4L2 call or an inference session has
 // no such point: if the driver never returns, the worker never comes back, and
 // an authentication queued behind it waits indefinitely. No amount of scheduling
 // fixes that, because there is nothing to schedule against.
@@ -5722,7 +5722,7 @@ fn posture(req: &Request) -> RequestPosture<'_> {
             enrollment: Mutates,
             camera: NoCapture,
         },
-        AddScan { user, .. } => RequestPosture {
+        AddScan { user, .. } | RefreshScan { user, .. } => RequestPosture {
             privilege: RootOrTarget { verb: "modify" },
             user: Some(user.as_str()),
             enrollment: AddsTrust,
@@ -7031,6 +7031,7 @@ fn captures_enrollment(req: &Request) -> bool {
             | Request::EnrollSplitOn { .. }
             | Request::EnrollmentSession { .. }
             | Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::AddCameraGroupOn { .. }
             | Request::AddSplitCameraGroupOn { .. }
@@ -7045,6 +7046,7 @@ fn adds_to_enrollment(req: &Request) -> bool {
     matches!(
         req,
         Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::AddCameraGroupOn { .. }
             | Request::AddSplitCameraGroupOn { .. }
@@ -8685,14 +8687,19 @@ fn enrollment_capture_uses_ir<E>(emitter: &Result<bool, E>) -> bool {
     !matches!(emitter, Ok(false))
 }
 
-fn prepare_enrollment_ir(device: &str, det: &mut irlume_auth::Detector) -> bool {
-    prepare_enrollment_ir_selected(device, det, None)
+fn prepare_enrollment_ir<'a>(
+    engine: &irlume_auth::Engine,
+    device: &'a str,
+    expected: Option<&'a irlume_auth::lease::OrdinaryLeaseRequest>,
+) -> impl FnOnce(&mut irlume_auth::Detector) -> bool + 'a {
+    let probe = engine.enrollment_ir_preflight(device);
+    move |det| prepare_enrollment_ir_selected(device, expected, || probe(det))
 }
 
 fn prepare_enrollment_ir_selected(
     device: &str,
-    det: &mut irlume_auth::Detector,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    probe: impl FnOnce() -> irlume_common::Result<bool>,
 ) -> bool {
     let _ = irlume_auth::handle_suspend_resume_if_needed();
     let emitter = if let Some(expected) = expected {
@@ -8705,11 +8712,11 @@ fn prepare_enrollment_ir_selected(
         .map_err(|error| irlume_common::Error::Hardware(error.to_string()))
         .and_then(|operation| {
             operation
-                .run(|| irlume_auth::apply_known_ir_emitter_subject_region(device, det))
+                .run(probe)
                 .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
         })
     } else {
-        irlume_auth::apply_known_ir_emitter_subject_region(device, det)
+        probe()
     };
     match &emitter {
         Ok(true) => {}
@@ -8793,6 +8800,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | EnrollSplitOn { .. }
         | EnrollmentSession { .. }
         | AddScan { .. }
+        | RefreshScan { .. }
         | AddCameraGroup { .. }
         | AddCameraGroupOn { .. }
         | AddSplitCameraGroupOn { .. }
@@ -10147,6 +10155,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::SetCameras { .. } => "SetCameras",
         Request::SetCamerasIfCurrent { .. } => "SetCamerasIfCurrent",
         Request::AddScan { .. } => "AddScan",
+        Request::RefreshScan { .. } => "RefreshScan",
         Request::AddCameraGroup { .. } => "AddCameraGroup",
         Request::AddCameraGroupOn { .. } => "AddCameraGroupOn",
         Request::AddSplitCameraGroupOn { .. } => "AddSplitCameraGroupOn",
@@ -10779,6 +10788,7 @@ fn dispatch_scoped_session_inner(
         Request::Enroll { .. }
             | Request::EnrollmentSession { .. }
             | Request::AddScan { .. }
+            | Request::RefreshScan { .. }
             | Request::AddCameraGroup { .. }
             | Request::Identify
             | Request::IdentifyFor { .. }
@@ -11554,9 +11564,7 @@ fn dispatch_after_authorization(
                     )
                 },
                 || {
-                    let preflight = |det: &mut irlume_auth::Detector| {
-                        prepare_enrollment_ir_selected(&ir_dev, det, expected.as_ref())
-                    };
+                    let preflight = prepare_enrollment_ir(engine, &ir_dev, expected.as_ref());
                     let result = if let Some(observer) = session {
                         engine.enroll_profile_observed(
                             &user, profile, want, preflight, scope, observer,
@@ -11661,18 +11669,42 @@ fn dispatch_after_authorization(
                 }
             }
         }
-        Request::AddScan {
-            user,
-            profile,
-            scans,
-            report_enrollment,
-        } => {
+        req @ (Request::AddScan { .. } | Request::RefreshScan { .. }) => {
+            let allow_generational_prune = matches!(req, Request::RefreshScan { .. });
+            let (user, profile, scans, report_enrollment) = match req {
+                Request::AddScan {
+                    user,
+                    profile,
+                    scans,
+                    report_enrollment,
+                }
+                | Request::RefreshScan {
+                    user,
+                    profile,
+                    scans,
+                    report_enrollment,
+                } => (user, profile, scans, report_enrollment),
+                _ => unreachable!(),
+            };
             let ir_dev = engine.ir_device().to_owned();
-            let preflight = |det: &mut irlume_auth::Detector| prepare_enrollment_ir(&ir_dev, det);
+            let preflight = prepare_enrollment_ir(engine, &ir_dev, None);
             let result = if let Some(observer) = session {
-                engine.add_scan_observed(&user, &profile, scans.unwrap_or(1), preflight, observer)
+                engine.add_scan_observed_with_prune(
+                    &user,
+                    &profile,
+                    scans.unwrap_or(1),
+                    allow_generational_prune,
+                    preflight,
+                    observer,
+                )
             } else {
-                engine.add_scan_with_ir_preflight(&user, &profile, scans.unwrap_or(1), preflight)
+                engine.add_scan_with_ir_preflight_and_prune(
+                    &user,
+                    &profile,
+                    scans.unwrap_or(1),
+                    allow_generational_prune,
+                    preflight,
+                )
             };
             match result {
                 // The structured reply, opted into: the TUI needs the
@@ -12890,9 +12922,7 @@ fn add_camera_group(
             )
         },
         || {
-            let preflight = |det: &mut irlume_auth::Detector| {
-                prepare_enrollment_ir_selected(&ir_dev, det, expected.as_ref())
-            };
+            let preflight = prepare_enrollment_ir(engine, &ir_dev, expected.as_ref());
             match engine.add_camera_group_observed(
                 &user,
                 profile.clone(),
@@ -15447,6 +15477,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -15502,6 +15533,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -15551,6 +15583,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let mut p = FaceProfile {
             name: "P".into(),
@@ -15709,6 +15742,7 @@ mod tests {
             yaw,
             rgb_brightness,
             ambient_lit,
+            generation: None,
         };
         let enr = Enrollment {
             user: "u".into(),
@@ -17266,6 +17300,12 @@ mod tests {
             scans: None,
             report_enrollment: false,
         },
+        RefreshScan => Request::RefreshScan {
+            user: u(),
+            profile: "p".into(),
+            scans: None,
+            report_enrollment: false,
+        },
         ListProfiles => Request::ListProfiles {
             user: u(),
             structured_errors: false,
@@ -17469,7 +17509,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 69, "one sample per Request variant");
+        assert_eq!(samples.len(), 70, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }
@@ -18220,6 +18260,7 @@ mod tests {
                 "EnrollOn",
                 "EnrollSplitOn",
                 "EnrollmentSession",
+                "RefreshScan",
             ]
         );
         for req in &request_samples() {
@@ -18277,6 +18318,7 @@ mod tests {
             .collect();
         for name in [
             "AddScan",
+            "RefreshScan",
             "AddCameraGroup",
             "AddCameraGroupOn",
             "AddSplitCameraGroupOn",
@@ -18485,6 +18527,7 @@ mod tests {
                 "AddSplitCameraGroupOn",
                 "RemoveCameraGroup",
                 "AddScan",
+                "RefreshScan",
                 "DeleteProfile",
                 "ForgetRecognizer",
                 "RecoverySetup",
@@ -18855,6 +18898,7 @@ mod tests {
                 "IdentifyFor",
                 "PositionSample",
                 "PositionSession",
+                "RefreshScan",
                 "SelfTest",
                 "SetupIrEmitter",
                 "SupportProbe",
@@ -19663,6 +19707,12 @@ mod tests {
                 reset: true,
             },
             Request::AddScan {
+                user: user.into(),
+                profile: "primary".into(),
+                scans: None,
+                report_enrollment: false,
+            },
+            Request::RefreshScan {
                 user: user.into(),
                 profile: "primary".into(),
                 scans: None,
@@ -21744,6 +21794,7 @@ mod tests {
             "EnrollSplitOn",
             "EnrollmentSession",
             "AddScan",
+            "RefreshScan",
             "AddCameraGroup",
             "AddCameraGroupOn",
             "AddSplitCameraGroupOn",
@@ -21816,6 +21867,12 @@ mod tests {
                 reset: true,
             },
             Request::AddScan {
+                user: user.into(),
+                profile: "primary".into(),
+                scans: None,
+                report_enrollment: false,
+            },
+            Request::RefreshScan {
                 user: user.into(),
                 profile: "primary".into(),
                 scans: None,
@@ -24417,6 +24474,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -24426,6 +24484,7 @@ mod tests {
             user: user.into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: vec![FaceProfile {
                 name: "Face Profile 1".into(),
                 ir_calib: None,
@@ -29087,7 +29146,18 @@ mod tests {
         let max = irlume_core::storage::MAX_SCANS_PER_PROFILE;
         let names: Vec<String> = (1..=max).map(|i| format!("Face Scan {i}")).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        write_enrollment(&sb.dir, &enrollment_with("carol", &name_refs));
+        let mut two_prof = enrollment_with("carol", &name_refs);
+        two_prof.profiles.push(irlume_core::storage::FaceProfile {
+            name: "Face Profile 2".into(),
+            scans: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| rgb_scan(n, i + 100))
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        write_enrollment(&sb.dir, &two_prof);
         match dispatch(
             Request::AddScan {
                 user: "carol".into(),
@@ -29104,6 +29174,66 @@ mod tests {
             ),
             other => panic!("full profile must be refused, got {other:?}"),
         }
+        // RefreshScan on a secondary profile (idx 1) is still refused cleanly
+        // before capture.
+        match dispatch(
+            Request::RefreshScan {
+                user: "carol".into(),
+                profile: "Face Profile 2".into(),
+                scans: Some(5),
+                report_enrollment: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert!(
+                msg.contains("primary profile"),
+                "secondary profile refresh must be refused before capture: {msg}"
+            ),
+            other => panic!("secondary profile refresh must be refused, got {other:?}"),
+        }
+        // RefreshScan on the full primary profile (idx 0) passes the
+        // full-profile gate and reaches the capture boundary (which fails on
+        // the test engine's nonexistent camera).
+        match dispatch(
+            Request::RefreshScan {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+                scans: Some(5),
+                report_enrollment: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => {
+                assert!(
+                    !msg.contains("already has the max"),
+                    "primary generational refresh must pass the full-profile gate: {msg}"
+                );
+                assert!(
+                    !msg.contains("primary profile"),
+                    "primary profile must be accepted for refresh: {msg}"
+                );
+                assert!(msg.contains("no camera found"), "{msg}");
+            }
+            other => panic!("expected nonexistent-camera capture error, got {other:?}"),
+        }
+        // Unauthorized peer is still turned away by pregate when wrapped in
+        // BackendProfileMutation::RefreshScan.
+        let refresh_bound = Request::RefreshScan {
+            user: "carol".into(),
+            profile: "Face Profile 1".into(),
+            scans: Some(5),
+            report_enrollment: true,
+        }
+        .bind_profile_generation([0; 16]);
+        assert!(
+            matches!(
+                pregate(&refresh_bound, &peer(NOBODY)),
+                Some(Response::Error(_))
+            ),
+            "unauthorized peer must be refused for guarded RefreshScan"
+        );
     }
 
     #[test]
@@ -33387,6 +33517,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -33486,6 +33617,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -34159,6 +34291,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -34351,6 +34484,7 @@ mod tests {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

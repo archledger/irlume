@@ -537,6 +537,7 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
         | EnrollSplitOn { .. }
         | EnrollmentSession { .. }
         | AddScan { .. }
+        | RefreshScan { .. }
         | AddCameraGroup { .. }
         | AddCameraGroupOn { .. }
         | AddSplitCameraGroupOn { .. } => (K::Enrollment, true),

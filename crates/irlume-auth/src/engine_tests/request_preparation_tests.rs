@@ -100,6 +100,7 @@ fn backend_request_preparation_round_trip_keeps_both_profiles() {
                 yaw: None,
                 rgb_brightness: None,
                 ambient_lit: None,
+                generation: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),

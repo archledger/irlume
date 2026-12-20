@@ -174,6 +174,32 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add explicit generational scan budgeting for full primary profiles via
+  `irlume enroll --improve --refresh` and
+  `irlume profiles add-scan --profile P --refresh` (`ADR-0005` amendment
+  2026-12-19). Records additive `FaceScan::generation` (omitted when `None` so
+  legacy and pre-refresh enrollments re-serialize byte for byte) and a dedicated
+  `Request::RefreshScan` / `BackendProfileMutation::RefreshScan` variant
+  (keeping `BackendProfileMutation::AddScan` strictly unchanged under
+  `deny_unknown_fields`). When a primary
+  profile reaches `MAX_SCANS_PER_PROFILE = 30` in the loaded recognizer space
+  and `--refresh` is set, capture is capped by a decaying generational budget
+  (`30 / (next_gen + 1).min(10)`, floor `1`: gen 1 -> 15, gen 2 -> 10, ...,
+  gen >= 7 -> 3), permanently preserves the first `10` baseline gen-0 scans and
+  other recognizers' scans, refuses secondary profiles before emitter
+  preflight, runs anti-mixing, cancellation, preemption, and camera-binding
+  checks before evicting oldest eligible scans, and refits per-profile IR
+  calibration while keeping `scaled_threshold` FAR bounds and `ADR-0017`
+  auth-time immutability untouched. After the first replacement, the
+  enrollment starts a `Face Scan R1`, `Face Scan R2` sequence across profiles
+  and recognizers. Display names cannot set the counter. Keep refreshed enrollments
+  read-only on older daemons: their writes discard the refresh history and
+  the last reserved scan number.
+
+- Let enrollment IR preflight yield to a waiting authentication or a client
+  disconnect between driver calls (#117). A failed check remains inconclusive
+  (#618).
+
 - Add additive optional six-bin heuristic frontal pose spread histograms
   (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark
   ratios across the frontal enrollment envelope rather than calibrated Euler

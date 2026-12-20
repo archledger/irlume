@@ -1268,6 +1268,12 @@ mod tests {
                 scans: None,
                 report_enrollment: true,
             },
+            Request::RefreshScan {
+                user: "alice".into(),
+                profile: "main".into(),
+                scans: Some(3),
+                report_enrollment: true,
+            },
             Request::EnrollmentSession {
                 user: "alice".into(),
                 profile: Some("main".into()),

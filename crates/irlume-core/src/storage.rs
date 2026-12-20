@@ -123,6 +123,12 @@ pub struct FaceScan {
     /// so legacy scans re-serialize byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient_lit: Option<bool>,
+    /// Generational refresh cohort (`None` or `Some(0)` = baseline generation 0;
+    /// `Some(g)` with `g >= 1` = explicit generational refresh round `g`,
+    /// ADR-0005 amendment 2026-12-19). Omitted when `None` so legacy and
+    /// pre-refresh scans re-serialize byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
 }
 
 /// Now as unix seconds for a scan's [`FaceScan::captured_at`]; `None` when
@@ -176,6 +182,91 @@ impl FaceProfile {
             .iter()
             .filter(|s| recognizer_space_matches(s.embed_space.as_deref(), space))
             .count()
+    }
+
+    /// Highest recorded scan generation among scans compatible with `space`
+    /// (`None` counts as generation `0`).
+    #[must_use]
+    pub fn max_generation_in(&self, space: &str) -> u32 {
+        self.scans
+            .iter()
+            .filter(|s| recognizer_space_matches(s.embed_space.as_deref(), space))
+            .map(|s| s.generation.unwrap_or(0))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Next generational refresh round for scans compatible with `space`
+    /// (`max_generation_in(space).saturating_add(1)`).
+    #[must_use]
+    pub fn next_generation_in(&self, space: &str) -> u32 {
+        self.max_generation_in(space).saturating_add(1)
+    }
+
+    /// Maximum scans replaceable in one explicit generational refresh round
+    /// `next_gen` (ADR-0005 amendment 2026-12-19): decays as
+    /// `MAX_SCANS_PER_PROFILE / (next_gen + 1).min(10)` with a floor of `1`
+    /// (gen 1 -> 15, gen 2 -> 10, gen 3 -> 7, ..., gen >= 7 -> 3).
+    #[must_use]
+    pub fn generational_refresh_budget(next_gen: u32) -> usize {
+        let divisor = usize::try_from(next_gen.saturating_add(1).min(10)).unwrap_or(10);
+        (MAX_SCANS_PER_PROFILE / divisor).max(1)
+    }
+
+    /// Indices into `self.scans` of scans compatible with `space` that are
+    /// eligible for generational eviction, ordered oldest-first by
+    /// `(generation, scan_index)`.
+    ///
+    /// Permanently preserves the first [`DEFAULT_ENROLL_SCANS`] baseline gen-0
+    /// scans in `space` and never includes scans from another recognizer space.
+    /// All `gen >= 1` scans in `space`, plus any gen-0 scans in `space` beyond
+    /// the first [`DEFAULT_ENROLL_SCANS`] baseline gen-0 scans, are eligible.
+    #[must_use]
+    pub fn evictable_indices_in(&self, space: &str) -> Vec<usize> {
+        let mut seen_gen0 = 0usize;
+        let mut eligible: Vec<(u32, usize)> = Vec::new();
+        for (idx, scan) in self.scans.iter().enumerate() {
+            if !recognizer_space_matches(scan.embed_space.as_deref(), space) {
+                continue;
+            }
+            let gen = scan.generation.unwrap_or(0);
+            if gen == 0 {
+                if seen_gen0 < DEFAULT_ENROLL_SCANS {
+                    seen_gen0 += 1;
+                    continue;
+                }
+                seen_gen0 += 1;
+            }
+            eligible.push((gen, idx));
+        }
+        eligible.sort_unstable();
+        eligible.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    /// Evict up to `count` oldest eligible scans compatible with `space`,
+    /// returning the number of scans removed. Preserves the relative order of
+    /// all remaining scans, the protected baseline floor, and all scans from
+    /// other recognizer spaces.
+    pub fn evict_oldest_in(&mut self, space: &str, count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let eligible = self.evictable_indices_in(space);
+        let remove_count = count.min(eligible.len());
+        if remove_count == 0 {
+            return 0;
+        }
+        let mut remove = vec![false; self.scans.len()];
+        for &idx in &eligible[..remove_count] {
+            remove[idx] = true;
+        }
+        let mut i = 0usize;
+        self.scans.retain(|_| {
+            let keep = !remove[i];
+            i += 1;
+            keep
+        });
+        remove_count
     }
 
     /// Compute deterministic pose and lighting bucket coverage strictly over
@@ -393,6 +484,10 @@ pub struct Enrollment {
     /// even when neither the enrollment nor its key records a uid yet.
     #[serde(skip)]
     pub loaded_for: Option<u32>,
+    /// Highest automatic scan number reserved since the first refresh.
+    /// Keep it across renames and deletions so pending confirmations cannot target new scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_number: Option<u64>,
     pub profiles: Vec<FaceProfile>,
     /// Retired eyes-open policy, retained for one release so old files load and
     /// the explicit OFF cleanup can clear it. New saves omit it.
@@ -448,6 +543,7 @@ impl Enrollment {
             user: user.into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             camera_binding: None,
@@ -630,7 +726,8 @@ impl Enrollment {
 impl FaceProfile {
     /// Default name for the next scan ("Face Scan N", first free slot).
     pub fn next_scan_name(&self) -> String {
-        for n in 1..=(MAX_SCANS_PER_PROFILE + 1) {
+        // Names span recognizers, while the scan limit applies to each recognizer.
+        for n in 1..=self.scans.len() {
             let cand = format!("Face Scan {n}");
             if !self.scans.iter().any(|s| s.name == cand) {
                 return cand;
@@ -673,12 +770,14 @@ fn migrate(old: LegacyProfile) -> Enrollment {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         })
         .collect();
     Enrollment {
         user: old.user,
         uid: None,
         loaded_for: None,
+        last_scan_number: None,
         profiles: vec![FaceProfile {
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -2476,6 +2575,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -2719,6 +2819,7 @@ mod tests {
             user: "u".into(),
             uid: None,
             loaded_for: None,
+            last_scan_number: None,
             profiles: vec![FaceProfile {
                 ir_calib: None,
                 ir_calibs: Default::default(),
@@ -2736,6 +2837,7 @@ mod tests {
                     yaw: None,
                     rgb_brightness: None,
                     ambient_lit: None,
+                    generation: None,
                 }],
             }],
             require_eyes_open: true,
@@ -5222,6 +5324,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -5239,6 +5342,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -5295,6 +5399,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         }
     }
 
@@ -5397,6 +5502,7 @@ mod tests {
                     yaw: None,
                     rgb_brightness: None,
                     ambient_lit: None,
+                    generation: None,
                 },
                 scan_with_ir(1.5, 100.0),
             ],
@@ -5860,6 +5966,7 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let mut e = Enrollment::new("u");
         e.profiles.push(FaceProfile {
@@ -5970,15 +6077,18 @@ mod tests {
             yaw: None,
             rgb_brightness: None,
             ambient_lit: None,
+            generation: None,
         };
         let raw = serde_json::to_string(&legacy).unwrap();
         assert!(!raw.contains("\"yaw\""));
         assert!(!raw.contains("\"rgb_brightness\""));
         assert!(!raw.contains("\"ambient_lit\""));
+        assert!(!raw.contains("\"generation\""));
         let decoded: FaceScan = serde_json::from_str(&raw).unwrap();
         assert_eq!(decoded.yaw, None);
         assert_eq!(decoded.rgb_brightness, None);
         assert_eq!(decoded.ambient_lit, None);
+        assert_eq!(decoded.generation, None);
         let reserialized = serde_json::to_string(&decoded).unwrap();
         assert_eq!(
             reserialized, raw,
@@ -6008,6 +6118,7 @@ mod tests {
             yaw,
             rgb_brightness,
             ambient_lit,
+            generation: None,
         };
 
         // Pure legacy profile: pitch recorded on some scans, pitch=0.0 on others,
@@ -6161,6 +6272,7 @@ mod tests {
             yaw,
             rgb_brightness: Some(120.0),
             ambient_lit: Some(false),
+            generation: None,
         };
 
         // Empty profile: both 6-bin histograms are None.
@@ -6392,5 +6504,228 @@ mod tests {
             None => std::env::remove_var("IRLUME_STATE_DIR"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn face_scan_generation_is_backward_compatible_and_omitted_when_none() {
+        let legacy_json = serde_json::json!({
+            "name": "Face Scan 1",
+            "rgb": [0.25, 0.75],
+            "ir": null,
+            "ir_space": null,
+            "embed_space": LEGACY_RECOGNIZER_SPACE,
+            "ir_depth": 1.1,
+            "ir_brightness": 80.0,
+            "pitch": 0.5
+        });
+        let decoded: FaceScan = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.generation, None);
+        let serialized = serde_json::to_string(&decoded).unwrap();
+        assert!(
+            !serialized.contains("\"generation\""),
+            "None generation must be omitted from JSON: {serialized}"
+        );
+
+        let mut refreshed = decoded.clone();
+        refreshed.generation = Some(3);
+        let refreshed_json = serde_json::to_string(&refreshed).unwrap();
+        assert!(
+            refreshed_json.contains("\"generation\":3"),
+            "{refreshed_json}"
+        );
+        let roundtrip: FaceScan = serde_json::from_str(&refreshed_json).unwrap();
+        assert_eq!(roundtrip.generation, Some(3));
+    }
+
+    #[test]
+    fn a_profile_rename_preserves_refresh_history_and_scan_numbering() {
+        let mut enrollment = sample();
+        let legacy = serialize_enrollment(&enrollment, None).unwrap();
+        assert!(!std::str::from_utf8(&legacy)
+            .unwrap()
+            .contains("last_scan_number"));
+        enrollment.last_scan_number = Some(35);
+        enrollment.profiles[0].scans[0].generation = Some(1);
+        for key in [None, Some(&[42u8; 32][..])] {
+            let bytes = serialize_enrollment(&enrollment, key).unwrap();
+            let mut edited = deserialize_enrollment(&bytes, key).unwrap();
+            edited.profiles[0].name = "Renamed".into();
+            let written = serialize_enrollment(&edited, key).unwrap();
+            let loaded = deserialize_enrollment(&written, key).unwrap();
+            assert_eq!(loaded.last_scan_number, Some(35));
+            let next = loaded.profiles[0].next_generation_in(LEGACY_RECOGNIZER_SPACE);
+            assert_eq!(FaceProfile::generational_refresh_budget(next), 10);
+        }
+    }
+
+    #[test]
+    fn generational_refresh_budget_decays_and_clamps_without_overflow() {
+        assert_eq!(FaceProfile::generational_refresh_budget(1), 15);
+        assert_eq!(FaceProfile::generational_refresh_budget(2), 10);
+        assert_eq!(FaceProfile::generational_refresh_budget(3), 7);
+        assert_eq!(FaceProfile::generational_refresh_budget(4), 6);
+        assert_eq!(FaceProfile::generational_refresh_budget(5), 5);
+        assert_eq!(FaceProfile::generational_refresh_budget(6), 4);
+        assert_eq!(FaceProfile::generational_refresh_budget(7), 3);
+        assert_eq!(FaceProfile::generational_refresh_budget(8), 3);
+        assert_eq!(FaceProfile::generational_refresh_budget(9), 3);
+        assert_eq!(FaceProfile::generational_refresh_budget(100), 3);
+        assert_eq!(FaceProfile::generational_refresh_budget(u32::MAX), 3);
+    }
+
+    #[test]
+    fn refresh_reuses_free_scan_names_across_two_full_recognizers() {
+        let mut profile = FaceProfile {
+            name: "Primary".into(),
+            scans: (1..=60)
+                .map(|i| {
+                    let space = if i <= 30 { "embed:a" } else { "embed:b" };
+                    scan(&format!("Face Scan {i}"), 1.0, Some(space))
+                })
+                .collect(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        assert_eq!(profile.evict_oldest_in("embed:b", 5), 5);
+        for i in 41..=45 {
+            let name = profile.next_scan_name();
+            assert_eq!(name, format!("Face Scan {i}"));
+            profile.scans.push(scan(&name, 1.0, Some("embed:b")));
+        }
+    }
+
+    #[test]
+    fn generational_eviction_protects_baseline_floor_orders_oldest_first_and_isolates_spaces() {
+        let space_a = "embed:space-a";
+        let space_b = "embed:space-b";
+        let mk = |name: &str, space: &str, generation: Option<u32>| FaceScan {
+            name: name.into(),
+            rgb: vec![1.0],
+            ir: None,
+            ir_space: None,
+            embed_space: Some(space.into()),
+            ir_center_edge_ratio: 0.0,
+            ir_brightness: 0.0,
+            pitch: 0.0,
+            captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
+            generation,
+        };
+
+        // 1. Legacy full profile (30 gen-0 scans in space_a) + 2 scans in space_b:
+        //    first 10 gen-0 scans in space_a stay protected, later 20 are eligible,
+        //    space_b scans are untouched.
+        let mut legacy = FaceProfile {
+            name: "Primary".into(),
+            scans: Vec::new(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        legacy.scans.push(mk("b0", space_b, None));
+        for i in 0..MAX_SCANS_PER_PROFILE {
+            legacy.scans.push(mk(&format!("a{i}"), space_a, None));
+        }
+        legacy.scans.push(mk("b1", space_b, Some(5)));
+
+        assert_eq!(legacy.max_generation_in(space_a), 0);
+        assert_eq!(legacy.next_generation_in(space_a), 1);
+        assert_eq!(legacy.max_generation_in(space_b), 5);
+        assert_eq!(legacy.next_generation_in(space_b), 6);
+
+        let evictable = legacy.evictable_indices_in(space_a);
+        assert_eq!(
+            evictable.len(),
+            MAX_SCANS_PER_PROFILE - DEFAULT_ENROLL_SCANS
+        );
+        // Index 0 is b0, indices 1..=10 are protected a0..a9, indices 11..=30 are a10..a29.
+        assert_eq!(evictable, (11..=30).collect::<Vec<_>>());
+
+        // Evicting 5 removes a10..a14 while keeping b0, a0..a9, a15..a29, and b1 in order.
+        assert_eq!(legacy.evict_oldest_in(space_a, 5), 5);
+        assert_eq!(legacy.scans_in(space_a), 25);
+        assert_eq!(legacy.scans_in(space_b), 2);
+        let remaining_names: Vec<&str> = legacy.scans.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(remaining_names[0], "b0");
+        assert_eq!(remaining_names[1], "a0");
+        assert_eq!(remaining_names[10], "a9");
+        assert_eq!(remaining_names[11], "a15");
+        assert_eq!(*remaining_names.last().unwrap(), "b1");
+
+        // 2. Profile with 10 baseline gen-0 scans + mixed gen-2, gen-1, gen-3 scans:
+        //    all 20 gen >= 1 scans are eligible, ordered oldest generation then index,
+        //    and baseline gen-0 scans are never evicted.
+        let mut mixed = FaceProfile {
+            name: "Primary".into(),
+            scans: Vec::new(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        for i in 0..DEFAULT_ENROLL_SCANS {
+            mixed.scans.push(mk(&format!("base{i}"), space_a, None));
+        }
+        // Interleave generations out of order to verify generation-first ordering.
+        for i in 0..8 {
+            mixed.scans.push(mk(&format!("g2_{i}"), space_a, Some(2)));
+        }
+        for i in 0..7 {
+            mixed.scans.push(mk(&format!("g1_{i}"), space_a, Some(1)));
+        }
+        for i in 0..5 {
+            mixed.scans.push(mk(&format!("g3_{i}"), space_a, Some(3)));
+        }
+        assert_eq!(mixed.max_generation_in(space_a), 3);
+        assert_eq!(mixed.next_generation_in(space_a), 4);
+        let order: Vec<&str> = mixed
+            .evictable_indices_in(space_a)
+            .into_iter()
+            .map(|i| mixed.scans[i].name.as_str())
+            .collect();
+        assert_eq!(order.len(), 20);
+        assert_eq!(
+            &order[0..7],
+            &["g1_0", "g1_1", "g1_2", "g1_3", "g1_4", "g1_5", "g1_6"]
+        );
+        assert_eq!(
+            &order[7..15],
+            &["g2_0", "g2_1", "g2_2", "g2_3", "g2_4", "g2_5", "g2_6", "g2_7"]
+        );
+        assert_eq!(&order[15..20], &["g3_0", "g3_1", "g3_2", "g3_3", "g3_4"]);
+
+        // Requesting eviction of more than evictable never touches the 10 baseline scans.
+        assert_eq!(mixed.evict_oldest_in(space_a, 100), 20);
+        assert_eq!(mixed.scans.len(), DEFAULT_ENROLL_SCANS);
+        assert!(mixed.evictable_indices_in(space_a).is_empty());
+
+        // 3. Explicit Some(0) and None are treated identically as baseline gen 0.
+        let mut explicit_zero = FaceProfile {
+            name: "ZeroEquiv".into(),
+            scans: Vec::new(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        for i in 0..DEFAULT_ENROLL_SCANS {
+            let gen = if i % 2 == 0 { None } else { Some(0) };
+            explicit_zero
+                .scans
+                .push(mk(&format!("zbase{i}"), space_a, gen));
+        }
+        explicit_zero.scans.push(mk("zextra_none", space_a, None));
+        explicit_zero
+            .scans
+            .push(mk("zextra_zero", space_a, Some(0)));
+        assert_eq!(explicit_zero.max_generation_in(space_a), 0);
+        assert_eq!(explicit_zero.evictable_indices_in(space_a), vec![10, 11]);
+
+        // 4. Saturating u32::MAX generation never overflows next_generation_in.
+        let saturated = FaceProfile {
+            name: "MaxGen".into(),
+            scans: vec![mk("sat", space_a, Some(u32::MAX))],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        assert_eq!(saturated.max_generation_in(space_a), u32::MAX);
+        assert_eq!(saturated.next_generation_in(space_a), u32::MAX);
     }
 }

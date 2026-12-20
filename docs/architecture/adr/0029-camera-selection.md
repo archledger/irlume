@@ -367,6 +367,11 @@ requirement to updates that both authorize and select a split pair.
     degradation, keeps `held_pair_failed == false` (no spurious sequential
     fallback), drops RGB and IR sessions cleanly, joins the loader, and
     returns the loader's real refusal or error.
+  - When the post-establish startup wait reaches its drain bound while the
+    loader is still pending, attempt 1 ends with a setup-unavailable
+    enrollment error, with no degradation, no sequential fallback and no join
+    while the cameras are held. A stream, privacy or lease fault from either
+    queue, cancellation, expiry and a failed loader keep their own results.
   - Grace-window retries (`attempt >= 2`) and sequential fallbacks reuse the
     single unsealed enrollment from attempt 1 with zero second TPM unseal
     (ADR-0025), and cancellation or expiry during overlapped stream startup
@@ -573,6 +578,15 @@ If the loader is still running after rate establishment, discard frames from
 both queues until it finishes. Clear retained startup frames before draining.
 The existing drain bound, cancellation, privacy and lease checks apply.
 Only the subsequent join and authorization can allow collection.
+
+If a queue reaches that bound while the loader is still running and neither
+stream has failed, the wait returns a typed exhaustion result. Attempt 1 then
+ends with a setup-unavailable enrollment error, and the user enters their
+password. The attempt records no degradation, does not fall back to sequential
+capture and does not join the pending loader while the cameras are held. The
+streams, handles and lease are released first, and the reply still waits for
+the loader to finish. A stream, privacy or lease failure from either queue,
+cancellation, expiry and a failed loader keep their own results.
 
 Early cancellation and degradation isolation: the loader worker publishes a
 shared `loader_failed` flag (`Ordering::Release`, including on `Ok(None)`,

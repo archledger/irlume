@@ -239,16 +239,23 @@ pub(super) struct OverlappedStreamJoin<'a> {
 }
 
 /// Internal managed-pair error separating real camera/capture faults from
-/// overlapped enrollment-loader aborts and post-establish authorization stops.
-/// Keeping these variants distinct guarantees a loader failure or post-join
-/// refusal never enters `concurrent_setup_error` or `finish_pair_authentication`,
-/// never emits `PairArmFailure`/`PairRateEstablishmentFailure` degradation, and
-/// never trips `held_pair_failed`.
+/// overlapped enrollment-loader aborts, an exhausted startup wait and
+/// post-establish authorization stops. Keeping these variants distinct
+/// guarantees that none of the latter enters `concurrent_setup_error` or
+/// `finish_pair_authentication`, emits `PairArmFailure` or
+/// `PairRateEstablishmentFailure` degradation, or trips `held_pair_failed`.
 pub(super) enum ManagedPairError {
     Capture(CapturePathError),
     LoaderAborted,
+    /// The startup wait reached the shared drain bound while the loader was
+    /// still pending; neither stream reported a fault.
+    StartupWaitExhausted,
     PostJoinStop(irlume_common::Result<Outcome>),
 }
+
+/// Attempt-1 reply when the startup wait outlasts its drain bound.
+const STARTUP_WAIT_EXHAUSTED: &str =
+    "enrollment did not finish loading during camera startup; use your password";
 
 pub(super) fn map_managed_setup_error(
     mode: &CaptureModeSelection,
@@ -275,6 +282,22 @@ pub(super) fn map_managed_setup_error(
         error,
         auth_first_frame_timeout().is_some(),
     ))
+}
+
+/// Classify a startup wait that ended without a stream fault (ADR-0029
+/// amendment 2026-12-19).
+pub(super) fn startup_wait_result(
+    wait: irlume_camera::StartupWait,
+    loader_failed: bool,
+) -> Result<(), ManagedPairError> {
+    match wait {
+        irlume_camera::StartupWait::Ready => Ok(()),
+        // A loader that has failed meanwhile keeps its own abort and reply.
+        irlume_camera::StartupWait::Exhausted if loader_failed => {
+            Err(ManagedPairError::LoaderAborted)
+        }
+        irlume_camera::StartupWait::Exhausted => Err(ManagedPairError::StartupWaitExhausted),
+    }
 }
 
 /// One startup/rate boundary and one owned streaming scope per collection.
@@ -1091,6 +1114,23 @@ impl Engine {
                 }
                 return (stop, None, false);
             }
+            Err(ManagedPairError::StartupWaitExhausted) => {
+                // Cancellation and expiry keep precedence. Sessions already
+                // dropped inside `with_managed_pair`, no degradation was
+                // recorded and `*held_pair_failed` stays false. The loader is
+                // still pending, so it is not joined while the caller holds
+                // the cameras; the caller releases them before it drains.
+                if let Err(error) = self.check_request_active() {
+                    return (Err(error), None, false);
+                }
+                return (
+                    Err(irlume_common::Error::Enrollment(
+                        STARTUP_WAIT_EXHAUSTED.into(),
+                    )),
+                    None,
+                    false,
+                );
+            }
             Err(ManagedPairError::PostJoinStop(stop)) => {
                 // Sessions already dropped inside `with_managed_pair`,
                 // zero degradation telemetry emitted, `*held_pair_failed`
@@ -1266,12 +1306,14 @@ impl Engine {
                 // enrollment loader failed, suppress partial rate evidence.
                 let established = irlume_camera::establish_pair_rate(rgb, ir);
                 let established = established.and_then(|()| {
-                    if let Some(stop) = stop_draining.as_deref() {
-                        irlume_camera::discard_pair_until_ready(rgb, ir, stop)?;
-                    }
-                    Ok(())
+                    stop_draining
+                        .as_deref()
+                        .map_or(Ok(irlume_camera::StartupWait::Ready), |stop| {
+                            irlume_camera::discard_pair_until_ready(rgb, ir, stop)
+                        })
                 });
-                let aborted = established.is_err() && loader_aborted();
+                let loader_failed = loader_aborted();
+                let aborted = established.is_err() && loader_failed;
                 if !aborted {
                     emit_rate_evidence(
                         diagnostics,
@@ -1281,7 +1323,7 @@ impl Engine {
                         ],
                     );
                 }
-                established.map_err(|error| {
+                let wait = established.map_err(|error| {
                     map_managed_setup_error(
                         mode,
                         diagnostics,
@@ -1289,7 +1331,8 @@ impl Engine {
                         error,
                         aborted,
                     )
-                })
+                })?;
+                startup_wait_result(wait, loader_failed)
             },
             |engine, rgb, ir, enrollment, windows| {
                 let registration = crate::calibrated_registration_for_live_pair(

@@ -211,7 +211,7 @@ mod mmap_capture;
 pub mod node_access;
 mod paired_processing;
 pub mod profiles;
-pub use paired_processing::{discard_pair_until_ready, process_pair_while_draining};
+pub use paired_processing::{discard_pair_until_ready, process_pair_while_draining, StartupWait};
 mod rate_amortization;
 pub use rate_amortization::IrRateRenewal;
 mod rate_gate;

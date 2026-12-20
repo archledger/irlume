@@ -101,7 +101,9 @@ All notable changes to irlume are documented here. This project adheres to
   guard before `admission`, wiring a `loader_failed` abort `CaptureControl`
   that cancels startup early without emitting `PairArmFailure` or
   `PairRateEstablishmentFailure` degradation or triggering spurious sequential
-  fallback, and joining strictly before `calibrated_registration_for_live_pair`,
+  fallback, ending the attempt with a setup-unavailable error instead of a
+  degradation when a still-pending load outlasts the bounded startup frame
+  discard, and joining strictly before `calibrated_registration_for_live_pair`,
   frame admission, detection, PAD, or matching (`IRLUME_OVERLAP_TPM_UNSEAL=0`
   rollback; ADR-0025, ADR-0029 amendment 2026-12-19).
 

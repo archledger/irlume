@@ -2851,6 +2851,259 @@ fn stream_startup_loader_failure_aborts_early_without_degradation_or_sequential_
     }
 }
 
+/// A startup wait that outlasts the shared drain bound while the loader is
+/// still pending ends attempt 1 without a degradation record, sequential
+/// fallback or join; a genuine camera fault, cancellation, expiry and a
+/// failed loader keep their own results (ADR-0029 amendment 2026-12-19).
+#[test]
+fn stream_startup_wait_exhaustion_ends_attempt_without_join_degradation_or_fallback() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let rig = OverlapRig::new("startup-wait-exhausted");
+    let _account = irlume_core::account::remember(OVERLAP_USER, OVERLAP_UID);
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        Some(ordinary_overlap_binding()),
+        &embed_space,
+        &ir_space,
+    );
+    rig.write_encrypted_primary(&enr, &[0xE9u8; 32], Some(OVERLAP_UID));
+    let restore = EngineRestore::new(&mut shared.engine);
+    let _ = clear_runtime_capture_health();
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Exhausted,
+        CameraFault,
+        LoaderFailed,
+        Cancelled,
+        Expired,
+    }
+
+    for (idx, case) in [
+        Case::Exhausted,
+        Case::CameraFault,
+        Case::LoaderFailed,
+        Case::Cancelled,
+        Case::Expired,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let runtime_key = format!("startup-wait-key-{idx}");
+        let mode = qualified_concurrent_test_mode(&runtime_key);
+        // The loader stays pending until released; bounded so a failure
+        // never hangs the test.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let fails_now = matches!(case, Case::LoaderFailed);
+        restore.engine.test_enrollment_loader = Some(Arc::new(move |_, _, _| {
+            if !fails_now {
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            Ok(None)
+        }));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        restore.engine.request_cancelled = Some(Arc::new({
+            let cancelled = Arc::clone(&cancelled);
+            move || cancelled.load(Ordering::Acquire)
+        }));
+
+        let sink = TraceRecorder::new();
+        let dropped = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let collect_ran = AtomicBool::new(false);
+        let joined = AtomicBool::new(false);
+        let window = AuthenticationWindow::new(5000);
+        let expiry = Instant::now() + Duration::from_millis(200);
+        let mut req = restore
+            .engine
+            .prepare_authentication_camera_request()
+            .expect("prepare auth scope");
+        req.authentication_deadline = if matches!(case, Case::Expired) {
+            Some(expiry)
+        } else {
+            window.capture_deadline()
+        };
+        let mut pending_loader = req
+            .spawn_request_enrollment_load(OVERLAP_USER, window, false, Some(&sink))
+            .expect("spawn loader");
+        // Declared after the loader so a failed assertion releases the
+        // worker before the loader's drop drains it.
+        let release_loader = release_tx;
+        if fails_now {
+            let started = Instant::now();
+            while !pending_loader.has_failed() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "loader never failed"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let loader_failed = pending_loader.failed_flag();
+        let mut resolved_enr: Option<Enrollment> = None;
+        let mut held_pair_failed = false;
+        let mut join_fn = |engine: &mut Engine| {
+            joined.store(true, Ordering::Release);
+            engine.finish_overlapped_enrollment_load(
+                OVERLAP_USER,
+                &mut pending_loader,
+                window,
+                None,
+            )
+        };
+        let overlap_join = managed_pad::OverlappedStreamJoin {
+            loader_failed,
+            stop_draining: Arc::default(),
+            finish: &mut join_fn,
+        };
+        let (result, release) = req.authenticate_managed_concurrent_with(
+            &mut resolved_enr,
+            Some(overlap_join),
+            AuthenticationPurpose::Verify,
+            Some("login"),
+            &mode,
+            &mut held_pair_failed,
+            &sink,
+            |control| {
+                Ok((
+                    TrackedFakeSession {
+                        label: "rgb",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                    TrackedFakeSession {
+                        label: "ir",
+                        dropped: Arc::clone(&dropped),
+                        control: control.clone(),
+                    },
+                ))
+            },
+            |_, _, loader_aborted| match case {
+                Case::CameraFault => Err(managed_pad::map_managed_setup_error(
+                    &mode,
+                    &sink,
+                    RuntimeDegradation::PairRateEstablishmentFailure,
+                    irlume_common::Error::Hardware("real v4l2 EIO".into()),
+                    loader_aborted(),
+                )),
+                Case::Cancelled => {
+                    cancelled.store(true, Ordering::Release);
+                    managed_pad::startup_wait_result(
+                        irlume_camera::StartupWait::Exhausted,
+                        loader_aborted(),
+                    )
+                }
+                Case::Expired => {
+                    while Instant::now() < expiry {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    managed_pad::startup_wait_result(
+                        irlume_camera::StartupWait::Exhausted,
+                        loader_aborted(),
+                    )
+                }
+                Case::Exhausted | Case::LoaderFailed => managed_pad::startup_wait_result(
+                    irlume_camera::StartupWait::Exhausted,
+                    loader_aborted(),
+                ),
+            },
+            |_, _, _, _, _| {
+                collect_ran.store(true, Ordering::Release);
+                panic!("collect must not run without a ready loader");
+            },
+        );
+
+        assert!(release.is_none(), "{case:?}: no deferred release");
+        assert!(
+            !collect_ran.load(Ordering::Acquire),
+            "{case:?}: no collection"
+        );
+        assert_eq!(
+            *dropped.lock().unwrap(),
+            vec!["rgb", "ir"],
+            "{case:?}: sessions drop inside with_managed_pair"
+        );
+        let degradation = with_runtime_capture_health(|health| health.degradation(&runtime_key));
+        let fallback_emitted = sink
+            .share_safe
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, ShareSafeEventKind::CaptureFallback { .. }));
+        assert_eq!(
+            sink.capture_schedule_count() + sink.support_context_count(),
+            0,
+            "{case:?}: no capture schedule or support context before authorization"
+        );
+        if let Case::CameraFault = case {
+            assert!(
+                matches!(result, Err(irlume_common::Error::Hardware(_))),
+                "{result:?}"
+            );
+            assert!(held_pair_failed, "a genuine fault keeps the fallback");
+            assert_eq!(
+                degradation,
+                Some(RuntimeDegradation::PairRateEstablishmentFailure)
+            );
+            assert!(fallback_emitted);
+            assert!(
+                !joined.load(Ordering::Acquire),
+                "the caller joins after release"
+            );
+        } else {
+            assert!(!held_pair_failed, "{case:?}: no sequential fallback");
+            assert_eq!(degradation, None, "{case:?}: capture health unchanged");
+            assert!(!fallback_emitted, "{case:?}: no fallback event");
+        }
+        match case {
+            Case::Exhausted => {
+                let error = result.expect_err("exhaustion ends the attempt");
+                assert!(
+                    matches!(error, irlume_common::Error::Enrollment(_)),
+                    "{error:?}"
+                );
+                assert_eq!(error.cause(), OutcomeCause::SetupUnavailable);
+                assert!(
+                    !joined.load(Ordering::Acquire),
+                    "a pending loader is not joined while the cameras are held"
+                );
+                assert!(pending_loader.is_pending() && !pending_loader.has_failed());
+            }
+            Case::LoaderFailed => {
+                let outcome = result.expect("the loader's own refusal");
+                assert_eq!(outcome.kind, OutcomeKind::SetupUnavailable);
+                assert_eq!(outcome.reason, format!("'{OVERLAP_USER}' is not enrolled"));
+                assert!(joined.load(Ordering::Acquire));
+            }
+            Case::Cancelled => {
+                assert!(
+                    matches!(result, Err(irlume_common::Error::Preempted(_))),
+                    "{result:?}"
+                );
+                assert!(!joined.load(Ordering::Acquire));
+            }
+            Case::Expired => {
+                assert!(
+                    matches!(result, Err(irlume_common::Error::DeadlineExpired)),
+                    "{result:?}"
+                );
+                assert_eq!(req.last_attempt_situation, Some(AttemptSituation::TimedOut));
+                assert!(!joined.load(Ordering::Acquire));
+            }
+            Case::CameraFault => {}
+        }
+        drop(release_loader);
+        drop(pending_loader);
+        let _ = clear_runtime_capture_health();
+    }
+}
+
 struct ResumeBackoffTestReset;
 
 impl Drop for ResumeBackoffTestReset {

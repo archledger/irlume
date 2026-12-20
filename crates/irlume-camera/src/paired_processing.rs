@@ -246,9 +246,11 @@ fn wait_until_ready(
 /// Keep both queues of a held pair serviced while `authorize` runs on the
 /// calling thread, after the enrollment load has finished.
 ///
-/// Each queue polls briefly for a readable frame, enforcing control, lease and
-/// IR privacy, and discards only a frame that is already readable, so a
-/// finished authorization never waits for the camera. Discards are validated
+/// Each queue polls for a readable frame with a short readiness timeout,
+/// enforcing control, lease and IR privacy, and discards only a frame that is
+/// already readable, so a finished authorization does not wait for a new
+/// frame. A discard already in progress, a blocking driver call or scheduling
+/// delay can still hold the join for longer. Discards are validated
 /// and retained nowhere: a discard invalidates any retained startup frames,
 /// and when nothing was discarded they stay eligible for the first burst. The
 /// service spends what `budget` has left after the startup wait.
@@ -282,10 +284,11 @@ pub fn serve_pair_while_authorizing<T>(
     (authorized, served)
 }
 
-// The post-load service's longest readiness poll. It bounds how long a
-// finished authorization waits for the workers. Each IR poll also reads the
-// privacy control, which uvcvideo fetches from the device on every read, so
-// the poll is not shorter.
+// The post-load service's readiness timeout, not a bound on the join: a
+// discard already in progress (whose dequeue polls again), a blocking driver
+// call or scheduling delay can extend it. When the IR stream must keep its
+// privacy shutter released, each readiness check reads the privacy control,
+// which can cost a device call, so the poll is not shorter.
 const SERVICE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// One held queue as the post-load service sees it.

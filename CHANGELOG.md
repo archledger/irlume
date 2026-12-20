@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- During concurrent capture, allow one auto-exposure retry per request
+  within the existing retry limit (ADR-0020). After three valid readings,
+  Irlume checks the last ten face brightness measurements per stream
+  (RGB and raw IR) for a standard deviation above 12 luma units. A retry
+  clears partial votes and retained frames, and cannot renew the IR rate
+  (ADR-0021). Applying a washout ROI clears earlier readings (ADR-0048).
+  Set `IRLUME_AE_OSCILLATION_RETRY=0` to disable this behavior.
+
 - Add rail-independent, eye-masked 5-pixel radius-2 flat-cross IR saturation
   shadow telemetry (`irlume_camera::flat_cross`) operating on the raw
   pre-decode unsubtracted `best_i` IR gate frame (`RawIrFrameSnapshot` across

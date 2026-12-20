@@ -122,6 +122,7 @@ impl<'a> CollectionState<'a> {
     fn new(engine: &'a mut Engine) -> Self {
         engine.vit_scores.clear();
         engine.last_attempt_facts = AttemptFacts::default();
+        engine.last_sample_brightness = None;
         Self {
             engine,
             retain_facts: false,
@@ -132,6 +133,7 @@ impl<'a> CollectionState<'a> {
 impl Drop for CollectionState<'_> {
     fn drop(&mut self) {
         self.engine.vit_scores.clear();
+        self.engine.last_sample_brightness = None;
         if !self.retain_facts {
             self.engine.last_attempt_facts = AttemptFacts::default();
         }
@@ -168,7 +170,8 @@ impl PairWindows {
         &self,
         prepared: &Result<PreparedPairAuthentication, CapturePathError>,
     ) -> bool {
-        // A presence retry clears the vote but not the number of pairs.
+        // Any retry (presence or AE-oscillation) clears the vote but not the
+        // number of pairs, preserving ADR-0021's exact-5-pair IR renewal gate.
         // A dark grant can arrive on pair five without ever completing it.
         self.samples == VIT_PAD_VOTE_N
             && matches!(prepared, Ok(PreparedPairAuthentication::Ready(a))
@@ -585,7 +588,44 @@ impl Engine {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn collect_concurrent_with_pair_and_roi<P>(
+        &mut self,
+        pair: &mut P,
+        deadline: Instant,
+        next: impl FnMut(
+            &mut Self,
+            &mut P,
+            &mut Option<guidance::RetryHint>,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+        on_washout_roi: impl FnMut(
+            &mut Self,
+            &mut P,
+            ir_washout_roi::IrWashoutCandidate,
+            std::time::Duration,
+            &mut dyn FnMut(),
+        )
+            -> Result<irlume_camera::ir_roi::RoiApplyOutcome, CapturePathError>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        now: impl FnMut() -> Instant,
+    ) -> Result<PreparedPairAuthentication, CapturePathError> {
+        self.collect_concurrent_with_pair_roi_and_ae(
+            pair,
+            deadline,
+            next,
+            on_washout_roi,
+            |_, _| {},
+            diagnostics,
+            now,
+            &mut 0,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "managed collector threads injectable pair owner, deadline, capture callback, ADR-0048 ROI hook, AE-oscillation reset hook, diagnostics, clock, and request-scoped AE retry counter"
+    )]
+    pub(super) fn collect_concurrent_with_pair_roi_and_ae<P>(
         &mut self,
         pair: &mut P,
         deadline: Instant,
@@ -604,8 +644,10 @@ impl Engine {
             irlume_camera::ir_roi::RoiApplyOutcome,
             CapturePathError,
         >,
+        mut on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P),
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
+        exposure_retries_used: &mut usize,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let mut hints = diagnostics.wants_verification_guidance().then(|| {
             guidance::ActiveGuidance::new(
@@ -617,6 +659,7 @@ impl Engine {
         });
         let mut state = CollectionState::new(self);
         let mut roi_session = ir_washout_roi::IrWashoutRoiSession::default();
+        let mut brightness_tracker = ae_convergence::DualStreamBrightnessTracker::default();
         let mut pending_samples = 0usize;
         let mut presence_retries = 0usize;
         let mut costliest_sample = std::time::Duration::ZERO;
@@ -631,6 +674,19 @@ impl Engine {
             let prepared = next(state.engine, pair, &mut candidate)?;
             let sample_cost = now().saturating_duration_since(sample_started);
             costliest_sample = costliest_sample.max(sample_cost);
+            let sample_brightness = match &prepared {
+                PreparedPairAuthentication::Ready(assessment)
+                | PreparedPairAuthentication::PresenceRefused { assessment, .. } => {
+                    let _ = state.engine.last_sample_brightness.take();
+                    ae_convergence::SampleFaceBrightness::from_assessment(assessment)
+                }
+                PreparedPairAuthentication::Refused(_) => state
+                    .engine
+                    .last_sample_brightness
+                    .take()
+                    .unwrap_or_default(),
+            };
+            brightness_tracker.observe(sample_brightness);
             state.engine.check_request_cancelled()?;
             let expired = now() >= deadline
                 || state
@@ -657,6 +713,38 @@ impl Engine {
             ) {
                 pending_samples += 1;
                 if pending_samples == VIT_PAD_VOTE_N {
+                    // Defensive guard: in production, Vote 5 resolves to Ready
+                    // rather than RgbPadPending, so AE retries normally trigger
+                    // on pre-grant NoFace/Uncertain PresenceRefused below; this
+                    // preserves identical protection if a collector holds
+                    // pending votes through the full window.
+                    let remaining = deadline.saturating_duration_since(now());
+                    let min_budget = costliest_sample
+                        .saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD);
+                    if presence_retries < MAX_HELD_PRESENCE_RETRIES
+                        && ae_convergence::ae_oscillation_retry_enabled()
+                        && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
+                        && brightness_tracker.is_oscillating()
+                        && remaining >= min_budget
+                    {
+                        presence_retries += 1;
+                        *exposure_retries_used += 1;
+                        pending_samples = 0;
+                        state.engine.vit_scores.clear();
+                        on_ae_oscillation_reset(state.engine, pair);
+                        let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
+                        brightness_tracker.clear();
+                        irlume_common::dlog!(
+                            "managed-pad: ae_oscillation_retry (sigma={sigma:.1}, pending_samples={VIT_PAD_VOTE_N}, {}ms left)",
+                            remaining.as_millis()
+                        );
+                        if let Some(hints) = &mut hints {
+                            hints.retry(None, now());
+                        }
+                        emit_authentication_refusal_kind(diagnostics, OutcomeKind::RgbPadPending);
+                        state.engine.note_capture_boundary();
+                        continue;
+                    }
                     state.retain_facts = true;
                     return Ok(prepared);
                 }
@@ -671,7 +759,7 @@ impl Engine {
                 // ADR-0013: retire partial votes before another presentation.
                 state.engine.vit_scores.clear();
                 pending_samples = 0;
-                let remaining = deadline.saturating_duration_since(now());
+                let mut remaining = deadline.saturating_duration_since(now());
                 if presence_retries >= MAX_HELD_PRESENCE_RETRIES
                     || remaining.is_zero()
                     || remaining < costliest_sample
@@ -679,12 +767,6 @@ impl Engine {
                     state.retain_facts = true;
                     return Ok(prepared);
                 }
-                presence_retries += 1;
-                irlume_common::dlog!(
-                    "managed-pad: held-pair presence retry {presence_retries} after {retry_kind:?} ({}ms left, costliest sample {}ms)",
-                    remaining.as_millis(),
-                    costliest_sample.as_millis()
-                );
                 let mut roi_applied = false;
                 if let PreparedPairAuthentication::PresenceRefused {
                     ir_washout_roi: Some(washout),
@@ -704,24 +786,55 @@ impl Engine {
                                 }
                             })?;
                         let post_settle_now = now();
-                        let applied =
+                        roi_applied =
                             roi_session.record_outcome(*washout, outcome, post_settle_now);
-                        if applied {
-                            roi_applied = true;
+                        if roi_applied {
+                            // Pre-ROI samples describe the old exposure.
+                            brightness_tracker.clear();
                             if !guidance_cleared {
                                 if let Some(hints) = &mut hints {
                                     hints.retry(None, post_settle_now);
                                 }
                             }
                             state.engine.vit_scores.clear();
-                            state.engine.check_request_active()?;
-                            if post_settle_now >= deadline {
-                                state.engine.last_attempt_situation =
-                                    Some(AttemptSituation::TimedOut);
-                                return Err(irlume_common::Error::DeadlineExpired.into());
-                            }
+                        }
+                        state.engine.check_request_active()?;
+                        remaining = deadline.saturating_duration_since(post_settle_now);
+                        if remaining.is_zero() {
+                            state.engine.last_attempt_situation = Some(AttemptSituation::TimedOut);
+                            return Err(irlume_common::Error::DeadlineExpired.into());
+                        }
+                        if !roi_applied && remaining < costliest_sample {
+                            state.retain_facts = true;
+                            return Ok(prepared);
                         }
                     }
+                }
+                presence_retries += 1;
+                if !roi_applied
+                    && matches!(retry_kind, OutcomeKind::NoFace | OutcomeKind::Uncertain)
+                    && ae_convergence::ae_oscillation_retry_enabled()
+                    && *exposure_retries_used < ae_convergence::MAX_AE_OSCILLATION_RETRIES
+                    && brightness_tracker.is_oscillating()
+                    && remaining
+                        >= costliest_sample
+                            .saturating_add(ae_convergence::AE_OSCILLATION_SETTLE_OVERHEAD)
+                {
+                    *exposure_retries_used += 1;
+                    on_ae_oscillation_reset(state.engine, pair);
+                    let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
+                    brightness_tracker.clear();
+                    irlume_common::dlog!(
+                        "managed-pad: ae_oscillation_retry after {retry_kind:?} (sigma={sigma:.1}, {}ms left, costliest sample {}ms)",
+                        remaining.as_millis(),
+                        costliest_sample.as_millis()
+                    );
+                } else {
+                    irlume_common::dlog!(
+                        "managed-pad: held-pair presence retry {presence_retries} after {retry_kind:?} ({}ms left, costliest sample {}ms)",
+                        remaining.as_millis(),
+                        costliest_sample.as_millis()
+                    );
                 }
                 if !roi_applied {
                     if let Some(hints) = &mut hints {
@@ -754,6 +867,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         deadline: Instant,
         held_pair_failed: &mut bool,
+        exposure_retries_used: &mut usize,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -770,6 +884,7 @@ impl Engine {
             operation,
             deadline,
             held_pair_failed,
+            exposure_retries_used,
             diagnostics,
         );
         state.retain_facts = result.is_ok();
@@ -787,6 +902,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         deadline: Instant,
         held_pair_failed: &mut bool,
+        exposure_retries_used: &mut usize,
         diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> (
         irlume_common::Result<Outcome>,
@@ -847,17 +963,17 @@ impl Engine {
                     let ir_cer_floor = enrollment
                         .ir_center_edge_ratio_floor()
                         .filter(|_| self.ir_available);
-                    let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>);
-                    self.collect_concurrent_with_pair_and_roi(
+                    let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>, &mut windows);
+                    self.collect_concurrent_with_pair_roi_and_ae(
                         &mut pair,
                         deadline,
-                        |engine, (rgb, ir, speculative_candidate), hint| {
+                        |engine, (rgb, ir, speculative_candidate, windows), hint| {
                             engine.prepare_managed_concurrent_sample(
                                 rgb,
                                 ir,
                                 mode,
                                 operation,
-                                &mut windows,
+                                windows,
                                 registration.clone(),
                                 ir_cer_floor,
                                 speculative_candidate,
@@ -871,7 +987,7 @@ impl Engine {
                             )
                         },
                         |engine,
-                         (rgb, ir, speculative_candidate),
+                         (rgb, ir, speculative_candidate, _windows),
                          washout,
                          settle_cap,
                          clear_guidance| {
@@ -898,8 +1014,15 @@ impl Engine {
                             }
                             Ok(outcome)
                         },
+                        |engine, (rgb, ir, speculative_candidate, _windows)| {
+                            rgb.clear_retained_probe_frames();
+                            ir.clear_retained_probe_frames();
+                            engine.vit_scores.clear();
+                            *speculative_candidate = None;
+                        },
                         diagnostics,
                         Instant::now,
+                        exposure_retries_used,
                     )
                 },
                 diagnostics,

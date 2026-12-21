@@ -742,6 +742,11 @@ impl App {
             self.unbound_health_fault = false;
         }
         if snapshot.stage == irlume_common::live::LiveStage::CaptureBlocked {
+            if !self.capture_blocked || self.unbound_health_fault {
+                // Health sent before this instance's fault was seen must not
+                // later read as a replacement.
+                self.freshness.cycle_mut(Worker::Light).invalidate();
+            }
             self.capture_blocked = true;
             self.unbound_health_fault = false;
         }
@@ -1129,6 +1134,7 @@ impl App {
 
     pub(super) fn cameras_refresh_due(&self, daemon_idle: bool) -> bool {
         daemon_idle
+            && !self.capture_blocked()
             && self.background_idle()
             && self.screen == SC_CAMERAS
             && self.current_inventory().is_some()
@@ -1175,18 +1181,22 @@ impl App {
         if self.attempts_refresh_due(now) {
             self.refresh_attempts();
         }
-        let daemon_idle = self
+        use irlume_common::live::LiveStage;
+        let idle_stage = self
             .live
             .as_ref()
             .filter(|_| self.source_usable(Source::Live))
-            .is_some_and(|live| {
-                live.stage == irlume_common::live::LiveStage::Ready
-                    && live.tracking_available
+            .filter(|live| {
+                live.tracking_available
                     && live.worker.is_none()
                     && live.background.is_empty()
                     && live.waiting.is_empty()
-            });
-        if self.profiles_refresh_due(now, daemon_idle) {
+            })
+            .map(|live| live.stage);
+        let daemon_idle = idle_stage == Some(LiveStage::Ready);
+        // Profile reads open no camera, so a capture fault does not stop them.
+        let profiles_idle = daemon_idle || idle_stage == Some(LiveStage::CaptureBlocked);
+        if self.profiles_refresh_due(now, profiles_idle) {
             self.refresh_profiles();
         }
         if self.cameras_refresh_due(daemon_idle) {
@@ -1240,7 +1250,8 @@ impl App {
     /// any transport error makes role inspection unavailable. Passive inventory
     /// remains the authority for attachment, independently of classification.
     pub(super) fn refresh_camera_listing(&mut self) {
-        if self.current_inventory().is_none() {
+        // The enumeration opens nodes, which a capture fault forbids.
+        if self.current_inventory().is_none() || self.capture_blocked() {
             return;
         }
         if self.camera_load.is_some() {
@@ -1298,18 +1309,23 @@ impl App {
         self.daemon_up = l.daemon_up;
         self.daemon_reach = l.reach;
         self.light_reach = l.reach;
+        let live_stage = self
+            .live
+            .as_ref()
+            .filter(|_| self.source_usable(Source::Live))
+            .map(|s| s.stage);
         if l.capture_blocked == Some(true) {
             self.capture_blocked = true;
             self.unbound_health_fault = self.live_epoch.is_none();
-        } else if self.unbound_health_fault
+        } else if self.capture_blocked
             && l.capture_blocked == Some(false)
             && l.health.is_some()
             && l.observed_at[0].is_some()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|s| s.stage == irlume_common::live::LiveStage::Ready)
-            && self.source_usable(Source::Live)
+            // A fault lasts as long as its daemon process. Light replies run one
+            // at a time and a live fault discards the one in flight, so this
+            // Health was asked after the fault was seen and comes from a
+            // replacement. A current live fault still decides.
+            && live_stage.is_none_or(|stage| stage == irlume_common::live::LiveStage::Ready)
         {
             self.capture_blocked = false;
             self.unbound_health_fault = false;

@@ -1678,45 +1678,49 @@ fn main() {
                         if !permits_background_requalification(irlume_common::config::observe_face_sensor_policy()) {
                             return;
                         }
-                        match irlume_auth::stored_capture_qualification(
-                            &rgb_for_requalify,
-                            &ir_for_requalify,
-                        ) {
-                            Ok(irlume_auth::QualificationResolution::Unqualified(
-                                irlume_auth::QualificationMismatch::ContextChanged,
-                            )) => {
-                                jout_notice!(
-                                    "irlumed: camera context changed since the last \
-                                     qualification; running a background requalification \
-                                     (the IR emitter fires for up to a minute)"
-                                );
-                                // This task bypasses the request worker. Its
-                                // separate guard begins only for actual probe
-                                // work, and drops on success, error or unwind.
-                                let _live_background = requalification_diagnostics.begin_background_qualification();
-                                match run_capture_mode_probe_selected(
-                                    &rgb_for_requalify,
-                                    &ir_for_requalify,
-                                    TUNE_DEFAULT_ROUNDS,
-                                    ProbeStore::AutomaticIfAbsent,
-                                    None,
-                                    None,
-                                    tune_control(irlume_auth::CaptureControl::with_progress(irlume_auth::no_progress()), None),
-                                ) {
-                                    Ok(note) => jout_notice!(
-                                        "irlumed: background requalification complete: {note}"
-                                    ),
-                                    Err(e) => jout_warn!(
-                                        "irlumed: background requalification failed ({e}); \
-                                         run `sudo irlume camera-tune` to requalify manually"
-                                    ),
+                        // The lookup takes the pair lease and opens the
+                        // devices, so the watchdog covers it and the probe.
+                        with_background_progress(|progress| {
+                            match irlume_auth::stored_capture_qualification(
+                                &rgb_for_requalify,
+                                &ir_for_requalify,
+                            ) {
+                                Ok(irlume_auth::QualificationResolution::Unqualified(
+                                    irlume_auth::QualificationMismatch::ContextChanged,
+                                )) => {
+                                    jout_notice!(
+                                        "irlumed: camera context changed since the last \
+                                         qualification; running a background requalification \
+                                         (the IR emitter fires for up to a minute)"
+                                    );
+                                    // This task bypasses the request worker. Its
+                                    // separate guard begins only for actual probe
+                                    // work, and drops on success, error or unwind.
+                                    let _live_background = requalification_diagnostics.begin_background_qualification();
+                                    match run_capture_mode_probe_selected(
+                                        &rgb_for_requalify,
+                                        &ir_for_requalify,
+                                        TUNE_DEFAULT_ROUNDS,
+                                        ProbeStore::AutomaticIfAbsent,
+                                        None,
+                                        None,
+                                        tune_control(irlume_auth::CaptureControl::with_progress(progress), None),
+                                    ) {
+                                        Ok(note) => jout_notice!(
+                                            "irlumed: background requalification complete: {note}"
+                                        ),
+                                        Err(e) => jout_warn!(
+                                            "irlumed: background requalification failed ({e}); \
+                                             run `sudo irlume camera-tune` to requalify manually"
+                                        ),
+                                    }
+                                }
+                                _ => {
+                                    // Valid qualification or fresh install; the
+                                    // enrollment probe (#340) covers the latter.
                                 }
                             }
-                            _ => {
-                                // Valid qualification or fresh install; the
-                                // enrollment probe (#340) covers the latter.
-                            }
-                        }
+                        });
                     })
                     .ok();
             }
@@ -4522,6 +4526,58 @@ fn worker_wedged(limit: std::time::Duration) -> bool {
     p.is_some_and(|since| since.elapsed() > limit)
 }
 
+/// When startup requalification last made progress, or `None` when it is not
+/// running. It bypasses the request worker but can own the RGB and IR lease,
+/// so it has its own slot: neither owner can clear the other's evidence.
+fn background_progress() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+fn note_background_progress() {
+    *background_progress()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// Reports startup requalification to the watchdog while it runs, and returns
+/// its slot to idle on success, error or unwind.
+struct BackgroundProgress;
+
+impl BackgroundProgress {
+    fn begin() -> Self {
+        note_background_progress();
+        Self
+    }
+}
+
+impl Drop for BackgroundProgress {
+    fn drop(&mut self) {
+        *background_progress()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Run startup requalification work with its own watchdog slot, from the
+/// stored-qualification lookup through the probe, which reports through the
+/// `Progress` it is given.
+fn with_background_progress<T>(work: impl FnOnce(irlume_auth::Progress) -> T) -> T {
+    let _watchdog = BackgroundProgress::begin();
+    work(std::sync::Arc::new(note_background_progress))
+}
+
+/// Whether the request worker or startup requalification has stopped
+/// reporting progress for longer than `limit`.
+fn camera_owner_wedged(limit: std::time::Duration) -> bool {
+    worker_wedged(limit)
+        || background_progress()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|since| since.elapsed() > limit)
+}
+
 /// Keep irlumed's memory out of core dumps.
 ///
 /// irlumed does not write core dumps, so a crash or a watchdog abort leaves no
@@ -4629,10 +4685,10 @@ fn spawn_watchdog() {
             let mut complained = false;
             loop {
                 std::thread::sleep(interval);
-                if worker_wedged(interval) {
+                if camera_owner_wedged(interval) {
                     if !complained {
                         jout_err!(
-                            "irlumed: the camera worker has made no progress for {}s; \
+                            "irlumed: camera work has made no progress for {}s; \
                              withholding the systemd watchdog ping so this is restarted \
                              rather than left hung (face auth falls back to the password \
                              meanwhile)",
@@ -23694,6 +23750,46 @@ mod tests {
         note_worker_idle();
         std::thread::sleep(std::time::Duration::from_millis(70));
         assert!(!worker_wedged(short), "idle after a job is still healthy");
+    }
+
+    /// Startup requalification can hold the camera lease, for its stored
+    /// lookup and its probe, while the request worker is idle. Work stuck
+    /// inside a driver call must still withhold the ping, the probe's own
+    /// progress keeps it healthy, and finished or unwound work must not age
+    /// into a false wedge.
+    #[test]
+    fn background_requalification_reports_to_the_watchdog_on_its_own() {
+        let _clock = worker_clock_lock();
+        let short = std::time::Duration::from_millis(40);
+        let quiet = std::time::Duration::from_millis(70);
+        note_worker_idle();
+
+        with_background_progress(|progress| {
+            assert!(!camera_owner_wedged(short), "work just begun is healthy");
+            // A lookup or probe stuck inside one driver call.
+            std::thread::sleep(quiet);
+            assert!(!worker_wedged(short), "the request worker stays idle");
+            assert!(
+                camera_owner_wedged(short),
+                "quiet background work is wedged even with an idle request worker"
+            );
+            progress();
+            assert!(!camera_owner_wedged(short), "probe progress is healthy");
+
+            // The request worker finishing a job cannot clear this evidence.
+            note_worker_progress();
+            note_worker_idle();
+            std::thread::sleep(quiet);
+            assert!(camera_owner_wedged(short));
+        });
+        assert!(!camera_owner_wedged(short), "finished work is idle");
+
+        let unwound = std::panic::catch_unwind(|| {
+            with_background_progress(|_| panic!("background work unwound"));
+        });
+        assert!(unwound.is_err());
+        std::thread::sleep(quiet);
+        assert!(!camera_owner_wedged(short), "unwound work is idle");
     }
 
     /// Startup leaves the process with a zero core limit and not dumpable.

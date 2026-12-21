@@ -1315,6 +1315,12 @@ impl App {
             .filter(|_| self.source_usable(Source::Live))
             .map(|s| s.stage);
         if l.capture_blocked == Some(true) {
+            if !self.capture_blocked || self.live_load.is_some() {
+                // LiveStatus sent before this Health fault was seen can carry
+                // an earlier Ready snapshot from a replacement daemon and must
+                // not clear it.
+                self.freshness.cycle_mut(Worker::Live).invalidate();
+            }
             self.capture_blocked = true;
             self.unbound_health_fault = self.live_epoch.is_none();
         } else if self.capture_blocked

@@ -279,6 +279,61 @@ fn health_from_a_replacement_recovers_without_live_status() {
     drain_loads(&mut app);
 }
 
+#[test]
+fn health_fault_discards_replacement_live_snapshot_in_flight() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    let now = app.now();
+    let instance_a = app.live_epoch.map(|(id, _)| id).unwrap();
+    let mut replacement_b = live_test_snapshot();
+    replacement_b.daemon_instance =
+        serde_json::from_value(serde_json::json!("44444444444444444444444444444444")).unwrap();
+
+    // LiveStatus sampled replacement B while Ready, before B faulted and Health landed.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_before_fault, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    app.apply_light(live_test_light(now, Some(true)));
+    assert!(app.capture_blocked());
+    live_before_fault.send(Ok(replacement_b.clone())).unwrap();
+    app.poll();
+    assert!(
+        app.capture_blocked(),
+        "delayed Ready snapshot started before Health fault must not clear it"
+    );
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_a));
+    assert!(app.freshness.cycle(Worker::Live).pending());
+
+    // Even when capture_blocked was already set, a newer Health fault still discards
+    // an in-flight Ready snapshot from a replacement that has since faulted.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_while_already_blocked, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    app.apply_light(live_test_light(now, Some(true)));
+    live_while_already_blocked.send(Ok(replacement_b)).unwrap();
+    app.poll();
+    assert!(
+        app.capture_blocked(),
+        "delayed Ready snapshot started before a subsequent Health fault must not clear it"
+    );
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_a));
+    assert!(app.freshness.cycle(Worker::Live).pending());
+
+    // A genuinely newer replacement snapshot requested after the Health fault recovers.
+    let mut replacement_c = live_test_snapshot();
+    replacement_c.daemon_instance =
+        serde_json::from_value(serde_json::json!("55555555555555555555555555555555")).unwrap();
+    let instance_c = replacement_c.daemon_instance;
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_after_fault, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    live_after_fault.send(Ok(replacement_c)).unwrap();
+    app.poll();
+    assert!(!app.capture_blocked());
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_c));
+    drain_loads(&mut app);
+}
+
 fn live_test_light(now: Instant, capture_blocked: Option<bool>) -> LightState {
     LightState {
         capture_blocked,

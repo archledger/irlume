@@ -98,6 +98,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Migrate `irlume-pam` from the `archledger/pam_sm_rust` `pamsm` fork to the
+  maintained `archledger/pamlume` (`v0.1.0`) Linux-PAM service module interface
+  with explicit `DF_1_NODELETE` linking on `pam_irlume.so`, scoped token/data
+  borrows, and zero transitive dependencies (ADR-0012 2026-12-21 amendment).
+
 - Extend overlapped background TPM 2.0 template-key unseal across first-attempt
   managed concurrent `arm_pair_transactionally` and `establish_pair_rate` on
   pinned, environment-overridden, and single-candidate automatic ordinary

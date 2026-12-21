@@ -125,7 +125,12 @@
 
 use irlume_common::pam_service::ServiceKind;
 use irlume_common::{IntentAttestation, Request, Response, SecretBytes};
-use pamsm::{pam_module, Pam, PamError, PamFlags, PamLibExt, PamServiceModule};
+use pamlume::{
+    export_module, Account, AccountFlags, Arguments, AuthFlags, Authentication, Context,
+    CredentialFlags, MessageOutcome, Password, PasswordFlags, Session, SessionFlags,
+    Status as PamError, TokenAcquisition, UserAcquisition,
+};
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::time::{Duration, Instant};
 
@@ -137,7 +142,75 @@ const WAIT_BUDGET: Duration = Duration::from_secs(20);
 /// (avoids back-to-back EBUSY) and keeps us from busy-looping.
 const WAIT_RETRY_GAP: Duration = Duration::from_millis(400);
 const FACE_INTENT_INFO: &str = "Type yes to use face authentication";
-const COSMIC_FACE_PROMPT: &str = "Password or yes for face: ";
+const COSMIC_FACE_PROMPT: &CStr = c"Password or yes for face: ";
+
+// The intent callbacks share one context. Finish each borrow before the next
+// operation, especially before clearing a token or touching transaction data.
+struct Pam<'a, 'call> {
+    ctx: RefCell<&'a mut Context<'call>>,
+}
+
+impl<'a, 'call> Pam<'a, 'call> {
+    fn new(ctx: &'a mut Context<'call>) -> Self {
+        Self {
+            ctx: RefCell::new(ctx),
+        }
+    }
+
+    fn user(&self) -> Option<String> {
+        match self.ctx.borrow_mut().acquire_user(None) {
+            Ok(UserAcquisition::Name(name)) => Some(name.to_string_lossy().into_owned()),
+            Ok(UserAcquisition::Silent | UserAcquisition::Pending) | Err(_) => None,
+        }
+    }
+
+    fn service(&self) -> Result<String, PamError> {
+        self.ctx
+            .borrow_mut()
+            .service()
+            .map_err(|_| PamError::SYSTEM_ERR)?
+            .into_string()
+            .map_err(|_| PamError::SYSTEM_ERR)
+    }
+
+    fn info(&self, message: &str) -> Result<(), PamError> {
+        let message = CString::new(message).map_err(|_| PamError::SYSTEM_ERR)?;
+        match self.ctx.borrow_mut().info(&message) {
+            Ok(MessageOutcome::Accepted) => Ok(()),
+            Ok(MessageOutcome::Silent | MessageOutcome::Pending) | Err(_) => {
+                Err(PamError::CONV_ERR)
+            }
+        }
+    }
+
+    fn acquire_token<R>(
+        &self,
+        prompt: Option<&CStr>,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, PamError> {
+        let result = self
+            .ctx
+            .borrow_mut()
+            .acquire_token(prompt, |token| read(token.expose_bytes()));
+        match result {
+            Ok(TokenAcquisition::Available(value)) => Ok(value),
+            Ok(TokenAcquisition::Silent) | Err(_) => Err(PamError::CONV_ERR),
+        }
+    }
+
+    fn cached_token_empty(&self) -> Result<Option<bool>, pamlume::TokenError> {
+        self.ctx
+            .borrow_mut()
+            .with_cached_token(|token| token.expose_bytes().is_empty())
+    }
+
+    fn clear_authtok(&self) -> Result<(), PamError> {
+        self.ctx
+            .borrow_mut()
+            .clear_token()
+            .map_err(|_| PamError::SYSTEM_ERR)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IntentInput {
@@ -171,7 +244,7 @@ fn classify_intent_input(response: Option<&[u8]>) -> IntentInput {
 
 fn resolve_intent_input(
     input: IntentInput,
-    clear: impl FnOnce() -> pamsm::PamResult<()>,
+    clear: impl FnOnce() -> Result<(), PamError>,
 ) -> IntentConfirmation {
     match input {
         IntentInput::Password => IntentConfirmation::Fallback,
@@ -186,26 +259,26 @@ fn resolve_intent_input(
     }
 }
 
-fn confirm_face_intent_with<'a>(
+fn confirm_face_intent_with(
     service: ServiceKind,
-    show_info: impl FnOnce() -> pamsm::PamResult<()>,
-    get_token: impl FnOnce() -> pamsm::PamResult<Option<&'a CStr>>,
-    clear: impl FnOnce() -> pamsm::PamResult<()>,
+    show_info: impl FnOnce() -> Result<(), PamError>,
+    get_token: impl FnOnce() -> Result<IntentInput, PamError>,
+    clear: impl FnOnce() -> Result<(), PamError>,
 ) -> IntentConfirmation {
     if !service.requires_face_intent_confirmation() || show_info().is_err() {
         return IntentConfirmation::Fallback;
     }
-    let Ok(Some(token)) = get_token() else {
+    let Ok(input) = get_token() else {
         return IntentConfirmation::Fallback;
     };
-    resolve_intent_input(classify_intent_input(Some(token.to_bytes())), clear)
+    resolve_intent_input(input, clear)
 }
 
 fn confirm_face_intent(pamh: &Pam, service: ServiceKind) -> IntentConfirmation {
     confirm_face_intent_with(
         service,
         || pamh.info(FACE_INTENT_INFO),
-        || pamh.get_authtok(None),
+        || pamh.acquire_token(None, |bytes| classify_intent_input(Some(bytes))),
         || pamh.clear_authtok(),
     )
 }
@@ -245,9 +318,9 @@ fn privileged_face_is_rgb_only() -> bool {
 /// nonempty choice in its hidden prompt; an earlier module's token is never
 /// consent, even when that password happens to be `yes`.
 fn confirm_cosmic_face(pamh: &Pam) -> IntentConfirmation {
-    match pamh.get_cached_authtok() {
-        Ok(Some(token)) if !token.to_bytes().is_empty() => return IntentConfirmation::Fallback,
-        Ok(Some(_)) => {
+    match pamh.cached_token_empty() {
+        Ok(Some(false)) => return IntentConfirmation::Fallback,
+        Ok(Some(true)) => {
             if pamh.clear_authtok().is_err() {
                 return IntentConfirmation::Abort;
             }
@@ -255,12 +328,12 @@ fn confirm_cosmic_face(pamh: &Pam) -> IntentConfirmation {
         Ok(None) => {}
         Err(_) => return IntentConfirmation::Fallback,
     }
-    let Ok(Some(token)) = pamh.get_authtok(Some(COSMIC_FACE_PROMPT)) else {
+    let Ok(input) = pamh.acquire_token(Some(COSMIC_FACE_PROMPT), |bytes| {
+        classify_intent_input(Some(bytes))
+    }) else {
         return IntentConfirmation::Fallback;
     };
-    resolve_intent_input(classify_intent_input(Some(token.to_bytes())), || {
-        pamh.clear_authtok()
-    })
+    resolve_intent_input(input, || pamh.clear_authtok())
 }
 
 struct IrlumePam;
@@ -268,7 +341,7 @@ struct IrlumePam;
 /// Panic firewall for the PAM entry points. Unwinding across the C FFI boundary
 /// into libpam is undefined behavior, and a crashing auth module historically
 /// takes the calling process (sudo, the greeter) down with it or wedges the
-/// stack in a fail-open state. Any panic in this module or a dependency maps to
+/// stack in a fail-open state. An unwind caught inside the handler maps to
 /// `PAM_IGNORE`: the stack cascades to the password, the floor factor.
 fn firewall(body: impl FnOnce() -> PamError) -> PamError {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
@@ -288,7 +361,10 @@ fn firewall(body: impl FnOnce() -> PamError) -> PamError {
 /// the caller controls its environment, so these only add to the checks
 /// above.
 fn is_remote_session(pamh: &Pam) -> bool {
-    if let Ok(Some(rhost)) = pamh.get_rhost() {
+    let Ok(rhost) = pamh.ctx.borrow_mut().remote_host() else {
+        return true;
+    };
+    if let Some(rhost) = rhost {
         let h = rhost.to_string_lossy();
         let h = h.trim();
         let local = h.is_empty()
@@ -303,14 +379,16 @@ fn is_remote_session(pamh: &Pam) -> bool {
     // A login screen on an X server at another host (XDMCP) is remote
     // whatever the service: the display manager names that display in
     // PAM_XDISPLAY, and some also in PAM_TTY, while PAM_RHOST stays unset.
-    let item = |value: pamsm::PamResult<Option<&CStr>>| {
-        value
-            .ok()
-            .flatten()
-            .is_some_and(|v| names_remote_x_display(&v.to_string_lossy()))
+    let item = |value: Result<Option<CString>, pamlume::Error>| match value {
+        Ok(Some(v)) => names_remote_x_display(&v.to_string_lossy()),
+        Ok(None) => false,
+        Err(_) => true,
     };
-    if item(pamh.get_xdisplay()) || item(pamh.get_tty()) {
-        return true;
+    {
+        let mut ctx = pamh.ctx.borrow_mut();
+        if item(ctx.x_display()) || item(ctx.tty()) {
+            return true;
+        }
     }
     // Remote-desktop PAM services (xrdp / VNC / xpra / NoMachine) frequently set
     // NEITHER a PAM_RHOST nor the SSH_* markers, yet the person driving them is
@@ -325,8 +403,7 @@ fn is_remote_session(pamh: &Pam) -> bool {
     // (see the residual below). A consent prompt or an elevation command runs
     // inside a session that already exists, so for those the process's own
     // session is read as well.
-    if let Ok(Some(svc)) = pamh.get_service() {
-        let svc = svc.to_string_lossy();
+    if let Ok(svc) = pamh.service() {
         if is_remote_desktop_service(&svc) {
             return true;
         }
@@ -344,6 +421,8 @@ fn is_remote_session(pamh: &Pam) -> bool {
             Some(ServiceKind::Elevation) if !elevation_caller_is_local() => return true,
             _ => {}
         }
+    } else {
+        return true;
     }
     // RESIDUAL (docs/security/THREAT_MODEL.md, "Remote sessions"): a deny-list by service name
     // cannot catch every remote login. Two known classes:
@@ -609,19 +688,23 @@ fn session_is_local(
     })
 }
 
-impl PamServiceModule for IrlumePam {
-    fn authenticate(pamh: Pam, _flags: PamFlags, args: Vec<String>) -> PamError {
+impl Authentication for IrlumePam {
+    fn authenticate(ctx: &mut Context<'_>, _: AuthFlags, args: Arguments<'_>) -> PamError {
         firewall(move || {
+            let pamh = Pam::new(ctx);
+            let args = args.as_slice();
             // `reseal` keeps this entry marker inert on older modules too.
             // It must precede every factor, including an inline provider that
             // can end authentication before the post-auth bookkeeping lines.
-            if args.iter().any(|arg| arg == "reseal") && args.iter().any(|arg| arg == "begin") {
-                let mut scopes = args.iter().filter_map(|arg| arg.strip_prefix("service="));
+            if args.contains(&c"reseal") && args.contains(&c"begin") {
+                let mut scopes = args
+                    .iter()
+                    .filter_map(|arg| arg.to_bytes().strip_prefix(b"service="));
                 let scope = scopes.next();
                 if scopes.next().is_none()
-                    && pamh.get_service().ok().flatten().is_some_and(|service| {
-                        scope.is_some_and(|name| service.to_bytes() == name.as_bytes())
-                    })
+                    && pamh
+                        .service()
+                        .is_ok_and(|service| scope == Some(service.as_bytes()))
                 {
                     let _ = session_state::reset(&pamh);
                 }
@@ -629,14 +712,16 @@ impl PamServiceModule for IrlumePam {
             }
             // Each authentication attempt starts with empty attempt state.
             // The optional bookkeeping lines belong to the current attempt.
-            if !args.iter().any(|arg| arg == "reseal" || arg == "keyring")
-                && session_state::reset(&pamh).is_err()
-            {
+            let reseal = args.contains(&c"reseal");
+            let keyring = args.contains(&c"keyring");
+            if !reseal && !keyring && session_state::reset(&pamh).is_err() {
                 return PamError::IGNORE;
             }
-            let user = match pamh.get_user(None) {
-                Ok(Some(u)) => u.to_string_lossy().into_owned(),
-                _ => return PamError::IGNORE,
+            if reseal && !keyring && session_state::clear_password(&pamh).is_err() {
+                return PamError::IGNORE;
+            }
+            let Some(user) = pamh.user() else {
+                return PamError::IGNORE;
             };
             // Remote-session guard: never fire the local camera for an SSH / remote
             // login or sudo. The camera is physically at the machine, so whoever is
@@ -650,12 +735,10 @@ impl PamServiceModule for IrlumePam {
             if is_remote_session(&pamh) {
                 return PamError::IGNORE;
             }
-            let unseal = args.iter().any(|a| a == "unseal");
+            let unseal = args.contains(&c"unseal");
             // Only login stacks with a matching reseal session hook opt in.
-            let defer_wallet = args.iter().any(|a| a == "defer_wallet");
-            let wait = args.iter().any(|a| a == "wait");
-            let reseal = args.iter().any(|a| a == "reseal");
-            let keyring = args.iter().any(|a| a == "keyring");
+            let defer_wallet = args.contains(&c"defer_wallet");
+            let wait = args.contains(&c"wait");
             // `kr` (keyring-continue): on a Debian `@include` greeter whose face line
             // is `sufficient`, a plain SUCCESS short-circuits before pam_gnome_keyring,
             // so a COLD face login leaves the login keyring locked. With `kr` we
@@ -664,7 +747,7 @@ impl PamServiceModule for IrlumePam {
             // pam_gnome_keyring unlocks the keyring. A WARM lock still returns SUCCESS
             // (short-circuit: keyring already open, and cosmic's locker needs it).
             // Opt-in, so the Fedora success=1 layout (no `kr`) is unchanged.
-            let kr = args.iter().any(|a| a == "kr");
+            let kr = args.contains(&c"kr");
 
             // `keyring` mode: the fingerprint lane's post-auth landing. This
             // line makes no request and releases nothing. PAM keeps running
@@ -688,13 +771,13 @@ impl PamServiceModule for IrlumePam {
             // which answer instantly from the buffered field), so skip the
             // probe and scan right away; a typed password still wins via the
             // modules after us.
-            let facefirst = args.iter().any(|a| a == "facefirst");
+            let facefirst = args.contains(&c"facefirst");
 
             // `ondemand`: explicit input selects face, with the warm
             // unseal→verify fallback for shared login/lock services. COSMIC needs
             // a nonempty `yes` choice because its frontend drops empty input;
             // other on-demand frontends keep their empty-Enter selection.
-            let ondemand = args.iter().any(|a| a == "ondemand");
+            let ondemand = args.contains(&c"ondemand");
 
             // `reseal` AUTH line (placed AFTER password-auth): STASH ONLY. We copy the
             // current PAM_AUTHTOK into PAM transaction data so the matching `reseal`
@@ -711,25 +794,11 @@ impl PamServiceModule for IrlumePam {
                 return PamError::IGNORE;
             }
 
-            let service = pamh
-                .get_service()
-                .ok()
-                .flatten()
-                .and_then(|value| value.to_str().ok().map(str::to_string));
-            let cosmic_choice = unseal
-                && ondemand
-                && !wait
-                && !facefirst
-                && service.as_deref() == Some("cosmic-greeter");
-            if cosmic_choice {
-                match confirm_cosmic_face(&pamh) {
-                    IntentConfirmation::Confirmed => {}
-                    IntentConfirmation::Fallback => return PamError::IGNORE,
-                    IntentConfirmation::Abort => return PamError::ABORT,
-                }
-            }
-
-            // Except for COSMIC's consumed explicit choice above, if the user
+            let Ok(service) = pamh.service() else {
+                return PamError::IGNORE;
+            };
+            let active_probe = unseal && !wait && !facefirst;
+            // Except for COSMIC's consumed explicit choice, if the user
             // has typed a password, defer to it; don't power up the
             // camera at all. Scanning a face when they already chose to type would be
             // a 2-3s annoyance for nothing, and we lose no capability by skipping:
@@ -759,34 +828,32 @@ impl PamServiceModule for IrlumePam {
             //    A privileged one-shot service offers its explicit
             //    face-intent choice only after this password-first check, then obtains
             //    the ordinary PAM token so a non-`yes` password is not asked twice.
-            let typed = if cosmic_choice {
-                None // The explicit face-selection token was already consumed.
-            } else if unseal && !wait && !facefirst {
-                match pamh.get_authtok(Some("Password: ")) {
-                    Ok(Some(token)) => Some(token),
-                    // Only an explicitly returned empty token chooses face.
-                    // Cancellation/EOF or a missing token is not empty input:
-                    // leave the stack before any daemon or credential request.
-                    Ok(None) | Err(_) => return PamError::IGNORE,
+            if active_probe && ondemand && service == "cosmic-greeter" {
+                match confirm_cosmic_face(&pamh) {
+                    IntentConfirmation::Confirmed => {}
+                    IntentConfirmation::Fallback => return PamError::IGNORE,
+                    IntentConfirmation::Abort => return PamError::ABORT,
                 }
-            } else {
-                pamh.get_cached_authtok().ok().flatten()
-            };
-            if let Some(tok) = typed {
-                if !tok.to_bytes().is_empty() {
+            } else if active_probe {
+                // Only an explicitly returned empty token chooses face.
+                // Cancellation, suppression and missing output all fall back.
+                if !matches!(
+                    pamh.acquire_token(Some(c"Password: "), <[u8]>::is_empty),
+                    Ok(true)
+                ) {
                     return PamError::IGNORE;
                 }
                 // The active probe caches even an empty answer. It selected
                 // face, not an empty Unix password: consume it so a timeout or
                 // refusal lets the next provider ask for a fresh password.
-                if unseal && !wait && !facefirst && pamh.clear_authtok().is_err() {
+                if pamh.clear_authtok().is_err() {
                     return PamError::IGNORE;
                 }
+            } else if !matches!(pamh.cached_token_empty(), Ok(None | Some(true))) {
+                return PamError::IGNORE;
             }
 
-            let service_kind = service
-                .as_deref()
-                .and_then(irlume_common::pam_service::classify);
+            let service_kind = irlume_common::pam_service::classify(&service);
             let intent_confirmation = match service_kind {
                 Some(kind) if kind.requires_face_intent_confirmation() => {
                     // A single response cannot authorize a retry loop or the
@@ -888,10 +955,24 @@ impl PamServiceModule for IrlumePam {
         })
     }
 
-    fn setcred(_pamh: Pam, _flags: PamFlags, _args: Vec<String>) -> PamError {
+    fn set_credentials(_: &mut Context<'_>, _: CredentialFlags, _: Arguments<'_>) -> PamError {
         firewall(|| PamError::SUCCESS)
     }
+}
 
+impl Account for IrlumePam {
+    fn check_account(_: &mut Context<'_>, _: AccountFlags, _: Arguments<'_>) -> PamError {
+        firewall(|| PamError::SERVICE_ERR)
+    }
+}
+
+impl Password for IrlumePam {
+    fn change_token(_: &mut Context<'_>, _: PasswordFlags, _: Arguments<'_>) -> PamError {
+        firewall(|| PamError::SERVICE_ERR)
+    }
+}
+
+impl Session for IrlumePam {
     /// `reseal` SESSION line: the self-heal, plus the fingerprint lane's
     /// release and every deferred delivery. Reached ONLY after auth + account
     /// succeeded, which is what makes it the right home for the release: a
@@ -905,11 +986,11 @@ impl PamServiceModule for IrlumePam {
     /// every kind. Best-effort and always IGNORE: a session must never fail
     /// because of this, and other modes (unseal/verify/wait) wire no session
     /// line so they fall straight through.
-    fn open_session(pamh: Pam, _flags: PamFlags, args: Vec<String>) -> PamError {
+    fn open_session(ctx: &mut Context<'_>, _: SessionFlags, args: Arguments<'_>) -> PamError {
         firewall(move || {
-            if args.iter().any(|a| a == "reseal") {
-                if let Ok(Some(u)) = pamh.get_user(None) {
-                    let user = u.to_string_lossy().into_owned();
+            if args.as_slice().contains(&c"reseal") {
+                let pamh = Pam::new(ctx);
+                if let Some(user) = pamh.user() {
                     let secrets = match session_state::take(&pamh, &user) {
                         Ok(Some(secrets)) => secrets,
                         Ok(None) | Err(_) => return PamError::IGNORE,
@@ -939,8 +1020,9 @@ impl PamServiceModule for IrlumePam {
         })
     }
 
-    fn close_session(pamh: Pam, _flags: PamFlags, _args: Vec<String>) -> PamError {
+    fn close_session(ctx: &mut Context<'_>, _: SessionFlags, _: Arguments<'_>) -> PamError {
         firewall(|| {
+            let pamh = Pam::new(ctx);
             session_state::close(&pamh);
             PamError::IGNORE
         })
@@ -953,14 +1035,12 @@ impl PamServiceModule for IrlumePam {
 /// drops this data without it ever being acted on. We stash only a non-empty
 /// token (a blank submit on the face path has nothing to heal with).
 fn stash_authtok(pamh: &Pam, user: &str) {
-    if session_state::clear_password(pamh).is_err() {
-        return;
-    }
-    if let Ok(Some(tok)) = pamh.get_cached_authtok() {
-        let bytes = tok.to_bytes();
-        if !bytes.is_empty() {
-            session_state::store_password(pamh, user, bytes);
-        }
+    let password = pamh.ctx.borrow_mut().with_cached_token(|token| {
+        let bytes = token.expose_bytes();
+        (!bytes.is_empty()).then(|| SecretBytes::new(bytes.to_vec()))
+    });
+    if let Ok(Some(Some(password))) = password {
+        session_state::store_password(pamh, user, password);
     }
 }
 
@@ -1031,17 +1111,15 @@ fn deliver_keyring_secret(
     let (secret, kind) = match stashed {
         Some(secret) => secret,
         None => {
-            let service = pamh
-                .get_service()
-                .ok()
-                .flatten()
-                .and_then(|c| c.to_str().ok().map(str::to_string));
+            let Ok(service) = pamh.service() else {
+                return;
+            };
             // This session is being opened, so it is a login, not a
             // lock-screen unlock of a running desktop, although logind
             // lists it as live already.
             match request(&Request::UnsealKeyring {
                 user: user.to_string(),
-                service,
+                service: Some(service),
                 have_password,
                 auth_phase: false,
             }) {
@@ -1219,7 +1297,9 @@ impl HandOffFailure {
 /// host process's own syslog identity and facility stay as they were. Taking
 /// a [`HandOffFailure`] instead of text keeps secrets out by construction.
 fn log_hand_off_failure(pamh: &Pam, failure: HandOffFailure) {
-    let _ = pamh.syslog(pamsm::LogLvl::WARNING, &failure.message());
+    if let Ok(message) = CString::new(failure.message()) {
+        pamh.ctx.borrow_mut().warning(&message);
+    }
 }
 
 /// Ceiling on the keyring helpers, not their expected time. The GNOME unlock
@@ -1454,14 +1534,13 @@ fn try_verify(
     user: &str,
     intent_confirmation: Option<IntentAttestation>,
 ) -> VerifyOutcome {
-    let service = pamh
-        .get_service()
-        .ok()
-        .flatten()
-        .map(|s| s.to_string_lossy().into_owned());
-    let is_polkit_consent = service
-        .as_deref()
-        .and_then(irlume_common::pam_service::classify)
+    let Ok(service) = pamh.service() else {
+        return VerifyOutcome {
+            code: PamError::IGNORE,
+            stop_wait: false,
+        };
+    };
+    let is_polkit_consent = irlume_common::pam_service::classify(&service)
         .is_some_and(irlume_common::pam_service::ServiceKind::wants_consent_instruction);
     match request(&Request::Authenticate {
         guidance: false,
@@ -1469,7 +1548,7 @@ fn try_verify(
         brightness_boost_opt_in: false,
         structured_errors: true,
         user: user.to_string(),
-        service,
+        service: Some(service),
         intent_confirmation,
     }) {
         Ok(Response::AuthResult {
@@ -1538,14 +1617,12 @@ enum UnsealAttempt {
 fn try_unseal(pamh: &Pam, user: &str, defer_wallet: bool) -> UnsealAttempt {
     // Pass the PAM service name so the daemon can apply opt-in biopolicy
     // operation-class gating (e.g. refuse credential release to a remote service).
-    let service = pamh
-        .get_service()
-        .ok()
-        .flatten()
-        .and_then(|c| c.to_str().ok().map(str::to_string));
+    let Ok(service) = pamh.service() else {
+        return UnsealAttempt::Failed;
+    };
     match request(&Request::UnsealPassword {
         user: user.to_string(),
-        service,
+        service: Some(service),
     }) {
         Ok(Response::PasswordUnsealed { secret, kind }) => {
             UnsealAttempt::Delivered(release_secret(pamh, user, &secret, kind, defer_wallet))
@@ -1618,7 +1695,7 @@ fn release_secret(
             let Some(tok) = secret_cstring(secret.expose()) else {
                 return Released::Failed;
             };
-            if pamh.set_authtok(&tok).is_ok() {
+            if pamh.ctx.borrow_mut().set_token(&tok).is_ok() {
                 Released::AuthtokSet
             } else {
                 Released::Failed
@@ -1648,7 +1725,7 @@ fn release_secret(
     }
 }
 
-/// A released secret as the C string `set_authtok` takes, wiped when dropped.
+/// A released secret as the C string `set_token` takes, wiped when dropped.
 ///
 /// `CString::new` copies the secret into one new buffer, which the result
 /// owns and zeroizes on drop. A secret with an interior NUL cannot be a C
@@ -1687,8 +1764,11 @@ enum WalletHandoff {
 /// also falls back to the process environment, which a greeter does not
 /// carry, so only the PAM environment is read here.
 fn kwallet_login_set(pamh: &Pam) -> bool {
+    let Ok(name) = CString::new(irlume_common::kwallet_wire::LOGIN_ENV) else {
+        return false;
+    };
     matches!(
-        pamh.getenv(irlume_common::kwallet_wire::LOGIN_ENV),
+        pamh.ctx.borrow_mut().env_var(&name),
         Ok(Some(sock)) if !sock.to_bytes().is_empty()
     )
 }
@@ -1793,8 +1873,13 @@ fn hand_key_to_wallet_daemon(
     // on plasma-login-manager 6.7.4 / kwallet-pam 6.7.5); with one, it started
     // its own daemon and set this variable, and the check at the top of this
     // function stood down.
-    let entry = format!("{}={sock}", irlume_common::kwallet_wire::LOGIN_ENV);
-    if pamh.putenv(&entry).is_ok() {
+    let (Ok(name), Ok(value)) = (
+        CString::new(irlume_common::kwallet_wire::LOGIN_ENV),
+        CString::new(sock),
+    ) else {
+        return WalletHandoff::Failed;
+    };
+    if pamh.ctx.borrow_mut().set_env(&name, &value).is_ok() {
         WalletHandoff::Started
     } else {
         WalletHandoff::Failed
@@ -1821,7 +1906,8 @@ fn request(req: &Request) -> std::io::Result<Response> {
     irlume_common::client::request_with_reply_budget(req, DAEMON_REPLY_BUDGET)
 }
 
-pam_module!(IrlumePam);
+// This DSO owns the six pam_sm_* symbols and the sole registration.
+export_module!(IrlumePam: Authentication, Account, Password, Session);
 
 #[cfg(test)]
 mod tests {
@@ -2129,41 +2215,48 @@ mod tests {
         ] {
             assert_eq!(
                 code_for(delivered),
-                pamsm::PamError::SUCCESS,
+                PamError::SUCCESS,
                 "{delivered:?} did reach its consumer"
             );
         }
         assert_eq!(
             code_for(Released::Failed),
-            pamsm::PamError::IGNORE,
+            PamError::IGNORE,
             "a failed release must cascade to the password, never grant"
         );
     }
     use super::*;
 
-    /// Compile-only contract: the maintained pamsm fork must expose token
-    /// clearing, response-free informational text, and zeroizing secret
-    /// module-data storage without leaking the opaque raw PAM handle into
+    /// Compile-only contract: the pinned pamlume interface must expose token
+    /// clearing, response-free informational text, scoped token reads, and
+    /// typed module-data storage without leaking the opaque raw PAM handle into
     /// this module. The function is coerced to a fn pointer and never runs;
     /// runtime behavior of these APIs is pinned by the pam_wrapper
     /// integration cases (see tests/pamwrap.rs).
     #[test]
-    fn pamsm_exposes_safe_auth_token_clearing_and_zeroizing_secrets() {
-        fn require_api(pam: &Pam) -> pamsm::PamResult<()> {
-            pam.clear_authtok()?;
-            pam.info("pamsm test info")?;
-            pam.send_secret("pamsm.test.secret", pamsm::PamSecretBytes::new(Vec::new()))?;
-            // SAFETY: compile-only; the key was registered above and the
-            // borrow does not outlive the expression.
-            let _secret = unsafe { pam.get_secret("pamsm.test.secret") }?;
+    fn pamlume_exposes_safe_auth_token_clearing_and_scoped_data() {
+        fn require_api(ctx: &mut Context<'_>) -> Result<(), pamlume::Error> {
+            let _ = ctx.clear_token();
+            let _ = ctx.info(c"pamlume test info");
+            let _ = ctx.acquire_token(None, |tok| tok.expose_bytes().is_empty());
+            let _ = ctx.with_cached_token(|tok| tok.expose_bytes().is_empty());
+            let _ = ctx.set_token(c"pamlume-test");
+            // SAFETY: compile-only; never called at runtime, and checks the
+            // scoped data contract compiles without exposing raw handles.
+            unsafe {
+                ctx.set_data(c"pamlume.test.secret", SecretBytes::new(Vec::new()))?;
+                let _ = ctx.with_data(c"pamlume.test.secret", |s: &SecretBytes| {
+                    s.expose().is_empty()
+                })?;
+            }
             Ok(())
         }
-        let _: fn(&Pam) -> pamsm::PamResult<()> = require_api;
+        let _: fn(&mut Context<'_>) -> Result<(), pamlume::Error> = require_api;
     }
 
     /// The copy `secret_cstring` makes of a released password is zeroized
     /// before its memory is freed, on both paths: the C string handed to
-    /// `set_authtok`, and the copy `CString::new` keeps inside the
+    /// `set_token`, and the copy `CString::new` keeps inside the
     /// `NulError` it returns for a secret with an interior NUL.
     #[test]
     fn secret_cstring_wipes_its_copy_on_both_paths() {
@@ -2256,7 +2349,7 @@ mod tests {
             confirm_face_intent_with(
                 kind,
                 || Err(PamError::CONV_ERR),
-                || Ok(Some(token.as_c_str())),
+                || Ok(classify_intent_input(Some(token.as_bytes()))),
                 || panic!("must not clear after info error"),
             ),
             IntentConfirmation::Fallback
@@ -2314,9 +2407,10 @@ mod tests {
 
     #[test]
     fn firewall_maps_a_panic_to_ignore() {
-        // A panic must become IGNORE (password fallback), never unwind toward
-        // the pam_module! extern "C" shims: since Rust 1.81 that aborts the
-        // calling process, i.e. kills sudo or the greeter mid-auth.
+        // A panic must become IGNORE (password fallback), never escape to
+        // pamlume's export_module! dispatcher (which catches ordinary unwinds
+        // as PAM_SYSTEM_ERR instead of cascading cleanly) or cross the C FFI
+        // boundary (which aborts the calling process since Rust 1.81).
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {})); // keep the test log clean
         let got = firewall(|| panic!("boom"));

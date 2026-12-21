@@ -1,7 +1,7 @@
 # ADR-0012: Maintain a GitHub-only pamsm fork
 
-**Status:** Accepted
-**Date:** 2026-08-20
+**Status:** Amended (2026-12-21; superseded for active `irlume-pam` builds by `archledger/pamlume` `v0.1.0`)
+**Date:** 2026-08-20 (amended 2026-12-21)
 **Implementation:** Complete. Fork repository
 <https://github.com/archledger/pam_sm_rust>, branch `irlume-patches` at
 `ac9f644240e95c49246cb6b55adce2f2aea12a77` (signed annotated tag
@@ -119,3 +119,100 @@ to unsafe ABI details. Rejected.
 
 The detailed contract is in the
 [GitHub-maintained pamsm fork design](../../superpowers/specs/2026-08-20-github-maintained-pamsm-fork-design.md).
+
+## Amendment 2026-12-21: Migrate from `pamsm` fork to `archledger/pamlume`
+
+### Context
+
+The original decision noted that a future maintained Linux-PAM binding could
+replace `archledger/pam_sm_rust` only after an explicit design, API audit,
+complete PAM tests, and installed acceptance testing. While the `pamsm` fork
+hardened `pam_sm_rust 0.5.5`, its public surface still reflected upstream's
+`GPL-3.0-only` design, string-based item/token lifetimes, and indirect `pamsm`
+crate patching.
+
+`archledger/pamlume` was built under `GPL-3.0-or-later` with zero transitive
+dependencies, explicit per-group traits (`Authentication`, `Account`,
+`Password`, `Session`), scoped callback borrows for tokens and typed module
+data, explicit `DF_1_NODELETE` linking on `pam_irlume.so`, and an explicit
+Linux-PAM 1.7.x lifetime and residency contract.
+
+### Decision
+
+Migrate `crates/irlume-pam` from `archledger/pam_sm_rust` (`pamsm 0.5.5`) to
+the GitHub-only `archledger/pamlume` repository:
+
+```text
+https://github.com/archledger/pamlume
+```
+
+- Pin `pamlume` in root `Cargo.toml` `[workspace.dependencies]` by full
+  40-character Git commit SHA (`8982f74df8257ec09bfb69dad43fed0da1899627`,
+  signed annotated tag `v0.1.0`, `src/` tree
+  `b78bbf32a523ca3bd0eff7bb94a79344221b4574`, GPG
+  `F35053398E3C80FE20891B82C10B8492BD7F30C6`). Never use a branch or tag as a
+  Cargo selector.
+- Remove `pamsm` from `[patch.crates-io]`, `crates/irlume-pam/Cargo.toml`,
+  `Cargo.lock`, `deny.toml` (`[sources].allow-git` and the `GPL-3.0-only`
+  exception), and `nix/package.nix`, replacing them with `pamlume` and its
+  exact Nix `outputHashes` entry.
+- Enforce the exact 40-character `pamlume` commit pin and the absence of
+  `pamsm` in `scripts/check-packaging-parity.sh`, and refresh the tracked
+  CycloneDX SBOM (`crates/irlume-pam/irlume-pam.cdx.json`).
+- Keep `crates/irlume-pam/build.rs` emitting `-Wl,-z,nodelete` (`DF_1_NODELETE`)
+  for `pam_irlume.so` and keep `session_state.rs` using the versioned module
+  data key `pam_irlume_session_v2`.
+- Keep `https://github.com/archledger/pam_sm_rust` public, protected, and
+  intact at `5cd182d42076bd4fd0a8c4367f042c6d641a2457` (`irlume-0.5.5-patch.2`)
+  for rollback and historical builds.
+
+### Scope and Linux-PAM compatibility note
+
+`pamlume` `0.1.0` targets Linux x86-64 with glibc and qualified Linux-PAM
+1.7.x runtime builds: Arch (`pam 1.7.3-1`, glibc `2.44+r95+ga19add984c22-1`),
+Fedora 44 (`pam-1.7.2-2.fc44`, glibc `2.43-9.fc44.x86_64`), Debian testing
+(`libpam0g 1.7.0-8`, glibc `2.43-7`), and Ubuntu 26.10 (`libpam0g
+1.7.0-5ubuntu4`, glibc `2.44-1ubuntu2.1`). Tested Linux-PAM releases below
+1.7.0 are outside the `pamlume` `0.1.0` qualification envelope: Ubuntu 22.04
+(`1.4.0-11ubuntu2.8`) predates both upstream `50ab1eda` (`v1.5.0`, `pam_end.c`
+private confdir cleanup) and `4e8af902` (`v1.6.0`, `pam_start.c` handler
+cleanup on initialization failure), and Ubuntu 24.04 (`1.5.3-5ubuntu5.7`)
+still predates `4e8af902`.
+
+### Verification before migration
+
+- Independent library, ABI, consumer, and `pam_wrapper` stack gates passed on
+  `pamlume` `0.1.0` (`src/` tree `b78bbf32a523ca3bd0eff7bb94a79344221b4574`;
+  prior maintenance of the `pamsm` fork involved reading that code, so this
+  record makes no formal clean-room claim).
+- Cross-distro matched runtime-library lifetime and residency qualification
+  passed in offline Arch-launched KVM guests across Arch Linux (`pam 1.7.3-1`),
+  Fedora 44 (`pam-1.7.2-2.fc44`), Debian testing (`libpam0g 1.7.0-8`), and
+  Ubuntu 26.10 (`libpam0g 1.7.0-5ubuntu4`).
+- Full-OS offline UEFI KVM install, upgrade, rollback, and uninstall
+  qualification passed on Arch Linux (`pam 1.7.3-1`) and Fedora 44
+  (`pam-1.7.2-1.fc44`, enforcing SELinux).
+- Controlled hardware acceptance passed on Fedora 44 KDE (enforcing SELinux,
+  `pam-1.7.2-2.fc44`, live `kde` and `plasmalogin` face grants and TPM keyring
+  reseal, zero SELinux AVCs and zero coredumps) and Arch/CachyOS (`pam 1.7.3-1.1`,
+  paired RGB+IR camera and TPM 2.0, isolated PAM service parity and timeout
+  coaching), followed by verified rollback to official `v0.18.0` packages.
+
+### Revert and rollback procedure
+
+- **Installed hosts:** downgrade or reinstall the official signed `irlume v0.18.0`
+  package (built against `archledger/pam_sm_rust` `5cd182d42076bd4fd0a8c4367f042c6d641a2457`,
+  which ships `pam_irlume.so` without `DF_1_NODELETE`), restart `irlumed`,
+  restart any long-lived PAM consumers that may have already loaded the
+  `DF_1_NODELETE`-marked migrated `pam_irlume.so` (display managers, greeters,
+  screen lockers, or polkit agents) or reboot the host so no resident mapping
+  survives across `dlopen`, and verify package file integrity (`rpm -V irlume`
+  on Fedora, `pacman -Qkk irlume` on Arch, `dpkg --verify irlume` on
+  Debian/Ubuntu).
+- **Source tree:** revert the migration commit cleanly with `git revert <commit>`,
+  restoring `pamsm` at `https://github.com/archledger/pam_sm_rust` rev
+  `5cd182d42076bd4fd0a8c4367f042c6d641a2457` in `Cargo.toml`, `Cargo.lock`,
+  `deny.toml`, `nix/package.nix`, `scripts/check-packaging-parity.sh`,
+  `crates/irlume-pam/irlume-pam.cdx.json`, and `crates/irlume-pam/`.
+  `archledger/pam_sm_rust` remains public and protected so revert builds work
+  without external intervention.

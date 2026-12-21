@@ -33,7 +33,8 @@
 //! fails (see `write_kde_fake_helper`). If the tools are missing, most
 //! tests return early with a note on stderr, unless `IRLUME_REQUIRE_PAM_TOOLS`
 //! is set to anything but empty or `0` (the CI lanes use `1`): then they
-//! fail. The COSMIC ones in `pamwrap/cosmic.rs` fail either way.
+//! fail. `pamwrap_reseal_clears_before_locality_check_and_recovers` and the
+//! COSMIC ones in `pamwrap/cosmic.rs` fail either way.
 //!
 //! What pamtester cannot drive: `pam_sm_setcred` (pamtester has no `setcred`
 //! operation; the module's is a constant `SUCCESS` one-liner) and the
@@ -4621,6 +4622,92 @@ fn pamwrap_no_face_attempt_begin_discards_previous_password() {
 
 #[test]
 #[ignore = "needs pam_wrapper + pamtester + cc (CI installs them)"]
+fn pamwrap_reseal_clears_before_locality_check_and_recovers() {
+    const SERVICE: &str = "irlume-locality";
+    const FIRST: &[u8] = b"synthetic-old-password";
+    const THIRD: &[u8] = b"synthetic-new-password";
+    let h = Harness::try_new("reseal-locality").expect("reseal locality test requires PAM tools");
+    let log = serve(&h.socket, |req| match req {
+        Request::ResealPassword { .. } => Response::PasswordResealed {
+            armed: true,
+            changed: false,
+        },
+        Request::UnsealKeyring { .. } => Response::KeyringUnlockNotNeeded,
+        _ => Response::Error("unexpected request".into()),
+    });
+    h.write_service(
+        SERVICE,
+        &[
+            format!(
+                "auth [success=ok default=die] {} locality",
+                compile_pam_fixture(&h, "attempt_token").display()
+            ),
+            h.auth_line("optional", "reseal"),
+            h.auth_line("optional", "keyring"),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+
+    let run = |ops: &[&str]| {
+        let (ok, _) = h.run(SERVICE, ops, "", None);
+        assert!(ok, "synthetic locality transaction failed");
+        std::mem::take(&mut *log.lock().unwrap())
+    };
+    let session_query = |req: &Request, evidence: bool| {
+        matches!(
+            req,
+            Request::UnsealKeyring {
+                user,
+                service: Some(service),
+                have_password,
+                auth_phase: false,
+            } if user == "tester" && service == SERVICE && *have_password == evidence
+        )
+    };
+    let resealed = |requests: &[Request], expected: &[u8]| {
+        matches!(
+            requests,
+            [Request::ResealPassword { user, password, .. }, query]
+                if user == "tester" && password.expose() == expected && session_query(query, true)
+        )
+    };
+
+    assert!(
+        run(&["authenticate"; 3]).is_empty(),
+        "authentication contacted the daemon"
+    );
+    assert!(
+        resealed(&run(&["authenticate", "open_session"]), FIRST),
+        "initial local session must reseal its input before the query"
+    );
+    let recovery = [
+        "authenticate",
+        "authenticate",
+        "authenticate",
+        "open_session",
+    ];
+    assert!(
+        resealed(&run(&recovery), THIRD),
+        "recovered local session must reseal only its own input before the query"
+    );
+
+    let declined = run(&["authenticate", "authenticate", "open_session"]);
+    assert!(
+        !declined.iter().any(|req| matches!(
+            req,
+            Request::ResealPassword { password, .. } if password.expose() == FIRST
+        )),
+        "earlier reseal state survived locality decline"
+    );
+    assert!(
+        matches!(declined.as_slice(), [query] if session_query(query, false)),
+        "declined session must send only one query without password evidence"
+    );
+}
+
+#[test]
+#[ignore = "needs pam_wrapper + pamtester + cc (CI installs them)"]
 fn pamwrap_nested_attempt_marker_preserves_outer_credentials() {
     let Some(h) = Harness::try_new("nested-begin") else {
         return;
@@ -4683,7 +4770,7 @@ fn pamwrap_gnome_stash_is_bound_to_pam_identity() {
                 h.auth_line("sufficient", "unseal"),
                 "auth required pam_deny.so".into(),
                 format!(
-                    "session required {} {change}",
+                    "session [success=ok default=die] {} {change}",
                     wallet_token_guard(&h).display()
                 ),
                 format!("session optional {} reseal", h.module.display()),
@@ -4709,6 +4796,50 @@ fn pamwrap_gnome_stash_is_bound_to_pam_identity() {
             [Request::UnsealPassword { .. }]
         ));
     }
+    let Some(mut h) = Harness::try_new("bound-gnome-guard-stop") else {
+        return;
+    };
+    let reqs = serve(&h.socket, |_| gnome_token());
+    h.set_gkr_unlock(write_gkr_fake_helper(&h.root, "exit3"));
+    h.write_service(
+        "irlume-bound-gnome-stop",
+        &[
+            "auth required pam_permit.so".into(),
+            format!("session required {}", h.set_items.display()),
+            format!(
+                "session [success=ok default=die] {} service=another-login",
+                wallet_token_guard(&h).display()
+            ),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+    let (ok, out) = h.run(
+        "irlume-bound-gnome-stop",
+        &["authenticate", "open_session"],
+        "",
+        Some("synthetic-guard-reject"),
+    );
+    assert!(
+        out.contains("successfully authenticated"),
+        "guard-stop control must reach open_session: {out}"
+    );
+    assert!(
+        out.contains("Cannot make/remove an entry for the specified session"),
+        "guard-stop control must fail with the guard's session error: {out}"
+    );
+    assert!(
+        !ok,
+        "a failing identity guard must terminate the private session stack: {out}"
+    );
+    assert!(
+        reqs.lock().unwrap().is_empty(),
+        "the session reseal hook must not run after a failing identity guard"
+    );
+    assert!(
+        gkr_record(&h, "gkr-argv").is_empty(),
+        "a failing identity guard must deliver no token"
+    );
 }
 
 #[test]
@@ -4832,13 +4963,15 @@ fn pamwrap_deferred_wallet_survives_session_data_failure_without_requery() {
 /// A genuine face match on a cold login must not need a password just because
 /// logind has not created the user's runtime directory during authentication.
 /// The same key is delivered once when the session becomes ready, without a
-/// second credential request. Exercise both generated greeter controls.
+/// second credential request. Exercise both generated greeter controls and an
+/// intervening auth `reseal` on the substack success path.
 #[test]
 #[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
 fn pamwrap_kde_wallet_face_cold_login_delivers_in_session() {
-    for (name, control, landing) in [
-        ("include", "sufficient", false),
-        ("substack", "[success=1 default=ignore]", true),
+    for (name, control, landing, auth_reseal) in [
+        ("include", "sufficient", false, false),
+        ("substack", "[success=1 default=ignore]", true, false),
+        ("substack-reseal", "[success=1 default=ignore]", true, true),
     ] {
         let Some(mut h) = Harness::try_new(&format!("face-cold-{name}")) else {
             return;
@@ -4871,7 +5004,11 @@ fn pamwrap_kde_wallet_face_cold_login_delivers_in_session() {
             h.auth_line(control, "unseal ondemand kr defer_wallet"),
             "auth required pam_deny.so".into(),
         ];
-        if landing {
+        if auth_reseal {
+            lines.push(h.auth_line("[ignore=1 default=ignore]", "reseal"));
+            lines.push("auth requisite pam_deny.so".into());
+            lines.push("auth required pam_permit.so".into());
+        } else if landing {
             lines.push("auth optional pam_permit.so".into());
         }
         lines.extend([
@@ -4924,6 +5061,42 @@ fn pamwrap_kde_wallet_face_cold_login_delivers_in_session() {
             ),
             "a deferred face key must not require a second unseal"
         );
+        if auth_reseal {
+            std::fs::remove_file(h.root.join("session-ready")).unwrap();
+            std::fs::remove_file(&log).unwrap();
+            reqs.lock().unwrap().clear();
+            h.write_service(
+                "irlume-face-cold-reseal-probe",
+                &[
+                    h.auth_line(control, "unseal ondemand kr defer_wallet"),
+                    "auth sufficient pam_permit.so".into(),
+                    h.auth_line("[ignore=die default=ignore]", "reseal"),
+                    "auth required pam_permit.so".into(),
+                ],
+            );
+            let (probe_ok, probe_out) = h.run(
+                "irlume-face-cold-reseal-probe",
+                &["authenticate"],
+                "\n",
+                None,
+            );
+            assert!(
+                !probe_ok,
+                "negative control must deny when auth reseal is reached and returns IGNORE: {probe_out}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                "notready tester 56\n",
+                "negative control must reach the deferred face unseal line: {probe_out}"
+            );
+            assert!(
+                matches!(
+                    reqs.lock().unwrap().as_slice(),
+                    [Request::UnsealPassword { .. }]
+                ),
+                "negative control must make one unseal request"
+            );
+        }
     }
 }
 
@@ -4950,7 +5123,7 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
                 h.auth_line("sufficient", "unseal defer_wallet"),
                 "auth required pam_deny.so".into(),
                 format!(
-                    "session required {} {change}",
+                    "session [success=ok default=die] {} {change}",
                     wallet_token_guard(&h).display()
                 ),
                 format!("session optional {} reseal", h.module.display()),
@@ -4976,6 +5149,55 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
             [Request::UnsealPassword { .. }]
         ));
     }
+    let Some(mut h) = Harness::try_new("bound-wallet-guard-stop") else {
+        return;
+    };
+    let reqs = serve(&h.socket, |_| Response::PasswordUnsealed {
+        secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
+        kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+    });
+    let log = h.root.join("deliveries.log");
+    let counter = h.root.join("deliveries.count");
+    h.set_kwallet_init(write_kde_fake_helper(&h.root, &log, &counter, "cold"));
+    h.write_service(
+        "irlume-bound-wallet-stop",
+        &[
+            "auth required pam_permit.so".into(),
+            format!("session required {}", h.set_items.display()),
+            format!(
+                "session [success=ok default=die] {} service=another-login",
+                wallet_token_guard(&h).display()
+            ),
+            format!("session optional {} reseal", h.module.display()),
+            "session required pam_permit.so".into(),
+        ],
+    );
+    let (ok, out) = h.run(
+        "irlume-bound-wallet-stop",
+        &["authenticate", "open_session"],
+        "",
+        Some("synthetic-guard-reject"),
+    );
+    assert!(
+        out.contains("successfully authenticated"),
+        "guard-stop control must reach open_session: {out}"
+    );
+    assert!(
+        out.contains("Cannot make/remove an entry for the specified session"),
+        "guard-stop control must fail with the guard's session error: {out}"
+    );
+    assert!(
+        !ok,
+        "a failing identity guard must terminate the private session stack: {out}"
+    );
+    assert!(
+        reqs.lock().unwrap().is_empty(),
+        "the session reseal hook must not run after a failing identity guard"
+    );
+    assert!(
+        !log.exists(),
+        "a failing identity guard must not invoke the wallet helper"
+    );
 }
 
 #[test]

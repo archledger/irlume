@@ -98,6 +98,10 @@ argon2     = "0.6"      # Argon2id KDF for the recovery passphrase
 pbkdf2     = { version = "0.13", default-features = false, features = ["hmac"] }  # PBKDF2-HMAC-SHA512: the KDE wallet key ksecretd expects
 rand       = "0.10"      # CSPRNG for template keys, nonces, recovery salts
 libc       = "0.2"      # mlock/madvise (memlock), NSS getpwnam_r, SO_PEERCRED
+# archledger/pamlume @ main, signed tag v0.1.0 (ADR-0012 2026-12-21 amendment):
+# zero-dependency Linux-PAM service module interface (GPL-3.0-or-later).
+# GitHub-only distribution (publish = false); pinned by exact 40-char rev.
+pamlume = { git = "https://github.com/archledger/pamlume", rev = "8982f74df8257ec09bfb69dad43fed0da1899627" }
 dbus       = "0.9.12"   # system bus (irlumed, irlume uninstall RefUnit pin) and user bus (irlume-gkr-unlock)
 udev       = { version = "0.9.3", features = ["send"] } # persistent V4L2 hotplug monitor + sysfs snapshots
 rustfft    = "6"        # 2D FFT for the RGB-only moiré/screen-replay PAD cue
@@ -124,9 +128,9 @@ zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 # secrecy = "0.10"                                             # never adopted;
 #           secrets use irlume-common's SecretBytes and zeroize::Zeroizing.
 #
-# tss-esapi and pamsm used to sit in this block as "enable as you build". Both
-# have been live for a long time: tss-esapi above, pamsm in
-# crates/irlume-pam/Cargo.toml.
+# tss-esapi and the PAM binding used to sit in this block as "enable as you
+# build". Both are live workspace dependencies above (`tss-esapi` patched below
+# and `pamlume` pinned directly in `[workspace.dependencies]`).
 
 [profile.release]
 lto = true
@@ -163,13 +167,4 @@ strip = true
 # policy commands to required_session_1 only as an 8.0 break (PR #624). Only move to
 # a plain crates.io release after that release exists AND passes the HW round-trip.
 [patch.crates-io]
-# archledger/pam_sm_rust @ irlume-patches, signed tag irlume-0.5.5-patch.2:
-# the irlume-maintained fork of rcatolino/pam_sm_rust 0.5.5 (ADR-0012). The
-# fork removes the unsafe response-returning conversation path, validates all
-# six pam_sm_* entrypoints, confines handles to callback threads, and stores
-# module secrets zeroized (PamSecretBytes). GitHub-only distribution; no
-# crates.io package, so this exact-rev Git pin is the only selector. Cargo.lock
-# freezes the rev, and the fork branch is protected against force-push and
-# deletion. Bump = re-tag, review the delta, update this rev.
-pamsm = { git = "https://github.com/archledger/pam_sm_rust", rev = "5cd182d42076bd4fd0a8c4367f042c6d641a2457" }
 tss-esapi = { git = "https://github.com/archledger/rust-tss-esapi", rev = "7567f6048d2bcb42779e80c0dad90e7eacf6185c" }

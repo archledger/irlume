@@ -2,8 +2,8 @@
 
 [licenses]
 # Every dependency license must be on this list or the build fails. All entries
-# are OSI-permissive or GPL-compatible; GPL-3.0 is present because irlume itself
-# is GPL-3.0-or-later and the pamsm PAM binding is GPL-3.0-only. No non-commercial
+# are OSI-permissive or GPL-compatible; GPL-3.0-or-later is present because
+# irlume itself and pamlume are GPL-3.0-or-later. No non-commercial
 # or network-copyleft (AGPL/SSPL/Commons-Clause) license is allowed.
 allow = [
     "MIT",
@@ -17,8 +17,7 @@ allow = [
     "Unicode-3.0",
     "0BSD",
     "LGPL-2.1-or-later",
-    "GPL-3.0-only",    # pamsm fork (archledger/pam_sm_rust); canonical SPDX form
-    "GPL-3.0-or-later", # irlume's own crates
+    "GPL-3.0-or-later", # irlume's own crates and pamlume (archledger/pamlume)
 ]
 # Do not fail when an allowed license happens to be unused after a dep bump.
 unused-allowed-license = "allow"
@@ -60,13 +59,13 @@ multiple-versions = "warn"
 
 [sources]
 # The workspace intentionally has exactly two git sources, each pinned by
-# commit: the tss-esapi fork, the pamsm fork (archledger/pam_sm_rust,
-# ADR-0012; see the [patch] comments in Cargo.toml).
+# commit: the tss-esapi fork and pamlume (archledger/pamlume,
+# ADR-0012 amendment; see Cargo.toml).
 # Any other git or non-crates.io source appearing
 # in the tree should fail CI until it is reviewed and listed here.
 unknown-git = "deny"
 unknown-registry = "deny"
 allow-git = [
     "https://github.com/archledger/rust-tss-esapi",
-    "https://github.com/archledger/pam_sm_rust",
+    "https://github.com/archledger/pamlume",
 ]

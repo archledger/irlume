@@ -14,7 +14,7 @@ Two Rust dependencies are pinned by exact commit revision in [Cargo.toml](../../
 
 | Crate | Repository | Purpose |
 |:--|:--|:--|
-| `pamsm` | `github.com/archledger/pam_sm_rust` ([ADR-0012](../architecture/adr/0012-maintain-pamsm-github-fork.md)) | Maintained PAM service module FFI bindings |
+| `pamlume` | `github.com/archledger/pamlume` ([ADR-0012](../architecture/adr/0012-maintain-pamsm-github-fork.md)) | Maintained Linux-PAM service module FFI bindings |
 | `tss-esapi` | `github.com/archledger/rust-tss-esapi` | TPM 2.0 ESAPI bindings with project patches |
 
 For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), run `mkdir -p .cargo && cargo vendor --locked vendor > .cargo/config.toml` (or merge its source-replacement output into your existing Cargo configuration; see [`scripts/build-ppa-source.sh`](../../scripts/build-ppa-source.sh)) during source tarball preparation, then build with `--offline --locked` (or `--frozen --offline`). See [REPRODUCIBILITY.md](../security/REPRODUCIBILITY.md) for exact pinned inputs.
@@ -43,7 +43,7 @@ Packages must **never** wire `pam_irlume.so` into `/etc/pam.d/*` automatically d
 ## Verification commands for packagers
 
 ```sh
-# 1. Verify cross-lane declaration parity (helpers, units, tmpfiles, udev, AppArmor, pamsm pin, hardware matrix)
+# 1. Verify cross-lane declaration parity (helpers, units, tmpfiles, udev, AppArmor, pamlume pin, hardware matrix)
 bash scripts/check-packaging-parity.sh
 
 # 2. Verify a downloaded release asset set (GPG signature, SHA256SUMS, package layout, no /home builder paths)

@@ -34,40 +34,139 @@ python3 scripts/test-desktop-integration.py || fail=1
 python3 scripts/test-lightdm-packaging.py || fail=1
 echo
 
-echo "== pamsm consumed from the maintained fork only =="
-# pamsm comes from the archledger/pam_sm_rust fork at an exact commit. The
-# in-tree vendored copy is gone; a source-complete build means Cargo can fetch
-# that exact rev offline once vendored. A moving selector (branch =) would
-# make "exact" a lie, so the rev is asserted, not just the URL.
-PAMSM_URL='https://github.com/archledger/pam_sm_rust'
-PAMSM_REV="$(sed -n "s|^pamsm = { git = \"$PAMSM_URL\", rev = \"\([0-9a-f]\{40\}\)\" }$|\1|p" Cargo.toml)"
-if [ -n "$PAMSM_REV" ]; then
-  printf '  ok    %s\n' "Cargo.toml pamsm fork pin ${PAMSM_REV:0:10}"
-else
-  printf '  MISS  %s\n' 'Cargo.toml pamsm exact 40-char fork rev'
-  fail=1
-fi
-if grep -qF "git+$PAMSM_URL?rev=$PAMSM_REV#$PAMSM_REV" Cargo.lock; then
-  printf '  ok    %s\n' 'Cargo.lock pamsm resolves to the same rev'
-else
-  printf '  MISS  %s\n' 'Cargo.lock pamsm fork rev'
-  fail=1
-fi
-if grep -Eq 'pamsm = \{ git = "[^"]*", branch = ' Cargo.toml; then
-  printf '  MISS  %s\n' 'pamsm must not use a moving branch selector'
-  fail=1
-fi
+echo "== pamlume consumed from the maintained GitHub repo only =="
+# pamlume comes from archledger/pamlume at an exact commit (ADR-0012 amendment).
+# Parse all manifests and lockfiles structurally with tomllib so misplaced
+# sections, key reordering, member overrides, duplicate lock entries, or any
+# re-introduced pamsm dependency fail closed.
+python3 - <<'PY' || fail=1
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+PAMLUME_URL = "https://github.com/archledger/pamlume"
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+errors = []
+
+root_manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+ws_deps = root_manifest.get("workspace", {}).get("dependencies", {})
+pamlume_spec = ws_deps.get("pamlume")
+rev = None
+if (
+    isinstance(pamlume_spec, dict)
+    and set(pamlume_spec.keys()) == {"git", "rev"}
+    and pamlume_spec.get("git") == PAMLUME_URL
+    and isinstance(pamlume_spec.get("rev"), str)
+    and HEX40.fullmatch(pamlume_spec["rev"])
+):
+    rev = pamlume_spec["rev"]
+    print(f"  ok    Cargo.toml [workspace.dependencies] pamlume pin {rev[:10]}")
+else:
+    print("  MISS  Cargo.toml [workspace.dependencies] pamlume exact 40-char rev (git+rev only)")
+    errors.append("root-pamlume-pin")
+
+def iter_dep_tables(doc):
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        tbl = doc.get(section)
+        if isinstance(tbl, dict):
+            yield section, tbl
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        for target_name, target_doc in targets.items():
+            if not isinstance(target_doc, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                tbl = target_doc.get(section)
+                if isinstance(tbl, dict):
+                    yield f"target.{target_name}.{section}", tbl
+
+manifests = [Path("Cargo.toml"), *sorted(Path("crates").glob("*/Cargo.toml"))]
+if Path("fuzz/Cargo.toml").exists():
+    manifests.append(Path("fuzz/Cargo.toml"))
+
+pamsm_hits = []
+pamlume_member_errors = []
+for manifest in manifests:
+    doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    if "pamsm" in doc.get("workspace", {}).get("dependencies", {}):
+        pamsm_hits.append(f"{manifest}:workspace.dependencies")
+    patch = doc.get("patch")
+    if isinstance(patch, dict):
+        for source, entries in patch.items():
+            if not isinstance(entries, dict):
+                continue
+            if "pamsm" in entries:
+                pamsm_hits.append(f"{manifest}:patch.{source}")
+            if "pamlume" in entries:
+                pamlume_member_errors.append(f"{manifest}:patch.{source} must not patch pamlume")
+    for sec, tbl in iter_dep_tables(doc):
+        if "pamsm" in tbl:
+            pamsm_hits.append(f"{manifest}:{sec}")
+        if "pamlume" in tbl:
+            entry = tbl["pamlume"]
+            if manifest == Path("crates/irlume-pam/Cargo.toml") and sec == "dependencies":
+                if not (isinstance(entry, dict) and entry == {"workspace": True}):
+                    pamlume_member_errors.append(
+                        f"{manifest}:{sec}.pamlume must be workspace = true only"
+                    )
+            else:
+                if not (isinstance(entry, dict) and entry == {"workspace": True}):
+                    pamlume_member_errors.append(
+                        f"{manifest}:{sec}.pamlume must inherit workspace = true (no direct git/branch/tag/path/rev)"
+                    )
+
+pam_doc = tomllib.loads(Path("crates/irlume-pam/Cargo.toml").read_text(encoding="utf-8"))
+if pam_doc.get("dependencies", {}).get("pamlume") == {"workspace": True}:
+    print("  ok    crates/irlume-pam/Cargo.toml consumes pamlume via workspace = true")
+else:
+    print("  MISS  crates/irlume-pam/Cargo.toml must consume pamlume via workspace = true")
+    errors.append("member-pamlume-workspace")
+
+if pamlume_member_errors:
+    for msg in pamlume_member_errors:
+        print(f"  MISS  {msg}")
+    errors.append("pamlume-member-policy")
+
+lock_doc = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+lock_pkgs = lock_doc.get("package", [])
+pamlume_pkgs = [p for p in lock_pkgs if p.get("name") == "pamlume"]
+expected_source = f"git+{PAMLUME_URL}?rev={rev}#{rev}" if rev else None
+if len(pamlume_pkgs) == 1 and expected_source and pamlume_pkgs[0].get("source") == expected_source:
+    print("  ok    Cargo.lock resolves a single pamlume package at the same rev")
+else:
+    print("  MISS  Cargo.lock must contain exactly one pamlume package matching Cargo.toml rev")
+    errors.append("lock-pamlume")
+
+lock_pamsm = [p for p in lock_pkgs if p.get("name") == "pamsm"]
+fuzz_lock_pamsm = []
+if Path("fuzz/Cargo.lock").exists():
+    fuzz_lock = tomllib.loads(Path("fuzz/Cargo.lock").read_text(encoding="utf-8"))
+    fuzz_lock_pamsm = [p for p in fuzz_lock.get("package", []) if p.get("name") == "pamsm"]
+
+if pamsm_hits or lock_pamsm or fuzz_lock_pamsm:
+    print(
+        f"  MISS  pamsm must be absent (manifests={pamsm_hits}, "
+        f"Cargo.lock={len(lock_pamsm)}, fuzz/Cargo.lock={len(fuzz_lock_pamsm)})"
+    )
+    errors.append("pamsm-present")
+else:
+    print("  ok    pamsm absent from all manifests, Cargo.lock, and fuzz/Cargo.lock")
+
+if errors:
+    sys.exit(1)
+PY
 if [ -e third_party/pamsm-0.5.5 ]; then
-  printf '  MISS  %s\n' 'third_party/pamsm-0.5.5 must be absent (fork replaces it)'
+  printf '  MISS  %s\n' 'third_party/pamsm-0.5.5 must be absent (pamlume replaces it)'
   fail=1
 else
   printf '  ok    %s\n' 'third_party/pamsm-0.5.5 absent'
 fi
-if grep -q 'pamsm' .gitattributes; then
-  printf '  MISS  %s\n' '.gitattributes still carries a pamsm exception'
+if [ -f .gitattributes ] && grep -Eq 'pamsm|pamlume' .gitattributes; then
+  printf '  MISS  %s\n' '.gitattributes still carries a pamsm/pamlume exception'
   fail=1
 else
-  printf '  ok    %s\n' '.gitattributes has no pamsm exception'
+  printf '  ok    %s\n' '.gitattributes has no pamsm/pamlume exception'
 fi
 echo
 

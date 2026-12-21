@@ -307,16 +307,17 @@ documentation applies; it does not bypass the generation or link checks.
    verified password reset or an admin reset clears it, never a mode switch,
    cooldown or reboot (THREAT_MODEL.md "Intent, throttling, and privilege
    elevation").
-10. **Pinned dependencies.** `pamsm` and `tss-esapi` are pinned by commit (`rev`) in
-    the root `Cargo.toml` `[patch.crates-io]`, never by branch or tag (ADR-0012);
+10. **Pinned dependencies.** `pamlume` is pinned by commit (`rev`) in the root
+    `Cargo.toml` `[workspace.dependencies]` and `tss-esapi` is pinned by commit
+    (`rev`) in `[patch.crates-io]`, never by branch or tag (ADR-0012);
     `fuzz/Cargo.toml` repeats the tss-esapi patch by branch, frozen by
     `fuzz/Cargo.lock`. `edgefirst-tflite` is pinned to registry `=0.11.2`;
     `Cargo.lock` pins the reviewed wrapper/sys versions and checksums, and
     `fuzz/Cargo.lock` holds neither crate nor `zip`
     (#1103, #1339, [docs/research/tflite-0.11.2-audit.md](docs/research/tflite-0.11.2-audit.md)).
     Keep the graph guards and ZIP >= 9.0.5 floor when updating this pair.
-    A tss-esapi bump updates both lockfiles, a tflite or pamsm bump only
-    `Cargo.lock`; fork revision changes also update `nix/package.nix`
+    A tss-esapi bump updates both lockfiles, a tflite or pamlume bump only
+    `Cargo.lock`; Git revision changes also update `nix/package.nix`
     `outputHashes`. Registry packages need no Git output hash.
 
 ## Security and privacy

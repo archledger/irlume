@@ -1301,7 +1301,7 @@ version = "0.18.0"
 dependencies = [
  "irlume-common",
  "libc",
- "pamsm",
+ "pamlume",
  "serde_json",
  "zeroize",
 ]
@@ -1837,13 +1837,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "pamsm"
-version = "0.5.5"
-source = "git+https://github.com/archledger/pam_sm_rust?rev=5cd182d42076bd4fd0a8c4367f042c6d641a2457#5cd182d42076bd4fd0a8c4367f042c6d641a2457"
-dependencies = [
- "bitflags 2.13.2",
- "zeroize",
-]
+name = "pamlume"
+version = "0.1.0"
+source = "git+https://github.com/archledger/pamlume?rev=8982f74df8257ec09bfb69dad43fed0da1899627#8982f74df8257ec09bfb69dad43fed0da1899627"
 
 [[package]]
 name = "parking_lot"

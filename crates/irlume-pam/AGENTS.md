@@ -31,8 +31,8 @@ login or locks a person out. It is critical-tier
   user/service-bound PAM data when only the runtime directory is missing.
   It requires a matching `reseal` session consumer and never sets AUTHTOK.
 - Keep every implemented entry point inside `firewall`, which maps a panic to
-  `PAM_IGNORE`; without it the pinned pamsm dispatcher returns the panic as
-  `PAM_ABORT`, a third abort path.
+  `PAM_IGNORE`; without it the pinned `pamlume` dispatcher returns the panic as
+  `PAM_SYSTEM_ERR` instead of cascading cleanly to the password module.
 - Decide `PAM_SUCCESS` only in explicit arms: a match on an irlume enum that can
   yield `SUCCESS` has no catch-all (`code_for` on `Released`), and a `_ =>` arm
   on a daemon reply returns only `PAM_IGNORE` (`try_verify`). A catch-all that
@@ -112,7 +112,7 @@ login or locks a person out. It is critical-tier
   honoring `IntentAttestation::PolicyWaived` (ADR-0018).
 - Every copy the module makes of a secret (`PAM_AUTHTOK`, released secrets)
   must be zeroized: hold it in `SecretBytes` (the `session_state` PAM-data
-  slot stores them that way) or in `Zeroizing` (the `set_authtok` `CString`
+  slot stores them that way) or in `Zeroizing` (the `set_token` `CString`
   from `secret_cstring`, which also wipes the copy a rejected one leaves).
   Never log one. A GNOME keyring token never rides `PAM_AUTHTOK`
   (`session_state`).
@@ -158,11 +158,13 @@ login or locks a person out. It is critical-tier
     `PAM_RHOST`, `PAM_XDISPLAY` and `PAM_TTY` from what they pass on
     (`remove_remote_env`), so the suite runs the same over SSH; set a marker
     on purpose with `run_with_env`.
-  - Without pamtester or libpam_wrapper.so each ignored `tests/pamwrap.rs`
-    test returns early and passes (libtest hides its "skipping" note), and the
-    COSMIC tests fail, so a filtered run that leaves them out tests no PAM
-    stack. `IRLUME_REQUIRE_PAM_TOOLS=1`, set in the CI PAM lanes, makes each of
-    those tests fail instead; set it, as above, before you report a pass.
+  - Without pamtester or libpam_wrapper.so most ignored `tests/pamwrap.rs`
+    tests return early and pass (libtest hides its "skipping" note), while
+    `pamwrap_reseal_clears_before_locality_check_and_recovers` and the COSMIC
+    tests fail even without `IRLUME_REQUIRE_PAM_TOOLS=1`, so a filtered run
+    that leaves them out tests no PAM stack. `IRLUME_REQUIRE_PAM_TOOLS=1`, set
+    in the CI PAM lanes, makes every ignored test fail instead; set it, as
+    above, before you report a pass.
     `nix develop` has neither tool. The COSMIC tests compile a C driver, and
     the `tests/pamwrap.rs` tests that use a `tests/pamwrap/*.c` fixture
     compile it (`cc`, libpam headers).

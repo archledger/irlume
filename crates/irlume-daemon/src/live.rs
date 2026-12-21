@@ -308,7 +308,11 @@ impl LiveState {
             daemon_instance: self.0.instance,
             daemon_uptime_ms: now_ms,
             state_revision: inner.revision_for(peer_uid),
-            stage: inner.stage,
+            stage: if inner.stage == LiveStage::Ready && irlume_auth::capture_blocked() {
+                LiveStage::CaptureBlocked
+            } else {
+                inner.stage
+            },
             worker,
             background: inner
                 .background

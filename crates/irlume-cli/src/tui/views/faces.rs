@@ -283,7 +283,7 @@ impl App {
                 ("a", "improve"),
                 ("n", "rename"),
                 ("d", "delete"),
-                ("i", "test"),
+                ("i", "test RGB"),
             ],
             area.width,
         );

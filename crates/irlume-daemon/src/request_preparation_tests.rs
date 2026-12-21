@@ -597,13 +597,25 @@ mod request_preparation_gates {
         let expected = request.prepared_camera_lease().unwrap();
         let store = irlume_auth::QualificationStore::system();
         let attempt = publication_attempt();
-        let record = save_selected_capture_qualification(&store, attempt.clone(), None, Some(&expected)).unwrap();
+        let control = irlume_auth::CaptureControl::with_progress(irlume_auth::no_progress());
+        let record = save_selected_capture_qualification(&store, attempt.clone(), None, Some(&expected), &control).unwrap();
         assert_eq!(record.revision(), 1);
         let record_path = std::fs::read_dir(sb.dir.join("capture-qualifications")).unwrap()
             .map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|ext| ext == "json")).unwrap();
         let before = std::fs::read(&record_path).unwrap();
+        let cancelled = irlume_auth::CaptureControl::new(irlume_auth::no_progress(), std::sync::Arc::new(|| true));
+        let expired = control.clone().with_deadline(Some(std::time::Instant::now()));
+        for selection in [None, Some(&expected)] {
+            for stopped in [&cancelled, &expired] {
+                assert!(matches!(
+                    save_selected_capture_qualification(&store, attempt.clone(), Some(1), selection, stopped),
+                    Err(irlume_auth::QualificationStoreError::PublicationRefused(_))
+                ));
+                assert_eq!(std::fs::read(&record_path).unwrap(), before);
+            }
+        }
         recorder.invalidation_observer()();
-        assert!(matches!(save_selected_capture_qualification(&store, attempt.clone(), Some(1), Some(&expected)),
+        assert!(matches!(save_selected_capture_qualification(&store, attempt.clone(), Some(1), Some(&expected), &control),
             Err(irlume_auth::QualificationStoreError::PublicationRefused(_))));
         assert_eq!(std::fs::read(record_path).unwrap(), before);
         assert_eq!(store.load(attempt.context()).unwrap().unwrap().revision(), 1);

@@ -1773,6 +1773,7 @@ fn serve_tpm(sb: &Sandbox, tpm: FakeTpm) -> std::sync::Arc<std::sync::Mutex<Vec<
             apparmor: None,
             split_trust: None,
             model_cache: None,
+            capture_blocked: None,
         },
         (FakeTpm::Read, Request::TpmReadiness) => readiness(Ok(TpmIdentity {
             manufacturer: "SW".into(),
@@ -4230,6 +4231,7 @@ fn login_changes_on_nixos_name_the_module_and_touch_nothing() {
             apparmor: None,
             split_trust: None,
             model_cache: None,
+            capture_blocked: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -4813,6 +4815,7 @@ impl LegacyLogin {
                 apparmor: None,
                 split_trust: None,
                 model_cache: None,
+                capture_blocked: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -5627,6 +5630,7 @@ session    optional                     pam_irlume.so reseal\n";
             apparmor: None,
             split_trust: None,
             model_cache: None,
+            capture_blocked: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5826,6 +5830,7 @@ impl LightdmBed {
                 apparmor: None,
                 split_trust: None,
                 model_cache: None,
+                capture_blocked: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -6605,6 +6610,7 @@ fn status_takes_the_camera_pair_from_the_daemon_not_a_local_probe() {
             apparmor: None,
             split_trust: None,
             model_cache: None,
+            capture_blocked: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -8071,6 +8077,7 @@ fn setup_walks_every_step_noninteractively() {
             apparmor: None,
             split_trust: None,
             model_cache: None,
+            capture_blocked: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
             backend_generation: None,

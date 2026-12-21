@@ -669,6 +669,19 @@ impl App {
     }
 
     pub(super) fn on_action(&mut self, code: KeyCode) {
+        if self.capture_blocked()
+            && matches!(
+                (self.screen, code),
+                (_, KeyCode::Char('i'))
+                    | (SC_CAMERAS, KeyCode::Char('t' | 's'))
+                    | (SC_REPAIR, KeyCode::Char('l'))
+                    | (SC_WELCOME | SC_PROFILES, KeyCode::Char('e'))
+                    | (SC_PROFILES, KeyCode::Char('a'))
+            )
+        {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
         match (self.screen, code) {
             // Hub: Enter opens the selected section (the summary IS the nav).
             (SC_WELCOME, KeyCode::Enter) => {
@@ -957,7 +970,7 @@ impl App {
                 self.confirm = Some((
                     concat!(
                         "Tune capture mode? This holds the camera and fires the ",
-                        "IR emitter for up to a minute, then stores the verdict ",
+                        "IR emitter for up to a minute. Shutdown can take longer. A completed run stores the verdict ",
                         "for this exact camera and connection context. Your password will be ",
                         "requested."
                     )
@@ -1298,6 +1311,10 @@ impl App {
     /// disabled by distro preset policy). The enroll intent is remembered and
     /// resumes automatically once the daemon answers.
     pub(super) fn daemon_gate(&mut self, resume: ResumeEnroll) -> bool {
+        if self.capture_blocked() {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return false;
+        }
         if self.daemon_up {
             return true;
         }
@@ -1351,7 +1368,7 @@ impl App {
             return;
         }
         self.start_async(
-            "Test Recognition",
+            "Test Recognition (RGB)",
             OpTag::Identify,
             Request::IdentifyFor {
                 user: self.user.clone(),
@@ -1491,6 +1508,10 @@ impl App {
     }
 
     pub(super) fn prepare_action(&mut self, invocation: actions::Invocation) {
+        if self.capture_blocked() && invocation.uses_camera() {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
         if let Some(field) = invocation.action.fields.get(invocation.values.len()) {
             self.input = Some((
                 field.label.into(),
@@ -2297,7 +2318,7 @@ impl App {
                 ],
                 ("e", _, _) => &[
                     ("e", "Enroll Face"),
-                    ("i", "Test Recognition"),
+                    ("i", "Test Recognition (RGB)"),
                     ("u", "Update…"),
                     ("r", "Refresh Status"),
                     ("enter", "Open Selected Section"),
@@ -2307,7 +2328,7 @@ impl App {
                     ("w", "Connect Login…"),
                     ("c", "Set Recovery…"),
                     ("x", "Dismiss Checklist"),
-                    ("i", "Test Recognition"),
+                    ("i", "Test Recognition (RGB)"),
                     ("u", "Update…"),
                     ("r", "Refresh Status"),
                     ("enter", "Open Selected Section"),
@@ -2316,7 +2337,7 @@ impl App {
                 ("w", true, false) => &[
                     ("w", "Connect Login…"),
                     ("x", "Dismiss Checklist"),
-                    ("i", "Test Recognition"),
+                    ("i", "Test Recognition (RGB)"),
                     ("u", "Update…"),
                     ("r", "Refresh Status"),
                     ("enter", "Open Selected Section"),
@@ -2324,14 +2345,14 @@ impl App {
                 ],
                 ("w", false, _) => &[
                     ("w", "Connect Login…"),
-                    ("i", "Test Recognition"),
+                    ("i", "Test Recognition (RGB)"),
                     ("u", "Update…"),
                     ("r", "Refresh Status"),
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
                 ("i", _, _) => &[
-                    ("i", "Test Recognition"),
+                    ("i", "Test Recognition (RGB)"),
                     ("e", "Enroll Face"),
                     ("u", "Update…"),
                     ("r", "Refresh Status"),
@@ -2378,7 +2399,7 @@ impl App {
                 ("a", "Improve Recognition"),
                 ("n", "Rename…"),
                 ("d", "Delete…"),
-                ("i", "Test Recognition"),
+                ("i", "Test Recognition (RGB)"),
                 ("enter", "Show or Hide Scans"),
             ],
             // Both [b] and [p] are guarded in the handler: [b] reseals a seal that
@@ -2529,7 +2550,7 @@ impl App {
     /// of the CURRENT screen (tier two of the disclosure ladder).
     pub(super) fn help_body(&self) -> String {
         let mut b = String::from(
-            "Global\n              F4  current daemon, camera inventory and observation age\n              F3  choose a section (click or arrows + Enter)\n              F6  focus page actions / return to page selection\n          ↑↓ + Enter/Space  choose and activate a focused action\n              F2  search more actions\n  Tab / \u{2190}\u{2192}  switch section       \u{2191}\u{2193} / j k  select (pages with a list)\n            1-9  section: 1 Overview 2 Faces 3 Wallet 4 Recovery 5 Login 6 Diagnostics 7 Cameras 8 Preferences 9 Fingerprint\n            g / G  first / last row (pages with a list)\n               v  show/hide technical tools\n               r  refresh this page         i  test recognition\n               A  expand/collapse activity history\n               L  full session history and wrapped details\n         PgUp/Dn  read page with F6 focus; otherwise Activity\n               h  Overview              q  quit\n           click  rows and action chips\n        Dialogs  ↑↓ / PgUp/Dn scroll long messages\n               M  release mouse (highlight/copy)\n\nThis screen\n",
+            "Global\n               i  Test RGB recognition for this account\n              F2  Search more actions, including\n                  Test authentication for this account\n              F4  current daemon, camera inventory and observation age\n              F3  choose a section (click or arrows + Enter)\n              F6  focus page actions / return to page selection\n          ↑↓ + Enter/Space  choose and activate a focused action\n  Tab / \u{2190}\u{2192}  switch section       \u{2191}\u{2193} / j k  select (pages with a list)\n            1-9  section: 1 Overview 2 Faces 3 Wallet 4 Recovery 5 Login 6 Diagnostics 7 Cameras 8 Preferences 9 Fingerprint\n            g / G  first / last row (pages with a list)\n               v  show/hide technical tools\n               r  refresh this page\n               A  expand/collapse activity history\n               L  full session history and wrapped details\n         PgUp/Dn  read page with F6 focus; otherwise Activity\n               h  Overview              q  quit\n           click  rows and action chips\n        Dialogs  ↑↓ / PgUp/Dn scroll long messages\n               M  release mouse (highlight/copy)\n\nThis screen\n",
         );
         for (k, d) in self.screen_actions() {
             b.push_str(&format!("  {k:<7} {d}\n"));

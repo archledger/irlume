@@ -43,7 +43,6 @@ pub use irlume_camera::capture_qualification::{
     QualificationMismatch, QualificationResolution, QualificationStore, QualificationStoreError,
     SequentialReason,
 };
-pub use irlume_camera::lease;
 /// The machine owner's experimental split opt-in (ADR-0032, amendment
 /// 2026-10-13), re-exported so the daemon can latch it once at startup and
 /// report it in `Health` without depending on the camera crate directly.
@@ -81,6 +80,7 @@ pub use irlume_camera::{
 pub use irlume_camera::{
     capabilities, device_identity, nodes_share_usb_device, select_pair, select_rgb,
 };
+pub use irlume_camera::{capture_blocked, lease};
 /// The camera-free pairing view, whose unclassified cameras the daemon's
 /// background role classification acts on, and the targeted scan it runs on
 /// the camera worker (ADR-0029 §1).
@@ -90,11 +90,13 @@ pub use irlume_camera::{classify_endpoints, connected_pairs, ConnectedPairs};
 pub use irlume_camera::{
     collect_qualification_context_in_operation, current_capture_qualification_context,
     list_ir_controls, measure_capture_qualification_in_operation,
-    measure_capture_qualification_with_progress, measure_contention,
-    measure_contention_with_progress, no_progress, setup_ir_emitter, store_capture_mode,
-    store_capture_mode_if_absent, stored_capture_mode, stored_capture_qualification, CaptureMode,
-    CaptureModeOrigin, CaptureQualificationMeasurement, ContentionReport, MeasurementSource,
-    PairSample, Progress, StoreIfAbsent,
+    measure_capture_qualification_in_operation_with_control,
+    measure_capture_qualification_with_control, measure_capture_qualification_with_progress,
+    measure_contention, measure_contention_with_progress, no_progress, setup_ir_emitter,
+    store_capture_mode, store_capture_mode_if_absent, stored_capture_mode,
+    stored_capture_qualification, CaptureControl, CaptureMode, CaptureModeOrigin,
+    CaptureQualificationMeasurement, ContentionReport, MeasurementSource, PairSample, Progress,
+    StoreIfAbsent, FIRST_FRAME_TIMEOUT,
 };
 /// Resolve explicitly configured devices without camera discovery or image opens.
 pub use irlume_camera::{configured_ir_target, configured_pair_no_probe};
@@ -207,6 +209,7 @@ pub struct Engine {
     /// This request was abandoned, independently of higher-priority queued work.
     request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     authentication_deadline: Option<std::time::Instant>,
+    identification_control: Option<irlume_camera::CaptureControl>,
     /// Scoped camera-specific IR-to-RGB affine registration active during a
     /// calibrated verification call (`authenticate`, `verify_test`,
     /// `identify_within`), always restored to its previous value on scope exit
@@ -2372,6 +2375,9 @@ fn finish_loader<T>(
 fn lease_unavailable(error: irlume_camera::lease::CameraLeaseError) -> irlume_common::Error {
     irlume_common::Error::CameraUnavailable(error.to_string())
 }
+
+/// The best identification match so far: `(score, user, profile)`.
+type BestIdentity = (f32, String, String);
 
 /// An enrollment that exists but cannot be read or decoded is a setup
 /// failure (ADR-0030 §5): no biometric comparison happened. The storage
@@ -5625,6 +5631,7 @@ impl Engine {
             stop_requested: None,
             request_cancelled: None,
             authentication_deadline: None,
+            identification_control: None,
             active_registration: None,
             #[cfg(test)]
             test_binding_override: None,
@@ -5866,6 +5873,11 @@ impl Engine {
 
     fn check_request_active(&mut self) -> irlume_common::Result<()> {
         self.check_request_cancelled()?;
+        // RGB identification also yields to a waiting login and has its own budget.
+        if let Some(Err(error)) = self.identification_control.as_ref().map(|c| c.check()) {
+            self.vit_scores.clear();
+            return Err(error);
+        }
         if self
             .authentication_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
@@ -5987,7 +5999,19 @@ impl Engine {
         }
     }
 
+    /// Tuning may yield to login as well as a disconnected caller.
+    pub fn qualification_control(&self) -> CaptureControl {
+        preemptible_capture_control(
+            self.capture_progress(),
+            self.request_cancelled.clone(),
+            self.stop_requested.clone(),
+        )
+    }
+
     fn capture_control(&self) -> irlume_camera::CaptureControl {
+        if let Some(control) = &self.identification_control {
+            return control.clone();
+        }
         let progress = self.capture_progress();
         let control = match &self.request_cancelled {
             Some(cancelled) => irlume_camera::CaptureControl::new(progress, cancelled.clone()),
@@ -11655,6 +11679,32 @@ impl Engine {
         restrict: Option<&str>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<IdentifyOutcome> {
+        // The one-shot RGB test can yield to login and has its own capture budget.
+        let control = self
+            .qualification_control()
+            .with_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(15),
+            ))
+            .with_first_frame_timeout(Some(FIRST_FRAME_TIMEOUT));
+        control.check()?;
+        struct IdentifyScope<'a>(&'a mut Engine);
+        impl Drop for IdentifyScope<'_> {
+            fn drop(&mut self) {
+                self.0.identification_control = None;
+            }
+        }
+        self.identification_control = Some(control.clone());
+        let scope = IdentifyScope(self);
+        let outcome = scope.0.identify_scoped(restrict, diagnostics)?;
+        control.check()?;
+        Ok(outcome)
+    }
+
+    fn identify_scoped(
+        &mut self,
+        restrict: Option<&str>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<IdentifyOutcome> {
         if irlume_core::policy::method().face_disabled() {
             return Ok(IdentifyOutcome {
                 user: None,
@@ -11678,12 +11728,18 @@ impl Engine {
         let (a, preloaded_single) = {
             let mut request = self.prepare_camera_request()?;
             let preloaded_single = match restrict {
-                Some(u) => Some(
-                    request
+                Some(u) => {
+                    // Preparation can take a while and the load can start a
+                    // TPM operation, so a queued login or expiry is checked
+                    // before and after the load.
+                    request.check_request_active()?;
+                    let loaded = request
                         .enrollment_store
                         .load(u)
-                        .map_err(enrollment_unreadable)?,
-                ),
+                        .map_err(enrollment_unreadable)?;
+                    request.check_request_active()?;
+                    Some(loaded)
+                }
                 None => None,
             };
             let live_binding = request.current_binding();
@@ -11692,6 +11748,7 @@ impl Engine {
                 .and_then(|opt| opt.as_ref())
                 .and_then(|enr| calibrated_registration_for_live_pair(enr, &live_binding))
                 .cloned();
+            request.capture_control().check()?;
             let assessment = request
                 .with_active_registration(registration, |req| req.assess_prepared(diagnostics))?;
             (assessment, preloaded_single)
@@ -11723,45 +11780,7 @@ impl Engine {
                 cause: Some(cause),
             });
         }
-        let mut best: Option<(f32, String, String)> = None; // (score, user, profile)
-                                                            // Whether any template was compared at all: a refusal with none is
-                                                            // a setup failure, not a recognition one (ADR-0030 §5).
-        let mut compared = false;
-        let candidates: Vec<String> = match restrict {
-            Some(u) => vec![u.to_string()],
-            None => self.enrollment_store.list_users(),
-        };
-        let mut preloaded_single = preloaded_single;
-        for user in candidates {
-            // An unreadable enrollment is a setup failure here as on the
-            // authentication path. Reuse the preloaded single-user enrollment
-            // when `restrict` was set (ADR-0025 single template-key load).
-            let Some(enr) = (if let Some(loaded) = preloaded_single.take() {
-                loaded
-            } else {
-                self.enrollment_store
-                    .load(&user)
-                    .map_err(enrollment_unreadable)?
-            }) else {
-                continue;
-            };
-            let scans = enr.rgb_scans_in(&self.embed_space);
-            if scans.is_empty() {
-                continue;
-            }
-            compared = true;
-            let thr = self.rgb_grant_threshold(scans.len());
-            let (score, who) = scans
-                .iter()
-                .map(|(prof, _scan, t)| (align::cosine(&probe, t), *prof))
-                .fold(
-                    (f32::NEG_INFINITY, ""),
-                    |acc, x| if x.0 > acc.0 { x } else { acc },
-                );
-            if score >= thr && best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, user.clone(), who.to_string()));
-            }
-        }
+        let (best, compared) = self.match_identification(&probe, restrict, preloaded_single)?;
         match best {
             Some((score, user, profile)) => Ok(IdentifyOutcome {
                 user: Some(user),
@@ -11788,6 +11807,64 @@ impl Engine {
                 cause: Some(OutcomeCause::SetupUnavailable),
             }),
         }
+    }
+
+    /// Compare a live probe with every candidate account; a match never ends
+    /// the scan early. Returns the best `(score, user, profile)` and whether
+    /// any template was compared. A preempted or expired request returns its
+    /// error before listing accounts or before or after any account load,
+    /// never a partial result.
+    fn match_identification(
+        &mut self,
+        probe: &[f32],
+        restrict: Option<&str>,
+        mut preloaded_single: Option<Option<irlume_core::storage::Enrollment>>,
+    ) -> irlume_common::Result<(Option<BestIdentity>, bool)> {
+        let mut best: Option<BestIdentity> = None;
+        // Whether any template was compared at all: a refusal with none is
+        // a setup failure, not a recognition one (ADR-0030 §5).
+        let mut compared = false;
+        self.check_request_active()?;
+        let candidates: Vec<String> = match restrict {
+            Some(u) => vec![u.to_string()],
+            None => self.enrollment_store.list_users(),
+        };
+        for user in candidates {
+            // A stop seen while listing or comparing must not start a load.
+            self.check_request_active()?;
+            // An unreadable enrollment is a setup failure here as on the
+            // authentication path. Reuse the preloaded single-user enrollment
+            // when `restrict` was set (ADR-0025 single template-key load).
+            let loaded = if let Some(loaded) = preloaded_single.take() {
+                loaded
+            } else {
+                self.enrollment_store
+                    .load(&user)
+                    .map_err(enrollment_unreadable)?
+            };
+            // A load can unseal under the TPM; recheck before comparing more.
+            self.check_request_active()?;
+            let Some(enr) = loaded else {
+                continue;
+            };
+            let scans = enr.rgb_scans_in(&self.embed_space);
+            if scans.is_empty() {
+                continue;
+            }
+            compared = true;
+            let thr = self.rgb_grant_threshold(scans.len());
+            let (score, who) = scans
+                .iter()
+                .map(|(prof, _scan, t)| (align::cosine(probe, t), *prof))
+                .fold(
+                    (f32::NEG_INFINITY, ""),
+                    |acc, x| if x.0 > acc.0 { x } else { acc },
+                );
+            if score >= thr && best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, user.clone(), who.to_string()));
+            }
+        }
+        Ok((best, compared))
     }
 
     /// IR liveness self-test: capture and run the algorithmic PAD gate, reporting
@@ -19519,6 +19596,197 @@ mod engine_tests {
         ));
         drop(scope);
         assert!(state.engine.capture_control().check().is_ok());
+    }
+
+    #[test]
+    fn identification_honors_a_waiting_login_before_camera_preparation() {
+        let _guard = env_guard();
+        let mut state = shared();
+        state.engine.set_stop_signal(std::sync::Arc::new(|| true));
+        let outcome = state.engine.identify();
+        state.engine.stop_requested = None;
+        assert!(state.engine.authentication_deadline.is_none());
+        assert!(matches!(outcome, Err(irlume_common::Error::Preempted(_))));
+    }
+
+    /// The checks between frame assessment, embedding and matching stop an
+    /// identification that a login preempted or whose budget ran out.
+    #[test]
+    fn identification_stops_post_capture_work_on_login_or_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _guard = env_guard();
+        let mut state = shared();
+        let engine = &mut state.engine;
+        let login = std::sync::Arc::new(AtomicBool::new(false));
+        let waiting = std::sync::Arc::clone(&login);
+        engine.identification_control = Some(irlume_camera::CaptureControl::new(
+            irlume_camera::no_progress(),
+            std::sync::Arc::new(move || waiting.load(Ordering::Acquire)),
+        ));
+        let in_budget = engine.check_request_active();
+        login.store(true, Ordering::Release);
+        let preempted = engine.check_request_active();
+        engine.identification_control = Some(
+            irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress())
+                .with_deadline(Some(std::time::Instant::now())),
+        );
+        let expired = engine.check_request_active();
+        engine.identification_control = None;
+        assert!(in_budget.is_ok());
+        assert!(matches!(preempted, Err(irlume_common::Error::Preempted(_))));
+        assert!(matches!(
+            expired,
+            Err(irlume_common::Error::DeadlineExpired)
+        ));
+        assert!(engine.check_request_active().is_ok());
+    }
+
+    fn identification_enrollment(user: &str, seed: usize) -> Enrollment {
+        let mut e = Enrollment::new(user);
+        e.profiles.push(FaceProfile {
+            name: format!("{user}-profile"),
+            scans: vec![scan512(seed, false, None)],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        e
+    }
+
+    /// A stop the request first sees at its `n`th activity check. The loop
+    /// checks before listing, then before and after each account's load.
+    fn stop_at_check(n: usize) -> irlume_camera::CaptureControl {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        irlume_camera::CaptureControl::new(
+            irlume_camera::no_progress(),
+            std::sync::Arc::new(move || checks.fetch_add(1, Ordering::SeqCst) + 1 >= n),
+        )
+    }
+
+    /// The account loop compares every candidate unless the request stops,
+    /// and a stop returns the error, never the best match so far. An
+    /// unreadable account shows where the loop got to: its load fails.
+    #[test]
+    fn identification_loop_scans_every_account_or_stops_without_a_result() {
+        let _guard = env_guard();
+        let dir = state_sandbox("identify-loop");
+        let mut state = shared();
+        let engine = &mut state.engine;
+        let (first, second) = ("irlume-id-a", "irlume-id-b");
+        // Both accounts clear the threshold; the second is the better match.
+        let probe = unit512(2);
+        write_enrollment(&dir, &identification_enrollment(first, 1));
+        write_enrollment(&dir, &identification_enrollment(second, 2));
+        let full = engine.match_identification(&probe, None, None);
+        std::fs::write(dir.join(format!("{second}.json")), b"{").unwrap();
+        let past_a_match = engine.match_identification(&probe, None, None);
+        // Checks 1 to 3 pass and the first account matches; the stop is
+        // known before the second, unreadable account would load.
+        engine.identification_control = Some(stop_at_check(4));
+        let before_next_load = engine.match_identification(&probe, None, None);
+        for user in [first, second] {
+            std::fs::remove_file(dir.join(format!("{user}.json"))).unwrap();
+        }
+        engine.identification_control = Some(stop_at_check(1));
+        let before_listing = engine.match_identification(&probe, None, None);
+        engine.identification_control = None;
+        teardown_sandbox(&dir);
+
+        let (best, compared) = full.unwrap();
+        assert!(compared);
+        assert_eq!(
+            best.map(|(_, user, profile)| (user, profile)),
+            Some((second.to_string(), format!("{second}-profile")))
+        );
+        assert!(
+            matches!(&past_a_match, Err(e) if !matches!(e, irlume_common::Error::Preempted(_))),
+            "a match does not end the scan: {past_a_match:?}"
+        );
+        assert!(
+            matches!(before_next_load, Err(irlume_common::Error::Preempted(_))),
+            "a stop after the first match loads nothing more: {before_next_load:?}"
+        );
+        assert!(
+            matches!(before_listing, Err(irlume_common::Error::Preempted(_))),
+            "a stop before listing is not an empty result: {before_listing:?}"
+        );
+    }
+
+    /// The single-account path compares its preloaded enrollment without a
+    /// second load, and a stop seen after that load returns no result.
+    #[test]
+    fn identification_stops_after_a_preloaded_account_without_a_result() {
+        let _guard = env_guard();
+        let dir = state_sandbox("identify-preloaded");
+        let mut state = shared();
+        let engine = &mut state.engine;
+        let user = "irlume-id-preloaded";
+        let probe = unit512(2);
+        let preloaded = || Some(Some(identification_enrollment(user, 2)));
+        // No file: a second load would find nothing to compare.
+        let complete = engine.match_identification(&probe, Some(user), preloaded());
+        // Checks 1 and 2 pass; the third follows its load.
+        engine.identification_control = Some(stop_at_check(3));
+        let after_load = engine.match_identification(&probe, Some(user), preloaded());
+        engine.identification_control = None;
+        teardown_sandbox(&dir);
+
+        let (best, compared) = complete.unwrap();
+        assert!(compared);
+        assert_eq!(best.map(|(_, matched, _)| matched).as_deref(), Some(user));
+        assert!(
+            matches!(after_load, Err(irlume_common::Error::Preempted(_))),
+            "no partial result after the load: {after_load:?}"
+        );
+    }
+
+    /// Camera preparation can take a while. A login queued meanwhile stops
+    /// the single-account path before its enrollment load, which can start a
+    /// TPM operation, and a stop seen after that load ends it before any
+    /// capture. An unreadable enrollment shows whether the load ran.
+    #[test]
+    fn identification_preload_stops_before_and_after_its_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = env_guard();
+        let dir = state_sandbox("identify-preload");
+        let mut state = shared();
+        let engine = &mut state.engine;
+        let user = "irlume-id-preload";
+        // The stop is first seen at check `n`: the first precedes camera
+        // preparation, the next precedes the load and the third follows it.
+        let identify_stopping_at = |engine: &mut Engine, n: usize| {
+            let checks = AtomicUsize::new(0);
+            engine.set_stop_signal(std::sync::Arc::new(move || {
+                checks.fetch_add(1, Ordering::SeqCst) + 1 >= n
+            }));
+            let outcome = engine.identify_within(user);
+            engine.stop_requested = None;
+            outcome
+        };
+        std::fs::write(dir.join(format!("{user}.json")), b"{").unwrap();
+        let unreadable = engine.identify_within(user);
+        let queued_before_load = identify_stopping_at(engine, 2);
+        write_enrollment(&dir, &identification_enrollment(user, 2));
+        let readable = engine.identify_within(user);
+        let stopped_after_load = identify_stopping_at(engine, 3);
+        teardown_sandbox(&dir);
+
+        assert!(
+            matches!(unreadable, Err(irlume_common::Error::Enrollment(_))),
+            "an unstopped load reports the unreadable enrollment: {unreadable:?}"
+        );
+        assert!(
+            matches!(queued_before_load, Err(irlume_common::Error::Preempted(_))),
+            "a login queued during preparation starts no load: {queued_before_load:?}"
+        );
+        assert!(
+            matches!(&readable, Err(e) if e.to_string().contains("no camera found")),
+            "an unstopped request goes on to capture: {readable:?}"
+        );
+        assert!(
+            matches!(stopped_after_load, Err(irlume_common::Error::Preempted(_))),
+            "a stop after the load starts no capture: {stopped_after_load:?}"
+        );
     }
 
     #[test]

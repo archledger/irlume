@@ -989,6 +989,7 @@ fn map_identify_names_the_profile_or_the_cause_and_never_the_score() {
                 | C::CameraInUse
                 | C::LidClosed
                 | C::StartupTimedOut
+                | C::CaptureBlocked
                 | C::Other,
             ) => "did not complete",
         };

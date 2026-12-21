@@ -262,6 +262,7 @@ impl Probes {
 /// poll budget is 1.5s per request, and paying that between keystrokes is
 /// what made the whole TUI feel wedged whenever the daemon was.
 pub(super) struct LightState {
+    pub(super) capture_blocked: Option<bool>,
     pub(super) observed_at: [Option<Instant>; 4],
     pub(super) daemon_up: bool,
     /// The classified Ping outcome behind `daemon_up`. Kept alongside the
@@ -296,6 +297,7 @@ impl LightState {
         // come from Health, the picker's listing from ListCameras, and both
         // are serialized against captures on the daemon's side.
         let mut out = LightState {
+            capture_blocked: None,
             observed_at: [None; 4],
             daemon_up,
             reach,
@@ -328,17 +330,21 @@ impl LightState {
                 // report (ADR-0032, amendment 2026-10-13).
                 split_trust: _,
                 model_cache: _,
-            }) => Some(HealthInfo {
-                tier,
-                rgb_dev,
-                ir_dev,
-                mesh,
-                adapter,
-                rgb_pad,
-                ir_pad,
-                version,
-                apparmor,
-            }),
+                capture_blocked,
+            }) => {
+                out.capture_blocked = capture_blocked;
+                Some(HealthInfo {
+                    tier,
+                    rgb_dev,
+                    ir_dev,
+                    mesh,
+                    adapter,
+                    rgb_pad,
+                    ir_pad,
+                    version,
+                    apparmor,
+                })
+            }
             _ => None, // older daemon / daemon down → Repair falls back to local probes
         };
         out.observed_at[0] = out.health.as_ref().map(|_| Instant::now());
@@ -582,8 +588,12 @@ impl App {
         }
     }
 
+    pub(super) fn capture_blocked(&self) -> bool {
+        self.capture_blocked
+    }
+
     pub(super) fn update_camera_availability(&mut self) {
-        let rgb = self.face_camera_presence() == Some(true);
+        let rgb = !self.capture_blocked() && self.face_camera_presence() == Some(true);
         let ir_pair = rgb
             && self.health.as_ref().is_some_and(|health| {
                 health.tier == "secure"
@@ -723,6 +733,27 @@ impl App {
     ) {
         let epoch = (snapshot.daemon_instance, snapshot.state_revision);
         let first_snapshot = self.live_epoch.is_none();
+        // The fault belongs to a daemon instance, even when the next poll fails.
+        if self
+            .live_epoch
+            .is_some_and(|(id, _)| id != snapshot.daemon_instance)
+        {
+            self.capture_blocked = false;
+            self.unbound_health_fault = false;
+        }
+        if snapshot.stage == irlume_common::live::LiveStage::CaptureBlocked {
+            if !self.capture_blocked || self.unbound_health_fault {
+                // Health sent before this instance's fault was seen must not
+                // later read as a replacement.
+                self.freshness.cycle_mut(Worker::Light).invalidate();
+            }
+            self.capture_blocked = true;
+            self.unbound_health_fault = false;
+        }
+        if first_snapshot && (self.light_load.is_some() || self.unbound_health_fault) {
+            // A Health reply already in flight can belong to the previous daemon.
+            self.freshness.cycle_mut(Worker::Light).invalidate();
+        }
         if self
             .live_epoch
             .as_ref()
@@ -733,7 +764,9 @@ impl App {
         self.live_epoch = Some(epoch);
         self.daemon_up = matches!(
             snapshot.stage,
-            irlume_common::live::LiveStage::Ready | irlume_common::live::LiveStage::Rebuilding
+            irlume_common::live::LiveStage::Ready
+                | irlume_common::live::LiveStage::Rebuilding
+                | irlume_common::live::LiveStage::CaptureBlocked
         );
         self.daemon_reach = if self.daemon_up {
             crate::commands::DaemonReach::Running
@@ -837,6 +870,9 @@ impl App {
 
     pub(super) fn live_summary(&self) -> String {
         use irlume_common::live::LiveStage;
+        if self.capture_blocked() {
+            return crate::CAPTURE_BLOCKED.into();
+        }
         let Some(live) = self
             .live
             .as_ref()
@@ -847,6 +883,7 @@ impl App {
         let stage = match live.stage {
             LiveStage::Starting => "starting",
             LiveStage::Ready => "ready",
+            LiveStage::CaptureBlocked => return crate::CAPTURE_BLOCKED.into(),
             LiveStage::Rebuilding => "rebuilding",
             LiveStage::Stopping => "stopping",
             LiveStage::Unknown => "state unknown",
@@ -900,6 +937,20 @@ impl App {
             .filter(|_| self.source_usable(Source::Live))
         {
             if live.tracking_available {
+                if self.capture_blocked() {
+                    if let Some(worker) = &live.worker {
+                        lines.push(format!(
+                            "Worker: {} · {}s{}",
+                            live_kind_label(worker.kind),
+                            worker.elapsed_ms / 1000,
+                            if worker.cancellation_requested {
+                                "; stop requested"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                }
                 for waiting in &live.waiting {
                     lines.push(format!(
                         "Waiting: {} × {}",
@@ -974,7 +1025,9 @@ impl App {
     /// The daemon's state in one word for the page caption: what the
     /// bottom bar used to carry as "F4 Daemon …".
     pub(super) fn daemon_state_label(&self) -> &'static str {
-        if !self.source_usable(Source::Live) || self.live.is_none() {
+        if self.capture_blocked() {
+            "capture blocked"
+        } else if !self.source_usable(Source::Live) || self.live.is_none() {
             "unavailable"
         } else if self
             .live
@@ -1081,6 +1134,7 @@ impl App {
 
     pub(super) fn cameras_refresh_due(&self, daemon_idle: bool) -> bool {
         daemon_idle
+            && !self.capture_blocked()
             && self.background_idle()
             && self.screen == SC_CAMERAS
             && self.current_inventory().is_some()
@@ -1127,18 +1181,22 @@ impl App {
         if self.attempts_refresh_due(now) {
             self.refresh_attempts();
         }
-        let daemon_idle = self
+        use irlume_common::live::LiveStage;
+        let idle_stage = self
             .live
             .as_ref()
             .filter(|_| self.source_usable(Source::Live))
-            .is_some_and(|live| {
-                live.stage == irlume_common::live::LiveStage::Ready
-                    && live.tracking_available
+            .filter(|live| {
+                live.tracking_available
                     && live.worker.is_none()
                     && live.background.is_empty()
                     && live.waiting.is_empty()
-            });
-        if self.profiles_refresh_due(now, daemon_idle) {
+            })
+            .map(|live| live.stage);
+        let daemon_idle = idle_stage == Some(LiveStage::Ready);
+        // Profile reads open no camera, so a capture fault does not stop them.
+        let profiles_idle = daemon_idle || idle_stage == Some(LiveStage::CaptureBlocked);
+        if self.profiles_refresh_due(now, profiles_idle) {
             self.refresh_profiles();
         }
         if self.cameras_refresh_due(daemon_idle) {
@@ -1192,7 +1250,8 @@ impl App {
     /// any transport error makes role inspection unavailable. Passive inventory
     /// remains the authority for attachment, independently of classification.
     pub(super) fn refresh_camera_listing(&mut self) {
-        if self.current_inventory().is_none() {
+        // The enumeration opens nodes, which a capture fault forbids.
+        if self.current_inventory().is_none() || self.capture_blocked() {
             return;
         }
         if self.camera_load.is_some() {
@@ -1250,6 +1309,33 @@ impl App {
         self.daemon_up = l.daemon_up;
         self.daemon_reach = l.reach;
         self.light_reach = l.reach;
+        let live_stage = self
+            .live
+            .as_ref()
+            .filter(|_| self.source_usable(Source::Live))
+            .map(|s| s.stage);
+        if l.capture_blocked == Some(true) {
+            if !self.capture_blocked || self.live_load.is_some() {
+                // LiveStatus sent before this Health fault was seen can carry
+                // an earlier Ready snapshot from a replacement daemon and must
+                // not clear it.
+                self.freshness.cycle_mut(Worker::Live).invalidate();
+            }
+            self.capture_blocked = true;
+            self.unbound_health_fault = self.live_epoch.is_none();
+        } else if self.capture_blocked
+            && l.capture_blocked == Some(false)
+            && l.health.is_some()
+            && l.observed_at[0].is_some()
+            // A fault lasts as long as its daemon process. Light replies run one
+            // at a time and a live fault discards the one in flight, so this
+            // Health was asked after the fault was seen and comes from a
+            // replacement. A current live fault still decides.
+            && live_stage.is_none_or(|stage| stage == irlume_common::live::LiveStage::Ready)
+        {
+            self.capture_blocked = false;
+            self.unbound_health_fault = false;
+        }
         // Daemon down/unresponsive: show the down state; the local probes
         // still land via the heavy sweep so Repair can diagnose.
         self.health = l.health;

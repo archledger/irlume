@@ -20,6 +20,16 @@ Note that `irlume doctor` probes camera nodes in the CLI's context while asking 
 
 ## Common problems
 
+### The camera light stays on or Irlume reports capture blocked
+
+Disconnect the camera if possible and keep your session open. Use your password.
+If `irlume status` reports an unconfirmed stop, `irlumed` has blocked further
+capture to preserve buffers the driver may still be using. Reconnecting the
+camera or selecting it again cannot clear that fault. After disconnecting the
+camera and checking that no sign-in is underway, restart the daemon with
+`sudo systemctl restart irlumed`. Check `irlume status` again before reconnecting.
+Avoid repeated tuning attempts or a forced shutdown if the driver is stuck.
+
 ### Face login never triggers at login or lock screen
 
 - **Check the trigger mode:** Run `irlume login status`. On-demand frontends (GNOME 46+, SDDM, Plasma, LightDM, greetd) wait for an empty **Enter** before opening the camera (COSMIC expects `yes`). Typing your password intentionally skips face authentication.

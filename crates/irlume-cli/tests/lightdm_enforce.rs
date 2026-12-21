@@ -119,6 +119,7 @@ impl Bed {
                                     apparmor: None,
                                     split_trust: None,
                                     model_cache: None,
+                                    capture_blocked: None,
                                 },
                                 _ => irlume_common::Response::Error("unexpected request".into()),
                             }

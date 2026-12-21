@@ -253,6 +253,26 @@ fn assert_closed(device: &Arc<Mutex<FakeDevice>>, mut peer: UnixStream) {
 }
 
 #[test]
+fn cancelled_metadata_start_restores_format_without_streaming() {
+    let initial = (UVCH, 65536);
+    let device = Arc::new(Mutex::new(FakeDevice::new(initial)));
+    let (mut log, peer) = log_for(&device);
+    let observed = device.clone();
+    let control = crate::CaptureControl::new(
+        crate::no_progress(),
+        Arc::new(move || observed.lock().unwrap().events.iter().any(|e| e == "QBUF")),
+    );
+    assert!(log.start_with_control(Some(&control)).is_err());
+    drop(log);
+    assert_closed(&device, peer);
+    let io = device.lock().unwrap();
+    assert_eq!(io.format, initial);
+    assert_eq!(io.events.iter().filter(|e| *e == "QBUF").count(), 1);
+    assert_eq!(io.events.iter().filter(|e| *e == "QUERYBUF").count(), 1);
+    assert!(!io.events.iter().any(|e| e == "STREAMON"));
+}
+
+#[test]
 fn initial_get_failure_never_writes_a_guessed_restore() {
     let device = Arc::new(Mutex::new(FakeDevice::new((UVCM, 65536))));
     device.lock().unwrap().fail = Some("G_FMT");

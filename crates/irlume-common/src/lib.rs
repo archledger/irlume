@@ -503,6 +503,19 @@ pub fn write_atomic_reporting(
     bytes: &[u8],
     mode: u32,
 ) -> std::io::Result<AtomicWrite> {
+    write_atomic_reporting_if(path, bytes, mode, || Ok(()))
+}
+
+/// Stage the file as in [`write_atomic_reporting`], then check admission before rename.
+///
+/// # Errors
+/// A refused write or staging error leaves the destination untouched.
+pub fn write_atomic_reporting_if(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: u32,
+    admit: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<AtomicWrite> {
     #[cfg(unix)]
     {
         use std::io::Write as _;
@@ -536,10 +549,12 @@ pub fn write_atomic_reporting(
             }
             other => other?,
         };
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let staged = f.write_all(bytes).and_then(|()| f.sync_all());
         drop(f);
-        if let Err(e) = std::fs::rename(&tmp, path) {
+        if let Err(e) = staged
+            .and_then(|()| admit())
+            .and_then(|()| std::fs::rename(&tmp, path))
+        {
             let _ = std::fs::remove_file(&tmp); // don't leave a stray temp behind
             return Err(e);
         }
@@ -558,6 +573,7 @@ pub fn write_atomic_reporting(
     #[cfg(not(unix))]
     {
         let _ = mode;
+        admit()?;
         std::fs::write(path, bytes)?;
         Ok(AtomicWrite::Durable)
     }
@@ -1561,6 +1577,8 @@ pub enum OutcomeCause {
     LidClosed,
     /// The camera did not deliver a first usable frame before startup timed out.
     StartupTimedOut,
+    /// A previous stream stop could not be confirmed (ADR-0027).
+    CaptureBlocked,
     /// Everything else: a refusal the vocabulary does not name.
     Other,
     /// A cause this build does not know (a newer daemon).
@@ -2719,6 +2737,9 @@ pub enum Response {
         /// `None` when the daemon predates this field or runs `Backend::LiteRt`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_cache: Option<ModelCacheStatus>,
+        /// `None` for older daemons. A connected device may still be blocked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_blocked: Option<bool>,
     },
     /// A framing-guide sample (`PositionSample`).
     Position(PositionReport),
@@ -4888,6 +4909,24 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn cancelled_after_staging_keeps_the_previous_file_and_removes_the_temp() {
+        let dir = std::env::temp_dir().join(format!("irlume-stage-cancel-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("record");
+        std::fs::write(&path, b"previous").unwrap();
+        let result = super::write_atomic_reporting_if(&path, b"replacement", 0o600, || {
+            assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+            assert_eq!(std::fs::read(&path)?, b"previous");
+            Err(std::io::Error::other("cancelled"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A write reports whether it became VISIBLE, separately from whether it
     /// became durable.
     ///
@@ -5669,6 +5708,25 @@ mod tests {
     }
 
     #[test]
+    fn health_preserves_capture_fault_and_accepts_legacy_replies() {
+        let mut wire = serde_json::json!({"Health": {
+            "tier": "secure", "rgb_dev": null, "ir_dev": null, "mesh": false, "adapter": false
+        }});
+        let legacy: Response = serde_json::from_value(wire.clone()).unwrap();
+        assert!(serde_json::to_value(legacy).unwrap()["Health"]
+            .get("capture_blocked")
+            .is_none());
+        for blocked in [true, false] {
+            wire["Health"]["capture_blocked"] = serde_json::json!(blocked);
+            let response: Response = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(response).unwrap()["Health"]["capture_blocked"],
+                blocked
+            );
+        }
+    }
+
+    #[test]
     fn health_model_cache_status_round_trips_and_defaults_none_for_old_daemons() {
         let old: Response = serde_json::from_str(
             r#"{"Health":{"tier":"secure","rgb_dev":null,"ir_dev":null,"mesh":true,"adapter":false}}"#,
@@ -5705,6 +5763,7 @@ mod tests {
                 apparmor: None,
                 split_trust: Some(false),
                 model_cache: Some(status.clone()),
+                capture_blocked: None,
             };
             let wire = serde_json::to_string(&msg).unwrap();
             let back: Response = serde_json::from_str(&wire).unwrap();

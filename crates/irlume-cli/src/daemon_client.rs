@@ -5,6 +5,9 @@
 
 use crate::*;
 
+pub(crate) const CAPTURE_BLOCKED: &str =
+    "Camera stop unconfirmed. Disconnect the camera and restart irlumed.";
+
 /// Round-trip one request to `irlumed` over the Unix socket and return its reply.
 pub(crate) fn daemon_request(
     req: &irlume_common::Request,
@@ -417,23 +420,39 @@ pub(crate) fn daemon_proven_absent(e: &std::io::Error) -> bool {
 /// The local probe survives only as the daemon-silent fallback, where nothing
 /// else holds the cameras and it is the only source of an answer.
 pub(crate) fn camera_pair() -> (String, String) {
-    static PAIR: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    camera_pair_status().0
+}
+
+pub(crate) fn camera_pair_status() -> ((String, String), Option<bool>) {
+    static PAIR: std::sync::OnceLock<((String, String), Option<bool>)> = std::sync::OnceLock::new();
     PAIR.get_or_init(|| {
         match irlume_common::client::request_poll(&irlume_common::Request::Health) {
             Ok(irlume_common::Response::Health {
-                rgb_dev, ir_dev, ..
+                rgb_dev,
+                ir_dev,
+                capture_blocked,
+                ..
             }) => (
-                rgb_dev.unwrap_or_else(|| "none".into()),
-                ir_dev.unwrap_or_else(|| "none".into()),
+                (
+                    rgb_dev.unwrap_or_else(|| "none".into()),
+                    ir_dev.unwrap_or_else(|| "none".into()),
+                ),
+                capture_blocked,
             ),
             // Same rule as `caps`: probe only on proven absence. `None` means
             // no discoverable pair, reported as "none" rather than a guess.
             Err(e) if daemon_proven_absent(&e) => {
                 // the one permitted probe
-                irlume_camera::select_pair().unwrap_or_else(|| ("none".into(), "none".into()))
+                (
+                    irlume_camera::select_pair().unwrap_or_else(|| ("none".into(), "none".into())),
+                    None,
+                )
             }
-            _ => irlume_camera::configured_pair_no_probe()
-                .unwrap_or_else(|| ("unknown".into(), "unknown".into())),
+            _ => (
+                irlume_camera::configured_pair_no_probe()
+                    .unwrap_or_else(|| ("unknown".into(), "unknown".into())),
+                None,
+            ),
         }
     })
     .clone()

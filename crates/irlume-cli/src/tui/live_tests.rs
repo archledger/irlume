@@ -39,6 +39,361 @@ fn live_test_app() -> App {
     app
 }
 
+#[test]
+fn unconfirmed_stop_blocks_capture_even_with_current_inventory() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.stage = serde_json::from_str("\"capture_blocked\"").unwrap();
+    app.apply_live_snapshot(snapshot, app.now());
+    app.update_camera_availability();
+    assert_eq!(app.daemon_state_label(), "capture blocked");
+    assert!(app.live_summary().contains("restart"));
+    assert!(draw_text(&app).contains("Camera capture blocked"));
+    assert!(!app.caps.rgb);
+    app.clear_source(Source::Live);
+    assert_eq!(app.daemon_state_label(), "capture blocked");
+    app.on_key(KeyCode::Char('i'));
+    assert!(app.op.is_none());
+    assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+    app.screen = SC_CAMERAS;
+    app.on_key(KeyCode::Char('t'));
+    assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+    assert!(app.confirm.is_none());
+    assert!(app.suspend.is_none());
+    for action in actions::matching("camera-tune").into_iter().chain(actions::matching("auth test")) {
+        app.prepare_action(actions::Invocation {action, values: vec![]});
+        assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+        assert!(app.confirm.is_none() && app.input.is_none());
+    }
+    let mut replacement = live_test_snapshot();
+    replacement.daemon_instance = serde_json::from_value(serde_json::json!("44444444444444444444444444444444")).unwrap();
+    app.apply_live_snapshot(replacement, app.now());
+    assert!(!app.capture_blocked());
+}
+
+#[test]
+fn health_fault_survives_a_missed_live_poll_and_a_revision_change() {
+    let mut app = live_test_app();
+    app.apply_light(LightState {
+        capture_blocked: Some(true),
+        observed_at: [Some(app.now()), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    app.clear_source(Source::Live);
+    app.clear_source(Source::Health);
+    assert!(app.capture_blocked());
+    let mut later = live_test_snapshot();
+    later.state_revision += 1;
+    app.apply_live_snapshot(later, app.now());
+    assert!(app.capture_blocked());
+}
+
+#[test]
+fn first_ready_snapshot_and_fresh_health_recover_an_unbound_stop_fault() {
+    let mut app = test_app();
+    app.daemon_up = true;
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    let health = |blocked| LightState {
+        capture_blocked: Some(blocked),
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    };
+    app.apply_light(health(true));
+    assert!(app.capture_blocked());
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    app.apply_light(health(false));
+    assert!(!app.capture_blocked());
+    let mut blocked = live_test_snapshot();
+    blocked.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    app.apply_live_snapshot(blocked, now);
+    app.apply_light(health(false));
+    assert!(app.capture_blocked());
+}
+
+#[test]
+fn first_live_instance_discards_health_started_before_it() {
+    let mut app = test_app();
+    let now = app.now();
+    assert!(app.freshness.cycle_mut(Worker::Light).begin());
+    let (tx, rx) = mpsc::channel();
+    app.light_load = Some(rx);
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    tx.send(LightState {
+        capture_blocked: Some(true),
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    }).unwrap();
+    app.poll();
+    assert!(!app.capture_blocked());
+    assert!(app.freshness.cycle(Worker::Light).pending());
+}
+
+#[test]
+fn replacement_health_ends_a_bound_fault_when_live_status_is_missed() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    let now = app.now();
+    let health = |blocked| LightState {
+        capture_blocked: blocked,
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    };
+    assert!(app.freshness.cycle_mut(Worker::Light).begin());
+    let (sent_before_fault, rx) = mpsc::channel();
+    app.light_load = Some(rx);
+    let mut blocked = live_test_snapshot();
+    blocked.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    app.apply_live_snapshot(blocked, now);
+    app.apply_light(health(Some(false)));
+    assert!(app.capture_blocked(), "fresh live status still shows the fault");
+    app.clear_source(Source::Live);
+    sent_before_fault.send(health(Some(false))).unwrap();
+    app.poll();
+    assert!(app.capture_blocked(), "Health asked before the fault proves nothing");
+    for unproven in [None, Some(true)] {
+        app.apply_light(health(unproven));
+        assert!(app.capture_blocked(), "{unproven:?}");
+    }
+    app.apply_light(health(Some(false)));
+    assert!(!app.capture_blocked());
+    drain_loads(&mut app);
+}
+
+#[test]
+fn idle_blocked_daemon_keeps_profile_reads_but_not_camera_listing() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    live_test_land_profiles(&mut app, vec![profile("kept", &["kept"])]);
+    app.screen = SC_CAMERAS;
+    assert!(app.cameras_refresh_due(true), "a Ready daemon would list cameras");
+    let mut blocked = live_test_snapshot();
+    blocked.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    app.apply_live_snapshot(blocked, app.now());
+    live_test_refresh_after_profile_interval(&mut app);
+    assert!(app.profiles_load.is_some(), "profile reads open no camera");
+    assert!(app.camera_load.is_none(), "camera enumeration stays gated");
+    drain_loads(&mut app);
+}
+
+#[test]
+fn ready_snapshot_with_a_later_health_block_lists_profiles_not_cameras() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    live_test_land_profiles(&mut app, vec![profile("kept", &["kept"])]);
+    app.screen = SC_CAMERAS;
+    assert!(app.cameras_refresh_due(true), "a Ready daemon would list cameras");
+    app.apply_light(live_test_light(app.now(), Some(true)));
+    assert!(app.capture_blocked());
+    assert!(!app.cameras_refresh_due(true), "listing is not due while blocked");
+    assert_eq!(
+        app.live.as_ref().map(|live| live.stage),
+        Some(irlume_common::live::LiveStage::Ready)
+    );
+    live_test_refresh_after_profile_interval(&mut app);
+    assert!(app.profiles_load.is_some(), "profile reads open no camera");
+    assert!(app.camera_load.is_none(), "automatic listing stays gated");
+    app.on_key(KeyCode::Char('r'));
+    assert!(app.camera_load.is_none(), "explicit listing stays gated");
+    drain_loads(&mut app);
+    // The next Health was asked after the fault: no fault means a replacement.
+    app.apply_light(live_test_light(app.now(), Some(false)));
+    assert!(!app.capture_blocked());
+}
+
+#[test]
+fn unbound_fault_bound_by_a_live_block_discards_health_in_flight() {
+    let _env = dead_socket();
+    let mut app = test_app();
+    app.daemon_up = true;
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    app.apply_light(live_test_light(now, Some(true)));
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    assert!(app.capture_blocked());
+    // Asked while the daemon still looked Ready, answered after it blocked.
+    assert!(app.freshness.cycle_mut(Worker::Light).begin());
+    let (asked_before_block, rx) = mpsc::channel();
+    app.light_load = Some(rx);
+    let mut blocked = live_test_snapshot();
+    blocked.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    app.apply_live_snapshot(blocked, now);
+    app.clear_source(Source::Live);
+    asked_before_block
+        .send(live_test_light(now, Some(false)))
+        .unwrap();
+    app.poll();
+    assert!(app.capture_blocked(), "Health asked before the block proves nothing");
+    drain_loads(&mut app);
+}
+
+#[test]
+fn health_from_a_replacement_recovers_without_live_status() {
+    let _env = dead_socket();
+    let mut app = test_app();
+    app.daemon_up = true;
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    app.apply_light(live_test_light(now, Some(true)));
+    assert!(app.live_epoch.is_none());
+    for unproven in [None, Some(true)] {
+        app.apply_light(live_test_light(now, unproven));
+        assert!(app.capture_blocked(), "{unproven:?}");
+    }
+    let mut unanswered = live_test_light(now, Some(false));
+    unanswered.health = None;
+    unanswered.observed_at = [None; 4];
+    app.apply_light(unanswered);
+    assert!(app.capture_blocked(), "Health that did not answer proves nothing");
+    app.apply_light(live_test_light(now, Some(false)));
+    assert!(!app.capture_blocked());
+    drain_loads(&mut app);
+}
+
+#[test]
+fn health_fault_discards_replacement_live_snapshot_in_flight() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    let now = app.now();
+    let instance_a = app.live_epoch.map(|(id, _)| id).unwrap();
+    let mut replacement_b = live_test_snapshot();
+    replacement_b.daemon_instance =
+        serde_json::from_value(serde_json::json!("44444444444444444444444444444444")).unwrap();
+
+    // LiveStatus sampled replacement B while Ready, before B faulted and Health landed.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_before_fault, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    app.apply_light(live_test_light(now, Some(true)));
+    assert!(app.capture_blocked());
+    live_before_fault.send(Ok(replacement_b.clone())).unwrap();
+    app.poll();
+    assert!(
+        app.capture_blocked(),
+        "delayed Ready snapshot started before Health fault must not clear it"
+    );
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_a));
+    assert!(app.freshness.cycle(Worker::Live).pending());
+
+    // Even when capture_blocked was already set, a newer Health fault still discards
+    // an in-flight Ready snapshot from a replacement that has since faulted.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_while_already_blocked, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    app.apply_light(live_test_light(now, Some(true)));
+    live_while_already_blocked.send(Ok(replacement_b)).unwrap();
+    app.poll();
+    assert!(
+        app.capture_blocked(),
+        "delayed Ready snapshot started before a subsequent Health fault must not clear it"
+    );
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_a));
+    assert!(app.freshness.cycle(Worker::Live).pending());
+
+    // A genuinely newer replacement snapshot requested after the Health fault recovers.
+    let mut replacement_c = live_test_snapshot();
+    replacement_c.daemon_instance =
+        serde_json::from_value(serde_json::json!("55555555555555555555555555555555")).unwrap();
+    let instance_c = replacement_c.daemon_instance;
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (live_after_fault, rx) = mpsc::channel();
+    app.live_load = Some(rx);
+    live_after_fault.send(Ok(replacement_c)).unwrap();
+    app.poll();
+    assert!(!app.capture_blocked());
+    assert_eq!(app.live_epoch.map(|(id, _)| id), Some(instance_c));
+    drain_loads(&mut app);
+}
+
+fn live_test_light(now: Instant, capture_blocked: Option<bool>) -> LightState {
+    LightState {
+        capture_blocked,
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    }
+}
+
+/// Every other worker is fresh, so only profile and camera reads can start.
+fn live_test_refresh_after_profile_interval(app: &mut App) {
+    let now = app.now() + Duration::from_secs(31);
+    app.clock_override = Some(now);
+    app.mark_fixture_observations_fresh(now);
+    for worker in [Worker::Live, Worker::Light, Worker::Machine, Worker::Apps] {
+        app.freshness.cycle_mut(worker).begin();
+        app.freshness.cycle_mut(worker).finish(now);
+    }
+    app.refresh_due(now);
+}
+
+#[test]
+fn blocked_live_details_keep_the_worker_and_stop_request() {
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    snapshot.worker = Some(serde_json::from_value(serde_json::json!({
+        "operation_id":"44444444444444444444444444444444", "kind":"identification",
+        "elapsed_ms":3200, "cancellation_requested":true
+    })).unwrap());
+    app.apply_live_snapshot(snapshot, app.now());
+    let details = app.live_details();
+    assert!(details.contains("restart") && details.contains("recognition test") && details.contains("3s") && details.contains("stop requested"), "{details}");
+}
+
+#[test]
+fn unconfirmed_stop_explains_why_recognition_cannot_retry() {
+    let response: Response = serde_json::from_value(serde_json::json!({
+        "Identified": {"user":null,"profile":null,"score":0.0,"live":false,
+        "reason":"private detail", "cause":"capture-blocked"}
+    })).unwrap();
+    let (ok, detail) = map_identify(response);
+    assert!(!ok);
+    assert!(detail.contains("did not complete") && detail.contains("restart"), "{detail}");
+    assert!(!detail.contains("private detail"));
+    let legacy = Response::Identified {
+        user: None, profile: None, score: 0.0, live: false,
+        reason: "hardware: capture unavailable: a stream stop was not confirmed; kernel-facing resources are retained".into(),
+        cause: Some(irlume_common::OutcomeCause::Other),
+    };
+    let (ok, detail) = map_identify(legacy);
+    assert!(!ok && detail.contains("restart") && !detail.contains("kernel-facing"), "{detail}");
+}
+
 fn live_test_pair() -> irlume_common::CameraPairInfo {
     irlume_common::CameraPairInfo {
         rgb: "/dev/video40".into(),
@@ -85,6 +440,7 @@ fn live_freshness_partial_status_failure_cannot_borrow_sibling_success() {
     app.profiles_loaded = true;
     app.clock_override = Some(before + Duration::from_secs(2));
     app.apply_light(LightState {
+        capture_blocked: None,
         observed_at: [Some(app.now()), None, None, None],
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,

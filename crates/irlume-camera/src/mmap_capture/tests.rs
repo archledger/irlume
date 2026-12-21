@@ -12,6 +12,7 @@ pub(super) struct FakeIo {
     polls: VecDeque<Result<i32, i32>>,
     poll_timeouts: Vec<i32>,
     streamon_delay: Duration,
+    qbuf_delay: Duration,
     poll_delay: Option<Duration>,
     dequeues: VecDeque<Result<u32, i32>>,
     events: Vec<String>,
@@ -35,6 +36,7 @@ impl Default for FakeIo {
             polls: VecDeque::new(),
             poll_timeouts: Vec::new(),
             streamon_delay: Duration::ZERO,
+            qbuf_delay: Duration::ZERO,
             poll_delay: None,
             dequeues: VecDeque::new(),
             events: Vec::new(),
@@ -128,6 +130,9 @@ impl FakeIo {
             if request == vidioc::VIDIOC_QUERYBUF {
                 buf.length = 16;
             } else if request == vidioc::VIDIOC_QBUF {
+                if buf.index == 0 && !self.qbuf_delay.is_zero() {
+                    std::thread::sleep(self.qbuf_delay);
+                }
                 let Some(queued) = self.queued.get_mut(buf.index as usize) else {
                     return Err(io::Error::from_raw_os_error(libc::EINVAL));
                 };
@@ -541,6 +546,9 @@ fn unconfirmed_stop_retains_mappings_instead_of_releasing_the_ring() {
 struct ValidatedMmap(MmapCapture);
 
 impl crate::ValidatedStream for ValidatedMmap {
+    fn bind_control(&mut self, control: &crate::CaptureControl) {
+        self.0.bind_control(control);
+    }
     fn quiesce(&mut self) -> io::Result<()> {
         self.0.quiesce()
     }
@@ -1005,6 +1013,94 @@ fn first_frame_watchdog_waits_across_early_silent_windows_and_reports_every_hear
         1,
         "transitioning from a just-reported TimedOut into deadline expiry must not emit a duplicate heartbeat"
     );
+}
+
+#[test]
+fn cancellation_during_qbuf_never_reaches_streamon() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let observed = fake.clone();
+    let control = crate::CaptureControl::new(
+        crate::no_progress(),
+        Arc::new(move || calls(&observed, "QBUF") > 0),
+    );
+    let mut tracked = tracked(&fake, &control);
+    assert!(matches!(
+        crate::warm_up_stream("fake", &mut tracked, &control.progress),
+        Err(irlume_common::Error::Preempted(_))
+    ));
+    assert_eq!(calls(&fake, "QBUF"), 1);
+    assert_eq!(calls(&fake, "STREAMON"), 0);
+}
+
+#[test]
+fn cancellation_during_streamon_or_requeue_prevents_the_next_poll() {
+    for requeue in [false, true] {
+        let fake = Arc::new(Mutex::new(FakeIo::default()));
+        let mut stream = stream(&fake);
+        if requeue {
+            stream.dequeue().unwrap();
+        }
+        let before = calls(&fake, "poll");
+        let queued = calls(&fake, "QBUF");
+        let observed = fake.clone();
+        stream.bind_control(&crate::CaptureControl::new(
+            crate::no_progress(),
+            Arc::new(move || {
+                if requeue {
+                    calls(&observed, "QBUF") > queued
+                } else {
+                    calls(&observed, "STREAMON") != 0
+                }
+            }),
+        ));
+        let err = stream.wait_ready_for(5000).unwrap_err();
+        assert!(crate::capture_control::is_cancelled(&err));
+        assert_eq!(calls(&fake, "poll"), before);
+        drop(stream);
+        assert_eq!(calls(&fake, "STREAMOFF"), 1);
+    }
+}
+
+#[test]
+fn cancelled_ready_poll_does_not_dequeue() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let mut stream = stream(&fake);
+    let observed = fake.clone();
+    stream.bind_control(&crate::CaptureControl::new(
+        crate::no_progress(),
+        Arc::new(move || calls(&observed, "poll") != 0),
+    ));
+    assert!(crate::capture_control::is_cancelled(&dequeue_error(
+        &mut stream
+    )));
+    assert_eq!(calls(&fake, "DQBUF"), 0);
+}
+
+#[test]
+fn request_deadline_limits_poll_after_first_frame() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let mut stream = stream(&fake);
+    stream.dequeue().unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(1);
+    stream.bind_control(
+        &crate::CaptureControl::with_progress(crate::no_progress()).with_deadline(Some(end)),
+    );
+    stream.dequeue().unwrap();
+    assert!((1..=1000).contains(&fake.lock().unwrap().poll_timeouts[1]));
+}
+
+#[test]
+fn expired_during_qbuf_does_not_start_a_camera() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().qbuf_delay = Duration::from_millis(90);
+    let mut stream = stream(&fake);
+    let end = std::time::Instant::now() + Duration::from_millis(40);
+    assert!(stream.dequeue_with_timeout(Some(end)).is_err());
+    assert_eq!(calls(&fake, "QBUF"), 1);
+    assert_eq!(calls(&fake, "STREAMON"), 0);
+    assert_eq!(calls(&fake, "poll"), 0);
+    drop(stream);
+    assert_eq!(calls(&fake, "REQBUFS(0)"), 1);
 }
 
 #[test]

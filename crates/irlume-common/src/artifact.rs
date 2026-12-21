@@ -131,6 +131,19 @@ impl SecureArtifact {
     /// Refuses changed ownership or permissions, failed file synchronization,
     /// and no-replace publication errors. Parent-sync failures remain warnings.
     pub fn commit(self) -> io::Result<PublishedArtifact> {
+        self.commit_if(|| Ok(()))
+    }
+
+    /// Check admission after syncing and immediately before no-replace publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::commit`] or the admission error.
+    /// A refusal removes the staged file.
+    pub fn commit_if(
+        self,
+        admit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<PublishedArtifact> {
         let Self {
             file,
             owner_uid,
@@ -144,9 +157,7 @@ impl SecureArtifact {
         verify_private_permissions(&file, owner_uid)?;
         drop(file);
 
-        if let Err(error) = rename_noreplace(&partial_path, &final_path) {
-            // A failed renameat2 did not publish the source. Do not leave a
-            // failed collision's partial behind as though it were recoverable.
+        if let Err(error) = admit().and_then(|()| rename_noreplace(&partial_path, &final_path)) {
             let _ = std::fs::remove_file(&partial_path);
             return Err(error);
         }
@@ -323,6 +334,22 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
+    }
+
+    #[test]
+    fn cancelled_artifact_never_exposes_a_final_or_partial_file() {
+        let (dir, _sandbox) = sandbox("cancel-staged");
+        let target = dir.join("evidence.json");
+        let mut file = SecureArtifact::create(&target, 32).unwrap();
+        file.write_chunk(b"[]").unwrap();
+        let partial = file.partial_path().to_owned();
+        let result = file.commit_if(|| {
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), b"[]");
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!partial.exists() && !target.exists());
     }
 
     #[test]

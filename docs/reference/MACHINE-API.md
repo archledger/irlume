@@ -188,6 +188,9 @@ scheduling delays. Keyring status reads sealed-envelope metadata without reading
 live PCRs. On an older daemon it falls back to the armed bit with a null policy.
 Use explicit keyring diagnostics when checking PCR drift.
 
+`camera.capture_blocked` is optional. A value of `true` means the daemon
+could not confirm that a stream stopped and refuses further capture. A
+value of `false` only rules out this fault. Older daemons omit the field.
 `camera.known` says a daemon Health observation was obtained. Without one, the
 RGB/IR booleans use configured-path existence only, and status never opens camera
 nodes. `fingerprint_known` says the bounded tooling/reader probe completed; when
@@ -241,10 +244,11 @@ human `irlume doctor` report gives the account's name and the paths.
 on every run, including checks that do not apply to this machine, so a consumer
 may read an id it knows about and cannot find as "this engine version does not
 run that check" rather than as "it passed". A check never disappears because it
-had nothing to say. Three later additions are conditionally present instead:
+had nothing to say. These checks are conditional:
 `camera-groups` (emitted when camera groups exist or the secondary store cannot
 be read), `pam-faillock` (emitted only when running as root and the `faillock`
-tool answers), and `model-cache` (emitted only when `irlumed` answers `Health`
+tool answers), `capture-blocked` (only after an unconfirmed stream stop),
+and `model-cache` (emitted only when `irlumed` answers `Health`
 with a host-local prepacked ONNX cache summary; see their rows).
 
 `id` values are public API. The list may grow; an id is never renamed and never
@@ -252,6 +256,7 @@ reused for a different meaning. The registry as of this contract:
 
 | Check id | Reports on |
 |---|---|
+| `capture-blocked` | The daemon could not confirm stream shutdown and refuses capture until restart (`fail`). Disconnect the camera before restarting `irlumed`. |
 | `platform` | the distribution family irlume detected |
 | `install-origin` | where this build came from: a distro package, the Copr, or a source install; a nightly lane ([ADR-0037](https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0037-nightly-channel.md): the nightly Copr, the nightly PPA, or the AUR's `irlume-git`) is named as such, with its package version |
 | `tpm` | a usable TPM 2.0 resource-manager device; with no device node, `pass` when irlumed's root-only TPM readiness report read the TPM through an explicit `IRLUME_TCTI` transport, `fail` with its reason when it could not, and `unknown` when the caller cannot ask for that report but irlumed has a TPM configured |

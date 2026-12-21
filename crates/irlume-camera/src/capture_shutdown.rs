@@ -62,6 +62,12 @@ pub(crate) fn check_capture() -> io::Result<()> {
     native_domain().check()
 }
 
+/// A failed stream stop blocks capture until this process exits (ADR-0027).
+#[must_use]
+pub fn capture_blocked() -> bool {
+    native_domain().faulted.load(Ordering::Acquire)
+}
+
 impl Domain {
     fn check(&self) -> io::Result<()> {
         if self.faulted.load(Ordering::Acquire) {
@@ -245,9 +251,11 @@ mod tests {
     fn process_fault_refuses_capture_without_overriding_cancel_or_deadline() {
         const CHILD: &str = "IRLUME_TEST_CAPTURE_SHUTDOWN_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            assert!(!capture_blocked());
             let producer = Producer::new();
             producer.begin().unwrap();
             producer.unconfirmed();
+            assert!(capture_blocked());
             let control = crate::CaptureControl::with_progress(crate::no_progress());
             assert!(matches!(
                 control.check(),

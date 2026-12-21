@@ -520,14 +520,20 @@ fn every_doctor_check_id_is_documented_and_every_documented_id_exists() {
         undocumented.is_empty(),
         "these check ids ship without a row in the MACHINE-API.md registry: {undocumented:?}"
     );
-    // Three documented ids are conditionally present rather than always
+    // Four documented ids are conditionally present rather than always
     // emitted (the registry table says so): `pam-faillock` only under root
     // with the faillock binary answering, `camera-groups` only when groups
-    // exist or the secondary store cannot be read, and `model-cache` only when
+    // exist or the secondary store cannot be read, `capture-blocked` only
+    // after an unconfirmed camera stop, and `model-cache` only when
     // the running daemon reports a prepacked ONNX cache summary on `Health`.
     // They are allowed to be absent from a run; an id NOT in that allowlist
     // must report every time.
-    const CONDITIONALLY_PRESENT: &[&str] = &["camera-groups", "model-cache", "pam-faillock"];
+    const CONDITIONALLY_PRESENT: &[&str] = &[
+        "camera-groups",
+        "model-cache",
+        "pam-faillock",
+        "capture-blocked",
+    ];
     let missing: Vec<_> = documented
         .difference(&emitted)
         .filter(|id| !CONDITIONALLY_PRESENT.contains(id))
@@ -597,6 +603,7 @@ fn doctor_model_cache_check_renders_daemon_health_summary() {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     if reader.read_line(&mut line).is_ok() {
                         let resp = match serde_json::from_str::<irlume_common::Request>(&line) {
+                            Ok(irlume_common::Request::Ping) => irlume_common::Response::Pong,
                             Ok(irlume_common::Request::Health) => irlume_common::Response::Health {
                                 tier: "secure".into(),
                                 rgb_dev: None,
@@ -608,6 +615,7 @@ fn doctor_model_cache_check_renders_daemon_health_summary() {
                                 version: env!("CARGO_PKG_VERSION").into(),
                                 apparmor: None,
                                 split_trust: Some(false),
+                                capture_blocked: Some(true),
                                 model_cache: Some(irlume_common::ModelCacheStatus::Active {
                                     cached_roles: vec!["recognizer".into(), "rgb_pad".into()],
                                     fsverity_active: true,
@@ -628,6 +636,13 @@ fn doctor_model_cache_check_renders_daemon_health_summary() {
         }
     });
 
+    let status = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["status", "--json"])
+        .env("IRLUME_SOCKET", &sock_path)
+        .output()
+        .unwrap();
+    let document: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(document["data"]["camera"]["capture_blocked"], true);
     let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
         .args(["doctor", "--json"])
         .env("IRLUME_SOCKET", &sock_path)
@@ -638,6 +653,13 @@ fn doctor_model_cache_check_renders_daemon_health_summary() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert!(document["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "capture-blocked"
+            && c["state"] == "fail"
+            && c["detail"].as_str().unwrap().contains("restart irlumed")));
     let check = document["data"]["checks"]
         .as_array()
         .expect("checks array")

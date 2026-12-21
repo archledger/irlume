@@ -202,9 +202,13 @@ still predates `4e8af902`.
 
 - **Installed hosts:** downgrade or reinstall the official signed `irlume v0.18.0`
   package (built against `archledger/pam_sm_rust` `5cd182d42076bd4fd0a8c4367f042c6d641a2457`,
-  which ships `pam_irlume.so` without `DF_1_NODELETE`), restart `irlumed`, and
-  verify package file integrity (`rpm -V irlume` on Fedora, `pacman -Qkk irlume`
-  on Arch, `dpkg --verify irlume` on Debian/Ubuntu).
+  which ships `pam_irlume.so` without `DF_1_NODELETE`), restart `irlumed`,
+  restart any long-lived PAM consumers that may have already loaded the
+  `DF_1_NODELETE`-marked migrated `pam_irlume.so` (display managers, greeters,
+  screen lockers, or polkit agents) or reboot the host so no resident mapping
+  survives across `dlopen`, and verify package file integrity (`rpm -V irlume`
+  on Fedora, `pacman -Qkk irlume` on Arch, `dpkg --verify irlume` on
+  Debian/Ubuntu).
 - **Source tree:** revert the migration commit cleanly with `git revert <commit>`,
   restoring `pamsm` at `https://github.com/archledger/pam_sm_rust` rev
   `5cd182d42076bd4fd0a8c4367f042c6d641a2457` in `Cargo.toml`, `Cargo.lock`,

@@ -520,6 +520,10 @@ struct PairAssessmentContext<'a> {
     /// multi-user identify, liveness self-test, support probe, and uncalibrated
     /// pairs.
     ir_to_rgb_registration: Option<irlume_core::calib::IrToRgbRegistration>,
+    /// Request-local tracked-ROI slot and cross-stream reset flag (set when
+    /// `ir_faces.len() != 1` or IR BlazeFace rescue fires) for Option 1A
+    /// managed concurrent IR detection; `None` on all non-managed paths.
+    tracked_ir_roi: Option<(managed_pad::TrackedStreamSlot<'a>, &'a mut bool)>,
     diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
 }
 
@@ -7546,6 +7550,7 @@ impl Engine {
                     ir_ms: None,
                     rgb_pad_score: None,
                     ir_to_rgb_registration,
+                    tracked_ir_roi: None,
                     diagnostics,
                 },
             )?;
@@ -8112,6 +8117,7 @@ impl Engine {
                 ir_ms: Some(ir_ms),
                 rgb_pad_score: None,
                 ir_to_rgb_registration,
+                tracked_ir_roi: None,
                 diagnostics,
             },
         )?;
@@ -8133,6 +8139,48 @@ impl Engine {
             rgb_ms,
             diagnostics,
         )
+    }
+
+    fn detect_rgb_assessment_with_roi(
+        &mut self,
+        rgb: &irlume_camera::Frame,
+        rgb_ms: Option<u128>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        tracked_roi: Option<managed_pad::TrackedStreamSlot<'_>>,
+    ) -> irlume_common::Result<(Vec<Detection>, Option<Detection>)> {
+        let view = align::RgbView {
+            data: &rgb.data,
+            width: rgb.width,
+            height: rgb.height,
+        };
+        self.check_request_active()?;
+        let rgb_detection_started = std::time::Instant::now();
+        let rgb_faces = match tracked_roi {
+            Some(ctx) => {
+                let outcome = managed_pad::detect_with_tracked_roi(
+                    ctx,
+                    rgb.width,
+                    rgb.height,
+                    rgb.sensor_rotation(),
+                    |crop| {
+                        self.check_request_active()?;
+                        match crop {
+                            Some(crop) => self.det.detect_roi(&view, crop),
+                            None => self.det.detect(&view),
+                        }
+                    },
+                )?;
+                outcome.faces
+            }
+            None => self.det.detect(&view)?,
+        };
+        self.check_request_active()?;
+        diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+            stage: irlume_common::diagnostics::TraceStage::Detection,
+            elapsed_us: u64::try_from(rgb_detection_started.elapsed().as_micros())
+                .unwrap_or(u64::MAX),
+        });
+        self.finish_rgb_detection(&view, rgb_ms, rgb_faces)
     }
 
     fn detect_rgb_assessment_view(
@@ -8222,6 +8270,7 @@ impl Engine {
             ir_ms,
             rgb_pad_score,
             ir_to_rgb_registration,
+            tracked_ir_roi,
             diagnostics,
         } = context;
         // Whether the self-heal below replaced the RGB frame the grouped
@@ -8244,21 +8293,63 @@ impl Engine {
         };
         let sequential = sequential || split_pair;
         let control = self.capture_control();
-        let ir_faces = {
+        // The pairing budget is schedule-aware: concurrent captures overlap,
+        // so 3s of gap still means something went wrong there. The sequential
+        // budget applies whenever the captures ACTUALLY ran as sequential
+        // one-shots (the qualified sequential schedule, or a concurrent
+        // attempt that degraded to the sequential retry `pair_sequential_retried`,
+        // which re-pays the same one-shot machinery between the bursts). See
+        // [`SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW`] for the derivation and
+        // ADR-0014 for the security posture. Computing this before IR detection
+        // lets stale pairs structurally force full-frame IR detection so the
+        // ADR-0016 Dark-IR fallback (`EligiblePairEvidence::IrOnly`) never
+        // consumes an ROI-only IR detection.
+        let pairing_limit = if sequential || pair_sequential_retried {
+            SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW
+        } else {
+            MAX_CROSS_SPECTRUM_SKEW
+        };
+        let initial_skew = rgb.captured.gap_to(ir.captured);
+        let (tracked_ir_slot, ir_reset_flag) = managed_pad::resolve_tracked_ir_slot(
+            tracked_ir_roi,
+            initial_skew,
+            pairing_limit,
+            rgb_faces.len(),
+            rgb_top.is_some(),
+        );
+        let (ir_faces, ir_used_roi) = {
             let ir_view = align::FrameView::Grey(align::Grey8View {
                 data: &ir.data,
                 width: ir.width,
                 height: ir.height,
             });
             let ir_detection_started = std::time::Instant::now();
-            let faces = self.det.detect_any(&ir_view)?;
+            let (faces, used_roi) = match tracked_ir_slot {
+                Some(ctx) => {
+                    let outcome = managed_pad::detect_with_tracked_roi(
+                        ctx,
+                        ir.width,
+                        ir.height,
+                        ir.sensor_rotation(),
+                        |crop| {
+                            self.check_request_active()?;
+                            match crop {
+                                Some(crop) => self.det.detect_any_roi(&ir_view, crop),
+                                None => self.det.detect_any(&ir_view),
+                            }
+                        },
+                    )?;
+                    (outcome.faces, outcome.used_roi)
+                }
+                None => (self.det.detect_any(&ir_view)?, false),
+            };
             self.check_request_active()?;
             diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
                 stage: irlume_common::diagnostics::TraceStage::Detection,
                 elapsed_us: u64::try_from(ir_detection_started.elapsed().as_micros())
                     .unwrap_or(u64::MAX),
             });
-            faces
+            (faces, used_roi)
         };
         let mut ir_grey_rgb = irlume_camera::grey_to_rgb(&ir.data);
         let mut ir_top = top_detection(&ir_faces).cloned();
@@ -8272,6 +8363,7 @@ impl Engine {
             ir_top.as_ref().map(|f| f.score).unwrap_or(0.0)
         );
         let mut ir_rescue_ambiguous = false;
+        let mut ir_rescued = false;
         if ir_top.is_none() {
             // rescue_detect needs the mesh path over RGB-shaped data; reuse
             // the expanded buffer already prepared for IR PAD / alignment.
@@ -8283,6 +8375,12 @@ impl Engine {
             if let Some((det, ambiguous)) = self.rescue_detect_with_ambiguity(&iv, "ir") {
                 ir_top = Some(det);
                 ir_rescue_ambiguous = ambiguous;
+                ir_rescued = true;
+            }
+        }
+        if ir_faces.len() != 1 || ir_rescued {
+            if let Some(flag) = ir_reset_flag {
+                *flag = true;
             }
         }
         self.check_request_active()?;
@@ -8423,22 +8521,11 @@ impl Engine {
                 .duration_since(ir.captured.start)
                 .as_millis()
         );
-        // Move the RGB detection into the eligibility decision. The IR-only
-        // variant has no field in which stale RGB evidence could survive, so
-        // all later signal and embedding code can consume only eligible data.
-        // The pairing budget is schedule-aware: concurrent captures overlap,
-        // so 3s of gap still means something went wrong there. The sequential
-        // budget applies whenever the captures ACTUALLY ran as sequential
-        // one-shots — the qualified sequential schedule, or a concurrent
-        // attempt that degraded to the sequential retry (`pair_sequential_retried`),
-        // which re-pays the same one-shot machinery between the bursts. See
-        // [`SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW`] for the derivation and
-        // ADR-0014 for the security posture.
-        let pairing_limit = if sequential || pair_sequential_retried {
-            SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW
-        } else {
-            MAX_CROSS_SPECTRUM_SKEW
-        };
+        // Move the RGB detection into the eligibility decision using the
+        // schedule-aware `pairing_limit` computed before IR detection. The
+        // IR-only variant has no field in which stale RGB evidence could
+        // survive, so all later signal and embedding code can consume only
+        // eligible data.
         let eligible_pair = eligible_pair_evidence(skew, pairing_limit, rgb_top, ir_top.is_some());
         let (rgb_top, stale_pair_reason) = match eligible_pair {
             EligiblePairEvidence::Paired(rgb_top) => (rgb_top, None),
@@ -8854,6 +8941,77 @@ impl Engine {
                 ir_saturated_frac: signals.ir_saturated_frac,
                 raw_ir_face_brightness,
             });
+        let ir_washout_roi =
+            managed_pad::verify_roi_washout_candidate(ir_washout_roi, ir_used_roi, || {
+                // ADR-0048 INV-3: an ROI-detected washout candidate must verify
+                // full-frame ir_count == 1 before permitting ir.apply_face_roi.
+                self.check_request_active()?;
+                let raw_ir = ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data);
+                let raw_ir_view = align::FrameView::Grey(align::Grey8View {
+                    data: raw_ir,
+                    width: ir.width,
+                    height: ir.height,
+                });
+                let verify_detection_started = std::time::Instant::now();
+                let full_ir_result = self.det.detect_any(&raw_ir_view);
+                diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+                    stage: irlume_common::diagnostics::TraceStage::Detection,
+                    elapsed_us: u64::try_from(verify_detection_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                });
+                let full_ir_faces = full_ir_result?;
+                self.check_request_active()?;
+                if full_ir_faces.len() != 1 {
+                    irlume_common::dlog!(
+                        "ir-roi: full-frame washout verification rejected (ir_faces={})",
+                        full_ir_faces.len()
+                    );
+                    return Ok(None);
+                }
+                let full_top = &full_ir_faces[0];
+                // Require spatial agreement with the ROI-detected washout face so
+                // a disjoint bystander cannot inherit the ROI write if the original
+                // washed-out face dropped out at full-frame scale (ADR-0048 INV-3).
+                if !ir_top.as_ref().is_some_and(|roi_face| {
+                    managed_pad::full_frame_washout_matches_roi(
+                        roi_face.bbox,
+                        full_top.bbox,
+                        ir.width,
+                        ir.height,
+                    )
+                }) {
+                    irlume_common::dlog!(
+                        "ir-roi: full-frame washout verification rejected (disjoint face box)"
+                    );
+                    return Ok(None);
+                }
+                let full_face_frac = face_frac_of(Some(&full_top.bbox), ir.width);
+                let full_sat_frac = saturated_frac_of(
+                    raw_ir,
+                    ir.width,
+                    ir.height,
+                    Some(&full_top.bbox),
+                    ir_stats.white_level,
+                );
+                let full_raw_brightness =
+                    mean_in_bbox_opt(raw_ir, ir.width, ir.height, &full_top.bbox).unwrap_or(0.0);
+                Ok(ir_washout_roi::ir_washout_roi_candidate(
+                    &ir_washout_roi::IrWashoutInputs {
+                        verdict,
+                        stale_pair,
+                        rgb_face_present: rgb_top.is_some(),
+                        rgb_pad,
+                        ir_pad,
+                        ir_ceiling_known: signals.ir_ceiling_known,
+                        ir_count: 1,
+                        ir_top: Some(full_top),
+                        ir_dims: (ir.width, ir.height),
+                        face_frac: full_face_frac,
+                        ir_saturated_frac: full_sat_frac,
+                        raw_ir_face_brightness: full_raw_brightness,
+                    },
+                ))
+            })?;
         let assessment = Assessment {
             verdict,
             reason,

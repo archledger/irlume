@@ -77,6 +77,7 @@ fn split_capture_assessment_preserves_real_lease_provenance_at_short_skew() {
                 ir_ms: None,
                 rgb_pad_score: None,
                 ir_to_rgb_registration: None,
+                tracked_ir_roi: None,
                 diagnostics: &(),
             },
         )
@@ -152,6 +153,7 @@ fn split_capture_assessor_rejects_stale_pair_before_inference() {
                 ir_ms: None,
                 rgb_pad_score: None,
                 ir_to_rgb_registration: None,
+                tracked_ir_roi: None,
                 diagnostics: &(),
             },
         )
@@ -185,6 +187,7 @@ fn split_capture_assessor_refuses_separated_frames_without_their_receipt() {
                 ir_ms: None,
                 rgb_pad_score: None,
                 ir_to_rgb_registration: None,
+                tracked_ir_roi: None,
                 diagnostics: &()
             }
         )

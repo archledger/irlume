@@ -25,6 +25,8 @@ pub mod light;
 #[cfg(feature = "litert-backend")]
 pub mod litert;
 pub mod moire;
+#[cfg(feature = "onnx")]
+pub(crate) mod onnx_patch;
 pub mod quality;
 #[cfg(feature = "tflite")]
 pub mod tflite;
@@ -2208,6 +2210,10 @@ mod onnx {
         /// (letterbox bars included), so the allocation is reused but the
         /// zero-fill is not incremental.
         input_scratch: Vec<f32>,
+        /// Whether the loaded ONNX session accepts dynamic spatial `(H, W)`
+        /// input shapes (`H, W >= 64`, multiples of 32). Always `false` for
+        /// fixed-shape LiteRT sessions or static-shape fallback loads.
+        dynamic_shapes: bool,
     }
 
     impl Detector {
@@ -2216,20 +2222,44 @@ mod onnx {
             Self {
                 session: InferenceSession::LiteRt(session),
                 input_scratch: Vec::new(),
+                dynamic_shapes: false,
             }
         }
 
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
+            let (session, dynamic_shapes) =
+                match crate::onnx_patch::onnx_dynamic_yunet_shapes(model) {
+                    Some(patched) => match build(&patched, &SMALL_POOL).and_then(|mut session| {
+                        probe_dynamic_yunet_session(&mut session)?;
+                        Ok(session)
+                    }) {
+                        Ok(session) => (session, true),
+                        Err(e) => {
+                            irlume_common::dlog!(
+                                "onnx: dynamic-shape YuNet session fallback to static model ({e})"
+                            );
+                            (build(model, &SMALL_POOL)?, false)
+                        }
+                    },
+                    None => (build(model, &SMALL_POOL)?, false),
+                };
             Ok(Self {
-                session: InferenceSession::Onnx(build(model, &SMALL_POOL)?),
+                session: InferenceSession::Onnx(session),
                 input_scratch: Vec::new(),
+                dynamic_shapes,
             })
         }
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_file(path: &str) -> irlume_common::Result<Self> {
             let bytes = std::fs::read(path).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
             Self::load_from_memory(&bytes)
+        }
+
+        /// Whether this detector supports dynamic-shape ROI inference.
+        #[inline]
+        pub fn dynamic_shapes(&self) -> bool {
+            self.dynamic_shapes
         }
 
         /// Detect faces in an RGB frame. Letterboxes to YuNet's square input,
@@ -2244,6 +2274,33 @@ mod onnx {
             }))
         }
 
+        /// Detect faces inside an RGB sub-frame region `roi`, mapping detections
+        /// back to full-frame pixel coordinates.
+        ///
+        /// Falls back transparently to full-frame [`Self::detect`] when the
+        /// loaded backend does not support dynamic spatial shapes (such as
+        /// LiteRT), when `roi` does not fit within `frame`, or when the scaled
+        /// ROI tensor is as large as the full `640x640` input.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if ONNX Runtime or LiteRT fails to validate or
+        /// execute the detection session on `frame`.
+        pub fn detect_roi(
+            &mut self,
+            frame: &align::RgbView,
+            roi: crate::detect::RoiRect,
+        ) -> irlume_common::Result<Vec<Detection>> {
+            self.detect_any_roi(
+                &align::FrameView::Rgb(align::RgbView {
+                    data: frame.data,
+                    width: frame.width,
+                    height: frame.height,
+                }),
+                roi,
+            )
+        }
+
         /// [`Self::detect`] over either frame layout; a grey (IR) frame skips
         /// the `grey_to_rgb` full-frame expansion and samples luma directly.
         /// The letterbox tensor reuses a scratch buffer across calls and the
@@ -2254,9 +2311,9 @@ mod onnx {
             &mut self,
             frame: &align::FrameView<'_>,
         ) -> irlume_common::Result<Vec<Detection>> {
-            use crate::detect::{
-                decode_stride, letterbox_scale, INPUT_SIZE, SCORE_THRESHOLD, STRIDES,
-            };
+            #[cfg(feature = "litert-backend")]
+            use crate::detect::{decode_stride, SCORE_THRESHOLD, STRIDES};
+            use crate::detect::{letterbox_scale, INPUT_SIZE};
             #[cfg(feature = "litert-backend")]
             if matches!(self.session, InferenceSession::LiteRt(_)) {
                 match frame {
@@ -2296,59 +2353,163 @@ mod onnx {
                     return Ok(finish_yunet(dets, scale));
                 }
             };
-            let ni = n as i64;
-            // Borrow the scratch: the tensor views our buffer, the session
-            // reads it, and the buffer stays owned here for the next call.
-            let tensor = ort::value::TensorRef::<f32>::from_array_view((
-                [1i64, 3, ni, ni],
-                self.input_scratch.as_slice(),
-            ))
-            .map_err(err)?;
-            let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
-
-            // Group output tensors by (channels, stride) using shape; decode
-            // from the borrowed slices in place.
-            let mut by: std::collections::HashMap<(usize, usize), Vec<&[f32]>> =
-                std::collections::HashMap::new();
-            for i in 0..outputs.len() {
-                let (shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
-                let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-                let ch = *dims.last().unwrap_or(&1);
-                let count = raw.len().checked_div(ch).unwrap_or(0);
-                let stride = STRIDES.iter().copied().find(|&s| {
-                    let f = INPUT_SIZE / s;
-                    f * f == count
-                });
-                if let Some(stride) = stride {
-                    by.entry((ch, stride)).or_default().push(raw);
-                }
-            }
-
-            let mut dets = Vec::new();
-            for &stride in &STRIDES {
-                let feat_w = INPUT_SIZE / stride;
-                let ones = by.get(&(1, stride));
-                let (Some(ones), Some(bbox), Some(kps)) =
-                    (ones, by.get(&(4, stride)), by.get(&(10, stride)))
-                else {
-                    continue;
-                };
-                if ones.len() < 2 {
-                    continue;
-                }
-                // score = sqrt(cls·obj); the two 1-channel tensors are symmetric.
-                dets.extend(decode_stride(
-                    ones[0],
-                    ones[1],
-                    bbox[0],
-                    kps[0],
-                    stride,
-                    feat_w,
-                    SCORE_THRESHOLD,
-                ));
-            }
+            let dets = run_onnx_yunet(session, &self.input_scratch, n, n)?;
             Ok(finish_yunet(dets, scale))
         }
+
+        /// [`Self::detect_roi`] over either RGB or Grey8 frame layout.
+        ///
+        /// Zeroes only `3 * tw * th` elements of the reused letterbox scratch
+        /// buffer, runs dynamic-shape ONNX YuNet at `[1, 3, th, tw]`, and maps
+        /// decoded detections back into full-frame coordinates. Falls back
+        /// transparently to full-frame [`Self::detect_any`] when dynamic shapes
+        /// are unavailable (including LiteRT), when `roi` is outside `frame`,
+        /// or when the ROI tensor would not be smaller than `640x640`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if ONNX Runtime or LiteRT fails to validate or
+        /// execute the detection session on `frame`.
+        pub fn detect_any_roi(
+            &mut self,
+            frame: &align::FrameView<'_>,
+            roi: crate::detect::RoiRect,
+        ) -> irlume_common::Result<Vec<Detection>> {
+            use crate::detect::{roi_letterbox_dims, INPUT_SIZE};
+            if !self.dynamic_shapes || !roi.fits_in(frame.width(), frame.height()) {
+                return self.detect_any(frame);
+            }
+            let Some((scale, tw, th)) = roi_letterbox_dims(roi) else {
+                return self.detect_any(frame);
+            };
+            if tw >= INPUT_SIZE && th >= INPUT_SIZE {
+                return self.detect_any(frame);
+            }
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let InferenceSession::Onnx(session) = &mut self.session
+            else {
+                return self.detect_any(frame);
+            };
+            self.input_scratch.clear();
+            self.input_scratch.resize(3 * tw * th, 0.0);
+            letterbox_bgr_rect_into(frame, roi, scale, tw, th, &mut self.input_scratch);
+            let dets = run_onnx_yunet(session, &self.input_scratch, tw, th)?;
+            Ok(finish_yunet_with_offset(
+                dets,
+                scale,
+                roi.x as f32,
+                roi.y as f32,
+            ))
+        }
+    }
+
+    /// One-time `64x64` forward probe run at load time on patched YuNet bytes
+    /// to prove every internal op (including Reshape/Resize nodes) executes
+    /// dynamically and emits YuNet's exact 12-head output multiset before
+    /// advertising `dynamic_shapes() == true`.
+    fn probe_dynamic_yunet_session(session: &mut Session) -> irlume_common::Result<()> {
+        use crate::detect::{ROI_MIN_SIDE, STRIDES};
+        let n = ROI_MIN_SIDE;
+        let zeros = vec![0.0f32; 3 * n * n];
+        let tensor = ort::value::TensorRef::<f32>::from_array_view((
+            [1i64, 3, n as i64, n as i64],
+            zeros.as_slice(),
+        ))
+        .map_err(err)?;
+        let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
+        if outputs.len() != 12 {
+            return Err(err(format!(
+                "dynamic YuNet 64x64 probe expected 12 outputs, got {}",
+                outputs.len()
+            )));
+        }
+        let mut counts = [[0u8; 3]; 3];
+        for i in 0..outputs.len() {
+            let (shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
+            if shape.len() != 3 || shape[0] != 1 {
+                return Err(err(
+                    "dynamic YuNet 64x64 probe unexpected output rank/batch",
+                ));
+            }
+            let ch = usize::try_from(shape[2]).map_err(err)?;
+            let count = raw.len().checked_div(ch).unwrap_or(0);
+            let Some(s_idx) = STRIDES.iter().position(|&s| (n / s) * (n / s) == count) else {
+                return Err(err("dynamic YuNet 64x64 probe output cell count mismatch"));
+            };
+            let ch_idx = match ch {
+                1 => 0,
+                4 => 1,
+                10 => 2,
+                _ => return Err(err("dynamic YuNet 64x64 probe unexpected channel count")),
+            };
+            counts[s_idx][ch_idx] = counts[s_idx][ch_idx].saturating_add(1);
+        }
+        if counts != [[2, 1, 1]; 3] {
+            return Err(err("dynamic YuNet 64x64 probe head multiset mismatch"));
+        }
+        Ok(())
+    }
+
+    fn run_onnx_yunet(
+        session: &mut Session,
+        input_scratch: &[f32],
+        tw: usize,
+        th: usize,
+    ) -> irlume_common::Result<Vec<Detection>> {
+        use crate::detect::{decode_stride, SCORE_THRESHOLD, STRIDES};
+        let tensor = ort::value::TensorRef::<f32>::from_array_view((
+            [1i64, 3, th as i64, tw as i64],
+            input_scratch,
+        ))
+        .map_err(err)?;
+        let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
+
+        // Group output tensors by (channels, stride) using shape; decode from
+        // the borrowed slices in place. For any tw, th >= 64 multiples of 32,
+        // the three stride cell counts stand in ratio 16:4:1 so matching is
+        // unambiguous.
+        let mut by: std::collections::HashMap<(usize, usize), Vec<&[f32]>> =
+            std::collections::HashMap::new();
+        for i in 0..outputs.len() {
+            let (shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
+            let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+            let ch = *dims.last().unwrap_or(&1);
+            let count = raw.len().checked_div(ch).unwrap_or(0);
+            let stride = STRIDES
+                .iter()
+                .copied()
+                .find(|&s| (tw / s) * (th / s) == count);
+            if let Some(stride) = stride {
+                by.entry((ch, stride)).or_default().push(raw);
+            }
+        }
+
+        let mut dets = Vec::new();
+        for &stride in &STRIDES {
+            let feat_w = tw / stride;
+            let ones = by.get(&(1, stride));
+            let (Some(ones), Some(bbox), Some(kps)) =
+                (ones, by.get(&(4, stride)), by.get(&(10, stride)))
+            else {
+                continue;
+            };
+            if ones.len() < 2 {
+                continue;
+            }
+            // score = sqrt(cls*obj); the two 1-channel tensors are symmetric.
+            dets.extend(decode_stride(
+                ones[0],
+                ones[1],
+                bbox[0],
+                kps[0],
+                stride,
+                feat_w,
+                SCORE_THRESHOLD,
+            ));
+        }
+        Ok(dets)
     }
 
     fn finish_yunet(dets: Vec<Detection>, scale: f32) -> Vec<Detection> {
@@ -2361,6 +2522,83 @@ mod onnx {
         // with a finite score must not reach the downstream cues.
         dets.retain(crate::detection_is_finite);
         dets
+    }
+
+    fn finish_yunet_with_offset(
+        dets: Vec<Detection>,
+        scale: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Vec<Detection> {
+        use crate::detect::{nms, unletterbox_with_offset, NMS_IOU};
+        let mut dets = nms(dets, NMS_IOU);
+        for d in &mut dets {
+            unletterbox_with_offset(d, scale, offset_x, offset_y);
+        }
+        dets.retain(crate::detection_is_finite);
+        dets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_static_detector_for_test(model: &[u8]) -> irlume_common::Result<Detector> {
+        Ok(Detector {
+            session: InferenceSession::Onnx(build(model, &SMALL_POOL)?),
+            input_scratch: Vec::new(),
+            dynamic_shapes: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_dynamic_yunet_for_test(session: &mut Session) -> irlume_common::Result<()> {
+        probe_dynamic_yunet_session(session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_small_session_for_test(model: &[u8]) -> irlume_common::Result<Session> {
+        build(model, &SMALL_POOL)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn letterbox_bgr_into_for_test(
+        t_view: &align::FrameView<'_>,
+        scale: f32,
+        size: usize,
+        t: &mut [f32],
+    ) {
+        letterbox_bgr_into(t_view, scale, size, t);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn letterbox_bgr_rect_into_for_test(
+        t_view: &align::FrameView<'_>,
+        roi: crate::detect::RoiRect,
+        scale: f32,
+        tw: usize,
+        th: usize,
+        t: &mut [f32],
+    ) {
+        letterbox_bgr_rect_into(t_view, roi, scale, tw, th, t);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_raw_yunet_for_test(
+        session: &mut Session,
+        input_scratch: &[f32],
+        tw: usize,
+        th: usize,
+    ) -> irlume_common::Result<Vec<(Vec<i64>, Vec<f32>)>> {
+        let tensor = ort::value::TensorRef::<f32>::from_array_view((
+            [1i64, 3, th as i64, tw as i64],
+            input_scratch,
+        ))
+        .map_err(err)?;
+        let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
+        let mut raw_outs = Vec::with_capacity(outputs.len());
+        for i in 0..outputs.len() {
+            let (shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
+            raw_outs.push((shape.to_vec(), raw.to_vec()));
+        }
+        Ok(raw_outs)
     }
 
     /// BlazeFace short-range (Apache-2.0, Google MediaPipe): RESCUE detector
@@ -2826,6 +3064,217 @@ mod onnx {
         }
     }
 
+    /// Resize+letterbox a sub-frame rectangle `roi` of an RGB or Grey8 frame
+    /// into a BGR, raw 0-255, NCHW `[1, 3, th, tw]` tensor (top-left aligned;
+    /// remainder left zero-padded).
+    ///
+    /// Preserves the `scale == 1.0` direct-copy fast path and matches
+    /// [`align::FrameView::sample_bilinear`] at `(roi.x + x/scale, roi.y + y/scale)`
+    /// bit-for-bit in IEEE-754.
+    fn letterbox_bgr_rect_into(
+        t_view: &align::FrameView<'_>,
+        roi: crate::detect::RoiRect,
+        scale: f32,
+        tw: usize,
+        th: usize,
+        t: &mut [f32],
+    ) {
+        let Some(plane) = tw.checked_mul(th) else {
+            return;
+        };
+        let Some(total) = plane.checked_mul(3) else {
+            return;
+        };
+        if !roi.fits_in(t_view.width(), t_view.height()) {
+            return;
+        }
+        let sw = ((roi.width as f32 * scale) as usize).min(tw);
+        let sh = ((roi.height as f32 * scale) as usize).min(th);
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let w = t_view.width() as usize;
+        let h = t_view.height() as usize;
+        let channels = match t_view {
+            align::FrameView::Rgb(_) => 3usize,
+            align::FrameView::Grey(_) => 1usize,
+        };
+        let expected_len = w
+            .checked_mul(h)
+            .and_then(|pixels| pixels.checked_mul(channels));
+        let data = match t_view {
+            align::FrameView::Rgb(v) => v.data,
+            align::FrameView::Grey(v) => v.data,
+        };
+        let valid_fast = t.len() >= total
+            && w > 0
+            && h > 0
+            && scale.is_finite()
+            && scale > 0.0
+            && i32::try_from(t_view.width()).is_ok()
+            && i32::try_from(t_view.height()).is_ok()
+            && expected_len.is_some_and(|need| data.len() >= need);
+        if !valid_fast {
+            letterbox_bgr_rect_fallback(t_view, roi, scale, tw, th, t);
+            return;
+        }
+
+        let (b_plane, rest) = t[..total].split_at_mut(plane);
+        let (g_plane, r_plane) = rest.split_at_mut(plane);
+        let rx = roi.x as usize;
+        let ry = roi.y as usize;
+
+        if scale == 1.0
+            && sw <= roi.width as usize
+            && sh <= roi.height as usize
+            && w <= (1 << 24)
+            && h <= (1 << 24)
+        {
+            match t_view {
+                align::FrameView::Rgb(v) => {
+                    let row_stride = w * 3;
+                    let src_x_off = rx * 3;
+                    for y in 0..sh {
+                        let row_start = (ry + y) * row_stride + src_x_off;
+                        let src = &v.data[row_start..row_start + sw * 3];
+                        let dst_off = y * tw;
+                        let b_row = &mut b_plane[dst_off..dst_off + sw];
+                        let g_row = &mut g_plane[dst_off..dst_off + sw];
+                        let r_row = &mut r_plane[dst_off..dst_off + sw];
+                        for (x, px) in src.chunks_exact(3).enumerate() {
+                            b_row[x] = px[2] as f32;
+                            g_row[x] = px[1] as f32;
+                            r_row[x] = px[0] as f32;
+                        }
+                    }
+                }
+                align::FrameView::Grey(v) => {
+                    for y in 0..sh {
+                        let row_start = (ry + y) * w + rx;
+                        let src = &v.data[row_start..row_start + sw];
+                        let dst_off = y * tw;
+                        let b_row = &mut b_plane[dst_off..dst_off + sw];
+                        let g_row = &mut g_plane[dst_off..dst_off + sw];
+                        let r_row = &mut r_plane[dst_off..dst_off + sw];
+                        for (x, &luma) in src.iter().enumerate() {
+                            let val = luma as f32;
+                            b_row[x] = val;
+                            g_row[x] = val;
+                            r_row[x] = val;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let max_x = (t_view.width() as i32) - 1;
+        let max_y = (t_view.height() as i32) - 1;
+        let rx_f = roi.x as f32;
+        let ry_f = roi.y as f32;
+        let x_samples: Vec<(usize, usize, f32, f32)> = (0..sw)
+            .map(|x| {
+                let sx = rx_f + x as f32 / scale;
+                let x0_i = sx.floor() as i32;
+                let dx = sx - x0_i as f32;
+                let x0 = x0_i.clamp(0, max_x) as usize * channels;
+                let x1 = x0_i.saturating_add(1).clamp(0, max_x) as usize * channels;
+                (x0, x1, 1.0 - dx, dx)
+            })
+            .collect();
+
+        match t_view {
+            align::FrameView::Rgb(v) => {
+                let row_stride = w * 3;
+                for y in 0..sh {
+                    let sy = ry_f + y as f32 / scale;
+                    let y0_i = sy.floor() as i32;
+                    let dy = sy - y0_i as f32;
+                    let wy0 = 1.0 - dy;
+                    let wy1 = dy;
+                    let y0 = y0_i.clamp(0, max_y) as usize;
+                    let y1 = y0_i.saturating_add(1).clamp(0, max_y) as usize;
+                    let row0 = &v.data[y0 * row_stride..(y0 + 1) * row_stride];
+                    let row1 = &v.data[y1 * row_stride..(y1 + 1) * row_stride];
+                    let dst_off = y * tw;
+                    let b_row = &mut b_plane[dst_off..dst_off + sw];
+                    let g_row = &mut g_plane[dst_off..dst_off + sw];
+                    let r_row = &mut r_plane[dst_off..dst_off + sw];
+                    for (x, &(x0, x1, wx0, wx1)) in x_samples.iter().enumerate() {
+                        let top_r = row0[x0] as f32 * wx0 + row0[x1] as f32 * wx1;
+                        let bot_r = row1[x0] as f32 * wx0 + row1[x1] as f32 * wx1;
+                        r_row[x] = top_r * wy0 + bot_r * wy1;
+
+                        let top_g = row0[x0 + 1] as f32 * wx0 + row0[x1 + 1] as f32 * wx1;
+                        let bot_g = row1[x0 + 1] as f32 * wx0 + row1[x1 + 1] as f32 * wx1;
+                        g_row[x] = top_g * wy0 + bot_g * wy1;
+
+                        let top_b = row0[x0 + 2] as f32 * wx0 + row0[x1 + 2] as f32 * wx1;
+                        let bot_b = row1[x0 + 2] as f32 * wx0 + row1[x1 + 2] as f32 * wx1;
+                        b_row[x] = top_b * wy0 + bot_b * wy1;
+                    }
+                }
+            }
+            align::FrameView::Grey(v) => {
+                for y in 0..sh {
+                    let sy = ry_f + y as f32 / scale;
+                    let y0_i = sy.floor() as i32;
+                    let dy = sy - y0_i as f32;
+                    let wy0 = 1.0 - dy;
+                    let wy1 = dy;
+                    let y0 = y0_i.clamp(0, max_y) as usize;
+                    let y1 = y0_i.saturating_add(1).clamp(0, max_y) as usize;
+                    let row0 = &v.data[y0 * w..(y0 + 1) * w];
+                    let row1 = &v.data[y1 * w..(y1 + 1) * w];
+                    let dst_off = y * tw;
+                    let b_row = &mut b_plane[dst_off..dst_off + sw];
+                    let g_row = &mut g_plane[dst_off..dst_off + sw];
+                    let r_row = &mut r_plane[dst_off..dst_off + sw];
+                    for (x, &(x0, x1, wx0, wx1)) in x_samples.iter().enumerate() {
+                        let top = row0[x0] as f32 * wx0 + row0[x1] as f32 * wx1;
+                        let bot = row1[x0] as f32 * wx0 + row1[x1] as f32 * wx1;
+                        let val = top * wy0 + bot * wy1;
+                        b_row[x] = val;
+                        g_row[x] = val;
+                        r_row[x] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    fn letterbox_bgr_rect_fallback(
+        t_view: &align::FrameView<'_>,
+        roi: crate::detect::RoiRect,
+        scale: f32,
+        tw: usize,
+        th: usize,
+        t: &mut [f32],
+    ) {
+        let Some(plane) = tw.checked_mul(th) else {
+            return;
+        };
+        let Some(total) = plane.checked_mul(3) else {
+            return;
+        };
+        if t.len() < total || !roi.fits_in(t_view.width(), t_view.height()) {
+            return;
+        }
+        let sw = ((roi.width as f32 * scale) as usize).min(tw);
+        let sh = ((roi.height as f32 * scale) as usize).min(th);
+        let rx_f = roi.x as f32;
+        let ry_f = roi.y as f32;
+        for y in 0..sh {
+            for x in 0..sw {
+                let p = t_view.sample_bilinear(rx_f + x as f32 / scale, ry_f + y as f32 / scale);
+                let o = y * tw + x;
+                t[o] = p[2]; // B
+                t[plane + o] = p[1]; // G
+                t[2 * plane + o] = p[0]; // R
+            }
+        }
+    }
+
     #[cfg(test)]
     mod letterbox_tests {
         use super::*;
@@ -2986,6 +3435,113 @@ mod onnx {
                 size,
                 "grey 800x600 scale 1.0",
             );
+        }
+
+        fn assert_rect_bit_exact(
+            view: &align::FrameView<'_>,
+            roi: crate::detect::RoiRect,
+            scale: f32,
+            tw: usize,
+            th: usize,
+            label: &str,
+        ) {
+            let mut actual = vec![0.0f32; 3 * tw * th];
+            let mut expected = vec![0.0f32; 3 * tw * th];
+            letterbox_bgr_rect_into(view, roi, scale, tw, th, &mut actual);
+            letterbox_bgr_rect_fallback(view, roi, scale, tw, th, &mut expected);
+            for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{label}: bit mismatch at index {idx} (actual={a}, expected={e})"
+                );
+            }
+        }
+
+        #[test]
+        fn subrect_letterbox_is_bit_exact_for_rgb_and_grey_frames() {
+            let rgb_640 = synth_bytes(640 * 480 * 3, 23);
+            let grey_640 = synth_bytes(640 * 480, 29);
+            let rgb_view = align::FrameView::Rgb(align::RgbView {
+                data: &rgb_640,
+                width: 640,
+                height: 480,
+            });
+            let grey_view = align::FrameView::Grey(align::Grey8View {
+                data: &grey_640,
+                width: 640,
+                height: 480,
+            });
+            for roi in [
+                // scale == 1.0 direct-copy interior non-square
+                crate::detect::RoiRect {
+                    x: 113,
+                    y: 77,
+                    width: 201,
+                    height: 155,
+                },
+                // scale == 1.0 corner tiny (padded to 64x64)
+                crate::detect::RoiRect {
+                    x: 0,
+                    y: 0,
+                    width: 45,
+                    height: 33,
+                },
+                // scale == 1.0 exact 256x256
+                crate::detect::RoiRect {
+                    x: 100,
+                    y: 80,
+                    width: 256,
+                    height: 256,
+                },
+                // scale < 1.0 square 400x400 -> 320x320
+                crate::detect::RoiRect {
+                    x: 120,
+                    y: 40,
+                    width: 400,
+                    height: 400,
+                },
+                // scale < 1.0 non-square landscape 480x360 -> 320x256
+                crate::detect::RoiRect {
+                    x: 80,
+                    y: 60,
+                    width: 480,
+                    height: 360,
+                },
+                // scale < 1.0 non-square portrait 260x420 -> 224x320
+                crate::detect::RoiRect {
+                    x: 190,
+                    y: 30,
+                    width: 260,
+                    height: 420,
+                },
+                // full-frame ROI 640x480 -> 320x256
+                crate::detect::RoiRect {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                },
+            ] {
+                let (scale, tw, th) = crate::detect::roi_letterbox_dims(roi).expect("dims");
+                assert_rect_bit_exact(&rgb_view, roi, scale, tw, th, &format!("rgb {roi:?}"));
+                assert_rect_bit_exact(&grey_view, roi, scale, tw, th, &format!("grey {roi:?}"));
+            }
+            // Truncated buffer falls back bit-identically without panicking.
+            let short_rgb = synth_bytes(64 * 48 * 3 - 7, 31);
+            let short_view = align::FrameView::Rgb(align::RgbView {
+                data: &short_rgb,
+                width: 64,
+                height: 48,
+            });
+            let roi = crate::detect::RoiRect {
+                x: 8,
+                y: 8,
+                width: 40,
+                height: 32,
+            };
+            let (scale, tw, th) = crate::detect::roi_letterbox_dims(roi).expect("dims");
+            assert_rect_bit_exact(&short_view, roi, scale, tw, th, "truncated rgb roi");
         }
     }
 
@@ -4884,6 +5440,271 @@ mod model_tests {
             height: h,
         };
         assert!(d.detect(&view).expect("detect flat").is_empty());
+    }
+
+    #[test]
+    fn yunet_dynamic_patch_matches_static_640x640_bit_for_bit() {
+        ort_init();
+        let raw_bytes =
+            std::fs::read(model_path("face_detection_yunet_2023mar.onnx")).expect("yunet weights");
+        let patched_bytes =
+            crate::onnx_patch::onnx_dynamic_yunet_shapes(&raw_bytes).expect("yunet dynamic patch");
+        let mut static_session = onnx::build_small_session_for_test(&raw_bytes).expect("static");
+        let mut dynamic_session =
+            onnx::build_small_session_for_test(&patched_bytes).expect("dynamic");
+
+        let (w, h) = (640u32, 480u32);
+        let grad = gradient_frame(w, h);
+        let grey: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| ((i * 29 + 17) % 256) as u8)
+            .collect();
+        let (fixture_rgb, fw, fh, _) =
+            crate::onnx::pad_vit_input_tests::fixture_frame("face_roi_300x260");
+
+        let views = [
+            align::FrameView::Rgb(align::RgbView {
+                data: &grad,
+                width: w,
+                height: h,
+            }),
+            align::FrameView::Grey(align::Grey8View {
+                data: &grey,
+                width: w,
+                height: h,
+            }),
+            align::FrameView::Rgb(align::RgbView {
+                data: &fixture_rgb,
+                width: fw,
+                height: fh,
+            }),
+        ];
+        let n = crate::detect::INPUT_SIZE;
+        let mut scratch = vec![0.0f32; 3 * n * n];
+        for (idx, view) in views.iter().enumerate() {
+            scratch.fill(0.0);
+            let scale = crate::detect::letterbox_scale(view.width(), view.height());
+            onnx::letterbox_bgr_into_for_test(view, scale, n, &mut scratch);
+            let static_outs =
+                onnx::run_raw_yunet_for_test(&mut static_session, &scratch, n, n).expect("static");
+            let dynamic_outs = onnx::run_raw_yunet_for_test(&mut dynamic_session, &scratch, n, n)
+                .expect("dynamic");
+            assert_eq!(
+                static_outs.len(),
+                12,
+                "frame {idx}: expected 12 YuNet output tensors"
+            );
+            assert_eq!(static_outs.len(), dynamic_outs.len());
+            for (t_idx, ((s_shape, s_vals), (d_shape, d_vals))) in
+                static_outs.iter().zip(dynamic_outs.iter()).enumerate()
+            {
+                assert_eq!(
+                    s_shape, d_shape,
+                    "frame {idx} tensor {t_idx}: shape mismatch"
+                );
+                assert_eq!(
+                    s_vals.len(),
+                    d_vals.len(),
+                    "frame {idx} tensor {t_idx}: length mismatch"
+                );
+                let differing = s_vals
+                    .iter()
+                    .zip(d_vals.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "frame {idx} tensor {t_idx}: {differing} output floats differed from static 640x640"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detector_dynamic_roi_runs_cleanly_at_square_and_nonsquare_sizes() {
+        let mut d = detector();
+        assert!(
+            d.dynamic_shapes(),
+            "shipped YuNet must load with dynamic spatial shapes enabled"
+        );
+        let (w, h) = (640u32, 480u32);
+        let grad = gradient_frame(w, h);
+        let grey: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| ((i * 19 + 5) % 256) as u8)
+            .collect();
+        let rgb_view = align::RgbView {
+            data: &grad,
+            width: w,
+            height: h,
+        };
+        let grey_view = align::FrameView::Grey(align::Grey8View {
+            data: &grey,
+            width: w,
+            height: h,
+        });
+
+        for roi in [
+            // 320x320 (400x400 downscaled to 320x320)
+            crate::detect::RoiRect {
+                x: 120,
+                y: 40,
+                width: 400,
+                height: 400,
+            },
+            // 256x256 (scale 1.0)
+            crate::detect::RoiRect {
+                x: 100,
+                y: 80,
+                width: 256,
+                height: 256,
+            },
+            // Non-square 320x256
+            crate::detect::RoiRect {
+                x: 80,
+                y: 60,
+                width: 480,
+                height: 360,
+            },
+            // Non-square portrait 224x320
+            crate::detect::RoiRect {
+                x: 190,
+                y: 30,
+                width: 260,
+                height: 420,
+            },
+            // Tiny ROI -> 64x64
+            crate::detect::RoiRect {
+                x: 50,
+                y: 50,
+                width: 40,
+                height: 40,
+            },
+            // Out-of-bounds ROI falls back cleanly to full-frame without error.
+            crate::detect::RoiRect {
+                x: 500,
+                y: 400,
+                width: 300,
+                height: 300,
+            },
+        ] {
+            let rgb_dets = d.detect_roi(&rgb_view, roi).expect("rgb roi detect");
+            assert!(rgb_dets.iter().all(detection_is_finite));
+            let grey_dets = d.detect_any_roi(&grey_view, roi).expect("grey roi detect");
+            assert!(grey_dets.iter().all(detection_is_finite));
+        }
+
+        // Translation-invariance check at scale == 1.0 (256x256): raw head
+        // outputs for a standalone 256x256 patch equal those of the same patch
+        // embedded at (120, 80) in a 640x480 frame, proving ROI crop slicing
+        // and non-zero offset back-mapping preserve exact coordinates.
+        let patch_w = 256u32;
+        let patch_h = 256u32;
+        let patch = gradient_frame(patch_w, patch_h);
+        let mut embedded = vec![0u8; (w * h * 3) as usize];
+        let off_x = 120u32;
+        let off_y = 80u32;
+        for y in 0..patch_h {
+            let src_start = (y * patch_w * 3) as usize;
+            let dst_start = (((off_y + y) * w + off_x) * 3) as usize;
+            embedded[dst_start..dst_start + (patch_w * 3) as usize]
+                .copy_from_slice(&patch[src_start..src_start + (patch_w * 3) as usize]);
+        }
+        let standalone_view = align::FrameView::Rgb(align::RgbView {
+            data: &patch,
+            width: patch_w,
+            height: patch_h,
+        });
+        let embedded_view = align::FrameView::Rgb(align::RgbView {
+            data: &embedded,
+            width: w,
+            height: h,
+        });
+        let mut buf_a = vec![0.0f32; 3 * 256 * 256];
+        let mut buf_b = vec![0.0f32; 3 * 256 * 256];
+        onnx::letterbox_bgr_rect_into_for_test(
+            &standalone_view,
+            crate::detect::RoiRect {
+                x: 0,
+                y: 0,
+                width: patch_w,
+                height: patch_h,
+            },
+            1.0,
+            256,
+            256,
+            &mut buf_a,
+        );
+        onnx::letterbox_bgr_rect_into_for_test(
+            &embedded_view,
+            crate::detect::RoiRect {
+                x: off_x,
+                y: off_y,
+                width: patch_w,
+                height: patch_h,
+            },
+            1.0,
+            256,
+            256,
+            &mut buf_b,
+        );
+        assert_eq!(
+            buf_a, buf_b,
+            "embedded ROI tensor must match standalone patch bit-for-bit"
+        );
+
+        // Run the real dynamic-patched ORT session on both 256x256 inputs and
+        // confirm all 12 output tensors match bit-for-bit with exact stride
+        // cell counts (1024, 256, 64 for 256x256).
+        let raw_bytes =
+            std::fs::read(model_path("face_detection_yunet_2023mar.onnx")).expect("yunet weights");
+        let patched_bytes =
+            crate::onnx_patch::onnx_dynamic_yunet_shapes(&raw_bytes).expect("yunet dynamic patch");
+        let mut dyn_session =
+            onnx::build_small_session_for_test(&patched_bytes).expect("dynamic session");
+        let outs_a = onnx::run_raw_yunet_for_test(&mut dyn_session, &buf_a, 256, 256)
+            .expect("standalone 256x256 run");
+        let outs_b = onnx::run_raw_yunet_for_test(&mut dyn_session, &buf_b, 256, 256)
+            .expect("embedded 256x256 run");
+        assert_eq!(outs_a.len(), 12);
+        assert_eq!(outs_a, outs_b);
+        let cell_counts: Vec<i64> = outs_a.iter().map(|(shape, _)| shape[1]).collect();
+        for expected_cells in [1024i64, 256, 64] {
+            assert_eq!(
+                cell_counts.iter().filter(|&&c| c == expected_cells).count(),
+                4,
+                "expected 4 heads (cls/obj/bbox/kps) with {expected_cells} cells at 256x256"
+            );
+        }
+
+        // Dynamic 64x64 load-time probe must pass on patched YuNet and fail
+        // cleanly on an unmodified static-shape YuNet session (forcing fallback).
+        assert!(
+            onnx::probe_dynamic_yunet_for_test(&mut dyn_session).is_ok(),
+            "patched YuNet must pass 64x64 dynamic probe"
+        );
+        let mut static_raw_session =
+            onnx::build_small_session_for_test(&raw_bytes).expect("static raw session");
+        assert!(
+            onnx::probe_dynamic_yunet_for_test(&mut static_raw_session).is_err(),
+            "unmodified static 640x640 YuNet must fail 64x64 dynamic probe"
+        );
+
+        // Static-fallback Detector (`dynamic_shapes == false`) transparently
+        // falls back to full-frame 640x640 on detect_roi / detect_any_roi.
+        let mut static_det =
+            onnx::load_static_detector_for_test(&raw_bytes).expect("static fallback detector");
+        assert!(!static_det.dynamic_shapes());
+        let static_roi_dets = static_det
+            .detect_roi(
+                &rgb_view,
+                crate::detect::RoiRect {
+                    x: 100,
+                    y: 80,
+                    width: 256,
+                    height: 256,
+                },
+            )
+            .expect("static detector detect_roi fallback");
+        assert!(static_roi_dets.is_empty());
     }
 
     #[test]

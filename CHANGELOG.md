@@ -59,6 +59,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Eliminate Logitech BRIO (`046d:085e`) IR auto-exposure brightness undershoot
+  on rapid reopens (`< 2.5 s` after stream close) via an fd-scoped,
+  cooldown-gated warmup in `irlume-camera` that clears retained undershoot
+  probe frames and advances the IR stream to at least `24` sound frames in the
+  epoch while draining paired RGB non-stalling and honoring cancellation,
+  privacy refusal, and lease bounds. Cold starts, idle reopens (`>= 2.5 s`),
+  full 30-delta rate fills, and non-BRIO cameras add zero discards; set
+  `IRLUME_BRIO_IR_REOPEN_WARMUP=0` to disable.
+
 - Accept standard 2-byte UVC metadata headers with `EOH=0` and mid-frame `PTS`
   transitions in `ir_metadata::parse_frame_metadata`,
   `parse_uvc_timing_sample`, and `parse_uvch_timing_sample`, matching Linux

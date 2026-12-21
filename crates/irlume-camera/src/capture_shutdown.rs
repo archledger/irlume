@@ -151,6 +151,14 @@ impl Producer {
         )
     }
 
+    /// Whether `VIDIOC_STREAMON` was ever attempted for this producer.
+    pub(crate) fn was_started(&self) -> bool {
+        !matches!(
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
+            Phase::NeverStarted
+        )
+    }
+
     pub(crate) fn stopped(&self) {
         let deferred = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,10 +249,27 @@ mod tests {
     #[test]
     fn a_producer_that_never_started_needs_no_stop_to_release_a_dependent() {
         let producer = Producer::for_test();
+        assert!(!producer.was_started());
         let events = Arc::new(Mutex::new(Vec::new()));
         producer.after_stop(Mark(events.clone(), "metadata"));
         assert_eq!(*events.lock().unwrap(), ["metadata"]);
         assert!(producer.check().is_ok());
+    }
+
+    #[test]
+    fn producer_was_started_tracks_streamon_across_lifecycle() {
+        let started_stopped = Producer::for_test();
+        assert!(!started_stopped.was_started());
+        started_stopped.begin().unwrap();
+        assert!(started_stopped.was_started());
+        started_stopped.stopped();
+        assert!(started_stopped.was_started());
+
+        let started_unconfirmed = Producer::for_test();
+        assert!(!started_unconfirmed.was_started());
+        started_unconfirmed.begin().unwrap();
+        started_unconfirmed.unconfirmed();
+        assert!(started_unconfirmed.was_started());
     }
 
     #[test]

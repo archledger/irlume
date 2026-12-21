@@ -1408,13 +1408,14 @@ impl IlluminationLog {
     pub(crate) fn open_selected_outcome(
         ir_device: &str,
         selection: MetadataSelection<'_>,
+        control: &crate::CaptureControl,
     ) -> Result<IlluminationOpenOutcome, String> {
         match selection {
             MetadataSelection::Discover => {
                 let Some(node) = metadata_node_for(ir_device) else {
                     return Ok(IlluminationOpenOutcome::NotOffered);
                 };
-                match Self::open_node(ir_device, &node) {
+                match Self::open_node_controlled(ir_device, &node, Some(control)) {
                     Ok(log) => Ok(IlluminationOpenOutcome::Opened(Box::new(log))),
                     Err(_) => Ok(IlluminationOpenOutcome::FailedAfterOffer),
                 }
@@ -1424,7 +1425,7 @@ impl IlluminationLog {
                 if std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1") {
                     return Err("required illumination metadata is disabled".into());
                 }
-                Self::open_node(ir_device, node)
+                Self::open_node_controlled(ir_device, node, Some(control))
                     .map(|log| IlluminationOpenOutcome::Opened(Box::new(log)))
             }
         }
@@ -1454,6 +1455,14 @@ impl IlluminationLog {
     }
 
     fn open_node(ir_device: &str, node: &str) -> Result<Self, String> {
+        Self::open_node_controlled(ir_device, node, None)
+    }
+
+    fn open_node_controlled(
+        ir_device: &str,
+        node: &str,
+        control: Option<&crate::CaptureControl>,
+    ) -> Result<Self, String> {
         crate::hostfs::check_probe(node);
         // SAFETY: a NUL-terminated path built directly below.
         let path = std::ffi::CString::new(node.as_bytes())
@@ -1469,7 +1478,7 @@ impl IlluminationLog {
             return Err(format!("metadata node {node} would not open"));
         }
         let mut log = Self::from_fd(fd, node);
-        match log.start() {
+        match log.start_with_control(control) {
             Ok(()) => Ok(log),
             Err(why) => {
                 irlume_common::dlog!(
@@ -1516,8 +1525,19 @@ impl IlluminationLog {
         }
     }
 
+    #[cfg(test)]
     fn start(&mut self) -> std::result::Result<(), String> {
+        self.start_with_control(None)
+    }
+
+    fn start_with_control(
+        &mut self,
+        control: Option<&crate::CaptureControl>,
+    ) -> Result<(), String> {
+        let check = || control.map_or(Ok(()), |c| c.check().map_err(|e| e.to_string()));
+        check()?;
         let original = self.get_format()?;
+        check()?;
         self.restore_format = Some(original);
         self.format_change = FormatChange::Uncertain;
         let got = self.set_format(MetadataFormat {
@@ -1541,7 +1561,9 @@ impl IlluminationLog {
         if got.buffersize == 0 || got.buffersize > MAX_META_BUFFER_SIZE {
             return Err("the device negotiated an unsupported metadata buffer size".into());
         }
-        self.request_and_map()?;
+        check()?;
+        self.request_and_map(check)?;
+        check()?;
         self.stream_on()?;
         self.streaming = true;
         Ok(())
@@ -1577,7 +1599,7 @@ impl IlluminationLog {
         })
     }
 
-    fn request_and_map(&mut self) -> std::result::Result<(), String> {
+    fn request_and_map(&mut self, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
         let mut req = V4l2RequestBuffers {
             count: META_BUFFERS,
             kind: META_CAPTURE,
@@ -1601,6 +1623,7 @@ impl IlluminationLog {
             return Err("the device granted too many metadata buffers".into());
         }
         for index in 0..req.count {
+            check()?;
             let mut buf = zeroed_buffer(index);
             self.ioctl(
                 vidioc_querybuf(),
@@ -1612,7 +1635,9 @@ impl IlluminationLog {
                     "unsupported metadata buffer length at index {index}"
                 ));
             }
+            check()?;
             self.buffers.push(self.map_buffer(&buf)?);
+            check()?;
             let mut q = zeroed_buffer(index);
             self.ioctl(vidioc_qbuf(), &mut q as *mut _ as *mut libc::c_void, "QBUF")?;
         }
@@ -2175,13 +2200,14 @@ impl UvchTelemetryLog {
         image_device: &str,
         selection: MetadataSelection<'_>,
         clock_frequency_hz: u32,
+        control: &crate::CaptureControl,
     ) -> Option<Self> {
         Self::open_selected_with(
             image_device,
             selection,
             clock_frequency_hz,
             uvch_metadata_node_for,
-            Self::open_node,
+            |image, node, hz| Self::open_node(image, node, hz, control),
         )
     }
 
@@ -2205,7 +2231,12 @@ impl UvchTelemetryLog {
         }
     }
 
-    fn open_node(image_device: &str, node: &str, clock_frequency_hz: u32) -> Result<Self, String> {
+    fn open_node(
+        image_device: &str,
+        node: &str,
+        clock_frequency_hz: u32,
+        control: &crate::CaptureControl,
+    ) -> Result<Self, String> {
         crate::hostfs::check_probe(node);
         let path = std::ffi::CString::new(node.as_bytes())
             .map_err(|_| "metadata node path contains NUL".to_string())?;
@@ -2220,7 +2251,7 @@ impl UvchTelemetryLog {
             return Err(format!("metadata node {safe_node} would not open"));
         }
         let mut log = Self::from_fd(fd, node, clock_frequency_hz);
-        match log.start() {
+        match log.inner.start_with_control(Some(control)) {
             Ok(()) => Ok(log),
             Err(why) => {
                 irlume_common::dlog!(
@@ -2239,6 +2270,7 @@ impl UvchTelemetryLog {
         }
     }
 
+    #[cfg(test)]
     fn start(&mut self) -> std::result::Result<(), String> {
         self.inner.start()
     }

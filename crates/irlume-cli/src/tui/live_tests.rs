@@ -39,6 +39,151 @@ fn live_test_app() -> App {
     app
 }
 
+#[test]
+fn unconfirmed_stop_blocks_capture_even_with_current_inventory() {
+    let _env = dead_socket();
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.stage = serde_json::from_str("\"capture_blocked\"").unwrap();
+    app.apply_live_snapshot(snapshot, app.now());
+    app.update_camera_availability();
+    assert_eq!(app.daemon_state_label(), "capture blocked");
+    assert!(app.live_summary().contains("restart"));
+    assert!(draw_text(&app).contains("Camera capture blocked"));
+    assert!(!app.caps.rgb);
+    app.clear_source(Source::Live);
+    assert_eq!(app.daemon_state_label(), "capture blocked");
+    app.on_key(KeyCode::Char('i'));
+    assert!(app.op.is_none());
+    assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+    app.screen = SC_CAMERAS;
+    app.on_key(KeyCode::Char('t'));
+    assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+    assert!(app.confirm.is_none());
+    assert!(app.suspend.is_none());
+    for action in actions::matching("camera-tune").into_iter().chain(actions::matching("auth test")) {
+        app.prepare_action(actions::Invocation {action, values: vec![]});
+        assert_eq!(app.error.take().as_deref(), Some(crate::CAPTURE_BLOCKED));
+        assert!(app.confirm.is_none() && app.input.is_none());
+    }
+    let mut replacement = live_test_snapshot();
+    replacement.daemon_instance = serde_json::from_value(serde_json::json!("44444444444444444444444444444444")).unwrap();
+    app.apply_live_snapshot(replacement, app.now());
+    assert!(!app.capture_blocked());
+}
+
+#[test]
+fn health_fault_survives_a_missed_live_poll_and_a_revision_change() {
+    let mut app = live_test_app();
+    app.apply_light(LightState {
+        capture_blocked: Some(true),
+        observed_at: [Some(app.now()), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    app.clear_source(Source::Live);
+    app.clear_source(Source::Health);
+    assert!(app.capture_blocked());
+    let mut later = live_test_snapshot();
+    later.state_revision += 1;
+    app.apply_live_snapshot(later, app.now());
+    assert!(app.capture_blocked());
+}
+
+#[test]
+fn first_ready_snapshot_and_fresh_health_recover_an_unbound_stop_fault() {
+    let mut app = test_app();
+    app.daemon_up = true;
+    let now = app.now();
+    app.mark_fixture_observations_fresh(now);
+    let health = |blocked| LightState {
+        capture_blocked: Some(blocked),
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    };
+    app.apply_light(health(true));
+    assert!(app.capture_blocked());
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    app.apply_light(health(false));
+    assert!(!app.capture_blocked());
+    let mut blocked = live_test_snapshot();
+    blocked.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    app.apply_live_snapshot(blocked, now);
+    app.apply_light(health(false));
+    assert!(app.capture_blocked());
+}
+
+#[test]
+fn first_live_instance_discards_health_started_before_it() {
+    let mut app = test_app();
+    let now = app.now();
+    assert!(app.freshness.cycle_mut(Worker::Light).begin());
+    let (tx, rx) = mpsc::channel();
+    app.light_load = Some(rx);
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    tx.send(LightState {
+        capture_blocked: Some(true),
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    }).unwrap();
+    app.poll();
+    assert!(!app.capture_blocked());
+    assert!(app.freshness.cycle(Worker::Light).pending());
+}
+
+#[test]
+fn blocked_live_details_keep_the_worker_and_stop_request() {
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.stage = irlume_common::live::LiveStage::CaptureBlocked;
+    snapshot.worker = Some(serde_json::from_value(serde_json::json!({
+        "operation_id":"44444444444444444444444444444444", "kind":"identification",
+        "elapsed_ms":3200, "cancellation_requested":true
+    })).unwrap());
+    app.apply_live_snapshot(snapshot, app.now());
+    let details = app.live_details();
+    assert!(details.contains("restart") && details.contains("recognition test") && details.contains("3s") && details.contains("stop requested"), "{details}");
+}
+
+#[test]
+fn unconfirmed_stop_explains_why_recognition_cannot_retry() {
+    let response: Response = serde_json::from_value(serde_json::json!({
+        "Identified": {"user":null,"profile":null,"score":0.0,"live":false,
+        "reason":"private detail", "cause":"capture-blocked"}
+    })).unwrap();
+    let (ok, detail) = map_identify(response);
+    assert!(!ok);
+    assert!(detail.contains("did not complete") && detail.contains("restart"), "{detail}");
+    assert!(!detail.contains("private detail"));
+    let legacy = Response::Identified {
+        user: None, profile: None, score: 0.0, live: false,
+        reason: "hardware: capture unavailable: a stream stop was not confirmed; kernel-facing resources are retained".into(),
+        cause: Some(irlume_common::OutcomeCause::Other),
+    };
+    let (ok, detail) = map_identify(legacy);
+    assert!(!ok && detail.contains("restart") && !detail.contains("kernel-facing"), "{detail}");
+}
+
 fn live_test_pair() -> irlume_common::CameraPairInfo {
     irlume_common::CameraPairInfo {
         rgb: "/dev/video40".into(),
@@ -85,6 +230,7 @@ fn live_freshness_partial_status_failure_cannot_borrow_sibling_success() {
     app.profiles_loaded = true;
     app.clock_override = Some(before + Duration::from_secs(2));
     app.apply_light(LightState {
+        capture_blocked: None,
         observed_at: [Some(app.now()), None, None, None],
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,

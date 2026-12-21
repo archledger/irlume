@@ -92,7 +92,9 @@ impl App {
                     Fix::Root(RootFix::RestartDaemon),
                 ),
             };
-            let (sev, detail, fix) = if let Some(live) = self
+            let (sev, detail, fix) = if self.capture_blocked() {
+                (Sev::Fail, crate::CAPTURE_BLOCKED.into(), Fix::None)
+            } else if let Some(live) = self
                 .live
                 .as_ref()
                 .filter(|_| self.source_usable(Source::Live))

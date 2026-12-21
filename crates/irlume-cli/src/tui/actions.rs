@@ -43,6 +43,18 @@ pub(super) fn backend_set_args(target: irlume_common::backend::Backend) -> [&'st
 }
 
 impl Invocation {
+    pub(super) fn uses_camera(&self) -> bool {
+        matches!(
+            self.action.args,
+            ["auth", "test", ..]
+                | ["enroll", ..]
+                | ["profiles", "add-scan", ..]
+                | ["camera", "diagnostics", ..]
+                | ["camera-tune", ..]
+                | ["support-report", "--probe", ..]
+        )
+    }
+
     pub fn args(&self, user: &str) -> Vec<String> {
         let mut args: Vec<String> = self.action.args.iter().map(|v| (*v).into()).collect();
         for (field, value) in self.action.fields.iter().zip(&self.values) {

@@ -443,12 +443,19 @@ pub fn status(args: &[String]) -> ExitCode {
             tier,
             rgb_dev,
             ir_dev,
+            capture_blocked,
             ..
-        }) => json!({
+        }) => {
+            let mut camera = json!({
                 "known": true,
                 "rgb": (rgb_dev.is_some() || tier == "secure") && rgb_dev.as_deref().is_some_and(|p| std::path::Path::new(p).exists()),
                 "ir": tier == "secure" && ir_dev.as_deref().is_some_and(|p| std::path::Path::new(p).exists()),
-        }),
+            });
+            if let Some(blocked) = capture_blocked {
+                camera["capture_blocked"] = json!(blocked);
+            }
+            camera
+        }
         _ => {
             let pair = irlume_camera::configured_pair_no_probe();
             json!({

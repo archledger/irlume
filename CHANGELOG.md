@@ -59,6 +59,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Stop camera tuning at safe boundaries on disconnect, a waiting login or
+  deadline expiry. Report unconfirmed stream stops in status, Diagnostics
+  and the TUI. Label the RGB recognition test and distinguish it from the
+  configured sensor verification test (ADR-0027, teardown amendment).
+
 - Reset stale UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL` settings left behind on
   single-streaming-interface RGB cameras once per stream epoch right after the
   first post-`STREAMON` dequeue (probing `ROI_AUTO` first, never querying

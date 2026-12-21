@@ -1657,8 +1657,11 @@ pub fn status(args: &[String]) -> ExitCode {
     // Falling back to a local probe when the daemon is down is safe for the
     // same reason it is in the TUI: nothing else holds the cameras then, and it
     // is the only source of an answer.
-    let (rgb, ir) = crate::camera_pair();
+    let ((rgb, ir), blocked) = crate::camera_pair_status();
     println!("  cameras       : rgb={rgb} ir={ir}");
+    if blocked == Some(true) {
+        println!("  capture       : {WARN} {}", crate::CAPTURE_BLOCKED);
+    }
 
     // Fingerprint.
     let fp = irlume_fingerprint::device_name()

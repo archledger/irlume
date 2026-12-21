@@ -37,6 +37,7 @@ mod capture_control;
 mod capture_shutdown;
 mod capture_timing;
 pub use capture_control::{CaptureControl, FIRST_FRAME_TIMEOUT};
+pub use capture_shutdown::capture_blocked;
 use capture_timing::Stage;
 #[cfg(feature = "capture-timing")]
 pub use capture_timing::{CaptureTimings, RateFillFailure};
@@ -2367,6 +2368,7 @@ const MMAP_BUFFERS: u32 = 4;
 /// Returning owned metadata is deliberate: v4l reuses its metadata ring, so no
 /// reference may survive another dequeue.
 trait CaptureDequeue {
+    fn bind_control(&mut self, _control: &CaptureControl) {}
     fn dequeue(&mut self) -> std::io::Result<(&[u8], v4l::buffer::Metadata)>;
     /// The deadline includes time spent queuing buffers and starting the stream.
     fn dequeue_with_timeout(
@@ -3504,6 +3506,7 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
 }
 
 trait ValidatedStream {
+    fn bind_control(&mut self, _control: &CaptureControl) {}
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>;
@@ -3526,6 +3529,12 @@ trait ValidatedStream {
 }
 
 impl<S: CameraState> ValidatedStream for CameraStateStream<'_, S> {
+    fn bind_control(&mut self, control: &CaptureControl) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.bind_control(control);
+        }
+    }
+
     fn quiesce(&mut self) -> std::io::Result<()> {
         CameraStateStream::quiesce(self)
     }
@@ -4180,7 +4189,13 @@ impl<S> TrackedStream<S> {
         }
     }
 
-    fn with_control(mut self, control: &CaptureControl) -> Self {
+    fn with_control(mut self, control: &CaptureControl) -> Self
+    where
+        S: ValidatedStream,
+    {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.bind_control(control);
+        }
         self.control = control.clone();
         self.first_frame_deadline = None;
         self.first_frame_progress_reported = false;
@@ -4286,15 +4301,19 @@ impl<S> TrackedStream<S> {
         }
     }
 
-    fn install_recovered(&mut self, stream: &mut Option<S>) -> std::io::Result<()> {
+    fn install_recovered(&mut self, stream: &mut Option<S>) -> std::io::Result<()>
+    where
+        S: ValidatedStream,
+    {
         if self.stream.is_some() {
             return Err(std::io::Error::other(
                 "replacement capture installed before the old stream was removed",
             ));
         }
-        if stream.is_none() {
-            return Err(std::io::Error::other("replacement capture is absent"));
-        }
+        stream
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("replacement capture is absent"))?
+            .bind_control(&self.control);
         self.stream = stream.take();
         self.awaiting_first_frame = true;
         self.first_frame_deadline = None;
@@ -7522,6 +7541,7 @@ fn enable_ir_emitter_privacy_bounded(
     permit: lease::CameraLease,
     prove_device_default: bool,
     stage: &'static str,
+    control: Option<&CaptureControl>,
 ) -> irlume_common::Result<ir_emitter::StreamMode> {
     privacy_refusal_error(device, stage, privacy_state(dev))?;
     let write_permit = permit.clone();
@@ -7529,6 +7549,7 @@ fn enable_ir_emitter_privacy_bounded(
     // only hand back prose; remember what it observed so an engaged
     // shutter in that window is typed exactly like the first check.
     let shutter_engaged = std::cell::Cell::new(false);
+    let mut stopped = None;
     let mut before_forward_write = || {
         write_permit
             .require_endpoint(device)
@@ -7537,7 +7558,15 @@ fn enable_ir_emitter_privacy_bounded(
         if matches!(observed, Ok(Some(true))) {
             shutter_engaged.set(true);
         }
-        privacy_permits_ir_capture(observed)
+        privacy_permits_ir_capture(observed)?;
+        if let Some(control) = control {
+            if let Err(error) = control.check() {
+                let why = error.to_string();
+                stopped = Some(error);
+                return Err(why);
+            }
+        }
+        Ok(())
     };
     ir_emitter::enable_with_lease_guarded(
         dev.handle(),
@@ -7549,7 +7578,9 @@ fn enable_ir_emitter_privacy_bounded(
     )
     .map_err(|why| {
         let message = format!("{device}: {stage}: {why}");
-        if shutter_engaged.get() {
+        if let Some(error) = stopped {
+            error
+        } else if shutter_engaged.get() {
             Error::PrivacyShutter(message)
         } else {
             Error::CameraUnavailable(message)
@@ -12614,7 +12645,7 @@ impl IrCamera {
             }
             tracked
         };
-        stream.control = control.clone();
+        stream = stream.with_control(control);
         if let Some(inner) = stream.stream.as_mut() {
             inner.timing = capture_timing::Recorder::from_control(control);
         }
@@ -12630,11 +12661,16 @@ impl IrCamera {
         // buffers; STREAMON happens on the first dequeue, inside ordinary
         // warm-up below or the paired joint fill. Metadata must start here.
         let meta_started = std::time::Instant::now();
+        control.check()?;
         let (meta, uvcm_not_offered) = {
             let _timing = control.stage(Stage::Metadata);
-            match ir_metadata::IlluminationLog::open_selected_outcome(&self.device, metadata)
-                .map_err(|reason| Error::Hardware(format!("{}: {reason}", self.device)))?
-            {
+            let opened = ir_metadata::IlluminationLog::open_selected_outcome(
+                &self.device,
+                metadata,
+                control,
+            );
+            control.check()?;
+            match opened.map_err(|reason| Error::Hardware(format!("{}: {reason}", self.device)))? {
                 ir_metadata::IlluminationOpenOutcome::Opened(log) => (
                     Some(
                         (*log)
@@ -12655,6 +12691,7 @@ impl IrCamera {
                     &self.device,
                     selection,
                     self.clock_frequency_hz,
+                    control,
                 )
                 .map(|log| {
                     log.with_timing(capture_timing::Recorder::from_control(control))
@@ -12697,6 +12734,7 @@ impl IrCamera {
                 self.lease.clone(),
                 self.format_evidence.is_some(),
                 "before Face Authentication D1",
+                Some(control),
             )?
             .with_timing(capture_timing::Recorder::from_control(control))
             .with_producer(producer.clone())
@@ -12706,6 +12744,7 @@ impl IrCamera {
                 self.dev.handle(),
                 &self.device,
                 Some(self.lease.clone()),
+                control,
             )
             .map(|guard| guard.with_producer(producer))
         } else {
@@ -12734,6 +12773,7 @@ impl IrCamera {
         };
         // Survive the first-capture-after-resume race (uvcvideo still
         // re-initializing).
+        control.check()?;
         let warmup_started = std::time::Instant::now();
         {
             let _timing = control.stage(Stage::Warmup);
@@ -13762,6 +13802,7 @@ impl IrSession<'_> {
             ))
         })?;
         self._mode = ir_emitter::StreamMode::inert();
+        self.stream.control.check()?;
         let stream = SafeStream::open(
             V4l2CameraState::with_ir_interval(
                 &self.cam.device,
@@ -13782,11 +13823,15 @@ impl IrSession<'_> {
                 .map_err(|error| Error::Hardware(error.to_string()))?;
         }
         let timing = capture_timing::Recorder::from_control(&self.stream.control);
-        let (meta, uvcm_not_offered) = match ir_metadata::IlluminationLog::open_selected_outcome(
+        self.stream.control.check()?;
+        let opened = ir_metadata::IlluminationLog::open_selected_outcome(
             &self.cam.device,
             recover_selection,
-        )
-        .map_err(|reason| Error::Hardware(format!("{}: {reason}", self.cam.device)))?
+            &self.stream.control,
+        );
+        self.stream.control.check()?;
+        let (meta, uvcm_not_offered) = match opened
+            .map_err(|reason| Error::Hardware(format!("{}: {reason}", self.cam.device)))?
         {
             ir_metadata::IlluminationOpenOutcome::Opened(log) => (
                 Some(
@@ -13806,6 +13851,7 @@ impl IrSession<'_> {
                     &self.cam.device,
                     selection,
                     self.cam.clock_frequency_hz,
+                    &self.stream.control,
                 )
                 .map(|log| log.with_timing(timing).with_producer(producer.clone()))
             });
@@ -13813,6 +13859,7 @@ impl IrSession<'_> {
             .lease
             .require_endpoint(&self.cam.device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
+        self.stream.control.check()?;
         let mode = enable_ir_emitter_privacy_bounded(
             &self.cam.device,
             &self.cam.dev,
@@ -13820,6 +13867,7 @@ impl IrSession<'_> {
             self.cam.lease.clone(),
             self.cam.format_evidence.is_some(),
             "before recovered Face Authentication D1",
+            Some(&self.stream.control),
         )?
         .with_producer(producer.clone());
         let lit = mode.lit();
@@ -13832,6 +13880,7 @@ impl IrSession<'_> {
                     .lease
                     .require_endpoint(&self.cam.device)
                     .map_err(|error| Error::Hardware(error.to_string()))?;
+                self.stream.control.check()?;
                 self.stream.install_recovered(stream).map_err(|error| {
                     Error::Hardware(format!(
                         "{}: could not install the recovered stream: {error}",
@@ -13848,6 +13897,7 @@ impl IrSession<'_> {
                 self.cam.dev.handle(),
                 &self.cam.device,
                 Some(self.cam.lease.clone()),
+                &self.stream.control,
             )
             .map(|guard| guard.with_producer(producer.clone()))
         } else {
@@ -13862,7 +13912,7 @@ impl IrSession<'_> {
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
         self.lit = lit;
-        Ok(())
+        self.stream.control.check()
     }
 
     /// Explicit ADR-0021 invalidation for a held-side capture fault (#1033):
@@ -14940,6 +14990,7 @@ pub mod ir_probe {
             permit.clone(),
             false,
             "before Face Authentication D1",
+            None,
         )?
         .with_producer(stream.producer());
         // Bound, never read: held for its `Drop`, which restores the control.
@@ -15122,6 +15173,7 @@ pub mod startup_probe {
             cam.lease.clone(),
             false,
             "before Face Authentication D1",
+            None,
         )?
         .with_producer(stream.producer());
         // Bound, never read: held for its `Drop`, which restores the control.
@@ -15390,6 +15442,7 @@ pub fn capture_ir_streaming<B>(
         permit.clone(),
         false,
         "before Face Authentication D1",
+        None,
     )?
     .with_producer(producer);
     let mut resources = IrCaptureResources {
@@ -15559,6 +15612,7 @@ pub fn capture_ir_sequence(
         permit.clone(),
         false,
         "before Face Authentication D1",
+        None,
     )?
     .with_producer(producer);
     let mut resources = IrCaptureResources {
@@ -16177,31 +16231,32 @@ pub fn measure_contention_with_progress(
         std::time::Duration::from_secs(2),
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
-    measure_contention_in_operation(rgb_dev, ir_dev, rounds, progress, &operation, None)
+    let control = CaptureControl::with_progress(progress.clone());
+    measure_contention_in_operation(rgb_dev, ir_dev, rounds, &control, &operation, None)
 }
 
 fn measure_contention_in_operation(
     rgb_dev: &str,
     ir_dev: &str,
     rounds: usize,
-    progress: &Progress,
+    control: &CaptureControl,
     operation: &lease::CameraOperationSession,
     context: Option<&capture_qualification::QualificationContext>,
 ) -> irlume_common::Result<ContentionReport> {
     measure_contention_impl(
         || {
             operation
-                .run(|| capture_rgb_denoised_with_progress(rgb_dev, progress))
+                .run(|| capture_rgb_denoised_with_control(rgb_dev, control))
                 .map_err(|error| Error::Hardware(error.to_string()))?
         },
         || {
             operation
-                .run(|| capture_ir_sequential_with_stats_and_progress(ir_dev, progress))
+                .run(|| capture_ir_sequential_with_stats_and_control(ir_dev, control))
                 .map_err(|error| Error::Hardware(error.to_string()))?
         },
-        held_concurrent_arm(rgb_dev, ir_dev, operation, context),
+        held_concurrent_arm(rgb_dev, ir_dev, operation, context, control),
         rounds,
-        progress,
+        control,
         context,
     )
 }
@@ -16253,6 +16308,21 @@ pub fn measure_capture_qualification_with_progress(
     rounds: usize,
     progress: &Progress,
 ) -> irlume_common::Result<CaptureQualificationMeasurement> {
+    let control = CaptureControl::with_progress(progress.clone());
+    measure_capture_qualification_with_control(rgb_dev, ir_dev, rounds, &control)
+}
+
+/// Measure both schedules under one cancellation signal and deadline.
+///
+/// # Errors
+/// Returns cancellation, expiry, lease, capture or measurement errors.
+pub fn measure_capture_qualification_with_control(
+    rgb_dev: &str,
+    ir_dev: &str,
+    rounds: usize,
+    control: &CaptureControl,
+) -> irlume_common::Result<CaptureQualificationMeasurement> {
+    control.check()?;
     verify_pinned(rgb_dev)?;
     verify_pinned(ir_dev)?;
     let operation = lease::acquire_camera_operation(
@@ -16261,7 +16331,9 @@ pub fn measure_capture_qualification_with_progress(
         std::time::Duration::from_secs(2),
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
-    measure_capture_qualification_in_operation(rgb_dev, ir_dev, rounds, progress, &operation)
+    measure_capture_qualification_in_operation_with_control(
+        rgb_dev, ir_dev, rounds, control, &operation,
+    )
 }
 
 /// Measure the complete stream contract using an already bound camera operation.
@@ -16276,6 +16348,24 @@ pub fn measure_capture_qualification_in_operation(
     progress: &Progress,
     operation: &lease::CameraOperationSession,
 ) -> irlume_common::Result<CaptureQualificationMeasurement> {
+    let control = CaptureControl::with_progress(progress.clone());
+    measure_capture_qualification_in_operation_with_control(
+        rgb_dev, ir_dev, rounds, &control, operation,
+    )
+}
+
+/// Measure the selected pair without reacquiring its lease.
+///
+/// # Errors
+/// Returns cancellation, expiry, lease, capture or measurement errors.
+pub fn measure_capture_qualification_in_operation_with_control(
+    rgb_dev: &str,
+    ir_dev: &str,
+    rounds: usize,
+    control: &CaptureControl,
+    operation: &lease::CameraOperationSession,
+) -> irlume_common::Result<CaptureQualificationMeasurement> {
+    control.check()?;
     if operation.lease().is_split_pair() {
         return Err(Error::Hardware(
             "split capture qualification is not supported".into(),
@@ -16286,11 +16376,13 @@ pub fn measure_capture_qualification_in_operation(
         rgb_dev,
         ir_dev,
         rounds,
-        progress,
+        control,
         operation,
         Some(&before),
     )?;
+    control.check()?;
     let after = collect_qualification_context_in_operation(rgb_dev, ir_dev, operation)?;
+    control.check()?;
     let context_key = before
         .runtime_key()
         .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -16894,12 +16986,16 @@ fn held_concurrent_arm<'d>(
     ir_dev: &'d str,
     operation: &'d lease::CameraOperationSession,
     context: Option<&'d capture_qualification::QualificationContext>,
+    control: &'d CaptureControl,
 ) -> impl FnOnce(usize, &Progress, &mut PairSample) -> irlume_common::Result<()> + 'd {
     move |rounds, progress, into| {
-        let held = operation
-            .open_rgb(rgb_dev)
-            .and_then(|rgb| operation.open_ir(ir_dev).map(|ir| (rgb, ir)));
-        let (rgb_cam, ir_cam) = match held {
+        control.check()?;
+        let held = operation.open_rgb(rgb_dev).and_then(|rgb| {
+            control.check()?;
+            operation.open_ir(ir_dev).map(|ir| (rgb, ir))
+        });
+        control.check()?;
+        let (rgb_cam, ir_cam) = match tune_sample(held)? {
             Ok(pair) => pair,
             Err(e) => {
                 irlume_common::dlog!(
@@ -16920,12 +17016,14 @@ fn held_concurrent_arm<'d>(
                 ));
             }
         }
-        let sessions = rgb_cam.session_with_progress(progress).and_then(|rs| {
+        let sessions = rgb_cam.session_with_control(control).and_then(|rs| {
+            control.check()?;
             ir_cam
-                .session_for_pair_with_progress(progress)
+                .session_for_pair_with_control(control)
                 .map(|is| (rs, is))
         });
-        let (mut rs, mut is) = match sessions {
+        control.check()?;
+        let (mut rs, mut is) = match tune_sample(sessions)? {
             Ok(pair) => pair,
             Err(e) => {
                 irlume_common::dlog!(
@@ -16940,13 +17038,15 @@ fn held_concurrent_arm<'d>(
         // Establish the delivered-rate windows before measuring, draining both
         // streams concurrently so the serial fill cannot starve one and skew
         // the concurrent brightness this probe exists to measure.
-        if let Err(error) = establish_pair_rate(&mut rs, &mut is) {
+        if let Err(error) = tune_sample(establish_pair_rate(&mut rs, &mut is))? {
+            control.check()?;
             record_concurrent_establishment_failure(into, rounds, &error);
             return Ok(());
         }
         let mut continuity = PairContinuityState::default();
         for _ in 0..rounds {
             progress();
+            control.check()?;
             let t0 = std::time::Instant::now();
             let (rgb, ir) = operation
                 .run(|| {
@@ -16962,6 +17062,9 @@ fn held_concurrent_arm<'d>(
                     )
                 })
                 .map_err(|error| Error::Hardware(error.to_string()))?;
+            control.check()?;
+            let rgb = tune_sample(rgb)?;
+            let ir = tune_sample(ir)?;
             accumulate(into, &mut continuity, &rgb, &ir, t0.elapsed(), context);
         }
         // #606: the verdict names these facts only when the whole probe is
@@ -17004,6 +17107,16 @@ fn record_concurrent_establishment_failure(
         .or_insert(0) += rounds;
 }
 
+// Startup expiry gives no evidence that simultaneous streaming failed.
+fn tune_sample<T>(
+    sample: irlume_common::Result<T>,
+) -> irlume_common::Result<irlume_common::Result<T>> {
+    match sample {
+        Err(error @ Error::StartupTimedOut(_)) => Err(error),
+        other => propagate_diagnostic_error(other, false),
+    }
+}
+
 /// [`measure_contention_with_progress`] over injected captures and an
 /// injected concurrent-arm runner, so the decisions below are testable
 /// without a camera (a panicking capture, an arm that always errors, a
@@ -17013,7 +17126,7 @@ fn measure_contention_impl<R, I, H>(
     ir_cap: I,
     concurrent_arm: H,
     rounds: usize,
-    progress: &Progress,
+    control: &CaptureControl,
     context: Option<&capture_qualification::QualificationContext>,
 ) -> irlume_common::Result<ContentionReport>
 where
@@ -17026,10 +17139,13 @@ where
     let mut sequential_continuity = PairContinuityState::default();
 
     for _ in 0..rounds {
-        progress();
+        (control.progress)();
+        control.check()?;
         let t0 = std::time::Instant::now();
-        let rgb = rgb_cap();
-        let ir = ir_cap();
+        let rgb = tune_sample(rgb_cap())?;
+        control.check()?;
+        let ir = tune_sample(ir_cap())?;
+        control.check()?;
         accumulate(
             &mut report.sequential,
             &mut sequential_continuity,
@@ -17045,7 +17161,7 @@ where
     // both nodes" and be persisted as durable policy, so a panic aborts the
     // whole probe instead (#263 review).
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        concurrent_arm(rounds, progress, &mut report.concurrent)
+        concurrent_arm(rounds, &control.progress, &mut report.concurrent)
     }))
     .map_err(|_| {
         Error::Hardware(
@@ -17054,6 +17170,7 @@ where
                 .into(),
         )
     })??;
+    control.check()?;
     // Only a dead SEQUENTIAL arm is a failed probe: one capture at a time is
     // the mode every camera must manage, so nothing was learned.
     if report.sequential.rounds == 0 {
@@ -17074,8 +17191,10 @@ where
     // that window (#263 review). One extra capture pair, only in the
     // all-error case.
     if report.concurrent.rounds == 0 {
-        progress();
-        let control_rgb = rgb_cap();
+        (control.progress)();
+        control.check()?;
+        let control_rgb = tune_sample(rgb_cap())?;
+        control.check()?;
         if let Err(e) = &control_rgb {
             return Err(Error::Hardware(format!(
                 "capture-mode probe: all {rounds} concurrent attempts errored, \
@@ -17084,7 +17203,8 @@ where
                  measured"
             )));
         }
-        let control_ir = ir_cap();
+        let control_ir = tune_sample(ir_cap())?;
+        control.check()?;
         if let Err(e) = &control_ir {
             return Err(Error::Hardware(format!(
                 "capture-mode probe: all {rounds} concurrent attempts errored, \
@@ -25289,6 +25409,10 @@ mod tests {
         }
     }
 
+    fn probe_control() -> CaptureControl {
+        CaptureControl::with_progress(no_progress())
+    }
+
     /// The tests' concurrent arm: per-call scripted captures through the SAME
     /// accumulate/round shape the production held-session arm uses, so the
     /// composer's decisions (panic abort, dead arms, trailing control) are
@@ -26186,7 +26310,7 @@ mod tests {
         let rgb = || Ok(frame(&[120; 4]));
         let ir = || Ok((frame(&[20; 4]), stats(60.0)));
         let report =
-            measure_contention_impl(rgb, ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None)
+            measure_contention_impl(rgb, ir, scripted_arm(&rgb, &ir), 2, &probe_control(), None)
                 .expect("probe");
         let sequential = report
             .sequential_measurement
@@ -26230,7 +26354,7 @@ mod tests {
         };
         let ir = || Ok((frame(&[20; 4]), stats(60.0)));
         let mut report =
-            measure_contention_impl(rgb, ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None)
+            measure_contention_impl(rgb, ir, scripted_arm(&rgb, &ir), 2, &probe_control(), None)
                 .expect("typed shortfall is a measurement, not a probe abort");
         assert_eq!(report.concurrent.failed, 2);
         assert_eq!(report.concurrent.rate_shortfall_failures, 2);
@@ -26329,9 +26453,15 @@ mod tests {
             }
         };
         let ir = || Ok((frame(&[20; 4]), stats(60.0)));
-        let report =
-            measure_contention_impl(&rgb, &ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None)
-                .expect("errored concurrent rounds are a measurement, not a probe abort");
+        let report = measure_contention_impl(
+            &rgb,
+            &ir,
+            scripted_arm(&rgb, &ir),
+            2,
+            &probe_control(),
+            None,
+        )
+        .expect("errored concurrent rounds are a measurement, not a probe abort");
         assert_eq!(report.concurrent.failed, 2);
         assert_eq!(report.concurrent.capture_failures, 2);
         assert_eq!(
@@ -26369,9 +26499,15 @@ mod tests {
             s.camera_lit_frames = 7;
             Ok((frame(&[20; 4]), s))
         };
-        let report =
-            measure_contention_impl(&rgb, &ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None)
-                .expect("the probe completes");
+        let report = measure_contention_impl(
+            &rgb,
+            &ir,
+            scripted_arm(&rgb, &ir),
+            2,
+            &probe_control(),
+            None,
+        )
+        .expect("the probe completes");
         assert_eq!(
             report.sequential.ir_camera_classified_frames, 14,
             "two sequential rounds of 7 classified frames"
@@ -26456,6 +26592,99 @@ mod tests {
     }
 
     #[test]
+    fn tune_disconnect_between_sensors_stops_a_successful_round() {
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || signal.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let result = measure_contention_impl(
+            || {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                Ok(frame(&[100; 4]))
+            },
+            || panic!("IR after client left"),
+            |_, _, _| panic!("paired capture after client left"),
+            6,
+            &control,
+            None,
+        );
+        assert!(matches!(result, Err(Error::Preempted(_))));
+    }
+
+    #[test]
+    fn tune_cancellation_after_paired_arm_prevents_trailing_capture() {
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || signal.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let calls = std::cell::Cell::new(0);
+        let result = measure_contention_impl(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(frame(&[100; 4]))
+            },
+            || Ok((frame(&[20; 4]), stats(60.0))),
+            |_, _, _| {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+            1,
+            &control,
+            None,
+        );
+        assert!(matches!(result, Err(Error::Preempted(_))));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn tune_does_not_treat_startup_expiry_as_contention() {
+        let result = measure_contention_impl(
+            || Err(Error::StartupTimedOut("synthetic".into())),
+            || panic!("IR after RGB startup expiry"),
+            |_, _, _| panic!("paired capture after RGB startup expiry"),
+            6,
+            &probe_control(),
+            None,
+        );
+        assert!(matches!(result, Err(Error::StartupTimedOut(_))));
+    }
+
+    #[test]
+    fn tune_cancellation_after_rgb_never_starts_ir_or_the_paired_arm() {
+        let result = measure_contention_impl(
+            || Err(Error::Preempted("cancelled".into())),
+            || panic!("started IR after cancellation"),
+            |_, _, _| panic!("started paired capture after cancellation"),
+            6,
+            &probe_control(),
+            None,
+        );
+        assert!(matches!(result, Err(Error::Preempted(_))));
+    }
+
+    #[test]
+    fn tune_deadline_during_ir_stops_before_another_round() {
+        let calls = std::cell::Cell::new(0);
+        let result = measure_contention_impl(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(frame(&[100; 4]))
+            },
+            || Err(Error::DeadlineExpired),
+            |_, _, _| Ok(()),
+            6,
+            &probe_control(),
+            None,
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(result, Err(Error::DeadlineExpired)));
+    }
+
+    #[test]
     #[allow(clippy::needless_borrows_for_generic_args)]
     fn a_panicking_capture_aborts_the_probe_instead_of_becoming_a_verdict() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26472,8 +26701,14 @@ mod tests {
         };
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {})); // keep the test log clean
-        let got =
-            measure_contention_impl(&rgb, &ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None);
+        let got = measure_contention_impl(
+            &rgb,
+            &ir,
+            scripted_arm(&rgb, &ir),
+            2,
+            &probe_control(),
+            None,
+        );
         std::panic::set_hook(prev);
         let err = got.expect_err("a panic must abort the probe, never report");
         assert!(err.to_string().contains("panicked"), "{err}");
@@ -26499,9 +26734,15 @@ mod tests {
             }
         };
         let ir = || Ok((frame(&[10; 4]), stats(50.0)));
-        let report =
-            measure_contention_impl(&rgb, &ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None)
-                .expect("an answering camera with an impossible concurrent arm is a verdict");
+        let report = measure_contention_impl(
+            &rgb,
+            &ir,
+            scripted_arm(&rgb, &ir),
+            2,
+            &probe_control(),
+            None,
+        )
+        .expect("an answering camera with an impossible concurrent arm is a verdict");
         assert!(report.concurrent_impossible());
         assert_eq!(report.recommended_mode(), CaptureMode::Sequential);
         assert_eq!(
@@ -26526,7 +26767,7 @@ mod tests {
             into.arm_failures += rounds;
             Ok(())
         };
-        let report = measure_contention_impl(&rgb, &ir, arming_fails, 2, &no_progress(), None)
+        let report = measure_contention_impl(&rgb, &ir, arming_fails, 2, &probe_control(), None)
             .expect("an unarmable held pair with an answering camera is a verdict");
         assert!(report.concurrent_impossible());
         assert_eq!(report.recommended_mode(), CaptureMode::Sequential);
@@ -26551,7 +26792,7 @@ mod tests {
             Ok(())
         };
         let report =
-            measure_contention_impl(&rgb, &ir, establishment_fails, 2, &no_progress(), None)
+            measure_contention_impl(&rgb, &ir, establishment_fails, 2, &probe_control(), None)
                 .expect("an answering camera with failed concurrent warm-up is a verdict");
         assert!(report.concurrent_impossible());
         assert_eq!(report.concurrent.failed, 2);
@@ -26577,8 +26818,14 @@ mod tests {
             }
         };
         let ir = || Ok((frame(&[10; 4]), stats(50.0)));
-        let got =
-            measure_contention_impl(&rgb, &ir, scripted_arm(&rgb, &ir), 2, &no_progress(), None);
+        let got = measure_contention_impl(
+            &rgb,
+            &ir,
+            scripted_arm(&rgb, &ir),
+            2,
+            &probe_control(),
+            None,
+        );
         let err = got.expect_err("a dead camera is a failed probe");
         assert!(err.to_string().contains("trailing"), "{err}");
     }
@@ -32182,14 +32429,17 @@ mod tests {
             "IrCamera must feed clock_frequency_hz into IlluminationLog"
         );
         assert!(
-            ir_open.contains("IlluminationLog::open_selected_outcome(&self.device, metadata)")
+            ir_open
+                .split_whitespace()
+                .collect::<String>()
+                .contains("IlluminationLog::open_selected_outcome(&self.device,metadata,control")
                 && ir_open.contains("open_uvch_telemetry_fallback(uvcm_not_offered, metadata"),
             "IrCamera must open UVCH fallback only when UVCM was NotOffered under Discover"
         );
         let ir_session_impl = &lib[lib.find("\nimpl IrSession<'_> {").expect("impl IrSession")..];
         let ir_recover = source_body(ir_session_impl, "\n    pub fn recover(&mut self)");
         assert!(
-            ir_recover.contains("IlluminationLog::open_selected_outcome(")
+            ir_recover.split_whitespace().collect::<String>().contains("IlluminationLog::open_selected_outcome(&self.cam.device,recover_selection,&self.stream.control")
                 && ir_recover.contains("open_uvch_telemetry_fallback(uvcm_not_offered, recover_selection")
                 && ir_recover.contains(".require_endpoint(endpoint)")
                 && ir_recover.contains(".with_timing(timing)"),

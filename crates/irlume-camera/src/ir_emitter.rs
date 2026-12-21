@@ -3699,8 +3699,10 @@ pub(crate) fn enable_metadata_opt_in(
     handle: std::sync::Arc<v4l::device::Handle>,
     device: &str,
     lease: Option<crate::lease::CameraLease>,
+    control: &crate::CaptureControl,
 ) -> Option<MetadataOptInGuard> {
-    if emitter_explicitly_disabled()
+    if control.check().is_err()
+        || emitter_explicitly_disabled()
         || std::env::var_os("IRLUME_NO_ILLUM_META").is_some_and(|v| v == "1")
     {
         return None;
@@ -3717,21 +3719,34 @@ pub(crate) fn enable_metadata_opt_in(
     };
     let io = std::sync::Arc::new(V4lMetadataXuIo { handle, lease });
     let video_class_root = crate::hostfs::video_class_root();
-    enable_metadata_opt_in_with_io(
+    enable_metadata_opt_in_controlled(
         io,
         device,
         &id,
         std::path::Path::new("/proc"),
         &video_class_root,
+        Some(control),
     )
 }
 
+#[cfg(test)]
 fn enable_metadata_opt_in_with_io(
     io: std::sync::Arc<dyn MetadataXuIo>,
     device: &str,
     id: &crate::uvc_descriptor::CameraIdentity,
     proc_root: &std::path::Path,
     video_class_root: &std::path::Path,
+) -> Option<MetadataOptInGuard> {
+    enable_metadata_opt_in_controlled(io, device, id, proc_root, video_class_root, None)
+}
+
+fn enable_metadata_opt_in_controlled(
+    io: std::sync::Arc<dyn MetadataXuIo>,
+    device: &str,
+    id: &crate::uvc_descriptor::CameraIdentity,
+    proc_root: &std::path::Path,
+    video_class_root: &std::path::Path,
+    control: Option<&crate::CaptureControl>,
 ) -> Option<MetadataOptInGuard> {
     const UVC_INFO_GET_SUPPORTED: u8 = 1 << 0;
     const METADATA_CTRL_LEN: usize = 4;
@@ -3879,6 +3894,12 @@ fn enable_metadata_opt_in_with_io(
             }
             return None;
         }
+    }
+    if control.is_some_and(|c| c.check().is_err()) {
+        if let Err(why) = record.resolve() {
+            irlume_common::dlog!("[ir_metadata] MSXU 0x09 prepared cleanup failed: {why}");
+        }
+        return None;
     }
     if let Err(err) = io.set_cur(unit, selector, &max_bytes) {
         irlume_common::dlog!(
@@ -13980,6 +14001,26 @@ mod tests {
                 record_path: record_path.clone(),
             }))
         };
+
+        {
+            let state = make_state(0, 4096);
+            let prepared = record_path.clone();
+            let control = crate::CaptureControl::new(
+                crate::no_progress(),
+                Arc::new(move || prepared.exists()),
+            );
+            let guard = enable_metadata_opt_in_controlled(
+                Arc::new(MockIo(state.clone())),
+                "/dev/video2",
+                &id,
+                &empty_proc,
+                &empty_v4l,
+                Some(&control),
+            );
+            assert!(guard.is_none());
+            assert!(state.lock().unwrap().writes.is_empty());
+            assert!(!record_path.exists());
+        }
 
         // (a1) IRLUME_IR_EMITTER=off performs zero writes.
         {

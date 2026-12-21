@@ -153,6 +153,7 @@ pub(super) struct MmapCapture {
     handle: Arc<Handle>,
     buffers: Vec<Mapping>,
     timeout_ms: i32,
+    control: Option<crate::CaptureControl>,
     buffers_requested: bool,
     active: bool,
     /// Only a successful DQBUF can supply an index we may queue next time.
@@ -188,6 +189,7 @@ impl MmapCapture {
             handle,
             buffers: Vec::new(),
             timeout_ms,
+            control: None,
             buffers_requested: false,
             active: false,
             held: None,
@@ -315,8 +317,19 @@ impl MmapCapture {
         Ok(self.handle.poll(libc::POLLIN, timeout_ms)? != 0)
     }
 
-    fn prepare_wait(&mut self) -> io::Result<()> {
+    fn check_start(&self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        if let Some(control) = &self.control {
+            control.check_io()?;
+        }
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "stream startup"));
+        }
+        Ok(())
+    }
+
+    fn prepare_wait(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
         self.producer.check()?;
+        self.check_start(deadline)?;
         if self.failed {
             return Err(operation_error(
                 Operation::Retired,
@@ -327,6 +340,7 @@ impl MmapCapture {
             self.failed = true;
             for index in 0..self.buffers.len() {
                 self.queue(index as u32)?;
+                self.check_start(deadline)?;
             }
             let mut kind = Type::VideoCapture as u32;
             self.producer.begin()?;
@@ -343,28 +357,43 @@ impl MmapCapture {
             self.queue(index)?;
             self.failed = false;
         }
-        Ok(())
+        self.check_start(deadline)
+    }
+
+    fn clipped_timeout(&self, max_ms: i32, deadline: Option<std::time::Instant>) -> i32 {
+        let request = self
+            .control
+            .as_ref()
+            .and_then(crate::CaptureControl::deadline);
+        deadline
+            .into_iter()
+            .chain(request)
+            .min()
+            .map_or(max_ms, |end| {
+                crate::poll_timeout_ms_for_remaining(
+                    end.saturating_duration_since(std::time::Instant::now()),
+                    max_ms,
+                )
+            })
     }
 
     pub(super) fn wait_ready_for(&mut self, timeout_ms: i32) -> io::Result<bool> {
         // Even the last usable buffer in a partly parked ring must be
         // available to the producer before polling for readiness.
-        self.prepare_wait()?;
-        self.poll_ready(timeout_ms)
-            .map_err(|error| operation_error(Operation::Wait, error))
+        self.prepare_wait(None)?;
+        let ready = self
+            .poll_ready(self.clipped_timeout(timeout_ms, None))
+            .map_err(|error| operation_error(Operation::Wait, error))?;
+        self.check_start(None)?;
+        Ok(ready)
     }
 
     fn dequeue_inner(
         &mut self,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<(&[u8], Metadata)> {
-        self.prepare_wait()?;
-        let poll_timeout_ms = deadline.map_or(self.timeout_ms, |end| {
-            crate::poll_timeout_ms_for_remaining(
-                end.saturating_duration_since(std::time::Instant::now()),
-                self.timeout_ms,
-            )
-        });
+        self.prepare_wait(deadline)?;
+        let poll_timeout_ms = self.clipped_timeout(self.timeout_ms, deadline);
         // No userspace-owned buffer exists past this point until DQBUF succeeds.
         // A timeout, interruption or EAGAIN therefore retries only the wait/DQ.
         // EIO may even consume an unidentified buffer: never guess its index.
@@ -378,6 +407,7 @@ impl MmapCapture {
                 io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"),
             ));
         }
+        self.check_start(deadline)?;
         let mut buf = buffer(0);
         self.ioctl(
             vidioc::VIDIOC_DQBUF,
@@ -447,6 +477,10 @@ impl MmapCapture {
 }
 
 impl CaptureDequeue for MmapCapture {
+    fn bind_control(&mut self, control: &crate::CaptureControl) {
+        self.control = Some(control.clone());
+    }
+
     fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
         self.dequeue_inner(None)
     }

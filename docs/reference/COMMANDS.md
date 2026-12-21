@@ -72,7 +72,7 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | `irlume profiles delete --all` | Remove this account's face data from both backend stores. |
 | `irlume profiles forget-model <model>` | Remove one recognizer's scans and calibrations (`shipped` or `embed:<sha256>` from `profiles list`, [ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)); empties delete the profile. |
 | `irlume profiles eyes-open off` | One-release migration command clearing a stored legacy eyes-open blocker (cannot be enabled). |
-| `irlume identify` | 1:N match test; checks all users as root, otherwise only your account. |
+| `irlume identify` | RGB recognition test, including on IR-only systems. Checks all users as root, otherwise only your account. Capture has a 15-second budget with five seconds for each stream to start. |
 
 Refreshing scans rewrites the primary enrollment. Secondary camera groups
 bound to the previous enrollment become inactive. Run `irlume profiles list`
@@ -135,6 +135,12 @@ Coverage lines printed by `irlume enroll`, `irlume enroll --improve`, `irlume pr
 
 ### Notes on PAM recipes, traces, and `camera-tune` records
 
+`camera-tune` allows 60 seconds including queue time, with five seconds for each
+stream to start. The daemon checks for cancellation between driver calls and
+before publishing a measurement. Closing the client requests cancellation.
+Driver calls and cleanup can still take longer. If the camera light stays on,
+disconnect the camera and see [Troubleshooting](../user/DEBUGGING.md).
+
 - **PAM recipe record errors:** If `login enable`, `login disable`, or `login reconcile` cannot update the PAM recipe record during `--apply`, it exits `1` while leaving already-applied PAM edits intact; shared-stack LiteRT admission may refuse until the recipe record is repaired.
 - **`trace summary` share-safety and drop behavior:** Omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` values (emitting only fixed categorical `ir-washout:` prose). Rejects traces whose timestamps move backward within an operation (exit `1`). When backpressure dropped events before recording (`EventsDropped > 0`), it still exits `0` to show observed schedule, contracts, rate establishment, and refusals, while omitting computed timing envelopes and negative IR washout claims (`inconclusive (events dropped before recording)` unless above-limit saturation was affirmatively observed).
 - **`trace explain` washout summaries:** Compares recorded IR face-region clipping fractions against their recorded limits for usable comparisons only (a recorded zero does not prove the region was sampled, and rate/illumination metadata alone are insufficient). Omitted when an operation ID spans classes or has post-completion records (timeline stays unchanged); never identifies a light source or tests exposure response. Under `--output`, if the annotated output exceeds 16 MiB, summaries are dropped and the timeline is saved if it fits; if the timeline itself exceeds 16 MiB, no file is written.
@@ -144,6 +150,7 @@ Coverage lines printed by `irlume enroll`, `irlume enroll --improve`, `irlume pr
   - `--verify-record` compares reference and fresh records per capture arm and role, validating the reference once before tuning (missing, malformed, or inconsistent reference exits `2` without tuning; invalid fresh evidence after tuning exits `1` without rolling back saved qualification or retrying). Drift reports keep stored refusals as `false` (including refusals from additional producer checks); claimed success is `true` only with an empty failure list and passing policy evaluation (otherwise `inconsistent`, never certifying or qualifying hardware). Missing max inter-frame gap prints `n/a`; observed zero prints `0`.
   - Fresh verification output uses a private directory under `/var/lib/irlume` (caller-owned, ancestors owned by root or caller and not writable by others; daemon writes a mode-`0600` file and cleans up empty dirs on normal completion, retaining unexpected contents with an error; forced termination can leave the directory behind; custom `IRLUME_STATE_DIR` must resolve identically in both namespaces; `/tmp` and `/var/tmp` are refused because the packaged daemon uses private temp dirs).
   - `--emit-record` resolves relative paths from the caller's working directory, requires an existing parent and absent final filename, and cannot combine with `--verify-record`. Reference and fresh JSON inputs are capped at 16 MiB.
+  - The daemon stages evidence in a private `.partial` file and publishes it without replacing an existing file. A permission or sync failure can leave the partial behind. In that case `--verify-record` reports the retained directory for inspection. A published evidence file can remain even if the separate capture qualification fails to save.
 
 ## Split camera authorizations
 
@@ -239,7 +246,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: ce1bceb20009c7dd4c35aa3de43f0fdf5d9f31a571f0ae69eb384da1f92de311 -->
+<!-- parser option inventory sha256: 75c21f04928230182c97fb2272b6e32b743ed14c38da872d04276ed707ffc12c -->
 
 ```text
 irlume - local face authentication

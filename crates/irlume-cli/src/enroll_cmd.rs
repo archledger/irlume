@@ -1621,8 +1621,8 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         }
     };
     eprintln!(
-        "[camera-tune] measuring this camera under load; it fires the IR emitter \
-         for up to a minute…"
+        "[camera-tune] tuning uses RGB and IR for up to 60 seconds. \
+         Camera shutdown can take longer. If the light stays on, disconnect the camera."
     );
     let response = daemon_request(&Request::TuneCaptureMode {
         rounds,

@@ -15,6 +15,8 @@ pub const MAX_BACKGROUND_OPERATIONS: usize = 4;
 pub enum LiveStage {
     Starting,
     Ready,
+    /// The daemon can still serve status after an unconfirmed stream stop.
+    CaptureBlocked,
     Rebuilding,
     Stopping,
     #[serde(other)]

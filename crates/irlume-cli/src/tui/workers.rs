@@ -1134,6 +1134,16 @@ impl App {
     }
 
     fn run_suspended_action_inner(&mut self, s: Suspend) {
+        // A stop can fail while a confirmation dialog is open.
+        if self.capture_blocked()
+            && (matches!(
+                s,
+                Suspend::CameraTune | Suspend::IrSetup | Suspend::SelfTestLiveness
+            ) || matches!(&s, Suspend::MoreAction(action) if action.uses_camera()))
+        {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
         let none: [String; 0] = [];
         // The account this TUI is managing, for the steps that act on ONE user.
         // `irlume tui --user bob` shows bob everywhere and sends bob in every
@@ -1481,7 +1491,7 @@ pub(super) fn request_effect(request: &Request) -> &'static str {
     match request {
         Request::BackendProfileMutation { mutation, .. } => request_effect(&mutation.clone().into_legacy_operation()),
         Request::IdentifyFor { .. } => {
-            "Requests a camera capture and compares it with this account's enrolled faces only. This recognition test signs nothing in and does not change login wiring."
+            "Tests RGB recognition against this account's enrolled faces only, even with IR-only login. To check your login sensor policy, choose F2: Test authentication for this account."
         }
         Request::SetupIrEmitter { dry_run: true } => {
             "Inspects the IR emitter controls without applying their configuration."
@@ -1551,7 +1561,15 @@ pub(super) fn map_identify(resp: Response) -> (bool, String) {
         // against a face, and so were the probe throttle and a face method
         // that is not configured, which it decides before any camera. Any
         // other cause stopped the test first: it did not complete.
-        Response::Identified { cause, .. } => {
+        Response::Identified {
+            mut cause, reason, ..
+        } => {
+            // Older daemons sent this fixed error before the typed cause existed.
+            if cause == Some(OutcomeCause::Other)
+                && reason == "hardware: capture unavailable: a stream stop was not confirmed; kernel-facing resources are retained"
+            {
+                cause = Some(OutcomeCause::CaptureBlocked);
+            }
             let decided = matches!(
                 cause,
                 Some(OutcomeCause::RetryThrottled | OutcomeCause::MethodNotAvailable)

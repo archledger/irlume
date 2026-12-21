@@ -849,7 +849,7 @@ pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Rep
             }
         }
     }
-    report_model_cache(report);
+    report_daemon_health(report);
     // The TFLite runtime the mesh runs on, probed the same way the ONNX row
     // is: a real load in this shell, naming what resolved. The mesh has been
     // a .tflite since #295 and a packaged daemon refuses to start without
@@ -1904,12 +1904,22 @@ fn format_model_cache_status(
 /// `Response::Health` (ADR-0047). Because `/var/cache/irlume` is `0700 root`,
 /// non-root `irlume doctor` reads this summary from `irlumed` rather than
 /// inspecting the cache directory directly.
-pub(crate) fn report_model_cache(report: &mut crate::doctor_report::Report) {
+pub(crate) fn report_daemon_health(report: &mut crate::doctor_report::Report) {
     if let Ok(irlume_common::Response::Health {
-        model_cache: Some(status),
+        model_cache,
+        capture_blocked,
         ..
     }) = daemon_request(&irlume_common::Request::Health)
     {
+        if capture_blocked == Some(true) {
+            report.check_detail(
+                "capture-blocked",
+                crate::doctor_report::State::Fail,
+                crate::CAPTURE_BLOCKED,
+            );
+            dout!(report, "[doctor] {}", crate::CAPTURE_BLOCKED);
+        }
+        let Some(status) = model_cache else { return };
         let (state, detail) = format_model_cache_status(&status);
         report.check_detail("model-cache", state, &detail);
         let mark = match state {

@@ -85,7 +85,7 @@ impl App {
         } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
             ("w", "Connect Login")
         } else if self.caps.rgb {
-            ("i", "Test Recognition")
+            ("i", "Test Recognition (RGB)")
         } else {
             ("r", "Refresh Status")
         }
@@ -296,7 +296,9 @@ impl App {
             .is_some_and(|live| {
                 live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
             });
-        let (headline, detail, color) = if live_transition {
+        let (headline, detail, color) = if self.capture_blocked() {
+            ("Camera capture blocked", crate::CAPTURE_BLOCKED, th().err)
+        } else if live_transition {
             ("Checking daemon readiness", "The daemon responded; its work state is changing or unavailable. F4 shows the current observation.", th().warn)
         } else if !self.daemon_up {
             (

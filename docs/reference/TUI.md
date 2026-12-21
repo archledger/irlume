@@ -27,7 +27,7 @@ Global keys stay consistent across every page ([ADR-0030](../architecture/adr/00
 | `Enter` | Open a row, details panel, or section (read-only on rows and content; activates the focused action when page actions have `F6` focus, which may prompt and mutate state). |
 | `Esc` | Close innermost overlay (help, dialog, details panel), or return to Overview when idle (never quits). |
 | `r` | Refresh only the current page's observations (Diagnostics re-runs checks, Cameras re-lists pairs, others re-poll). |
-| `i` | Run recognition test for the header account without leaving the page. |
+| `i` | Test RGB recognition for the header account, even with IR-only login. To check the configured sensor policy, use `F2` and choose **Test authentication for this account**. |
 | `v` | Toggle Simple vs Advanced view (also clickable in the header; saved to `tui.toml`). |
 | `M` | Toggle mouse capture on/off for terminal copy/paste. |
 | `?` / `h` / `q` | Page help (`?`), return to Overview (`h`), quit (`q`). |
@@ -201,7 +201,7 @@ Operational caveats:
 | `profiles remove-camera --group ID` | Faces: Delete (`d`) on an added camera row (with confirmation) |
 | `profiles rename`, `profiles delete` | Faces: select profile/scan then Rename/Delete; F2 works without camera navigation |
 | `profiles forget-model`, `profiles eyes-open off` | F2: remove recognizer scans or clear legacy blocker |
-| `identify` | Test Recognition (`i`) on any page (header account only; root multi-user stays CLI-only) |
+| `identify` | Test Recognition (RGB) (`i`) on any page (header account only; root multi-user stays CLI-only) |
 | `auth consent status/required/hands-free` | Preferences (`p`); F2 status |
 | `auth sensor status/dual/ir-only` | Preferences (`o`); F2 status |
 | `auth sensor preflight [--user U]` | Preferences (`c`); F2 readiness |

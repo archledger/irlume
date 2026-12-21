@@ -827,6 +827,7 @@ fn refresh_light_cannot_retarget_selections_in_shrunken_lists() {
     app.sel = 9;
     app.cam_sel = 9;
     app.apply_light(LightState {
+        capture_blocked: None,
         observed_at: [Some(Instant::now()); 4],
         daemon_up: false,
         reach: crate::commands::DaemonReach::Down,

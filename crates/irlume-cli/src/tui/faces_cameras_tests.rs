@@ -3,6 +3,24 @@
 // Included inside tui::tests. Faces scan tree, recognition tests, added cameras, Cameras page, and fix routing.
 
 #[test]
+fn recognition_shortcut_distinguishes_rgb_from_configured_verification() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.caps.rgb = true;
+    assert!(app.screen_actions().iter().any(|(key, label)| *key == "i" && label.contains("RGB")));
+    let effect = request_effect(&Request::IdentifyFor { user: "alice".into() });
+    assert!(effect.contains("RGB") && effect.contains("F2") && effect.contains("Test authentication"));
+}
+
+#[test]
+fn visible_global_help_distinguishes_rgb_and_policy_verification() {
+    let mut app = test_app();
+    app.show_help = true;
+    let text = draw_text_at(&app, 140, 50);
+    assert!(text.contains("RGB recognition") && text.contains("F2") && text.contains("Test authentication"), "{text}");
+}
+
+#[test]
 fn welcome_enroll_with_camera_jumps_to_profiles_and_prompts_for_name() {
     let mut app = test_app();
     app.caps = irlume_camera::Caps {

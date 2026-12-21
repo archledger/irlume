@@ -1690,6 +1690,7 @@ fn a_read_made_while_the_daemon_was_down_is_not_its_answer() {
     use crate::commands::DaemonReach as R;
     let _guard = dead_socket();
     let light = |reach: R| LightState {
+        capture_blocked: None,
         observed_at: [None; 4],
         daemon_up: reach == R::Running,
         reach,

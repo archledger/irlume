@@ -43,7 +43,6 @@ pub use irlume_camera::capture_qualification::{
     QualificationMismatch, QualificationResolution, QualificationStore, QualificationStoreError,
     SequentialReason,
 };
-pub use irlume_camera::lease;
 /// The machine owner's experimental split opt-in (ADR-0032, amendment
 /// 2026-10-13), re-exported so the daemon can latch it once at startup and
 /// report it in `Health` without depending on the camera crate directly.
@@ -81,6 +80,7 @@ pub use irlume_camera::{
 pub use irlume_camera::{
     capabilities, device_identity, nodes_share_usb_device, select_pair, select_rgb,
 };
+pub use irlume_camera::{capture_blocked, lease};
 /// The camera-free pairing view, whose unclassified cameras the daemon's
 /// background role classification acts on, and the targeted scan it runs on
 /// the camera worker (ADR-0029 §1).
@@ -90,11 +90,13 @@ pub use irlume_camera::{classify_endpoints, connected_pairs, ConnectedPairs};
 pub use irlume_camera::{
     collect_qualification_context_in_operation, current_capture_qualification_context,
     list_ir_controls, measure_capture_qualification_in_operation,
-    measure_capture_qualification_with_progress, measure_contention,
-    measure_contention_with_progress, no_progress, setup_ir_emitter, store_capture_mode,
-    store_capture_mode_if_absent, stored_capture_mode, stored_capture_qualification, CaptureMode,
-    CaptureModeOrigin, CaptureQualificationMeasurement, ContentionReport, MeasurementSource,
-    PairSample, Progress, StoreIfAbsent,
+    measure_capture_qualification_in_operation_with_control,
+    measure_capture_qualification_with_control, measure_capture_qualification_with_progress,
+    measure_contention, measure_contention_with_progress, no_progress, setup_ir_emitter,
+    store_capture_mode, store_capture_mode_if_absent, stored_capture_mode,
+    stored_capture_qualification, CaptureControl, CaptureMode, CaptureModeOrigin,
+    CaptureQualificationMeasurement, ContentionReport, MeasurementSource, PairSample, Progress,
+    StoreIfAbsent, FIRST_FRAME_TIMEOUT,
 };
 /// Resolve explicitly configured devices without camera discovery or image opens.
 pub use irlume_camera::{configured_ir_target, configured_pair_no_probe};
@@ -207,6 +209,7 @@ pub struct Engine {
     /// This request was abandoned, independently of higher-priority queued work.
     request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     authentication_deadline: Option<std::time::Instant>,
+    identification_control: Option<irlume_camera::CaptureControl>,
     /// Scoped camera-specific IR-to-RGB affine registration active during a
     /// calibrated verification call (`authenticate`, `verify_test`,
     /// `identify_within`), always restored to its previous value on scope exit
@@ -5625,6 +5628,7 @@ impl Engine {
             stop_requested: None,
             request_cancelled: None,
             authentication_deadline: None,
+            identification_control: None,
             active_registration: None,
             #[cfg(test)]
             test_binding_override: None,
@@ -5987,7 +5991,19 @@ impl Engine {
         }
     }
 
+    /// Tuning may yield to login as well as a disconnected caller.
+    pub fn qualification_control(&self) -> CaptureControl {
+        preemptible_capture_control(
+            self.capture_progress(),
+            self.request_cancelled.clone(),
+            self.stop_requested.clone(),
+        )
+    }
+
     fn capture_control(&self) -> irlume_camera::CaptureControl {
+        if let Some(control) = &self.identification_control {
+            return control.clone();
+        }
         let progress = self.capture_progress();
         let control = match &self.request_cancelled {
             Some(cancelled) => irlume_camera::CaptureControl::new(progress, cancelled.clone()),
@@ -11655,6 +11671,32 @@ impl Engine {
         restrict: Option<&str>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<IdentifyOutcome> {
+        // The one-shot RGB test can yield to login and has its own capture budget.
+        let control = self
+            .qualification_control()
+            .with_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(15),
+            ))
+            .with_first_frame_timeout(Some(FIRST_FRAME_TIMEOUT));
+        control.check()?;
+        struct IdentifyScope<'a>(&'a mut Engine);
+        impl Drop for IdentifyScope<'_> {
+            fn drop(&mut self) {
+                self.0.identification_control = None;
+            }
+        }
+        self.identification_control = Some(control.clone());
+        let scope = IdentifyScope(self);
+        let outcome = scope.0.identify_scoped(restrict, diagnostics)?;
+        control.check()?;
+        Ok(outcome)
+    }
+
+    fn identify_scoped(
+        &mut self,
+        restrict: Option<&str>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<IdentifyOutcome> {
         if irlume_core::policy::method().face_disabled() {
             return Ok(IdentifyOutcome {
                 user: None,
@@ -11692,6 +11734,7 @@ impl Engine {
                 .and_then(|opt| opt.as_ref())
                 .and_then(|enr| calibrated_registration_for_live_pair(enr, &live_binding))
                 .cloned();
+            request.capture_control().check()?;
             let assessment = request
                 .with_active_registration(registration, |req| req.assess_prepared(diagnostics))?;
             (assessment, preloaded_single)
@@ -19519,6 +19562,17 @@ mod engine_tests {
         ));
         drop(scope);
         assert!(state.engine.capture_control().check().is_ok());
+    }
+
+    #[test]
+    fn identification_honors_a_waiting_login_before_camera_preparation() {
+        let _guard = env_guard();
+        let mut state = shared();
+        state.engine.set_stop_signal(std::sync::Arc::new(|| true));
+        let outcome = state.engine.identify();
+        state.engine.stop_requested = None;
+        assert!(state.engine.authentication_deadline.is_none());
+        assert!(matches!(outcome, Err(irlume_common::Error::Preempted(_))));
     }
 
     #[test]

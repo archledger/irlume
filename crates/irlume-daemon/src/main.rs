@@ -1694,12 +1694,14 @@ fn main() {
                                 // separate guard begins only for actual probe
                                 // work, and drops on success, error or unwind.
                                 let _live_background = requalification_diagnostics.begin_background_qualification();
-                                match run_capture_mode_probe(
+                                match run_capture_mode_probe_selected(
                                     &rgb_for_requalify,
                                     &ir_for_requalify,
                                     TUNE_DEFAULT_ROUNDS,
                                     ProbeStore::AutomaticIfAbsent,
                                     None,
+                                    None,
+                                    tune_control(irlume_auth::CaptureControl::with_progress(irlume_auth::no_progress()), None),
                                 ) {
                                     Ok(note) => jout_notice!(
                                         "irlumed: background requalification complete: {note}"
@@ -2185,10 +2187,19 @@ fn main() {
                             // Kept before the request moves into dispatch: a
                             // reply that ends in an error gets one journal line.
                             let failure_note = RequestFailureNote::for_request(&req, peer.uid);
+                            if link.camera_peer.is_some() {
+                                let check = std::sync::Arc::clone(&link);
+                                let cancel = arbiter.cancel_token();
+                                engine.set_request_cancel_signal(std::sync::Arc::new(move || check.camera_cancelled(&cancel)));
+                            }
                             let capture_mode_before = capture_mode_changes();
                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 dispatch_scoped_session_delivering(req, &peer, &mut engine, &scope, authorization, session.as_ref(), position.as_ref(), &mut delivery)
                             }));
+                            if link.camera_peer.is_some() {
+                                let cancel = arbiter.cancel_token();
+                                engine.set_request_cancel_signal(std::sync::Arc::new(move || cancel.cancel_requested()));
+                            }
                             // Any request can change the capture schedule every
                             // account reads (an enrollment's automatic probe, a
                             // runtime trip), whoever it belongs to: every reader's
@@ -3518,6 +3529,7 @@ fn file_queued_abandonment(attempt: Option<AttemptContext>, reason: Option<Aband
 struct ClientLink {
     state: std::sync::Mutex<ClientState>,
     activity: Option<live::LiveGuard>,
+    camera_peer: Option<UnixStream>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3536,6 +3548,10 @@ enum ClientState {
 }
 
 impl ClientLink {
+    fn camera_cancelled(&self, token: &arbiter::CancelToken) -> bool {
+        token.cancel_requested() || self.camera_peer.as_ref().is_some_and(peer_gone)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ClientState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -5441,6 +5457,10 @@ fn serve_peer_until(
             });
             let link = std::sync::Arc::new(ClientLink {
                 activity: activity.clone(),
+                // A sensor switch or publication can fall between waiter polls.
+                camera_peer: (class == arbiter::Class::Camera && !verification)
+                    .then(|| stream.try_clone())
+                    .transpose()?,
                 ..ClientLink::default()
             });
             // Built before the request moves into the job: a refusal at the
@@ -7822,6 +7842,7 @@ fn dispatch_status_with_diagnostics(
                 apparmor: apparmor_confinement(),
                 split_trust: Some(irlume_auth::experimental_split_trust()),
                 model_cache: bits.model_cache.clone(),
+                capture_blocked: Some(irlume_auth::capture_blocked()),
             }
         }
         // The peer's right to ask about this account was settled by the
@@ -8122,9 +8143,8 @@ fn probe_verdict_storable(
 fn write_measurement_record_artifact(
     path: &str,
     report: &irlume_auth::ContentionReport,
+    control: &irlume_auth::CaptureControl,
 ) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let records: Vec<&irlume_auth::measurement::MeasurementRecord> = [
         &report.sequential_measurement,
         &report.concurrent_measurement,
@@ -8151,14 +8171,26 @@ fn write_measurement_record_artifact(
         ));
     }
     let serialized = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("cannot create {path} (0600): {e}"))?;
-    file.write_all(serialized.as_bytes())
-        .map_err(|e| format!("cannot write {path}: {e}"))?;
+    control.check().map_err(tune_error)?;
+    let mut file = irlume_common::artifact::SecureArtifact::create(
+        std::path::Path::new(path),
+        serialized.len() as u64,
+    )
+    .map_err(|e| format!("cannot create {path} (0600): {e}"))?;
+    file.write_chunk(serialized.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(file.partial_path());
+        format!("cannot write measurement evidence at {path}: {e}")
+    })?;
+    let published = file
+        .commit_if(|| {
+            control
+                .check()
+                .map_err(|e| std::io::Error::other(tune_error(e)))
+        })
+        .map_err(|e| format!("cannot publish measurement evidence at {path}: {e}"))?;
+    if let Some(warning) = published.durability_warning {
+        jout_warn!("irlumed: measurement evidence: {warning}");
+    }
     jout_info!(
         "irlumed: measurement record evidence written to {path} ({} record(s)); \
          evidence only, not a capture profile",
@@ -8198,14 +8230,23 @@ fn count_qualification_write<T>(saved: &Result<T, irlume_auth::QualificationStor
     }
 }
 
-fn run_capture_mode_probe(
-    rgb_dev: &str,
-    ir_dev: &str,
-    rounds: usize,
-    policy: ProbeStore,
-    emit_record_path: Option<&str>,
-) -> Result<String, String> {
-    run_capture_mode_probe_selected(rgb_dev, ir_dev, rounds, policy, emit_record_path, None)
+fn tune_control(
+    control: irlume_auth::CaptureControl,
+    submitted: Option<std::time::Instant>,
+) -> irlume_auth::CaptureControl {
+    let start = submitted.unwrap_or_else(std::time::Instant::now);
+    control
+        .with_deadline(Some(start + std::time::Duration::from_secs(60)))
+        .with_first_frame_timeout(Some(irlume_auth::FIRST_FRAME_TIMEOUT))
+}
+
+fn tune_error(error: irlume_common::Error) -> String {
+    match error {
+        irlume_common::Error::DeadlineExpired => {
+            "camera tuning deadline expired; no new capture qualification saved".into()
+        }
+        other => other.to_string(),
+    }
 }
 
 fn run_capture_mode_probe_selected(
@@ -8215,7 +8256,9 @@ fn run_capture_mode_probe_selected(
     policy: ProbeStore,
     emit_record_path: Option<&str>,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: irlume_auth::CaptureControl,
 ) -> Result<String, String> {
+    control.check().map_err(tune_error)?;
     let _ = irlume_auth::handle_suspend_resume_if_needed();
     let operation = expected
         .map(|expected| {
@@ -8229,6 +8272,7 @@ fn run_capture_mode_probe_selected(
         .transpose()
         .map_err(|error| error.to_string())?;
     let store = irlume_auth::QualificationStore::system();
+    control.check().map_err(tune_error)?;
     let automatic_baseline = if policy == ProbeStore::AutomaticIfAbsent {
         let context = if let Some(operation) = &operation {
             irlume_auth::collect_qualification_context_in_operation(rgb_dev, ir_dev, operation)
@@ -8250,21 +8294,18 @@ fn run_capture_mode_probe_selected(
     } else {
         None
     };
-    // Reports between captures so a long but healthy tune is not read as a
-    // wedged driver by the watchdog (#141), and per silent warm-up window
-    // inside each capture (#336).
-    let progress: irlume_auth::Progress = std::sync::Arc::new(note_worker_progress);
     let measurement = if let Some(operation) = &operation {
-        irlume_auth::measure_capture_qualification_in_operation(
-            rgb_dev, ir_dev, rounds, &progress, operation,
+        irlume_auth::measure_capture_qualification_in_operation_with_control(
+            rgb_dev, ir_dev, rounds, &control, operation,
         )
     } else {
-        irlume_auth::measure_capture_qualification_with_progress(rgb_dev, ir_dev, rounds, &progress)
+        irlume_auth::measure_capture_qualification_with_control(rgb_dev, ir_dev, rounds, &control)
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(tune_error)?;
+    control.check().map_err(tune_error)?;
     let report = measurement.report();
     if let Some(path) = emit_record_path {
-        write_measurement_record_artifact(path, report)?;
+        write_measurement_record_artifact(path, report, &control)?;
     }
     let attempt = measurement.attempt().clone();
     // The AUTHORITATIVE verdict: what the store will hold. The message is
@@ -8294,7 +8335,8 @@ fn run_capture_mode_probe_selected(
             .as_ref()
             .map(irlume_auth::CaptureQualificationRecord::revision)
     };
-    let saved = save_selected_capture_qualification(&store, attempt, expected_revision, expected);
+    let saved =
+        save_selected_capture_qualification(&store, attempt, expected_revision, expected, &control);
     count_qualification_write(&saved);
     let stored = match saved {
         Ok(record) => record,
@@ -8306,6 +8348,11 @@ fn run_capture_mode_probe_selected(
                   keeping the newer record and discarding this measurement"
                     .into(),
             );
+        }
+        Err(error) if emit_record_path.is_some() => {
+            return Err(format!(
+                "measurement evidence published; capture qualification: {error}"
+            ));
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -8338,20 +8385,35 @@ fn save_selected_capture_qualification(
     attempt: irlume_auth::QualificationAttempt,
     expected_revision: Option<u64>,
     expected: Option<&irlume_auth::lease::OrdinaryLeaseRequest>,
+    control: &irlume_auth::CaptureControl,
 ) -> Result<irlume_auth::CaptureQualificationRecord, irlume_auth::QualificationStoreError> {
-    if let Some(expected) = expected {
-        store.save_attempt_with_publisher(attempt, expected_revision, |path, bytes| {
-            irlume_auth::with_selected_camera_publication(expected, || {
-                irlume_common::write_atomic_reporting(path, bytes, 0o600)
-                    .map_err(|error| irlume_auth::QualificationStoreError::Io(error.to_string()))
+    use irlume_auth::QualificationStoreError;
+    store.save_attempt_with_publisher(attempt, expected_revision, |path, bytes| {
+        let publish = || {
+            // Cancellation can arrive while waiting for the store or inventory lock.
+            control
+                .check()
+                .map_err(|e| QualificationStoreError::PublicationRefused(tune_error(e)))?;
+            irlume_common::write_atomic_reporting_if(path, bytes, 0o600, || {
+                control.check().map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Interrupted, tune_error(error))
+                })
             })
-            .map_err(|error| {
-                irlume_auth::QualificationStoreError::PublicationRefused(error.to_string())
-            })?
-        })
-    } else {
-        store.save_attempt(attempt, expected_revision)
-    }
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    QualificationStoreError::PublicationRefused(e.to_string())
+                } else {
+                    QualificationStoreError::Io(format!("publish {}: {e}", path.display()))
+                }
+            })
+        };
+        if let Some(expected) = expected {
+            irlume_auth::with_selected_camera_publication(expected, publish)
+                .map_err(|e| QualificationStoreError::PublicationRefused(e.to_string()))?
+        } else {
+            publish()
+        }
+    })
 }
 
 /// Exact typed delivered-rate facts in stable role order. The role labels come
@@ -11579,6 +11641,7 @@ fn dispatch_after_authorization(
                 }
                 Ok(irlume_auth::QualificationResolution::Unqualified(_)) | Err(_) => None,
             };
+            let probe_control = engine.qualification_control();
             enroll_with_capture_probe(
                 identifiable,
                 qualified_mode,
@@ -11595,6 +11658,7 @@ fn dispatch_after_authorization(
                         ProbeStore::AutomaticIfAbsent,
                         None,
                         expected.as_ref(),
+                        tune_control(probe_control, None),
                     )
                 },
                 || {
@@ -11656,12 +11720,14 @@ fn dispatch_after_authorization(
                 engine.rgb_device().to_string(),
                 engine.ir_device().to_string(),
             );
-            match run_capture_mode_probe(
+            match run_capture_mode_probe_selected(
                 &rgb_dev,
                 &ir_dev,
                 rounds,
                 ProbeStore::ExplicitReplace,
                 emit_record_path.as_deref(),
+                None,
+                tune_control(engine.qualification_control(), delivery.submitted),
             ) {
                 Ok(msg) => {
                     jout_info!("irlumed: {msg}");
@@ -12654,6 +12720,18 @@ fn identify_reply(
     engine: &mut irlume_auth::Engine,
     scope: &diagnostics::OperationScope,
 ) -> Response {
+    let blocked = || Response::Identified {
+        user: None,
+        profile: None,
+        score: 0.0,
+        live: false,
+        reason: "camera stop unconfirmed; disconnect the camera and restart irlumed".into(),
+        cause: Some(irlume_common::OutcomeCause::CaptureBlocked),
+    };
+    if irlume_auth::capture_blocked() {
+        note_pre_camera_failure(irlume_common::OutcomeCause::CaptureBlocked);
+        return blocked();
+    }
     if camera_probe_rate_limited(peer.uid) {
         // A pre-camera refusal with its own cause (ADR-0030 §5), in
         // the reply shape every identify client already decodes.
@@ -12694,6 +12772,10 @@ fn identify_reply(
             cause: Some(irlume_common::OutcomeCause::Policy),
         }),
     };
+    // A stream can fail to stop while the one-shot assessment is being dropped.
+    if irlume_auth::capture_blocked() {
+        return blocked();
+    }
     match scoped {
         Ok(o) => {
             // Face disabled by the method policy is decided before
@@ -12937,6 +13019,7 @@ fn add_camera_group(
         Ok(irlume_auth::QualificationResolution::Unqualified(_)) | Err(_) => None,
     };
     let user = user.to_owned();
+    let probe_control = engine.qualification_control();
     enroll_with_capture_probe(
         identifiable,
         qualified_mode,
@@ -12953,6 +13036,7 @@ fn add_camera_group(
                 ProbeStore::AutomaticIfAbsent,
                 None,
                 expected.as_ref(),
+                tune_control(probe_control, None),
             )
         },
         || {
@@ -14044,6 +14128,39 @@ mod tests {
         });
         assert!(!ran.get());
         assert_eq!(note, None);
+    }
+
+    #[test]
+    fn expired_tune_never_reaches_camera_setup() {
+        let _guard = env_lock();
+        let mut engine = engine();
+        let mut delivery = Delivery::none();
+        delivery.submitted = Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+        let req = Request::TuneCaptureMode {
+            rounds: None,
+            emit_record_path: None,
+        };
+        let peer = peer(0);
+        let state = diagnostics::DiagnosticState::default();
+        let scope = state.begin_for(
+            diagnostic_operation_class(&req),
+            diagnostic_owner(&req, &peer),
+        );
+        let response = &dispatch_scoped_session_delivering(
+            req,
+            &peer,
+            &mut engine,
+            &scope,
+            None,
+            None,
+            None,
+            &mut delivery,
+        )
+        .response;
+        assert!(
+            matches!(response, Response::Error(ref reason) if reason.contains("tuning deadline")),
+            "{response:?}"
+        );
     }
 
     /// A failed probe reports and lets the enrollment proceed under the
@@ -21134,6 +21251,39 @@ mod tests {
                 (OperationClass::Status, CategoricalOutcome::Completed),
             ]
         );
+    }
+
+    #[test]
+    fn camera_disconnect_is_visible_between_sensors_without_waiter_poll() {
+        if crate::test_support::isolated(
+            "tests::camera_disconnect_is_visible_between_sensors_without_waiter_poll",
+        ) {
+            return;
+        }
+        let (server, client) = UnixStream::pair().unwrap();
+        let link = std::sync::Arc::new(ClientLink {
+            camera_peer: Some(server),
+            ..ClientLink::default()
+        });
+        let token = arbiter::CancelToken::new();
+        assert!(link.claim());
+        let check = link.clone();
+        let signal = token.clone();
+        let control = tune_control(
+            irlume_auth::CaptureControl::new(
+                irlume_auth::no_progress(),
+                std::sync::Arc::new(move || check.camera_cancelled(&signal)),
+            ),
+            None,
+        );
+        control.check().unwrap();
+        drop(client);
+        assert!(matches!(
+            control.check(),
+            Err(irlume_common::Error::Preempted(_))
+        ));
+        assert!(!token.cancel_requested());
+        link.released();
     }
 
     #[test]

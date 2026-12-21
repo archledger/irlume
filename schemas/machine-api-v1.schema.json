@@ -555,6 +555,10 @@
               "description": "Whether a daemon Health observation was obtained. When false, rgb and ir only report whether configured device nodes exist. Optional for compatibility with older contract 1 engines.",
               "type": "boolean"
             },
+            "capture_blocked": {
+              "description": "The daemon could not confirm stream shutdown and refuses further capture. Absent when the daemon does not report this state.",
+              "type": "boolean"
+            },
             "rgb": {
               "type": "boolean"
             },

@@ -52,6 +52,8 @@ fn test_app() -> App {
         live: None,
         live_load: None,
         live_epoch: None,
+        capture_blocked: false,
+        unbound_health_fault: false,
         camera_epoch: None,
         classified_epoch: None,
         camera_confirmation: None,

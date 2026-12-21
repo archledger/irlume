@@ -1053,6 +1053,7 @@ fn an_observed_empty_profile_list_is_not_reloaded_by_every_light_poll() {
     assert!(app.profiles_loaded);
     assert!(app.profiles_load.is_none());
     app.apply_light(LightState {
+        capture_blocked: None,
         observed_at: [Some(Instant::now()); 4],
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
@@ -1212,6 +1213,7 @@ fn light_metadata_preserves_explicit_drift_until_invalidated() {
     app.keyring_drift = Some(true);
     app.keyring_checked_at = Some(std::time::Instant::now());
     app.apply_light(LightState {
+        capture_blocked: None,
         observed_at: [Some(Instant::now()); 4],
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,

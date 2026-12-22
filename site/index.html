@@ -5,28 +5,98 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>irlume | Local face unlock for Linux</title>
-  <meta name="description" content="Windows Hello class local face authentication for Linux. Native Rust, RGB + IR anti-spoofing on by default, TPM 2.0 sealed templates and keyring unlock, and password fallback always ready.">
+  <title>irlume | Windows Hello-class face authentication for Linux in Rust</title>
+  <meta name="description" content="Windows Hello-style local face authentication for Linux in native Rust. Howdy alternative with default-on RGB + IR anti-spoofing, TPM 2.0 sealed templates and GNOME Keyring / KWallet unlock, built-in IR emitter control, and password fallback always ready.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
-  <link rel="canonical" href="https://archledger.github.io/irlume/">
+  <link rel="canonical" href="https://irlume.org/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="irlume | Local face unlock for Linux">
-  <meta property="og:description" content="Unlock Linux with your face, even in the dark. Native Rust, RGB + IR anti-spoofing on by default, TPM 2.0 sealed templates and keyring unlock, and password fallback always ready.">
-  <meta property="og:url" content="https://archledger.github.io/irlume/">
-  <meta property="og:image" content="https://archledger.github.io/irlume/assets/tui-step-overview.png">
+  <meta property="og:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
+  <meta property="og:description" content="Unlock Linux with your face, even in the dark. Native Rust alternative to Howdy with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and password fallback always ready.">
+  <meta property="og:url" content="https://irlume.org/">
+  <meta property="og:image" content="https://irlume.org/assets/tui-step-overview.png">
   <meta property="og:image:width" content="968">
   <meta property="og:image:height" content="632">
   <meta property="og:image:alt" content="irlume TUI Simple Mode overview showing face unlock status on Linux">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="irlume | Local face unlock for Linux">
-  <meta name="twitter:description" content="Native Rust face authentication for Linux with RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and password fallback always ready.">
-  <meta name="twitter:image" content="https://archledger.github.io/irlume/assets/tui-step-overview.png">
+  <meta name="twitter:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
+  <meta name="twitter:description" content="Native Rust face authentication for Linux with default-on RGB + IR anti-spoofing, TPM 2.0 GNOME Keyring and KWallet unlock, and password fallback always ready.">
+  <meta name="twitter:image" content="https://irlume.org/assets/tui-step-overview.png">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="style.css">
   <noscript><link rel="stylesheet" href="noscript.css"></noscript>
   <script src="theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "irlume",
+        "applicationCategory": "SecurityApplication",
+        "operatingSystem": "Linux (x86-64, systemd, PAM)",
+        "softwareVersion": "0.18.0",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "isAccessibleForFree": true,
+        "url": "https://irlume.org/",
+        "downloadUrl": "https://github.com/archledger/irlume/releases/tag/v0.18.0",
+        "codeRepository": "https://github.com/archledger/irlume",
+        "description": "Local face and fingerprint authentication for Linux written in Rust, with default-on RGB and IR presentation-attack detection (PAD), TPM 2.0 sealed templates, automatic GNOME Keyring and KDE KWallet unlock, built-in IR emitter control, and always-available password fallback.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Native Rust privilege-separated daemon and thin PAM module",
+          "Default-on ViT RGB and FLIR IR anti-spoofing models",
+          "TPM 2.0 AES-256-GCM template sealing and GNOME Keyring or KWallet auto-unseal",
+          "Built-in UVC MS-XU IR emitter probing and state restoration",
+          "Guided Simple and Advanced Mode TUI plus optional KDE Plasma 6 KCM",
+          "GPG-signed releases, SLSA build provenance, CycloneDX SBOMs, and OpenVEX"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Can irlume lock me out of my Linux machine?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Package installation never touches /etc/pam.d. Even after enabling login in irlume tui, password login remains active everywhere. Run sudo irlume login disable --apply to restore PAM cleanly, or remove services.irlume.pam.services and rebuild on NixOS. On GNOME with a token-armed keyring, keep the token envelope and PAM wiring intact because token disarm is currently unavailable and login disable refuses to protect keyring access."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does irlume work with GNOME Keyring and KDE KWallet?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. On supported TPM 2.0 systems, irlume seals your wallet unlock secret in the hardware TPM and unseals it on face match so apps do not ask for a second password. On Fedora 43 and 44 with a GNOME token-keyed keyring, postpone upgrading to Fedora 45 (oo7) until a migration path exists."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How fast is unlock, and why is RGB + IR anti-spoofing on by default?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Typical unlock takes about 1 to 2.5 seconds on integrated IR cameras. In measured hardware testing, a life-size glossy vinyl print bypassed pre-PAD IR-only checks 69 out of 70 times (matte paper prints scored 0 of 20). Bundled ViT RGB and FLIR IR PAD models refuse both glossy prints and phone screens by default."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How do I migrate cleanly from Howdy?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Remove pam_howdy.so from your /etc/pam.d files and disable external IR emitter scripts such as linux-enable-ir-emitter before wiring irlume so nothing competes for your camera or emitter state."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 </head>
 <body>
   <a href="#main" class="skip-link">Skip to content</a>
@@ -51,10 +121,11 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#compatibility">Compatibility</a>
-        <a href="#how-it-works">How it works</a>
-        <a href="#install">Install &amp; setup</a>
-        <a href="#proof">Proof &amp; FAQ</a>
+        <a href="#install">Install</a>
+        <a href="compare/">Compare</a>
+        <a href="hardware/">Hardware</a>
+        <a href="research/ir-photo-spoofing/">Spoof research</a>
+        <a href="guides/tpm-keyring/">TPM keyring</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       </nav>
 
@@ -73,10 +144,11 @@
     </div>
 
     <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
-      <a href="#compatibility">Compatibility</a>
-      <a href="#how-it-works">How it works</a>
-      <a href="#install">Install &amp; setup</a>
-      <a href="#proof">Proof &amp; FAQ</a>
+      <a href="#install">Install</a>
+      <a href="compare/">Compare</a>
+      <a href="hardware/">Hardware</a>
+      <a href="research/ir-photo-spoofing/">Spoof research</a>
+      <a href="guides/tpm-keyring/">TPM keyring</a>
       <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
@@ -115,7 +187,7 @@
               <div id="hero-stage" role="tabpanel" aria-labelledby="hero-tab-demo" class="showcase-viewport">
                 <picture id="tour-picture">
                   <source id="tour-rm-source" media="(prefers-reduced-motion: reduce)" srcset="assets/tui-step-overview.png">
-                  <img id="tour-img" src="assets/irlume-demo.gif" alt="irlume TUI animated walkthrough: Simple Mode Overview, Faces, pixel-free framing guide, Login and Apps with TPM Password Wallet, and Advanced Mode Diagnostics" width="968" height="632">
+                  <img id="tour-img" src="assets/irlume-demo.gif" alt="irlume TUI animated walkthrough: Simple Mode Overview, Faces, pixel-free framing guide, Login and Apps with TPM Password Wallet, and Advanced Mode Diagnostics" width="968" height="632" fetchpriority="high">
                 </picture>
               </div>
               <div class="showcase-dock js-only">
@@ -437,19 +509,19 @@ irlume tui</code></pre>
             <div class="metric-kicker">Glossy prints beating IR-only</div>
             <div class="metric-val is-ir tabular">69 / 70</div>
             <p class="metric-sub">Why RGB + IR PAD stays on by default</p>
-            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/pad-results/2026-06-30-ir-liveness-selftest.md" target="_blank" rel="noopener noreferrer">Measured report &rarr;</a>
+            <a class="metric-link" href="research/ir-photo-spoofing/">Read spoof study &rarr;</a>
           </div>
           <div>
             <div class="metric-kicker">Python / dlib dependencies</div>
             <div class="metric-val tabular">0</div>
             <p class="metric-sub">Native Rust daemon &amp; PAM module</p>
-            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture &rarr;</a>
+            <a class="metric-link" href="compare/">Compare Howdy &amp; Gaze &rarr;</a>
           </div>
           <div>
             <div class="metric-kicker">Template &amp; keyring sealing</div>
             <div class="metric-val">TPM 2.0</div>
             <p class="metric-sub">Sealed embeddings (0600 without TPM)</p>
-            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/user/KEYRING.md" target="_blank" rel="noopener noreferrer">Keyring &amp; TPM guide &rarr;</a>
+            <a class="metric-link" href="guides/tpm-keyring/">TPM keyring guide &rarr;</a>
           </div>
           <div>
             <div class="metric-kicker">Release verification</div>
@@ -509,6 +581,7 @@ irlume tui</code></pre>
           </div>
           <p class="table-footnote">
             <span><strong>Migrating from Howdy?</strong> Remove <code class="inline-code">pam_howdy.so</code> from <code class="inline-code">/etc/pam.d</code> and disable external emitter scripts (such as <code class="inline-code">linux-enable-ir-emitter</code>) before wiring irlume so nothing competes for your IR camera.</span>
+            <a class="text-link" href="compare/">Full irlume vs Howdy vs Gaze comparison &rarr;</a>
           </p>
         </div>
 
@@ -630,6 +703,49 @@ irlume tui</code></pre>
         </div>
       </div>
     </section>
+
+    <!-- BAND 6: TECHNICAL GUIDES & EVIDENCE PAGES -->
+    <section id="guides" class="section section-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-title">Technical guides and measured evidence</h2>
+            <p class="sec-sub">Direct pages for comparing Linux face authentication stacks, checking camera hardware, reproducing spoof tests, and setting up TPM keyring unlock.</p>
+          </div>
+          <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">All repository docs &rarr;</a>
+        </div>
+
+        <div class="guides-grid">
+          <a class="guide-link-card" href="compare/">
+            <span class="guide-link-kind">Comparison</span>
+            <span class="guide-link-title">irlume vs Howdy vs Gaze</span>
+            <span class="guide-link-desc">Side-by-side matrix of runtime, PAD anti-spoofing, TPM keyring unlock, IR emitters, UI, packaging, and honest trade-offs.</span>
+            <span class="guide-link-cta">Read comparison &rarr;</span>
+          </a>
+
+          <a class="guide-link-card" href="research/ir-photo-spoofing/">
+            <span class="guide-link-kind">Security research</span>
+            <span class="guide-link-title">Why 69 of 70 glossy prints bypassed IR-only unlock</span>
+            <span class="guide-link-desc">ISO/IEC 30107-3 self-test measurements on a 2D IR laptop camera and why ViT RGB + FLIR IR PAD runs default-on.</span>
+            <span class="guide-link-cta">Read spoof study &rarr;</span>
+          </a>
+
+          <a class="guide-link-card" href="guides/tpm-keyring/">
+            <span class="guide-link-kind">Guide</span>
+            <span class="guide-link-title">Unlock GNOME Keyring &amp; KWallet via TPM 2.0</span>
+            <span class="guide-link-desc">How irlume eliminates the second password popup on Plasma, classic GNOME, and Fedora 45 oo7, plus BIOS resealing.</span>
+            <span class="guide-link-cta">Read keyring guide &rarr;</span>
+          </a>
+
+          <a class="guide-link-card" href="hardware/">
+            <span class="guide-link-kind">Hardware matrix</span>
+            <span class="guide-link-title">Validated Linux IR cameras and emitters</span>
+            <span class="guide-link-desc">Measured laptops and USB Windows Hello cameras, built-in MS-XU emitter controls, and read-only commands for unlisted hardware.</span>
+            <span class="guide-link-cta">Browse hardware &rarr;</span>
+          </a>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -648,11 +764,13 @@ irlume tui</code></pre>
         </p>
       </div>
       <div class="footer-links">
+        <a href="compare/">Compare</a>
+        <a href="hardware/">Hardware</a>
+        <a href="research/ir-photo-spoofing/">Spoof research</a>
+        <a href="guides/tpm-keyring/">TPM keyring</a>
         <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/user/SETUP.md" target="_blank" rel="noopener noreferrer">Setup</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit in 30 min</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/reference/HARDWARE.md" target="_blank" rel="noopener noreferrer">Hardware</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">Verify</a>
         <a href="https://github.com/archledger/irlume/discussions" target="_blank" rel="noopener noreferrer">Discussions</a>
         <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>

@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why 69 of 70 glossy prints bypassed IR-only Linux face unlock | irlume</title>
+  <meta name="description" content="Measured ISO/IEC 30107-3 self-test data showing why 2D infrared cameras alone fail glossy photo attacks on Linux (69/70 accepted, 98.6% APCER) and how irlume's default-on ViT RGB and FLIR IR PAD pair blocks them.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/research/ir-photo-spoofing/">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Why 69 of 70 glossy prints bypassed IR-only Linux face unlock">
+  <meta property="og:description" content="Self-test measurements on a Windows Hello 2D IR laptop camera: screens and matte paper failed 0/20, glossy vinyl passed 69/70, and dual-spectrum RGB + IR PAD stopped it.">
+  <meta property="og:url" content="https://irlume.org/research/ir-photo-spoofing/">
+  <meta property="og:image" content="https://irlume.org/assets/tui-adv-diagnostics.png">
+  <meta property="og:image:width" content="968">
+  <meta property="og:image:height" content="632">
+  <meta property="og:image:alt" content="irlume TUI Advanced Mode Diagnostics showing anti-spoofing PAD model status">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Why 69 of 70 glossy prints bypassed IR-only Linux face unlock">
+  <meta name="twitter:description" content="ISO/IEC 30107-3 self-test data on 2D IR Linux face auth and default-on ViT RGB + FLIR IR anti-spoofing.">
+  <meta name="twitter:image" content="https://irlume.org/assets/tui-adv-diagnostics.png">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Why 69 of 70 glossy prints bypassed IR-only Linux face unlock",
+        "description": "Measured ISO/IEC 30107-3 self-test results showing why 2D infrared cameras alone fail glossy photo spoofing and how irlume's default-on dual-spectrum PAD models close the gap.",
+        "url": "https://irlume.org/research/ir-photo-spoofing/",
+        "datePublished": "2026-12-22",
+        "dateModified": "2026-12-22",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        },
+        "about": [
+          "Presentation Attack Detection",
+          "ISO/IEC 30107-3",
+          "Infrared face authentication security",
+          "Linux biometric anti-spoofing"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "IR photo spoofing research", "item": "https://irlume.org/research/ir-photo-spoofing/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.18.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="./" aria-current="page">Spoof research</a>
+        <a href="../../guides/tpm-keyring/">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="./" aria-current="page">Spoof research</a>
+      <a href="../../guides/tpm-keyring/">TPM keyring</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>IR photo spoofing research</span>
+        </nav>
+        <h1 class="page-title">Why 69 of 70 glossy prints bypassed IR-only Linux face unlock</h1>
+        <p class="page-lead">
+          A common assumption in Linux face authentication is that an 850 nm infrared camera alone blocks photo spoofing. Our June 2026 self-test on a Windows Hello laptop camera disproved that assumption and drove irlume's default-on dual-spectrum anti-spoofing architecture.
+        </p>
+        <div class="page-meta">
+          <span>Source: docs/pad-results/2026-06-30-ir-liveness-selftest.md &amp; ADR-0013</span>
+          <span>Method: ISO/IEC 30107-3 self-test (not lab-accredited)</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <div class="stat-strip">
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ok tabular">0 / 20</div>
+              <div class="stat-cell-label">Phone &amp; laptop screens passing IR gate</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ok tabular">0 / 20</div>
+              <div class="stat-cell-label">Matte paper prints passing IR gate</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ir tabular">69 / 70</div>
+              <div class="stat-cell-label">Glossy vinyl prints passing IR gate alone</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ok tabular">0.941 to 1.0</div>
+              <div class="stat-cell-label">Measured FLIR PAD spoof score on the same print</div>
+            </div>
+          </div>
+
+          <div class="callout callout-warn">
+            <div class="callout-title">Scope disclosure: engineering self-test, not iBeta certification</div>
+            <p>
+              These runs follow ISO/IEC 30107-3 metrics and protocol structure (APCER and BPCER with Clopper-Pearson exact-binomial 95% confidence intervals) so results stay reproducible on user hardware. They are self-administered single-operator tests, not an accredited lab certification.
+            </p>
+          </div>
+
+          <h2 id="setup">Hardware setup and measured IR-only results</h2>
+          <p>
+            On 2026-06-30, we tested irlume's original single-frame IR physics gate (commit <code class="inline-code">5cd24e0</code>, path <code class="inline-code">full</code>, thresholds <code class="inline-code">IR_FACE_MIN_BRIGHTNESS=35</code>, <code class="inline-code">DEPTH_MIN_RATIO=1.03</code>, <code class="inline-code">GLINT_MIN=180</code>) on an ASUS Zenbook S 14 (UX5406S) with a standard 2D Windows Hello RGB + 850 nm IR camera module. Every attack presented the enrolled user's own face.
+          </p>
+
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Attack species (PAI)</th>
+                  <th>Presentations (n)</th>
+                  <th>APCER</th>
+                  <th>95% CI</th>
+                  <th>Caught by</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="td-strong">Phone screen replay</td>
+                  <td class="tabular">20</td>
+                  <td class="tabular">0.0%</td>
+                  <td class="tabular">[0.0%, 16.8%]</td>
+                  <td><code class="inline-code">face_in_ir</code> (20/20)</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Laptop screen replay</td>
+                  <td class="tabular">20</td>
+                  <td class="tabular">0.0%</td>
+                  <td class="tabular">[0.0%, 16.8%]</td>
+                  <td><code class="inline-code">face_in_ir</code> (19/19; 5% non-resp)</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Matte paper print</td>
+                  <td class="tabular">20</td>
+                  <td class="tabular">0.0%</td>
+                  <td class="tabular">[0.0%, 16.8%]</td>
+                  <td><code class="inline-code">face_in_ir</code> (18/18; 10% non-resp)</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Life-size glossy vinyl print</td>
+                  <td class="tabular">70</td>
+                  <td class="tabular"><strong>98.6%</strong></td>
+                  <td class="tabular">[92.3%, 100%]</td>
+                  <td><code class="inline-code">depth</code> (1/70 only)</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Bona-fide baseline</td>
+                  <td class="tabular">10</td>
+                  <td class="tabular">BPCER 0/10</td>
+                  <td class="tabular">[0.0%, 30.8%]</td>
+                  <td>n/a</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="why-failed">Why tuning IR heuristics cannot fix a 2D IR sensor</h2>
+          <p>
+            Emissive screens (phones and laptops) do not emit 850 nm infrared light, and regular matte paper failed to render a detectable face under this emitter. A life-size glossy vinyl banner broke both algorithmic layers at once:
+          </p>
+          <ol>
+            <li><strong>Vinyl reflects 850 nm light clearly enough</strong> to pass the IR face detector (<code class="inline-code">face_in_ir</code>) and cross-spectrum alignment.</li>
+            <li><strong>Center-to-edge brightness ratios are not real 3D depth.</strong> Most laptop Windows Hello modules are 2D IR cameras, not structured-light depth cameras. Angling the flat print under a near-coaxial emitter produced center-edge ratios from <strong>1.02 to 1.58</strong>, rising above the entire genuine face range of <strong>1.37 to 1.40</strong>.</li>
+          </ol>
+          <p>
+            No threshold separates 1.37 to 1.40 from 1.02 to 1.58. Tightening the floor from 1.03 to 1.30 would have created false confidence while still admitting angled prints. Corneal glint peaks separated on that small run (224 to 254 genuine vs 76 to 193 print), but glint alone false-rejects glasses and off-angle gazes and can be defeated by placing reflective dots over printed eyes.
+          </p>
+
+          <h2 id="dual-pad">Why irlume ships ViT RGB + FLIR IR PAD on by default</h2>
+          <p>
+            In August 2026 (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0013-ship-pad-models-default-on.md" target="_blank" rel="noopener noreferrer">ADR-0013</a>), we evaluated seven additional software cues against a 480-frame deployment corpus (moire, 1D/2D banding, MiniFASNet, instrument-rectangle detection, POS rPPG, and landmark micro-motion). None reliably separated a phone at login distance on this camera class, leaving IR as the primary screen defense and trained PAD models as the print defense.
+          </p>
+          <p>
+            irlume therefore ships two MIT-licensed neural PAD models enabled by default in every package, pinned in <code class="inline-code">models/SHA256SUMS</code>, and wired strictly as <strong>deny-only</strong> gates (they can downgrade Live to Spoof, never grant access on their own; missing or failed required PAD falls back to password under <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0019-fail-closed-pad-availability.md" target="_blank" rel="noopener noreferrer">ADR-0019</a>):
+          </p>
+          <ul>
+            <li><strong><code class="inline-code">liveness_vit.onnx</code> (RGB PAD):</strong> ViT-base classifier at threshold <strong>0.55</strong> using a 5-frame median vote. Zenbook banner presentations measured medians of 0.594 (close) and 0.656 (login distance). Genuine five-frame windows on fleet hosts measured 0.27 to 0.465 (0 of 143 genuine windows reached 0.55); offline on LFW stills grouped in fives per identity, 4 of 1,072 groups reached 0.55.</li>
+            <li><strong><code class="inline-code">flir.onnx</code> (IR PAD):</strong> Lit-phase IR classifier at threshold <strong>0.90</strong>. Flagged 122 of 123 glossy banner frames across two cameras (<code class="inline-code">p_fake</code> 0.941 to 1.000, including prints enhanced with an IR-absorbing patch) and fired on 0 of 3,940 genuine CBSR 850 nm frames across 197 identities.</li>
+          </ul>
+
+          <div class="callout callout-ir">
+            <div class="callout-title">Disclosed limits of the shipped PAD pair</div>
+            <p>
+              Both PAD weights carry MIT licenses, but their upstream publishers do not document training datasets (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/models/README.md" target="_blank" rel="noopener noreferrer">models/README.md</a>). In addition, <code class="inline-code">liveness_vit.onnx</code> does not reliably stop a phone screen at login distance on its own (measured at <code class="inline-code">P(spoof) 0.455</code>): on dual-camera hosts, the 850 nm IR path stops screens before RGB matching runs, while RGB-only webcams stay restricted to convenience lock-screen unlock and never unlock cold login, <code class="inline-code">sudo</code>, Polkit, or keyrings.
+            </p>
+          </div>
+
+          <h2 id="reproduce">Reproduce the self-test on your own camera</h2>
+          <p>
+            Every claim above maps to commands in <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/PAD_SELFTEST.md" target="_blank" rel="noopener noreferrer">docs/security/PAD_SELFTEST.md</a> and <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">docs/security/VERIFY.md</a>. Stop <code class="inline-code">irlumed</code> first, then run the capture and report harness against your own camera:
+          </p>
+          <pre class="cmd-pre"><code>export IRLUME_DEV=1
+export ORT_DYLIB_PATH=/usr/lib64/libonnxruntime.so
+DET=models/face_detection_yunet_2023mar.onnx
+LOG=pad-$(git rev-parse --short HEAD).jsonl
+irlume padcapture --species bonafide     --kind bonafide --det "$DET" --out "$LOG" --n 10
+irlume padcapture --species print_banner --kind attack   --det "$DET" --out "$LOG" --n 50
+irlume padreport  --in "$LOG"</code></pre>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Inspect the source data or compare Linux face tools</strong>
+              <p>All measurement logs, ADRs, and limits live in the public repository.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="../../compare/" class="btn-primary">Compare Linux tools</a>
+              <a href="https://github.com/archledger/irlume/blob/main/docs/pad-results/2026-06-30-ir-liveness-selftest.md" target="_blank" rel="noopener noreferrer" class="btn-secondary">Raw report on GitHub</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#setup">Measured IR-only results</a></li>
+            <li><a href="#why-failed">Why IR thresholds fail</a></li>
+            <li><a href="#dual-pad">Default-on ViT + FLIR PAD</a></li>
+            <li><a href="#reproduce">Reproduce locally</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="./">Spoof research</a>
+        <a href="../../guides/tpm-keyring/">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

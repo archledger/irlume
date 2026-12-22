@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Unlock GNOME Keyring and KWallet with face login and TPM 2.0 | irlume</title>
+  <meta name="description" content="How irlume uses TPM 2.0 sealing to automatically unlock GNOME Keyring, Fedora 45 oo7, and KDE KWallet after face or fingerprint login on Linux without a second password popup.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/guides/tpm-keyring/">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Unlock GNOME Keyring and KWallet with face login and TPM 2.0">
+  <meta property="og:description" content="Stop the second password prompt after Linux face or fingerprint login. Technical guide to irlume's TPM 2.0 wallet sealing, KDE KWallet, GNOME Keyring, oo7, and BIOS resealing.">
+  <meta property="og:url" content="https://irlume.org/guides/tpm-keyring/">
+  <meta property="og:image" content="https://irlume.org/assets/tui-step-wallet.png">
+  <meta property="og:image:width" content="968">
+  <meta property="og:image:height" content="632">
+  <meta property="og:image:alt" content="irlume TUI Wallet and recovery screen showing TPM Password Wallet armed">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Unlock GNOME Keyring and KWallet with face login and TPM 2.0">
+  <meta name="twitter:description" content="Automatic Linux keyring and KWallet unlock with face login via TPM 2.0 sealing in irlume.">
+  <meta name="twitter:image" content="https://irlume.org/assets/tui-step-wallet.png">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "HowTo",
+        "name": "Unlock GNOME Keyring and KDE KWallet automatically with Linux face login and TPM 2.0",
+        "description": "Arm irlume's TPM 2.0 keyring envelope so a face or fingerprint login opens GNOME Keyring, Fedora 45 oo7, or KDE KWallet without a second password prompt.",
+        "url": "https://irlume.org/guides/tpm-keyring/",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Confirm IR camera and TPM 2.0",
+            "text": "Run irlume doctor to verify paired IR camera qualification and sealed-storage TPM 2.0 support."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Wire your login screen",
+            "text": "Run sudo irlume login enable --apply so PAM invokes pam_irlume.so before your keyring or KWallet module."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Arm keyring unlock from your desktop session",
+            "text": "Run irlume keyring arm as your normal desktop user (not under sudo) and verify with irlume keyring status."
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "TPM keyring unlock guide", "item": "https://irlume.org/guides/tpm-keyring/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.18.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="./" aria-current="page">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+      <a href="./" aria-current="page">TPM keyring</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>TPM keyring unlock guide</span>
+        </nav>
+        <h1 class="page-title">Unlock GNOME Keyring and KWallet with face login and TPM 2.0</h1>
+        <p class="page-lead">
+          On Linux, signing in with a face or fingerprint normally leaves your desktop keyring locked because no password entered PAM. irlume seals a wallet unlock secret inside your TPM 2.0 and releases it only after a live biometric match.
+        </p>
+        <div class="page-meta">
+          <span>Source: docs/user/KEYRING.md</span>
+          <span>Requires: paired IR camera + TPM 2.0</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="setup">Prerequisites and arming</h2>
+          <p>
+            Before arming keyring unlock, verify three things on your machine: a qualified IR camera, an active TPM 2.0 (<code class="inline-code">irlume doctor</code> checks <code class="inline-code">sealed-storage</code>), and a wired login screen (<code class="inline-code">sudo irlume login enable --apply</code>).
+          </p>
+          <p>
+            Run the arming command from inside your normal desktop session, never under <code class="inline-code">sudo</code> (or use <strong>Login &amp; Apps &rarr; Wallet &amp; recovery</strong> in <code class="inline-code">irlume tui</code>):
+          </p>
+          <pre class="cmd-pre"><code>irlume keyring arm
+irlume keyring status</code></pre>
+          <p>
+            <code class="inline-code">irlume keyring arm</code> prompts for your login password twice. Where <code class="inline-code">irlumed</code> can read the local password hash, it verifies the password before sealing (LDAP/SSSD accounts and AppArmor profiles that block <code class="inline-code">/etc/shadow</code> skip hash verification). No sealed secret is stored in plaintext.
+          </p>
+
+          <h2 id="desktops">How KDE KWallet, GNOME Keyring, and Fedora 45 oo7 work</h2>
+          <p>
+            Depending on your desktop and keyring backend, irlume seals one of three secret envelopes (<code class="inline-code">irlume keyring status</code> reports which kind is active):
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Desktop / backend</th>
+                  <th>Envelope kind</th>
+                  <th>How unlock is delivered</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="td-strong">KDE Plasma 6 (KWallet)</td>
+                  <td>KDE wallet key or login password</td>
+                  <td><code class="inline-code">irlume-kwallet-init</code> drops privileges to your user to read the wallet salt and derives the key inside <code class="inline-code">irlumed</code> without placing it in <code class="inline-code">PAM_AUTHTOK</code>; or <code class="inline-code">pam_kwallet5.so</code> receives the unsealed login password during <code class="inline-code">plasmalogin</code>.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">GNOME (Fedora 45 <code class="inline-code">oo7</code>)</td>
+                  <td>Login password</td>
+                  <td><code class="inline-code">oo7-daemon</code> and <code class="inline-code">pam_oo7.so</code> do not support token-keyed keyrings, so irlume seals your login password and hands it through GDM's PAM stack.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">GNOME (classic <code class="inline-code">gnome-keyring</code>)</td>
+                  <td>Random GNOME keyring token or login password</td>
+                  <td>Token arming re-keys the login keyring to a random token delivered at desktop start by <code class="inline-code">irlume-gkr-unlock</code> (verify via <code class="inline-code">journalctl -b -t irlume-gkr-unlock</code>).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            For KWallet, your KDE Wallet password must match your login password and <code class="inline-code">kwallet-pam</code> (<code class="inline-code">pam_kwallet5.so</code>) must be installed. Fedora, Arch, and Debian ship <code class="inline-code">plasmalogin</code> with both auth and session lines; on stock openSUSE, add <code class="inline-code">-auth optional pam_kwallet5.so</code> and <code class="inline-code">-session optional pam_kwallet5.so</code>.
+          </p>
+          <p>
+            Fingerprint companion logins (<code class="inline-code">pam_fprintd.so</code> wired via <code class="inline-code">irlume fingerprint enable</code>) also release the sealed secret on irlume's <code class="inline-code">session optional pam_irlume.so reseal</code> line. On KDE Plasma, cold-boot fingerprint login unlocks KWallet only when armed with a <strong>KDE wallet-key envelope</strong> (<code class="inline-code">irlume-kwallet-init</code>); a login-password envelope delivers to GNOME Keyring's control socket rather than KWallet. Screen unlock opens no new session, so manually locking your wallet stays respected.
+          </p>
+
+          <h2 id="warnings">Important caveats and security boundary</h2>
+          <div class="callout callout-warn">
+            <div class="callout-title">GNOME token arming cannot be disarmed yet</div>
+            <p>
+              If you use a classic GNOME token arm, <code class="inline-code">irlume keyring forget</code>, <code class="inline-code">irlume login disable</code>, and <code class="inline-code">irlume uninstall</code> refuse while a token envelope exists so your keyring is not stranded under an unknown secret.
+            </p>
+            <p>
+              <strong>Fedora 43 and 44 token holders:</strong> postpone upgrading to Fedora 45 until a supported migration path exists. Fedora 45 switches to <code class="inline-code">oo7</code>, which migrates using your login password and cannot carry over a token-keyed keyring.
+            </p>
+          </div>
+
+          <div class="callout callout-ir">
+            <div class="callout-title">Use full-disk encryption with TPM pcrlock (PCR 4)</div>
+            <p>
+              A TPM seal binds your boot chain, not an unencrypted root filesystem. If <code class="inline-code">/var/lib/irlume</code> sits on an unencrypted disk, offline tampering on the same machine can unseal the secret, and a literal PCR 7 policy (Tier 3) without PCR 4 can allow another OS signed with the same keys to unseal it. Pair full-disk encryption (unlocked by passphrase or PIN) with a Tier 2 <code class="inline-code">pcrlock</code> policy covering PCR 4. See <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/SECURITY_AT_REST.md" target="_blank" rel="noopener noreferrer">Security at rest</a>.
+            </p>
+          </div>
+
+          <h2 id="recovery">After a password change or BIOS / Secure Boot update</h2>
+          <ul>
+            <li><strong>Login password changed:</strong> For password-backed and KDE wallet-key arms, check <code class="inline-code">irlume keyring status</code> and re-arm with <code class="inline-code">irlume keyring arm</code> if needed (PAM also attempts a best-effort reseal on typed password login).</li>
+            <li><strong>Firmware, BIOS, or Secure Boot update:</strong> If face login succeeds but your wallet stays locked, run <code class="inline-code">irlume diag</code> to inspect TPM PCR drift. Re-bind password-backed or KDE wallet-key arms with <code class="inline-code">sudo irlume reseal</code>.</li>
+            <li><strong>GNOME token arm after password or firmware change:</strong> Sign in once with your typed password at the wired login screen so the token re-binds itself from its password-wrapped copy. Change only one at a time (password or firmware) and sign in with your password between changes.</li>
+          </ul>
+          <pre class="cmd-pre"><code>journalctl -b -t irlume-gkr-unlock
+irlume diag
+sudo irlume reseal</code></pre>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Read the full reference in the repository</strong>
+              <p>Complete PAM snippets and edge cases live in <code class="inline-code">docs/user/KEYRING.md</code>.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/docs/user/KEYRING.md" target="_blank" rel="noopener noreferrer" class="btn-primary">Open KEYRING.md</a>
+              <a href="../../#install" class="btn-secondary">Install irlume</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#setup">Prerequisites &amp; arming</a></li>
+            <li><a href="#desktops">KDE, GNOME &amp; oo7</a></li>
+            <li><a href="#warnings">Caveats &amp; FDE boundary</a></li>
+            <li><a href="#recovery">Password &amp; BIOS updates</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="./">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

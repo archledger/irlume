@@ -39,11 +39,13 @@ def copy_minimal_repo(dst: Path) -> None:
     shutil.copy2(ROOT / "docs/assets/irlume-demo.gif", dst / "docs/assets/irlume-demo.gif")
     shutil.copytree(ROOT / "site", dst / "site")
 
-    # Stub every repo doc path referenced by site/index.html or site/app.js.
-    for rel in (
-        set(check_site.REPO_BLOB_RE.findall((ROOT / "site/index.html").read_text(encoding="utf-8")))
-        | set(check_site.REPO_BLOB_RE.findall((ROOT / "site/app.js").read_text(encoding="utf-8")))
-    ):
+    # Stub every repo doc path referenced by any HTML page under site/ or site/app.js.
+    repo_refs: set[str] = set(
+        check_site.REPO_BLOB_RE.findall((ROOT / "site/app.js").read_text(encoding="utf-8"))
+    )
+    for html_file in (ROOT / "site").rglob("*.html"):
+        repo_refs.update(check_site.REPO_BLOB_RE.findall(html_file.read_text(encoding="utf-8")))
+    for rel in repo_refs:
         target = dst / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("stub\n", encoding="utf-8")
@@ -55,11 +57,22 @@ class SiteParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "_site"
             self.assertEqual(check_site.build_site(out, ROOT), [])
-            self.assertTrue((out / ".nojekyll").is_file())
-            self.assertTrue((out / "index.html").is_file())
-            self.assertTrue((out / "assets/irlume-demo.gif").is_file())
-            self.assertTrue((out / "assets/tui-step-overview.png").is_file())
-            self.assertTrue((out / "assets/tui-adv-diagnostics.png").is_file())
+            for rel in (
+                ".nojekyll",
+                "_headers",
+                "robots.txt",
+                "sitemap.xml",
+                "index.html",
+                "404.html",
+                "compare/index.html",
+                "hardware/index.html",
+                "research/ir-photo-spoofing/index.html",
+                "guides/tpm-keyring/index.html",
+                "assets/irlume-demo.gif",
+                "assets/tui-step-overview.png",
+                "assets/tui-adv-diagnostics.png",
+            ):
+                self.assertTrue((out / rel).is_file(), f"Missing staged file: {rel}")
 
     def test_build_refuses_unsafe_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,7 +121,7 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("symlink" in e for e in errs), errs)
             self.assertTrue(marker.is_file())
 
-    def test_stale_version_and_partial_deb_install_line_fail(self) -> None:
+    def test_stale_version_jsonld_and_partial_deb_install_line_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -117,11 +130,14 @@ class SiteParityTests(unittest.TestCase):
             self.assertNotEqual(ver, stale)
             html_path = repo / "site/index.html"
             html_path.write_text(
-                html_path.read_text(encoding="utf-8").replace(f"v{ver}", f"v{stale}"),
+                html_path.read_text(encoding="utf-8")
+                .replace(f"v{ver}", f"v{stale}")
+                .replace(f'"softwareVersion": "{ver}"', f'"softwareVersion": "{stale}"'),
                 encoding="utf-8",
             )
             errs = check_site.check_site(repo)
             self.assertTrue(any("version-chip" in e for e in errs), errs)
+            self.assertTrue(any("softwareVersion" in e for e in errs), errs)
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -170,7 +186,6 @@ class SiteParityTests(unittest.TestCase):
                 self.assertTrue(any(name in e for e in errs), f"Missing error for {name}: {errs}")
 
     def test_duplicate_attrs_duplicate_csp_and_override_csp_directives_fail(self) -> None:
-        # Duplicate HTML attribute on CSP meta (first attribute wins in HTML parsers).
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -186,7 +201,6 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("duplicate attribute" in e for e in errs), errs)
             self.assertTrue(any("CSP directive default-src" in e for e in errs), errs)
 
-        # Duplicate CSP directive (CSP Level 3 keeps the first directive).
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -201,7 +215,6 @@ class SiteParityTests(unittest.TestCase):
             errs = check_site.check_site(repo)
             self.assertTrue(any("duplicate directive" in e and "script-src" in e for e in errs), errs)
 
-        # Extra overriding directives (script-src-elem / style-src-elem).
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -217,7 +230,7 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("unexpected directive" in e and "script-src-elem" in e for e in errs), errs)
             self.assertTrue(any("unexpected directive" in e and "style-src-elem" in e for e in errs), errs)
 
-    def test_missing_camera_id_fails_in_html_and_js(self) -> None:
+    def test_missing_camera_id_fails_in_index_hardware_and_js(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -226,16 +239,22 @@ class SiteParityTests(unittest.TestCase):
                 html_path.read_text(encoding="utf-8").replace("046d:085e", "0000:0000"),
                 encoding="utf-8",
             )
+            hw_path = repo / "site/hardware/index.html"
+            hw_path.write_text(
+                hw_path.read_text(encoding="utf-8").replace("3277:0059", "0000:0000"),
+                encoding="utf-8",
+            )
             js_path = repo / "site/app.js"
             js_path.write_text(
                 js_path.read_text(encoding="utf-8").replace("3443:930d", "0000:0000"),
                 encoding="utf-8",
             )
             errs = check_site.check_site(repo)
-            self.assertTrue(any("#cam-tbody" in e and "046d:085e" in e for e in errs), errs)
+            self.assertTrue(any("site/index.html #cam-tbody" in e and "046d:085e" in e for e in errs), errs)
+            self.assertTrue(any("site/hardware/index.html #cam-tbody" in e and "3277:0059" in e for e in errs), errs)
             self.assertTrue(any("CAMERAS" in e and "3443:930d" in e for e in errs), errs)
 
-    def test_inline_script_style_event_handler_and_js_style_mutation_fail(self) -> None:
+    def test_inline_script_invalid_jsonld_style_and_js_style_mutation_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
@@ -243,7 +262,10 @@ class SiteParityTests(unittest.TestCase):
             html_path.write_text(
                 html_path.read_text(encoding="utf-8").replace(
                     "</body>",
-                    '<div style=color:red onclick="x()"></div><a href="javascript:void(0)">x</a><script>alert(1)</script></body>',
+                    '<div style=color:red onclick="x()"></div>'
+                    '<a href="javascript:void(0)">x</a>'
+                    "<script>alert(1)</script>"
+                    '<script type="application/ld+json">{bad json</script></body>',
                 ),
                 encoding="utf-8",
             )
@@ -254,6 +276,7 @@ class SiteParityTests(unittest.TestCase):
             )
             errs = check_site.check_site(repo)
             self.assertTrue(any("inline <script>" in e for e in errs), errs)
+            self.assertTrue(any("invalid JSON-LD" in e for e in errs), errs)
             self.assertTrue(any("inline style=" in e for e in errs), errs)
             self.assertTrue(any("event handler" in e for e in errs), errs)
             self.assertTrue(any("unsafe script URL" in e for e in errs), errs)
@@ -289,21 +312,62 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("external @import or url()" in e for e in errs), errs)
             self.assertTrue(any("style.css" in e and "em dash" in e for e in errs), errs)
 
-    def test_broken_repo_doc_link_and_html_em_dash_fail(self) -> None:
+    def test_broken_repo_doc_link_broken_internal_link_and_html_em_dash_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
-            html_path = repo / "site/index.html"
+            html_path = repo / "site/compare/index.html"
             html_path.write_text(
-                html_path.read_text(encoding="utf-8").replace(
-                    "docs/user/SETUP.md", "docs/user/DOES_NOT_EXIST.md"
-                )
+                html_path.read_text(encoding="utf-8")
+                .replace("docs/README.md", "docs/DOES_NOT_EXIST.md")
+                .replace('href="../hardware/"', 'href="../ghost-page/"')
                 + "<!-- \u2014 -->",
                 encoding="utf-8",
             )
             errs = check_site.check_site(repo)
             self.assertTrue(any("DOES_NOT_EXIST.md" in e for e in errs), errs)
-            self.assertTrue(any("index.html" in e and "em dash" in e for e in errs), errs)
+            self.assertTrue(any("ghost-page" in e for e in errs), errs)
+            self.assertTrue(any("compare/index.html" in e and "em dash" in e for e in errs), errs)
+
+    def test_robots_sitemap_and_headers_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            (repo / "site/robots.txt").write_text(
+                "User-agent: *\nDisallow: / #maintenance\n",
+                encoding="utf-8",
+            )
+            (repo / "site/sitemap.xml").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                "<url><loc>https://irlume.org/</loc></url>"
+                "</urlset>\n",
+                encoding="utf-8",
+            )
+            (repo / "site/_headers").write_text(
+                "/*\n  Content-Security-Policy: default-src *\n",
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("robots.txt missing" in e for e in errs), errs)
+            self.assertTrue(any("Disallow: /" in e for e in errs), errs)
+            self.assertTrue(any("sitemap.xml missing canonical" in e for e in errs), errs)
+            self.assertTrue(any("_headers" in e and "default-src" in e for e in errs), errs)
+            self.assertTrue(any("x-content-type-options" in e for e in errs), errs)
+
+    def test_query_only_internal_link_resolves_to_current_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/compare/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    "</body>",
+                    '<a href="?view=compact">Compact</a></body>',
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_site.check_site(repo), [])
 
 
 class PagesWorkflowContractTests(unittest.TestCase):

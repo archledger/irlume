@@ -5,7 +5,7 @@
 //! Processing stays inside active queue servicing; admission follows owner Drop.
 
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Only the ordinary, qualified five-sample verification can renew IR.
 pub(super) fn renewable(
@@ -388,6 +388,296 @@ pub(super) fn speculative_identity_enabled() -> bool {
         std::env::var("IRLUME_SPECULATIVE_IDENTITY"),
         Ok(value) if value.trim() == "0"
     )
+}
+
+/// Maximum age of a tracked face box before forcing a full-frame refresh.
+pub(super) const TRACKED_ROI_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(1_000);
+/// Maximum interval since the last full-frame detection before forcing a refresh.
+pub(super) const TRACKED_ROI_FULL_FRAME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(1_000);
+/// Interior crop-edge margin in full-frame pixels triggering same-frame full-frame retry.
+pub(super) const TRACKED_ROI_EDGE_MARGIN_PX: f32 = 8.0;
+
+/// Runtime rollback valve for 2x tracked-ROI YuNet face detection on Votes 2-4
+/// of managed concurrent authentication (Option 1A).
+pub(super) fn tracked_roi_detect_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_TRACKED_ROI_DETECT"),
+        Ok(value) if value.trim() == "0"
+    )
+}
+
+/// Per-stream tracked face box and freshness bounds for request-local ROI
+/// detection inside [`Engine::managed_concurrent_attempt`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TrackedStreamRoi {
+    pub(super) bbox: [f32; 4],
+    pub(super) last_hit: Instant,
+    pub(super) last_full_frame: Instant,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rotation: SensorRotation,
+}
+
+/// Request-local RGB and IR tracked-ROI slots owned strictly by
+/// [`Engine::managed_concurrent_attempt`] (never persisted on [`Engine`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct TrackedRoiState {
+    pub(super) rgb: Option<TrackedStreamRoi>,
+    pub(super) ir: Option<TrackedStreamRoi>,
+}
+
+impl TrackedRoiState {
+    pub(super) fn clear(&mut self) {
+        self.rgb = None;
+        self.ir = None;
+    }
+
+    /// Clear both streams whenever RGB lacks an unambiguous single primary
+    /// YuNet face (zero-face / ADR-0016 Dark-IR transition, BlazeFace rescue,
+    /// or multi-face bystander) so IR runs full-frame on this sample.
+    pub(super) fn reset_if_rgb_not_single_face(
+        &mut self,
+        rgb_faces: &[Detection],
+        rgb_top: Option<&Detection>,
+    ) -> bool {
+        let reset = rgb_faces.len() != 1 || rgb_top.is_none();
+        if reset {
+            self.clear();
+        }
+        reset
+    }
+}
+
+/// Borrowed single-stream tracked-ROI context threaded from
+/// [`Engine::prepare_managed_concurrent_sample`] into RGB and IR detection.
+pub(super) struct TrackedStreamSlot<'a> {
+    pub(super) slot: &'a mut Option<TrackedStreamRoi>,
+    pub(super) enabled: bool,
+    pub(super) vit_scores_len: usize,
+    pub(super) now: Instant,
+}
+
+/// Resolve whether IR detection in `assess_pair_with_guidance` may use a
+/// tracked ROI or must structurally force full-frame detection.
+///
+/// Forces full-frame IR and clears any existing IR track (setting `*reset = true`)
+/// whenever the initial RGB/IR capture skew exceeds `pairing_limit` (so an
+/// ADR-0016 Dark-IR fallback via `EligiblePairEvidence::IrOnly` never consumes
+/// an ROI-only IR detection regardless of timeout values or timestamp origin)
+/// or whenever RGB lacks an unambiguous single primary face.
+pub(super) fn resolve_tracked_ir_slot<'a>(
+    tracked_ir_roi: Option<(TrackedStreamSlot<'a>, &'a mut bool)>,
+    initial_skew: Duration,
+    pairing_limit: Duration,
+    rgb_faces_len: usize,
+    rgb_top_present: bool,
+) -> (Option<TrackedStreamSlot<'a>>, Option<&'a mut bool>) {
+    let force_full_frame = initial_skew > pairing_limit || rgb_faces_len != 1 || !rgb_top_present;
+    match tracked_ir_roi {
+        Some((slot, reset)) if force_full_frame => {
+            *slot.slot = None;
+            *reset = true;
+            (None, Some(reset))
+        }
+        Some((slot, reset)) => (Some(slot), Some(reset)),
+        None => (None, None),
+    }
+}
+
+/// Outcome of one stream's tracked-ROI or full-frame YuNet detection pass.
+pub(super) struct TrackedDetectOutcome {
+    pub(super) faces: Vec<Detection>,
+    pub(super) used_roi: bool,
+}
+
+fn valid_tracked_bbox(bbox: [f32; 4]) -> bool {
+    bbox.iter().all(|v| v.is_finite()) && bbox[2] > bbox[0] && bbox[3] > bbox[1]
+}
+
+/// Option 1A tracked-ROI eligibility for one stream (`rgb` or `ir`):
+/// Vote 1 (`vit_scores_len == 0`) and Vote 5 (`vit_scores_len >= VIT_PAD_VOTE_N - 1`)
+/// always run full-frame. Votes 2-4 are ROI-eligible only when enabled, a track
+/// exists with matching `(width, height, rotation)`, `now - last_hit <= 1000 ms`,
+/// `now - last_full_frame < 1000 ms`, and the resulting crop letterboxes to a
+/// tensor strictly smaller than `640x640` (matching `Detector::detect_any_roi`).
+pub(super) fn eligible_tracked_roi(
+    slot: Option<&TrackedStreamRoi>,
+    enabled: bool,
+    vit_scores_len: usize,
+    width: u32,
+    height: u32,
+    rotation: SensorRotation,
+    now: Instant,
+) -> Option<irlume_vision::detect::RoiRect> {
+    if !enabled || vit_scores_len == 0 || vit_scores_len >= VIT_PAD_VOTE_N - 1 {
+        return None;
+    }
+    let track = slot?;
+    if track.width != width || track.height != height || track.rotation != rotation {
+        return None;
+    }
+    if now.saturating_duration_since(track.last_hit) > TRACKED_ROI_MAX_AGE {
+        return None;
+    }
+    if now.saturating_duration_since(track.last_full_frame) >= TRACKED_ROI_FULL_FRAME_INTERVAL {
+        return None;
+    }
+    let crop = irlume_vision::detect::compute_tracked_roi(track.bbox, width, height)?;
+    let (_, tw, th) = irlume_vision::detect::roi_letterbox_dims(crop)?;
+    if tw >= irlume_vision::detect::INPUT_SIZE && th >= irlume_vision::detect::INPUT_SIZE {
+        return None;
+    }
+    Some(crop)
+}
+
+/// Minimum normalized IoU between an ROI-detected IR face and the full-frame
+/// verification face required before permitting an ADR-0048 washout ROI write.
+const WASHOUT_FULL_FRAME_IOU_MIN: f32 = 0.30;
+
+/// Run one stream's YuNet detection with Option 1A tracked-ROI acceleration and
+/// immediate same-frame full-frame fallback (strictly before BlazeFace rescue).
+///
+/// `run_detect(Some(crop))` executes ROI detection; `run_detect(None)` executes
+/// full-frame detection. If an ROI crop yields `0` faces, `> 1` faces, a
+/// degenerate box, or a face within [`TRACKED_ROI_EDGE_MARGIN_PX`] of an
+/// interior crop edge, the ROI output is discarded, `*slot` is cleared, and
+/// `run_detect(None)` runs immediately on the same frame without re-seeding the
+/// track on that fallback frame. Any error from `run_detect` clears `*slot`
+/// fail-closed.
+pub(super) fn detect_with_tracked_roi(
+    ctx: TrackedStreamSlot<'_>,
+    width: u32,
+    height: u32,
+    rotation: SensorRotation,
+    mut run_detect: impl FnMut(
+        Option<irlume_vision::detect::RoiRect>,
+    ) -> irlume_common::Result<Vec<Detection>>,
+) -> irlume_common::Result<TrackedDetectOutcome> {
+    if !ctx.enabled {
+        *ctx.slot = None;
+        return Ok(TrackedDetectOutcome {
+            faces: run_detect(None)?,
+            used_roi: false,
+        });
+    }
+    if let Some(crop) = eligible_tracked_roi(
+        ctx.slot.as_ref(),
+        ctx.enabled,
+        ctx.vit_scores_len,
+        width,
+        height,
+        rotation,
+        ctx.now,
+    ) {
+        let roi_faces = match run_detect(Some(crop)) {
+            Ok(faces) => faces,
+            Err(err) => {
+                *ctx.slot = None;
+                return Err(err);
+            }
+        };
+        if roi_faces.len() == 1
+            && valid_tracked_bbox(roi_faces[0].bbox)
+            && !irlume_vision::detect::touches_interior_crop_edge(
+                roi_faces[0].bbox,
+                crop,
+                width,
+                height,
+                TRACKED_ROI_EDGE_MARGIN_PX,
+            )
+        {
+            if let Some(track) = ctx.slot.as_mut() {
+                track.bbox = roi_faces[0].bbox;
+                track.last_hit = ctx.now;
+                track.width = width;
+                track.height = height;
+                track.rotation = rotation;
+            }
+            return Ok(TrackedDetectOutcome {
+                faces: roi_faces,
+                used_roi: true,
+            });
+        }
+        *ctx.slot = None;
+        let full_faces = run_detect(None)?;
+        return Ok(TrackedDetectOutcome {
+            faces: full_faces,
+            used_roi: false,
+        });
+    }
+
+    let full_faces = match run_detect(None) {
+        Ok(faces) => faces,
+        Err(err) => {
+            *ctx.slot = None;
+            return Err(err);
+        }
+    };
+    if ctx.vit_scores_len < VIT_PAD_VOTE_N - 1
+        && full_faces.len() == 1
+        && valid_tracked_bbox(full_faces[0].bbox)
+    {
+        *ctx.slot = Some(TrackedStreamRoi {
+            bbox: full_faces[0].bbox,
+            last_hit: ctx.now,
+            last_full_frame: ctx.now,
+            width,
+            height,
+            rotation,
+        });
+    } else {
+        *ctx.slot = None;
+    }
+    Ok(TrackedDetectOutcome {
+        faces: full_faces,
+        used_roi: false,
+    })
+}
+
+/// Whether a full-frame IR detection spatially matches the ROI-detected IR face
+/// (`IoU >= 0.30` in normalized frame coordinates), preventing an ADR-0048
+/// washout ROI write from locking onto a disjoint bystander when the original
+/// washed-out face drops out at full-frame scale.
+pub(super) fn full_frame_washout_matches_roi(
+    roi_bbox: [f32; 4],
+    full_bbox: [f32; 4],
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let norm_roi = [
+        roi_bbox[0] / w,
+        roi_bbox[1] / h,
+        roi_bbox[2] / w,
+        roi_bbox[3] / h,
+    ];
+    let norm_full = [
+        full_bbox[0] / w,
+        full_bbox[1] / h,
+        full_bbox[2] / w,
+        full_bbox[3] / h,
+    ];
+    unit_bbox_iou(norm_roi, norm_full) >= WASHOUT_FULL_FRAME_IOU_MIN
+}
+
+/// Enforce ADR-0048 INV-3 when an IR washout candidate came from a tracked-ROI
+/// detection pass: verify full-frame `ir_count == 1` via `verify_full_frame`
+/// before permitting `ir.apply_face_roi`.
+pub(super) fn verify_roi_washout_candidate(
+    candidate: Option<ir_washout_roi::IrWashoutCandidate>,
+    ir_used_roi: bool,
+    verify_full_frame: impl FnOnce()
+        -> irlume_common::Result<Option<ir_washout_roi::IrWashoutCandidate>>,
+) -> irlume_common::Result<Option<ir_washout_roi::IrWashoutCandidate>> {
+    if !ir_used_roi || candidate.is_none() {
+        return Ok(candidate);
+    }
+    verify_full_frame()
 }
 
 /// Pure normalized bounding-box IoU in `[0.0, 1.0]`. Returns `0.0` on any
@@ -1396,11 +1686,16 @@ impl Engine {
                 let ir_cer_floor = enrollment
                     .ir_center_edge_ratio_floor()
                     .filter(|_| engine.ir_available);
-                let mut pair = (rgb, ir, None::<SpeculativeIdentityCandidate>);
+                let mut pair = (
+                    rgb,
+                    ir,
+                    None::<SpeculativeIdentityCandidate>,
+                    TrackedRoiState::default(),
+                );
                 engine.collect_concurrent_with_pair_roi_and_ae(
                     &mut pair,
                     deadline,
-                    |engine, (rgb, ir, speculative_candidate), hint| {
+                    |engine, (rgb, ir, speculative_candidate, tracked_roi), hint| {
                         engine.prepare_managed_concurrent_sample(
                             rgb,
                             ir,
@@ -1410,6 +1705,7 @@ impl Engine {
                             registration.clone(),
                             ir_cer_floor,
                             speculative_candidate,
+                            tracked_roi,
                             diagnostics,
                             diagnostics.wants_verification_guidance().then_some(
                                 guidance::GuidanceSlot {
@@ -1420,7 +1716,7 @@ impl Engine {
                         )
                     },
                     |engine,
-                     (rgb, ir, speculative_candidate),
+                     (rgb, ir, speculative_candidate, tracked_roi),
                      washout,
                      settle_cap,
                      clear_guidance| {
@@ -1434,6 +1730,7 @@ impl Engine {
                             ir.clear_retained_probe_frames();
                             engine.vit_scores.clear();
                             *speculative_candidate = None;
+                            tracked_roi.clear();
                             let settle_deadline = Instant::now() + settle_cap;
                             irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
                                 .map_err(|error| {
@@ -1447,11 +1744,12 @@ impl Engine {
                         }
                         Ok(outcome)
                     },
-                    |engine, (rgb, ir, speculative_candidate)| {
+                    |engine, (rgb, ir, speculative_candidate, tracked_roi)| {
                         rgb.clear_retained_probe_frames();
                         ir.clear_retained_probe_frames();
                         engine.vit_scores.clear();
                         *speculative_candidate = None;
+                        tracked_roi.clear();
                     },
                     diagnostics,
                     Instant::now,
@@ -1486,6 +1784,7 @@ impl Engine {
         ir_to_rgb_registration: Option<irlume_core::calib::IrToRgbRegistration>,
         ir_cer_floor: Option<f32>,
         speculative_candidate: &mut Option<SpeculativeIdentityCandidate>,
+        tracked_roi: &mut TrackedRoiState,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
@@ -1637,7 +1936,30 @@ impl Engine {
         // any PAD vote mutated by this callback. Held ownership disables reopen.
         irlume_camera::process_pair_while_draining(rgb, ir, || {
             self.check_request_active()?;
-            let detections = self.detect_rgb_assessment(&rgb_frame, Some(rgb_ms), diagnostics)?;
+            let roi_now = Instant::now();
+            let vit_scores_len = self.vit_scores.len();
+            if vit_scores_len == 0 {
+                tracked_roi.clear();
+            }
+            let roi_enabled = tracked_roi_detect_enabled() && self.det.dynamic_shapes();
+            let detections = self.detect_rgb_assessment_with_roi(
+                &rgb_frame,
+                Some(rgb_ms),
+                diagnostics,
+                Some(TrackedStreamSlot {
+                    slot: &mut tracked_roi.rgb,
+                    enabled: roi_enabled,
+                    vit_scores_len,
+                    now: roi_now,
+                }),
+            )?;
+            // Clear BOTH streams whenever RGB does not have an unambiguous
+            // single YuNet face (zero-face / ADR-0016 Dark-IR transition,
+            // BlazeFace rescue, or multi-face bystander) so IR runs full-frame
+            // on this sample and no stale cross-stream track survives.
+            let rgb_reset =
+                tracked_roi.reset_if_rgb_not_single_face(&detections.0, detections.1.as_ref());
+            let mut ir_requires_roi_reset = false;
             let evidence = self.assess_pair_with_guidance(
                 PairCapture::Ordinary(rgb_frame, ir_frame, ir_stats),
                 detections,
@@ -1651,11 +1973,23 @@ impl Engine {
                     ir_ms: Some(ir_ms),
                     rgb_pad_score: None,
                     ir_to_rgb_registration,
+                    tracked_ir_roi: Some((
+                        TrackedStreamSlot {
+                            slot: &mut tracked_roi.ir,
+                            enabled: roi_enabled,
+                            vit_scores_len,
+                            now: roi_now,
+                        },
+                        &mut ir_requires_roi_reset,
+                    )),
                     diagnostics,
                 },
                 hint,
             )?;
-            self.prepare_pair_authentication_with_speculative(
+            if rgb_reset || ir_requires_roi_reset || evidence.assessment.verdict != Verdict::Live {
+                tracked_roi.clear();
+            }
+            let prepared = self.prepare_pair_authentication_with_speculative(
                 evidence,
                 ir_cer_floor,
                 speculative_enabled,
@@ -1663,8 +1997,17 @@ impl Engine {
                 speculative_result,
                 diagnostics,
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
-            )
-            .map_err(CapturePathError::from)
+            )?;
+            if !matches!(
+                &prepared,
+                PreparedPairAuthentication::Refused(Outcome {
+                    kind: OutcomeKind::RgbPadPending,
+                    ..
+                })
+            ) {
+                tracked_roi.clear();
+            }
+            Ok(prepared)
         })
         .map_err(capture_error)?
     }

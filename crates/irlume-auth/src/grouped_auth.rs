@@ -771,6 +771,7 @@ impl Engine {
                                 ir_ms: None,
                                 rgb_pad_score,
                                 ir_to_rgb_registration: registration.clone(),
+                                tracked_ir_roi: None,
                                 diagnostics,
                             },
                         )
@@ -889,6 +890,7 @@ impl Engine {
                                 ir_ms: None,
                                 rgb_pad_score: None,
                                 ir_to_rgb_registration: registration.clone(),
+                                tracked_ir_roi: None,
                                 diagnostics,
                             },
                         )

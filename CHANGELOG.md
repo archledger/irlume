@@ -117,6 +117,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Accelerate Votes 2 to 4 YuNet CPU face detection inside managed concurrent
+  authentication with request-local 2x tracked-ROI dynamic-shape ONNX
+  inference (`Detector::detect_any_roi`, `Detector::detect_roi`, pure zero-dep
+  protobuf spatial-shape patcher preserving bit-exact `640x640` static parity
+  and transparent LiteRT fallback), keeping Vote 1 and Vote 5 strictly
+  full-frame, falling back immediately to full-frame on the same frame (before
+  BlazeFace rescue) on zero faces, multiple faces, or interior crop-edge drift,
+  verifying full-frame `ir_count == 1` before permitting ADR-0048 washout ROI
+  writes, resetting tracks on non-`Live`, rescue, washout ROI, AE-oscillation
+  retry, or vote clears, and adding the `IRLUME_TRACKED_ROI_DETECT=0` rollback
+  valve.
+
 - Migrate `irlume-pam` from the `archledger/pam_sm_rust` `pamsm` fork to the
   maintained `archledger/pamlume` (`v0.1.0`) Linux-PAM service module interface
   with explicit `DF_1_NODELETE` linking on `pam_irlume.so`, scoped token/data

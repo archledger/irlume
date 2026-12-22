@@ -263,6 +263,7 @@ fn assess_pair_reject_clears_prev_center_for_guidance() {
                 ir_ms: Some(1),
                 rgb_pad_score: None,
                 ir_to_rgb_registration: None,
+                tracked_ir_roi: None,
                 diagnostics: &(),
             },
             Some(crate::guidance::GuidanceSlot {
@@ -3077,4 +3078,996 @@ fn managed_collector_ae_oscillation_retry_caps_at_one_respects_roi_and_never_tou
 
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();
+}
+
+struct RestoreTrackedRoiEnv(Option<std::ffi::OsString>);
+impl RestoreTrackedRoiEnv {
+    fn set(val: Option<&str>) -> Self {
+        let prev = std::env::var_os("IRLUME_TRACKED_ROI_DETECT");
+        match val {
+            Some(v) => std::env::set_var("IRLUME_TRACKED_ROI_DETECT", v),
+            None => std::env::remove_var("IRLUME_TRACKED_ROI_DETECT"),
+        }
+        Self(prev)
+    }
+}
+impl Drop for RestoreTrackedRoiEnv {
+    fn drop(&mut self) {
+        match self.0.as_ref() {
+            Some(v) => std::env::set_var("IRLUME_TRACKED_ROI_DETECT", v),
+            None => std::env::remove_var("IRLUME_TRACKED_ROI_DETECT"),
+        }
+    }
+}
+
+fn synth_det(bbox: [f32; 4], score: f32) -> Detection {
+    let cx = (bbox[0] + bbox[2]) * 0.5;
+    let cy = (bbox[1] + bbox[3]) * 0.5;
+    Detection {
+        bbox,
+        score,
+        landmarks: [
+            (cx - 20.0, cy - 15.0),
+            (cx + 20.0, cy - 15.0),
+            (cx, cy),
+            (cx - 15.0, cy + 20.0),
+            (cx + 15.0, cy + 20.0),
+        ],
+    }
+}
+
+#[test]
+fn tracked_roi_option_1a_runs_full_frame_on_vote1_and_vote5_and_roi_on_votes_2_to_4() {
+    let t0 = Instant::now();
+    let mut slot: Option<managed_pad::TrackedStreamRoi> = None;
+    let mut roi_calls = 0usize;
+    let mut full_calls = 0usize;
+
+    let boxes = [
+        [220.0, 140.0, 420.0, 340.0],
+        [222.0, 141.0, 422.0, 341.0],
+        [224.0, 142.0, 424.0, 342.0],
+        [225.0, 142.0, 425.0, 342.0],
+        [226.0, 143.0, 426.0, 343.0],
+    ];
+    for (vote_idx, bbox) in boxes.into_iter().enumerate() {
+        let now = t0 + Duration::from_millis(vote_idx as u64 * 120);
+        let outcome = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: vote_idx,
+                now,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => {
+                    roi_calls += 1;
+                    Ok(vec![synth_det(bbox, 0.95)])
+                }
+                None => {
+                    full_calls += 1;
+                    Ok(vec![synth_det(bbox, 0.96)])
+                }
+            },
+        )
+        .expect("detect succeeds");
+        assert_eq!(outcome.faces.len(), 1);
+        if vote_idx == 0 || vote_idx == VIT_PAD_VOTE_N - 1 {
+            assert!(
+                !outcome.used_roi,
+                "vote {} must always run full-frame (Option 1A)",
+                vote_idx + 1
+            );
+        } else {
+            assert!(
+                outcome.used_roi,
+                "vote {} should use tracked ROI",
+                vote_idx + 1
+            );
+            let tracked = slot.expect("track retained on ROI hit");
+            assert_eq!(
+                tracked.last_full_frame, t0,
+                "ROI hits must preserve original last_full_frame timestamp"
+            );
+            assert_eq!(tracked.last_hit, now);
+            assert_eq!(tracked.bbox, bbox);
+        }
+    }
+    assert_eq!(full_calls, 2, "only Vote 1 and Vote 5 run full-frame");
+    assert_eq!(roi_calls, 3, "Votes 2, 3, and 4 run tracked ROI");
+    assert!(
+        slot.is_none(),
+        "Vote 5 must leave tracked slot cleared after final full-frame pass"
+    );
+}
+
+#[test]
+fn tracked_roi_rejects_mismatched_dims_rotation_and_stale_or_overdue_full_frame() {
+    let t0 = Instant::now();
+    let track = managed_pad::TrackedStreamRoi {
+        bbox: [220.0, 140.0, 420.0, 340.0],
+        last_hit: t0 + Duration::from_millis(500),
+        last_full_frame: t0,
+        width: 640,
+        height: 480,
+        rotation: SensorRotation::Deg0,
+    };
+
+    // Valid on Vote 2 within 1000ms bounds.
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        1,
+        640,
+        480,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(999),
+    )
+    .is_some());
+
+    // Vote 1 and Vote 5 always ineligible.
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        0,
+        640,
+        480,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(600),
+    )
+    .is_none());
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        VIT_PAD_VOTE_N - 1,
+        640,
+        480,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(600),
+    )
+    .is_none());
+
+    // Width/height or rotation mismatch forces full-frame.
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        1,
+        1280,
+        720,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(600),
+    )
+    .is_none());
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        1,
+        640,
+        480,
+        SensorRotation::Deg90,
+        t0 + Duration::from_millis(600),
+    )
+    .is_none());
+
+    // Overdue full-frame refresh (>= 1000 ms since last_full_frame) even when last_hit is fresh.
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&track),
+        true,
+        1,
+        640,
+        480,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(1_000),
+    )
+    .is_none());
+
+    // Stale last_hit (> 1000 ms) forces full-frame.
+    let stale_hit = managed_pad::TrackedStreamRoi {
+        last_hit: t0,
+        last_full_frame: t0 + Duration::from_millis(500),
+        ..track
+    };
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&stale_hit),
+        true,
+        1,
+        640,
+        480,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(1_001),
+    )
+    .is_none());
+
+    // Extreme sliver whose roi_letterbox_dims returns None must also be
+    // ineligible here so eligible_tracked_roi never disagrees with detect_any_roi.
+    let sliver = managed_pad::TrackedStreamRoi {
+        bbox: [0.0, 0.0, 1000.0, 0.5],
+        last_hit: t0,
+        last_full_frame: t0,
+        width: 1000,
+        height: 1,
+        rotation: SensorRotation::Deg0,
+    };
+    assert!(managed_pad::eligible_tracked_roi(
+        Some(&sliver),
+        true,
+        1,
+        1000,
+        1,
+        SensorRotation::Deg0,
+        t0 + Duration::from_millis(50),
+    )
+    .is_none());
+}
+
+#[test]
+fn tracked_roi_same_frame_fallback_on_zero_faces_multiface_and_interior_edge_drift() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(100);
+    let seed = managed_pad::TrackedStreamRoi {
+        bbox: [220.0, 140.0, 420.0, 340.0], // 2x ROI: x=120..520, y=40..440
+        last_hit: t0,
+        last_full_frame: t0,
+        width: 640,
+        height: 480,
+        rotation: SensorRotation::Deg0,
+    };
+
+    // 1. Zero faces in ROI -> immediate same-frame full-frame retry + track cleared.
+    {
+        let mut slot = Some(seed);
+        let mut full_called = false;
+        let out = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => Ok(Vec::new()),
+                None => {
+                    full_called = true;
+                    Ok(vec![synth_det([200.0, 140.0, 400.0, 340.0], 0.94)])
+                }
+            },
+        )
+        .expect("fallback succeeds");
+        assert!(full_called);
+        assert!(!out.used_roi);
+        assert_eq!(out.faces.len(), 1);
+        assert!(slot.is_none(), "zero-face ROI fallback must clear track");
+    }
+
+    // 2. >1 faces (bystander) in ROI -> immediate same-frame full-frame retry + track cleared.
+    {
+        let mut slot = Some(seed);
+        let mut full_called = false;
+        let out = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 2,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => Ok(vec![
+                    synth_det([220.0, 140.0, 360.0, 300.0], 0.95),
+                    synth_det([370.0, 150.0, 480.0, 290.0], 0.85),
+                ]),
+                None => {
+                    full_called = true;
+                    Ok(vec![
+                        synth_det([220.0, 140.0, 360.0, 300.0], 0.95),
+                        synth_det([370.0, 150.0, 480.0, 290.0], 0.85),
+                    ])
+                }
+            },
+        )
+        .expect("multiface fallback succeeds");
+        assert!(full_called);
+        assert!(!out.used_roi);
+        assert_eq!(out.faces.len(), 2);
+        assert!(slot.is_none(), "multiface ROI fallback must clear track");
+    }
+
+    // 3. Interior crop-edge drift (bbox.x0 = 125 <= 120 + 8) -> immediate full-frame retry + track cleared.
+    {
+        let mut slot = Some(seed);
+        let mut full_called = false;
+        let out = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => Ok(vec![synth_det([125.0, 140.0, 325.0, 340.0], 0.93)]),
+                None => {
+                    full_called = true;
+                    Ok(vec![synth_det([124.0, 140.0, 324.0, 340.0], 0.95)])
+                }
+            },
+        )
+        .expect("drift fallback succeeds");
+        assert!(full_called);
+        assert!(!out.used_roi);
+        assert!((out.faces[0].bbox[0] - 124.0).abs() < 1e-4);
+        assert!(
+            slot.is_none(),
+            "interior edge drift fallback must clear track"
+        );
+    }
+
+    // 4. Face near true outer frame border (roi.x == 0, bbox.x0 == 1.0) must NOT falsely trigger fallback.
+    {
+        let border_seed = managed_pad::TrackedStreamRoi {
+            bbox: [4.0, 140.0, 164.0, 300.0], // 2x ROI clamps left edge to x=0, right=244
+            last_hit: t0,
+            last_full_frame: t0,
+            width: 640,
+            height: 480,
+            rotation: SensorRotation::Deg0,
+        };
+        let mut slot = Some(border_seed);
+        let mut full_called = false;
+        let out = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(crop) => {
+                    assert_eq!(crop.x, 0);
+                    Ok(vec![synth_det([1.0, 140.0, 161.0, 300.0], 0.94)])
+                }
+                None => {
+                    full_called = true;
+                    unreachable!("outer frame border must not trigger full-frame fallback")
+                }
+            },
+        )
+        .expect("outer border roi succeeds");
+        assert!(!full_called);
+        assert!(out.used_roi);
+        assert!(slot.is_some());
+    }
+
+    // 5. Any detection error (ROI pass, same-frame fallback pass, or overdue
+    // full-frame refresh) clears the tracked slot fail-closed.
+    {
+        let mut slot = Some(seed);
+        let err = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |_| Err(irlume_common::Error::Hardware("synthetic ort error".into())),
+        );
+        assert!(err.is_err());
+        assert!(
+            slot.is_none(),
+            "ROI detection error must clear tracked slot"
+        );
+    }
+    {
+        let mut slot = Some(seed);
+        let mut fallback_called = false;
+        let err = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => Ok(Vec::new()),
+                None => {
+                    fallback_called = true;
+                    Err(irlume_common::Error::Hardware(
+                        "synthetic full-frame fallback error".into(),
+                    ))
+                }
+            },
+        );
+        assert!(fallback_called);
+        assert!(err.is_err());
+        assert!(
+            slot.is_none(),
+            "same-frame full-frame fallback error must leave tracked slot cleared"
+        );
+    }
+    {
+        let mut slot = Some(seed);
+        let err = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut slot,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t0 + Duration::from_millis(1_200),
+            },
+            640,
+            480,
+            SensorRotation::Deg0,
+            |crop| {
+                assert!(crop.is_none(), "overdue refresh must run full-frame");
+                Err(irlume_common::Error::Hardware(
+                    "synthetic overdue full-frame error".into(),
+                ))
+            },
+        );
+        assert!(err.is_err());
+        assert!(
+            slot.is_none(),
+            "overdue full-frame refresh error must clear tracked slot"
+        );
+    }
+}
+
+#[test]
+fn tracked_roi_rollback_env_var_disables_roi_completely() {
+    let _guard = env_guard();
+    let _unset = RestoreTrackedRoiEnv::set(None);
+    assert!(managed_pad::tracked_roi_detect_enabled());
+    {
+        let _on = RestoreTrackedRoiEnv::set(Some("1"));
+        assert!(managed_pad::tracked_roi_detect_enabled());
+    }
+    {
+        let _off = RestoreTrackedRoiEnv::set(Some("0"));
+        assert!(!managed_pad::tracked_roi_detect_enabled());
+    }
+    {
+        let _off_ws = RestoreTrackedRoiEnv::set(Some(" 0 "));
+        assert!(!managed_pad::tracked_roi_detect_enabled());
+    }
+
+    let t0 = Instant::now();
+    let mut slot = Some(managed_pad::TrackedStreamRoi {
+        bbox: [220.0, 140.0, 420.0, 340.0],
+        last_hit: t0,
+        last_full_frame: t0,
+        width: 640,
+        height: 480,
+        rotation: SensorRotation::Deg0,
+    });
+    let mut full_called = false;
+    let out = managed_pad::detect_with_tracked_roi(
+        managed_pad::TrackedStreamSlot {
+            slot: &mut slot,
+            enabled: false,
+            vit_scores_len: 1,
+            now: t0 + Duration::from_millis(50),
+        },
+        640,
+        480,
+        SensorRotation::Deg0,
+        |crop| match crop {
+            Some(_) => unreachable!("disabled rollback valve must never invoke ROI detection"),
+            None => {
+                full_called = true;
+                Ok(vec![synth_det([220.0, 140.0, 420.0, 340.0], 0.95)])
+            }
+        },
+    )
+    .expect("disabled fallback succeeds");
+    assert!(full_called);
+    assert!(!out.used_roi);
+    assert!(slot.is_none());
+}
+
+#[test]
+fn tracked_roi_adr0048_washout_requires_full_frame_single_face_verification() {
+    let roi_cand = crate::ir_washout_roi::IrWashoutCandidate {
+        norm_bbox: [0.25, 0.20, 0.75, 0.80],
+        ir_saturated_frac: 0.30,
+        raw_ir_face_brightness: 238.0,
+    };
+
+    // 1. Full-frame IR detection passes candidate through without extra verification.
+    let mut verified_called = false;
+    let kept = managed_pad::verify_roi_washout_candidate(Some(roi_cand), false, || {
+        verified_called = true;
+        Ok(None)
+    })
+    .expect("full-frame pass");
+    assert!(!verified_called);
+    assert_eq!(kept, Some(roi_cand));
+
+    // 2. ROI detection with no candidate skips verification.
+    let none = managed_pad::verify_roi_washout_candidate(None, true, || {
+        verified_called = true;
+        Ok(Some(roi_cand))
+    })
+    .expect("none pass");
+    assert!(!verified_called);
+    assert_eq!(none, None);
+
+    // 3. ROI detection with washout candidate + bystander on full-frame -> blocked (None).
+    let blocked = managed_pad::verify_roi_washout_candidate(Some(roi_cand), true, || {
+        verified_called = true;
+        Ok(None)
+    })
+    .expect("bystander blocked");
+    assert!(verified_called);
+    assert_eq!(blocked, None);
+
+    // 4. ROI detection with washout candidate + full-frame confirms ir_count == 1 -> allowed.
+    let confirmed_cand = crate::ir_washout_roi::IrWashoutCandidate {
+        norm_bbox: [0.24, 0.20, 0.74, 0.80],
+        ir_saturated_frac: 0.29,
+        raw_ir_face_brightness: 236.0,
+    };
+    let mut confirmed_called = false;
+    let allowed = managed_pad::verify_roi_washout_candidate(Some(roi_cand), true, || {
+        confirmed_called = true;
+        Ok(Some(confirmed_cand))
+    })
+    .expect("confirmed allowed");
+    assert!(confirmed_called);
+    assert_eq!(allowed, Some(confirmed_cand));
+
+    // 5. Spatial agreement check rejects a disjoint bystander box even when
+    // full-frame returns 1 face, while accepting an overlapping same-face box.
+    assert!(managed_pad::full_frame_washout_matches_roi(
+        [160.0, 80.0, 480.0, 320.0],
+        [168.0, 84.0, 476.0, 316.0],
+        640,
+        400,
+    ));
+    assert!(!managed_pad::full_frame_washout_matches_roi(
+        [40.0, 80.0, 200.0, 280.0],
+        [420.0, 80.0, 580.0, 280.0],
+        640,
+        400,
+    ));
+    assert!(!managed_pad::full_frame_washout_matches_roi(
+        [160.0, 80.0, 480.0, 320.0],
+        [160.0, 80.0, 480.0, 320.0],
+        0,
+        400,
+    ));
+}
+
+#[test]
+fn tracked_roi_request_local_and_reset_wiring_contract() {
+    let lib_src = include_str!("../lib.rs");
+    let managed_src = include_str!("../managed_pad.rs");
+
+    // TrackedRoiState must never live on Engine (strictly request-local).
+    let engine_start = lib_src
+        .find("pub struct Engine {")
+        .expect("Engine struct exists");
+    let engine_end = lib_src[engine_start..]
+        .find("\n}\n")
+        .map(|o| engine_start + o)
+        .expect("Engine struct end");
+    let engine_struct = &lib_src[engine_start..engine_end];
+    assert!(
+        !engine_struct.contains("TrackedRoiState") && !engine_struct.contains("TrackedStreamRoi"),
+        "TrackedRoiState must remain strictly request-local, never on Engine"
+    );
+
+    // managed_concurrent_attempt must own TrackedRoiState locally and clear it
+    // on both ADR-0048 washout ROI Applied and AE-oscillation reset.
+    let attempt_start = managed_src
+        .find("    fn managed_concurrent_attempt<'c, 'd>(")
+        .expect("managed_concurrent_attempt exists");
+    let sample_start = managed_src
+        .find("    fn prepare_managed_concurrent_sample(")
+        .expect("prepare_managed_concurrent_sample exists");
+    let attempt = &managed_src[attempt_start..sample_start];
+    assert!(attempt.contains("TrackedRoiState::default()"));
+    assert!(
+        attempt.matches("tracked_roi.clear();").count() >= 2,
+        "managed_concurrent_attempt must clear tracked_roi on washout ROI Applied and AE reset"
+    );
+
+    // prepare_managed_concurrent_sample gates ROI on dynamic_shapes() (LiteRT /
+    // static fallback safety), clears tracked_roi BEFORE IR whenever RGB lacks a
+    // single YuNet face (preventing ADR-0016 Dark-IR grants on ROI IR and
+    // cross-stream multi-face leaks), and clears on IR reset, non-Live, and
+    // non-RgbPadPending outcomes.
+    let sample = &managed_src[sample_start..];
+    assert!(
+        sample.contains("tracked_roi_detect_enabled() && self.det.dynamic_shapes()"),
+        "managed ROI must gate on Detector::dynamic_shapes() to avoid double full-frame inference on LiteRT/static fallback"
+    );
+    let rgb_det_pos = sample
+        .find("detect_rgb_assessment_with_roi(")
+        .expect("RGB tracked ROI detection");
+    let rgb_clear_guard = sample
+        .find("tracked_roi.reset_if_rgb_not_single_face(")
+        .expect("RGB non-single-face cross-stream reset guard");
+    let assess_call_pos = sample
+        .find("self.assess_pair_with_guidance(")
+        .expect("IR pair assessment call");
+    assert!(
+        rgb_det_pos < rgb_clear_guard && rgb_clear_guard < assess_call_pos,
+        "RGB zero-face (Dark-IR) / rescue / multi-face must clear tracked_roi BEFORE IR detection runs"
+    );
+    assert!(sample.contains("ir_requires_roi_reset"));
+    assert!(sample.contains("evidence.assessment.verdict != Verdict::Live"));
+    assert!(
+        sample.matches("tracked_roi.clear();").count() >= 3,
+        "prepare_managed_concurrent_sample must clear tracked_roi on Vote 1, IR reset/non-Live, and non-pending results"
+    );
+
+    // assess_pair_with_guidance verifies ROI washout candidates via full-frame
+    // + spatial agreement before returning ir_washout_roi, sets ir_reset_flag
+    // on ir_faces.len() != 1 || ir_rescued, and runs IR ROI fallback before rescue.
+    let assess_start = lib_src
+        .find("    fn assess_pair_with_guidance(")
+        .expect("assess_pair_with_guidance exists");
+    let assess_end = lib_src[assess_start..]
+        .find("    fn materialize_pair_identity(")
+        .map(|o| assess_start + o)
+        .expect("materialize_pair_identity follows assess_pair_with_guidance");
+    let assess = &lib_src[assess_start..assess_end];
+    let ir_skew_guard_pos = assess
+        .find("resolve_tracked_ir_slot(")
+        .expect("IR stale-pair tracked-ROI guard");
+    let ir_roi_pos = assess
+        .find("detect_with_tracked_roi(")
+        .expect("IR tracked ROI detection");
+    let ir_rescue_pos = assess
+        .find("rescue_detect_with_ambiguity(")
+        .expect("IR BlazeFace rescue");
+    assert!(
+        ir_skew_guard_pos < ir_roi_pos && ir_roi_pos < ir_rescue_pos,
+        "stale-pair IR guard must precede IR ROI detection, which must precede BlazeFace rescue"
+    );
+    assert!(
+        assess.contains("if ir_faces.len() != 1 || ir_rescued"),
+        "IR non-single-face or BlazeFace rescue must propagate cross-stream ROI reset"
+    );
+    assert!(
+        assess.contains("verify_roi_washout_candidate("),
+        "ADR-0048 washout candidate from ROI IR frame must verify full-frame ir_count == 1"
+    );
+    assert!(
+        assess.contains("full_frame_washout_matches_roi("),
+        "ADR-0048 washout full-frame verification must require spatial agreement with the ROI face"
+    );
+}
+
+#[test]
+fn tracked_roi_cross_stream_reset_forces_full_frame_ir_on_dark_ir_and_multiface() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(120);
+    let seeded = || managed_pad::TrackedRoiState {
+        rgb: Some(managed_pad::TrackedStreamRoi {
+            bbox: [220.0, 140.0, 420.0, 340.0],
+            last_hit: t0,
+            last_full_frame: t0,
+            width: 640,
+            height: 480,
+            rotation: SensorRotation::Deg0,
+        }),
+        ir: Some(managed_pad::TrackedStreamRoi {
+            bbox: [200.0, 120.0, 400.0, 320.0],
+            last_hit: t0,
+            last_full_frame: t0,
+            width: 640,
+            height: 400,
+            rotation: SensorRotation::Deg0,
+        }),
+    };
+
+    // 1. Vote 2 lights drop -> RGB sees 0 faces (ADR-0016 Dark-IR candidate):
+    // cross-stream reset MUST clear tracked_roi.ir BEFORE IR detection runs so
+    // the granting Dark-IR frame ALWAYS runs full-frame IR detection.
+    {
+        let mut state = seeded();
+        assert!(state.reset_if_rgb_not_single_face(&[], None));
+        assert!(state.rgb.is_none());
+        assert!(state.ir.is_none());
+        let mut ir_full_called = false;
+        let ir_out = managed_pad::detect_with_tracked_roi(
+            managed_pad::TrackedStreamSlot {
+                slot: &mut state.ir,
+                enabled: true,
+                vit_scores_len: 1,
+                now: t1,
+            },
+            640,
+            400,
+            SensorRotation::Deg0,
+            |crop| match crop {
+                Some(_) => unreachable!("Dark-IR transition must run full-frame IR detection"),
+                None => {
+                    ir_full_called = true;
+                    Ok(vec![synth_det([200.0, 120.0, 400.0, 320.0], 0.95)])
+                }
+            },
+        )
+        .expect("full-frame IR succeeds");
+        assert!(ir_full_called);
+        assert!(!ir_out.used_roi);
+    }
+
+    // 2. RGB sees 2 faces (bystander) -> clears tracked_roi.ir immediately so IR
+    // also runs full-frame on the same sample.
+    {
+        let mut state = seeded();
+        let f1 = synth_det([120.0, 100.0, 280.0, 260.0], 0.95);
+        let f2 = synth_det([360.0, 100.0, 520.0, 260.0], 0.88);
+        assert!(state.reset_if_rgb_not_single_face(&[f1.clone(), f2], Some(&f1)));
+        assert!(state.rgb.is_none());
+        assert!(state.ir.is_none());
+    }
+
+    // 3. RGB BlazeFace rescue (0 YuNet faces, 1 rescued top face) -> clears both.
+    {
+        let mut state = seeded();
+        let rescued = synth_det([220.0, 140.0, 420.0, 340.0], 0.80);
+        assert!(state.reset_if_rgb_not_single_face(&[], Some(&rescued)));
+        assert!(state.rgb.is_none());
+        assert!(state.ir.is_none());
+    }
+
+    // 4. Clean single RGB YuNet face preserves both tracks.
+    {
+        let mut state = seeded();
+        let single = synth_det([220.0, 140.0, 420.0, 340.0], 0.96);
+        assert!(!state.reset_if_rgb_not_single_face(&[single.clone()], Some(&single)));
+        assert!(state.rgb.is_some());
+        assert!(state.ir.is_some());
+    }
+
+    // 5. Missing rgb_top despite a single RGB list entry still clears both tracks.
+    {
+        let mut state = seeded();
+        let single = synth_det([220.0, 140.0, 420.0, 340.0], 0.96);
+        assert!(state.reset_if_rgb_not_single_face(&[single], None));
+        assert!(state.rgb.is_none());
+        assert!(state.ir.is_none());
+    }
+}
+
+#[test]
+fn tracked_roi_stale_pair_structurally_forces_full_frame_ir() {
+    use irlume_camera::contracts::StreamRole;
+    use irlume_camera::test_support::{
+        bound_uniform_frame, uniform_ir_stats, Camera, Endpoint, Guard as CameraGuard,
+    };
+    use irlume_common::split_key::SplitDomain;
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(80);
+    let seed = managed_pad::TrackedStreamRoi {
+        bbox: [200.0, 120.0, 400.0, 320.0],
+        last_hit: t0,
+        last_full_frame: t0,
+        width: 640,
+        height: 480,
+        rotation: SensorRotation::Deg0,
+    };
+
+    // 1. Fresh concurrent pair with a single RGB face preserves the IR ROI slot.
+    {
+        let mut ir_slot = Some(seed);
+        let mut ir_reset = false;
+        let (resolved, flag) = managed_pad::resolve_tracked_ir_slot(
+            Some((
+                managed_pad::TrackedStreamSlot {
+                    slot: &mut ir_slot,
+                    enabled: true,
+                    vit_scores_len: 1,
+                    now: t1,
+                },
+                &mut ir_reset,
+            )),
+            MAX_CROSS_SPECTRUM_SKEW,
+            MAX_CROSS_SPECTRUM_SKEW,
+            1,
+            true,
+        );
+        assert!(resolved.is_some());
+        assert!(flag.is_some());
+        assert!(ir_slot.is_some());
+        assert!(!ir_reset);
+    }
+
+    // 2. Stale concurrent pair (> MAX_CROSS_SPECTRUM_SKEW) structurally disables
+    // ROI IR, clears the IR slot, and flags cross-stream reset before IR detection.
+    {
+        let mut ir_slot = Some(seed);
+        let mut ir_reset = false;
+        let (resolved, flag) = managed_pad::resolve_tracked_ir_slot(
+            Some((
+                managed_pad::TrackedStreamSlot {
+                    slot: &mut ir_slot,
+                    enabled: true,
+                    vit_scores_len: 1,
+                    now: t1,
+                },
+                &mut ir_reset,
+            )),
+            MAX_CROSS_SPECTRUM_SKEW + Duration::from_millis(1),
+            MAX_CROSS_SPECTRUM_SKEW,
+            1,
+            true,
+        );
+        assert!(resolved.is_none());
+        assert!(flag.is_some());
+        assert!(ir_slot.is_none());
+        assert!(ir_reset);
+    }
+
+    // 3. Stale sequential pair (> SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW) also
+    // forces full-frame IR, while skew between concurrent and sequential limits
+    // is permitted only under the sequential budget.
+    {
+        let mut ir_slot = Some(seed);
+        let mut ir_reset = false;
+        let mid_skew = MAX_CROSS_SPECTRUM_SKEW + Duration::from_millis(100);
+        let (resolved, _) = managed_pad::resolve_tracked_ir_slot(
+            Some((
+                managed_pad::TrackedStreamSlot {
+                    slot: &mut ir_slot,
+                    enabled: true,
+                    vit_scores_len: 1,
+                    now: t1,
+                },
+                &mut ir_reset,
+            )),
+            mid_skew,
+            SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW,
+            1,
+            true,
+        );
+        assert!(resolved.is_some());
+        assert!(ir_slot.is_some());
+        assert!(!ir_reset);
+
+        let (resolved_stale, _) = managed_pad::resolve_tracked_ir_slot(
+            Some((
+                managed_pad::TrackedStreamSlot {
+                    slot: &mut ir_slot,
+                    enabled: true,
+                    vit_scores_len: 1,
+                    now: t1,
+                },
+                &mut ir_reset,
+            )),
+            SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW + Duration::from_millis(1),
+            SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW,
+            1,
+            true,
+        );
+        assert!(resolved_stale.is_none());
+        assert!(ir_slot.is_none());
+        assert!(ir_reset);
+    }
+
+    // 4. End-to-end assess_pair_with_guidance on a skewed/stale pair clears
+    // a previously eligible IR ROI slot and sets ir_reset even when RGB has a
+    // single face.
+    const RGB: &str = "/dev/irlume-roi-skew-rgb";
+    const IR: &str = "/dev/irlume-roi-skew-ir";
+    let _guard = env_guard();
+    let mut state = shared();
+    let _camera = CameraGuard::install(&[Camera {
+        topology: "/devices/roi-skew-pair".into(),
+        identity: "1234:0098:pair".into(),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: SplitDomain::Usb2,
+        ports: vec![1],
+        endpoints: vec![
+            Endpoint {
+                path: RGB.into(),
+                formats: vec![*b"YUYV"],
+            },
+            Endpoint {
+                path: IR.into(),
+                formats: vec![*b"GREY"],
+            },
+        ],
+    }])
+    .expect("install synthetic camera guard");
+    let engine = &mut state.engine;
+    let operation = engine
+        .acquire_account_camera(
+            &[RGB, IR],
+            irlume_camera::lease::CameraOperationKind::Authentication,
+            Duration::from_secs(1),
+        )
+        .expect("acquire synthetic account camera");
+    let stale = t0 + MAX_CROSS_SPECTRUM_SKEW + Duration::from_secs(2);
+    let rgb = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(RGB, StreamRole::Rgb)
+            .expect("rgb frame binding"),
+        t0,
+    );
+    let ir = bound_uniform_frame(
+        operation
+            .lease()
+            .frame_binding(IR, StreamRole::Ir)
+            .expect("ir frame binding"),
+        stale,
+    );
+    let mut ir_slot = Some(managed_pad::TrackedStreamRoi {
+        bbox: [8.0, 8.0, 24.0, 24.0],
+        width: ir.width,
+        height: ir.height,
+        rotation: ir.sensor_rotation(),
+        ..seed
+    });
+    assert!(
+        managed_pad::eligible_tracked_roi(
+            ir_slot.as_ref(),
+            true,
+            1,
+            ir.width,
+            ir.height,
+            ir.sensor_rotation(),
+            t1,
+        )
+        .is_some(),
+        "seeded IR ROI slot must be eligible before skew check"
+    );
+    let mut ir_reset = false;
+    let rgb_face = synth_det([8.0, 8.0, 24.0, 24.0], 0.96);
+    let deferred = engine
+        .assess_pair_with_guidance(
+            PairCapture::Ordinary(rgb, ir, uniform_ir_stats()),
+            (vec![rgb_face.clone()], Some(rgb_face)),
+            PairAssessmentContext {
+                operation: &operation,
+                capture_mode: None,
+                sequential: false,
+                pair_sequential_retried: false,
+                rgb_hard_retried: false,
+                held_sessions: true,
+                ir_ms: Some(1),
+                rgb_pad_score: None,
+                ir_to_rgb_registration: None,
+                tracked_ir_roi: Some((
+                    managed_pad::TrackedStreamSlot {
+                        slot: &mut ir_slot,
+                        enabled: true,
+                        vit_scores_len: 1,
+                        now: t1,
+                    },
+                    &mut ir_reset,
+                )),
+                diagnostics: &(),
+            },
+            None,
+        )
+        .ok()
+        .expect("stale pair assessment returns cleanly");
+    assert_eq!(deferred.assessment.verdict, Verdict::Uncertain);
+    assert!(ir_slot.is_none(), "stale pair must clear IR ROI slot");
+    assert!(ir_reset, "stale pair must signal cross-stream ROI reset");
 }

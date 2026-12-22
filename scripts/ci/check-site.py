@@ -38,11 +38,16 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import struct
 import sys
 import xml.etree.ElementTree as ET
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 SHARED_DEMO_GIF = Path("docs/assets/irlume-demo.gif")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+OG_CARD_REL = "assets/og-card.png"
+OG_CARD_DIMENSIONS = (1200, 630)
 REQUIRED_SITE_FILES = (
     "_headers",
     "robots.txt",
@@ -57,7 +62,9 @@ REQUIRED_SITE_FILES = (
     "noscript.css",
     "theme-init.js",
     "app.js",
+    "favicon.ico",
     "favicon.svg",
+    OG_CARD_REL,
 )
 CANONICAL_PREFIX = "https://irlume.org/"
 REPO_BLOB_RE = re.compile(
@@ -147,6 +154,8 @@ class _SiteHtmlAuditor(HTMLParser):
         self.csp_values: list[str] = []
         self.canonical_hrefs: list[str] = []
         self.robots_values: list[str] = []
+        self.og_meta: dict[str, list[str]] = {}
+        self.twitter_meta: dict[str, list[str]] = {}
         self.local_files: set[str] = set()
         self.internal_links: set[str] = set()
         self.jsonld_docs: list[dict] = []
@@ -219,8 +228,15 @@ class _SiteHtmlAuditor(HTMLParser):
         elif tag_l == "meta":
             if attr_map.get("http-equiv", "").strip().lower() == "content-security-policy":
                 self.csp_values.append(attr_map.get("content", "").strip())
-            if attr_map.get("name", "").strip().lower() == "robots":
-                self.robots_values.append(attr_map.get("content", "").strip().lower())
+            meta_name = attr_map.get("name", "").strip().lower()
+            meta_prop = attr_map.get("property", "").strip().lower()
+            meta_content = attr_map.get("content", "").strip()
+            if meta_name == "robots":
+                self.robots_values.append(meta_content.lower())
+            if meta_prop in ("og:image", "og:image:type", "og:image:width", "og:image:height"):
+                self.og_meta.setdefault(meta_prop, []).append(meta_content)
+            if meta_name == "twitter:image":
+                self.twitter_meta.setdefault(meta_name, []).append(meta_content)
 
     def handle_data(self, data: str) -> None:
         if self._in_jsonld:
@@ -319,6 +335,78 @@ def _parse_global_headers(headers_text: str) -> dict[str, str]:
             name, val = stripped.split(":", 1)
             headers[name.strip().lower()] = val.strip()
     return headers
+
+
+def _read_png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Validate complete PNG chunk framing (signature, IHDR, CRCs, IDAT, IEND) and return (w, h)."""
+    data = path.read_bytes()
+    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
+        return None
+    pos = 8
+    dims: tuple[int, int] | None = None
+    saw_idat = False
+    saw_iend = False
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        crc_end = data_end + 4
+        if crc_end > len(data):
+            return None
+        expected_crc = struct.unpack(">I", data[data_end:crc_end])[0]
+        actual_crc = zlib.crc32(data[pos + 4 : data_end]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return None
+        if pos == 8:
+            if chunk_type != b"IHDR" or length != 13:
+                return None
+            width, height = struct.unpack(">II", data[data_start : data_start + 8])
+            if width == 0 or height == 0:
+                return None
+            dims = (width, height)
+        elif chunk_type == b"IHDR":
+            return None
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            if length != 0 or crc_end != len(data):
+                return None
+            saw_iend = True
+            break
+        pos = crc_end
+    if dims is None or not saw_idat or not saw_iend:
+        return None
+    return dims
+
+
+def _is_valid_ico(data: bytes) -> bool:
+    if len(data) < 6 or data[:4] != b"\x00\x00\x01\x00":
+        return False
+    ico_count = struct.unpack("<H", data[4:6])[0]
+    dir_end = 6 + 16 * ico_count
+    if ico_count < 1 or len(data) < dir_end:
+        return False
+    for idx in range(ico_count):
+        entry = 6 + 16 * idx
+        bytes_in_res, image_offset = struct.unpack("<II", data[entry + 8 : entry + 16])
+        if bytes_in_res == 0 or image_offset < dir_end or image_offset + bytes_in_res > len(data):
+            return False
+    return True
+
+
+def _check_binary_assets(site: Path) -> list[str]:
+    errors: list[str] = []
+    if not _is_valid_ico((site / "favicon.ico").read_bytes()):
+        errors.append("site/favicon.ico is not a valid ICO file")
+
+    og_dims = _read_png_dimensions(site / OG_CARD_REL)
+    if og_dims != OG_CARD_DIMENSIONS:
+        errors.append(
+            f"site/{OG_CARD_REL} must be a valid {OG_CARD_DIMENSIONS[0]}x{OG_CARD_DIMENSIONS[1]} PNG "
+            f"(got {og_dims!r})"
+        )
+    return errors
 
 
 def _check_headers_file(site: Path) -> list[str]:
@@ -507,7 +595,7 @@ def check_site(root: Path = ROOT) -> list[str]:
             if not (root / rel_doc).exists():
                 errors.append(f"{page_label} links to missing repo path: {rel_doc}")
 
-        # Canonical URL and OG image parity
+        # Canonical URL and OG/Twitter image parity
         expected_canonical = expected_canonical_url(page_rel)
         if expected_canonical is None:
             if not any("noindex" in val for val in auditor.robots_values):
@@ -519,6 +607,50 @@ def check_site(root: Path = ROOT) -> list[str]:
                     f"{page_label} missing canonical URL {expected_canonical} "
                     f"(got {auditor.canonical_hrefs!r})"
                 )
+            og_images = auditor.og_meta.get("og:image", [])
+            twitter_images = auditor.twitter_meta.get("twitter:image", [])
+            if len(og_images) != 1 or not og_images[0].startswith(CANONICAL_PREFIX):
+                errors.append(
+                    f"{page_label} must declare one {CANONICAL_PREFIX}{OG_CARD_REL} og:image "
+                    f"(got {og_images!r})"
+                )
+            else:
+                og_rel, og_err = _resolve_site_rel_path(
+                    Path("index.html"), "/" + og_images[0][len(CANONICAL_PREFIX):]
+                )
+                if og_err or og_rel != OG_CARD_REL:
+                    errors.append(
+                        f"{page_label} og:image must resolve to {OG_CARD_REL} "
+                        f"(got {og_err or og_rel!r})"
+                    )
+                else:
+                    og_types = auditor.og_meta.get("og:image:type", [])
+                    if og_types != ["image/png"]:
+                        errors.append(
+                            f"{page_label} og:image:type must be ['image/png'] (got {og_types!r})"
+                        )
+                    w_vals = auditor.og_meta.get("og:image:width", [])
+                    h_vals = auditor.og_meta.get("og:image:height", [])
+                    expected_w, expected_h = OG_CARD_DIMENSIONS
+                    if w_vals != [str(expected_w)] or h_vals != [str(expected_h)]:
+                        errors.append(
+                            f"{page_label} og:image:width/height ({w_vals!r}x{h_vals!r}) "
+                            f"does not match {OG_CARD_REL} ({expected_w}x{expected_h})"
+                        )
+            if len(twitter_images) != 1 or not twitter_images[0].startswith(CANONICAL_PREFIX):
+                errors.append(
+                    f"{page_label} must declare one {CANONICAL_PREFIX}{OG_CARD_REL} twitter:image "
+                    f"(got {twitter_images!r})"
+                )
+            else:
+                tw_rel, tw_err = _resolve_site_rel_path(
+                    Path("index.html"), "/" + twitter_images[0][len(CANONICAL_PREFIX):]
+                )
+                if tw_err or tw_rel != OG_CARD_REL:
+                    errors.append(
+                        f"{page_label} twitter:image must resolve to {OG_CARD_REL} "
+                        f"(got {tw_err or tw_rel!r})"
+                    )
 
         for m in og_asset_re.finditer(html_text):
             rel_og = m.group(1)
@@ -561,7 +693,8 @@ def check_site(root: Path = ROOT) -> list[str]:
         if CSS_EXTERNAL_RE.search(css_text):
             errors.append(f"{css_name} contains an external @import or url()")
 
-    # 6. Cloudflare Pages _headers, robots.txt, and sitemap.xml parity
+    # 6. Binary assets, Cloudflare Pages _headers, robots.txt, and sitemap.xml parity
+    errors.extend(_check_binary_assets(site))
     errors.extend(_check_headers_file(site))
     errors.extend(_check_robots_and_sitemap(site, indexable_canonicals))
 

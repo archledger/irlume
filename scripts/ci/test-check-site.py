@@ -58,6 +58,9 @@ class SiteParityTests(unittest.TestCase):
                 "hardware/index.html",
                 "research/ir-photo-spoofing/index.html",
                 "guides/tpm-keyring/index.html",
+                "favicon.ico",
+                "favicon.svg",
+                "assets/og-card.png",
                 "assets/irlume-demo.gif",
                 "assets/tui-step-overview.png",
                 "assets/tui-adv-diagnostics.png",
@@ -358,6 +361,46 @@ class SiteParityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(check_site.check_site(repo), [])
+
+    def test_corrupt_favicon_and_og_image_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            # Non-ICO header and directory-only truncated ICO (header + entries, no payloads).
+            self.assertFalse(check_site._is_valid_ico(b"not an ico"))
+            ico_bytes = (repo / "site/favicon.ico").read_bytes()
+            (repo / "site/favicon.ico").write_bytes(ico_bytes[:54])
+            # Truncated 24-byte PNG prefix (valid signature + IHDR width/height, missing rest).
+            og_bytes = (repo / "site/assets/og-card.png").read_bytes()
+            (repo / "site/assets/og-card.png").write_bytes(og_bytes[:24])
+
+            index_path = repo / "site/index.html"
+            index_path.write_text(
+                index_path.read_text(encoding="utf-8").replace(
+                    '<meta property="og:image:width" content="1200">',
+                    '<meta property="og:image:width" content="968">',
+                ),
+                encoding="utf-8",
+            )
+            compare_path = repo / "site/compare/index.html"
+            compare_path.write_text(
+                compare_path.read_text(encoding="utf-8")
+                .replace(
+                    '<meta property="og:image" content="https://irlume.org/assets/og-card.png">',
+                    '<meta property="og:image" content="https://irlume.org/assets/tui-step-overview.png">',
+                )
+                .replace(
+                    '<meta name="twitter:image" content="https://irlume.org/assets/og-card.png">',
+                    '<meta name="twitter:image" content="https://irlume.org/assets/tui-step-overview.png">',
+                ),
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("favicon.ico" in e for e in errs), errs)
+            self.assertTrue(any("og-card.png" in e and "1200x630" in e for e in errs), errs)
+            self.assertTrue(any("og:image:width/height" in e for e in errs), errs)
+            self.assertTrue(any("compare/index.html og:image must resolve" in e for e in errs), errs)
+            self.assertTrue(any("compare/index.html twitter:image must resolve" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

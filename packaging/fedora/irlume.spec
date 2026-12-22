@@ -2,7 +2,7 @@
 %global ort_ver 1.32.0
 
 Name:           irlume
-Version:        0.18.0
+Version:        0.19.0
 Release:        1%{?dist}
 Summary:        Face authentication for Linux
 

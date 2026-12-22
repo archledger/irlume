@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-22
+
 ### Added
 
 - Add an opt-in nonterminal advisory display brightness boost IPC signal
@@ -57,76 +59,100 @@ All notable changes to irlume are documented here. This project adheres to
   liveness logs while keeping `clipping_white_level` and `ir_ceiling_known`
   unchanged (`#238`, `#358`, ADR-0031).
 
-### Fixed
+- Add an authentication-scoped first-frame startup watchdog. While an
+  authentication window is active, a stream that delivers no sound frame
+  within `IRLUME_FIRST_FRAME_TIMEOUT_MS` (default `5000`, clipped by the
+  window) fails with `StartupTimedOut` instead of spending the full
+  multi-window warm-up budget; deadline expiry, cancellation and shutdown
+  faults keep precedence. Enrollment and camera diagnostics never arm it; a
+  warm-up that times out without any frame there also reports
+  `StartupTimedOut` with the same `hardware:` text, and camera diagnostics
+  show that role as `unknown`. A watchdog expiry during parallel stream
+  startup does not fall back to RGB-first startup or blocklist the pair, so a
+  pair that stays silent only when both streams start together can time out
+  again on later requests: set `IRLUME_PARALLEL_STREAM_START=0` to start RGB
+  first and keep the watchdog, or `IRLUME_FIRST_FRAME_TIMEOUT_MS=0` to
+  disable it (ADR-0021 amendment 2026-12-20).
 
-- Keep both held RGB and IR streams drained via `process_pair_while_draining`
-  while joining an in-flight Vote-4 speculative identity worker on Vote 5 in
-  `irlume-auth`, preventing V4L2 ring-buffer overflow and continuity failures
-  when inter-vote drain retention lets `capture_pair_with` finish ahead of
-  embedding inference (ADR-0020, ADR-0021).
+- Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
+  `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,
+  independent UVC FAQ 2.23 `dwClockFrequency` dual-wraparound latching, UVC FAQ 2.12
+  slave-clock ratio monitoring (`>= 2000 ms` window), reserved `SCR[47:43]`
+  invalidation isolated from `FrameIllumination`/`CaptureStats`, and a best-effort
+  `UVCH` metadata fallback (`UvchTelemetryLog`) when `UVCM` is not offered
+  during discovery on active IR sessions, without double-opening owned metadata
+  nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
+  `CLOCK_MONOTONIC` timestamps. The fallback follows the standard header
+  bytes copied by Linux even when the camera reports a longer header, and
+  each drain takes at most one `UVCH` buffer per negotiated metadata buffer.
 
-- Serialize open-time UVC EP0 negotiation (`V4L2_CID_PRIVACY`, `VIDIOC_S_FMT`,
-  `VIDIOC_S_PARM`, `VIDIOC_TRY_FMT`, and `sensor_mount`) per fd-derived parent
-  `usb_devpath` in `irlume-camera` so concurrent `open_pair` calls on composite
-  USB cameras (such as Logitech BRIO `046d:085e`) never race Linux `uvcvideo`'s
-  per-interface queue lock over shared EP0 `VS_PROBE_CONTROL` transfers, while
-  keeping distinct USB devices and non-USB endpoints concurrent.
+- Add explicit generational scan budgeting for full primary profiles via
+  `irlume enroll --improve --refresh` and
+  `irlume profiles add-scan --profile P --refresh` (`ADR-0005` amendment
+  2026-12-19). Records additive `FaceScan::generation` (omitted when `None` so
+  legacy and pre-refresh enrollments re-serialize byte for byte) and a dedicated
+  `Request::RefreshScan` / `BackendProfileMutation::RefreshScan` variant
+  (keeping `BackendProfileMutation::AddScan` strictly unchanged under
+  `deny_unknown_fields`). When a primary
+  profile reaches `MAX_SCANS_PER_PROFILE = 30` in the loaded recognizer space
+  and `--refresh` is set, capture is capped by a decaying generational budget
+  (`30 / (next_gen + 1).min(10)`, floor `1`: gen 1 -> 15, gen 2 -> 10, ...,
+  gen >= 7 -> 3), permanently preserves the first `10` baseline gen-0 scans and
+  other recognizers' scans, refuses secondary profiles before emitter
+  preflight, runs anti-mixing, cancellation, preemption, and camera-binding
+  checks before evicting oldest eligible scans, and refits per-profile IR
+  calibration while keeping `scaled_threshold` FAR bounds and `ADR-0017`
+  auth-time immutability untouched. After the first replacement, the
+  enrollment starts a `Face Scan R1`, `Face Scan R2` sequence across profiles
+  and recognizers. Display names cannot set the counter. Keep refreshed enrollments
+  read-only on older daemons: their writes discard the refresh history and
+  the last reserved scan number.
 
-- Eliminate Logitech BRIO (`046d:085e`) IR auto-exposure brightness undershoot
-  on rapid reopens (`< 2.5 s` after stream close) via an fd-scoped,
-  cooldown-gated warmup in `irlume-camera` that clears retained undershoot
-  probe frames and advances the IR stream to at least `24` sound frames in the
-  epoch while draining paired RGB non-stalling and honoring cancellation,
-  privacy refusal, and lease bounds. Cold starts, idle reopens (`>= 2.5 s`),
-  full 30-delta rate fills, and non-BRIO cameras add zero discards; set
-  `IRLUME_BRIO_IR_REOPEN_WARMUP=0` to disable.
+- Let enrollment IR preflight yield to a waiting authentication or a client
+  disconnect between driver calls (#117). A failed check remains inconclusive
+  (#618).
 
-- Accept standard 2-byte UVC metadata headers with `EOH=0` and mid-frame `PTS`
-  transitions in `ir_metadata::parse_frame_metadata`,
-  `parse_uvc_timing_sample`, and `parse_uvch_timing_sample`, matching Linux
-  `uvcvideo` (`uvc_video_decode_meta`) and restoring `UVCM` illumination
-  provenance and concurrent capture on Logitech BRIO (`046d:085e`) after
-  `#1606`, while invalidating only `pts` (`None`) in clock telemetry when
-  intra-frame `PTS` shifts and keeping `ERR`, `STI`, `FID`, `EOF`, and strict
-  TLV validation fail-closed.
+- Add additive optional six-bin heuristic frontal pose spread histograms
+  (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark
+  ratios across the frontal enrollment envelope rather than calibrated Euler
+  degrees) to `ProfileCoverage`, refine `suggested_next_conditions()` with
+  empty outer and intermediate pose-bin coaching hints once coarse buckets are
+  covered, surface concise pose-spread summaries in CLI coverage lines
+  (`irlume enroll`, `irlume enroll --improve`, `irlume profiles list`, and
+  `irlume profiles add-scan`) and TUI Faces cards when present (hiding cleanly
+  for older daemons), and document the additive Contract 1 schema fields in
+  `schemas/machine-api-v1.schema.json` and `docs/reference/MACHINE-API.md`.
 
-- Stop camera tuning at safe boundaries on disconnect, a waiting login or
-  deadline expiry. Report unconfirmed stream stops in status, Diagnostics
-  and the TUI. Label the RGB recognition test and distinguish it from the
-  configured sensor verification test (ADR-0027, teardown amendment).
+- Add additive operational error taxonomy variants (`Error::StartupTimedOut`,
+  `OperationErrorCode::StartupTimedOut`, and `OutcomeCause` variants
+  `CameraInUse`, `LidClosed`, and `StartupTimedOut`) plus anti-oracle
+  `AttemptSituation::HighBacklighting` (`"high backlighting"`, strictly gated
+  on `OutcomeKind::Uncertain` and checked before `"too dark"`). `irlumed`
+  attributes `StartupTimedOut` to the camera while keeping `CameraInUse` and
+  `LidClosed` camera-neutral and strike-exempt; `pam_irlume` enables
+  `structured_errors: true` on verify requests, prompts `"too much backlight"`
+  for `"high backlighting"`, suppresses `pamh.info` on `LidClosed`, and exits
+  `wait` mode early only on terminal operational outcomes (`LidClosed`,
+  `PrivacyShutter`, `StartupTimedOut`, `DeadlineExpired`) while continuing to
+  wait through `CameraInUse` / `CameraBusy` contention.
 
-- Reset stale UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL` settings left behind on
-  single-streaming-interface RGB cameras once per stream epoch right after the
-  first post-`STREAMON` dequeue (probing `ROI_AUTO` first, never querying
-  `MIN_VAL`, verifying `DEF` fits live `MAX` bounds, committing atomic
-  `count = 2` `DEF` only when `CUR != DEF`, discarding pre-reset retained
-  frames and resetting AE warm-up discards, and restoring the displaced ROI via
-  quiescence-gated `#426` non-clobbering pure RAII on session drop; follows
-  ADR-0048 UVC 1.50 ROI wire constraints), with `IRLUME_RGB_ROI_RESET=0`
-  rollback.
+- Add washout-only native-IR UVC 1.50 Face-AE Region-of-Interest (ROI)
+  recovery on Linux `>= 6.15` (`irlume-camera::ir_roi`, `irlume-auth::ir_washout_roi`,
+  `ADR-0048`) to rescue genuine users suffering overexposed/clipped IR faces
+  without running on healthy captures or weakening PAD deny paths. Includes
+  explicit V4L2 compound ROI controls (`V4L2_CID_UVC_REGION_OF_INTEREST_RECT` /
+  `V4L2_CID_UVC_REGION_OF_INTEREST_AUTO`), single-streaming-interface safety
+  filtering, session-end RAII restore plus lock-protected two-phase
+  `/var/lib/irlume/ir-roi/` crash recovery with updated AppArmor profiles,
+  paired post-ROI settle draining (`drain_pair_for_roi_settle`) with pre-ROI
+  probe and ViT-score clearing, and the `IRLUME_IR_FACE_ROI=0` rollback switch.
 
-- Support binary `0..=1` `V4L2_CID_BACKLIGHT_COMPENSATION` webcams by selecting
-  `min(2, maximum)` when step-aligned instead of skipping cameras whose
-  advertised maximum is `1`, preserving `#426` readback confirmation and
-  non-clobbering restore semantics.
-
-- Harden UVC 1.50 payload metadata parsing (`ir_metadata::parse_frame_metadata`)
-  by failing closed on still-image `STI` (`0x20`) packets while allowing
-  intra-frame `SCR` advances across microframes (relaxing the initial `#1606`
-  `EOH=0` and intra-frame `PTS` rejections above for Logitech BRIO
-  compatibility).
-
-- Recover stale RGB and IR camera controls left behind by prior video-call or
-  streaming tools using readback-confirmed, quiescence-gated RAII guards
-  (`V4L2_CID_EXPOSURE_AUTO` manual exposure rescue verified via
-  `VIDIOC_QUERYMENU` and dropped after `V4L2_CID_EXPOSURE_AUTO_PRIORITY`,
-  `V4L2_CID_POWER_LINE_FREQUENCY` `Disabled -> Auto` anti-flicker rescue when
-  advertised by `VIDIOC_QUERYMENU` without overriding 50 Hz or 60 Hz,
-  `V4L2_CID_FOCUS_AUTO`, `V4L2_CID_AUTO_WHITE_BALANCE`, and IR-side
-  `V4L2_CID_ZOOM_ABSOLUTE` wide-angle reset with privacy-refusal teardown),
-  with rollback env switches `IRLUME_RGB_AUTO_EXPOSURE=0`,
-  `IRLUME_RGB_ANTIFLICKER=0`, `IRLUME_RGB_AUTO_FOCUS=0`,
-  `IRLUME_RGB_AUTO_WB=0`, and `IRLUME_IR_ZOOM_RESET=0`.
+- Add a zero-dependency static GitHub Pages landing site (`site/`) with dark
+  mode (`Night IR`) default and opt-in light mode (`Optical Paper`), strict
+  `'self'`-only CSP hygiene, de-inlined TUI walkthrough captures, interactive
+  hardware/distro/Simple-Mode setup views, automated CI parity and workflow
+  contract checks (`scripts/ci/check-site.py`, `scripts/ci/test-check-site.py`),
+  and a SHA-pinned Pages deployment workflow (`.github/workflows/pages.yml`).
 
 ### Changed
 
@@ -274,102 +300,76 @@ All notable changes to irlume are documented here. This project adheres to
   dark-IR, PAD-failure, enrollment-boundary, and ordinary eager precedence
   (ADR-0020 amendment 2026-12-18, #1399).
 
-### Added
+### Fixed
 
-- Add an authentication-scoped first-frame startup watchdog. While an
-  authentication window is active, a stream that delivers no sound frame
-  within `IRLUME_FIRST_FRAME_TIMEOUT_MS` (default `5000`, clipped by the
-  window) fails with `StartupTimedOut` instead of spending the full
-  multi-window warm-up budget; deadline expiry, cancellation and shutdown
-  faults keep precedence. Enrollment and camera diagnostics never arm it; a
-  warm-up that times out without any frame there also reports
-  `StartupTimedOut` with the same `hardware:` text, and camera diagnostics
-  show that role as `unknown`. A watchdog expiry during parallel stream
-  startup does not fall back to RGB-first startup or blocklist the pair, so a
-  pair that stays silent only when both streams start together can time out
-  again on later requests: set `IRLUME_PARALLEL_STREAM_START=0` to start RGB
-  first and keep the watchdog, or `IRLUME_FIRST_FRAME_TIMEOUT_MS=0` to
-  disable it (ADR-0021 amendment 2026-12-20).
+- Keep both held RGB and IR streams drained via `process_pair_while_draining`
+  while joining an in-flight Vote-4 speculative identity worker on Vote 5 in
+  `irlume-auth`, preventing V4L2 ring-buffer overflow and continuity failures
+  when inter-vote drain retention lets `capture_pair_with` finish ahead of
+  embedding inference (ADR-0020, ADR-0021).
 
-- Add diagnostic UVC `PTS`/`SCR`/`FID` clock telemetry (`ir_metadata::parse_uvc_timing_sample`,
-  `wrap_delta`, `UvcClockTelemetry`) with overflow-free `i128` wrap-safe deltas,
-  independent UVC FAQ 2.23 `dwClockFrequency` dual-wraparound latching, UVC FAQ 2.12
-  slave-clock ratio monitoring (`>= 2000 ms` window), reserved `SCR[47:43]`
-  invalidation isolated from `FrameIllumination`/`CaptureStats`, and a best-effort
-  `UVCH` metadata fallback (`UvchTelemetryLog`) when `UVCM` is not offered
-  during discovery on active IR sessions, without double-opening owned metadata
-  nodes, opening nodes during idle enumeration (`ADR-0029`), or replacing kernel
-  `CLOCK_MONOTONIC` timestamps. The fallback follows the standard header
-  bytes copied by Linux even when the camera reports a longer header, and
-  each drain takes at most one `UVCH` buffer per negotiated metadata buffer.
+- Serialize open-time UVC EP0 negotiation (`V4L2_CID_PRIVACY`, `VIDIOC_S_FMT`,
+  `VIDIOC_S_PARM`, `VIDIOC_TRY_FMT`, and `sensor_mount`) per fd-derived parent
+  `usb_devpath` in `irlume-camera` so concurrent `open_pair` calls on composite
+  USB cameras (such as Logitech BRIO `046d:085e`) never race Linux `uvcvideo`'s
+  per-interface queue lock over shared EP0 `VS_PROBE_CONTROL` transfers, while
+  keeping distinct USB devices and non-USB endpoints concurrent.
 
-- Add explicit generational scan budgeting for full primary profiles via
-  `irlume enroll --improve --refresh` and
-  `irlume profiles add-scan --profile P --refresh` (`ADR-0005` amendment
-  2026-12-19). Records additive `FaceScan::generation` (omitted when `None` so
-  legacy and pre-refresh enrollments re-serialize byte for byte) and a dedicated
-  `Request::RefreshScan` / `BackendProfileMutation::RefreshScan` variant
-  (keeping `BackendProfileMutation::AddScan` strictly unchanged under
-  `deny_unknown_fields`). When a primary
-  profile reaches `MAX_SCANS_PER_PROFILE = 30` in the loaded recognizer space
-  and `--refresh` is set, capture is capped by a decaying generational budget
-  (`30 / (next_gen + 1).min(10)`, floor `1`: gen 1 -> 15, gen 2 -> 10, ...,
-  gen >= 7 -> 3), permanently preserves the first `10` baseline gen-0 scans and
-  other recognizers' scans, refuses secondary profiles before emitter
-  preflight, runs anti-mixing, cancellation, preemption, and camera-binding
-  checks before evicting oldest eligible scans, and refits per-profile IR
-  calibration while keeping `scaled_threshold` FAR bounds and `ADR-0017`
-  auth-time immutability untouched. After the first replacement, the
-  enrollment starts a `Face Scan R1`, `Face Scan R2` sequence across profiles
-  and recognizers. Display names cannot set the counter. Keep refreshed enrollments
-  read-only on older daemons: their writes discard the refresh history and
-  the last reserved scan number.
+- Eliminate Logitech BRIO (`046d:085e`) IR auto-exposure brightness undershoot
+  on rapid reopens (`< 2.5 s` after stream close) via an fd-scoped,
+  cooldown-gated warmup in `irlume-camera` that clears retained undershoot
+  probe frames and advances the IR stream to at least `24` sound frames in the
+  epoch while draining paired RGB non-stalling and honoring cancellation,
+  privacy refusal, and lease bounds. Cold starts, idle reopens (`>= 2.5 s`),
+  full 30-delta rate fills, and non-BRIO cameras add zero discards; set
+  `IRLUME_BRIO_IR_REOPEN_WARMUP=0` to disable.
 
-- Let enrollment IR preflight yield to a waiting authentication or a client
-  disconnect between driver calls (#117). A failed check remains inconclusive
-  (#618).
+- Accept standard 2-byte UVC metadata headers with `EOH=0` and mid-frame `PTS`
+  transitions in `ir_metadata::parse_frame_metadata`,
+  `parse_uvc_timing_sample`, and `parse_uvch_timing_sample`, matching Linux
+  `uvcvideo` (`uvc_video_decode_meta`) and restoring `UVCM` illumination
+  provenance and concurrent capture on Logitech BRIO (`046d:085e`) after
+  `#1606`, while invalidating only `pts` (`None`) in clock telemetry when
+  intra-frame `PTS` shifts and keeping `ERR`, `STI`, `FID`, `EOF`, and strict
+  TLV validation fail-closed.
 
-- Add additive optional six-bin heuristic frontal pose spread histograms
-  (`yaw_bins_6` and `pitch_bins_6`, derived from uncalibrated 2D landmark
-  ratios across the frontal enrollment envelope rather than calibrated Euler
-  degrees) to `ProfileCoverage`, refine `suggested_next_conditions()` with
-  empty outer and intermediate pose-bin coaching hints once coarse buckets are
-  covered, surface concise pose-spread summaries in CLI coverage lines
-  (`irlume enroll`, `irlume enroll --improve`, `irlume profiles list`, and
-  `irlume profiles add-scan`) and TUI Faces cards when present (hiding cleanly
-  for older daemons), and document the additive Contract 1 schema fields in
-  `schemas/machine-api-v1.schema.json` and `docs/reference/MACHINE-API.md`.
+- Stop camera tuning at safe boundaries on disconnect, a waiting login or
+  deadline expiry. Report unconfirmed stream stops in status, Diagnostics
+  and the TUI. Label the RGB recognition test and distinguish it from the
+  configured sensor verification test (ADR-0027, teardown amendment).
 
-- Add additive operational error taxonomy variants (`Error::StartupTimedOut`,
-  `OperationErrorCode::StartupTimedOut`, and `OutcomeCause` variants
-  `CameraInUse`, `LidClosed`, and `StartupTimedOut`) plus anti-oracle
-  `AttemptSituation::HighBacklighting` (`"high backlighting"`, strictly gated
-  on `OutcomeKind::Uncertain` and checked before `"too dark"`). `irlumed`
-  attributes `StartupTimedOut` to the camera while keeping `CameraInUse` and
-  `LidClosed` camera-neutral and strike-exempt; `pam_irlume` enables
-  `structured_errors: true` on verify requests, prompts `"too much backlight"`
-  for `"high backlighting"`, suppresses `pamh.info` on `LidClosed`, and exits
-  `wait` mode early only on terminal operational outcomes (`LidClosed`,
-  `PrivacyShutter`, `StartupTimedOut`, `DeadlineExpired`) while continuing to
-  wait through `CameraInUse` / `CameraBusy` contention.
+- Reset stale UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL` settings left behind on
+  single-streaming-interface RGB cameras once per stream epoch right after the
+  first post-`STREAMON` dequeue (probing `ROI_AUTO` first, never querying
+  `MIN_VAL`, verifying `DEF` fits live `MAX` bounds, committing atomic
+  `count = 2` `DEF` only when `CUR != DEF`, discarding pre-reset retained
+  frames and resetting AE warm-up discards, and restoring the displaced ROI via
+  quiescence-gated `#426` non-clobbering pure RAII on session drop; follows
+  ADR-0048 UVC 1.50 ROI wire constraints), with `IRLUME_RGB_ROI_RESET=0`
+  rollback.
 
-- Add washout-only native-IR UVC 1.50 Face-AE Region-of-Interest (ROI)
-  recovery on Linux `>= 6.15` (`irlume-camera::ir_roi`, `irlume-auth::ir_washout_roi`,
-  `ADR-0048`) to rescue genuine users suffering overexposed/clipped IR faces
-  without running on healthy captures or weakening PAD deny paths. Includes
-  explicit V4L2 compound ROI controls (`V4L2_CID_UVC_REGION_OF_INTEREST_RECT` /
-  `V4L2_CID_UVC_REGION_OF_INTEREST_AUTO`), single-streaming-interface safety
-  filtering, session-end RAII restore plus lock-protected two-phase
-  `/var/lib/irlume/ir-roi/` crash recovery with updated AppArmor profiles,
-  paired post-ROI settle draining (`drain_pair_for_roi_settle`) with pre-ROI
-  probe and ViT-score clearing, and the `IRLUME_IR_FACE_ROI=0` rollback switch.
+- Support binary `0..=1` `V4L2_CID_BACKLIGHT_COMPENSATION` webcams by selecting
+  `min(2, maximum)` when step-aligned instead of skipping cameras whose
+  advertised maximum is `1`, preserving `#426` readback confirmation and
+  non-clobbering restore semantics.
 
-- Add a zero-dependency static GitHub Pages landing site (`site/`) with dark
-  mode (`Night IR`) default and opt-in light mode (`Optical Paper`), strict
-  `'self'`-only CSP hygiene, de-inlined TUI walkthrough captures, interactive
-  hardware/distro/Simple-Mode setup views, automated CI parity and workflow
-  contract checks (`scripts/ci/check-site.py`, `scripts/ci/test-check-site.py`),
-  and a SHA-pinned Pages deployment workflow (`.github/workflows/pages.yml`).
+- Harden UVC 1.50 payload metadata parsing (`ir_metadata::parse_frame_metadata`)
+  by failing closed on still-image `STI` (`0x20`) packets while allowing
+  intra-frame `SCR` advances across microframes (relaxing the initial `#1606`
+  `EOH=0` and intra-frame `PTS` rejections above for Logitech BRIO
+  compatibility).
+
+- Recover stale RGB and IR camera controls left behind by prior video-call or
+  streaming tools using readback-confirmed, quiescence-gated RAII guards
+  (`V4L2_CID_EXPOSURE_AUTO` manual exposure rescue verified via
+  `VIDIOC_QUERYMENU` and dropped after `V4L2_CID_EXPOSURE_AUTO_PRIORITY`,
+  `V4L2_CID_POWER_LINE_FREQUENCY` `Disabled -> Auto` anti-flicker rescue when
+  advertised by `VIDIOC_QUERYMENU` without overriding 50 Hz or 60 Hz,
+  `V4L2_CID_FOCUS_AUTO`, `V4L2_CID_AUTO_WHITE_BALANCE`, and IR-side
+  `V4L2_CID_ZOOM_ABSOLUTE` wide-angle reset with privacy-refusal teardown),
+  with rollback env switches `IRLUME_RGB_AUTO_EXPOSURE=0`,
+  `IRLUME_RGB_ANTIFLICKER=0`, `IRLUME_RGB_AUTO_FOCUS=0`,
+  `IRLUME_RGB_AUTO_WB=0`, and `IRLUME_IR_ZOOM_RESET=0`.
 
 ## [0.18.0] - 2026-12-17
 
@@ -3219,7 +3219,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/archledger/irlume/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/archledger/irlume/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/archledger/irlume/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/archledger/irlume/compare/v0.16.0...v0.17.0

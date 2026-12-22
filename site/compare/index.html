@@ -207,7 +207,7 @@
                 </tr>
                 <tr>
                   <td class="td-strong">Packaging &amp; architectures</td>
-                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~554 to 566 MB with bundled PAD weights)</td>
+                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~556 to 568 MB with bundled PAD weights)</td>
                   <td>Ubuntu PPA, Debian <code class="inline-code">.deb</code>, Arch AUR, Fedora Copr, openSUSE; includes ARM64 packages in v3.0.2</td>
                   <td>APT repos (Ubuntu 24.04 to 26.10, Debian 13/14), RPM repos (Fedora, OSTree, openSUSE Tumbleweed), Arch AUR, Nix flake</td>
                 </tr>
@@ -235,7 +235,7 @@
           </p>
           <ul>
             <li><strong>Native GTK4 desktop app and GNOME Shell lock-screen extension:</strong> Gaze ships <code class="inline-code">gaze-gui</code> and dedicated extensions for GNOME Shell, Hyprlock, Cinnamon, and KDE. irlume currently uses a mouse-and-keyboard TUI plus a read-only KDE Plasma 6 KCM (which launches <code class="inline-code">irlume tui</code> for changes).</li>
-            <li><strong>Package size and repo matrix:</strong> irlume's v0.18.0 packages are ~554 to 566 MB because they bundle the ViT RGB and AuraFace ONNX weights offline, and the Ubuntu PPA currently serves 26.04 (Ubuntu 22.04/24.04 and Debian 12+ use the verified release <code class="inline-code">.deb</code>). Gaze publishes dedicated APT suites for Ubuntu 24.04+ and Debian 13+ as well as openSUSE Tumbleweed RPMs.</li>
+            <li><strong>Package size and repo matrix:</strong> irlume's v0.19.0 packages are ~556 to 568 MB because they bundle the ViT RGB and AuraFace ONNX weights offline, and the Ubuntu PPA currently serves 26.04 (Ubuntu 22.04/24.04 and Debian 12+ use the verified release <code class="inline-code">.deb</code>). Gaze publishes dedicated APT suites for Ubuntu 24.04+ and Debian 13+ as well as openSUSE Tumbleweed RPMs.</li>
             <li><strong>ARM64 hardware:</strong> irlume currently targets x86-64 Linux. Howdy v3.0.2 added ARM64 packages.</li>
             <li><strong>Third-party security audit status:</strong> irlume is pre-1.0, solo-maintained, and self-tested against ISO/IEC 30107-3 rather than lab-certified or externally audited.</li>
           </ul>

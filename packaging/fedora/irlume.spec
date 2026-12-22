@@ -369,6 +369,13 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Tue Dec 22 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.19.0-1
+- Accelerate concurrent RGB+IR authentication with 2x tracked-ROI YuNet detection (Votes 2-4), overlapped TPM template-key unseal, Vote-4 speculative identity, parallel pair startup, inter-vote drain retention, and persistent logind monitoring with RAM-gated ONNX prefetch
+- Fix Logitech BRIO (046d:085e) concurrent reliability with EOH=0/mid-frame PTS UVC metadata parsing, per-USB EP0 open serialization, cooldown-gated IR reopen AE warmup, and Vote-5 speculative join stream draining
+- Add washout-only native-IR UVC 1.50 Face-AE ROI recovery (ADR-0048), stale RGB/IR camera control recovery, sensor mount orientation handling, USB 2.0 NV12 bandwidth preference, and 5s first-frame startup watchdog
+- Add generational primary profile scan refresh (--refresh), 6-bin frontal pose coverage histograms, multi-pair IoU consensus IR-to-RGB calibration, opt-in advisory brightness boost IPC, and orthogonal operational error taxonomy
+- Migrate pam_irlume to archledger/pamlume 0.1.0 with DF_1_NODELETE linking (ADR-0012 amendment)
+
 * Thu Dec 17 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.18.0-1
 - Add zero-TOCTOU host-local prepacked ONNX model cache under /var/cache/irlume (ADR-0047) and glibc heap trimming
 - Add bounded pure-Rust RGB MJPEG decoding (ADR-0045), GREY+MJPG IR classification, and ghost-IR UVC census detection

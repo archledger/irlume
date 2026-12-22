@@ -79,6 +79,12 @@ clean install. The set differs from the 0.17.1 one only in `engine_version`,
 in `doctor`'s new `model-cache` check (ADR-0047), and in `version`'s additive
 `auth-test-guidance` and `auth-test-detailed-guidance` capabilities.
 
+The `*-0.19.0.json` fixtures were captured the same way from the installed
+0.19.0 candidate (`f52259a5` / `a7ba0e12`) in a disposable Ubuntu 24.04 guest
+right after a clean install. The set differs from the 0.18.0 one only in
+`engine_version`, in `doctor`'s new `rgb-usb-streaming` check, and in
+`status-daemon-running`'s additive `camera.capture_blocked` field.
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

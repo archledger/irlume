@@ -279,13 +279,17 @@ pub struct ParsedFrameMetadata {
 }
 
 /// UVC payload header `bmHeaderInfo` bit flags (UVC 1.50 Table 2-6).
+///
+/// Bit 7 (`EOH`, `0x80`) is deliberately not enforced: Linux `uvcvideo`
+/// (`uvc_video_decode_meta`) never checks `UVC_STREAM_EOH`, and shipping
+/// Windows Hello cameras such as Logitech BRIO (`046d:085e`) emit `EOH=0`
+/// (`0x0c`/`0x0d`, `0x1e`/`0x1f` on `EOF`) with standard 2-byte headers.
 const UVC_HDR_FID: u8 = 1;
 const UVC_HDR_EOF: u8 = 1 << 1;
 const UVC_HDR_PTS: u8 = 1 << 2;
 const UVC_HDR_SCR: u8 = 1 << 3;
 const UVC_HDR_STI: u8 = 1 << 5;
 const UVC_HDR_ERR: u8 = 1 << 6;
-const UVC_HDR_EOH: u8 = 1 << 7;
 
 /// Mask for the 11-bit USB SOF counter in `uvc_meta_buf.sof` and `SCR[42:32]`.
 const UVC_SOF_MASK: u16 = 0x07FF;
@@ -301,7 +305,9 @@ pub struct UvcTimingSample {
     /// Frame ID bit (`bmHeaderInfo & 0x01`), verified constant across all
     /// packets in the frame.
     pub fid: u8,
-    /// Presentation timestamp (`PTS`, 32-bit device ticks), when carried.
+    /// Presentation timestamp (`PTS`, 32-bit device ticks), when carried and
+    /// consistent across packets in the frame, or `None` when absent or when
+    /// intra-frame `PTS` values disagree.
     pub pts: Option<u32>,
     /// Host kernel timestamp (`uvc_meta_buf.ns`, nanoseconds) from the anchor
     /// packet (the first packet carrying a valid `SCR`, or else the first
@@ -325,11 +331,18 @@ pub struct UvcTimingSample {
 
 /// Extract UVC timing from a buffer of complete payload headers (`UVCM`).
 ///
-/// Rejects empty buffers and malformed payload framing identically to
-/// [`parse_frame_metadata`]: `length < 2`, `ERR` (`0x40`), missing `EOH`
-/// (`0x80`), still-image `STI` (`0x20`), conflicting `FID` (`0x01`),
-/// continuation after `EOF` (`0x02`), conflicting intra-frame `PTS` (`0x04`),
-/// and truncated headers or bodies.
+/// Rejects empty buffers (`None`) and rejects malformed non-empty payload
+/// framing identically to [`parse_frame_metadata`]: `length < 2`, `ERR`
+/// (`0x40`), still-image `STI` (`0x20`), conflicting `FID` (`0x01`),
+/// continuation after `EOF` (`0x02`), and truncated headers or bodies. `EOH=0`
+/// is accepted to match Linux `uvcvideo` and shipping cameras such as Logitech
+/// BRIO (`046d:085e`).
+///
+/// When intra-frame `PTS` changes across packets (observed on Logitech BRIO
+/// IR firmware, which shifts `PTS` mid-frame while keeping `FID` and
+/// `FrameIllumination` constant), only `pts` is invalidated (`None`) so
+/// `UvcClockTelemetry` never computes device delay from an ambiguous `PTS`
+/// while preserving `FID`/`SCR` telemetry and [`parse_frame_metadata`].
 ///
 /// When `SCR[47:43]` reserved bits are non-zero (UVC 1.50 section 2.4.3.3),
 /// only `scr_stc` and `scr_sof` are invalidated (`None`) and
@@ -352,6 +365,7 @@ fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
     let mut at = 0usize;
     let mut fid = None;
     let mut frame_pts = None;
+    let mut pts_inconsistent = false;
     let mut ended = false;
     let mut first_host: Option<(u64, u16)> = None;
     let mut first_valid_scr: Option<(u64, u16, u32, u16)> = None;
@@ -366,11 +380,7 @@ fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
         let host_sof = u16::from_le_bytes(buf[at + 8..at + 10].try_into().ok()?) & UVC_SOF_MASK;
         let length = usize::from(buf[at + 10]);
         let flags = buf[at + 11];
-        if length < 2
-            || flags & UVC_HDR_ERR != 0
-            || flags & UVC_HDR_EOH == 0
-            || flags & UVC_HDR_STI != 0
-        {
+        if length < 2 || flags & UVC_HDR_ERR != 0 || flags & UVC_HDR_STI != 0 {
             return None;
         }
         if ended || fid.is_some_and(|first| first != flags & UVC_HDR_FID) {
@@ -395,9 +405,10 @@ fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
         if flags & UVC_HDR_PTS != 0 {
             let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
             if frame_pts.is_some_and(|first| first != pts) {
-                return None;
+                pts_inconsistent = true;
+            } else {
+                frame_pts = Some(pts);
             }
-            frame_pts = Some(pts);
         }
         if flags & UVC_HDR_SCR != 0 {
             let scr = body.get(scr_offset..scr_offset + 6)?;
@@ -423,7 +434,7 @@ fn parse_timing_sample(buf: &[u8], format: u32) -> Option<UvcTimingSample> {
     };
     Some(UvcTimingSample {
         fid,
-        pts: frame_pts,
+        pts: if pts_inconsistent { None } else { frame_pts },
         host_ns,
         host_sof,
         scr_stc,
@@ -793,12 +804,14 @@ impl UvcClockTelemetry {
 /// A record may cross any payload boundary. Unknown items are skipped by their
 /// whole size, including opaque bytes that resemble a known item. Validate the
 /// entire stream before returning evidence: malformed tails, UVC errors,
-/// missing `EOH` (extended `BFH[k]` headers), still-image `STI` packets,
-/// conflicting frame IDs, conflicting intra-frame `PTS` values, continuation
-/// after EOF, truncated standard items, and contradictory duplicate items make
-/// the whole frame `None`. `SCR` may advance across microframes within a single
-/// frame and is not required to stay constant. EOF itself is optional. Assembly
-/// is local to this call, never shared across V4L2 frame buffers.
+/// still-image `STI` packets, conflicting frame IDs, continuation after EOF,
+/// truncated standard items, and contradictory duplicate items make the whole
+/// frame `None`. `EOH=0` and intra-frame `PTS`/`SCR` changes (including
+/// mid-frame shifts or reverts) are tolerated to match Linux `uvcvideo` and
+/// shipping Windows Hello hardware (such as Logitech BRIO `046d:085e`, which
+/// emits `EOH=0` and shifts `PTS` mid-frame while keeping `FID` and
+/// `FrameIllumination` constant). EOF itself is optional. Assembly is local to
+/// this call, never shared across V4L2 frame buffers.
 ///
 /// Returns `Some(ParsedFrameMetadata { illumination: None, capture_stats: None })`
 /// for a well-formed frame carrying no recognized standard items.
@@ -809,7 +822,6 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
     extra.try_reserve_exact(buf.len()).ok()?;
     let mut at = 0usize;
     let mut fid = None;
-    let mut frame_pts = None;
     let mut ended = false;
     while at < buf.len() {
         let body_start = at.checked_add(UVC_META_BUF_HEADER)?;
@@ -819,14 +831,10 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
         let length = usize::from(buf[at + 10]);
         let flags = buf[at + 11];
         // A header shorter than its own two mandatory bytes is not a header.
-        // UVC 1.50 Table 2-6 requires EOH=1 on single-byte BFH[0] headers
-        // (EOH=0 introduces extra BFH[k] bytes before PTS/SCR/TLV), and STI=1
-        // marks still-image packets rather than streaming video frames.
-        if length < 2
-            || flags & UVC_HDR_ERR != 0
-            || flags & UVC_HDR_EOH == 0
-            || flags & UVC_HDR_STI != 0
-        {
+        // STI=1 marks still-image packets rather than streaming video frames.
+        // EOH=0 is accepted to match Linux uvcvideo (`uvc_video_decode_meta`)
+        // and shipping cameras such as Logitech BRIO (`046d:085e`).
+        if length < 2 || flags & UVC_HDR_ERR != 0 || flags & UVC_HDR_STI != 0 {
             return None;
         }
         // An empty preceding image can leave different wire frames in one
@@ -838,13 +846,6 @@ pub fn parse_frame_metadata(buf: &[u8]) -> Option<ParsedFrameMetadata> {
         ended = flags & UVC_HDR_EOF != 0;
         let body_end = body_start.checked_add(length - 2)?;
         let body = buf.get(body_start..body_end)?;
-        if flags & UVC_HDR_PTS != 0 {
-            let pts = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?);
-            if frame_pts.is_some_and(|first| first != pts) {
-                return None;
-            }
-            frame_pts = Some(pts);
-        }
         let standard = (if flags & UVC_HDR_PTS != 0 { 4 } else { 0 })
             + (if flags & UVC_HDR_SCR != 0 { 6 } else { 0 });
         extra.extend_from_slice(body.get(standard..)?);
@@ -2804,9 +2805,19 @@ mod tests {
     }
 
     #[test]
-    fn metadata_rejects_missing_eoh_bit() {
-        let frame = metadata_fragment(&illumination_item(true), 0x0c);
-        assert_eq!(parse_frame_metadata(&frame), None);
+    fn metadata_accepts_brio_style_zero_eoh_headers() {
+        // Shipping Logitech BRIO (046d:085e) firmware leaves EOH=0 (`0x0c`/`0x0d`
+        // mid-frame, `0x1e`/`0x1f` on EOF) with standard 2-byte headers.
+        let lit = metadata_fragment(&illumination_item(true), 0x0d);
+        assert_eq!(
+            parse_frame_metadata(&lit).and_then(|m| m.illumination),
+            Some(Illumination::Lit)
+        );
+        let dark = metadata_fragment(&illumination_item(false), 0x1e);
+        assert_eq!(
+            parse_frame_metadata(&dark).and_then(|m| m.illumination),
+            Some(Illumination::Dark)
+        );
     }
 
     #[test]
@@ -2816,16 +2827,55 @@ mod tests {
     }
 
     #[test]
-    fn metadata_rejects_conflicting_intra_frame_pts() {
+    fn metadata_accepts_intra_frame_pts_shift_while_timing_invalidates_pts() {
+        // Logitech BRIO shifts PTS mid-frame (and briefly reverts before EOF)
+        // while keeping FID and MetadataId_FrameIllumination constant. Include
+        // a leading no-PTS packet and end on the initial PTS (`None -> 100 ->
+        // 200 -> 100`) so sticky `pts_inconsistent` cannot be cleared by a
+        // later matching packet.
         let item = illumination_item(true);
-        let mut frame = metadata_fragment_with_clocks(&item[..8], 0x84, Some(100), None);
+        let mut frame = metadata_fragment_with_clocks(&[], 0x01, None, None);
         frame.extend(metadata_fragment_with_clocks(
-            &item[8..],
-            0x84 | 0x02,
-            Some(200),
-            None,
+            &item,
+            0x0d,
+            Some(100),
+            Some([1, 0, 0, 0, 1, 0]),
         ));
-        assert_eq!(parse_frame_metadata(&frame), None);
+        frame.extend(metadata_fragment_with_clocks(
+            &item,
+            0x0d,
+            Some(200),
+            Some([2, 0, 0, 0, 2, 0]),
+        ));
+        frame.extend(metadata_fragment_with_clocks(
+            &item,
+            0x1f,
+            Some(100),
+            Some([3, 0, 0, 0, 3, 0]),
+        ));
+        let parsed = parse_frame_metadata(&frame).expect("consistent FID and illumination");
+        assert_eq!(parsed.illumination, Some(Illumination::Lit));
+        let timing = parse_uvc_timing_sample(&frame).expect("timing preserves FID and SCR");
+        assert_eq!(timing.fid, 1);
+        assert_eq!(timing.pts, None);
+        assert_eq!(timing.scr_stc, Some(1));
+        assert_eq!(timing.scr_sof, Some(1));
+
+        // Contradictory illumination records on an EOH=0 + PTS-shift frame must
+        // still fail closed.
+        let mut conflicting = metadata_fragment_with_clocks(
+            &illumination_item(true),
+            0x0d,
+            Some(100),
+            Some([1, 0, 0, 0, 1, 0]),
+        );
+        conflicting.extend(metadata_fragment_with_clocks(
+            &illumination_item(false),
+            0x1f,
+            Some(200),
+            Some([2, 0, 0, 0, 2, 0]),
+        ));
+        assert_eq!(parse_frame_metadata(&conflicting), None);
     }
 
     #[test]
@@ -2846,19 +2896,60 @@ mod tests {
     #[test]
     fn fuzz_seeds_cover_new_uvc_header_rejection_and_acceptance_paths() {
         let missing_eoh = include_bytes!("../../../fuzz/seeds/uvc_illumination/missing-eoh-lit");
-        assert_eq!(parse_frame_metadata(missing_eoh), None);
+        assert_eq!(
+            parse_frame_metadata(missing_eoh).and_then(|m| m.illumination),
+            Some(Illumination::Lit)
+        );
+        assert_eq!(
+            parse_uvc_timing_sample(missing_eoh).and_then(|t| t.pts),
+            Some(100)
+        );
 
         let sti = include_bytes!("../../../fuzz/seeds/uvc_illumination/sti-still-image-lit");
         assert_eq!(parse_frame_metadata(sti), None);
 
         let conflicting_pts =
             include_bytes!("../../../fuzz/seeds/uvc_illumination/conflicting-pts-lit");
-        assert_eq!(parse_frame_metadata(conflicting_pts), None);
+        assert_eq!(
+            parse_frame_metadata(conflicting_pts).and_then(|m| m.illumination),
+            Some(Illumination::Lit)
+        );
+        let timing = parse_uvc_timing_sample(conflicting_pts)
+            .expect("conflicting PTS preserves timing frame with pts=None");
+        assert_eq!(timing.pts, None);
 
         let matching_pts =
             include_bytes!("../../../fuzz/seeds/uvc_illumination/matching-pts-advancing-scr-lit");
         let parsed = parse_frame_metadata(matching_pts).expect("matching PTS with advancing SCR");
         assert_eq!(parsed.illumination, Some(Illumination::Lit));
+
+        let brio_seed =
+            include_bytes!("../../../fuzz/seeds/uvc_illumination/brio-no-eoh-pts-shift-lit.bin");
+        // Verify every packet in the committed seed actually has EOH=0.
+        assert_eq!(brio_seed.len(), 4 * 38);
+        for (pkt_idx, pkt) in brio_seed.chunks_exact(38).enumerate() {
+            assert_eq!(pkt[10], 28, "pkt {pkt_idx} header length");
+            assert_eq!(pkt[11] & 0x80, 0, "pkt {pkt_idx} must keep EOH=0");
+        }
+        assert_eq!(
+            parse_frame_metadata(brio_seed),
+            Some(ParsedFrameMetadata {
+                illumination: Some(Illumination::Lit),
+                capture_stats: None,
+            })
+        );
+        assert_eq!(
+            parse_uvc_timing_sample(brio_seed),
+            Some(UvcTimingSample {
+                fid: 1,
+                pts: None,
+                host_ns: 1_000_000,
+                host_sof: 100,
+                scr_stc: Some(3_922_957_400),
+                scr_sof: Some(100),
+                scr_reserved_nonzero: false,
+            })
+        );
     }
 
     #[test]

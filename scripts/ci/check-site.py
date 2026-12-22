@@ -101,7 +101,7 @@ def _resolve_site_rel_path(page_rel: Path, url_part: str) -> tuple[str | None, s
     """
     clean = _normalize_local_url(url_part)
     if not clean:
-        return None, None
+        return page_rel.as_posix(), None
     is_dir_ref = clean.endswith("/") or clean in (".", "..")
     if clean.startswith("/"):
         joined = PurePosixPath(clean.lstrip("/"))
@@ -351,11 +351,20 @@ def _check_robots_and_sitemap(site: Path, indexable_canonicals: set[str]) -> lis
     errors: list[str] = []
     robots_text = (site / "robots.txt").read_text(encoding="utf-8")
     expected_sitemap = f"Sitemap: {CANONICAL_PREFIX}sitemap.xml"
-    if expected_sitemap not in robots_text:
-        errors.append(f"site/robots.txt missing {expected_sitemap!r}")
-    for line in robots_text.splitlines():
-        if line.strip().lower() == "disallow: /":
+    has_sitemap = False
+    for raw_line in robots_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        name, val = line.split(":", 1)
+        name_l = name.strip().lower()
+        val_s = val.strip()
+        if name_l == "sitemap" and val_s == f"{CANONICAL_PREFIX}sitemap.xml":
+            has_sitemap = True
+        if name_l == "disallow" and val_s == "/":
             errors.append("site/robots.txt blocks crawling with 'Disallow: /'")
+    if not has_sitemap:
+        errors.append(f"site/robots.txt missing {expected_sitemap!r}")
 
     sitemap_text = (site / "sitemap.xml").read_text(encoding="utf-8")
     try:

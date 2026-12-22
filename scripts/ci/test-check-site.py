@@ -333,7 +333,10 @@ class SiteParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             copy_minimal_repo(repo)
-            (repo / "site/robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+            (repo / "site/robots.txt").write_text(
+                "User-agent: *\nDisallow: / #maintenance\n",
+                encoding="utf-8",
+            )
             (repo / "site/sitemap.xml").write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -351,6 +354,20 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("sitemap.xml missing canonical" in e for e in errs), errs)
             self.assertTrue(any("_headers" in e and "default-src" in e for e in errs), errs)
             self.assertTrue(any("x-content-type-options" in e for e in errs), errs)
+
+    def test_query_only_internal_link_resolves_to_current_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            html_path = repo / "site/compare/index.html"
+            html_path.write_text(
+                html_path.read_text(encoding="utf-8").replace(
+                    "</body>",
+                    '<a href="?view=compact">Compact</a></body>',
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_site.check_site(repo), [])
 
 
 class PagesWorkflowContractTests(unittest.TestCase):

@@ -188,7 +188,7 @@ irlume keyring status</code></pre>
             For KWallet, your KDE Wallet password must match your login password and <code class="inline-code">kwallet-pam</code> (<code class="inline-code">pam_kwallet5.so</code>) must be installed. Fedora, Arch, and Debian ship <code class="inline-code">plasmalogin</code> with both auth and session lines; on stock openSUSE, add <code class="inline-code">-auth optional pam_kwallet5.so</code> and <code class="inline-code">-session optional pam_kwallet5.so</code>.
           </p>
           <p>
-            Fingerprint companion logins (<code class="inline-code">pam_fprintd.so</code> wired via <code class="inline-code">irlume fingerprint enable</code>) also release the sealed secret on irlume's <code class="inline-code">session optional pam_irlume.so reseal</code> line. Screen unlock opens no new session, so manually locking your wallet stays respected.
+            Fingerprint companion logins (<code class="inline-code">pam_fprintd.so</code> wired via <code class="inline-code">irlume fingerprint enable</code>) also release the sealed secret on irlume's <code class="inline-code">session optional pam_irlume.so reseal</code> line. On KDE Plasma, cold-boot fingerprint login unlocks KWallet only when armed with a <strong>KDE wallet-key envelope</strong> (<code class="inline-code">irlume-kwallet-init</code>); a login-password envelope delivers to GNOME Keyring's control socket rather than KWallet. Screen unlock opens no new session, so manually locking your wallet stays respected.
           </p>
 
           <h2 id="warnings">Important caveats and security boundary</h2>

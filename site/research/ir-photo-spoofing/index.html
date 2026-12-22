@@ -157,7 +157,7 @@
           <div class="callout callout-warn">
             <div class="callout-title">Scope disclosure: engineering self-test, not iBeta certification</div>
             <p>
-              These runs follow ISO/IEC 30107-3 metrics and protocol structure (APCER and BPCER with Wilson 95% confidence intervals) so results stay reproducible on user hardware. They are self-administered single-operator tests, not an accredited lab certification.
+              These runs follow ISO/IEC 30107-3 metrics and protocol structure (APCER and BPCER with Clopper-Pearson exact-binomial 95% confidence intervals) so results stay reproducible on user hardware. They are self-administered single-operator tests, not an accredited lab certification.
             </p>
           </div>
 
@@ -253,7 +253,8 @@
           <p>
             Every claim above maps to commands in <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/PAD_SELFTEST.md" target="_blank" rel="noopener noreferrer">docs/security/PAD_SELFTEST.md</a> and <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">docs/security/VERIFY.md</a>. Stop <code class="inline-code">irlumed</code> first, then run the capture and report harness against your own camera:
           </p>
-          <pre class="cmd-pre"><code>export ORT_DYLIB_PATH=/usr/lib64/libonnxruntime.so
+          <pre class="cmd-pre"><code>export IRLUME_DEV=1
+export ORT_DYLIB_PATH=/usr/lib64/libonnxruntime.so
 DET=models/face_detection_yunet_2023mar.onnx
 LOG=pad-$(git rev-parse --short HEAD).jsonl
 irlume padcapture --species bonafide     --kind bonafide --det "$DET" --out "$LOG" --n 10

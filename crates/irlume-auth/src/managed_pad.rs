@@ -856,6 +856,41 @@ pub(super) fn run_speculative_pair_identity(
     }
 }
 
+fn join_speculative_worker<T>(worker: std::thread::ScopedJoinHandle<'_, T>) -> Option<T> {
+    match worker.join() {
+        Ok(result) => Some(result),
+        Err(_) => {
+            irlume_common::dlog!(
+                "[managed-pad] speculative Vote-4 worker panicked; falling back to Vote-5 materialization"
+            );
+            None
+        }
+    }
+}
+
+fn join_speculative_worker_with_drain<T>(
+    mut worker: Option<std::thread::ScopedJoinHandle<'_, T>>,
+    both_captures_ok: bool,
+    drain_while: impl FnOnce(&mut dyn FnMut()) -> irlume_common::Result<()>,
+) -> (Option<T>, Option<irlume_common::Error>) {
+    let mut speculative_result = None;
+    let mut join_drain_error = None;
+    if both_captures_ok && worker.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        let mut join_once = || {
+            if let Some(handle) = worker.take() {
+                speculative_result = join_speculative_worker(handle);
+            }
+        };
+        if let Err(error) = drain_while(&mut join_once) {
+            join_drain_error = Some(error);
+        }
+    }
+    if let Some(handle) = worker.take() {
+        speculative_result = join_speculative_worker(handle);
+    }
+    (speculative_result, join_drain_error)
+}
+
 pub(crate) fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
     match evidence {
         PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
@@ -1809,6 +1844,7 @@ impl Engine {
             None
         };
         let mut speculative_result: Option<SpeculativeIdentityResult> = None;
+        let mut join_drain_error: Option<irlume_common::Error> = None;
         let (rgb_result, ir_result) = std::thread::scope(|scope| {
             let worker = pending_speculative.map(|candidate| {
                 let active = SpeculativeActiveCheck {
@@ -1859,21 +1895,36 @@ impl Engine {
                     frame
                 },
             );
-            if let Some(worker) = worker {
-                match worker.join() {
-                    Ok(result) => speculative_result = Some(result),
-                    Err(_) => {
-                        irlume_common::dlog!(
-                            "[managed-pad] speculative Vote-4 worker panicked; falling back to Vote-5 materialization"
-                        );
-                    }
-                }
-            }
+            // When inter-vote drain retention lets `capture_pair_with` return
+            // before Vote 4's speculative embedding finishes, keep draining
+            // both held V4L2 queues while joining `worker` so neither ring
+            // overflows before Vote 5 processing begins.
+            let (joined_result, joined_drain_error) = join_speculative_worker_with_drain(
+                worker,
+                rgb_result.is_ok() && ir_result.is_ok(),
+                |join_once| irlume_camera::process_pair_while_draining(rgb, ir, join_once),
+            );
+            speculative_result = joined_result;
+            join_drain_error = joined_drain_error;
             (rgb_result, ir_result)
         });
+        // Per-stream drain faults already revoke the faulted role inside
+        // `process_pair_while_draining` before cancellation/deadline
+        // precedence runs; keep this pair-level revocation for preflight or
+        // post-processing lease faults that surface without a stream drain error.
+        if let Some(error) = &join_drain_error {
+            if fault_revokes_rate_evidence(error) {
+                rgb.invalidate_rate_evidence();
+                ir.invalidate_rate_evidence();
+            }
+        }
         self.check_request_active()?;
         // A simultaneous failure on the other stream cannot hide cancellation.
-        let errors = [rgb_result.as_ref().err(), ir_result.as_ref().err()];
+        let errors = [
+            rgb_result.as_ref().err(),
+            ir_result.as_ref().err(),
+            join_drain_error.as_ref(),
+        ];
         if errors
             .iter()
             .flatten()
@@ -1898,6 +1949,9 @@ impl Engine {
         };
         let rgb_frame = rgb_result.map_err(capture_error)?;
         let (ir_frame, ir_stats) = ir_result.map_err(capture_error)?;
+        if let Some(error) = join_drain_error {
+            return Err(capture_error(error));
+        }
         let contract = mode.runtime_contract.as_ref().ok_or_else(|| {
             transport_error(
                 mode,
@@ -2010,5 +2064,193 @@ impl Engine {
             Ok(prepared)
         })
         .map_err(capture_error)?
+    }
+}
+
+#[cfg(test)]
+mod speculative_join_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn slow_in_flight_worker_joins_inside_pair_drain() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let drain_active = Arc::new(AtomicBool::new(false));
+        let worker_saw_drain = Arc::new(AtomicBool::new(false));
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+
+        let (result, drain_err) = std::thread::scope(|scope| {
+            let draining = Arc::clone(&drain_active);
+            let saw = Arc::clone(&worker_saw_drain);
+            let worker = scope.spawn(move || {
+                release_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("release signal from pair drain");
+                saw.store(draining.load(Ordering::Acquire), Ordering::Release);
+                7usize
+            });
+            join_speculative_worker_with_drain(Some(worker), true, |join_once| {
+                drain_calls.fetch_add(1, Ordering::AcqRel);
+                drain_active.store(true, Ordering::Release);
+                release_tx.send(()).expect("signal worker");
+                join_once();
+                drain_active.store(false, Ordering::Release);
+                Ok(())
+            })
+        });
+
+        assert_eq!(drain_calls.load(Ordering::Acquire), 1);
+        assert!(
+            worker_saw_drain.load(Ordering::Acquire),
+            "cameras must remain drained while an in-flight speculative worker finishes"
+        );
+        assert_eq!(result, Some(7));
+        assert!(drain_err.is_none());
+    }
+
+    #[test]
+    fn already_finished_worker_skips_pair_drain() {
+        let drain_calls = AtomicUsize::new(0);
+        let (result, drain_err) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| 11usize);
+            let deadline = Instant::now() + WAIT_TIMEOUT;
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(worker.is_finished(), "worker must finish before join");
+            join_speculative_worker_with_drain(Some(worker), true, |join_once| {
+                drain_calls.fetch_add(1, Ordering::AcqRel);
+                join_once();
+                Ok(())
+            })
+        });
+        assert_eq!(drain_calls.load(Ordering::Acquire), 0);
+        assert_eq!(result, Some(11));
+        assert!(drain_err.is_none());
+    }
+
+    #[test]
+    fn failed_capture_skips_pair_drain_but_still_joins_worker() {
+        let drain_calls = AtomicUsize::new(0);
+        let (result, drain_err) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                13usize
+            });
+            join_speculative_worker_with_drain(Some(worker), false, |join_once| {
+                drain_calls.fetch_add(1, Ordering::AcqRel);
+                join_once();
+                Ok(())
+            })
+        });
+        assert_eq!(drain_calls.load(Ordering::Acquire), 0);
+        assert_eq!(result, Some(13));
+        assert!(drain_err.is_none());
+    }
+
+    #[test]
+    fn absent_worker_skips_pair_drain() {
+        let drain_calls = AtomicUsize::new(0);
+        let (result, drain_err): (Option<usize>, _) =
+            join_speculative_worker_with_drain(None, true, |join_once| {
+                drain_calls.fetch_add(1, Ordering::AcqRel);
+                join_once();
+                Ok(())
+            });
+        assert_eq!(drain_calls.load(Ordering::Acquire), 0);
+        assert_eq!(result, None);
+        assert!(drain_err.is_none());
+    }
+
+    #[test]
+    fn drain_preflight_error_before_callback_still_joins_worker_and_catches_panic() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (result, drain_err) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                release_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("release signal after preflight refusal");
+                19usize
+            });
+            join_speculative_worker_with_drain(Some(worker), true, |_join_once| {
+                release_tx.send(()).expect("signal worker");
+                Err(irlume_common::Error::Preempted("cancelled".into()))
+            })
+        });
+        assert_eq!(result, Some(19));
+        assert!(matches!(
+            drain_err,
+            Some(irlume_common::Error::Preempted(_))
+        ));
+
+        // Even if the worker panics after drain preflight refuses without running
+        // the callback, the fallback join catches the panic cleanly.
+        let (release_panic_tx, release_panic_rx) = mpsc::channel();
+        let (panic_res, panic_drain_err): (Option<usize>, _) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                release_panic_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("release signal for panicking worker");
+                panic!("simulated worker panic after preflight refusal");
+            });
+            join_speculative_worker_with_drain(Some(worker), true, |_join_once| {
+                release_panic_tx.send(()).expect("signal panicking worker");
+                Err(irlume_common::Error::DeadlineExpired)
+            })
+        });
+        assert_eq!(panic_res, None);
+        assert!(matches!(
+            panic_drain_err,
+            Some(irlume_common::Error::DeadlineExpired)
+        ));
+    }
+
+    #[test]
+    fn worker_panic_inside_drain_returns_none_without_unwinding() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (result, drain_err): (Option<usize>, _) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                release_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("release signal from drain");
+                panic!("simulated Vote-4 embedding panic");
+            });
+            join_speculative_worker_with_drain(Some(worker), true, |join_once| {
+                release_tx.send(()).expect("signal panicking worker");
+                join_once();
+                Ok(())
+            })
+        });
+        assert_eq!(result, None);
+        assert!(drain_err.is_none());
+    }
+
+    #[test]
+    fn drain_transport_or_privacy_error_propagates_after_joining_worker() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (result, drain_err) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                release_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("release signal from drain");
+                23usize
+            });
+            join_speculative_worker_with_drain(Some(worker), true, |join_once| {
+                release_tx.send(()).expect("signal worker");
+                join_once();
+                Err(irlume_common::Error::PrivacyShutter(
+                    "/dev/video2: shutter engaged".into(),
+                ))
+            })
+        });
+        assert_eq!(result, Some(23));
+        assert!(matches!(
+            drain_err,
+            Some(irlume_common::Error::PrivacyShutter(_))
+        ));
     }
 }

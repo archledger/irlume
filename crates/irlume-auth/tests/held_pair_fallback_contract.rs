@@ -441,3 +441,65 @@ fn fresh_pair_enroll_and_non_managed_auth_allow_one_washout_retry_while_assess_p
         .expect("managed settle drain");
     assert!(m_apply < m_rgb && m_rgb < m_ir && m_ir < m_vit && m_vit < m_settle);
 }
+
+#[test]
+fn managed_speculative_worker_join_drains_held_pair_and_preserves_error_precedence() {
+    let managed_src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/managed_pad.rs"))
+            .expect("read managed_pad.rs");
+    let sample = function(
+        &managed_src,
+        "    fn prepare_managed_concurrent_sample(",
+        "\n}\n",
+    );
+    assert!(
+        !sample.contains("worker.join()"),
+        "prepare_managed_concurrent_sample must not block on bare worker.join() outside paired drain"
+    );
+    let join_call = sample
+        .find("join_speculative_worker_with_drain(")
+        .expect("join_speculative_worker_with_drain call");
+    let drain_call = sample
+        .find("irlume_camera::process_pair_while_draining(rgb, ir, join_once)")
+        .expect("process_pair_while_draining wrapper for speculative join");
+    let revoke_block = sample
+        .find("if let Some(error) = &join_drain_error {")
+        .expect("join_drain_error ADR-0021 rate revocation block");
+    let revoke_rgb = sample
+        .find("rgb.invalidate_rate_evidence();")
+        .expect("rgb.invalidate_rate_evidence on join drain fault");
+    let revoke_ir = sample
+        .find("ir.invalidate_rate_evidence();")
+        .expect("ir.invalidate_rate_evidence on join drain fault");
+    let check_active = sample
+        .find("self.check_request_active()?;")
+        .expect("check_request_active after join drain revocation");
+    let cancel_precedence = sample
+        .find("join_drain_error.as_ref()")
+        .expect("join_drain_error in Preempted/DeadlineExpired precedence array");
+    let propagate_err = sample
+        .find("if let Some(error) = join_drain_error {")
+        .expect("join_drain_error propagation via capture_error");
+    let windows_advance = sample
+        .find("windows.advance(")
+        .expect("windows.advance after join_drain_error check");
+    let process_sample = sample
+        .find("irlume_camera::process_pair_while_draining(rgb, ir, || {")
+        .expect("sample processing paired drain");
+    assert!(
+        sample[revoke_block..check_active].contains("fault_revokes_rate_evidence(error)"),
+        "join_drain_error rate revocation must stay gated by fault_revokes_rate_evidence"
+    );
+    assert!(
+        join_call < drain_call
+            && drain_call < revoke_block
+            && revoke_block < revoke_rgb
+            && revoke_rgb < revoke_ir
+            && revoke_ir < check_active
+            && check_active < cancel_precedence
+            && cancel_precedence < propagate_err
+            && propagate_err < windows_advance
+            && windows_advance < process_sample,
+        "speculative worker join must drain both streams, revoke ADR-0021 rate evidence on non-cancellation drain faults before check_request_active, honor cancellation/deadline precedence, and propagate drain faults before windows.advance and Vote 5 processing"
+    );
+}

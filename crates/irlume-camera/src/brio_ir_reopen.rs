@@ -99,6 +99,20 @@ impl Default for BrioIrCloseTracker {
     }
 }
 
+/// Result of evaluating whether a Logitech BRIO IR open falls inside the
+/// rapid-reopen cooldown window and how many extra discards remain to reach
+/// [`BRIO_IR_REOPEN_AE_SETTLE_FRAMES`].
+///
+/// Separating `rapid_reopen` from `remaining_discards` lets callers clear
+/// retained pre-settle frames (`seq <= 23`) even when the paired rate fill
+/// already observed `24..=33` frames (`remaining_discards == 0`), while
+/// leaving non-rapid reopens and fully settled retained tails untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReopenSettlePlan {
+    pub(crate) rapid_reopen: bool,
+    pub(crate) remaining_discards: usize,
+}
+
 impl BrioIrCloseTracker {
     pub(crate) fn new() -> Self {
         Self::with_capacity_limit(MAX_TRACKED_KEYS)
@@ -143,22 +157,25 @@ impl BrioIrCloseTracker {
         entries.insert(key, now);
     }
 
-    pub(crate) fn remaining_reopen_discards(
+    pub(crate) fn reopen_settle_plan(
         &self,
         enabled: bool,
         key: Option<&BrioIrReopenKey>,
         now: Instant,
         observed_in_epoch: u64,
-    ) -> usize {
+    ) -> ReopenSettlePlan {
         if !enabled {
-            return 0;
+            return ReopenSettlePlan {
+                rapid_reopen: false,
+                remaining_discards: 0,
+            };
         }
         let Some(key) = key else {
-            return 0;
+            return ReopenSettlePlan {
+                rapid_reopen: false,
+                remaining_discards: 0,
+            };
         };
-        if observed_in_epoch >= BRIO_IR_REOPEN_AE_SETTLE_FRAMES {
-            return 0;
-        }
         let last_close = self
             .entries
             .lock()
@@ -166,12 +183,36 @@ impl BrioIrCloseTracker {
             .get(key)
             .copied();
         let Some(last_close) = last_close else {
-            return 0;
+            return ReopenSettlePlan {
+                rapid_reopen: false,
+                remaining_discards: 0,
+            };
         };
         if now.saturating_duration_since(last_close) >= BRIO_IR_REOPEN_COOLDOWN {
-            return 0;
+            return ReopenSettlePlan {
+                rapid_reopen: false,
+                remaining_discards: 0,
+            };
         }
-        usize::try_from(BRIO_IR_REOPEN_AE_SETTLE_FRAMES - observed_in_epoch).unwrap_or(usize::MAX)
+        let remaining_discards =
+            usize::try_from(BRIO_IR_REOPEN_AE_SETTLE_FRAMES.saturating_sub(observed_in_epoch))
+                .unwrap_or(usize::MAX);
+        ReopenSettlePlan {
+            rapid_reopen: true,
+            remaining_discards,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_reopen_discards(
+        &self,
+        enabled: bool,
+        key: Option<&BrioIrReopenKey>,
+        now: Instant,
+        observed_in_epoch: u64,
+    ) -> usize {
+        self.reopen_settle_plan(enabled, key, now, observed_in_epoch)
+            .remaining_discards
     }
 
     pub(crate) fn clear(&self) {
@@ -477,13 +518,29 @@ mod tests {
             tracker.remaining_reopen_discards(true, Some(&key), t0 + Duration::from_secs(5), 12),
             0
         );
-        // 5. Cold 30-delta fill (observed >= 24)
-        for observed in [24, 32, 38] {
+        // 5. Rapid reopen with >= 24 frames observed owes 0 discards yet still
+        // reports rapid_reopen=true so callers can evict retained seq<=23 frames.
+        for observed in [24, 28, 32, 34, 38] {
+            assert_eq!(
+                tracker.reopen_settle_plan(true, Some(&key), t0, observed),
+                ReopenSettlePlan {
+                    rapid_reopen: true,
+                    remaining_discards: 0,
+                }
+            );
             assert_eq!(
                 tracker.remaining_reopen_discards(true, Some(&key), t0, observed),
                 0
             );
         }
+        // Idle reopen reports rapid_reopen=false even when observed >= 24.
+        assert_eq!(
+            tracker.reopen_settle_plan(true, Some(&key), t0 + BRIO_IR_REOPEN_COOLDOWN, 28),
+            ReopenSettlePlan {
+                rapid_reopen: false,
+                remaining_discards: 0,
+            }
+        );
 
         // Monotonic clock edge: now earlier than recorded close must not panic
         // and uses saturating_duration_since (Duration::ZERO < cooldown).

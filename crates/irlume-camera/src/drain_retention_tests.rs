@@ -533,6 +533,7 @@ fn probe_retention_preserves_newest_anchored_age_while_drain_front_trims() {
         probe_copy.push_back(RetainedFrame {
             payload: frame.payload.clone(),
             from_drain: false,
+            sound_observation: frame.sound_observation,
             facts: frame.facts.clone(),
             sequence: frame.sequence,
             timestamp: frame.timestamp,

@@ -59,6 +59,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Accept standard 2-byte UVC metadata headers with `EOH=0` and mid-frame `PTS`
+  transitions in `ir_metadata::parse_frame_metadata`,
+  `parse_uvc_timing_sample`, and `parse_uvch_timing_sample`, matching Linux
+  `uvcvideo` (`uvc_video_decode_meta`) and restoring `UVCM` illumination
+  provenance and concurrent capture on Logitech BRIO (`046d:085e`) after
+  `#1606`, while invalidating only `pts` (`None`) in clock telemetry when
+  intra-frame `PTS` shifts and keeping `ERR`, `STI`, `FID`, `EOF`, and strict
+  TLV validation fail-closed.
+
 - Stop camera tuning at safe boundaries on disconnect, a waiting login or
   deadline expiry. Report unconfirmed stream stops in status, Diagnostics
   and the TUI. Label the RGB recognition test and distinguish it from the
@@ -80,9 +89,10 @@ All notable changes to irlume are documented here. This project adheres to
   non-clobbering restore semantics.
 
 - Harden UVC 1.50 payload metadata parsing (`ir_metadata::parse_frame_metadata`)
-  by failing closed on missing `EOH` (`0x80`), still-image `STI` (`0x20`)
-  packets, and conflicting intra-frame `PTS` timestamps while allowing `SCR` to
-  advance across microframes.
+  by failing closed on still-image `STI` (`0x20`) packets while allowing
+  intra-frame `SCR` advances across microframes (relaxing the initial `#1606`
+  `EOH=0` and intra-frame `PTS` rejections above for Logitech BRIO
+  compatibility).
 
 - Recover stale RGB and IR camera controls left behind by prior video-call or
   streaming tools using readback-confirmed, quiescence-gated RAII guards

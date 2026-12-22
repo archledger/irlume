@@ -192,25 +192,26 @@ fn parse_uvc_timing_sample_extracts_seeds_and_first_valid_scr_packet() {
 fn parse_uvc_timing_sample_rejects_empty_and_malformed_frames() {
     assert_eq!(parse_uvc_timing_sample(&[]), None);
 
-    // Existing malformed UVC header seeds.
-    assert_eq!(
-        parse_uvc_timing_sample(include_bytes!(
-            "../../../../../fuzz/seeds/uvc_illumination/missing-eoh-lit"
-        )),
-        None
-    );
+    // Shipping cameras such as Logitech BRIO emit EOH=0 (`missing-eoh-lit`) and
+    // shift PTS mid-frame (`conflicting-pts-lit`); only STI remains malformed.
+    let no_eoh = parse_uvc_timing_sample(include_bytes!(
+        "../../../../../fuzz/seeds/uvc_illumination/missing-eoh-lit"
+    ))
+    .expect("EOH=0 frame is accepted");
+    assert_eq!(no_eoh.fid, 0);
+    assert_eq!(no_eoh.pts, Some(100));
     assert_eq!(
         parse_uvc_timing_sample(include_bytes!(
             "../../../../../fuzz/seeds/uvc_illumination/sti-still-image-lit"
         )),
         None
     );
-    assert_eq!(
-        parse_uvc_timing_sample(include_bytes!(
-            "../../../../../fuzz/seeds/uvc_illumination/conflicting-pts-lit"
-        )),
-        None
-    );
+    let shifted_pts = parse_uvc_timing_sample(include_bytes!(
+        "../../../../../fuzz/seeds/uvc_illumination/conflicting-pts-lit"
+    ))
+    .expect("intra-frame PTS shift keeps frame while invalidating pts");
+    assert_eq!(shifted_pts.fid, 0);
+    assert_eq!(shifted_pts.pts, None);
 
     // length < 2
     let mut short_len = vec![0u8; 12];
@@ -241,6 +242,76 @@ fn parse_uvc_timing_sample_rejects_empty_and_malformed_frames() {
     short_scr[10] = 11; // claims PTS+SCR (12 bytes) in only 11
     short_scr.pop();
     assert_eq!(parse_uvc_timing_sample(&short_scr), None);
+}
+
+#[test]
+fn uvch_and_telemetry_handle_eoh_zero_and_sticky_pts_shifts() {
+    // UVCH carries camera bHeaderLength=28 even after uvcvideo strips the 16 B
+    // vendor extension; test EOH=0 and sticky `None -> 100 -> 200 -> 100` PTS.
+    let mut uvch = Vec::new();
+    // Packet 0: EOH=0, FID=1, no PTS/SCR, claimed vendor len=18 (0 B copied in UVCH).
+    uvch.extend_from_slice(&1_000_000u64.to_le_bytes());
+    uvch.extend_from_slice(&10u16.to_le_bytes());
+    uvch.push(18);
+    uvch.push(0x01);
+    for (host_ns, host_sof, flags, pts, stc, scr_sof) in [
+        (2_000_000u64, 15u16, 0x0du8, 100u32, 300_000u32, 12u16),
+        (3_000_000, 16, 0x0d, 200, 330_000, 13),
+        (4_000_000, 17, 0x1f, 100, 360_000, 14),
+    ] {
+        uvch.extend_from_slice(&host_ns.to_le_bytes());
+        uvch.extend_from_slice(&host_sof.to_le_bytes());
+        uvch.push(28); // bHeaderLength includes 16 B stripped by uvcvideo
+        uvch.push(flags);
+        uvch.extend_from_slice(&pts.to_le_bytes());
+        uvch.extend_from_slice(&encode_scr(stc, scr_sof));
+    }
+    let shifted_uvch = parse_uvch_timing_sample(&uvch).expect("UVCH EOH=0 + PTS shift");
+    assert_eq!(
+        shifted_uvch,
+        UvcTimingSample {
+            fid: 1,
+            pts: None,
+            host_ns: 2_000_000,
+            host_sof: 15,
+            scr_stc: Some(300_000),
+            scr_sof: Some(12),
+            scr_reserved_nonzero: false,
+        }
+    );
+
+    // UvcClockTelemetry clears device_delay_ns on pts=None without latching
+    // pts_wrap on a later low PTS, while FID and SCR transport/slope continue.
+    let mut telemetry = UvcClockTelemetry::new(30_000_000);
+    telemetry.observe(UvcTimingSample {
+        fid: 0,
+        pts: Some(29_500_000),
+        host_ns: 1_000_000,
+        host_sof: 10,
+        scr_stc: Some(29_800_000),
+        scr_sof: Some(8),
+        scr_reserved_nonzero: false,
+    });
+    assert!(telemetry.snapshot().device_delay_ns.is_some());
+    telemetry.observe(shifted_uvch);
+    let mid = telemetry.snapshot();
+    assert_eq!(mid.device_delay_ns, None);
+    assert_eq!(mid.transport_delay_ms, Some(3));
+    assert_eq!(mid.fid_alternations, 1);
+    assert_eq!(mid.accum_sof_ms, 4);
+    telemetry.observe(UvcTimingSample {
+        fid: 0,
+        pts: Some(100_000),
+        host_ns: 35_000_000,
+        host_sof: 48,
+        scr_stc: Some(1_290_000),
+        scr_sof: Some(45),
+        scr_reserved_nonzero: false,
+    });
+    let after = telemetry.snapshot();
+    assert_eq!(after.pts_wrap, None);
+    assert_eq!(after.fid_alternations, 2);
+    assert_eq!(after.accum_sof_ms, 37);
 }
 
 #[test]

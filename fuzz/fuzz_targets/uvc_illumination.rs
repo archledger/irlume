@@ -222,8 +222,8 @@ fuzz_target!(|data: &[u8]| {
     identity.descriptors[18 + 44 + 9 + 9 + 4] ^= 1;
     assert_ne!(first, identity.descriptor_fingerprint());
     let chunk = usize::from(data[0]) % 243 + 1;
-    // Select FID independently of the illumination bit used below.
-    let flags = 0x80 | (data[0] & 0x0c) | ((data[0] >> 4) & 1);
+    // Select FID and EOH independently of the illumination bit used below.
+    let flags = (data[0] & 0x8c) | ((data[0] >> 4) & 1);
     // Malformed as well as valid item streams must be partition-independent.
     // Limit transport expansion when the fuzzer chooses one-byte fragments.
     let items = &data[..data.len().min(4096)];
@@ -286,6 +286,41 @@ fuzz_target!(|data: &[u8]| {
     assert!(quirky_timing.scr_reserved_nonzero);
     assert!(quirky_timing.scr_stc.is_none() && quirky_timing.scr_sof.is_none());
     assert_eq!(quirky_timing.pts, Some(quirky_pts));
+
+    // Shipping cameras such as Logitech BRIO emit EOH=0 and shift PTS mid-frame
+    // while keeping FID and FrameIllumination constant: illumination must stay
+    // intact while timing invalidates only `pts`.
+    let brio_flags = 0x0c | (data[0] & 1);
+    let brio_scr_hi =
+        u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)]) & 0x07FF;
+    let brio_pts_a = quirky_pts;
+    let brio_pts_b = quirky_pts.wrapping_add(1_000_000);
+    let mut brio_frame = Vec::new();
+    for (idx, (pts, eof)) in [(brio_pts_a, 0u8), (brio_pts_b, 0x12u8)].into_iter().enumerate() {
+        let mut item = Vec::with_capacity(16);
+        item.extend_from_slice(&[6, 0, 0, 0, 16, 0, 0, 0]);
+        item.extend_from_slice(&u32::from(data[0] & 1).to_le_bytes());
+        item.extend_from_slice(&[0; 4]);
+        brio_frame.extend_from_slice(&[0; 10]);
+        brio_frame.push((12 + item.len()) as u8);
+        brio_frame.push(brio_flags | eof);
+        brio_frame.extend_from_slice(&pts.to_le_bytes());
+        brio_frame.extend_from_slice(&pts.wrapping_add(idx as u32 + 1).to_le_bytes());
+        brio_frame.extend_from_slice(&brio_scr_hi.to_le_bytes());
+        brio_frame.extend_from_slice(&item);
+    }
+    assert_eq!(
+        parse_illumination(&brio_frame),
+        expected,
+        "EOH=0 with mid-frame PTS shift must preserve FrameIllumination"
+    );
+    let brio_timing =
+        parse_uvc_timing_sample(&brio_frame).expect("EOH=0 with mid-frame PTS shift keeps timing");
+    assert_eq!(brio_timing.fid, data[0] & 1);
+    assert_eq!(brio_timing.pts, None);
+    assert_eq!(brio_timing.scr_stc, Some(brio_pts_a.wrapping_add(1)));
+    assert_eq!(brio_timing.scr_sof, Some(brio_scr_hi));
+    assert!(!brio_timing.scr_reserved_nonzero);
 
     // CaptureStats (id = 3, 80 B) combined with FrameIllumination must also
     // decode identically across arbitrary USB payload boundaries.

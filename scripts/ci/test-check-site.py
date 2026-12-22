@@ -58,6 +58,9 @@ class SiteParityTests(unittest.TestCase):
                 "hardware/index.html",
                 "research/ir-photo-spoofing/index.html",
                 "guides/tpm-keyring/index.html",
+                "favicon.ico",
+                "favicon.svg",
+                "assets/og-card.png",
                 "assets/irlume-demo.gif",
                 "assets/tui-step-overview.png",
                 "assets/tui-adv-diagnostics.png",
@@ -358,6 +361,32 @@ class SiteParityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(check_site.check_site(repo), [])
+
+    def test_corrupt_favicon_and_og_image_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            (repo / "site/favicon.ico").write_bytes(b"not an ico")
+            index_path = repo / "site/index.html"
+            index_path.write_text(
+                index_path.read_text(encoding="utf-8").replace(
+                    '<meta property="og:image:width" content="1200">',
+                    '<meta property="og:image:width" content="968">',
+                ),
+                encoding="utf-8",
+            )
+            compare_path = repo / "site/compare/index.html"
+            compare_path.write_text(
+                compare_path.read_text(encoding="utf-8").replace(
+                    '<meta name="twitter:image" content="https://irlume.org/assets/og-card.png">',
+                    "",
+                ),
+                encoding="utf-8",
+            )
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("favicon.ico" in e for e in errs), errs)
+            self.assertTrue(any("og:image:width/height" in e for e in errs), errs)
+            self.assertTrue(any("twitter:image" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

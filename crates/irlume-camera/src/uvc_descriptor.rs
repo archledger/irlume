@@ -1823,6 +1823,26 @@ pub(crate) fn identity_and_connection_from_fd(
     })
 }
 
+/// Resolve only the parent USB device sysfs path (`/devices/...`, no interface
+/// suffix) for an already-opened video descriptor.
+///
+/// Used as a zero-overhead fallback by `usb_open_lock` when strict descriptor
+/// or link-fact parsing returned `None` on a real USB camera, while still
+/// returning an error for non-USB or synthetic endpoints.
+pub(crate) fn usb_devpath_from_fd(fd: std::os::raw::c_int) -> std::io::Result<String> {
+    let (_, dev_dir) = fd_usb_dirs(fd)?;
+    Ok(devpath_from_dev_dir(&dev_dir))
+}
+
+fn devpath_from_dev_dir(dev_dir: &Path) -> String {
+    dev_dir
+        .strip_prefix(crate::hostfs::sys_root())
+        .map(|p| std::path::Path::new("/").join(p))
+        .unwrap_or_else(|_| dev_dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn fd_usb_dirs(fd: std::os::raw::c_int) -> std::io::Result<(PathBuf, PathBuf)> {
     let (major, minor) = device_numbers(fd)?;
     usb_dirs_for_numbers(major, minor)
@@ -1913,12 +1933,7 @@ fn identity_from_dirs_with(
         // `devices/pci0000:00/...` while every other source of the same string
         // says `/devices/pci0000:00/...`. A hardware run is what showed it: the
         // record on disk did not match the path printed beside it.
-        usb_devpath: dev_dir
-            .strip_prefix(crate::hostfs::sys_root())
-            .map(|p| std::path::Path::new("/").join(p))
-            .unwrap_or_else(|_| dev_dir.to_path_buf())
-            .to_string_lossy()
-            .into_owned(),
+        usb_devpath: devpath_from_dev_dir(dev_dir),
     };
     after_read();
     if configuration_from_dirs(iface_dir, dev_dir)? != (configuration, interface_number) {
@@ -6691,6 +6706,39 @@ mod tests {
                 msxu_unit: 8,
                 streaming_interface: 1,
             }))
+        );
+    }
+
+    #[test]
+    fn usb_devpath_from_fd_resolves_parent_usb_device_and_rejects_non_usb() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        let guard = crate::hostfs::test::empty_fixture();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+
+        // Non-USB / missing sysfs node returns Err so non-USB opens stay unlocked.
+        assert!(usb_devpath_from_fd(fd).is_err());
+
+        // A USB node missing strict connection facts (`speed`, `driver`, `idVendor`)
+        // fails `identity_and_connection_from_fd` yet still resolves its parent
+        // USB `usb_devpath` via `usb_devpath_from_fd`.
+        let (major, minor) = device_numbers(fd).expect("device numbers for /dev/null");
+        let dev_dir = guard.sys().join("devices/pci0000:00/0000:00:14.0/usb4/4-2");
+        let iface_dir = dev_dir.join("4-2:1.0");
+        let video_dir = iface_dir.join("video4linux/video0");
+        std::fs::create_dir_all(&video_dir).expect("create fake video sysfs dir");
+        std::fs::write(dev_dir.join("descriptors"), b"").expect("descriptors marker");
+        std::fs::write(iface_dir.join("bInterfaceNumber"), b"00\n").expect("iface marker");
+        let dev_char = guard.sys().join("dev/char");
+        std::fs::create_dir_all(&dev_char).expect("create dev/char");
+        symlink(&video_dir, dev_char.join(format!("{major}:{minor}"))).expect("symlink dev/char");
+
+        assert!(identity_and_connection_from_fd(fd).is_err());
+        assert_eq!(
+            usb_devpath_from_fd(fd).expect("parent usb_devpath fallback"),
+            "/devices/pci0000:00/0000:00:14.0/usb4/4-2"
         );
     }
 }

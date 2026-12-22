@@ -59,6 +59,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Serialize open-time UVC EP0 negotiation (`V4L2_CID_PRIVACY`, `VIDIOC_S_FMT`,
+  `VIDIOC_S_PARM`, `VIDIOC_TRY_FMT`, and `sensor_mount`) per fd-derived parent
+  `usb_devpath` in `irlume-camera` so concurrent `open_pair` calls on composite
+  USB cameras (such as Logitech BRIO `046d:085e`) never race Linux `uvcvideo`'s
+  per-interface queue lock over shared EP0 `VS_PROBE_CONTROL` transfers, while
+  keeping distinct USB devices and non-USB endpoints concurrent.
+
 - Eliminate Logitech BRIO (`046d:085e`) IR auto-exposure brightness undershoot
   on rapid reopens (`< 2.5 s` after stream close) via an fd-scoped,
   cooldown-gated warmup in `irlume-camera` that clears retained undershoot

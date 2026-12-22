@@ -77,6 +77,7 @@ mod lifecycle;
 /// privileged daemon and live in the fuzz workspace
 /// (`fuzz/fuzz_targets/mjpg_decode.rs`, ADR-0045).
 pub mod mjpg;
+mod usb_open_lock;
 
 /// Copy the already-published UVC connection inventory. This never initializes
 /// the supervisor, probes devices, acquires a lease, or starts monitor work.
@@ -9614,13 +9615,6 @@ impl RgbCamera {
             .require_endpoint()
             .map_err(|error| Error::Hardware(error.to_string()))?;
         verify_pinned(device)?;
-        // Observed engaged: the typed privacy cause (ADR-0030 §5), like the
-        // IR path's boundary.
-        if privacy_engaged_with_permit(device) {
-            return Err(Error::PrivacyShutter(format!(
-                "{device}: hardware privacy switch is ON"
-            )));
-        }
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)?;
         // Pick a decodable format the camera actually offers (honoring any
@@ -9646,6 +9640,16 @@ impl RgbCamera {
             );
         }
         let runtime_profiles = profiles::runtime_profiles();
+        let usb_open_guard = usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref());
+        // Observed engaged: the typed privacy cause (ADR-0030 §5), like the
+        // IR path's boundary. Checked on the already-admitted fd under the
+        // per-USB-device open lock so sibling RGB/IR opens never interleave
+        // EP0 controls or open a duplicate fd.
+        if matches!(privacy_state(&dev), Ok(Some(true))) {
+            return Err(Error::PrivacyShutter(format!(
+                "{device}: hardware privacy switch is ON"
+            )));
+        }
         let negotiation = negotiate_rgb_stream_via(
             device,
             &dev,
@@ -9668,6 +9672,7 @@ impl RgbCamera {
             &fmt,
             preferred_interval,
         )?;
+        drop(usb_open_guard);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -10076,17 +10081,17 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
         std::time::Duration::from_secs(2),
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
-    if privacy_engaged_with_permit(device) {
+    let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+    let usb_open_guard = usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref());
+    if matches!(privacy_state(&dev), Ok(Some(true))) {
         return Err(Error::Hardware(format!(
             "{device}: hardware privacy switch is ON"
         )));
     }
-    let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
     let current_fmt = dev.format().ok();
     let (fmt, fourcc, preferred_fps) = match role {
         Role::Rgb => {
-            let fd_context =
-                uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
             let negotiation = negotiate_rgb_stream_via(
                 device,
                 &dev,
@@ -10125,13 +10130,15 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
             )))
         }
     };
+    let fps = probed_stream_fps(preferred_fps, current_fmt.as_ref(), &fmt, || {
+        driver_fps(&dev)
+    });
+    drop(usb_open_guard);
     Ok(StreamSpec {
         width: fmt.width,
         height: fmt.height,
         fourcc,
-        fps: probed_stream_fps(preferred_fps, current_fmt.as_ref(), &fmt, || {
-            driver_fps(&dev)
-        }),
+        fps,
     })
 }
 
@@ -12371,6 +12378,8 @@ impl IrCamera {
         verify_pinned(device)?;
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Ir)?;
+        let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+        let usb_open_guard = usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref());
         require_ir_privacy_released(device, &dev, "before IR negotiation")?;
         let negotiation = negotiate_ir_format_state(device, &dev, &state)?;
         let (fmt, pix) = (negotiation.format, negotiation.pixel);
@@ -12384,11 +12393,11 @@ impl IrCamera {
             None
         };
         let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
-        let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
         let runtime_profiles = profiles::runtime_profiles();
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
         let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
+        drop(usb_open_guard);
         let clock_frequency_hz = fd_context.as_ref().map_or(0, usb_clock_frequency_hz);
         let brio_ir_reopen_key = fd_context
             .as_ref()
@@ -38138,6 +38147,153 @@ mod tests {
                 && live_settle.contains("pair.rgb.invalidate_rate_evidence();")
                 && live_settle.contains("pair.ir.invalidate_rate_evidence();"),
             "LivePairRateTarget::settle_brio_ir_reopen must run IR privacy teardown and invalidate rate evidence on faults"
+        );
+    }
+
+    #[test]
+    fn usb_open_lock_source_wiring_contract() {
+        let lib = include_str!("lib.rs");
+        let lock_mod = include_str!("usb_open_lock.rs");
+        fn method_body<'a>(impl_block: &'a str, signature: &str) -> &'a str {
+            let start = impl_block
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} moved; update this test"));
+            let end = impl_block[start..]
+                .find("\n    }\n")
+                .expect("a method ending at column 4");
+            &impl_block[start..start + end]
+        }
+
+        // acquire_for_fd must key on the parent USB device path (not per-interface
+        // video node paths) and fall back to usb_devpath_from_fd when strict
+        // connection parsing returns None.
+        let acquire_fn = source_body(lock_mod, "\npub(crate) fn acquire_for_fd(");
+        assert!(
+            acquire_fn.contains("ctx.identity.usb_devpath.as_str()")
+                && acquire_fn.contains("usb_devpath_from_fd(fd)"),
+            "usb_open_lock::acquire_for_fd must key on parent ctx.identity.usb_devpath with usb_devpath_from_fd fallback"
+        );
+
+        // RgbCamera::open_uvc_with_format must validate split descriptor admission
+        // before acquiring the per-usb_devpath lock across privacy, format,
+        // sensor-mount, and interval negotiation, checking privacy on &dev rather
+        // than opening an unlocked duplicate fd.
+        let rgb_impl = source_body(lib, "\nimpl RgbCamera {");
+        let rgb_open = method_body(rgb_impl, "\n    fn open_uvc_with_format(");
+        let rgb_split = rgb_open
+            .find("lease.require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)?;")
+            .expect("rgb require_split_descriptor");
+        let rgb_fd_ctx = rgb_open
+            .find("identity_and_connection_from_fd(")
+            .expect("rgb fd_context");
+        let rgb_lock = rgb_open
+            .find("usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref())")
+            .expect("rgb usb_open_lock");
+        let rgb_privacy = rgb_open
+            .find("privacy_state(&dev)")
+            .expect("rgb privacy_state inside lock");
+        let rgb_fmt = rgb_open
+            .find("negotiate_rgb_stream_via(")
+            .expect("rgb format negotiation");
+        let rgb_mount = rgb_open
+            .find("sensor_mount::probe_sensor_mount(&dev, device)")
+            .expect("rgb sensor_mount");
+        let rgb_interval = rgb_open
+            .find("negotiate_interval_after_format_with_preference(")
+            .expect("rgb interval negotiation");
+        let rgb_drop = rgb_open
+            .find("drop(usb_open_guard);")
+            .expect("rgb usb_open_guard drop after negotiation");
+        assert!(
+            !rgb_open.contains("privacy_engaged_with_permit("),
+            "RgbCamera::open_uvc_with_format must check privacy_state(&dev) under usb_open_lock rather than opening an unlocked duplicate fd"
+        );
+        assert!(
+            rgb_split < rgb_fd_ctx
+                && rgb_fd_ctx < rgb_lock
+                && rgb_lock < rgb_privacy
+                && rgb_privacy < rgb_fmt
+                && rgb_fmt < rgb_mount
+                && rgb_mount < rgb_interval
+                && rgb_interval < rgb_drop,
+            "RgbCamera::open_uvc_with_format must enforce split admission, then hold usb_open_lock across privacy/format/mount/interval negotiation"
+        );
+
+        // IrCamera::open_uvc must enforce split admission and reuse its single
+        // fd_context lookup before holding the per-usb_devpath lock across
+        // privacy, format, interval, format evidence, caps, and sensor-mount
+        // negotiation.
+        let ir_impl = source_body(lib, "\nimpl IrCamera {");
+        let ir_open = method_body(ir_impl, "\n    fn open_uvc(");
+        let ir_split = ir_open
+            .find("lease.require_split_descriptor(device, &dev, contracts::StreamRole::Ir)?;")
+            .expect("ir require_split_descriptor");
+        let ir_fd_ctx = ir_open
+            .find("identity_and_connection_from_fd(")
+            .expect("ir fd_context");
+        let ir_lock = ir_open
+            .find("usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref())")
+            .expect("ir usb_open_lock");
+        let ir_privacy = ir_open
+            .find("require_ir_privacy_released(device, &dev,")
+            .expect("ir privacy check");
+        let ir_fmt = ir_open
+            .find("negotiate_ir_format_state(device, &dev, &state)")
+            .expect("ir format negotiation");
+        let ir_interval = ir_open
+            .find("negotiate_interval_after_format(&state, device, &dev, &fmt)")
+            .expect("ir interval negotiation");
+        let ir_evidence = ir_open
+            .find("bind_format_evidence(device, &dev, &fmt)")
+            .expect("ir format_evidence");
+        let ir_caps = ir_open.find("dev.query_caps()").expect("ir query_caps");
+        let ir_mount = ir_open
+            .find("sensor_mount::probe_sensor_mount(&dev, device)")
+            .expect("ir sensor_mount");
+        let ir_drop = ir_open
+            .find("drop(usb_open_guard);")
+            .expect("ir usb_open_guard drop after negotiation");
+        assert!(
+            ir_split < ir_fd_ctx
+                && ir_fd_ctx < ir_lock
+                && ir_lock < ir_privacy
+                && ir_privacy < ir_fmt
+                && ir_fmt < ir_interval
+                && ir_interval < ir_evidence
+                && ir_evidence < ir_caps
+                && ir_caps < ir_mount
+                && ir_mount < ir_drop,
+            "IrCamera::open_uvc must enforce split admission, then hold usb_open_lock across privacy/format/interval/evidence/caps/mount negotiation"
+        );
+
+        // negotiated_stream must also hold usb_open_lock across privacy and
+        // VIDIOC_TRY_FMT negotiation on a single open fd.
+        let probe = source_body(lib, "\npub fn negotiated_stream(");
+        let probe_lock = probe
+            .find("usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref())")
+            .expect("negotiated_stream usb_open_lock");
+        let probe_privacy = probe
+            .find("privacy_state(&dev)")
+            .expect("negotiated_stream privacy_state");
+        let probe_rgb = probe
+            .find("negotiate_rgb_stream_via(")
+            .expect("negotiated_stream rgb");
+        let probe_ir = probe
+            .find("negotiate_ir_format_via(")
+            .expect("negotiated_stream ir");
+        let probe_drop = probe
+            .find("drop(usb_open_guard);")
+            .expect("negotiated_stream drop guard");
+        assert!(
+            !probe.contains("privacy_engaged_with_permit("),
+            "negotiated_stream must check privacy_state(&dev) under usb_open_lock"
+        );
+        assert!(
+            probe_lock < probe_privacy
+                && probe_privacy < probe_rgb
+                && probe_rgb < probe_ir
+                && probe_ir < probe_drop,
+            "negotiated_stream must hold usb_open_lock across privacy and TRY_FMT negotiation"
         );
     }
 }

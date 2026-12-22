@@ -35,6 +35,7 @@ code, and say so in the PR. `ADR-NNNN` means `docs/architecture/adr/NNNN-*.md`. 
 | `packaging/`, `nix/` | Distro and Nix lanes, systemd units, AppArmor, SELinux, polkit. | [packaging/README.md](packaging/README.md) |
 | `schemas/`, `models/` | Machine API schema and fixtures, and the nightly-candidate schema; model hashes and BOM. | [models/README.md](models/README.md) |
 | `scripts/` | User-facing and packaging entrypoints, maintainer tooling, and automation. CI-specific helpers go under `scripts/ci/`. Existing entrypoint paths stay stable. `scripts/research/1379-lab-capture` is a separate Cargo workspace with its own `Cargo.lock`, outside the root gate. | [scripts/README.md](scripts/README.md) |
+| `site/` | Zero-dependency static site (`irlume.org`), deployed via Cloudflare Pages. | `site/index.html`, `scripts/ci/check-site.py` |
 | `docs/superpowers/` | Historical internal plans, specifications, and archived task checklists (not user documentation). | [docs/superpowers/README.md](docs/superpowers/README.md) |
 
 The public flake stays at the root; `nix/` stays with its established paths
@@ -124,6 +125,7 @@ cargo build --release --locked
 | `kcm/` | `cmake -S kcm -B target/kcm-build -DBUILD_TESTING=ON && cmake --build target/kcm-build`, then the bridge, page and load test, `kcmshell6` and qmllint steps of `kcm.yml` |
 | `crates/irlume-gkr-unlock` | after `cargo build --release --locked`, as an ordinary user with no display: `env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY bash scripts/gkr-token-waiter-check.sh` (needs gnome-keyring, `dbus-daemon`, `dbus-monitor`, `secret-tool`, `systemd-socket-activate`, Python `jeepney`, a C compiler, pkg-config with gio-2.0 and gcr's `libgcr-base-3.so.1`; a missing tool fails it) |
 | `crates/irlume-pam` | the commands in [its AGENTS.md](crates/irlume-pam/AGENTS.md) |
+| `site/` | `python3 -B scripts/ci/check-site.py --check && python3 -B scripts/ci/test-check-site.py` |
 | an `AGENTS.md`, or a file, link or gate command one cites | `python3 scripts/check-agents-md.py` |
 
 ## Testing

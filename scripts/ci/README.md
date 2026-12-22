@@ -291,23 +291,25 @@ scheduled, least-privilege permissions, and no expression inside `run:`.
 The step and shape cases need PyYAML: they skip locally without it and fail
 under Actions.
 
-## GitHub Pages site
+## Static website (`irlume.org`)
 
 `check-site.py` validates `site/` and stages the deployable output for
-`.github/workflows/pages.yml`. `--check` verifies that `site/index.html` and
-`site/app.js` match `Cargo.toml`'s version and release download paths, list
-every measured USB ID in `docs/hardware/fleet-evidence.json`, reference only
-existing local assets and existing repository docs, carry a strict `'self'`-only
-Content Security Policy without inline scripts/styles or external CDNs, and
-contain no Unicode em dashes. `--build <dir>` refuses symlinks, repo-overlapping
-paths, and existing non-empty directories (remove `_site` explicitly before
-rebuilding locally), then copies `site/` plus the shared
+Cloudflare Pages (`python3 -B scripts/ci/check-site.py --build _site`).
+`--check` verifies that every HTML page under `site/` and `site/app.js` match
+`Cargo.toml`'s version (including JSON-LD `softwareVersion`) and release
+download paths, list every measured USB ID in `docs/hardware/fleet-evidence.json`
+on both `/` and `/hardware/`, reference only existing local assets, internal
+links, and repository docs, carry a strict `'self'`-only Content Security
+Policy without executable inline scripts/styles or external CDNs, keep
+`robots.txt`, `sitemap.xml`, and Cloudflare Pages `_headers` valid and in sync,
+and contain no Unicode em dashes. `--build <dir>` refuses symlinks,
+repo-overlapping paths, and existing non-empty directories (remove `_site`
+explicitly before rebuilding locally), then copies `site/` plus the shared
 `docs/assets/irlume-demo.gif` into `<dir>` and verifies every referenced asset
-is present in the staged tree.
+and internal link is present in the staged tree.
 
 `python3 -B scripts/ci/test-check-site.py` runs `check-site.py` against the
 real repository and mutation fixtures (stale version, missing camera ID,
-external script, inline script/style, broken doc link, em dash) and pins
-`.github/workflows/pages.yml`'s triggers, SHA-pinned actions, concurrency,
-`persist-credentials: false`, and least-privilege permissions. The workflow
-contract test needs PyYAML: it skips locally without it and fails under Actions.
+external script, inline script/style, invalid JSON-LD, query-only link
+resolution, broken doc/internal link, robots/sitemap/headers drift, and em
+dash).

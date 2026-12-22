@@ -861,12 +861,12 @@ jobs:
       - name: KCM smoke exit-status contract (fixtures only)
         run: python3 -B scripts/ci/test-kcm-workflow-contract.py
 
-      # Keeps the GitHub Pages site (`site/`) version, hardware matrix, assets,
-      # strict CSP hygiene, and `.github/workflows/pages.yml` contract in sync.
-      - name: GitHub Pages site parity and contract (fixtures only, no network)
+      # Keeps the static website (`site/`, deployed to https://irlume.org/ on
+      # Cloudflare Pages) version, hardware matrix, assets, SEO files, and
+      # strict CSP hygiene in sync.
+      - name: Static site parity and contract (fixtures only, no network)
         run: |
           set -euo pipefail
-          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends python3-yaml; }
           python3 -B scripts/ci/check-site.py --check
           python3 -B scripts/ci/test-check-site.py
 

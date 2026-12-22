@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
-"""Tests for scripts/ci/check-site.py and .github/workflows/pages.yml contract."""
+"""Tests for scripts/ci/check-site.py."""
 
 from __future__ import annotations
 
 import importlib.util
-import os
 from pathlib import Path
 import shutil
-import sys
 import tempfile
 import unittest
-
-try:
-    import yaml
-except ImportError:
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        sys.exit("PyYAML is missing on the CI runner")
-    yaml = None
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("check_site", ROOT / "scripts/ci/check-site.py")
@@ -58,7 +49,6 @@ class SiteParityTests(unittest.TestCase):
             out = Path(tmp) / "_site"
             self.assertEqual(check_site.build_site(out, ROOT), [])
             for rel in (
-                ".nojekyll",
                 "_headers",
                 "robots.txt",
                 "sitemap.xml",
@@ -368,77 +358,6 @@ class SiteParityTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(check_site.check_site(repo), [])
-
-
-class PagesWorkflowContractTests(unittest.TestCase):
-    @unittest.skipIf(yaml is None, "PyYAML not installed locally")
-    def test_pages_workflow_security_and_shape(self) -> None:
-        wf_path = ROOT / ".github/workflows/pages.yml"
-        self.assertTrue(wf_path.is_file(), "Missing .github/workflows/pages.yml")
-        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-
-        # YAML 1.1 loads bare `on:` as boolean True.
-        triggers = data.get("on", data.get(True))
-        self.assertIsInstance(triggers, dict)
-        self.assertNotIn("pull_request", triggers)
-        self.assertNotIn("pull_request_target", triggers)
-        self.assertIn("push", triggers)
-        self.assertEqual(triggers["push"]["branches"], ["main"])
-        self.assertIn("docs/hardware/fleet-evidence.json", triggers["push"]["paths"])
-        self.assertIn("workflow_dispatch", triggers)
-
-        # Least-privilege top-level permissions.
-        self.assertEqual(data.get("permissions"), {})
-
-        # Pages concurrency preserves in-flight deploys.
-        self.assertEqual(
-            data.get("concurrency"),
-            {"group": "pages", "cancel-in-progress": False},
-        )
-
-        jobs = data.get("jobs", {})
-        self.assertEqual(set(jobs.keys()), {"build", "deploy"})
-
-        # Build job: read-only, persist-credentials: false, stages via check-site.py,
-        # and uploads hidden files so site/.nojekyll is preserved.
-        build = jobs["build"]
-        self.assertEqual(build.get("permissions"), {"contents": "read"})
-        checkout_steps = [
-            s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
-        ]
-        self.assertEqual(len(checkout_steps), 1)
-        self.assertIs(checkout_steps[0].get("with", {}).get("persist-credentials"), False)
-        self.assertFalse(
-            any("configure-pages" in str(s.get("uses", "")) for s in build["steps"]),
-            "Static build job should not call configure-pages without pages: read",
-        )
-        self.assertTrue(
-            any("scripts/ci/check-site.py --build _site" in str(s.get("run", "")) for s in build["steps"])
-        )
-        upload_steps = [
-            s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/upload-pages-artifact@")
-        ]
-        self.assertEqual(len(upload_steps), 1)
-        self.assertEqual(upload_steps[0].get("with", {}).get("path"), "_site")
-        self.assertIs(upload_steps[0].get("with", {}).get("include-hidden-files"), True)
-
-        # Deploy job: needs build, pages + id-token write, github-pages environment.
-        deploy = jobs["deploy"]
-        self.assertEqual(deploy.get("needs"), "build")
-        self.assertEqual(deploy.get("permissions"), {"pages": "write", "id-token": "write"})
-        self.assertEqual(deploy.get("environment", {}).get("name"), "github-pages")
-
-        # Every parsed step `uses:` is pinned to a 40-char commit SHA, and no run: interpolates ${{.
-        uses_refs: list[str] = []
-        for job in jobs.values():
-            for step in job.get("steps", []):
-                uses = step.get("uses")
-                if uses:
-                    uses_refs.append(str(uses))
-                    self.assertRegex(str(uses), r"@[0-9a-f]{40}$", f"Unpinned action: {uses}")
-                run_cmd = str(step.get("run", ""))
-                self.assertNotIn("${{", run_cmd)
-        self.assertGreaterEqual(len(uses_refs), 3)
 
 
 if __name__ == "__main__":

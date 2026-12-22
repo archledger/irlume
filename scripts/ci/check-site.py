@@ -44,7 +44,6 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 SHARED_DEMO_GIF = Path("docs/assets/irlume-demo.gif")
 REQUIRED_SITE_FILES = (
-    ".nojekyll",
     "_headers",
     "robots.txt",
     "sitemap.xml",

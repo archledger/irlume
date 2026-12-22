@@ -59,6 +59,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Keep both held RGB and IR streams drained via `process_pair_while_draining`
+  while joining an in-flight Vote-4 speculative identity worker on Vote 5 in
+  `irlume-auth`, preventing V4L2 ring-buffer overflow and continuity failures
+  when inter-vote drain retention lets `capture_pair_with` finish ahead of
+  embedding inference (ADR-0020, ADR-0021).
+
 - Serialize open-time UVC EP0 negotiation (`V4L2_CID_PRIVACY`, `VIDIOC_S_FMT`,
   `VIDIOC_S_PARM`, `VIDIOC_TRY_FMT`, and `sensor_mount`) per fd-derived parent
   `usb_devpath` in `irlume-camera` so concurrent `open_pair` calls on composite

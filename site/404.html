@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page not found | irlume</title>
+  <meta name="description" content="The requested page does not exist on irlume.org. Return to irlume home, hardware compatibility, or comparison docs.">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <noscript><link rel="stylesheet" href="/noscript.css"></noscript>
+  <script src="/theme-init.js"></script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="/" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.18.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="/#install">Install</a>
+        <a href="/compare/">Compare</a>
+        <a href="/hardware/">Hardware</a>
+        <a href="/research/ir-photo-spoofing/">Spoof research</a>
+        <a href="/guides/tpm-keyring/">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="/#install">Install</a>
+      <a href="/compare/">Compare</a>
+      <a href="/hardware/">Hardware</a>
+      <a href="/research/ir-photo-spoofing/">Spoof research</a>
+      <a href="/guides/tpm-keyring/">TPM keyring</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="not-found-wrap">
+      <div class="wrap">
+        <div class="not-found-code tabular">404</div>
+        <h1 class="page-title">Page not found</h1>
+        <p class="page-lead">
+          That URL does not exist on irlume.org. Use one of the pages below to reach installation, hardware compatibility, or security documentation.
+        </p>
+        <div class="not-found-links">
+          <a href="/" class="btn-primary">Go to irlume home</a>
+          <a href="/compare/" class="btn-secondary">Compare Linux tools</a>
+          <a href="/hardware/" class="btn-secondary">Validated cameras</a>
+          <a href="/guides/tpm-keyring/" class="btn-secondary">TPM keyring guide</a>
+          <a href="/research/ir-photo-spoofing/" class="btn-secondary">IR spoof research</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="/">Home</a>
+        <a href="/compare/">Compare</a>
+        <a href="/hardware/">Hardware</a>
+        <a href="/research/ir-photo-spoofing/">Spoof research</a>
+        <a href="/guides/tpm-keyring/">TPM keyring</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

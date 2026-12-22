@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
-"""Validate and stage the GitHub Pages site (`site/`).
+"""Validate and stage the static website (`site/`) for https://irlume.org/.
 
-Checks parity between the static landing page under `site/` and the repository:
-- Version strings and release download / install commands agree with
-  `Cargo.toml`.
+Checks parity between the multi-page static site under `site/` and the repository:
+- Version strings, JSON-LD `softwareVersion`, and release download / install
+  commands agree with `Cargo.toml`.
 - Every measured host USB ID in `docs/hardware/fleet-evidence.json` appears in
-  both static `site/index.html` and `site/app.js`.
-- Every local `assets/...` image referenced by `site/index.html` or
-  `site/app.js` exists (reusing `docs/assets/irlume-demo.gif` at stage time).
+  `site/index.html`, `site/hardware/index.html`, and `site/app.js`.
+- Every local asset, stylesheet, script, and internal page link referenced by
+  any HTML page or `site/app.js` resolves inside `site/` (reusing
+  `docs/assets/irlume-demo.gif` at stage time).
 - Every `https://github.com/archledger/irlume/blob/main/...` link points to a
   file that exists in the repository, and no turned-off wiki link appears.
-- Strict CSP hygiene verified via HTML/CSS parsing: self-only directives
-  (`default-src 'none'`, `style-src 'self'`, `script-src 'self'`,
+- Strict CSP hygiene verified via HTML/CSS parsing on every HTML page: self-only
+  directives (`default-src 'none'`, `style-src 'self'`, `script-src 'self'`,
   `img-src 'self'`, `base-uri 'none'`, `form-action 'none'`), zero external
-  script/stylesheet/image/CSS resources, zero inline `<script>`/`<style>`
-  blocks, zero `style=` / `on*=` attributes, zero `javascript:` / `data:` URLs,
-  zero `.style.` mutations in `app.js`, and zero Unicode em dashes (`U+2014`).
+  script/stylesheet/image/CSS resources, zero executable inline `<script>` or
+  `<style>` blocks (only non-executable valid JSON `<script type="application/ld+json">`
+  is permitted), zero `style=` / `on*=` attributes, zero `javascript:` / `data:`
+  URLs, zero `.style.` mutations in `app.js`, and zero Unicode em dashes (`U+2014`).
+- SEO and Cloudflare Pages deployment files (`robots.txt`, `sitemap.xml`,
+  `_headers`, canonical URLs, and `404.html`) stay valid and in sync.
 
 With `--build <dir>`, refuses unsafe targets (symlinks, repository root,
 ancestors, `site/`, any directory containing `docs/assets/irlume-demo.gif`,
 existing files, or any existing non-empty directory), stages the complete
 static output (copying `site/` plus `docs/assets/irlume-demo.gif`), and
-verifies every referenced asset is present.
+verifies every referenced asset and internal link is present.
 """
 
 from __future__ import annotations
@@ -31,23 +35,32 @@ from __future__ import annotations
 import argparse
 from html.parser import HTMLParser
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 SHARED_DEMO_GIF = Path("docs/assets/irlume-demo.gif")
 REQUIRED_SITE_FILES = (
     ".nojekyll",
+    "_headers",
+    "robots.txt",
+    "sitemap.xml",
     "index.html",
+    "404.html",
+    "compare/index.html",
+    "hardware/index.html",
+    "research/ir-photo-spoofing/index.html",
+    "guides/tpm-keyring/index.html",
     "style.css",
     "noscript.css",
     "theme-init.js",
     "app.js",
     "favicon.svg",
 )
-CANONICAL_PREFIX = "https://archledger.github.io/irlume/"
+CANONICAL_PREFIX = "https://irlume.org/"
 REPO_BLOB_RE = re.compile(
     r"https://github\.com/archledger/irlume/blob/main/([A-Za-z0-9._/\-]+)"
 )
@@ -64,6 +77,11 @@ EXPECTED_CSP_DIRECTIVES = {
     "base-uri": "'none'",
     "form-action": "'none'",
 }
+EXPECTED_HTTP_CSP_DIRECTIVES = {
+    **EXPECTED_CSP_DIRECTIVES,
+    "frame-ancestors": "'none'",
+}
+SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
 
 
 def _is_external_or_unsafe_url(value: str) -> bool:
@@ -71,22 +89,70 @@ def _is_external_or_unsafe_url(value: str) -> bool:
     return v.startswith(("http://", "https://", "//", "data:", "javascript:", "vbscript:"))
 
 
-def _normalize_local_asset_url(url_part: str) -> str:
+def _normalize_local_url(url_part: str) -> str:
     clean = url_part.split("#", 1)[0].split("?", 1)[0].strip()
-    while clean.startswith("./"):
-        clean = clean[2:]
     return clean
 
 
-class _SiteHtmlAuditor(HTMLParser):
-    """Parse site/index.html to enforce strict CSP and self-hosted asset rules."""
+def _resolve_site_rel_path(page_rel: Path, url_part: str) -> tuple[str | None, str | None]:
+    """Resolve an HTML href/src against page_rel inside site/.
 
-    def __init__(self) -> None:
+    Returns `(normalized_posix_rel_path, error_message)`.
+    """
+    clean = _normalize_local_url(url_part)
+    if not clean:
+        return None, None
+    is_dir_ref = clean.endswith("/") or clean in (".", "..")
+    if clean.startswith("/"):
+        joined = PurePosixPath(clean.lstrip("/"))
+    else:
+        base = PurePosixPath(page_rel.parent.as_posix())
+        joined = PurePosixPath() if str(base) == "." else base
+        joined = joined / PurePosixPath(clean)
+
+    parts: list[str] = []
+    for part in joined.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None, f"escapes site/: {url_part}"
+            parts.pop()
+        else:
+            parts.append(part)
+
+    if is_dir_ref or not parts:
+        parts.append("index.html")
+    return "/".join(parts), None
+
+
+def expected_canonical_url(page_rel: Path) -> str | None:
+    """Return the canonical https://irlume.org/... URL for an indexable page, or None for 404."""
+    posix = page_rel.as_posix()
+    if posix == "404.html":
+        return None
+    if posix == "index.html":
+        return CANONICAL_PREFIX
+    if posix.endswith("/index.html"):
+        return f"{CANONICAL_PREFIX}{posix[:-len('index.html')]}"
+    return f"{CANONICAL_PREFIX}{posix}"
+
+
+class _SiteHtmlAuditor(HTMLParser):
+    """Parse an HTML page to enforce strict CSP, JSON-LD safety, and local asset/link rules."""
+
+    def __init__(self, page_label: str = "site/index.html") -> None:
         super().__init__(convert_charrefs=True)
+        self.page_label = page_label
         self.errors: list[str] = []
         self.csp_values: list[str] = []
         self.canonical_hrefs: list[str] = []
-        self.local_assets: set[str] = set()
+        self.robots_values: list[str] = []
+        self.local_files: set[str] = set()
+        self.internal_links: set[str] = set()
+        self.jsonld_docs: list[dict] = []
+        self._in_jsonld = False
+        self._jsonld_chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -95,24 +161,31 @@ class _SiteHtmlAuditor(HTMLParser):
             kl = k.lower()
             val = "" if v is None else v
             if kl == "style":
-                self.errors.append(f"site/index.html <{tag_l}> contains an inline style= attribute")
+                self.errors.append(f"{self.page_label} <{tag_l}> contains an inline style= attribute")
             elif kl.startswith("on"):
-                self.errors.append(f"site/index.html <{tag_l}> contains an inline event handler ({kl}=)")
+                self.errors.append(f"{self.page_label} <{tag_l}> contains an inline event handler ({kl}=)")
             if kl in ("href", "src", "action", "formaction") and val.strip().lower().startswith(("javascript:", "vbscript:")):
-                self.errors.append(f"site/index.html <{tag_l} {kl}=...> uses an unsafe script URL")
+                self.errors.append(f"{self.page_label} <{tag_l} {kl}=...> uses an unsafe script URL")
             if kl in attr_map:
-                self.errors.append(f"site/index.html <{tag_l}> contains duplicate attribute {kl!r}")
+                self.errors.append(f"{self.page_label} <{tag_l}> contains duplicate attribute {kl!r}")
                 continue
             attr_map[kl] = val
 
         if tag_l == "style":
-            self.errors.append("site/index.html contains an inline <style> block")
+            self.errors.append(f"{self.page_label} contains an inline <style> block")
         elif tag_l == "script":
             src = attr_map.get("src", "").strip()
+            script_type = attr_map.get("type", "").strip().lower()
             if not src:
-                self.errors.append("site/index.html contains an inline <script> block")
+                if script_type == "application/ld+json":
+                    self._in_jsonld = True
+                    self._jsonld_chunks = []
+                else:
+                    self.errors.append(f"{self.page_label} contains an inline <script> block")
             elif _is_external_or_unsafe_url(src):
-                self.errors.append(f"site/index.html <script src> must be local: {src}")
+                self.errors.append(f"{self.page_label} <script src> must be local: {src}")
+            else:
+                self.local_files.add(src)
         elif tag_l in ("img", "source"):
             for key in ("src", "srcset"):
                 val = attr_map.get(key, "").strip()
@@ -124,11 +197,9 @@ class _SiteHtmlAuditor(HTMLParser):
                     if not url_part:
                         continue
                     if _is_external_or_unsafe_url(url_part):
-                        self.errors.append(f"site/index.html <{tag_l} {key}> must be local: {url_part}")
+                        self.errors.append(f"{self.page_label} <{tag_l} {key}> must be local: {url_part}")
                     else:
-                        clean = _normalize_local_asset_url(url_part)
-                        if clean:
-                            self.local_assets.add(clean)
+                        self.local_files.add(url_part)
         elif tag_l == "link":
             rel_tokens = {tok.lower() for tok in attr_map.get("rel", "").split()}
             href = attr_map.get("href", "").strip()
@@ -136,10 +207,40 @@ class _SiteHtmlAuditor(HTMLParser):
                 self.canonical_hrefs.append(href)
             if rel_tokens & {"stylesheet", "icon", "preload", "modulepreload", "manifest"}:
                 if href and _is_external_or_unsafe_url(href):
-                    self.errors.append(f"site/index.html <link rel=\"{attr_map.get('rel', '')}\"> must be local: {href}")
+                    self.errors.append(
+                        f'{self.page_label} <link rel="{attr_map.get("rel", "")}"> must be local: {href}'
+                    )
+                elif href:
+                    self.local_files.add(href)
+        elif tag_l == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith("#") and not _is_external_or_unsafe_url(href):
+                if not href.lower().startswith("mailto:"):
+                    self.internal_links.add(href)
         elif tag_l == "meta":
             if attr_map.get("http-equiv", "").strip().lower() == "content-security-policy":
                 self.csp_values.append(attr_map.get("content", "").strip())
+            if attr_map.get("name", "").strip().lower() == "robots":
+                self.robots_values.append(attr_map.get("content", "").strip().lower())
+
+    def handle_data(self, data: str) -> None:
+        if self._in_jsonld:
+            self._jsonld_chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            raw = "".join(self._jsonld_chunks).strip()
+            self._jsonld_chunks = []
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self.errors.append(f"{self.page_label} contains invalid JSON-LD: {exc}")
+                return
+            if not isinstance(parsed, dict):
+                self.errors.append(f"{self.page_label} JSON-LD top-level value must be an object")
+                return
+            self.jsonld_docs.append(parsed)
 
 
 def workspace_version(root: Path) -> str:
@@ -164,7 +265,7 @@ def expected_camera_ids(root: Path) -> list[str]:
     return ids
 
 
-def _parse_csp(policy: str) -> tuple[dict[str, str], list[str]]:
+def _parse_csp(policy: str, label: str) -> tuple[dict[str, str], list[str]]:
     parsed: dict[str, str] = {}
     errors: list[str] = []
     for part in policy.split(";"):
@@ -175,18 +276,143 @@ def _parse_csp(policy: str) -> tuple[dict[str, str], list[str]]:
         name = tokens[0].lower()
         val = " ".join(tokens[1:])
         if name in parsed:
-            errors.append(f"site/index.html CSP contains duplicate directive {name!r}")
+            errors.append(f"{label} CSP contains duplicate directive {name!r}")
             continue
         parsed[name] = val
     return parsed, errors
 
 
-def _referenced_local_assets(html_assets: set[str], index_html: str, app_js: str) -> list[str]:
-    return sorted(
-        set(html_assets)
-        | set(LOCAL_ASSET_RE.findall(index_html))
-        | set(LOCAL_ASSET_RE.findall(app_js))
-    )
+def _validate_csp_policy(
+    policy: str,
+    expected: dict[str, str],
+    label: str,
+) -> list[str]:
+    errors: list[str] = []
+    if "unsafe-inline" in policy or "unsafe-eval" in policy:
+        errors.append(f"{label} CSP must not allow unsafe-inline or unsafe-eval")
+    parsed_csp, csp_errors = _parse_csp(policy, label)
+    errors.extend(csp_errors)
+    for directive, expected_val in expected.items():
+        actual_val = parsed_csp.get(directive)
+        if actual_val != expected_val:
+            errors.append(
+                f"{label} CSP directive {directive} must be {expected_val!r} (got {actual_val!r})"
+            )
+    for directive in sorted(set(parsed_csp) - set(expected)):
+        errors.append(
+            f"{label} CSP contains unexpected directive {directive!r} "
+            f"(only the {len(expected)} declared strict directives are permitted)"
+        )
+    return errors
+
+
+def _parse_global_headers(headers_text: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    in_global = False
+    for raw_line in headers_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            in_global = stripped == "/*"
+            continue
+        if in_global and ":" in stripped:
+            name, val = stripped.split(":", 1)
+            headers[name.strip().lower()] = val.strip()
+    return headers
+
+
+def _check_headers_file(site: Path) -> list[str]:
+    errors: list[str] = []
+    headers_text = (site / "_headers").read_text(encoding="utf-8")
+    global_headers = _parse_global_headers(headers_text)
+    csp = global_headers.get("content-security-policy")
+    if not csp:
+        errors.append("site/_headers /* block missing Content-Security-Policy")
+    else:
+        errors.extend(_validate_csp_policy(csp, EXPECTED_HTTP_CSP_DIRECTIVES, "site/_headers"))
+
+    for key, expected in (
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+    ):
+        if global_headers.get(key) != expected:
+            errors.append(
+                f"site/_headers /* block must set {key}: {expected} (got {global_headers.get(key)!r})"
+            )
+    hsts = global_headers.get("strict-transport-security", "")
+    if "max-age=" not in hsts:
+        errors.append("site/_headers /* block missing Strict-Transport-Security max-age")
+    return errors
+
+
+def _check_robots_and_sitemap(site: Path, indexable_canonicals: set[str]) -> list[str]:
+    errors: list[str] = []
+    robots_text = (site / "robots.txt").read_text(encoding="utf-8")
+    expected_sitemap = f"Sitemap: {CANONICAL_PREFIX}sitemap.xml"
+    if expected_sitemap not in robots_text:
+        errors.append(f"site/robots.txt missing {expected_sitemap!r}")
+    for line in robots_text.splitlines():
+        if line.strip().lower() == "disallow: /":
+            errors.append("site/robots.txt blocks crawling with 'Disallow: /'")
+
+    sitemap_text = (site / "sitemap.xml").read_text(encoding="utf-8")
+    try:
+        tree = ET.fromstring(sitemap_text)
+    except ET.ParseError as exc:
+        return errors + [f"site/sitemap.xml is not valid XML: {exc}"]
+
+    sitemap_locs = {
+        (el.text or "").strip()
+        for el in tree.findall("sm:url/sm:loc", SITEMAP_NS)
+    }
+    if sitemap_locs != indexable_canonicals:
+        missing = sorted(indexable_canonicals - sitemap_locs)
+        extra = sorted(sitemap_locs - indexable_canonicals)
+        if missing:
+            errors.append(f"site/sitemap.xml missing canonical URL(s): {', '.join(missing)}")
+        if extra:
+            errors.append(f"site/sitemap.xml contains unknown URL(s): {', '.join(extra)}")
+    return errors
+
+
+def _check_local_target_exists(
+    site: Path,
+    root: Path,
+    page_rel: Path,
+    raw_url: str,
+    kind: str,
+    staged: bool = False,
+) -> str | None:
+    resolved, err = _resolve_site_rel_path(page_rel, raw_url)
+    if err:
+        return f"site/{page_rel.as_posix()} {kind} {err}"
+    assert resolved is not None
+    if resolved == "assets/irlume-demo.gif" and not staged:
+        if not (root / SHARED_DEMO_GIF).is_file():
+            return f"Missing shared asset {SHARED_DEMO_GIF}"
+        return None
+    if not (site / resolved).is_file():
+        scope = "Staged output" if staged else f"site/{page_rel.as_posix()}"
+        return f"{scope} missing {kind} target: {resolved} (from {raw_url})"
+    return None
+
+
+def _all_html_files(site: Path) -> list[Path]:
+    return sorted(p.relative_to(site) for p in site.rglob("*.html"))
+
+
+def _check_camera_table(page_label: str, html: str, camera_ids: list[str]) -> list[str]:
+    errors: list[str] = []
+    tbody_match = re.search(r'<tbody\s+id="cam-tbody">(.*?)</tbody>', html, re.DOTALL)
+    if not tbody_match:
+        return [f'{page_label} missing <tbody id="cam-tbody">']
+    tbody_lower = tbody_match.group(1).lower()
+    for usb_id in camera_ids:
+        if usb_id not in tbody_lower:
+            errors.append(f"{page_label} #cam-tbody missing fleet-evidence USB ID {usb_id}")
+    return errors
 
 
 def check_site(root: Path = ROOT) -> list[str]:
@@ -204,20 +430,18 @@ def check_site(root: Path = ROOT) -> list[str]:
         return errors
 
     index_html = (site / "index.html").read_text(encoding="utf-8")
+    hardware_html = (site / "hardware/index.html").read_text(encoding="utf-8")
     app_js = (site / "app.js").read_text(encoding="utf-8")
     style_css = (site / "style.css").read_text(encoding="utf-8")
     noscript_css = (site / "noscript.css").read_text(encoding="utf-8")
-    theme_init_js = (site / "theme-init.js").read_text(encoding="utf-8")
 
-    # 1. Version parity with Cargo.toml (chip, .deb download, apt install line, install.sh)
+    # 1. Version parity with Cargo.toml (chip, JSON-LD softwareVersion, .deb download & install, install.sh)
     version = workspace_version(root)
     tag = f"v{version}"
     expected_deb_url = f"releases/download/{tag}/irlume_{version}_amd64.deb"
     expected_deb_install = f"sudo apt install ./irlume_{version}_amd64.deb"
     expected_script = f"archledger/irlume/{tag}/scripts/install.sh"
 
-    if f'<span class="version-chip tabular">{tag}</span>' not in index_html:
-        errors.append(f"site/index.html version-chip does not match Cargo.toml ({tag})")
     for label, text in (("site/index.html", index_html), ("site/app.js", app_js)):
         if expected_deb_url not in text:
             errors.append(f"{label} missing expected .deb URL ({expected_deb_url})")
@@ -226,101 +450,122 @@ def check_site(root: Path = ROOT) -> list[str]:
         if expected_script not in text:
             errors.append(f"{label} missing expected install.sh URL ({expected_script})")
 
-    # 2. Fleet hardware evidence parity (both static HTML and JS search table)
-    tbody_match = re.search(
-        r'<tbody\s+id="cam-tbody">(.*?)</tbody>', index_html, re.DOTALL
+    # 2. Fleet hardware evidence parity (landing HTML, /hardware/ HTML, and JS search table)
+    camera_ids = expected_camera_ids(root)
+    errors.extend(_check_camera_table("site/index.html", index_html, camera_ids))
+    errors.extend(_check_camera_table("site/hardware/index.html", hardware_html, camera_ids))
+    app_lower = app_js.lower()
+    for usb_id in camera_ids:
+        if usb_id not in app_lower:
+            errors.append(f"site/app.js CAMERAS missing fleet-evidence USB ID {usb_id}")
+
+    # 3. Audit every HTML page under site/ (CSP, version chip, JSON-LD, assets, links, canonicals)
+    html_files = _all_html_files(site)
+    indexable_canonicals: set[str] = set()
+    og_asset_re = re.compile(
+        rf"""content=["']{re.escape(CANONICAL_PREFIX)}(assets/[^"']+)["']"""
     )
-    if not tbody_match:
-        errors.append('site/index.html missing <tbody id="cam-tbody">')
-    else:
-        tbody_lower = tbody_match.group(1).lower()
-        app_lower = app_js.lower()
-        for usb_id in expected_camera_ids(root):
-            if usb_id not in tbody_lower:
+
+    for page_rel in html_files:
+        page_label = f"site/{page_rel.as_posix()}"
+        html_text = (site / page_rel).read_text(encoding="utf-8")
+
+        if f'<span class="version-chip tabular">{tag}</span>' not in html_text:
+            errors.append(f"{page_label} version-chip does not match Cargo.toml ({tag})")
+
+        auditor = _SiteHtmlAuditor(page_label)
+        auditor.feed(html_text)
+        auditor.close()
+        errors.extend(auditor.errors)
+
+        if len(auditor.csp_values) != 1:
+            errors.append(f"{page_label} must contain exactly one Content-Security-Policy meta tag")
+        else:
+            errors.extend(_validate_csp_policy(auditor.csp_values[0], EXPECTED_CSP_DIRECTIVES, page_label))
+
+        for raw_asset in sorted(auditor.local_files):
+            err = _check_local_target_exists(site, root, page_rel, raw_asset, "asset")
+            if err:
+                errors.append(err)
+        for raw_link in sorted(auditor.internal_links):
+            err = _check_local_target_exists(site, root, page_rel, raw_link, "internal link")
+            if err:
+                errors.append(err)
+
+        # Repository doc links and wiki guard
+        if "github.com/archledger/irlume/wiki" in html_text:
+            errors.append(f"{page_label} links to turned-off GitHub Wiki")
+        for rel_doc in sorted(set(REPO_BLOB_RE.findall(html_text))):
+            if not (root / rel_doc).exists():
+                errors.append(f"{page_label} links to missing repo path: {rel_doc}")
+
+        # Canonical URL and OG image parity
+        expected_canonical = expected_canonical_url(page_rel)
+        if expected_canonical is None:
+            if not any("noindex" in val for val in auditor.robots_values):
+                errors.append(f"{page_label} must declare <meta name=\"robots\" content=\"noindex\">")
+        else:
+            indexable_canonicals.add(expected_canonical)
+            if auditor.canonical_hrefs != [expected_canonical]:
                 errors.append(
-                    f"site/index.html #cam-tbody missing fleet-evidence USB ID {usb_id}"
-                )
-            if usb_id not in app_lower:
-                errors.append(
-                    f"site/app.js CAMERAS missing fleet-evidence USB ID {usb_id}"
+                    f"{page_label} missing canonical URL {expected_canonical} "
+                    f"(got {auditor.canonical_hrefs!r})"
                 )
 
-    # 3. Strict CSP & external-resource audit via HTMLParser + CSS scan
-    auditor = _SiteHtmlAuditor()
-    auditor.feed(index_html)
-    auditor.close()
-    errors.extend(auditor.errors)
+        for m in og_asset_re.finditer(html_text):
+            rel_og = m.group(1)
+            if rel_og != "assets/irlume-demo.gif" and not (site / rel_og).is_file():
+                errors.append(f"{page_label} OG/Twitter image missing from site/: {rel_og}")
 
-    # 4. Local asset completeness (parsed HTML src/srcset + JS asset refs + shared demo GIF)
-    referenced_assets = _referenced_local_assets(auditor.local_assets, index_html, app_js)
-    if not referenced_assets:
-        errors.append("No local assets referenced in site/index.html or site/app.js")
-    for rel_asset in referenced_assets:
-        if rel_asset.startswith("/") or ".." in Path(rel_asset).parts:
-            errors.append(f"Referenced local asset escapes site/: {rel_asset}")
-        elif rel_asset == "assets/irlume-demo.gif":
-            if not (root / SHARED_DEMO_GIF).is_file():
-                errors.append(f"Missing shared asset {SHARED_DEMO_GIF}")
-        elif not (site / rel_asset).is_file():
-            errors.append(f"Referenced asset missing from site/: {rel_asset}")
-
-    if len(auditor.csp_values) != 1:
-        errors.append("site/index.html must contain exactly one Content-Security-Policy meta tag")
-    else:
-        policy = auditor.csp_values[0]
-        if "unsafe-inline" in policy or "unsafe-eval" in policy:
-            errors.append("site/index.html CSP must not allow unsafe-inline or unsafe-eval")
-        parsed_csp, csp_errors = _parse_csp(policy)
-        errors.extend(csp_errors)
-        for directive, expected_val in EXPECTED_CSP_DIRECTIVES.items():
-            actual_val = parsed_csp.get(directive)
-            if actual_val != expected_val:
+        if page_rel.as_posix() == "index.html":
+            software_versions: list[str] = []
+            for doc in auditor.jsonld_docs:
+                nodes = doc.get("@graph", [doc])
+                for node in nodes:
+                    if isinstance(node, dict) and node.get("@type") == "SoftwareApplication":
+                        software_versions.append(str(node.get("softwareVersion", "")))
+            if software_versions != [version]:
                 errors.append(
-                    f"site/index.html CSP directive {directive} must be {expected_val!r} (got {actual_val!r})"
+                    f"site/index.html JSON-LD SoftwareApplication softwareVersion must match Cargo.toml "
+                    f"({version!r}, got {software_versions!r})"
                 )
-        for directive in sorted(set(parsed_csp) - set(EXPECTED_CSP_DIRECTIVES)):
-            errors.append(
-                f"site/index.html CSP contains unexpected directive {directive!r} "
-                "(only the 6 declared strict directives are permitted)"
-            )
+
+    # 4. JS asset references, repo doc links, and style mutation guard
+    js_assets = sorted(set(LOCAL_ASSET_RE.findall(app_js)))
+    if not js_assets:
+        errors.append("No local assets referenced in site/app.js")
+    for rel_asset in js_assets:
+        err = _check_local_target_exists(site, root, Path("index.html"), rel_asset, "JS asset")
+        if err:
+            errors.append(err)
 
     if ".style." in app_js or ".style[" in app_js:
         errors.append("site/app.js mutates element.style directly (use CSS classes for strict CSP)")
 
+    if "github.com/archledger/irlume/wiki" in app_js:
+        errors.append("site/app.js links to turned-off GitHub Wiki")
+    for rel_doc in sorted(set(REPO_BLOB_RE.findall(app_js))):
+        if not (root / rel_doc).exists():
+            errors.append(f"site/app.js links to missing repo path: {rel_doc}")
+
+    # 5. CSS external-resource check
     for css_name, css_text in (("site/style.css", style_css), ("site/noscript.css", noscript_css)):
         if CSS_EXTERNAL_RE.search(css_text):
             errors.append(f"{css_name} contains an external @import or url()")
 
-    # 5. Repository doc links exist and no turned-off wiki links appear
-    for name, text in (("site/index.html", index_html), ("site/app.js", app_js)):
-        if "github.com/archledger/irlume/wiki" in text:
-            errors.append(f"{name} links to turned-off GitHub Wiki")
-        for rel_doc in sorted(set(REPO_BLOB_RE.findall(text))):
-            if not (root / rel_doc).exists():
-                errors.append(f"{name} links to missing repo path: {rel_doc}")
+    # 6. Cloudflare Pages _headers, robots.txt, and sitemap.xml parity
+    errors.extend(_check_headers_file(site))
+    errors.extend(_check_robots_and_sitemap(site, indexable_canonicals))
 
-    # 6. Canonical URL & OG/Twitter image asset parity
-    if CANONICAL_PREFIX not in auditor.canonical_hrefs:
-        errors.append(f"site/index.html missing canonical URL {CANONICAL_PREFIX}")
-
-    for m in re.finditer(
-        r"""content=["']https://archledger\.github\.io/irlume/(assets/[^"']+)["']""",
-        index_html,
-    ):
-        rel_og = m.group(1)
-        if rel_og != "assets/irlume-demo.gif" and not (site / rel_og).is_file():
-            errors.append(f"site/index.html OG/Twitter image missing from site/: {rel_og}")
-
-    # 7. Writing hygiene: zero Unicode em dashes
-    for name, text in (
-        ("site/index.html", index_html),
-        ("site/app.js", app_js),
-        ("site/style.css", style_css),
-        ("site/noscript.css", noscript_css),
-        ("site/theme-init.js", theme_init_js),
-    ):
-        if "\u2014" in text:
-            errors.append(f"{name} contains a Unicode em dash (U+2014)")
+    # 7. Writing hygiene: zero Unicode em dashes across all text files under site/
+    text_exts = {".html", ".js", ".css", ".txt", ".xml"}
+    for path in sorted(site.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix in text_exts or path.name == "_headers":
+            rel_label = f"site/{path.relative_to(site).as_posix()}"
+            if "\u2014" in path.read_text(encoding="utf-8"):
+                errors.append(f"{rel_label} contains a Unicode em dash (U+2014)")
 
     return errors
 
@@ -370,22 +615,32 @@ def build_site(out_dir: Path, root: Path = ROOT) -> list[str]:
     assets_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / SHARED_DEMO_GIF, assets_dir / "irlume-demo.gif")
 
-    # Verify every local asset referenced by HTML/JS exists in the staged output.
-    index_html = (out_res / "index.html").read_text(encoding="utf-8")
+    # Verify every local asset and internal link referenced by staged HTML/JS exists in _site/.
+    for page_rel in _all_html_files(out_res):
+        html_text = (out_res / page_rel).read_text(encoding="utf-8")
+        staged_auditor = _SiteHtmlAuditor(f"staged/{page_rel.as_posix()}")
+        staged_auditor.feed(html_text)
+        staged_auditor.close()
+        for raw_asset in sorted(staged_auditor.local_files):
+            err = _check_local_target_exists(out_res, root, page_rel, raw_asset, "asset", staged=True)
+            if err:
+                errors.append(err)
+        for raw_link in sorted(staged_auditor.internal_links):
+            err = _check_local_target_exists(out_res, root, page_rel, raw_link, "internal link", staged=True)
+            if err:
+                errors.append(err)
+
     app_js = (out_res / "app.js").read_text(encoding="utf-8")
-    staged_auditor = _SiteHtmlAuditor()
-    staged_auditor.feed(index_html)
-    staged_auditor.close()
-    for rel_asset in _referenced_local_assets(staged_auditor.local_assets, index_html, app_js):
-        if rel_asset.startswith("/") or ".." in Path(rel_asset).parts:
-            errors.append(f"Staged output references asset escaping output dir: {rel_asset}")
-        elif not (out_res / rel_asset).is_file():
-            errors.append(f"Staged output missing asset: {rel_asset}")
+    for rel_asset in sorted(set(LOCAL_ASSET_RE.findall(app_js))):
+        err = _check_local_target_exists(out_res, root, Path("index.html"), rel_asset, "JS asset", staged=True)
+        if err:
+            errors.append(err)
+
     return errors
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate and stage the GitHub Pages site.")
+    parser = argparse.ArgumentParser(description="Validate and stage the irlume.org static site.")
     parser.add_argument("--check", action="store_true", help="Verify site/ parity and hygiene.")
     parser.add_argument(
         "--build",
@@ -406,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.build is not None:
         print(f"OK: validated and staged site/ into {args.build}")
     else:
-        print("OK: site/ parity, assets, CSP hygiene, and repo links verified")
+        print("OK: site/ parity, assets, links, SEO files, and CSP hygiene verified")
     return 0
 
 

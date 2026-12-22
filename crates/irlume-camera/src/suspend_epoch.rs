@@ -83,6 +83,7 @@ fn check_suspend_with(
         .observe(boottime, monotonic)?;
     crate::rate_amortization::invalidate_all();
     crate::ir_emitter::clear_override_memo();
+    crate::brio_ir_reopen::clear_global_tracker();
     Some(slept)
 }
 
@@ -95,6 +96,7 @@ fn mark_suspend_resumed_with(read_clocks: impl FnOnce() -> Option<(Duration, Dur
     }
     crate::rate_amortization::invalidate_all();
     crate::ir_emitter::clear_override_memo();
+    crate::brio_ir_reopen::clear_global_tracker();
 }
 
 /// Read the current `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend-duration offset
@@ -252,6 +254,38 @@ mod tests {
         reset_tracker_for_test();
 
         let key = Key::new("/dev/video-suspend-test", StreamRole::Rgb);
+        let brio_ctx = crate::uvc_descriptor::FdCameraContext {
+            identity: crate::uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: Some("SUSPEND-TEST".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb2/2-7".into(),
+            },
+            connection: crate::uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let brio_key = crate::brio_ir_reopen::BrioIrReopenKey::from_fd_context(
+            "/dev/video-suspend-brio-ir",
+            &brio_ctx,
+        )
+        .expect("valid BRIO key");
+        let close_now = Instant::now();
+        crate::brio_ir_reopen::global_tracker().record_close(brio_key.clone(), close_now);
+        assert_eq!(
+            crate::brio_ir_reopen::global_tracker().remaining_reopen_discards(
+                true,
+                Some(&brio_key),
+                close_now,
+                12
+            ),
+            12
+        );
         rate_amortization::test_support::force_completion(key.clone(), Some(Instant::now()));
         crate::ir_emitter::seed_override_memo_for_test(true);
         crate::ir_emitter::seed_override_memo_for_test(false);
@@ -292,6 +326,16 @@ mod tests {
             crate::ir_emitter::override_memo_contains_for_test(false),
             "failed/refused override memo must be preserved across suspend"
         );
+        assert_eq!(
+            crate::brio_ir_reopen::global_tracker().remaining_reopen_discards(
+                true,
+                Some(&brio_key),
+                close_now,
+                12
+            ),
+            0,
+            "BRIO IR close timestamps must clear across suspend"
+        );
         crate::ir_emitter::remove_suspend_test_override_keys_for_test();
 
         // Immediate follow-up sample is a no-op.
@@ -318,6 +362,29 @@ mod tests {
         reset_tracker_for_test();
 
         let key = Key::new("/dev/video-resume-mark-test", StreamRole::Rgb);
+        let brio_ctx = crate::uvc_descriptor::FdCameraContext {
+            identity: crate::uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: Some("RESUME-MARK-TEST".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb2/2-6".into(),
+            },
+            connection: crate::uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let brio_key = crate::brio_ir_reopen::BrioIrReopenKey::from_fd_context(
+            "/dev/video-resume-brio-ir",
+            &brio_ctx,
+        )
+        .expect("valid BRIO key");
+        let close_now = Instant::now();
+        crate::brio_ir_reopen::global_tracker().record_close(brio_key.clone(), close_now);
         rate_amortization::test_support::force_completion(key.clone(), Some(Instant::now()));
         crate::ir_emitter::seed_override_memo_for_test(true);
         crate::ir_emitter::seed_override_memo_for_test(false);
@@ -333,6 +400,16 @@ mod tests {
         assert!(!rate_amortization::amortizable(&key));
         assert!(!crate::ir_emitter::override_memo_contains_for_test(true));
         assert!(crate::ir_emitter::override_memo_contains_for_test(false));
+        assert_eq!(
+            crate::brio_ir_reopen::global_tracker().remaining_reopen_discards(
+                true,
+                Some(&brio_key),
+                close_now,
+                12
+            ),
+            0,
+            "BRIO IR close timestamps must clear on mark_suspend_resumed"
+        );
         crate::ir_emitter::remove_suspend_test_override_keys_for_test();
 
         // Authentication minutes later sees the updated offset and does NOT re-trigger.

@@ -33,6 +33,7 @@
 mod backend;
 #[cfg(feature = "test-support")]
 pub use backend::test_support;
+mod brio_ir_reopen;
 mod capture_control;
 mod capture_shutdown;
 mod capture_timing;
@@ -3720,6 +3721,7 @@ fn probe_retention_runtime_enabled() -> bool {
 struct RetainedFrame {
     payload: Vec<u8>,
     from_drain: bool,
+    sound_observation: u64,
     facts: frame_provenance::DequeuedBufferFacts,
     sequence: frame_provenance::SequenceObservation,
     timestamp: frame_provenance::TimestampObservation,
@@ -3785,6 +3787,7 @@ impl DrainRetention {
     fn push(
         &mut self,
         epoch: u64,
+        sound_observation: u64,
         raw_bytes: &[u8],
         facts: frame_provenance::DequeuedBufferFacts,
         sequence: frame_provenance::SequenceObservation,
@@ -3822,6 +3825,7 @@ impl DrainRetention {
         self.frames.push_back(RetainedFrame {
             payload,
             from_drain: true,
+            sound_observation,
             facts,
             sequence,
             timestamp,
@@ -4052,6 +4056,22 @@ impl<S> TrackedStream<S> {
             frames.clear();
         }
         self.drain_retention.clear();
+    }
+
+    fn has_retained_probe_frame_before(&self, min_sound_observation: u64) -> bool {
+        let probe_has = matches!(
+            &self.probe_retention,
+            ProbeRetention::Enabled { frames, .. }
+                if frames
+                    .iter()
+                    .any(|f| f.sound_observation < min_sound_observation)
+        );
+        let drain_has = self
+            .drain_retention
+            .frames
+            .iter()
+            .any(|f| f.sound_observation < min_sound_observation);
+        probe_has || drain_has
     }
 
     fn clear_probe_retention_only(&mut self) {
@@ -4347,6 +4367,12 @@ impl TrackedStream<SafeStream<'_>> {
             .expect("new native stream exists")
             .producer()
     }
+
+    fn was_started(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(CameraStateStream::was_started)
+    }
     #[cfg(test)]
     fn refuse_privacy_after(&self, boundaries: usize) {
         self.stream
@@ -4390,6 +4416,12 @@ impl CameraStateStream<'_, V4l2CameraState> {
             .as_ref()
             .expect("new native buffer claim exists")
             .producer()
+    }
+
+    fn was_started(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.producer().was_started())
     }
 }
 
@@ -4786,6 +4818,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                                 frames.push_back(RetainedFrame {
                                     payload: raw_bytes.to_vec(),
                                     from_drain: false,
+                                    sound_observation: *sound_observations,
                                     facts,
                                     sequence: sequence_obs,
                                     timestamp: timestamp_obs,
@@ -5270,6 +5303,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             {
                 drain_retention.push(
                     *retention_epoch,
+                    *sound_observations,
                     payload,
                     facts.clone(),
                     sequence_observation,
@@ -12263,6 +12297,9 @@ pub struct IrCamera {
     profile_parallel: Option<bool>,
     /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
     sensor_mount: sensor_mount::SensorMount,
+    /// Fd-bound Logitech BRIO (`046d:085e`) IR reopen-cooldown identity
+    /// resolved once at open from `fd_context` (zero extra syscalls at arming).
+    brio_ir_reopen_key: Option<brio_ir_reopen::BrioIrReopenKey>,
 }
 
 fn nexigo_ir_recheck_contract(
@@ -12353,6 +12390,9 @@ impl IrCamera {
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
         let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
         let clock_frequency_hz = fd_context.as_ref().map_or(0, usb_clock_frequency_hz);
+        let brio_ir_reopen_key = fd_context
+            .as_ref()
+            .and_then(|ctx| brio_ir_reopen::BrioIrReopenKey::from_fd_context(device, ctx));
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -12373,6 +12413,7 @@ impl IrCamera {
             clock_frequency_hz,
             profile_parallel,
             sensor_mount,
+            brio_ir_reopen_key,
         })
     }
 
@@ -12756,6 +12797,7 @@ impl IrCamera {
         let mut session = IrSession {
             cam: self,
             stream,
+            epoch_sound_baseline: 0,
             dec: IrDecoder::new(self.pix, self.quantization),
             content: self
                 .format_evidence
@@ -12814,8 +12856,122 @@ impl IrCamera {
             self.device
         );
         fill_result.map_err(|error| map_io(&self.device, error))?;
+        if !matches!(startup, IrSessionStartup::Paired) {
+            settle_brio_ir_reopen_warmup(&mut session, control, warmup_started)?;
+        }
         Ok(session)
     }
+}
+
+/// Clear pre-settle retained probe/drain frames (and stale IR metadata) when a
+/// rapid Logitech BRIO IR reopen already observed `>= 24` frames during rate
+/// establishment (`remaining_discards == 0`) so Burst 1 never replays any
+/// frame captured before `seq 24` (`obs <= epoch_sound_baseline + 24`).
+fn clear_presettled_brio_reopen_retained<S>(
+    plan: brio_ir_reopen::ReopenSettlePlan,
+    ir_epoch_sound_baseline: u64,
+    ir_stream: &mut TrackedStream<S>,
+    clear_paired_rgb: impl FnOnce(),
+    ir_meta: &mut Option<ir_metadata::IlluminationLog>,
+    ir_uvch: &mut Option<ir_metadata::UvchTelemetryLog>,
+) -> bool {
+    if !plan.rapid_reopen || plan.remaining_discards != 0 {
+        return false;
+    }
+    let min_settled_obs = ir_epoch_sound_baseline
+        .saturating_add(brio_ir_reopen::BRIO_IR_REOPEN_AE_SETTLE_FRAMES)
+        .saturating_add(1);
+    if !ir_stream.has_retained_probe_frame_before(min_settled_obs) {
+        return false;
+    }
+    ir_stream.clear_retained_probe_frames();
+    clear_paired_rgb();
+    if let Some(log) = ir_meta.as_mut() {
+        log.drain_bounded(0);
+    }
+    if let Some(log) = ir_uvch.as_mut() {
+        log.drain();
+    }
+    true
+}
+
+/// Discard remaining Logitech BRIO (`046d:085e`) IR auto-exposure reopen
+/// frames on the single-stream IR path when reopened within the 2.5 s cooldown.
+fn settle_brio_ir_reopen_warmup(
+    session: &mut IrSession<'_>,
+    control: &CaptureControl,
+    reopen_started: std::time::Instant,
+) -> irlume_common::Result<()> {
+    let key = session.cam.brio_ir_reopen_key.as_ref();
+    let observed = session
+        .stream
+        .sound_observations
+        .saturating_sub(session.epoch_sound_baseline);
+    let plan = brio_ir_reopen::global_tracker().reopen_settle_plan(
+        brio_ir_reopen::brio_ir_reopen_warmup_enabled(),
+        key,
+        reopen_started,
+        observed,
+    );
+    if !plan.rapid_reopen {
+        return Ok(());
+    }
+    if plan.remaining_discards == 0 {
+        let _ = clear_presettled_brio_reopen_retained(
+            plan,
+            session.epoch_sound_baseline,
+            &mut session.stream,
+            || {},
+            &mut session.meta,
+            &mut session.uvch_telemetry,
+        );
+        return Ok(());
+    }
+    let discards = plan.remaining_discards;
+    let _timing = control.stage(Stage::Warmup);
+    let settle_started = std::time::Instant::now();
+    let device = session.cam.device.clone();
+    let lease = session.cam.lease.clone();
+    let summary = brio_ir_reopen::drain_brio_ir_reopen_single(
+        session,
+        discards,
+        |sess| sess.stream.clear_retained_probe_frames(),
+        |_| {
+            control.check()?;
+            lease
+                .require_endpoint(&device)
+                .map_err(|error| Error::Hardware(error.to_string()))
+        },
+        |sess| match drain_pair_frame(&mut sess.stream, &device) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if sess.stream.take_privacy_refusal() {
+                    return Err(sess.stop_after_privacy_refusal(error));
+                }
+                if !matches!(error, Error::Preempted(_) | Error::DeadlineExpired) {
+                    sess.invalidate_rate_evidence();
+                }
+                Err(error)
+            }
+        },
+        |sess| {
+            if let Some(log) = sess.meta.as_mut() {
+                log.drain_bounded(0);
+            }
+            if let Some(log) = sess.uvch_telemetry.as_mut() {
+                log.drain();
+            }
+        },
+    )?;
+    if summary.discarded_ir_frames > 0 {
+        irlume_common::dlog!(
+            "[capture-stage] brio-ir-reopen {}: discarded {} warmup frames in {}ms",
+            device,
+            summary.discarded_ir_frames,
+            settle_started.elapsed().as_millis()
+        );
+    }
+    Ok(())
 }
 
 /// Pre-dequeue emitter check for IR drain retention: avoids USB control
@@ -12859,6 +13015,10 @@ pub struct IrSession<'a> {
     /// recovery, or after a privacy refusal deliberately tears the session
     /// down. Recovery must open a fresh stream before capture can resume.
     stream: TrackedStream<SafeStream<'a>>,
+    /// `stream.sound_observations` at the start of the current stream epoch
+    /// (`0` initially, updated on [`Self::recover`]), so BRIO IR reopen warmup
+    /// counts frames observed in the active epoch only.
+    epoch_sound_baseline: u64,
     dec: IrDecoder,
     /// ADR-0031 §4's footroom and chroma latch, built once from the camera's
     /// fd evidence and `None` without it. Every frame the stream delivers to
@@ -12904,6 +13064,7 @@ pub struct IrSession<'a> {
 
 impl Drop for IrSession<'_> {
     fn drop(&mut self) {
+        let was_started = self.stream.was_started();
         if let Err(error) =
             close_ir_stream(&mut self.stream, &mut self.meta, &mut self.uvch_telemetry)
         {
@@ -12911,6 +13072,9 @@ impl Drop for IrSession<'_> {
                 "{}: IR producer shutdown unconfirmed: {error}",
                 self.cam.device
             );
+        }
+        if was_started {
+            brio_ir_reopen::record_brio_ir_close(self.cam.brio_ir_reopen_key.as_ref());
         }
     }
 }
@@ -13078,6 +13242,7 @@ impl IrSession<'_> {
 
     fn stop_after_privacy_refusal(&mut self, refusal: Error) -> Error {
         self.stream.clear_retained_probe_frames();
+        let was_started = self.stream.was_started();
         let mut metadata = Some((self.meta.take(), self.uvch_telemetry.take()));
         let restore = teardown_ir_after_privacy_refusal(
             &mut self.stream.stream,
@@ -13087,6 +13252,9 @@ impl IrSession<'_> {
                 let _ = stream.quiesce();
             },
         );
+        if was_started {
+            brio_ir_reopen::record_brio_ir_close(self.cam.brio_ir_reopen_key.as_ref());
+        }
         self._metadata_opt_in = None;
         self._zoom_restore = None;
         self._roi.restore_after_privacy_refusal();
@@ -13789,8 +13957,12 @@ impl IrSession<'_> {
             .lease
             .require_endpoint(&self.cam.device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
+        let was_started = self.stream.was_started();
         close_ir_stream(&mut self.stream, &mut self.meta, &mut self.uvch_telemetry)
             .map_err(|error| map_io(&self.cam.device, error))?;
+        if was_started {
+            brio_ir_reopen::record_brio_ir_close(self.cam.brio_ir_reopen_key.as_ref());
+        }
         self._metadata_opt_in = None;
         // A restore failure PROPAGATES before any replacement write:
         // the guard is spent after one attempt, and an unrecorded write whose
@@ -13912,6 +14084,7 @@ impl IrSession<'_> {
         self._mode = mode;
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
         self.lit = lit;
+        self.epoch_sound_baseline = self.stream.sound_observations;
         self.stream.control.check()
     }
 
@@ -14146,6 +14319,12 @@ trait PairRateTarget {
     }
     fn recover_both(&mut self) -> irlume_common::Result<()>;
     fn on_rgb_post_streamon(&mut self) {}
+    fn settle_brio_ir_reopen(
+        &mut self,
+        _reopen_started: std::time::Instant,
+    ) -> irlume_common::Result<()> {
+        Ok(())
+    }
     fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
         let (rgb, ir, ir_meta, ir_uvch) = self.streams_and_meta();
         let mut noop = |_phase: DequeuePhase, _sound_obs: u64| {};
@@ -14285,12 +14464,134 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
         }
         result
     }
+
+    fn settle_brio_ir_reopen(
+        &mut self,
+        reopen_started: std::time::Instant,
+    ) -> irlume_common::Result<()> {
+        let key = self.ir.cam.brio_ir_reopen_key.as_ref();
+        let observed = self
+            .ir
+            .stream
+            .sound_observations
+            .saturating_sub(self.ir.epoch_sound_baseline);
+        let plan = brio_ir_reopen::global_tracker().reopen_settle_plan(
+            brio_ir_reopen::brio_ir_reopen_warmup_enabled(),
+            key,
+            reopen_started,
+            observed,
+        );
+        if !plan.rapid_reopen {
+            return Ok(());
+        }
+        if plan.remaining_discards == 0 {
+            let _ = clear_presettled_brio_reopen_retained(
+                plan,
+                self.ir.epoch_sound_baseline,
+                &mut self.ir.stream,
+                || self.rgb.stream.clear_retained_probe_frames(),
+                &mut self.ir.meta,
+                &mut self.ir.uvch_telemetry,
+            );
+            return Ok(());
+        }
+        let discards = plan.remaining_discards;
+        let rgb_control = self.rgb.stream.control.clone();
+        let ir_control = self.ir.stream.control.clone();
+        let _timing = ir_control.stage(Stage::Warmup);
+        let settle_started = std::time::Instant::now();
+        let is_cancellation =
+            |error: &Error| matches!(error, Error::Preempted(_) | Error::DeadlineExpired);
+        let summary = brio_ir_reopen::drain_brio_ir_reopen_paired(
+            self,
+            discards,
+            |pair| {
+                pair.ir.stream.clear_retained_probe_frames();
+                pair.rgb.stream.clear_retained_probe_frames();
+            },
+            |pair| {
+                rgb_control.check()?;
+                ir_control.check()?;
+                pair.rgb
+                    .cam
+                    .lease
+                    .require_endpoint(&pair.rgb.cam.device)
+                    .map_err(|error| Error::Hardware(error.to_string()))?;
+                pair.ir
+                    .cam
+                    .lease
+                    .require_endpoint(&pair.ir.cam.device)
+                    .map_err(|error| Error::Hardware(error.to_string()))
+            },
+            |pair| {
+                let mut drained = 0usize;
+                while drained < brio_ir_reopen::MAX_PAIRED_RGB_DRAIN_PER_IR_STEP {
+                    rgb_control.check()?;
+                    ir_control.check()?;
+                    let ready = match poll_ready_within(&mut pair.rgb.stream, 0) {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            let mapped = map_io(&pair.rgb.cam.device, error);
+                            if !is_cancellation(&mapped) {
+                                pair.rgb.invalidate_rate_evidence();
+                            }
+                            return Err(mapped);
+                        }
+                    };
+                    if !ready {
+                        break;
+                    }
+                    if let Err(error) = pair.rgb.discard_startup_frame() {
+                        if !is_cancellation(&error) {
+                            pair.rgb.invalidate_rate_evidence();
+                        }
+                        return Err(error);
+                    }
+                    drained += 1;
+                }
+                Ok(drained)
+            },
+            |pair| match drain_pair_frame(&mut pair.ir.stream, &pair.ir.cam.device) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if pair.ir.stream.take_privacy_refusal() {
+                        pair.rgb.stream.clear_retained_probe_frames();
+                        return Err(pair.ir.stop_after_privacy_refusal(error));
+                    }
+                    if !is_cancellation(&error) {
+                        pair.ir.invalidate_rate_evidence();
+                    }
+                    Err(error)
+                }
+            },
+            |pair| {
+                if let Some(log) = pair.ir.meta.as_mut() {
+                    log.drain_bounded(0);
+                }
+                if let Some(log) = pair.ir.uvch_telemetry.as_mut() {
+                    log.drain();
+                }
+            },
+        )?;
+        if summary.discarded_ir_frames > 0 {
+            irlume_common::dlog!(
+                "[capture-stage] brio-ir-reopen-pair {}: discarded {} IR warmup frames \
+                 (drained {} RGB) in {}ms",
+                self.ir.cam.device,
+                summary.discarded_ir_frames,
+                summary.drained_rgb_frames,
+                settle_started.elapsed().as_millis()
+            );
+        }
+        Ok(())
+    }
 }
 
 fn establish_pair_rate_target<T: PairRateTarget>(
     target: &mut T,
     order: PairStartupOrder,
 ) -> irlume_common::Result<()> {
+    let mut reopen_started = std::time::Instant::now();
     let rgb_device = target.rgb_device().to_owned();
     let ir_device = target.ir_device().to_owned();
     let progress = target.rgb_progress();
@@ -14336,6 +14637,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                 }
             }
             target.recover_both()?;
+            reopen_started = std::time::Instant::now();
             blocklist_parallel_startup(&rgb_device, &ir_device);
             irlume_common::dlog!(
                 "[rate-fill] parallel startup failed before both streams observed a sound frame \
@@ -14374,7 +14676,8 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     if target.take_ir_privacy_refusal() {
         return Err(target.stop_ir_after_privacy_refusal(result.err()));
     }
-    result.map_err(|error| map_io(&rgb_device, error))
+    result.map_err(|error| map_io(&rgb_device, error))?;
+    target.settle_brio_ir_reopen(reopen_started)
 }
 
 /// Establish the delivered-rate evidence for a held RGB+IR pair by draining
@@ -36612,6 +36915,1229 @@ mod tests {
                 panic!("preferred_fps already established for the probed mode")
             }),
             Some(30.0)
+        );
+    }
+
+    #[test]
+    fn brio_ir_reopen_single_tracked_stream_clears_retained_and_advances_to_seq_24() {
+        struct Seq30FpsFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+        }
+        impl ValidatedStream for Seq30FpsFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                let sequence = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let _lock = crate::testenv::env_lock();
+        let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+        let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);
+
+        let node = "/dev/video-brio-single-reopen-test";
+        let amort_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+        rate_amortization::record_completion(amort_key.clone());
+
+        let interval = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let mut stream = TrackedStream::new(
+            Seq30FpsFixture {
+                next_seq: 0,
+                next_ts_us: 1_000_000,
+                payload: [0x80],
+            },
+            rate_gate::StreamRateConfig::new(contracts::StreamRole::Ir, interval, interval),
+        )
+        .with_rate_amortization(node);
+        stream.enable_probe_retention(IR_BURST, 1);
+
+        // Simulate startup flush (6 frames, seq 0..5) + amortized 5-delta probe
+        // (6 frames, seq 6..11) retaining seq 6..11 in probe_retention.
+        for _ in 0..6 {
+            stream
+                .next_discarded_tracking_parks_inner(&mut 0, false)
+                .expect("flush frame");
+        }
+        stream.rate_window.reset();
+        for _ in 0..6 {
+            stream
+                .next_discarded_tracking_parks_inner(&mut 0, true)
+                .expect("probe frame");
+        }
+        stream.health_admitted = true;
+        assert_eq!(stream.sound_observations, 12);
+        assert_eq!(
+            stream.retained_probe_timestamps().len(),
+            5,
+            "seq 7..11 retained before BRIO reopen settle"
+        );
+
+        let brio_ctx = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: Some("BRIO-SINGLE".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb2/2-9".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let brio_key =
+            brio_ir_reopen::BrioIrReopenKey::from_fd_context(node, &brio_ctx).expect("BRIO key");
+        let tracker = brio_ir_reopen::BrioIrCloseTracker::new();
+        let t0 = std::time::Instant::now();
+        tracker.record_close(brio_key.clone(), t0);
+
+        let discards = tracker.remaining_reopen_discards(
+            brio_ir_reopen::brio_ir_reopen_warmup_enabled(),
+            Some(&brio_key),
+            t0,
+            stream.sound_observations,
+        );
+        assert_eq!(discards, 12);
+
+        let meta_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let mut meta = Some(ir_metadata::IlluminationLog::test_sentinel(
+            meta_events.clone(),
+        ));
+        let mut uvch = Some(ir_metadata::UvchTelemetryLog::test_sentinel(
+            meta_events.clone(),
+        ));
+        let control = CaptureControl::with_progress(no_progress());
+        let mut ctx = (&mut stream, &mut meta, &mut uvch);
+
+        let summary = brio_ir_reopen::drain_brio_ir_reopen_single(
+            &mut ctx,
+            discards,
+            |(s, _, _)| s.clear_retained_probe_frames(),
+            |_| control.check(),
+            |(s, _, _)| drain_pair_frame(s, node),
+            |(_, m, u)| {
+                if let Some(log) = m.as_mut() {
+                    log.drain_bounded(0);
+                }
+                if let Some(log) = u.as_mut() {
+                    log.drain();
+                }
+            },
+        )
+        .expect("single-stream reopen settle succeeds");
+
+        assert_eq!(summary.discarded_ir_frames, 12);
+        assert!(
+            stream.retained_probe_timestamps().is_empty(),
+            "retained seq 6..11 undershoot frames must be cleared"
+        );
+        assert_eq!(stream.sound_observations, 24);
+        assert!(
+            stream
+                .take_retained_probe_frames(std::time::Instant::now())
+                .is_empty(),
+            "no retained frames may survive into Burst 1"
+        );
+        let (_, _, seq_obs, _, rate_ev) = stream.next().expect("first burst frame after settle");
+        assert_eq!(seq_obs.raw(), 24, "Burst 1 must begin cleanly at seq 24");
+        assert_eq!(seq_obs.gap(), 0);
+        assert!(rate_ev.meets_floor());
+
+        let drained_events = meta_events.lock().unwrap();
+        assert!(drained_events.contains(&"metadata-drain"));
+        assert!(drained_events.contains(&"uvch-drain"));
+
+        rate_amortization::invalidate(&amort_key);
+    }
+
+    #[test]
+    fn brio_ir_reopen_single_tracked_stream_honors_cancel_deadline_and_privacy_refusal() {
+        struct ScriptedReopenFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            delta_us: i64,
+            payload: [u8; 1],
+            cancel_on_delivery: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+            corrupt_on_delivery: Option<usize>,
+            slow_after_delivery: Option<(usize, i64)>,
+            deliveries: usize,
+        }
+        impl ScriptedReopenFixture {
+            fn healthy_30fps() -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    delta_us: 33_333,
+                    payload: [0x80],
+                    cancel_on_delivery: None,
+                    corrupt_on_delivery: None,
+                    slow_after_delivery: None,
+                    deliveries: 0,
+                }
+            }
+        }
+        impl ValidatedStream for ScriptedReopenFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                self.deliveries += 1;
+                let sequence = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let step = match self.slow_after_delivery {
+                    Some((after, slow_us)) if self.deliveries > after => slow_us,
+                    _ => self.delta_us,
+                };
+                let micros = self.next_ts_us;
+                self.next_ts_us += step;
+                let mut metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                if self.corrupt_on_delivery == Some(self.deliveries) {
+                    metadata.flags |= v4l::buffer::Flags::ERROR;
+                }
+                if let Some((at, flag)) = &self.cancel_on_delivery {
+                    if self.deliveries == *at {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let ir_cfg = || {
+            rate_gate::StreamRateConfig::new(contracts::StreamRole::Ir, interval_30, interval_30)
+        };
+        let seed_admitted = |stream: &mut TrackedStream<ScriptedReopenFixture>| {
+            for _ in 0..6 {
+                stream.next_discarded().expect("seed probe frame");
+            }
+            stream.health_admitted = true;
+        };
+
+        // 1. Cancellation mid-settle on the live TrackedStream dequeue path returns Preempted.
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag = cancelled.clone();
+        let control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || cancel_flag.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let mut cancel_fixture = ScriptedReopenFixture::healthy_30fps();
+        // 6 seed frames + 3 settle frames => cancel flips on delivery 9.
+        cancel_fixture.cancel_on_delivery = Some((9, cancelled));
+        let mut cancel_stream = TrackedStream::new(cancel_fixture, ir_cfg()).with_control(&control);
+        seed_admitted(&mut cancel_stream);
+        let err = brio_ir_reopen::drain_brio_ir_reopen_single(
+            &mut cancel_stream,
+            12,
+            TrackedStream::clear_retained_probe_frames,
+            |_| control.check(),
+            |s| drain_pair_frame(s, "/dev/fake-brio-cancel"),
+            |_| {},
+        )
+        .expect_err("mid-settle cancel must fail");
+        assert!(matches!(err, Error::Preempted(_)));
+        // Cancellation flips during the 3rd settle dequeue (check_after_poll aborts that frame),
+        // so 2 settle frames completed before cancellation aborted the 3rd.
+        assert_eq!(cancel_stream.sound_observations, 8);
+
+        // 2. Already-expired deadline on a real TrackedStream fails BEFORE metadata I/O or dequeue.
+        let expired_control = CaptureControl::with_progress(no_progress()).with_deadline(Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        ));
+        let mut expired_stream =
+            TrackedStream::new(ScriptedReopenFixture::healthy_30fps(), ir_cfg());
+        seed_admitted(&mut expired_stream);
+        let obs_before = expired_stream.sound_observations;
+        let expired_stream = expired_stream.with_control(&expired_control);
+        let mut expired_ctx = (expired_stream, 0usize);
+        let err = brio_ir_reopen::drain_brio_ir_reopen_single(
+            &mut expired_ctx,
+            12,
+            |(s, _)| s.clear_retained_probe_frames(),
+            |_| expired_control.check(),
+            |(s, _)| drain_pair_frame(s, "/dev/fake-brio-expired"),
+            |(_, meta_drains)| *meta_drains += 1,
+        )
+        .expect_err("expired deadline must fail");
+        assert!(matches!(err, Error::DeadlineExpired));
+        assert_eq!(
+            expired_ctx.0.sound_observations, obs_before,
+            "expired session must dequeue zero frames"
+        );
+        assert_eq!(
+            expired_ctx.1, 0,
+            "expired session must issue zero metadata drains"
+        );
+
+        // 3. Corrupt frame during settle fails closed (never silently skips) and revokes rate cache.
+        {
+            let _lock = crate::testenv::env_lock();
+            let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+            let corrupt_node = "/dev/video-brio-corrupt-settle-test";
+            let amort_key = rate_amortization::Key::new(corrupt_node, contracts::StreamRole::Ir);
+            rate_amortization::record_completion(amort_key.clone());
+            assert!(rate_amortization::amortizable(&amort_key));
+
+            let mut corrupt_fixture = ScriptedReopenFixture::healthy_30fps();
+            // 6 seed frames + 1 healthy settle frame + corrupt on delivery 8.
+            corrupt_fixture.corrupt_on_delivery = Some(8);
+            let mut corrupt_stream =
+                TrackedStream::new(corrupt_fixture, ir_cfg()).with_rate_amortization(corrupt_node);
+            seed_admitted(&mut corrupt_stream);
+            let mut meta_drains = 0usize;
+            let mut corrupt_ctx = (&mut corrupt_stream, &mut meta_drains);
+            let err = brio_ir_reopen::drain_brio_ir_reopen_single(
+                &mut corrupt_ctx,
+                12,
+                |(s, _)| s.clear_retained_probe_frames(),
+                |_| Ok(()),
+                |(s, _)| drain_pair_frame(s, corrupt_node),
+                |(_, drains)| **drains += 1,
+            )
+            .expect_err("corrupt frame during settle must fail closed");
+            assert!(
+                matches!(err, Error::CameraUnavailable(_)),
+                "expected CameraUnavailable on corrupt frame, got {err:?}"
+            );
+            assert_eq!(
+                corrupt_stream.sound_observations, 7,
+                "corrupt frame must abort instead of silently consuming a settle iteration"
+            );
+            assert!(
+                !rate_amortization::amortizable(&amort_key),
+                "corrupt frame during settle must revoke cached rate evidence"
+            );
+            assert_eq!(meta_drains, 2, "initial drain + 1 healthy frame drain only");
+            rate_amortization::invalidate(&amort_key);
+        }
+
+        // 4. BelowFloor rate drop during settle fails closed with Error::DeliveredRate.
+        let mut slow_fixture = ScriptedReopenFixture::healthy_30fps();
+        // 6 seed frames at 30 fps, then drop to 5 fps (200 ms delta, below 15 fps floor).
+        slow_fixture.slow_after_delivery = Some((6, 200_000));
+        let mut slow_stream = TrackedStream::new(slow_fixture, ir_cfg());
+        seed_admitted(&mut slow_stream);
+        let err = brio_ir_reopen::drain_brio_ir_reopen_single(
+            &mut slow_stream,
+            12,
+            TrackedStream::clear_retained_probe_frames,
+            |_| Ok(()),
+            |s| drain_pair_frame(s, "/dev/fake-brio-slow"),
+            |_| {},
+        )
+        .expect_err("below-floor rate drop during settle must fail closed");
+        assert!(
+            matches!(err, Error::DeliveredRate(_)),
+            "expected DeliveredRate on below-floor settle frame, got {err:?}"
+        );
+
+        // 5. Privacy refusal on FakeCameraState sets privacy_refused and skips post-error meta drain.
+        let format = fake_format(b"GREY");
+        let (mut priv_state, _) = FakeCameraState::new(format);
+        priv_state.fail_dequeue_boundary_at = Some(1);
+        let priv_stream = CameraStateStream::open(priv_state, "/dev/fake-brio-ir", &(), &format)
+            .expect("open privacy stream");
+        let mut priv_tracked =
+            TrackedStream::new(priv_stream, test_rate_config(contracts::StreamRole::Ir));
+        priv_tracked.health_admitted = true;
+        let mut priv_ctx = (&mut priv_tracked, 0usize);
+        let err = brio_ir_reopen::drain_brio_ir_reopen_single(
+            &mut priv_ctx,
+            12,
+            |(s, _)| s.clear_retained_probe_frames(),
+            |_| Ok(()),
+            |(s, _)| drain_pair_frame(s, "/dev/fake-brio-ir"),
+            |(_, drains)| *drains += 1,
+        )
+        .expect_err("privacy shutter must abort settle");
+        assert!(
+            matches!(err, Error::PrivacyShutter(_) | Error::Hardware(_)),
+            "unexpected privacy error variant: {err:?}"
+        );
+        let meta_drains = priv_ctx.1;
+        assert!(
+            priv_tracked.stream.as_mut().unwrap().take_privacy_refusal(),
+            "privacy_refused must be latched for session teardown"
+        );
+        assert_eq!(
+            meta_drains, 1,
+            "metadata must not be drained after privacy refusal"
+        );
+    }
+
+    #[test]
+    fn brio_ir_reopen_paired_establish_pair_rate_target_settles_and_clears_both_probe_rings() {
+        struct MonotonicPairFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+            initial_error: Option<std::io::Error>,
+        }
+        impl MonotonicPairFixture {
+            fn healthy() -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    initial_error: None,
+                }
+            }
+            fn fail_immediately(error: std::io::Error) -> Self {
+                Self {
+                    initial_error: Some(error),
+                    ..Self::healthy()
+                }
+            }
+        }
+        impl ValidatedStream for MonotonicPairFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                if let Some(error) = self.initial_error.take() {
+                    return Err(ValidatedDequeueError::Io(error));
+                }
+                let sequence = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        struct BrioPairedTarget {
+            rgb_device: String,
+            ir_device: String,
+            rgb: TrackedStream<MonotonicPairFixture>,
+            ir: TrackedStream<MonotonicPairFixture>,
+            ir_epoch_sound_baseline: u64,
+            ir_meta: Option<ir_metadata::IlluminationLog>,
+            ir_uvch: Option<ir_metadata::UvchTelemetryLog>,
+            tracker: brio_ir_reopen::BrioIrCloseTracker,
+            brio_key: Option<brio_ir_reopen::BrioIrReopenKey>,
+            recover_calls: usize,
+            recovered_at: Option<std::time::Instant>,
+            last_reopen_started: Option<std::time::Instant>,
+            settle_calls: usize,
+            settled_ir: usize,
+            drained_rgb: usize,
+        }
+
+        impl PairRateTarget for BrioPairedTarget {
+            type RgbStream = MonotonicPairFixture;
+            type IrStream = MonotonicPairFixture;
+
+            fn rgb_device(&self) -> &str {
+                &self.rgb_device
+            }
+            fn ir_device(&self) -> &str {
+                &self.ir_device
+            }
+            fn rgb_progress(&self) -> Progress {
+                no_progress()
+            }
+            fn streams_and_meta(&mut self) -> PairRateStreams<'_, Self::RgbStream, Self::IrStream> {
+                (
+                    &mut self.rgb,
+                    &mut self.ir,
+                    &mut self.ir_meta,
+                    &mut self.ir_uvch,
+                )
+            }
+            fn privacy_refused(&self) -> bool {
+                false
+            }
+            fn recover_both(&mut self) -> irlume_common::Result<()> {
+                self.recover_calls += 1;
+                let _ = self.rgb.take();
+                let _ = self.ir.take();
+                let closed_at = std::time::Instant::now();
+                self.recovered_at = Some(closed_at);
+                if let Some(key) = &self.brio_key {
+                    self.tracker.record_close(key.clone(), closed_at);
+                }
+                let mut rgb_rep = Some(MonotonicPairFixture::healthy());
+                let mut ir_rep = Some(MonotonicPairFixture::healthy());
+                self.rgb
+                    .install_recovered(&mut rgb_rep)
+                    .map_err(|e| Error::Hardware(e.to_string()))?;
+                self.ir
+                    .install_recovered(&mut ir_rep)
+                    .map_err(|e| Error::Hardware(e.to_string()))?;
+                self.ir_epoch_sound_baseline = self.ir.sound_observations;
+                Ok(())
+            }
+            fn settle_brio_ir_reopen(
+                &mut self,
+                reopen_started: std::time::Instant,
+            ) -> irlume_common::Result<()> {
+                self.settle_calls += 1;
+                self.last_reopen_started = Some(reopen_started);
+                let observed = self
+                    .ir
+                    .sound_observations
+                    .saturating_sub(self.ir_epoch_sound_baseline);
+                let plan = self.tracker.reopen_settle_plan(
+                    brio_ir_reopen::brio_ir_reopen_warmup_enabled(),
+                    self.brio_key.as_ref(),
+                    reopen_started,
+                    observed,
+                );
+                if !plan.rapid_reopen {
+                    return Ok(());
+                }
+                if plan.remaining_discards == 0 {
+                    let _ = clear_presettled_brio_reopen_retained(
+                        plan,
+                        self.ir_epoch_sound_baseline,
+                        &mut self.ir,
+                        || self.rgb.clear_retained_probe_frames(),
+                        &mut self.ir_meta,
+                        &mut self.ir_uvch,
+                    );
+                    return Ok(());
+                }
+                let discards = plan.remaining_discards;
+                let summary = brio_ir_reopen::drain_brio_ir_reopen_paired(
+                    self,
+                    discards,
+                    |pair| {
+                        pair.ir.clear_retained_probe_frames();
+                        pair.rgb.clear_retained_probe_frames();
+                    },
+                    |_| Ok(()),
+                    |pair| {
+                        // Drain 1 ready RGB frame non-stalling on each IR settle step.
+                        drain_pair_frame(&mut pair.rgb, &pair.rgb_device)?;
+                        Ok(1)
+                    },
+                    |pair| drain_pair_frame(&mut pair.ir, &pair.ir_device),
+                    |pair| {
+                        if let Some(log) = pair.ir_meta.as_mut() {
+                            log.drain_bounded(0);
+                        }
+                        if let Some(log) = pair.ir_uvch.as_mut() {
+                            log.drain();
+                        }
+                    },
+                )?;
+                self.settled_ir += summary.discarded_ir_frames;
+                self.drained_rgb += summary.drained_rgb_frames;
+                Ok(())
+            }
+        }
+
+        let _lock = crate::testenv::env_lock();
+        let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+        let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);
+        let _unset_par = EnvGuard::unset("IRLUME_PARALLEL_STREAM_START");
+        clear_parallel_startup_blocklist();
+
+        let rgb_node = "/dev/video-brio-pair-rgb-test";
+        let ir_node = "/dev/video-brio-pair-ir-test";
+        let rgb_key = rate_amortization::Key::new(rgb_node, contracts::StreamRole::Rgb);
+        let ir_key = rate_amortization::Key::new(ir_node, contracts::StreamRole::Ir);
+        rate_amortization::record_completion(rgb_key.clone());
+        rate_amortization::record_completion(ir_key.clone());
+
+        let brio_ctx = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: Some("BRIO-PAIR".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb2/2-8".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let brio_reopen_key = brio_ir_reopen::BrioIrReopenKey::from_fd_context(ir_node, &brio_ctx)
+            .expect("valid BRIO key");
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let rate_cfg = |role| rate_gate::StreamRateConfig::new(role, interval_30, interval_30);
+
+        // Case A: Hot BRIO reopen (< 2.5 s) settles IR to >= 24, drains RGB non-stalling,
+        // and clears BOTH retained probe rings.
+        let hot_tracker = brio_ir_reopen::BrioIrCloseTracker::new();
+        hot_tracker.record_close(brio_reopen_key.clone(), std::time::Instant::now());
+        let mut rgb_hot = TrackedStream::new(
+            MonotonicPairFixture::healthy(),
+            rate_cfg(contracts::StreamRole::Rgb),
+        )
+        .with_rate_amortization(rgb_node);
+        rgb_hot.enable_probe_retention(RGB_BURST, 1);
+        let mut ir_hot = TrackedStream::new(
+            MonotonicPairFixture::healthy(),
+            rate_cfg(contracts::StreamRole::Ir),
+        )
+        .with_rate_amortization(ir_node);
+        ir_hot.enable_probe_retention(IR_BURST, 1);
+        let mut hot_target = BrioPairedTarget {
+            rgb_device: rgb_node.to_owned(),
+            ir_device: ir_node.to_owned(),
+            rgb: rgb_hot,
+            ir: ir_hot,
+            ir_epoch_sound_baseline: 0,
+            ir_meta: None,
+            ir_uvch: None,
+            tracker: hot_tracker,
+            brio_key: Some(brio_reopen_key.clone()),
+            recover_calls: 0,
+            recovered_at: None,
+            last_reopen_started: None,
+            settle_calls: 0,
+            settled_ir: 0,
+            drained_rgb: 0,
+        };
+        establish_pair_rate_target(&mut hot_target, PairStartupOrder::RgbBeforeIr)
+            .expect("hot paired rate fill + BRIO reopen settle succeeds");
+        assert_eq!(hot_target.settle_calls, 1);
+        assert!(
+            hot_target.settled_ir > 0,
+            "hot BRIO reopen must discard remaining frames to reach 24"
+        );
+        assert_eq!(hot_target.ir.sound_observations, 24);
+        assert!(
+            hot_target.drained_rgb > 0,
+            "RGB must be drained non-stalling during paired BRIO IR reopen settle"
+        );
+        assert!(
+            hot_target.ir.retained_probe_timestamps().is_empty(),
+            "IR retained probe frames must be cleared on BRIO reopen settle"
+        );
+        assert!(
+            hot_target.rgb.retained_probe_timestamps().is_empty(),
+            "RGB retained probe frames must be cleared on BRIO reopen settle"
+        );
+        let (_, _, next_ir_seq, _, _) = hot_target.ir.next().expect("Burst 1 IR frame");
+        assert_eq!(next_ir_seq.raw(), 24, "Burst 1 must start at seq 24");
+        assert_eq!(next_ir_seq.gap(), 0);
+
+        // Case B: Cold BRIO start (never closed) does 0 discards and preserves retained probe frames.
+        let mut rgb_cold = TrackedStream::new(
+            MonotonicPairFixture::healthy(),
+            rate_cfg(contracts::StreamRole::Rgb),
+        )
+        .with_rate_amortization(rgb_node);
+        rgb_cold.enable_probe_retention(RGB_BURST, 1);
+        let mut ir_cold = TrackedStream::new(
+            MonotonicPairFixture::healthy(),
+            rate_cfg(contracts::StreamRole::Ir),
+        )
+        .with_rate_amortization(ir_node);
+        ir_cold.enable_probe_retention(IR_BURST, 1);
+        let mut cold_target = BrioPairedTarget {
+            rgb_device: rgb_node.to_owned(),
+            ir_device: ir_node.to_owned(),
+            rgb: rgb_cold,
+            ir: ir_cold,
+            ir_epoch_sound_baseline: 0,
+            ir_meta: None,
+            ir_uvch: None,
+            tracker: brio_ir_reopen::BrioIrCloseTracker::new(),
+            brio_key: Some(brio_reopen_key.clone()),
+            recover_calls: 0,
+            recovered_at: None,
+            last_reopen_started: None,
+            settle_calls: 0,
+            settled_ir: 0,
+            drained_rgb: 0,
+        };
+        establish_pair_rate_target(&mut cold_target, PairStartupOrder::RgbBeforeIr)
+            .expect("cold paired rate fill succeeds");
+        assert_eq!(cold_target.settle_calls, 1);
+        assert_eq!(cold_target.settled_ir, 0);
+        assert_eq!(cold_target.drained_rgb, 0);
+        assert!(
+            !cold_target.ir.retained_probe_timestamps().is_empty(),
+            "cold start must keep retained probe frames intact"
+        );
+
+        // Case C: Failed rate fill must never run settle_brio_ir_reopen.
+        let mut fail_target = BrioPairedTarget {
+            rgb_device: rgb_node.to_owned(),
+            ir_device: ir_node.to_owned(),
+            rgb: TrackedStream::new(
+                MonotonicPairFixture::healthy(),
+                rate_cfg(contracts::StreamRole::Rgb),
+            ),
+            ir: TrackedStream::new(
+                MonotonicPairFixture::fail_immediately(std::io::Error::other(
+                    "synthetic pair fill failure",
+                )),
+                rate_cfg(contracts::StreamRole::Ir),
+            ),
+            ir_epoch_sound_baseline: 0,
+            ir_meta: None,
+            ir_uvch: None,
+            tracker: brio_ir_reopen::BrioIrCloseTracker::new(),
+            brio_key: Some(brio_reopen_key.clone()),
+            recover_calls: 0,
+            recovered_at: None,
+            last_reopen_started: None,
+            settle_calls: 0,
+            settled_ir: 0,
+            drained_rgb: 0,
+        };
+        assert!(
+            establish_pair_rate_target(&mut fail_target, PairStartupOrder::RgbBeforeIr).is_err()
+        );
+        assert_eq!(
+            fail_target.settle_calls, 0,
+            "failed rate fill must skip BRIO reopen settle"
+        );
+
+        // Case D: ParallelWithRgbFallback recovers on ENOSPC, records close timestamp,
+        // updates epoch_sound_baseline, refreshes reopen_started, and pays 0 extra discards
+        // after the full post-recovery 30-delta fill.
+        let fb_rgb_node = "/dev/video-brio-fallback-rgb-test";
+        let fb_ir_node = "/dev/video-brio-fallback-ir-test";
+        let fb_rgb_key = rate_amortization::Key::new(fb_rgb_node, contracts::StreamRole::Rgb);
+        let fb_ir_key = rate_amortization::Key::new(fb_ir_node, contracts::StreamRole::Ir);
+        let fb_brio_key = brio_ir_reopen::BrioIrReopenKey::from_fd_context(fb_ir_node, &brio_ctx)
+            .expect("valid fallback BRIO key");
+        let mut fb_target = BrioPairedTarget {
+            rgb_device: fb_rgb_node.to_owned(),
+            ir_device: fb_ir_node.to_owned(),
+            rgb: TrackedStream::new(
+                MonotonicPairFixture::healthy(),
+                rate_cfg(contracts::StreamRole::Rgb),
+            )
+            .with_rate_amortization(fb_rgb_node),
+            ir: TrackedStream::new(
+                MonotonicPairFixture::fail_immediately(std::io::Error::from_raw_os_error(
+                    libc::ENOSPC,
+                )),
+                rate_cfg(contracts::StreamRole::Ir),
+            )
+            .with_rate_amortization(fb_ir_node),
+            ir_epoch_sound_baseline: 0,
+            ir_meta: None,
+            ir_uvch: None,
+            tracker: brio_ir_reopen::BrioIrCloseTracker::new(),
+            brio_key: Some(fb_brio_key.clone()),
+            recover_calls: 0,
+            recovered_at: None,
+            last_reopen_started: None,
+            settle_calls: 0,
+            settled_ir: 0,
+            drained_rgb: 0,
+        };
+        establish_pair_rate_target(&mut fb_target, PairStartupOrder::ParallelWithRgbFallback)
+            .expect("parallel fallback recovers and completes RGB-first fill");
+        assert_eq!(fb_target.recover_calls, 1);
+        assert_eq!(fb_target.settle_calls, 1);
+        let recovered_at = fb_target
+            .recovered_at
+            .expect("recover_both recorded close timestamp");
+        let reopened_at = fb_target
+            .last_reopen_started
+            .expect("settle received refreshed reopen_started");
+        assert!(
+            reopened_at >= recovered_at,
+            "reopen_started must be refreshed after target.recover_both()"
+        );
+        assert!(
+            fb_target
+                .tracker
+                .remaining_reopen_discards(true, Some(&fb_brio_key), reopened_at, 12)
+                == 12,
+            "recover_both must record the BRIO close timestamp in the tracker"
+        );
+        assert_eq!(
+            fb_target.settled_ir, 0,
+            "full 30-delta post-recovery fill already satisfies >= 24 frames (0 extra discards)"
+        );
+
+        clear_parallel_startup_blocklist();
+        rate_amortization::invalidate(&rgb_key);
+        rate_amortization::invalidate(&ir_key);
+        rate_amortization::invalidate(&fb_rgb_key);
+        rate_amortization::invalidate(&fb_ir_key);
+    }
+
+    #[test]
+    fn brio_ir_reopen_clears_presettled_retained_ring_at_zero_remaining_discards() {
+        struct MonotonicPairFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+        }
+        impl MonotonicPairFixture {
+            fn healthy() -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                }
+            }
+        }
+        impl ValidatedStream for MonotonicPairFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                let sequence = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+        let _lock = crate::testenv::env_lock();
+        let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+        let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let rate_cfg = |role| rate_gate::StreamRateConfig::new(role, interval_30, interval_30);
+        let brio_ctx = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: Some("BRIO-RETAIN-P2".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb4/4-2".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+        let ir_node = "/dev/video-brio-p2-ir";
+        let rgb_node = "/dev/video-brio-p2-rgb";
+        let brio_key =
+            brio_ir_reopen::BrioIrReopenKey::from_fd_context(ir_node, &brio_ctx).expect("key");
+        let ir_key = rate_amortization::Key::new(ir_node, contracts::StreamRole::Ir);
+        let rgb_key = rate_amortization::Key::new(rgb_node, contracts::StreamRole::Rgb);
+        rate_amortization::invalidate(&ir_key);
+        rate_amortization::invalidate(&rgb_key);
+
+        let build_streams = |ir_frames: usize| {
+            let mut ir = TrackedStream::new(
+                MonotonicPairFixture::healthy(),
+                rate_cfg(contracts::StreamRole::Ir),
+            )
+            .with_rate_amortization(ir_node);
+            ir.enable_probe_retention(IR_BURST, 1);
+            let mut rgb = TrackedStream::new(
+                MonotonicPairFixture::healthy(),
+                rate_cfg(contracts::StreamRole::Rgb),
+            )
+            .with_rate_amortization(rgb_node);
+            rgb.enable_probe_retention(RGB_BURST, 1);
+            let mut parked = 0u32;
+            for _ in 0..ir_frames {
+                ir.next_discarded_tracking_parks_inner(&mut parked, true)
+                    .expect("ir probe");
+            }
+            for _ in 0..10 {
+                rgb.next_discarded_tracking_parks_inner(&mut parked, true)
+                    .expect("rgb probe");
+            }
+            assert_eq!(parked, 0);
+            (rgb, ir)
+        };
+
+        let run_zero_discard_clear =
+            |tracker: &brio_ir_reopen::BrioIrCloseTracker,
+             enabled: bool,
+             reopen_at: std::time::Instant,
+             epoch_baseline: u64,
+             rgb: &mut TrackedStream<MonotonicPairFixture>,
+             ir: &mut TrackedStream<MonotonicPairFixture>| {
+                let observed = ir.sound_observations.saturating_sub(epoch_baseline);
+                let plan =
+                    tracker.reopen_settle_plan(enabled, Some(&brio_key), reopen_at, observed);
+                assert_eq!(plan.remaining_discards, 0);
+                let mut ir_meta = None;
+                let mut ir_uvch = None;
+                clear_presettled_brio_reopen_retained(
+                    plan,
+                    epoch_baseline,
+                    ir,
+                    || rgb.clear_retained_probe_frames(),
+                    &mut ir_meta,
+                    &mut ir_uvch,
+                )
+            };
+
+        let tracker = brio_ir_reopen::BrioIrCloseTracker::new();
+        let closed_at = std::time::Instant::now();
+        tracker.record_close(brio_key.clone(), closed_at);
+        let rapid_at = closed_at + std::time::Duration::from_millis(200);
+
+        // Case 1: Rapid reopen at obs=24 (exact settle boundary: retained obs 15..=24 are all
+        // pre-settle) clears both IR and paired RGB rings with 0 extra discards.
+        let (mut rgb24, mut ir24) = build_streams(24);
+        assert_eq!(ir24.retained_probe_timestamps().len(), IR_BURST);
+        assert_eq!(rgb24.retained_probe_timestamps().len(), RGB_BURST);
+        assert!(run_zero_discard_clear(
+            &tracker, true, rapid_at, 0, &mut rgb24, &mut ir24
+        ));
+        assert!(ir24.retained_probe_timestamps().is_empty());
+        assert!(rgb24.retained_probe_timestamps().is_empty());
+
+        // Case 2: Rapid reopen at obs=28 (mixed ring: obs 19..=24 pre-settle + obs 25..=28 settled)
+        // clears both IR and paired RGB rings with 0 extra discards.
+        let (mut rgb28, mut ir28) = build_streams(28);
+        assert_eq!(ir28.retained_probe_timestamps().len(), IR_BURST);
+        assert!(ir28.has_retained_probe_frame_before(25));
+        assert!(run_zero_discard_clear(
+            &tracker, true, rapid_at, 0, &mut rgb28, &mut ir28
+        ));
+        assert!(
+            ir28.retained_probe_timestamps().is_empty(),
+            "rapid reopen at obs=28 must clear pre-settle retained IR frames"
+        );
+        assert!(
+            rgb28.retained_probe_timestamps().is_empty(),
+            "paired RGB retained frames must clear alongside IR to stay aligned"
+        );
+
+        // Case 3: Rapid reopen at obs=33 (front frame obs=24 = seq 23 is still pre-settle)
+        // clears both rings.
+        let (mut rgb33, mut ir33) = build_streams(33);
+        assert!(ir33.has_retained_probe_frame_before(25));
+        assert!(run_zero_discard_clear(
+            &tracker, true, rapid_at, 0, &mut rgb33, &mut ir33
+        ));
+        assert!(ir33.retained_probe_timestamps().is_empty());
+        assert!(rgb33.retained_probe_timestamps().is_empty());
+
+        // Case 4: Rapid reopen at obs=34 holds obs 25..=34 (seq 24..=33): every retained frame
+        // is post-settle, so both rings stay intact.
+        let (mut rgb34, mut ir34) = build_streams(34);
+        assert_eq!(ir34.retained_probe_timestamps().len(), IR_BURST);
+        assert!(!ir34.has_retained_probe_frame_before(25));
+        assert!(!run_zero_discard_clear(
+            &tracker, true, rapid_at, 0, &mut rgb34, &mut ir34
+        ));
+        assert_eq!(
+            ir34.retained_probe_timestamps().len(),
+            IR_BURST,
+            "settled retained IR tail (obs 25..=34) must stay intact"
+        );
+        assert_eq!(rgb34.retained_probe_timestamps().len(), RGB_BURST);
+
+        // Case 5: Post-recovery non-zero epoch_sound_baseline=10 honors epoch-relative threshold
+        // (min_settled_obs = 10 + 24 + 1 = 35): obs=38 clears, obs=44 preserves.
+        let (mut rgb_ep38, mut ir_ep38) = build_streams(38);
+        assert!(run_zero_discard_clear(
+            &tracker,
+            true,
+            rapid_at,
+            10,
+            &mut rgb_ep38,
+            &mut ir_ep38
+        ));
+        assert!(ir_ep38.retained_probe_timestamps().is_empty());
+        assert!(rgb_ep38.retained_probe_timestamps().is_empty());
+
+        let (mut rgb_ep44, mut ir_ep44) = build_streams(44);
+        assert!(!run_zero_discard_clear(
+            &tracker,
+            true,
+            rapid_at,
+            10,
+            &mut rgb_ep44,
+            &mut ir_ep44
+        ));
+        assert_eq!(ir_ep44.retained_probe_timestamps().len(), IR_BURST);
+        assert_eq!(rgb_ep44.retained_probe_timestamps().len(), RGB_BURST);
+
+        // Case 6: Idle reopen (>= 2.5 s) at obs=28 keeps both rings untouched.
+        let (mut rgb_idle, mut ir_idle) = build_streams(28);
+        assert!(!run_zero_discard_clear(
+            &tracker,
+            true,
+            closed_at + brio_ir_reopen::BRIO_IR_REOPEN_COOLDOWN,
+            0,
+            &mut rgb_idle,
+            &mut ir_idle,
+        ));
+        assert_eq!(ir_idle.retained_probe_timestamps().len(), IR_BURST);
+        assert_eq!(rgb_idle.retained_probe_timestamps().len(), RGB_BURST);
+
+        // Case 7: Rollback switch disabled at obs=28 keeps both rings untouched.
+        let (mut rgb_off, mut ir_off) = build_streams(28);
+        assert!(!run_zero_discard_clear(
+            &tracker,
+            false,
+            rapid_at,
+            0,
+            &mut rgb_off,
+            &mut ir_off
+        ));
+        assert_eq!(ir_off.retained_probe_timestamps().len(), IR_BURST);
+        assert_eq!(rgb_off.retained_probe_timestamps().len(), RGB_BURST);
+
+        rate_amortization::invalidate(&ir_key);
+        rate_amortization::invalidate(&rgb_key);
+    }
+
+    #[test]
+    fn brio_ir_reopen_source_wiring_contract() {
+        let lib = include_str!("lib.rs");
+
+        // IrCamera::open_uvc reuses fd_context with zero extra USB/sysfs opens.
+        let ir_cam_impl = &lib[lib.find("\nimpl IrCamera {").expect("impl IrCamera")..];
+        let open_uvc = source_body(ir_cam_impl, "\n    fn open_uvc(");
+        assert_eq!(
+            open_uvc.matches("identity_and_connection_from_fd(").count(),
+            1,
+            "IrCamera::open_uvc must reuse existing fd_context with zero extra fd probes"
+        );
+        assert!(
+            open_uvc.contains("BrioIrReopenKey::from_fd_context(device, ctx)"),
+            "IrCamera::open_uvc must derive brio_ir_reopen_key from fd_context"
+        );
+
+        // IrSession::drop checks was_started before teardown and records close after close_ir_stream.
+        let ir_drop = source_body(lib, "\nimpl Drop for IrSession<'_> {");
+        let drop_started = ir_drop
+            .find("self.stream.was_started()")
+            .expect("drop was_started");
+        let drop_close = ir_drop
+            .find("close_ir_stream(")
+            .expect("drop close_ir_stream");
+        let drop_record = ir_drop
+            .find("brio_ir_reopen::record_brio_ir_close(")
+            .expect("drop record_brio_ir_close");
+        assert!(
+            drop_started < drop_close && drop_close < drop_record,
+            "IrSession::drop must check was_started before close_ir_stream and record close after"
+        );
+
+        // IrSession::recover checks was_started before close_ir_stream, records close after,
+        // and refreshes epoch_sound_baseline.
+        let ir_session_impl = &lib[lib.find("\nimpl IrSession<'_> {").expect("impl IrSession")..];
+        let ir_recover = source_body(ir_session_impl, "\n    pub fn recover(&mut self)");
+        let rec_started = ir_recover
+            .find("self.stream.was_started()")
+            .expect("recover was_started");
+        let rec_close = ir_recover
+            .find("close_ir_stream(")
+            .expect("recover close_ir_stream");
+        let rec_record = ir_recover
+            .find("brio_ir_reopen::record_brio_ir_close(")
+            .expect("recover record_brio_ir_close");
+        assert!(
+            rec_started < rec_close && rec_close < rec_record,
+            "IrSession::recover must check was_started before close_ir_stream and record close after"
+        );
+        assert!(
+            ir_recover.contains("self.epoch_sound_baseline = self.stream.sound_observations;"),
+            "IrSession::recover must update epoch_sound_baseline for the new stream epoch"
+        );
+
+        // IrSession::stop_after_privacy_refusal checks was_started before teardown and records close after.
+        let ir_privacy = source_body(lib, "\n    fn stop_after_privacy_refusal(&mut self");
+        let priv_started = ir_privacy
+            .find("self.stream.was_started()")
+            .expect("privacy was_started");
+        let priv_teardown = ir_privacy
+            .find("teardown_ir_after_privacy_refusal(")
+            .expect("privacy teardown");
+        let priv_record = ir_privacy
+            .find("brio_ir_reopen::record_brio_ir_close(")
+            .expect("privacy record_brio_ir_close");
+        assert!(
+            priv_started < priv_teardown && priv_teardown < priv_record,
+            "IrSession::stop_after_privacy_refusal must check was_started before teardown and record close after"
+        );
+
+        // Single-stream arming anchors warmup_started before startup.warm_up, runs reopen settle
+        // strictly after fill_rate_then_drain_metadata, and skips it on IrSessionStartup::Paired.
+        let ir_open = source_body(
+            ir_cam_impl,
+            "\n    fn session_with_control_startup_metadata_inner<'a>(",
+        );
+        let warmup_anchor = ir_open
+            .find("let warmup_started = std::time::Instant::now();")
+            .expect("warmup_started anchor");
+        let warmup_call = ir_open.find("startup.warm_up(").expect("startup.warm_up");
+        let fill_pos = ir_open
+            .find("fill_rate_then_drain_metadata(")
+            .expect("fill_rate_then_drain_metadata");
+        let settle_pos = ir_open
+            .find("settle_brio_ir_reopen_warmup(&mut session, control, warmup_started)")
+            .expect("settle_brio_ir_reopen_warmup");
+        assert!(
+            warmup_anchor < warmup_call && fill_pos < settle_pos,
+            "single-stream reopen settle must anchor warmup_started before warm_up and run after fill_rate_then_drain_metadata"
+        );
+        assert!(
+            ir_open.contains("!matches!(startup, IrSessionStartup::Paired)"),
+            "paired IR arming must defer reopen settle to establish_pair_rate_target"
+        );
+
+        // Single-stream live settle uses post-admission drain_pair_frame, handles privacy teardown,
+        // and invalidates cached rate evidence on non-cancellation faults.
+        let presettled_helper = source_body(lib, "\nfn clear_presettled_brio_reopen_retained<");
+        assert!(
+            presettled_helper.contains("has_retained_probe_frame_before(")
+                && presettled_helper.contains("ir_stream.clear_retained_probe_frames();")
+                && presettled_helper.contains("clear_paired_rgb();"),
+            "clear_presettled_brio_reopen_retained must check pre-settle observations and clear retained rings"
+        );
+        let single_settle = source_body(lib, "\nfn settle_brio_ir_reopen_warmup(");
+        assert!(
+            single_settle.contains("reopen_settle_plan(")
+                && single_settle.contains("clear_presettled_brio_reopen_retained("),
+            "settle_brio_ir_reopen_warmup must check reopen_settle_plan and clear pre-settle retained frames"
+        );
+        assert!(
+            single_settle.contains("drain_pair_frame(&mut sess.stream, &device)")
+                && !single_settle.contains("next_discarded("),
+            "settle_brio_ir_reopen_warmup must use post-admission drain_pair_frame"
+        );
+        assert!(
+            single_settle.contains("sess.stream.take_privacy_refusal()")
+                && single_settle.contains("sess.stop_after_privacy_refusal(")
+                && single_settle.contains("sess.invalidate_rate_evidence();"),
+            "settle_brio_ir_reopen_warmup must run privacy teardown and invalidate rate evidence on faults"
+        );
+
+        // Paired arming anchors reopen_started before startup, refreshes after recover_both,
+        // and runs settle strictly after finish_paired_rate_metadata and take_ir_privacy_refusal.
+        let pair_rate_fn = source_body(lib, "\nfn establish_pair_rate_target<");
+        let reopen_anchor = pair_rate_fn
+            .find("let mut reopen_started = std::time::Instant::now();")
+            .expect("reopen_started anchor");
+        let first_start = pair_rate_fn
+            .find("start_rgb_before_ir(")
+            .expect("start_rgb_before_ir");
+        let recover_pos = pair_rate_fn
+            .find("target.recover_both()?;")
+            .expect("target.recover_both");
+        let refresh_pos = recover_pos
+            + pair_rate_fn[recover_pos..]
+                .find("reopen_started = std::time::Instant::now();")
+                .expect("reopen_started refresh after recover_both");
+        let finish_pos = pair_rate_fn
+            .find("finish_paired_rate_metadata(")
+            .expect("finish_paired_rate_metadata");
+        let privacy_pos = pair_rate_fn
+            .find("target.take_ir_privacy_refusal()")
+            .expect("take_ir_privacy_refusal");
+        let pair_settle_pos = pair_rate_fn
+            .find("target.settle_brio_ir_reopen(reopen_started)")
+            .expect("settle_brio_ir_reopen");
+        assert!(
+            reopen_anchor < first_start
+                && recover_pos < refresh_pos
+                && refresh_pos < finish_pos
+                && finish_pos < privacy_pos
+                && privacy_pos < pair_settle_pos,
+            "establish_pair_rate_target must anchor reopen_started before startup, refresh after recover_both, and settle after privacy check"
+        );
+
+        // Paired live settle clears both probe rings, polls RGB non-stalling via discard_startup_frame,
+        // uses post-admission drain_pair_frame on IR, handles IR privacy teardown, and invalidates rate evidence.
+        let live_target = source_body(lib, "\nimpl<'r, 'i> PairRateTarget for LivePairRateTarget");
+        let settle_start = live_target
+            .find("\n    fn settle_brio_ir_reopen(")
+            .expect("LivePairRateTarget::settle_brio_ir_reopen");
+        let live_settle = &live_target[settle_start..];
+        assert!(
+            live_settle.contains("reopen_settle_plan(")
+                && live_settle.contains("clear_presettled_brio_reopen_retained(")
+                && live_settle.contains("self.rgb.stream.clear_retained_probe_frames()"),
+            "LivePairRateTarget::settle_brio_ir_reopen must clear pre-settle retained IR and RGB rings even at 0 remaining discards"
+        );
+        assert!(
+            live_settle.contains("pair.ir.stream.clear_retained_probe_frames();")
+                && live_settle.contains("pair.rgb.stream.clear_retained_probe_frames();"),
+            "LivePairRateTarget::settle_brio_ir_reopen must clear both IR and RGB retained probe frames"
+        );
+        assert!(
+            live_settle.contains("pair.rgb.discard_startup_frame()")
+                && !live_settle.contains("pair.rgb.discard_frame()"),
+            "LivePairRateTarget::settle_brio_ir_reopen must drain RGB non-stalling via discard_startup_frame"
+        );
+        assert!(
+            live_settle.contains("poll_ready_within(&mut pair.rgb.stream, 0)"),
+            "LivePairRateTarget::settle_brio_ir_reopen must poll RGB non-stalling (0ms timeout)"
+        );
+        assert!(
+            live_settle.contains("drain_pair_frame(&mut pair.ir.stream, &pair.ir.cam.device)")
+                && !live_settle.contains("next_discarded("),
+            "LivePairRateTarget::settle_brio_ir_reopen must use post-admission drain_pair_frame on IR"
+        );
+        assert!(
+            live_settle.contains("pair.ir.stream.take_privacy_refusal()")
+                && live_settle.contains("pair.ir.stop_after_privacy_refusal(")
+                && live_settle.contains("pair.rgb.invalidate_rate_evidence();")
+                && live_settle.contains("pair.ir.invalidate_rate_evidence();"),
+            "LivePairRateTarget::settle_brio_ir_reopen must run IR privacy teardown and invalidate rate evidence on faults"
         );
     }
 }

@@ -1908,6 +1908,10 @@ impl Engine {
             join_drain_error = joined_drain_error;
             (rgb_result, ir_result)
         });
+        // Per-stream drain faults already revoke the faulted role inside
+        // `process_pair_while_draining` before cancellation/deadline
+        // precedence runs; keep this pair-level revocation for preflight or
+        // post-processing lease faults that surface without a stream drain error.
         if let Some(error) = &join_drain_error {
             if fault_revokes_rate_evidence(error) {
                 rgb.invalidate_rate_evidence();

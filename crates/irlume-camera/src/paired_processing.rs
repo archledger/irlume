@@ -39,8 +39,17 @@ pub fn process_pair_while_draining<T>(
         let ir_lease = ir.cam.lease.clone();
         process_with_pair_drains(
             process,
-            || rgb_lease.run_active(|| rgb.discard_frame_retaining()),
-            || ir_lease.run_active(|| ir.discard_frame_retaining()),
+            || {
+                revoke_on_drain_fault(
+                    rgb_lease.run_active(|| rgb.discard_frame_retaining()),
+                    || rgb.invalidate_rate_evidence(),
+                )
+            },
+            || {
+                revoke_on_drain_fault(ir_lease.run_active(|| ir.discard_frame_retaining()), || {
+                    ir.invalidate_rate_evidence()
+                })
+            },
         )
     }));
     let mut pair = (rgb, ir);
@@ -60,6 +69,15 @@ pub fn process_pair_while_draining<T>(
             ir.clear_retained_probe_frames();
         },
     )
+}
+
+pub(super) fn revoke_on_drain_fault(result: Result<()>, revoke: impl FnOnce()) -> Result<()> {
+    if let Err(error) = &result {
+        if !matches!(error, Error::Preempted(_) | Error::DeadlineExpired) {
+            revoke();
+        }
+    }
+    result
 }
 
 pub(super) fn finish_pair_while_draining<S, T>(

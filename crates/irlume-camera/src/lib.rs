@@ -5521,25 +5521,34 @@ fn drain_pair_frame<S: ValidatedStream>(
 
 // Drain one validated frame during inter-vote paired processing, retaining a
 // bounded raw-payload tail for the next burst when continuity, rate floor,
-// monotonicity, and caller gates hold. Any continuity or transport failure
-// clears the drain ring and revokes admission immediately.
+// monotonicity, and caller gates hold. Any non-cancellation continuity,
+// rate, or transport failure revokes cached rate evidence immediately so a
+// winning cancellation or deadline cannot leave stale ADR-0021 evidence alive.
 fn drain_pair_frame_retaining<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     device: &str,
     allow_retain: bool,
 ) -> irlume_common::Result<i64> {
     let (timestamp_us, continuity_ok) = {
-        let (_, bmeta, sequence, timestamp, _) = stream
+        let (_, bmeta, sequence, timestamp, _) = match stream
             .next_inner(Some(allow_retain))
-            .map_err(|error| map_delivery(device, error))?;
+            .map_err(|error| map_delivery(device, error))
+        {
+            Ok(frame) => frame,
+            Err(error) => {
+                if !matches!(error, Error::Preempted(_) | Error::DeadlineExpired) {
+                    stream.invalidate_rate_evidence();
+                }
+                return Err(error);
+            }
+        };
         (
             bmeta.timestamp_micros(),
             sequence.gap() == 0 && !sequence.discontinuity() && !timestamp.discontinuity(),
         )
     };
     if !continuity_ok {
-        stream.admission = None;
-        stream.clear_retained_probe_frames();
+        stream.invalidate_rate_evidence();
         return Err(Error::Hardware(format!(
             "{device}: continuity failed while draining paired capture"
         )));

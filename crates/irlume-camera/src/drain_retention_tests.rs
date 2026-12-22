@@ -681,3 +681,256 @@ fn paired_processing_finish_clears_both_rings_on_error_and_panic_unwind() {
     assert!(caught.is_err());
     assert_eq!(cleared.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+struct ClearAmortKey(rate_amortization::Key);
+
+impl Drop for ClearAmortKey {
+    fn drop(&mut self) {
+        rate_amortization::test_support::force_completion(self.0.clone(), None);
+    }
+}
+
+#[test]
+fn drain_retention_revokes_rate_amortization_on_fault_even_when_cancellation_wins() {
+    let _lock = crate::testenv::env_lock();
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    // 1) Continuity gap during drain revokes cached ADR-0021 rate evidence even
+    //    when a concurrent Preempted control signal wins in finish_pair_while_draining.
+    let gap_node = "/dev/video-drain-gap-cancel-wins";
+    let gap_key = rate_amortization::Key::new(gap_node, contracts::StreamRole::Rgb);
+    let _gap_cleanup = ClearAmortKey(gap_key.clone());
+    rate_amortization::test_support::force_completion(gap_key.clone(), None);
+    let mut gap_fixture = RawPayloadContinuityFixture::new(*b"YUYV", 2, 1, 4, 45, 33_333, |seq| {
+        vec![(seq % 200) as u8, 128, (seq % 200) as u8, 128]
+    });
+    if let Some((_, meta)) = gap_fixture.frames.get_mut(32) {
+        meta.sequence += 1;
+    }
+    let mut gap_stream = TrackedStream::new(gap_fixture, role_config(contracts::StreamRole::Rgb))
+        .with_rate_amortization(gap_node);
+    gap_stream.fill_rate_evidence().unwrap();
+    rate_amortization::test_support::force_completion(
+        gap_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    gap_stream.note_rate_admission(Some(std::sync::Arc::new(std::time::Instant::now())));
+    drain_pair_frame_retaining(&mut gap_stream, gap_node, true).unwrap();
+    assert_eq!(
+        rate_amortization::Reuse::for_key(Some(&gap_key)),
+        rate_amortization::Reuse::Recent
+    );
+
+    let gap_err = drain_pair_frame_retaining(&mut gap_stream, gap_node, true)
+        .expect_err("continuity gap must fail drain");
+    let mut cleared = 0usize;
+    let final_err = paired_processing::finish_pair_while_draining::<_, ()>(
+        &mut cleared,
+        Ok(Err(gap_err)),
+        |_| Err(Error::Preempted("cancelled after drain fault".into())),
+        |_| Ok(()),
+        |c| *c += 1,
+    );
+    assert!(matches!(final_err, Err(Error::Preempted(_))));
+    assert_eq!(cleared, 1);
+    assert!(gap_stream.admission.is_none());
+    assert!(gap_stream.drain_retention.frames.is_empty());
+    assert_eq!(
+        rate_amortization::Reuse::for_key(Some(&gap_key)),
+        rate_amortization::Reuse::Unrecorded,
+        "observed continuity gap must revoke cached rate evidence even when Preempted wins"
+    );
+
+    // 2) Below-floor rate during drain revokes cached rate evidence even when
+    //    DeadlineExpired wins in finish_pair_while_draining.
+    let slow_node = "/dev/video-drain-floor-deadline-wins";
+    let slow_key = rate_amortization::Key::new(slow_node, contracts::StreamRole::Ir);
+    let _slow_cleanup = ClearAmortKey(slow_key.clone());
+    let mut slow_stream = rate_fill_fixture(contracts::StreamRole::Ir, 60, 200_000)
+        .with_rate_amortization(slow_node);
+    rate_amortization::test_support::force_completion(
+        slow_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    let mut slow_err = None;
+    for _ in 0..40 {
+        if let Err(error) = drain_pair_frame_retaining(&mut slow_stream, slow_node, true) {
+            slow_err = Some(error);
+            break;
+        }
+    }
+    let slow_err = slow_err.expect("below-floor stream must fail drain");
+    assert!(matches!(slow_err, Error::DeliveredRate(_)), "{slow_err:?}");
+    let mut cleared = 0usize;
+    let final_err = paired_processing::finish_pair_while_draining::<_, ()>(
+        &mut cleared,
+        Ok(Err(slow_err)),
+        |_| Err(Error::DeadlineExpired),
+        |_| Ok(()),
+        |c| *c += 1,
+    );
+    assert!(matches!(final_err, Err(Error::DeadlineExpired)));
+    assert_eq!(
+        rate_amortization::Reuse::for_key(Some(&slow_key)),
+        rate_amortization::Reuse::Unrecorded,
+        "observed below-floor drain fault must revoke cached rate evidence even when DeadlineExpired wins"
+    );
+
+    // 3) Pure cancellation and pure deadline expiry without a stream fault
+    //    must preserve cached ADR-0021 rate evidence.
+    for (node, cancelled, expected_deadline) in [
+        ("/dev/video-drain-pure-cancel", true, false),
+        ("/dev/video-drain-pure-deadline", false, true),
+    ] {
+        let key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+        let _cleanup = ClearAmortKey(key.clone());
+        let fixture = RawPayloadContinuityFixture::new(*b"YUYV", 2, 1, 4, 40, 33_333, |seq| {
+            vec![(seq % 200) as u8, 128, (seq % 200) as u8, 128]
+        });
+        let control = if cancelled {
+            CaptureControl::new(no_progress(), std::sync::Arc::new(|| true))
+        } else {
+            CaptureControl::new(no_progress(), std::sync::Arc::new(|| false)).with_deadline(Some(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now),
+            ))
+        };
+        let mut stream = TrackedStream::new(fixture, role_config(contracts::StreamRole::Rgb))
+            .with_rate_amortization(node)
+            .with_control(&control);
+        rate_amortization::test_support::force_completion(
+            key.clone(),
+            Some(std::time::Instant::now()),
+        );
+        let err = drain_pair_frame_retaining(&mut stream, node, true)
+            .expect_err("control stop must fail drain");
+        if expected_deadline {
+            assert!(matches!(err, Error::DeadlineExpired), "{err:?}");
+        } else {
+            assert!(matches!(err, Error::Preempted(_)), "{err:?}");
+        }
+        assert_eq!(
+            rate_amortization::Reuse::for_key(Some(&key)),
+            rate_amortization::Reuse::Recent,
+            "cancellation/deadline alone must not revoke cached rate evidence"
+        );
+    }
+}
+
+#[test]
+fn paired_processing_revoke_on_drain_fault_preserves_revocation_under_peer_cancellation() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let wait = std::time::Duration::from_secs(2);
+
+    // 1) RGB non-cancellation fault + IR Preempted -> Preempted wins, only RGB revokes.
+    let rgb_revokes = Arc::new(AtomicUsize::new(0));
+    let ir_revokes = Arc::new(AtomicUsize::new(0));
+    let (started, waiting) = mpsc::channel();
+    let (release_rgb, rgb_released) = mpsc::channel();
+    let (release_ir, ir_released) = mpsc::channel();
+    let rgb_revokes_w = Arc::clone(&rgb_revokes);
+    let ir_revokes_w = Arc::clone(&ir_revokes);
+    let started_rgb = started.clone();
+    let result = paired_processing::process_with_pair_drains(
+        || {
+            waiting.recv_timeout(wait).unwrap();
+            waiting.recv_timeout(wait).unwrap();
+            release_rgb.send(()).unwrap();
+            release_ir.send(()).unwrap();
+            7usize
+        },
+        move || {
+            started_rgb.send(()).unwrap();
+            rgb_released.recv_timeout(wait).unwrap();
+            paired_processing::revoke_on_drain_fault(
+                Err(Error::Hardware("rgb warmup or lease fault".into())),
+                || {
+                    rgb_revokes_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        },
+        move || {
+            started.send(()).unwrap();
+            ir_released.recv_timeout(wait).unwrap();
+            paired_processing::revoke_on_drain_fault(
+                Err(Error::Preempted("request cancelled".into())),
+                || {
+                    ir_revokes_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        },
+    );
+    assert!(matches!(result, Err(Error::Preempted(_))));
+    assert_eq!(rgb_revokes.load(Ordering::SeqCst), 1);
+    assert_eq!(ir_revokes.load(Ordering::SeqCst), 0);
+
+    // 2) IR non-cancellation fault + RGB DeadlineExpired -> DeadlineExpired wins, only IR revokes.
+    let rgb_revokes = Arc::new(AtomicUsize::new(0));
+    let ir_revokes = Arc::new(AtomicUsize::new(0));
+    let (started, waiting) = mpsc::channel();
+    let (release_rgb, rgb_released) = mpsc::channel();
+    let (release_ir, ir_released) = mpsc::channel();
+    let rgb_revokes_w = Arc::clone(&rgb_revokes);
+    let ir_revokes_w = Arc::clone(&ir_revokes);
+    let started_rgb = started.clone();
+    let result = paired_processing::process_with_pair_drains(
+        || {
+            waiting.recv_timeout(wait).unwrap();
+            waiting.recv_timeout(wait).unwrap();
+            release_rgb.send(()).unwrap();
+            release_ir.send(()).unwrap();
+            7usize
+        },
+        move || {
+            started_rgb.send(()).unwrap();
+            rgb_released.recv_timeout(wait).unwrap();
+            paired_processing::revoke_on_drain_fault(Err(Error::DeadlineExpired), || {
+                rgb_revokes_w.fetch_add(1, Ordering::SeqCst);
+            })
+        },
+        move || {
+            started.send(()).unwrap();
+            ir_released.recv_timeout(wait).unwrap();
+            paired_processing::revoke_on_drain_fault(
+                Err(Error::PrivacyShutter("ir shutter closed".into())),
+                || {
+                    ir_revokes_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        },
+    );
+    assert!(matches!(result, Err(Error::DeadlineExpired)));
+    assert_eq!(rgb_revokes.load(Ordering::SeqCst), 0);
+    assert_eq!(ir_revokes.load(Ordering::SeqCst), 1);
+
+    // 3) Pure cancellation + deadline revokes neither side.
+    let rgb_revokes = AtomicUsize::new(0);
+    let ir_revokes = AtomicUsize::new(0);
+    let _ = paired_processing::revoke_on_drain_fault(Err(Error::Preempted("cancel".into())), || {
+        rgb_revokes.fetch_add(1, Ordering::SeqCst);
+    });
+    let _ = paired_processing::revoke_on_drain_fault(Err(Error::DeadlineExpired), || {
+        ir_revokes.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(rgb_revokes.load(Ordering::SeqCst), 0);
+    assert_eq!(ir_revokes.load(Ordering::SeqCst), 0);
+
+    // 4) Source-wiring guard: process_pair_while_draining wraps both streams.
+    let src = include_str!("paired_processing.rs");
+    let start = src
+        .find("pub fn process_pair_while_draining<T>(")
+        .expect("process_pair_while_draining definition");
+    let end = src[start..]
+        .find("\npub(super) fn revoke_on_drain_fault(")
+        .map(|offset| start + offset)
+        .expect("end of process_pair_while_draining");
+    let body = &src[start..end];
+    assert!(body.contains("revoke_on_drain_fault("));
+    assert!(body.contains("rgb.invalidate_rate_evidence()"));
+    assert!(body.contains("ir.invalidate_rate_evidence()"));
+}

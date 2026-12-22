@@ -41,6 +41,7 @@ import shutil
 import struct
 import sys
 import xml.etree.ElementTree as ET
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 SHARED_DEMO_GIF = Path("docs/assets/irlume-demo.gif")
@@ -232,7 +233,7 @@ class _SiteHtmlAuditor(HTMLParser):
             meta_content = attr_map.get("content", "").strip()
             if meta_name == "robots":
                 self.robots_values.append(meta_content.lower())
-            if meta_prop in ("og:image", "og:image:width", "og:image:height"):
+            if meta_prop in ("og:image", "og:image:type", "og:image:width", "og:image:height"):
                 self.og_meta.setdefault(meta_prop, []).append(meta_content)
             if meta_name == "twitter:image":
                 self.twitter_meta.setdefault(meta_name, []).append(meta_content)
@@ -337,17 +338,66 @@ def _parse_global_headers(headers_text: str) -> dict[str, str]:
 
 
 def _read_png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Validate complete PNG chunk framing (signature, IHDR, CRCs, IDAT, IEND) and return (w, h)."""
     data = path.read_bytes()
-    if len(data) < 24 or data[:8] != PNG_SIGNATURE or data[12:16] != b"IHDR":
+    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
         return None
-    return struct.unpack(">II", data[16:24])
+    pos = 8
+    dims: tuple[int, int] | None = None
+    saw_idat = False
+    saw_iend = False
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        crc_end = data_end + 4
+        if crc_end > len(data):
+            return None
+        expected_crc = struct.unpack(">I", data[data_end:crc_end])[0]
+        actual_crc = zlib.crc32(data[pos + 4 : data_end]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return None
+        if pos == 8:
+            if chunk_type != b"IHDR" or length != 13:
+                return None
+            width, height = struct.unpack(">II", data[data_start : data_start + 8])
+            if width == 0 or height == 0:
+                return None
+            dims = (width, height)
+        elif chunk_type == b"IHDR":
+            return None
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            if length != 0 or crc_end != len(data):
+                return None
+            saw_iend = True
+            break
+        pos = crc_end
+    if dims is None or not saw_idat or not saw_iend:
+        return None
+    return dims
+
+
+def _is_valid_ico(data: bytes) -> bool:
+    if len(data) < 6 or data[:4] != b"\x00\x00\x01\x00":
+        return False
+    ico_count = struct.unpack("<H", data[4:6])[0]
+    dir_end = 6 + 16 * ico_count
+    if ico_count < 1 or len(data) < dir_end:
+        return False
+    for idx in range(ico_count):
+        entry = 6 + 16 * idx
+        bytes_in_res, image_offset = struct.unpack("<II", data[entry + 8 : entry + 16])
+        if bytes_in_res == 0 or image_offset < dir_end or image_offset + bytes_in_res > len(data):
+            return False
+    return True
 
 
 def _check_binary_assets(site: Path) -> list[str]:
     errors: list[str] = []
-    ico_data = (site / "favicon.ico").read_bytes()
-    ico_count = struct.unpack("<H", ico_data[4:6])[0] if len(ico_data) >= 6 else 0
-    if len(ico_data) < 6 or ico_data[:4] != b"\x00\x00\x01\x00" or ico_count < 1 or len(ico_data) < 6 + 16 * ico_count:
+    if not _is_valid_ico((site / "favicon.ico").read_bytes()):
         errors.append("site/favicon.ico is not a valid ICO file")
 
     og_dims = _read_png_dimensions(site / OG_CARD_REL)
@@ -561,43 +611,46 @@ def check_site(root: Path = ROOT) -> list[str]:
             twitter_images = auditor.twitter_meta.get("twitter:image", [])
             if len(og_images) != 1 or not og_images[0].startswith(CANONICAL_PREFIX):
                 errors.append(
-                    f"{page_label} must declare one {CANONICAL_PREFIX} og:image (got {og_images!r})"
+                    f"{page_label} must declare one {CANONICAL_PREFIX}{OG_CARD_REL} og:image "
+                    f"(got {og_images!r})"
                 )
             else:
                 og_rel, og_err = _resolve_site_rel_path(
                     Path("index.html"), "/" + og_images[0][len(CANONICAL_PREFIX):]
                 )
-                if og_err or og_rel is None:
-                    errors.append(f"{page_label} invalid og:image URL: {og_err or og_images[0]}")
+                if og_err or og_rel != OG_CARD_REL:
+                    errors.append(
+                        f"{page_label} og:image must resolve to {OG_CARD_REL} "
+                        f"(got {og_err or og_rel!r})"
+                    )
                 else:
-                    og_path = site / og_rel
-                    if og_rel != "assets/irlume-demo.gif" and not og_path.is_file():
-                        errors.append(f"{page_label} og:image missing from site/: {og_rel}")
-                    elif og_path.suffix.lower() == ".png" and og_path.is_file():
-                        dims = _read_png_dimensions(og_path)
-                        if dims is None:
-                            errors.append(f"{page_label} og:image is not a valid PNG: {og_rel}")
-                        else:
-                            w_vals = auditor.og_meta.get("og:image:width", [])
-                            h_vals = auditor.og_meta.get("og:image:height", [])
-                            if w_vals != [str(dims[0])] or h_vals != [str(dims[1])]:
-                                errors.append(
-                                    f"{page_label} og:image:width/height ({w_vals!r}x{h_vals!r}) "
-                                    f"does not match {og_rel} ({dims[0]}x{dims[1]})"
-                                )
+                    og_types = auditor.og_meta.get("og:image:type", [])
+                    if og_types != ["image/png"]:
+                        errors.append(
+                            f"{page_label} og:image:type must be ['image/png'] (got {og_types!r})"
+                        )
+                    w_vals = auditor.og_meta.get("og:image:width", [])
+                    h_vals = auditor.og_meta.get("og:image:height", [])
+                    expected_w, expected_h = OG_CARD_DIMENSIONS
+                    if w_vals != [str(expected_w)] or h_vals != [str(expected_h)]:
+                        errors.append(
+                            f"{page_label} og:image:width/height ({w_vals!r}x{h_vals!r}) "
+                            f"does not match {OG_CARD_REL} ({expected_w}x{expected_h})"
+                        )
             if len(twitter_images) != 1 or not twitter_images[0].startswith(CANONICAL_PREFIX):
                 errors.append(
-                    f"{page_label} must declare one {CANONICAL_PREFIX} twitter:image "
+                    f"{page_label} must declare one {CANONICAL_PREFIX}{OG_CARD_REL} twitter:image "
                     f"(got {twitter_images!r})"
                 )
             else:
                 tw_rel, tw_err = _resolve_site_rel_path(
                     Path("index.html"), "/" + twitter_images[0][len(CANONICAL_PREFIX):]
                 )
-                if tw_err or tw_rel is None:
-                    errors.append(f"{page_label} invalid twitter:image URL: {tw_err or twitter_images[0]}")
-                elif tw_rel != "assets/irlume-demo.gif" and not (site / tw_rel).is_file():
-                    errors.append(f"{page_label} twitter:image missing from site/: {tw_rel}")
+                if tw_err or tw_rel != OG_CARD_REL:
+                    errors.append(
+                        f"{page_label} twitter:image must resolve to {OG_CARD_REL} "
+                        f"(got {tw_err or tw_rel!r})"
+                    )
 
         for m in og_asset_re.finditer(html_text):
             rel_og = m.group(1)

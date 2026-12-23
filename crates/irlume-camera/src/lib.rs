@@ -2380,6 +2380,10 @@ trait CaptureDequeue {
     ) -> std::io::Result<(&[u8], v4l::buffer::Metadata)> {
         self.dequeue()
     }
+    /// Queue buffers and issue `VIDIOC_STREAMON` without waiting for a frame.
+    fn start_streaming(&mut self, _deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        Ok(())
+    }
     // In-memory fixtures have no kernel producer. Native claims override this.
     fn quiesce(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -3484,6 +3488,25 @@ impl<'a, S: CameraState> CameraStateStream<'a, S> {
         Ok(())
     }
 
+    fn start_streaming(&mut self, deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.check_dequeue_boundary()?;
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?;
+        if let Err(error) = inner.start_streaming(deadline) {
+            if capture_control::is_cancelled(&error)
+                || capture_control::is_expired(&error)
+                || (error.kind() == std::io::ErrorKind::TimedOut
+                    && mmap_capture::warmup_retry(&error).is_none())
+            {
+                let _ = self.check_dequeue_boundary();
+            }
+            return Err(error);
+        }
+        self.check_dequeue_boundary()
+    }
+
     fn take_privacy_refusal(&mut self) -> bool {
         std::mem::take(&mut self.privacy_refused)
     }
@@ -3529,6 +3552,11 @@ trait ValidatedStream {
     fn check_dequeue_boundary(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+    /// Issue `VIDIOC_STREAMON` (after enforcing the live lease and privacy
+    /// boundary) without dequeuing or waiting for the first frame.
+    fn start_streaming(&mut self, _deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl<S: CameraState> ValidatedStream for CameraStateStream<'_, S> {
@@ -3543,6 +3571,9 @@ impl<S: CameraState> ValidatedStream for CameraStateStream<'_, S> {
     }
     fn check_dequeue_boundary(&mut self) -> std::io::Result<()> {
         CameraStateStream::check_dequeue_boundary(self)
+    }
+    fn start_streaming(&mut self, deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        CameraStateStream::start_streaming(self, deadline)
     }
     fn next_validated(
         &mut self,
@@ -4270,30 +4301,45 @@ impl<S> TrackedStream<S> {
         Ok(Some(effective_deadline))
     }
 
+    fn check_first_frame_watchdog(
+        control: &CaptureControl,
+        deadline: Option<std::time::Instant>,
+        reported: &mut bool,
+        succeeded: bool,
+        io_error: Option<&std::io::Error>,
+    ) -> std::io::Result<()> {
+        let status = control.check_io();
+        let Some(deadline) = deadline else {
+            return status;
+        };
+        let silent = io_error.is_some_and(|error| {
+            error.kind() == std::io::ErrorKind::TimedOut
+                && mmap_capture::warmup_retry(error).unwrap_or(true)
+        });
+        if status.as_ref().is_err_and(capture_control::is_expired) && silent {
+            (control.progress)();
+            *reported = true;
+        }
+        status?;
+        if (silent || succeeded) && std::time::Instant::now() >= deadline {
+            (control.progress)();
+            *reported = true;
+            return Err(capture_control::first_frame_timed_out_io());
+        }
+        Ok(())
+    }
+
     fn check_after_poll<T>(
         control: &CaptureControl,
         deadline: Option<std::time::Instant>,
         reported: &mut bool,
         dequeued: &Result<T, ValidatedDequeueError>,
     ) -> std::io::Result<()> {
-        let status = control.check_io();
-        let Some(deadline) = deadline else {
-            return status;
+        let io_error = match dequeued {
+            Err(ValidatedDequeueError::Io(error)) => Some(error),
+            _ => None,
         };
-        let silent = matches!(dequeued, Err(ValidatedDequeueError::Io(error))
-            if error.kind() == std::io::ErrorKind::TimedOut
-                && mmap_capture::warmup_retry(error).unwrap_or(true));
-        if status.as_ref().is_err_and(capture_control::is_expired) && silent {
-            (control.progress)();
-            *reported = true;
-        }
-        status?;
-        if (silent || dequeued.is_ok()) && std::time::Instant::now() >= deadline {
-            (control.progress)();
-            *reported = true;
-            return Err(capture_control::first_frame_timed_out_io());
-        }
-        Ok(())
+        Self::check_first_frame_watchdog(control, deadline, reported, dequeued.is_ok(), io_error)
     }
 
     #[cfg(test)]
@@ -4630,6 +4676,51 @@ fn begin_recovered_continuity_epoch(
 }
 
 impl<S: ValidatedStream> TrackedStream<S> {
+    fn start_streaming(&mut self) -> std::io::Result<()> {
+        if let Some(admission) = &mut self.admission {
+            admission.checked = None;
+        }
+        self.clear_retained_probe_frames();
+        let poll_deadline = match self.first_frame_poll_deadline() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                if capture_control::is_first_frame_timed_out(&error) {
+                    if let Some(key) = &self.amort_key {
+                        rate_amortization::invalidate(key);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let started = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
+            .start_streaming(poll_deadline);
+        if let Err(error) = Self::check_first_frame_watchdog(
+            &self.control,
+            self.first_frame_deadline,
+            &mut self.first_frame_progress_reported,
+            started.is_ok(),
+            started.as_ref().err(),
+        ) {
+            if capture_control::is_first_frame_timed_out(&error) {
+                if let Some(key) = &self.amort_key {
+                    rate_amortization::invalidate(key);
+                }
+            }
+            return Err(error);
+        }
+        if let Err(error) = &started {
+            if capture_control::is_first_frame_timed_out(error) {
+                if let Some(key) = &self.amort_key {
+                    rate_amortization::invalidate(key);
+                }
+            }
+        }
+        started
+    }
+
     fn next_discarded(&mut self) -> std::io::Result<()> {
         self.next_discarded_tracking_parks(&mut 0)
     }
@@ -9610,6 +9701,12 @@ struct UsbStreamEndpointInfo {
     /// Number of VideoStreaming interfaces listed in `VC_HEADER.baInterfaceNr[]`
     /// for `vc_interface` in the active configuration (`0` if unavailable or malformed).
     vc_streaming_interface_count: usize,
+    /// Fd-bound match for Logitech BRIO (`046d:085e`) VC 0 under `uvcvideo`
+    /// with at least two distinct VideoStreaming interfaces, where IR-first
+    /// `VIDIOC_STREAMON` avoids RGB startup buffer parks and simultaneous
+    /// `STREAMON` `-EIO` contention while overlapping IR sensor settle behind
+    /// RGB's ~850 ms `STREAMON`.
+    brio_ir_first_endpoint: bool,
 }
 
 fn usb_stream_endpoint_info(ctx: &uvc_descriptor::FdCameraContext) -> UsbStreamEndpointInfo {
@@ -9632,10 +9729,13 @@ fn usb_stream_endpoint_info(ctx: &uvc_descriptor::FdCameraContext) -> UsbStreamE
         }
         unique
     });
+    let brio_ir_first_endpoint =
+        brio_ir_reopen::brio_ir_reopen_endpoint(ctx) && vc_streaming_interface_count >= 2;
     UsbStreamEndpointInfo {
         usb_devpath: ctx.identity.usb_devpath.clone(),
         vc_interface: ctx.identity.interface_number,
         vc_streaming_interface_count,
+        brio_ir_first_endpoint,
     }
 }
 
@@ -14306,6 +14406,15 @@ pub enum PairStartupOrder {
     /// process-blocklisting the pair on a recoverable UVC startup error
     /// before both streams observe a sound frame.
     ParallelWithRgbFallback,
+    /// Issue IR `VIDIOC_STREAMON` (without waiting for the first IR frame)
+    /// immediately before paired concurrent rate establishment, so RGB
+    /// `VIDIOC_STREAMON` overlaps IR's first-frame settle on shared-VC
+    /// Logitech BRIO (`046d:085e`) pairs where RGB-first or simultaneous
+    /// `STREAMON` parks RGB's startup buffer or hits firmware `-EIO`.
+    /// Automatically falls back once to [`Self::RgbBeforeIr`] and
+    /// process-blocklists the pair on a recoverable UVC startup error
+    /// before both streams observe a sound frame.
+    IrBeforeRgbWithFallback,
 }
 
 fn has_distinct_streaming_endpoints(
@@ -14337,6 +14446,22 @@ fn has_distinct_streaming_endpoints(
         && rgb.vc_streaming_interface_count >= 2
 }
 
+fn uses_brio_ir_first_startup(
+    rgb: Option<&UsbStreamEndpointInfo>,
+    ir: Option<&UsbStreamEndpointInfo>,
+) -> bool {
+    if !has_distinct_streaming_endpoints(rgb, ir) {
+        return false;
+    }
+    let (Some(rgb), Some(ir)) = (rgb, ir) else {
+        return false;
+    };
+    rgb.usb_devpath == ir.usb_devpath
+        && rgb.vc_interface == ir.vc_interface
+        && rgb.brio_ir_first_endpoint
+        && ir.brio_ir_first_endpoint
+}
+
 /// Resolve the startup activation ordering for a paired RGB+IR session.
 ///
 /// Split pairs (ADR-0032), `IRLUME_PARALLEL_STREAM_START=0`, and pairs
@@ -14345,8 +14470,10 @@ fn has_distinct_streaming_endpoints(
 /// `IRLUME_PARALLEL_STREAM_START=1` enables
 /// [`PairStartupOrder::ParallelWithRgbFallback`]. Otherwise, an explicit
 /// schema-v2 profile opt-out (`parallel_stream_start = false`) on either the
-/// RGB or IR device selects [`PairStartupOrder::RgbBeforeIr`], and non-split
-/// UVC pairs with proven distinct streaming endpoints default to
+/// RGB or IR device selects [`PairStartupOrder::RgbBeforeIr`], fd-bound
+/// Logitech BRIO (`046d:085e`) shared-VC pairs select
+/// [`PairStartupOrder::IrBeforeRgbWithFallback`], and other non-split UVC
+/// pairs with proven distinct streaming endpoints default to
 /// [`PairStartupOrder::ParallelWithRgbFallback`].
 fn resolve_pair_startup_order(
     rgb_endpoint: Option<&UsbStreamEndpointInfo>,
@@ -14372,6 +14499,9 @@ fn resolve_pair_startup_order(
     }
     if rgb_profile_parallel == Some(false) || ir_profile_parallel == Some(false) {
         return PairStartupOrder::RgbBeforeIr;
+    }
+    if uses_brio_ir_first_startup(rgb_endpoint, ir_endpoint) {
+        return PairStartupOrder::IrBeforeRgbWithFallback;
     }
     if has_distinct_streaming_endpoints(rgb_endpoint, ir_endpoint) {
         return PairStartupOrder::ParallelWithRgbFallback;
@@ -14789,21 +14919,37 @@ fn establish_pair_rate_target<T: PairRateTarget>(
             && (ir.observations == 0 || ir.recovery_epoch_pending);
         (fresh, rgb.sound_observations, ir.sound_observations)
     };
-    let try_parallel = order == PairStartupOrder::ParallelWithRgbFallback
-        && fresh_pair
+    let try_non_rgb_first = matches!(
+        order,
+        PairStartupOrder::ParallelWithRgbFallback | PairStartupOrder::IrBeforeRgbWithFallback
+    ) && fresh_pair
         && !is_parallel_startup_blocklisted(&rgb_device, &ir_device);
 
-    if !try_parallel {
+    let mut ir_start_failed = false;
+    let mut result = if !try_non_rgb_first {
         {
             let (rgb, ir, _, _) = target.streams_and_meta();
             start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
         }
         target.on_rgb_post_streamon();
-    }
+        target.run_concurrent_pair_rate()
+    } else if order == PairStartupOrder::IrBeforeRgbWithFallback {
+        let ir_start = {
+            let (_, ir, _, _) = target.streams_and_meta();
+            ir.start_streaming()
+        };
+        match ir_start {
+            Ok(()) => target.run_concurrent_pair_rate(),
+            Err(error) => {
+                ir_start_failed = true;
+                Err(error)
+            }
+        }
+    } else {
+        target.run_concurrent_pair_rate()
+    };
 
-    let mut result = target.run_concurrent_pair_rate();
-
-    if try_parallel {
+    if try_non_rgb_first {
         let both_observed_sound = {
             let (rgb, ir, _, _) = target.streams_and_meta();
             rgb.sound_observations > rgb_sound_before && ir.sound_observations > ir_sound_before
@@ -14825,7 +14971,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
             reopen_started = std::time::Instant::now();
             blocklist_parallel_startup(&rgb_device, &ir_device);
             irlume_common::dlog!(
-                "[rate-fill] parallel startup failed before both streams observed a sound frame \
+                "[rate-fill] {order:?} startup failed before both streams observed a sound frame \
                  ({}, {}); blocklisting pair and falling back once to RGB-first startup",
                 camera_text(&rgb_device),
                 camera_text(&ir_device),
@@ -14835,6 +14981,7 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                 start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
             }
             target.on_rgb_post_streamon();
+            ir_start_failed = false;
             result = target.run_concurrent_pair_rate();
         }
     }
@@ -14861,7 +15008,12 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     if target.take_ir_privacy_refusal() {
         return Err(target.stop_ir_after_privacy_refusal(result.err()));
     }
-    result.map_err(|error| map_io(&rgb_device, error))?;
+    let error_device = if ir_start_failed {
+        &ir_device
+    } else {
+        &rgb_device
+    };
+    result.map_err(|error| map_io(error_device, error))?;
     target.settle_brio_ir_reopen(reopen_started)
 }
 
@@ -20419,9 +20571,21 @@ mod tests {
         calls: CallLog,
         payload: Vec<u8>,
         fail_dequeue: bool,
+        start_streaming_error: Option<std::io::Error>,
     }
 
     impl CaptureDequeue for FakeClaim {
+        fn start_streaming(
+            &mut self,
+            _deadline: Option<std::time::Instant>,
+        ) -> std::io::Result<()> {
+            self.calls.borrow_mut().push("start_streaming");
+            if let Some(error) = self.start_streaming_error.take() {
+                return Err(error);
+            }
+            Ok(())
+        }
+
         fn dequeue(&mut self) -> std::io::Result<(&[u8], v4l::buffer::Metadata)> {
             self.calls.borrow_mut().push("dequeue");
             if self.fail_dequeue {
@@ -20461,6 +20625,7 @@ mod tests {
         fail_dequeue_boundary_at: Option<usize>,
         fail_claim: bool,
         fail_dequeue: bool,
+        start_streaming_error: std::cell::RefCell<Option<std::io::Error>>,
         /// Failure hooks for the snapshot reads: the read numbered
         /// `fail_format_read_at` (G_FMT) or `fail_interval_read_at` (G_PARM)
         /// and every later one reports a driver read failure, as a device
@@ -20500,6 +20665,7 @@ mod tests {
                     fail_dequeue_boundary_at: None,
                     fail_claim: false,
                     fail_dequeue: false,
+                    start_streaming_error: std::cell::RefCell::new(None),
                     format_read_calls: std::cell::Cell::new(0),
                     fail_format_read_at: None,
                     interval_read_calls: std::cell::Cell::new(0),
@@ -20599,6 +20765,7 @@ mod tests {
                 calls: self.calls.clone(),
                 payload: vec![0; self.echoed.size as usize],
                 fail_dequeue: self.fail_dequeue,
+                start_streaming_error: self.start_streaming_error.borrow_mut().take(),
             })
         }
 
@@ -21263,6 +21430,169 @@ mod tests {
             3,
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn camera_state_stream_start_streaming_enforces_boundaries_and_preserves_first_dequeue_validation(
+    ) {
+        let format = fake_format(b"YUYV");
+
+        // 1. Pre-STREAMON privacy refusal aborts before start_streaming and latches privacy_refused.
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.fail_dequeue_boundary_at = Some(1);
+        let mut stream = CameraStateStream::open(state, "/dev/fake-ir", &(), &format)
+            .expect("open succeeds before start_streaming");
+        let err = stream
+            .start_streaming(None)
+            .expect_err("pre-STREAMON privacy refusal must abort");
+        assert!(is_privacy_boundary_error(&err), "{err:?}");
+        assert!(stream.privacy_refused());
+        assert!(!calls.borrow().contains(&"start_streaming"), "{calls:?}");
+        assert!(calls.borrow().contains(&"privacy_refusal"), "{calls:?}");
+        drop(stream);
+
+        // 2. Pre-STREAMON lease/endpoint refusal aborts before start_streaming with privacy_refused == false.
+        let (mut state, calls) = FakeCameraState::new(format);
+        // open() invokes require_endpoint twice; the third call is start_streaming's pre-check.
+        state.fail_endpoint_at = Some(3);
+        let mut stream = CameraStateStream::open(state, "/dev/fake-ir", &(), &format)
+            .expect("open succeeds before start_streaming");
+        let err = stream
+            .start_streaming(None)
+            .expect_err("pre-STREAMON lease refusal must abort");
+        assert!(!is_privacy_boundary_error(&err), "{err:?}");
+        assert!(!stream.privacy_refused());
+        assert!(!calls.borrow().contains(&"start_streaming"), "{calls:?}");
+        drop(stream);
+
+        // 3. Post-STREAMON privacy refusal latches privacy_refused and returns PrivacyBoundaryRefusal.
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.fail_dequeue_boundary_at = Some(2);
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        let err = stream
+            .start_streaming(None)
+            .expect_err("post-STREAMON privacy refusal must fail");
+        assert!(is_privacy_boundary_error(&err), "{err:?}");
+        assert!(stream.privacy_refused());
+        assert_eq!(
+            calls
+                .borrow()
+                .iter()
+                .filter(|c| **c == "start_streaming")
+                .count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(calls.borrow().contains(&"privacy_refusal"), "{calls:?}");
+        drop(stream);
+
+        // 4. Post-STREAMON check_start cancellation still latches privacy_refused, whereas driver
+        //    Operation::Start EIO skips the post-check so recoverable fallback stays intact.
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.fail_dequeue_boundary_at = Some(2);
+        *state.start_streaming_error.borrow_mut() = Some(
+            CaptureControl::new(no_progress(), std::sync::Arc::new(|| true))
+                .check_io()
+                .unwrap_err(),
+        );
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        let err = stream
+            .start_streaming(None)
+            .expect_err("cancelled start_streaming must return cancel error");
+        assert!(capture_control::is_cancelled(&err), "{err:?}");
+        assert!(
+            stream.privacy_refused(),
+            "post-STREAMON check_start error must still latch concurrent privacy engagement"
+        );
+        assert!(calls.borrow().contains(&"privacy_refusal"), "{calls:?}");
+        drop(stream);
+
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.fail_dequeue_boundary_at = Some(2);
+        *state.start_streaming_error.borrow_mut() =
+            Some(mmap_capture::start_operation_error_for_test(
+                std::io::Error::from_raw_os_error(libc::EIO),
+            ));
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        let err = stream
+            .start_streaming(None)
+            .expect_err("driver EIO must propagate");
+        assert_eq!(
+            mmap_capture::source_io(&err).raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert!(
+            !stream.privacy_refused(),
+            "driver STREAMON EIO must not run post-check and mask recoverable fallback"
+        );
+        assert!(!calls.borrow().contains(&"privacy_refusal"), "{calls:?}");
+        drop(stream);
+
+        // 5. Successful start_streaming leaves stream_started_validated == false so the first
+        //    dequeue still enforces verify_stream_snapshot and verify_format_evidence_at.
+        let (mut state, calls) = FakeCameraState::new(format);
+        state.evidence_checks = Some(std::cell::Cell::new(0));
+        state.evidence_drift_at = Some(3);
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        stream
+            .start_streaming(None)
+            .expect("start_streaming passes");
+        assert!(!stream.stream_started_validated);
+        assert_eq!(
+            calls.borrow().iter().filter(|c| **c == "raw_fmt").count(),
+            2,
+            "start_streaming must not prematurely mark first-dequeue evidence checked: {calls:?}"
+        );
+        let err = stream
+            .next_validated()
+            .expect_err("first dequeue after start_streaming must still refuse raw format drift");
+        assert!(err
+            .into_io()
+            .to_string()
+            .contains("stream state drift at after first dequeue: raw ycbcr_enc is now 2"));
+        drop(stream);
+
+        let (mut state, _) = FakeCameraState::new(format);
+        let mut drifted = format;
+        drifted.stride += 1;
+        state.format_reads = std::cell::RefCell::new([format, format].into_iter().collect());
+        state.current = drifted;
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        stream
+            .start_streaming(None)
+            .expect("start_streaming passes");
+        assert!(!stream.stream_started_validated);
+        let err = stream
+            .next_validated()
+            .expect_err("first dequeue after start_streaming must still refuse format drift");
+        assert!(err
+            .into_io()
+            .to_string()
+            .contains("stream state drift at after first dequeue: stride is now 5"));
+        drop(stream);
+
+        // 6. Stopped stream returns CaptureEvidenceError::StoppedStream.
+        let (state, calls) = FakeCameraState::new(format);
+        let mut stream =
+            CameraStateStream::open(state, "/dev/fake-ir", &(), &format).expect("open succeeds");
+        stream.stop();
+        let err = stream
+            .start_streaming(None)
+            .expect_err("stopped stream must refuse start_streaming");
+        assert!(
+            matches!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<CaptureEvidenceError>()),
+                Some(CaptureEvidenceError::StoppedStream)
+            ),
+            "{err:?}"
+        );
+        assert!(!calls.borrow().contains(&"start_streaming"), "{calls:?}");
     }
 
     /// The first dequeue's wrapper format drift ends warm-up after that one
@@ -37037,12 +37367,14 @@ mod tests {
             usb_devpath: rgb_ep.usb_devpath.clone(),
             vc_interface: 2,
             vc_streaming_interface_count: 1,
+            brio_ir_first_endpoint: false,
         };
         let ir_other_usb = usb_stream_endpoint_info(&ir_opt_out_ctx);
         let shared_single_vs = UsbStreamEndpointInfo {
             usb_devpath: rgb_ep.usb_devpath.clone(),
             vc_interface: 0,
             vc_streaming_interface_count: 1,
+            brio_ir_first_endpoint: false,
         };
         let pref = profile_parallel_for_context(Some(&fd_ctx), &profiles);
         let ir_opt_out = profile_parallel_for_context(Some(&ir_opt_out_ctx), &profiles);

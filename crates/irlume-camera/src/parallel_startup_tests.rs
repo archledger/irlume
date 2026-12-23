@@ -7,6 +7,9 @@
 
 struct ScriptedStartupFixture {
     initial_error: Option<std::io::Error>,
+    start_streaming_error: Option<std::io::Error>,
+    start_streaming_calls: usize,
+    event_log: Option<(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>, &'static str)>,
     repeat_timeout_delay: Option<Duration>,
     fail_after_sound: Option<(usize, std::io::Error)>,
     barrier_before_initial_error: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -21,6 +24,9 @@ impl ScriptedStartupFixture {
     fn healthy(_frames: usize) -> Self {
         Self {
             initial_error: None,
+            start_streaming_error: None,
+            start_streaming_calls: 0,
+            event_log: None,
             repeat_timeout_delay: None,
             fail_after_sound: None,
             barrier_before_initial_error: None,
@@ -30,6 +36,20 @@ impl ScriptedStartupFixture {
             next_timestamp_us: 1_000_000,
             payload: [0x80],
         }
+    }
+
+    fn with_start_streaming_error(mut self, error: std::io::Error) -> Self {
+        self.start_streaming_error = Some(error);
+        self
+    }
+
+    fn with_event_log(
+        mut self,
+        log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        label: &'static str,
+    ) -> Self {
+        self.event_log = Some((log, label));
+        self
     }
 
     fn silent_timeout(delay: Duration) -> Self {
@@ -65,9 +85,30 @@ impl ScriptedStartupFixture {
 }
 
 impl ValidatedStream for ScriptedStartupFixture {
+    fn start_streaming(&mut self, _deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.start_streaming_calls += 1;
+        if let Some((log, label)) = &self.event_log {
+            log.lock().unwrap().push(label);
+        }
+        if let Some(error) = self.start_streaming_error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+        if self.sound_delivered == 0 {
+            if let Some((log, label)) = &self.event_log {
+                let first_label = if *label == "ir_streamon" {
+                    "ir_first_dq"
+                } else {
+                    "rgb_first_dq"
+                };
+                log.lock().unwrap().push(first_label);
+            }
+        }
         if self.sound_delivered == 1 {
             if let Some(barrier) = self.barrier_after_first.take() {
                 barrier.wait();
@@ -124,6 +165,7 @@ struct TestPairRateTarget {
     ir_uvch: Option<ir_metadata::UvchTelemetryLog>,
     progress: Progress,
     privacy_refused: bool,
+    privacy_teardown_calls: usize,
     recover_calls: usize,
     recover_error: Option<Error>,
     rgb_post_streamon_obs: Vec<u64>,
@@ -151,6 +193,7 @@ impl TestPairRateTarget {
             ir_uvch: None,
             progress: no_progress(),
             privacy_refused: false,
+            privacy_teardown_calls: 0,
             recover_calls: 0,
             recover_error: None,
             rgb_post_streamon_obs: Vec::new(),
@@ -190,6 +233,24 @@ impl PairRateTarget for TestPairRateTarget {
 
     fn privacy_refused(&self) -> bool {
         self.privacy_refused
+    }
+
+    fn take_ir_privacy_refusal(&mut self) -> bool {
+        std::mem::take(&mut self.privacy_refused)
+    }
+
+    fn stop_ir_after_privacy_refusal(&mut self, error: Option<std::io::Error>) -> Error {
+        self.privacy_teardown_calls += 1;
+        self.rgb.clear_retained_probe_frames();
+        self.ir.clear_retained_probe_frames();
+        error
+            .map(|err| map_io(&self.ir_device, err))
+            .unwrap_or_else(|| {
+                Error::Hardware(format!(
+                    "{}: privacy boundary refused paired rate establishment",
+                    self.ir_device
+                ))
+            })
     }
 
     fn recover_both(&mut self) -> irlume_common::Result<()> {
@@ -237,6 +298,7 @@ fn endpoint(
         usb_devpath: usb_devpath.to_owned(),
         vc_interface,
         vc_streaming_interface_count,
+        brio_ir_first_endpoint: false,
     }
 }
 
@@ -1461,4 +1523,525 @@ fn parallel_startup_never_falls_back_or_blocklists_on_first_frame_timeout() {
     }
 
     clear_parallel_startup_blocklist();
+}
+
+#[test]
+fn brio_shared_vc_selects_ir_before_rgb_with_all_overrides_preserved() {
+    let brio_ep = UsbStreamEndpointInfo {
+        usb_devpath: "/devices/pci0000:00/usb4/4-2".to_owned(),
+        vc_interface: 0,
+        vc_streaming_interface_count: 2,
+        brio_ir_first_endpoint: true,
+    };
+    let non_brio_shared_vc = endpoint("/devices/pci0000:00/usb4/4-2", 0, 2);
+    let brio_other_usb = UsbStreamEndpointInfo {
+        usb_devpath: "/devices/pci0000:00/usb4/4-3".to_owned(),
+        ..brio_ep.clone()
+    };
+    let brio_other_vc = UsbStreamEndpointInfo {
+        vc_interface: 2,
+        ..brio_ep.clone()
+    };
+
+    // Fd-bound BRIO shared-VC pair selects IrBeforeRgbWithFallback by default.
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_ep),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::IrBeforeRgbWithFallback
+    );
+    // Generic non-BRIO shared-VC or mismatched BRIO endpoints stay ParallelWithRgbFallback.
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&non_brio_shared_vc),
+            Some(&non_brio_shared_vc),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&non_brio_shared_vc),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_other_usb),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_other_vc),
+            false,
+            None,
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+
+    // Split pairs, env=0 rollback, blocklist, and profile opt-out still clamp to RgbBeforeIr.
+    assert_eq!(
+        resolve_pair_startup_order(Some(&brio_ep), Some(&brio_ep), true, None, None, None, false),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_ep),
+            false,
+            None,
+            None,
+            Some("0"),
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(Some(&brio_ep), Some(&brio_ep), false, None, None, None, true),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_ep),
+            false,
+            Some(false),
+            None,
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_ep),
+            false,
+            None,
+            Some(false),
+            None,
+            false,
+        ),
+        PairStartupOrder::RgbBeforeIr
+    );
+    // Explicit env=1 still forces ParallelWithRgbFallback.
+    assert_eq!(
+        resolve_pair_startup_order(
+            Some(&brio_ep),
+            Some(&brio_ep),
+            false,
+            None,
+            None,
+            Some("1"),
+            false,
+        ),
+        PairStartupOrder::ParallelWithRgbFallback
+    );
+    assert_eq!(
+        clamp_pair_startup_order(PairStartupOrder::IrBeforeRgbWithFallback, true, None),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        clamp_pair_startup_order(PairStartupOrder::IrBeforeRgbWithFallback, false, Some("0")),
+        PairStartupOrder::RgbBeforeIr
+    );
+    assert_eq!(
+        clamp_pair_startup_order(PairStartupOrder::IrBeforeRgbWithFallback, false, None),
+        PairStartupOrder::IrBeforeRgbWithFallback
+    );
+}
+
+#[test]
+fn brio_ir_before_rgb_issues_ir_streamon_before_rgb_dequeue_and_falls_back_on_recoverable_error() {
+    struct CleanupGuard {
+        keys: Vec<rate_amortization::Key>,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            for key in &self.keys {
+                rate_amortization::invalidate(key);
+            }
+            clear_parallel_startup_blocklist();
+        }
+    }
+
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let _parallel = crate::testenv::EnvGuard::unset("IRLUME_PARALLEL_STREAM_START");
+    clear_parallel_startup_blocklist();
+    let mut cleanup = CleanupGuard { keys: Vec::new() };
+    let register_pair = |cleanup: &mut CleanupGuard, rgb: &str, ir: &str| {
+        cleanup
+            .keys
+            .push(rate_amortization::Key::new(rgb, contracts::StreamRole::Rgb));
+        cleanup
+            .keys
+            .push(rate_amortization::Key::new(ir, contracts::StreamRole::Ir));
+    };
+
+    // 1. Happy path: IR start_streaming runs strictly before RGB or IR first dequeue.
+    let ok_rgb = "/dev/video-brio-ir-first-ok-rgb";
+    let ok_ir = "/dev/video-brio-ir-first-ok-ir";
+    register_pair(&mut cleanup, ok_rgb, ok_ir);
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let mut target = TestPairRateTarget::new(
+        ok_rgb,
+        ok_ir,
+        ScriptedStartupFixture::healthy(120).with_event_log(events.clone(), "rgb_streamon"),
+        ScriptedStartupFixture::healthy(120).with_event_log(events.clone(), "ir_streamon"),
+    );
+    establish_pair_rate_target(&mut target, PairStartupOrder::IrBeforeRgbWithFallback)
+        .expect("healthy IR-first startup must establish paired rate");
+    assert_eq!(target.recover_calls, 0);
+    assert!(target.rgb_post_streamon_obs.is_empty());
+    assert!(!target.concurrent_rgb_hook_obs.is_empty());
+    assert_eq!(target.ir.stream_mut().unwrap().start_streaming_calls, 1);
+    assert_eq!(target.rgb.stream_mut().unwrap().start_streaming_calls, 0);
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(
+        recorded.first().copied(),
+        Some("ir_streamon"),
+        "IR STREAMON must run before any RGB or IR dequeue: {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"rgb_first_dq") && recorded.contains(&"ir_first_dq"),
+        "both streams must proceed to paired rate fill: {recorded:?}"
+    );
+    assert!(!is_parallel_startup_blocklisted(ok_rgb, ok_ir));
+
+    // 2a. Recoverable UVC error during IR start_streaming triggers recover_both,
+    //     blocklists the pair, and falls back once to RgbBeforeIr.
+    let fb_rgb = "/dev/video-brio-ir-first-eio-rgb";
+    let fb_ir = "/dev/video-brio-ir-first-eio-ir";
+    register_pair(&mut cleanup, fb_rgb, fb_ir);
+    let mut fb_target = TestPairRateTarget::new(
+        fb_rgb,
+        fb_ir,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120)
+            .with_start_streaming_error(std::io::Error::from_raw_os_error(libc::EIO)),
+    );
+    establish_pair_rate_target(&mut fb_target, PairStartupOrder::IrBeforeRgbWithFallback)
+        .expect("recoverable IR STREAMON EIO must recover and fall back once to RgbBeforeIr");
+    assert_eq!(fb_target.recover_calls, 1);
+    assert_eq!(fb_target.rgb_post_streamon_obs, vec![1]);
+    assert!(is_parallel_startup_blocklisted(fb_rgb, fb_ir));
+
+    // 2b. Recoverable UVC error during run_concurrent_pair_rate() AFTER IR start_streaming
+    //     succeeded (e.g., RGB ENOSPC before both streams observe a sound frame) also triggers
+    //     recover_both, blocklists the pair, calls on_rgb_post_streamon, and falls back once.
+    let mid_rgb = "/dev/video-brio-ir-first-mid-enospc-rgb";
+    let mid_ir = "/dev/video-brio-ir-first-mid-enospc-ir";
+    register_pair(&mut cleanup, mid_rgb, mid_ir);
+    let mut mid_target = TestPairRateTarget::new(
+        mid_rgb,
+        mid_ir,
+        ScriptedStartupFixture::fail_immediately(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        ScriptedStartupFixture::healthy(120),
+    );
+    establish_pair_rate_target(&mut mid_target, PairStartupOrder::IrBeforeRgbWithFallback)
+        .expect("mid-concurrent RGB ENOSPC after IR STREAMON must fall back once to RgbBeforeIr");
+    assert_eq!(mid_target.recover_calls, 1);
+    assert_eq!(mid_target.rgb_post_streamon_obs, vec![1]);
+    assert!(is_parallel_startup_blocklisted(mid_rgb, mid_ir));
+
+    // 2c. Recoverable-looking EIO AFTER both streams observed a sound frame must NOT fall back
+    //     or blocklist under IrBeforeRgbWithFallback.
+    let post_rgb = "/dev/video-brio-ir-first-postsound-rgb";
+    let post_ir = "/dev/video-brio-ir-first-postsound-ir";
+    register_pair(&mut cleanup, post_rgb, post_ir);
+    let both_delivered_first = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut post_target = TestPairRateTarget::new(
+        post_rgb,
+        post_ir,
+        ScriptedStartupFixture::healthy(120).with_first_frame_barrier(both_delivered_first.clone()),
+        ScriptedStartupFixture::fail_after(3, std::io::Error::from_raw_os_error(libc::EIO))
+            .with_first_frame_barrier(both_delivered_first),
+    );
+    let post_err =
+        establish_pair_rate_target(&mut post_target, PairStartupOrder::IrBeforeRgbWithFallback)
+            .expect_err("mid-stream EIO after both streams delivered sound frames must fail");
+    assert!(
+        matches!(&post_err, Error::CameraUnavailable(_)),
+        "expected CameraUnavailable on post-sound EIO, got {post_err:?}"
+    );
+    assert_eq!(post_target.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(post_rgb, post_ir));
+
+    // 3a. Privacy refusal during IR start_streaming invokes stop_ir_after_privacy_refusal once,
+    //     skips UVCH drain, returns Error::PrivacyShutter naming priv_ir, never falls back/blocklists.
+    let priv_rgb = "/dev/video-brio-ir-first-priv-rgb";
+    let priv_ir = "/dev/video-brio-ir-first-priv-ir";
+    let priv_uvch_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let mut priv_target = TestPairRateTarget::new(
+        priv_rgb,
+        priv_ir,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120).with_start_streaming_error(privacy_boundary_error(
+            "hardware privacy switch is ON".to_owned(),
+        )),
+    );
+    priv_target.privacy_refused = true;
+    priv_target.ir_uvch = Some(ir_metadata::UvchTelemetryLog::test_sentinel(
+        priv_uvch_events.clone(),
+    ));
+    let priv_err =
+        establish_pair_rate_target(&mut priv_target, PairStartupOrder::IrBeforeRgbWithFallback)
+            .expect_err("privacy refusal during IR start_streaming must fail");
+    assert!(
+        matches!(
+            &priv_err,
+            Error::PrivacyShutter(msg)
+                if msg.contains(priv_ir)
+                    && !msg.contains(priv_rgb)
+                    && msg.contains("hardware privacy switch is ON")
+        ),
+        "expected PrivacyShutter naming {priv_ir}, got {priv_err:?}"
+    );
+    assert_eq!(priv_target.privacy_teardown_calls, 1);
+    assert!(priv_uvch_events.lock().unwrap().is_empty());
+    assert_eq!(priv_target.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(priv_rgb, priv_ir));
+
+    // 3b. Simultaneous privacy refusal + cancellation during IR start_streaming still runs
+    //     stop_ir_after_privacy_refusal once, skips UVCH drain, and returns Error::Preempted.
+    let pc_rgb = "/dev/video-brio-ir-first-privcancel-rgb";
+    let pc_ir = "/dev/video-brio-ir-first-privcancel-ir";
+    let pc_uvch_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let mut pc_target = TestPairRateTarget::new(
+        pc_rgb,
+        pc_ir,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120).with_start_streaming_error(privacy_boundary_error(
+            "privacy shutter engaged during cancel".to_owned(),
+        )),
+    );
+    pc_target.privacy_refused = true;
+    pc_target.ir_uvch = Some(ir_metadata::UvchTelemetryLog::test_sentinel(
+        pc_uvch_events.clone(),
+    ));
+    pc_target.ir.control = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
+    let pc_err =
+        establish_pair_rate_target(&mut pc_target, PairStartupOrder::IrBeforeRgbWithFallback)
+            .expect_err("simultaneous privacy refusal + cancel must fail");
+    assert!(
+        matches!(&pc_err, Error::Preempted(_)),
+        "expected Preempted when cancelled alongside privacy refusal, got {pc_err:?}"
+    );
+    assert_eq!(pc_target.privacy_teardown_calls, 1);
+    assert!(pc_uvch_events.lock().unwrap().is_empty());
+    assert_eq!(pc_target.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(pc_rgb, pc_ir));
+
+    // 3c. PrivacyBoundaryRefusal with privacy_refused == false (wrapped in Operation::Start)
+    //     still fails closed, attributes to ir_device, and never falls back or blocklists.
+    let pw_rgb = "/dev/video-brio-ir-first-privwrap-rgb";
+    let pw_ir = "/dev/video-brio-ir-first-privwrap-ir";
+    let mut pw_target = TestPairRateTarget::new(
+        pw_rgb,
+        pw_ir,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120).with_start_streaming_error(
+            mmap_capture::start_operation_error_for_test(privacy_boundary_error(
+                "privacy shutter closed during IR start".to_owned(),
+            )),
+        ),
+    );
+    let pw_err =
+        establish_pair_rate_target(&mut pw_target, PairStartupOrder::IrBeforeRgbWithFallback)
+            .expect_err("wrapped privacy refusal must fail");
+    assert!(
+        matches!(
+            &pw_err,
+            Error::CameraUnavailable(msg)
+                if msg.contains(pw_ir)
+                    && !msg.contains(pw_rgb)
+                    && msg.contains("privacy shutter closed during IR start")
+        ),
+        "expected CameraUnavailable naming {pw_ir}, got {pw_err:?}"
+    );
+    assert_eq!(pw_target.privacy_teardown_calls, 0);
+    assert_eq!(pw_target.recover_calls, 0);
+    assert!(!is_parallel_startup_blocklisted(pw_rgb, pw_ir));
+
+    // 3d. All other non-recoverable boundaries during IR start_streaming preserve exact Error
+    //     variants, attribute device-bearing errors to ir_device (never rgb_device), and never
+    //     fall back or blocklist (ADR-0021 amendment 2026-12-23).
+    for (tag, err) in [
+        (
+            "cancel",
+            CaptureControl::new(no_progress(), std::sync::Arc::new(|| true))
+                .check_io()
+                .unwrap_err(),
+        ),
+        ("expired", capture_control::expired_io()),
+        ("ff_timeout", capture_control::first_frame_timed_out_io()),
+        ("lease", std::io::Error::other(lease::CameraLeaseError::Stale)),
+        ("shutdown", capture_shutdown::fault_for_test()),
+        (
+            "boundary_refusal",
+            std::io::Error::other(StreamBoundaryRefusal(Error::Hardware(
+                "stream state drift at start".to_owned(),
+            ))),
+        ),
+    ] {
+        let nr_rgb = format!("/dev/video-brio-ir-first-nr-{tag}-rgb");
+        let nr_ir = format!("/dev/video-brio-ir-first-nr-{tag}-ir");
+        let mut nr_target = TestPairRateTarget::new(
+            &nr_rgb,
+            &nr_ir,
+            ScriptedStartupFixture::healthy(120),
+            ScriptedStartupFixture::healthy(120).with_start_streaming_error(err),
+        );
+        let mapped =
+            establish_pair_rate_target(&mut nr_target, PairStartupOrder::IrBeforeRgbWithFallback)
+                .expect_err("non-recoverable IR start_streaming boundary must fail closed");
+        match tag {
+            "cancel" => assert!(matches!(mapped, Error::Preempted(_)), "{tag}: {mapped:?}"),
+            "expired" => assert!(matches!(mapped, Error::DeadlineExpired), "{tag}: {mapped:?}"),
+            "ff_timeout" => assert!(
+                matches!(
+                    &mapped,
+                    Error::StartupTimedOut(msg) if msg.contains(&nr_ir) && !msg.contains(&nr_rgb)
+                ),
+                "{tag}: expected StartupTimedOut naming {nr_ir}, got {mapped:?}"
+            ),
+            "lease" => assert!(
+                matches!(
+                    &mapped,
+                    Error::CameraUnavailable(msg)
+                        if msg.contains(&nr_ir)
+                            && !msg.contains(&nr_rgb)
+                            && msg.contains("camera lifecycle reference is stale")
+                ),
+                "{tag}: expected lease CameraUnavailable naming {nr_ir}, got {mapped:?}"
+            ),
+            "shutdown" => assert!(
+                matches!(
+                    &mapped,
+                    Error::CameraUnavailable(msg)
+                        if msg.contains(&nr_ir)
+                            && !msg.contains(&nr_rgb)
+                            && msg.contains("stream stop was not confirmed")
+                ),
+                "{tag}: expected shutdown CameraUnavailable naming {nr_ir}, got {mapped:?}"
+            ),
+            "boundary_refusal" => assert!(
+                matches!(
+                    &mapped,
+                    Error::CameraUnavailable(msg)
+                        if msg.contains(&nr_ir)
+                            && !msg.contains(&nr_rgb)
+                            && msg.contains("stream state drift at start")
+                ),
+                "{tag}: expected boundary refusal CameraUnavailable naming {nr_ir}, got {mapped:?}"
+            ),
+            _ => unreachable!(),
+        }
+        assert_eq!(nr_target.recover_calls, 0, "{tag}: must not recover");
+        assert!(
+            !is_parallel_startup_blocklisted(&nr_rgb, &nr_ir),
+            "{tag}: must not blocklist"
+        );
+    }
+
+    // 4. Source-shape contract scoped inside CameraStateStream's inherent impl:
+    //    start_streaming must check the live lease/privacy boundary both before and after STREAMON.
+    let lib = include_str!("lib.rs");
+    let cam_stream_impl = &lib[lib
+        .find("\nimpl<'a, S: CameraState> CameraStateStream<'a, S> {")
+        .expect("inherent CameraStateStream impl")..];
+    let start_fn = source_body(cam_stream_impl, "\n    fn start_streaming(&mut self, deadline:");
+    let first_check = start_fn
+        .find("self.check_dequeue_boundary()?;")
+        .expect("pre-STREAMON check_dequeue_boundary");
+    let streamon_call = start_fn
+        .find("inner.start_streaming(deadline)")
+        .expect("inner.start_streaming");
+    let second_check = start_fn
+        .rfind("self.check_dequeue_boundary()")
+        .expect("post-STREAMON check_dequeue_boundary");
+    assert!(
+        first_check < streamon_call && streamon_call < second_check,
+        "CameraStateStream::start_streaming must enforce lease/privacy before and after STREAMON"
+    );
+}
+
+#[test]
+fn usb_stream_endpoint_info_derives_brio_ir_first_only_from_matching_brio_fd_context() {
+    let make_brio_ctx = || uvc_descriptor::FdCameraContext {
+        identity: uvc_descriptor::CameraIdentity {
+            vid: 0x046d,
+            pid: 0x085e,
+            active_configuration: 1,
+            interface_number: 0,
+            descriptors: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors").to_vec(),
+            serial: Some("E179CB54".into()),
+            usb_devpath: "/devices/pci0000:00/usb4/4-2".into(),
+        },
+        connection: uvc_descriptor::UsbConnectionFacts {
+            controller_devpath: "/devices/pci0000:00".into(),
+            speed_millimbps: 5_000_000,
+            driver: "uvcvideo".into(),
+        },
+    };
+    let brio_ctx = make_brio_ctx();
+    let ep = usb_stream_endpoint_info(&brio_ctx);
+    assert_eq!(ep.vc_interface, 0);
+    assert_eq!(ep.vc_streaming_interface_count, 2);
+    assert!(ep.brio_ir_first_endpoint);
+    assert_eq!(
+        resolve_pair_startup_order(Some(&ep), Some(&ep), false, None, None, None, false),
+        PairStartupOrder::IrBeforeRgbWithFallback
+    );
+
+    // Any alteration of VID, PID, config, interface, driver, or non-BRIO descriptors fails closed.
+    for alter in [
+        (|ctx: &mut uvc_descriptor::FdCameraContext| ctx.identity.vid = 0x3277)
+            as fn(&mut uvc_descriptor::FdCameraContext),
+        |ctx| ctx.identity.pid = 0x085f,
+        |ctx| ctx.identity.active_configuration = 2,
+        |ctx| ctx.identity.interface_number = 2,
+        |ctx| ctx.connection.driver = "v4l2loopback".into(),
+        |ctx| {
+            ctx.identity.descriptors =
+                include_bytes!("../tests/fixtures/asus-3277-0059.descriptors").to_vec();
+        },
+    ] {
+        let mut mutated = make_brio_ctx();
+        alter(&mut mutated);
+        let other = usb_stream_endpoint_info(&mutated);
+        assert!(
+            !other.brio_ir_first_endpoint,
+            "mutated descriptor/context must not match brio_ir_first_endpoint"
+        );
+    }
 }

@@ -488,3 +488,42 @@ completed `STREAMON` startup flush:
    (`ir_meta.drain_bounded(0)` and `ir_uvch.drain()`) on that boundary marker
    without calling the RGB pass hook, preserving full Pass-1/Pass-2 metadata
    and retention isolation.
+
+## Amendment 2026-12-23: fd-scoped IR-first STREAMON for Logitech BRIO paired rate startup
+
+Amends clause 1 of the first 2026-12-19 amendment for fd-bound Logitech BRIO
+(`046d:085e`) shared VideoControl (`VC 0 -> VS [1, 2]`) pairs under `uvcvideo`.
+Direct V4L2 measurements on Logitech BRIO show that RGB `VIDIOC_STREAMON`
+blocks in hardware/firmware for 812-862 ms across all negotiated formats, IR
+`VIDIOC_STREAMON` takes 238-248 ms serialized behind VC 0, simultaneous
+`VIDIOC_STREAMON` on both interfaces can fail with `-EIO` in firmware, and
+starting RGB before IR parks an error-marked RGB startup buffer (`rgb err=1`)
+on 6/6 trials (`1590-1622 ms` to both streams ready) whereas issuing IR
+`VIDIOC_STREAMON` immediately before starting RGB yields `err=0` on both
+streams and overlaps IR's first-frame settle behind RGB's `STREAMON`
+(`1362-1372 ms`, `-246 ms` mean):
+
+1. **Fd-scoped `PairStartupOrder::IrBeforeRgbWithFallback`:**
+   `UsbStreamEndpointInfo` derives `brio_ir_first_endpoint` from the already
+   collected fd-bound `FdCameraContext` (`brio_ir_reopen_endpoint(ctx)` and
+   `vc_streaming_interface_count >= 2`). When both RGB and IR share the same
+   `usb_devpath` and `vc_interface` and both match `brio_ir_first_endpoint`,
+   `resolve_pair_startup_order` selects `IrBeforeRgbWithFallback`.
+2. **Pre-dequeue `start_streaming` with live privacy/lease enforcement:**
+   `establish_pair_rate_target` calls `TrackedStream::start_streaming()` on IR
+   before `run_concurrent_pair_rate()` spawns both drain threads.
+   `CameraStateStream::start_streaming` enforces `check_dequeue_boundary()`
+   (endpoint lease and `V4L2_CID_PRIVACY`) strictly before and after
+   `MmapCapture::prepare_wait` (`VIDIOC_QBUF` + `VIDIOC_STREAMON`) without
+   waiting for or dequeuing a frame, while anchoring IR's first-frame watchdog
+   deadline and preserving post-first-dequeue format and evidence verification.
+3. **Preserved overrides, fallback, and non-fallback boundaries:**
+   Split pairs (`ADR-0032`), `IRLUME_PARALLEL_STREAM_START=0`, process-local
+   blocklist entries, and schema-v2 `parallel_stream_start = false` opt-outs on
+   either endpoint still resolve to `RgbBeforeIr`. Explicit
+   `IRLUME_PARALLEL_STREAM_START=1` still selects `ParallelWithRgbFallback`.
+   A recoverable UVC error during IR `start_streaming` or before both streams
+   observe a sound frame triggers the same `recover_both()`, blocklist, and
+   one-shot `RgbBeforeIr` fallback; privacy refusals, cancellations, deadlines,
+   first-frame watchdog expiry, shutdown faults, and lease errors never trigger
+   fallback or blocklisting.

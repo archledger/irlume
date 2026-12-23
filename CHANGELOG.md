@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Issue IR `VIDIOC_STREAMON` immediately before paired concurrent rate
+  establishment on fd-bound Logitech BRIO (`046d:085e`) shared VideoControl
+  pairs (`PairStartupOrder::IrBeforeRgbWithFallback`, `ADR-0021` amendment
+  2026-12-23), enforcing the live lease and `V4L2_CID_PRIVACY` boundary before
+  and after `STREAMON` so RGB's ~850 ms `STREAMON` overlaps IR sensor settle
+  without RGB startup buffer parks or simultaneous `STREAMON` `-EIO`
+  contention, while preserving `IRLUME_PARALLEL_STREAM_START=0`/`1`, split-pair
+  clamping, schema-v2 profile opt-outs, and one-shot `RgbBeforeIr` fallback.
+
 - Credit clean Pass 1 `STREAMON` discards toward a peer stream's startup flush
   when paired concurrent rate establishment runs Pass 2 after only the
   companion stream parked a startup buffer (`ADR-0021` amendment 2026-12-22,

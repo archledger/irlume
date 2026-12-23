@@ -1011,7 +1011,7 @@ pub(crate) const INVERSION_MIN_DELTA: f64 = 20.0;
 /// clipped pixel fraction strictly above this cutoff, inversion is not claimed.
 const INVERSION_SATURATED_MEDIAN_MAX: f64 = 0.50;
 
-fn median_f64(values: &mut [f64]) -> Option<f64> {
+pub(crate) fn median_f64(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -1176,18 +1176,66 @@ pub(crate) fn best_gate_frame(
     clean.map(|(i, _)| i).or(least.map(|(i, _, _)| i))
 }
 
-/// The IR gate burst's early-exit rule: once the brightest CLEAN,
-/// camera-flagged-lit frame is at least two frames behind the head and
-/// nothing since has improved on it, the emitter is on a steady plateau
-/// (or the strobe's lit phase has already passed) - the remaining frames
-/// of the burst cannot produce a better gate frame; they only delay the
-/// attempt. The two trailing frames also preserve the ambient-pair window
-/// around the chosen frame, so the pairing and saturation evidence keep
-/// the neighbors [`ambient_partner`] wants.
+/// Relative brightness gain required for a later clean, camera-lit frame to
+/// advance the IR burst plateau anchor instead of counting as steady-state
+/// sensor noise or minor AE drift.
+///
+/// Measured on real hardware (`IRLUME_DEBUG_IR_FRAMES=1`, 2026-12-22):
+/// - Logitech BRIO (30 fps): steady lit frames drift +0.1..+0.2 luma (~0.25%)
+///   across 10 frames, stalling zero-epsilon `m > b` to 6-10 frames.
+/// - ASUS FHD IR (15 fps): steady lit frames jitter 0.3..0.6 luma (~0.7%)
+///   between consecutive lit frames, stalling zero-epsilon `m > b` to 10
+///   frames whenever drift steps upward.
+///
+/// Anchoring the comparison against the frame that set the plateau ensures a
+/// genuine multi-frame steady-on ramp still resets the anchor once its
+/// cumulative rise across the post-anchor window exceeds
+/// [`plateau_improvement_margin`] (on a 1:1 strobe, one subsequent lit frame
+/// is checked before exit).
+const PLATEAU_IMPROVEMENT_REL: f64 = 0.02;
+
+/// Absolute floor (8-bit luma units) for [`plateau_improvement_margin`],
+/// preserving sensitivity to real emitter turn-on ramps from low brightness.
+const PLATEAU_IMPROVEMENT_ABS: f64 = 0.5;
+
+fn plateau_improvement_margin(anchor_mean: f64) -> f64 {
+    (anchor_mean.max(0.0) * PLATEAU_IMPROVEMENT_REL).max(PLATEAU_IMPROVEMENT_ABS)
+}
+
+fn has_adjacent_dark(idx: usize, flags: &[Option<Illumination>]) -> bool {
+    [idx.checked_sub(1), idx.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .any(|neighbor| matches!(flags.get(neighbor), Some(Some(Illumination::Dark))))
+}
+
+fn has_adjacent_dark_or_unclassified(idx: usize, flags: &[Option<Illumination>]) -> bool {
+    [idx.checked_sub(1), idx.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .any(|neighbor| matches!(flags.get(neighbor), Some(Some(Illumination::Dark) | None)))
+}
+
+/// The IR gate burst's early-exit rule: once the plateau-setting CLEAN,
+/// camera-flagged-lit anchor is at least two frames behind the head and no
+/// later clean lit (or lagging unclassified) frame improves on that anchor
+/// beyond [`plateau_improvement_margin`], the emitter is on a steady plateau
+/// (or the strobe's lit phase has already passed) - the remaining frames of
+/// the burst cannot produce a materially better gate frame; they only delay
+/// the attempt.
+///
+/// Two trailing frames follow the plateau anchor; if upward micro-drift moves
+/// [`best_gate_frame`]'s strict-max clean-lit winner onto the final frame
+/// without an adjacent `Dark` neighbor yet, and the anchor had an adjacent
+/// `Dark` or unclassified (`None`) neighbor (a strobing burst or one with a
+/// dropped dark flag beside the initial anchor), early exit waits at most one
+/// extra frame so a trailing `Dark` partner can arrive for [`ambient_partner`]
+/// and paired saturation checks.
 ///
 /// Fires only when BOTH the camera's illumination flags and the format's
-/// clip ceiling are measurable: without them "clean" and "lit" are
-/// guesses, and the burst must complete exactly as it always did.
+/// clip ceiling are measurable, and fails closed on non-finite metrics:
+/// without them "clean" and "lit" are guesses, and the burst must complete
+/// exactly as it always did.
 pub(crate) fn burst_plateau_reached(
     means: &[f64],
     flags: &[Option<Illumination>],
@@ -1199,28 +1247,59 @@ pub(crate) fn burst_plateau_reached(
     if means.len() < 3 || flags.len() != means.len() || clipped.len() != means.len() {
         return false;
     }
+    if means.iter().any(|m| !m.is_finite()) || clipped.iter().any(|c| !c.is_finite()) {
+        return false;
+    }
+    let mut anchor: Option<(usize, f64)> = None;
     let mut best: Option<(usize, f64)> = None;
     for (i, &m) in means.iter().enumerate() {
-        if !matches!(flags[i], Some(Illumination::Lit)) {
+        if !matches!(flags[i], Some(Illumination::Lit)) || clipped[i] > CLIPPED_FRAC_MAX {
             continue;
         }
-        if clipped[i] <= CLIPPED_FRAC_MAX && best.is_none_or(|(_, b)| m > b) {
+        if best.is_none_or(|(_, best_mean)| m > best_mean) {
             best = Some((i, m));
         }
+        if anchor.is_none_or(|(_, anchor_mean)| {
+            m - anchor_mean > plateau_improvement_margin(anchor_mean)
+        }) {
+            anchor = Some((i, m));
+        }
     }
-    let Some((best_i, best_mean)) = best else {
+    let (Some((anchor_i, anchor_mean)), Some((best_i, _))) = (anchor, best) else {
         return false;
     };
-    // Two frames after the best exist, and none of them improves on it
-    // (a later clean, camera-lit frame with a strictly higher mean would).
-    means.len() >= best_i + 3
-        && means[best_i + 1..]
-            .iter()
-            .zip(&flags[best_i + 1..])
-            .zip(&clipped[best_i + 1..])
-            .all(|((&m, flag), &c)| {
-                !(matches!(flag, Some(Illumination::Lit)) && c <= CLIPPED_FRAC_MAX && m > best_mean)
-            })
+    // Two frames after the plateau anchor must exist.
+    if means.len() < anchor_i + 3 {
+        return false;
+    }
+    // Fail closed if a post-anchor unclassified (`None`, e.g. lagging metadata)
+    // clean frame brightens past the anchor's improvement margin: wait for its
+    // metadata rather than exiting early on a brightening ramp.
+    let margin = plateau_improvement_margin(anchor_mean);
+    let post_anchor_unclassified_rise = means[anchor_i + 1..]
+        .iter()
+        .zip(&flags[anchor_i + 1..])
+        .zip(&clipped[anchor_i + 1..])
+        .any(|((&m, flag), &c)| {
+            flag.is_none() && c <= CLIPPED_FRAC_MAX && m - anchor_mean > margin
+        });
+    if post_anchor_unclassified_rise {
+        return false;
+    }
+    // If the anchor had an adjacent Dark or unclassified (`None`) neighbor
+    // (strobing burst, including a dropped Dark flag beside the initial
+    // anchor) and micro-drift placed `best_gate_frame` on the newest frame
+    // without an adjacent Dark neighbor yet, allow at most one extra frame for
+    // its trailing Dark partner so monotonic upward drift cannot stall to the
+    // burst cap while steady-on `[Lit, Lit, Lit]` exits at frame 3.
+    if has_adjacent_dark_or_unclassified(anchor_i, flags)
+        && !has_adjacent_dark(best_i, flags)
+        && best_i + 1 == means.len()
+        && means.len() < anchor_i + 4
+    {
+        return false;
+    }
+    true
 }
 
 /// Pick the ambient partner for `lit_i`: an adjacent frame the camera flagged
@@ -3457,6 +3536,330 @@ mod tests {
             &strobe_means,
             &strobe_flags,
             Some(&clean)
+        ));
+    }
+
+    #[test]
+    fn burst_plateau_absorbs_steady_sensor_noise_and_micro_drift() {
+        use Illumination::{Dark, Lit};
+        let clean = [0.0; 10];
+
+        // Logitech BRIO strobe with +0.1 luma (~0.12%) jitter between lit frames:
+        // must decide at frame 4 instead of stalling to cap 10, while keeping
+        // best_gate_frame on the brightest lit frame and its adjacent Dark partner.
+        let brio_means = [0.5, 80.5, 0.5, 80.6];
+        let brio_flags = [Some(Dark), Some(Lit), Some(Dark), Some(Lit)];
+        assert!(burst_plateau_reached(
+            &brio_means,
+            &brio_flags,
+            Some(&clean[..4])
+        ));
+        let chosen = best_gate_frame(&brio_means, &brio_flags, Some(&clean[..4])).unwrap();
+        assert_eq!(chosen, 3);
+        assert_eq!(ambient_partner(chosen, &brio_means, &brio_flags), Some(2));
+
+        // Leading unclassified frame followed by steady alternating lit/dark with
+        // +0.05 jitter exits at frame 5 (anchor at index 2 + two trailing frames).
+        let lagged_means = [76.9, 1.8, 76.8, 1.8, 76.85];
+        let lagged_flags = [None, Some(Dark), Some(Lit), Some(Dark), Some(Lit)];
+        assert!(burst_plateau_reached(
+            &lagged_means,
+            &lagged_flags,
+            Some(&clean[..5])
+        ));
+
+        // ASUS FHD strobe with +0.6 luma (~1.1%) upward jitter exits at frame 3.
+        let asus_means = [54.0, 0.3, 54.6];
+        let asus_flags = [Some(Lit), Some(Dark), Some(Lit)];
+        assert!(burst_plateau_reached(
+            &asus_means,
+            &asus_flags,
+            Some(&clean[..3])
+        ));
+        let chosen = best_gate_frame(&asus_means, &asus_flags, Some(&clean[..3])).unwrap();
+        assert_eq!(chosen, 2);
+        assert_eq!(ambient_partner(chosen, &asus_means, &asus_flags), Some(1));
+
+        // Steady-on emitter with sub-margin cumulative drift (+0.9 < 1.08 at 54.0)
+        // exits at frame 3.
+        let steady_drift = [54.0, 54.4, 54.9];
+        let all_lit = [Some(Lit); 3];
+        assert!(burst_plateau_reached(
+            &steady_drift,
+            &all_lit,
+            Some(&clean[..3])
+        ));
+    }
+
+    #[test]
+    fn burst_plateau_anchors_against_cumulative_slow_ramps_and_dark_turnon() {
+        use Illumination::{Dark, Lit};
+        let all_lit = [Some(Lit); 10];
+        let clean = [0.0; 10];
+
+        // Dark emitter turn-on ramps must keep collecting once cumulative rise
+        // exceeds the 0.5-luma floor, even if each per-frame step is < 0.5.
+        assert!(!burst_plateau_reached(
+            &[0.0, 0.3, 0.6],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+        assert!(!burst_plateau_reached(
+            &[1.0, 1.4, 1.8],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+
+        // Moderate AE ramp (+0.6/frame, cumulative +1.2 > 1.0 at mean 50.0)
+        // advances the anchor at index 2 and keeps collecting.
+        assert!(!burst_plateau_reached(
+            &[50.0, 50.6, 51.2],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+
+        // Once the ramp settles within the margin of the new anchor (51.2,
+        // margin ~1.024), two trailing frames decide the burst at frame 5.
+        assert!(burst_plateau_reached(
+            &[50.0, 50.6, 51.2, 51.5, 51.8],
+            &all_lit[..5],
+            Some(&clean[..5])
+        ));
+
+        // Strobe ramp exceeding the 2% relative margin (+2.0 > 1.0 at mean 50.0)
+        // resets the anchor and refuses early exit.
+        let strobe_ramp_means = [0.3, 50.0, 0.3, 52.0];
+        let strobe_ramp_flags = [Some(Dark), Some(Lit), Some(Dark), Some(Lit)];
+        assert!(!burst_plateau_reached(
+            &strobe_ramp_means,
+            &strobe_ramp_flags,
+            Some(&clean[..4])
+        ));
+    }
+
+    #[test]
+    fn burst_plateau_fails_closed_on_non_finite_metrics() {
+        use Illumination::Lit;
+        let all_lit = [Some(Lit); 3];
+        let clean = [0.0; 3];
+
+        assert!(!burst_plateau_reached(
+            &[f64::NAN, 80.0, 80.0],
+            &all_lit,
+            Some(&clean)
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, f64::INFINITY, 80.0],
+            &all_lit,
+            Some(&clean)
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, f64::NEG_INFINITY],
+            &all_lit,
+            Some(&clean)
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, 80.0],
+            &all_lit,
+            Some(&[0.0, f64::NAN, 0.0])
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, 80.0],
+            &all_lit,
+            Some(&[0.0, f64::INFINITY, 0.0])
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, 80.0],
+            &all_lit,
+            Some(&[0.0, f64::NEG_INFINITY, 0.0])
+        ));
+        // Mismatched slice lengths fail closed.
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, 80.0],
+            &all_lit[..2],
+            Some(&clean)
+        ));
+        assert!(!burst_plateau_reached(
+            &[80.0, 80.0, 80.0],
+            &all_lit,
+            Some(&clean[..2])
+        ));
+    }
+
+    #[test]
+    fn burst_plateau_preserves_dark_partner_and_lagged_rise_and_exact_margins() {
+        use Illumination::{Dark, Lit};
+        let all_lit = [Some(Lit); 5];
+        let clean = [0.0; 5];
+
+        // Dropped dark flag before a micro-drifted final lit frame: anchor (1)
+        // had an adjacent Dark neighbor (0), but strict-max winner (3) lacks
+        // an adjacent Dark neighbor at len 4, so exit waits one frame for the
+        // trailing Dark frame (4) to arrive.
+        let dropped_dark_means = [0.5, 80.5, 0.5, 80.6, 0.5];
+        let dropped_dark_flags = [Some(Dark), Some(Lit), None, Some(Lit), Some(Dark)];
+        assert!(!burst_plateau_reached(
+            &dropped_dark_means[..4],
+            &dropped_dark_flags[..4],
+            Some(&clean[..4])
+        ));
+        assert!(burst_plateau_reached(
+            &dropped_dark_means,
+            &dropped_dark_flags,
+            Some(&clean)
+        ));
+        let chosen = best_gate_frame(&dropped_dark_means, &dropped_dark_flags, Some(&clean))
+            .expect("winner exists");
+        assert_eq!(chosen, 3);
+        assert_eq!(
+            ambient_partner(chosen, &dropped_dark_means, &dropped_dark_flags),
+            Some(4)
+        );
+
+        // Missing Dark flag beside the initial anchor (`[Lit, None, Lit, Dark, Lit]`):
+        // frame 3 waits one extra frame so frame 4's Dark partner is captured for
+        // `ambient_partner` and paired saturation evidence, while steady-on
+        // bursts with a single dropped flag stay bounded to +1 frame.
+        let initial_dropped_flags = [Some(Lit), None, Some(Lit), Some(Dark), Some(Lit)];
+        let initial_dropped_means = [80.0, 0.5, 80.1, 0.5, 80.2];
+        assert!(!burst_plateau_reached(
+            &initial_dropped_means[..3],
+            &initial_dropped_flags[..3],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &initial_dropped_means[..4],
+            &initial_dropped_flags[..4],
+            Some(&clean[..4])
+        ));
+        let chosen_at_4 = best_gate_frame(
+            &initial_dropped_means[..4],
+            &initial_dropped_flags[..4],
+            Some(&clean[..4]),
+        )
+        .expect("winner at len 4 exists");
+        assert_eq!(chosen_at_4, 2);
+        assert_eq!(
+            ambient_partner(
+                chosen_at_4,
+                &initial_dropped_means[..4],
+                &initial_dropped_flags[..4]
+            ),
+            Some(3)
+        );
+        assert!(burst_plateau_reached(
+            &initial_dropped_means,
+            &initial_dropped_flags,
+            Some(&clean)
+        ));
+        let chosen_at_5 =
+            best_gate_frame(&initial_dropped_means, &initial_dropped_flags, Some(&clean))
+                .expect("winner at len 5 exists");
+        assert_eq!(chosen_at_5, 4);
+        assert_eq!(
+            ambient_partner(chosen_at_5, &initial_dropped_means, &initial_dropped_flags),
+            Some(3)
+        );
+        // Steady-on emitter with a dropped flag still exits at len 4 (bounded +1),
+        // and clean steady-on `[Lit, Lit, Lit]` exits immediately at len 3.
+        let steady_dropped_flags = [Some(Lit), None, Some(Lit), Some(Lit)];
+        let steady_dropped_means = [80.0, 80.0, 80.1, 80.2];
+        assert!(!burst_plateau_reached(
+            &steady_dropped_means[..3],
+            &steady_dropped_flags[..3],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &steady_dropped_means,
+            &steady_dropped_flags,
+            Some(&clean[..4])
+        ));
+        assert!(burst_plateau_reached(
+            &[80.0, 80.1, 80.2],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+
+        // If the extra trailing frame is Lit instead of Dark (steady-on emitter
+        // after one leading dark frame), wait at most one extra frame even
+        // under monotonic upward micro-drift so exit still completes at len 5
+        // without stalling to cap 10.
+        let trailing_lit_flags = [Some(Dark), Some(Lit), Some(Lit), Some(Lit), Some(Lit)];
+        assert!(burst_plateau_reached(
+            &[0.5, 80.5, 80.5, 80.6, 80.5],
+            &trailing_lit_flags,
+            Some(&clean)
+        ));
+        let monotonic_drift_means = [0.5, 80.5, 80.6, 80.7, 80.8];
+        assert!(!burst_plateau_reached(
+            &monotonic_drift_means[..4],
+            &trailing_lit_flags[..4],
+            Some(&clean[..4])
+        ));
+        assert!(burst_plateau_reached(
+            &monotonic_drift_means,
+            &trailing_lit_flags,
+            Some(&clean)
+        ));
+
+        // Post-anchor lagging `None` frame brightening past the margin refuses
+        // early exit; sub-margin jitter on a lagging `None` frame still exits.
+        assert!(!burst_plateau_reached(
+            &[50.0, 0.3, 65.0],
+            &[Some(Lit), Some(Dark), None],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &[80.5, 0.5, 80.6],
+            &[Some(Lit), Some(Dark), None],
+            Some(&clean[..3])
+        ));
+
+        // Exact margin equality stays on plateau; strictly exceeding resets anchor.
+        assert!(burst_plateau_reached(
+            &[50.0, 50.0, 51.0],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+        assert!(!burst_plateau_reached(
+            &[50.0, 50.0, 51.01],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &[0.0, 0.0, 0.5],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+        assert!(!burst_plateau_reached(
+            &[0.0, 0.0, 0.51],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+
+        // Negative synthetic anchor clamps onto the 0.5 absolute floor.
+        assert!(burst_plateau_reached(
+            &[-1.0, -1.0, -0.5],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+        assert!(!burst_plateau_reached(
+            &[-1.0, -1.0, -0.49],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
+
+        // CLIPPED_FRAC_MAX boundary: 0.05 is clean (resets anchor on rise),
+        // 0.051 is clipped (ignored as an improvement).
+        assert!(!burst_plateau_reached(
+            &[50.0, 50.0, 80.0],
+            &all_lit[..3],
+            Some(&[0.0, 0.0, CLIPPED_FRAC_MAX])
+        ));
+        assert!(burst_plateau_reached(
+            &[50.0, 50.0, 80.0],
+            &all_lit[..3],
+            Some(&[0.0, 0.0, CLIPPED_FRAC_MAX + 0.001])
         ));
     }
 

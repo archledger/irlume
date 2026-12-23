@@ -13488,16 +13488,17 @@ impl IrSession<'_> {
             }
             means.push(data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64);
             frames.push(data);
-            // Early exit on a decided plateau: once the best CLEAN,
-            // camera-lit frame is two frames behind the head with nothing
-            // improving on it, the rest of the burst cannot produce a
-            // better gate frame - it only delays the attempt. Needs both
-            // the clip ceiling and the camera's flags; the newest frame's
-            // record can lag one drain, which at worst delays the exit by
-            // one frame (the tail's authoritative drain still makes the
-            // final selection). Only evaluate once all retained frames have
-            // been consumed so the aggregate tail carries the floor-verified
-            // rate evidence.
+            // Early exit on a decided plateau: once the plateau-setting CLEAN,
+            // camera-lit anchor is two frames behind the head with no later
+            // clean lit (or lagging unclassified) frame improving beyond the
+            // noise/drift margin, the rest of the burst cannot produce a
+            // materially better gate frame - it only delays the attempt. Needs
+            // both the clip ceiling and the camera's flags; the newest frame's
+            // record can lag one drain, which at worst delays the exit by one
+            // frame (the tail's authoritative drain still makes the final
+            // selection). Only evaluate once all retained frames have been
+            // consumed so the aggregate tail carries the floor-verified rate
+            // evidence.
             if let Some(w) = format_white_level {
                 if retained.is_empty() {
                     let flags_now: Vec<Option<ir_metadata::Illumination>> = match meta.as_mut() {
@@ -15626,9 +15627,11 @@ fn illumination_provenance(
 /// Refuses to short-circuit when strobe inversion is already established or
 /// when an early partial burst (such as 3 frames `[Lit(dim), Dark(bright),
 /// Lit(dim)]` or `[Lit(dim), None(bright), Lit(dim)]`) has a non-`Lit` frame at
-/// least [`ir_metadata::INVERSION_MIN_DELTA`] brighter than the brightest
-/// `Lit`-flagged frame, ensuring enough samples accumulate to confirm or refute
-/// inversion after the burst.
+/// least [`ir_metadata::INVERSION_MIN_DELTA`] brighter than the median
+/// `Lit`-flagged frame (matching [`ir_metadata::illumination_metadata_inverted`]),
+/// ensuring enough samples accumulate to confirm or refute inversion after the
+/// burst even when upward sensor jitter raises a later `Lit` frame slightly
+/// above the plateau anchor.
 fn burst_plateau_guard(
     means: &[f64],
     flags: &[Option<ir_metadata::Illumination>],
@@ -15637,23 +15640,22 @@ fn burst_plateau_guard(
     if ir_metadata::illumination_metadata_inverted(means, flags, clipped) {
         return false;
     }
-    let lit_max = means
+    let mut lit_means: Vec<f64> = means
         .iter()
         .zip(flags)
         .filter(|(m, f)| m.is_finite() && matches!(f, Some(ir_metadata::Illumination::Lit)))
         .map(|(&m, _)| m)
-        .fold(f64::NEG_INFINITY, f64::max);
+        .collect();
     let non_lit_max = means
         .iter()
         .zip(flags)
         .filter(|(m, f)| m.is_finite() && !matches!(f, Some(ir_metadata::Illumination::Lit)))
         .map(|(&m, _)| m)
         .fold(f64::NEG_INFINITY, f64::max);
-    if lit_max.is_finite()
-        && non_lit_max.is_finite()
-        && non_lit_max - lit_max >= ir_metadata::INVERSION_MIN_DELTA
-    {
-        return false;
+    if let Some(lit_med) = ir_metadata::median_f64(&mut lit_means) {
+        if non_lit_max.is_finite() && non_lit_max - lit_med >= ir_metadata::INVERSION_MIN_DELTA {
+            return false;
+        }
     }
     ir_metadata::burst_plateau_reached(means, flags, clipped)
 }
@@ -21689,6 +21691,37 @@ mod tests {
             &[20.0, 85.0, 20.0],
             &[Some(Lit), None, Some(Lit)],
             Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Strobe inversion with upward sensor jitter on misflagged Lit frames
+        // still stays blocked by the inversion guard, including right above the
+        // 20-luma inversion threshold where lit_max alone would sit < 20 below
+        // non_lit_max while median(lit) sits >= 20 below it.
+        assert!(!burst_plateau_guard(
+            &[20.0, 80.0, 20.1],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        assert!(!burst_plateau_guard(
+            &[80.0, 101.0, 81.5],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        assert!(!burst_plateau_guard(
+            &[20.0, 40.3, 20.4],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        // Normal strobing emitter with upward +0.1 luma jitter exits early at frame 3,
+        // and a leading bright unclassified frame does not false-trigger the guard.
+        assert!(burst_plateau_guard(
+            &[80.5, 0.5, 80.6],
+            &[Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0]),
+        ));
+        assert!(burst_plateau_guard(
+            &[76.9, 1.8, 76.8, 1.8, 76.85],
+            &[None, Some(Dark), Some(Lit), Some(Dark), Some(Lit)],
+            Some(&[0.0, 0.0, 0.0, 0.0, 0.0]),
         ));
     }
 

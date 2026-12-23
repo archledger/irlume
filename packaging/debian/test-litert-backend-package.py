@@ -257,7 +257,10 @@ class ActualPackages(unittest.TestCase):
         for field in ("Conflicts", "Replaces", "Pre-Depends"):
             self.assertEqual(fields(addon, field), "")
         std, std_bytes = archive(standard, [ORT_LIBRARY, *stock.values()])
-        for path, contents in ((standard, std_bytes), (capable, base_bytes)):
+        for path, entries, contents in ((standard, std, std_bytes), (capable, base, base_bytes)):
+            writable = [name for name, member in entries.items()
+                        if member.isfile() and member.mode & 0o022]
+            self.assertEqual(writable, [], f"{path} has group or world writable files: {writable}")
             self.assertEqual(sha(contents[ORT_LIBRARY]), ORT_LIBRARY_SHA256, path)
         self.assertNotEqual(sha(std_bytes[stock["daemon_sha256"]]), sha(base_bytes[stock["daemon_sha256"]]))
         self.assertEqual(set(std) - set(base), set())

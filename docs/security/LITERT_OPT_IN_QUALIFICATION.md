@@ -11,8 +11,11 @@ explicit even on a capable base.
 
 Use a disposable, offline Debian 12 amd64 build environment with Rust 1.88.0,
 the locked Cargo inputs, nFPM, binutils, and Debian package tools. Use a clean,
-writable scratch checkout. Keep the working directory private, but preserve
-the tracked input modes if extracting a Git archive (`tar -xpf`).
+writable scratch checkout. Keep the working directory private. For a Git
+export of revision `REV`, use
+`GIT_ATTR_NOSYSTEM=1 git -c core.attributesFile=/dev/null -c tar.umask=0022 archive --format=tar REV`
+and extract with `tar -xpf` to preserve modes `0644` for regular files and
+`0755` for executables.
 
 Verify `irlume_0.19.0_amd64.deb` against the signed v0.19.0 release checksums
 with the release key. Keep it outside the checkout, for example at

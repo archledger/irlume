@@ -319,14 +319,8 @@ forcing Sample 1 to pay a full fresh RGB and IR burst after Pass 2 (about
    on both streams during that pass), rather than on `parked_startup_buffers == 0`
    across earlier priming or discarded Pass 1 preparation. Priming never retains
    frames, any park during Pass 1 clears both streams' retained rings before
-   Pass 2 starts, and Pass 2 drains Pass 1 metadata to zero at the Pass 1 to
-   Pass 2 boundary before retaining any post-flush Pass 2 frames. A stream that
-   itself parked, recovered, saw corruption, or had a sequence gap keeps its
-   full `startup_flush(role)` in Pass 2; a clean peer stream whose only reason
-   for Pass 2 was its companion parking credits its clean Pass 1 post-`STREAMON`
-   sound frames toward `startup_flush(role)` so it still discards at least
-   `startup_flush(role)` clean frames before Pass 2's fresh rate window without
-   duplicating an already-completed flush.
+   Pass 2 starts, and Pass 2 runs its fresh IR startup flush (draining metadata
+   to zero) before retaining any post-flush Pass 2 frames.
 2. **Preserved fail-closed invariants and telemetry:** Every other 2026-12-16
    clearing rule stays unchanged: any park inside Pass 2 fails closed and clears
    both rings, any corrupt observation in priming, Pass 1, or Pass 2 leaves
@@ -463,3 +457,34 @@ startup errors those clauses list:
 4. **Cooperative bound:** The watchdog clips poll waits and is checked when
    driver calls return. It does not interrupt a blocked driver call, so it
    gives no absolute wall-clock bound.
+
+## Amendment 2026-12-22: credit clean Pass-1 discards toward Pass-2 startup flush
+
+Amends clause 1 of the 2026-12-18 amendment. When Pass 1 exits early because
+only one stream parked a startup buffer (for example RGB parking during cold
+auto-exposure on Logitech BRIO `046d:085e`) while the peer stream stayed open
+without restarting or parking, Pass 2 no longer duplicates the peer's already
+completed `STREAMON` startup flush:
+
+1. **Fail-closed Pass-2 flush credit (`pass2_startup_flush_count`):** Before
+   and after Pass 1, `establish_concurrent_rate_with_obs_hooks` snapshots each
+   stream's observation count, sound observation count, sequence span sum,
+   recovery-epoch flag, and corruption-taint flag (`Pass1StreamSnapshot`). A
+   stream credits its clean Pass-1 sound observations toward
+   `startup_flush(role)` only when it did not park during priming or Pass 1,
+   neither entered nor held a pending recovery epoch, had zero corruption taint
+   and zero corrupt dequeues, and observed a contiguous Pass-1 sequence span
+   with zero dropped frames (`sequence_span_sum` delta equals `observations`
+   delta). Any ambiguity, underflow, park, recovery, corruption, or sequence
+   gap fails closed to the full `startup_flush(role)`. Every stream still
+   discards at least `startup_flush(role)` clean post-`STREAMON` frames before
+   Pass 2's fresh rate window begins.
+2. **Explicit Pass-1 to Pass-2 metadata boundary reset:** Even when a clean IR
+   peer owes zero additional Pass-2 startup flushes,
+   `establish_concurrent_rate_with_obs_hooks` invokes each stream's dequeue
+   observation hook with a `None` boundary marker after resetting Pass-1
+   admissions and retained rings and before Pass 2 begins.
+   `run_concurrent_pair_rate_with_rgb_hook` drains IR metadata
+   (`ir_meta.drain_bounded(0)` and `ir_uvch.drain()`) on that boundary marker
+   without calling the RGB pass hook, preserving full Pass-1/Pass-2 metadata
+   and retention isolation.

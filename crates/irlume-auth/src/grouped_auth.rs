@@ -933,6 +933,192 @@ impl Engine {
         }
     }
 
+    /// Capture phase of a grouped RGB-only attempt, supporting optional
+    /// overlapped TPM-unseal warm-up (ADR-0029 amendment 2026-12-19).
+    ///
+    /// When `overlap_join` is `Some`, opens and warms up the RGB session using
+    /// validated discards only (zero biometric frames decoded or retained),
+    /// keeps the stream serviced while joining and authorizing the in-flight
+    /// enrollment load strictly before Sample 1, emits deferred
+    /// `CaptureContext` and `AttemptSchedule` only after authorization
+    /// succeeds, and drops the session immediately on any loader abort,
+    /// exhaustion, refusal, or error with zero frames collected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "injectable grouped RGB-only capture phase shares production and unit test overlap paths"
+    )]
+    pub(super) fn grouped_rgb_only_capture_with<S>(
+        &mut self,
+        resolved_enr: &mut Option<irlume_core::storage::Enrollment>,
+        overlap_join: Option<crate::managed_pad::OverlappedStreamJoin<'_>>,
+        mode: &CaptureModeSelection,
+        deadline: Instant,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        open_session: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<S>,
+        warm_up_and_wait: impl FnOnce(
+            &mut S,
+            &std::sync::atomic::AtomicBool,
+            &mut irlume_camera::StartupDrainBudget,
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        serve_session: impl FnOnce(
+            &mut S,
+            &mut irlume_camera::StartupDrainBudget,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        collect_batch: impl FnOnce(
+            S,
+            &irlume_camera::CaptureControl,
+        ) -> irlume_common::Result<Vec<irlume_camera::Frame>>,
+    ) -> Result<Vec<irlume_camera::Frame>, irlume_common::Result<Outcome>> {
+        if Instant::now() >= deadline {
+            if let Err(active_err) = self.check_request_active() {
+                return Err(Err(active_err));
+            }
+            return Err(Ok(expired()));
+        }
+        let Some(join) = overlap_join else {
+            emit_attempt_schedule(mode, self.ir_available, diagnostics);
+            self.emit_capture_setup(diagnostics);
+            let control = self.capture_control();
+            let started = Instant::now();
+            let frames =
+                open_session(&control).and_then(|session| collect_batch(session, &control));
+            if frames.is_ok() {
+                self.arm_finalization();
+            }
+            // The whole sequential RGB batch is the capture: reported at its
+            // endpoint whether or not it succeeded, so the sequential envelope
+            // covers this no-IR route's production batch (#1147).
+            emit_trace_stage_ms(
+                diagnostics,
+                irlume_common::diagnostics::TraceStage::SequentialRgbSample,
+                started.elapsed().as_millis(),
+            );
+            let frames = frames.map_err(Err)?;
+            irlume_common::dlog!(
+                "[assessment-stage] grouped-rgb-capture: samples={} elapsed={}ms",
+                frames.len(),
+                started.elapsed().as_millis()
+            );
+            return Ok(frames);
+        };
+
+        self.check_request_active().map_err(Err)?;
+        let loader_failed = std::sync::Arc::clone(&join.loader_failed);
+        let stop_draining = std::sync::Arc::clone(&join.stop_draining);
+        let loader_aborted = || loader_failed.load(std::sync::atomic::Ordering::Acquire);
+        let control = self.capture_control_with_abort(std::sync::Arc::clone(&loader_failed));
+        let mut budget = irlume_camera::StartupDrainBudget::default();
+        let finish_aborted = |engine: &mut Self,
+                              join: crate::managed_pad::OverlappedStreamJoin<'_>,
+                              what: &str|
+         -> irlume_common::Result<Outcome> {
+            match (join.finish)(engine) {
+                Ok(_) => Err(irlume_common::Error::Protocol(format!(
+                    "enrollment loader aborted RGB {what} unexpectedly"
+                ))),
+                Err(stop) => stop,
+            }
+        };
+        let mut session = match open_session(&control) {
+            Ok(session) => session,
+            Err(error) => {
+                if let Err(active_err) = self.check_request_active() {
+                    return Err(Err(active_err));
+                }
+                if loader_aborted() {
+                    return Err(finish_aborted(self, join, "startup"));
+                }
+                return Err(Err(error));
+            }
+        };
+        let wait = match warm_up_and_wait(&mut session, &stop_draining, &mut budget) {
+            Ok(wait) => wait,
+            Err(error) => {
+                drop(session);
+                if let Err(active_err) = self.check_request_active() {
+                    return Err(Err(active_err));
+                }
+                if loader_aborted() {
+                    return Err(finish_aborted(self, join, "warm-up"));
+                }
+                return Err(Err(error));
+            }
+        };
+        if wait == irlume_camera::StartupWait::Exhausted {
+            drop(session);
+            if let Err(active_err) = self.check_request_active() {
+                return Err(Err(active_err));
+            }
+            if loader_aborted() {
+                return Err(finish_aborted(self, join, "startup wait"));
+            }
+            return Err(Err(irlume_common::Error::EnrollmentWaitExhausted));
+        }
+        // Strictly BEFORE Sample 1 capture: join the in-flight enrollment
+        // loader and enforce all authorization, binding, and policy gates while
+        // keeping the RGB queue serviced with validated discards.
+        let mut authorized = None;
+        let served = serve_session(&mut session, &mut budget, &mut || {
+            authorized = Some((join.finish)(self));
+        });
+        let enrollment = match authorized.expect("RGB service runs authorization once") {
+            Ok(enrollment) => enrollment,
+            Err(stop) => {
+                drop(session);
+                // User cancellation stays first even when authorization
+                // returned a refusal or loader error (ADR-0029).
+                if let Err(cancel_err) = self.check_request_cancelled() {
+                    return Err(Err(cancel_err));
+                }
+                if !loader_aborted() {
+                    if let Err(cancel_err @ irlume_common::Error::Preempted(_)) = served {
+                        return Err(Err(cancel_err));
+                    }
+                }
+                return Err(stop);
+            }
+        };
+        match served {
+            Ok(irlume_camera::StartupWait::Ready) => {}
+            Ok(irlume_camera::StartupWait::Exhausted) => {
+                drop(session);
+                if let Err(active_err) = self.check_request_active() {
+                    return Err(Err(active_err));
+                }
+                return Err(Err(irlume_common::Error::EnrollmentWaitExhausted));
+            }
+            Err(error) => {
+                drop(session);
+                if let Err(active_err) = self.check_request_active() {
+                    return Err(Err(active_err));
+                }
+                return Err(Err(error));
+            }
+        }
+        *resolved_enr = Some(enrollment);
+        emit_capture_context(mode, self.ir_available, diagnostics);
+        emit_attempt_schedule(mode, self.ir_available, diagnostics);
+        self.emit_capture_setup(diagnostics);
+        let started = Instant::now();
+        let frames = collect_batch(session, &control);
+        if frames.is_ok() {
+            self.arm_finalization();
+        }
+        emit_trace_stage_ms(
+            diagnostics,
+            irlume_common::diagnostics::TraceStage::SequentialRgbSample,
+            started.elapsed().as_millis(),
+        );
+        let frames = frames.map_err(Err)?;
+        irlume_common::dlog!(
+            "[assessment-stage] grouped-rgb-capture: samples={} elapsed={}ms",
+            frames.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(frames)
+    }
+
     /// The convenience tier's grouped attempt: collect the whole five-sample
     /// ViT PAD vote from ONE armed RGB session (the per-sample stream setup
     /// of the eager loop is what made the vote unreachable inside the default
@@ -941,11 +1127,13 @@ impl Engine {
     /// Vote arithmetic, thresholds and the grant boundary are unchanged.
     #[expect(
         clippy::too_many_arguments,
-        reason = "grouped RGB-only path forwards enrollment, purpose, service, open camera, deadline, diagnostics, and optional request-scoped brightness boost guard"
+        reason = "grouped RGB-only path forwards deferred enrollment, optional overlap join, capture mode, purpose, service, open camera, deadline, diagnostics, and optional request-scoped brightness boost guard"
     )]
     pub(super) fn authenticate_grouped_rgb_only_once(
         &mut self,
-        enr: &irlume_core::storage::Enrollment,
+        resolved_enr: &mut Option<irlume_core::storage::Enrollment>,
+        overlap_join: Option<crate::managed_pad::OverlappedStreamJoin<'_>>,
+        mode: &CaptureModeSelection,
         purpose: AuthenticationPurpose,
         service: Option<&str>,
         rgb: &irlume_camera::RgbCamera,
@@ -954,37 +1142,28 @@ impl Engine {
         boost: Option<&mut crate::guidance::BrightnessBoostGuard<'_>>,
     ) -> irlume_common::Result<Outcome> {
         self.begin_grouped_attempt();
-        if Instant::now() >= deadline {
-            return Ok(expired());
-        }
-        let control = self.capture_control();
-        self.emit_capture_setup(diagnostics);
-        let started = Instant::now();
-        let frames = irlume_camera::capture_rgb_denoised_batch_with_control(
-            rgb,
-            irlume_camera::RgbBatchRequest {
-                samples: VIT_PAD_VOTE_N,
-                deadline,
-            },
-            &control,
-        );
-        if frames.is_ok() {
-            self.arm_finalization();
-        }
-        // The whole sequential RGB batch is the capture: reported at its
-        // endpoint whether or not it succeeded, so the sequential envelope
-        // covers this no-IR route's production batch (#1147).
-        emit_trace_stage_ms(
+        let request = irlume_camera::RgbBatchRequest {
+            samples: VIT_PAD_VOTE_N,
+            deadline,
+        };
+        let frames = match self.grouped_rgb_only_capture_with(
+            resolved_enr,
+            overlap_join,
+            mode,
+            deadline,
             diagnostics,
-            irlume_common::diagnostics::TraceStage::SequentialRgbSample,
-            started.elapsed().as_millis(),
-        );
-        let frames = frames?;
-        irlume_common::dlog!(
-            "[assessment-stage] grouped-rgb-capture: samples={} elapsed={}ms",
-            frames.len(),
-            started.elapsed().as_millis()
-        );
+            |control| rgb.session_with_control(control),
+            irlume_camera::warm_up_rgb_until_ready,
+            |session, budget, authorize| {
+                irlume_camera::serve_rgb_while_authorizing(session, budget, authorize).1
+            },
+            |session, control| {
+                irlume_camera::capture_rgb_denoised_batch_from_session(session, request, control)
+            },
+        ) {
+            Ok(frames) => frames,
+            Err(stop) => return stop,
+        };
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_rgb_batch_with(
                 frames,
@@ -995,6 +1174,9 @@ impl Engine {
                 Instant::now,
             )
         })?;
+        let enr = resolved_enr
+            .as_ref()
+            .expect("enrollment resolved before grouped RGB-only decision");
         match prepared {
             PreparedGroup::Refused(outcome) => Ok(outcome),
             PreparedGroup::Ready(a) => {

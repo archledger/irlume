@@ -2,7 +2,8 @@
 // Copyright the irlume contributors.
 
 use super::{
-    CaptureControl, Frame, IrCamera, IrCaptureStats, Progress, RgbCamera, RuntimePairContract,
+    CaptureControl, Frame, IrCamera, IrCaptureStats, Progress, RgbCamera, RgbSession,
+    RuntimePairContract,
 };
 use irlume_common::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,6 +262,42 @@ pub fn capture_rgb_denoised_batch_with_control(
     irlume_common::dlog!(
         "[capture-stage] rgb-batch {}: samples={} elapsed={}ms",
         rgb.device,
+        frames.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(frames)
+}
+
+/// Collect `request.samples` denoised RGB frames from an already armed and
+/// warmed [`RgbSession`], releasing the session before rechecking the lease.
+///
+/// Used after an overlapped TPM-unseal warm-up has been authorized strictly
+/// before Sample 1 so warm-up discards are paid once and teardown still
+/// completes before downstream evaluation.
+///
+/// # Errors
+/// Returns an error on invalid count, capture/lease failure or deadline.
+pub fn capture_rgb_denoised_batch_from_session(
+    session: RgbSession<'_>,
+    request: RgbBatchRequest,
+    control: &CaptureControl,
+) -> Result<Vec<Frame>> {
+    let started = Instant::now();
+    let device = session.cam.device.clone();
+    let lease = session.cam.lease.clone();
+    let frames = capture_rgb_batch_controlled_with(
+        request,
+        (|| Ok(session), |session| session.denoised()),
+        Instant::now,
+        control,
+        || {
+            lease
+                .require_endpoint(&device)
+                .map_err(|error| Error::Hardware(error.to_string()))
+        },
+    )?;
+    irlume_common::dlog!(
+        "[capture-stage] rgb-batch {device}: samples={} elapsed={}ms",
         frames.len(),
         started.elapsed().as_millis()
     );

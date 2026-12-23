@@ -9620,9 +9620,14 @@ impl Engine {
         // Overlapped TPM unseal (ADR-0029 amendment 2026-12-19): permitted
         // only when IRLUME_OVERLAP_TPM_UNSEAL != "0", PrimaryPrecheck::Encrypted,
         // LidState != Closed for built-in cameras, no pending pin or installed
-        // split key, and either `!routes_accounts` or `routes_accounts` with
-        // exactly 1 Current ordinary candidate pair and 0 split candidates
-        // (>= 2 ordinary pairs and all split routes stay strictly serial).
+        // split key, and one of:
+        // - `!routes_accounts` (pinned or explicit device overrides),
+        // - `routes_accounts` with exactly 1 Current ordinary candidate pair
+        //   and 0 split candidates, or
+        // - `routes_accounts` on a standing automatic RGB-only camera
+        //   (`!ir_available`) with Current inventory and 0 ordinary or split
+        //   pairs (`>= 2` ordinary pairs and all split routes stay strictly
+        //   serial).
         let overlap_base = primary_precheck == irlume_core::storage::PrimaryPrecheck::Encrypted
             && self
                 .camera_selection
@@ -9630,11 +9635,15 @@ impl Engine {
                 .is_none_or(|selection| selection.pending_pin().is_none())
             && self.installed_split_key().is_none()
             && overlap_tpm_unseal_enabled();
-        let speculative_candidate = if overlap_base && routes_accounts {
-            let forbid_external = irlume_common::PreferencesState::observe()
+        let forbid_external = if overlap_base && routes_accounts {
+            irlume_common::PreferencesState::observe()
                 .forbid_external_cameras
                 .unwrap_or(true)
-                || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|value| value == "1");
+                || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|value| value == "1")
+        } else {
+            false
+        };
+        let speculative_candidate = if overlap_base && routes_accounts {
             self.camera_selection
                 .as_ref()
                 .and_then(request_preparation::PreparedSelection::single_ordinary_candidate)
@@ -9645,8 +9654,19 @@ impl Engine {
         } else {
             None
         };
-        let overlap_tpm_unseal =
-            overlap_base && (!routes_accounts || speculative_candidate.is_some());
+        let standing_rgb_only_overlap =
+            if overlap_base && routes_accounts && speculative_candidate.is_none() {
+                let standing_built_in = self.standing_camera_is_built_in();
+                !(self.lid_state == LidState::Closed && standing_built_in)
+                    && (!forbid_external || standing_built_in)
+                    && self.camera_selection.as_ref().is_some_and(|selection| {
+                        selection.standing_rgb_only_automatic(&self.rgb_dev, self.ir_available)
+                    })
+            } else {
+                false
+            };
+        let overlap_tpm_unseal = overlap_base
+            && (!routes_accounts || speculative_candidate.is_some() || standing_rgb_only_overlap);
         if let Some(candidate) = speculative_candidate {
             // Bind the sole candidate pair's tier and devices under an RAII
             // revert guard BEFORE `admission(self, request_window)?` so
@@ -9717,7 +9737,12 @@ impl Engine {
         // Single unseal (ADR-0025): adopt the unsealed key once for this request.
         self.request_key().adopt(user, snapshot.key.take());
         let mut commit_speculative = false;
-        let enrollment = if let Some(candidate) = speculative_candidate {
+        let routes_accounts = speculative_candidate.is_some()
+            || self
+                .camera_selection
+                .as_ref()
+                .is_some_and(|selection| selection.routes_accounts());
+        let enrollment = if routes_accounts {
             let selected = {
                 let mut keys = self.request_key();
                 account_selection::select_account_classified_with_lid(
@@ -9743,6 +9768,13 @@ impl Engine {
                     pair,
                     scope,
                 }) => {
+                    let Some(candidate) = speculative_candidate else {
+                        return Err(Ok(Outcome::deny_because(
+                            OutcomeKind::SetupUnavailable,
+                            OutcomeCause::NotEnrolledOnThisCamera,
+                            "selected camera changed during enrollment load; use your password",
+                        )));
+                    };
                     if pair != *candidate {
                         return Err(Ok(Outcome::deny_because(
                             OutcomeKind::SetupUnavailable,
@@ -9762,44 +9794,46 @@ impl Engine {
                     enrollment
                 }
                 Ok(account_selection::ClassifiedChoice::Legacy(snapshot)) => {
-                    let standing = self.speculative_standing_camera();
-                    let matches_standing =
-                        standing
-                            .as_ref()
-                            .is_some_and(|(prev_rgb, prev_ir, prev_ir_available)| {
+                    if speculative_candidate.is_some() {
+                        let standing = self.speculative_standing_camera();
+                        let matches_standing = standing.as_ref().is_some_and(
+                            |(prev_rgb, prev_ir, prev_ir_available)| {
                                 *prev_rgb == self.rgb_dev
                                     && *prev_ir == self.ir_dev
                                     && *prev_ir_available == self.ir_available
-                            });
-                    if !matches_standing {
-                        // Incomplete legacy binding retains the prior standing
-                        // pair, never a different speculatively opened camera.
-                        if let Some((prev_rgb, prev_ir, prev_ir_available)) = standing.as_ref() {
-                            if self.lid_state == LidState::Closed
-                                && self.pair_nodes_are_built_in(
-                                    prev_rgb,
-                                    (*prev_ir_available).then_some(prev_ir.as_str()),
-                                )
+                            },
+                        );
+                        if !matches_standing {
+                            // Incomplete legacy binding retains the prior standing
+                            // pair, never a different speculatively opened camera.
+                            if let Some((prev_rgb, prev_ir, prev_ir_available)) = standing.as_ref()
                             {
-                                return Err(Ok(account_selection::closed_lid_refusal()));
+                                if self.lid_state == LidState::Closed
+                                    && self.pair_nodes_are_built_in(
+                                        prev_rgb,
+                                        (*prev_ir_available).then_some(prev_ir.as_str()),
+                                    )
+                                {
+                                    return Err(Ok(account_selection::closed_lid_refusal()));
+                                }
+                                let standing_live_pair = (
+                                    irlume_camera::device_identity(prev_rgb),
+                                    irlume_camera::device_identity(prev_ir),
+                                );
+                                if let Some(refusal) = self.enrollment_policy_refusal_for(
+                                    user,
+                                    &snapshot.enrollment,
+                                    &standing_live_pair,
+                                ) {
+                                    return Err(Ok(refusal));
+                                }
                             }
-                            let standing_live_pair = (
-                                irlume_camera::device_identity(prev_rgb),
-                                irlume_camera::device_identity(prev_ir),
-                            );
-                            if let Some(refusal) = self.enrollment_policy_refusal_for(
-                                user,
-                                &snapshot.enrollment,
-                                &standing_live_pair,
-                            ) {
-                                return Err(Ok(refusal));
-                            }
+                            return Err(Ok(Outcome::deny_because(
+                                OutcomeKind::SetupUnavailable,
+                                OutcomeCause::NotEnrolledOnThisCamera,
+                                "legacy unbound enrollment does not match the speculatively opened camera; use your password",
+                            )));
                         }
-                        return Err(Ok(Outcome::deny_because(
-                            OutcomeKind::SetupUnavailable,
-                            OutcomeCause::NotEnrolledOnThisCamera,
-                            "legacy unbound enrollment does not match the speculatively opened camera; use your password",
-                        )));
                     }
                     if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
                         return Err(Ok(account_selection::closed_lid_refusal()));
@@ -10240,14 +10274,16 @@ impl Engine {
             elapsed_us: u64::try_from(camera_open_started.elapsed().as_micros())
                 .unwrap_or(u64::MAX),
         });
-        // If the overlapped loader already failed during open, or pair open
-        // failed (`resolved_cams.is_none()`), join strictly before
-        // `capture_mode_selection_with_diagnostics`, `emit_capture_context`, or
-        // `PairOpenFailure` so a failed loader never pollutes fallback metrics.
-        // Always borrow `pending_loader` via `as_mut()` (never move it past
-        // camera handles) to preserve reverse drop order.
+        // If the overlapped loader already failed during open, or camera open
+        // failed (`resolved_cams.is_none() && rgb_only_cam.is_none()`), join
+        // strictly before `capture_mode_selection_with_diagnostics`,
+        // `emit_capture_context`, or `PairOpenFailure` so a failed loader
+        // never pollutes fallback metrics. Always borrow `pending_loader` via
+        // `as_mut()` (never move it past camera handles) to preserve reverse
+        // drop order.
         let join_before_mode_select = pending_loader.as_ref().is_some_and(|loader| {
-            loader.is_pending() && (loader.has_failed() || resolved_cams.is_none())
+            loader.is_pending()
+                && (loader.has_failed() || (resolved_cams.is_none() && rgb_only_cam.is_none()))
         });
         if join_before_mode_select {
             if let Some(loader) = pending_loader.as_mut() {
@@ -10293,7 +10329,7 @@ impl Engine {
             (None, resolved_cams)
         };
         let held_cams = cameras_for_held_pair(sequential, resolved_cams);
-        let can_overlap_stream = pending_loader
+        let can_overlap_pair_stream = pending_loader
             .as_ref()
             .is_some_and(|loader| loader.is_pending() && !loader.has_failed())
             && held_cams.is_some()
@@ -10309,12 +10345,18 @@ impl Engine {
                 purpose,
                 service,
             );
-        // Routes ineligible for managed concurrent stream overlap (grouped,
-        // grouped RGB-only, sequential, or already-failed loader) join here
+        let can_overlap_rgb_only_stream = pending_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_pending() && !loader.has_failed())
+            && !self.ir_available
+            && grouped_rgb_only;
+        let can_overlap_stream = can_overlap_pair_stream || can_overlap_rgb_only_stream;
+        // Routes ineligible for overlapped stream startup (grouped dual,
+        // sequential, eager RGB-only, or already-failed loader) join here
         // strictly before `emit_capture_context` and any STREAMON. When
         // `can_overlap_stream` is true, `emit_capture_context` and attempt-1
-        // `emit_attempt_schedule` are deferred until post-establish
-        // authorization succeeds so loader failures or post-establish refusals
+        // `emit_attempt_schedule` are deferred until post-establish/post-warmup
+        // authorization succeeds so loader failures or post-startup refusals
         // never publish support context or schedule markers.
         if !can_overlap_stream {
             if let Some(loader) = pending_loader.as_mut().filter(|loader| loader.is_pending()) {
@@ -10393,22 +10435,43 @@ impl Engine {
                 let mut boost = diagnostics
                     .wants_brightness_boost()
                     .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
-                let enr = resolved_enr
-                    .as_ref()
-                    .expect("enrollment resolved before grouped RGB-only capture");
                 let mut costliest_attempt = std::time::Duration::ZERO;
-                return self
+                let mut overlap_flags = pending_loader
+                    .as_ref()
+                    .filter(|_| can_overlap_rgb_only_stream)
+                    .map(|loader| (loader.failed_flag(), loader.stop_draining.clone()));
+                let mut overlap_join_closure = |engine: &mut Engine| {
+                    let loader = pending_loader
+                        .as_mut()
+                        .expect("overlapped RGB-only stream join requires pending loader");
+                    engine.finish_overlapped_enrollment_load(
+                        user,
+                        loader,
+                        request_window,
+                        speculative_candidate.as_ref(),
+                    )
+                };
+                let result = self
                     .boosted_attempt_loop_with(
                         deadline,
                         window,
                         &mut costliest_attempt,
                         boost.as_mut(),
                         |engine, boost| {
-                            emit_attempt_schedule(&capture_mode, ir_available, diagnostics);
+                            let overlap_join =
+                                overlap_flags.take().map(|(loader_failed, stop_draining)| {
+                                    managed_pad::OverlappedStreamJoin {
+                                        loader_failed,
+                                        stop_draining,
+                                        finish: &mut overlap_join_closure,
+                                    }
+                                });
                             (
                                 Self::run_camera_operation(&camera_operation, || {
                                     engine.authenticate_grouped_rgb_only_once(
-                                        enr,
+                                        &mut resolved_enr,
+                                        overlap_join,
+                                        &capture_mode,
                                         purpose,
                                         service,
                                         rgb_cam,
@@ -10424,6 +10487,21 @@ impl Engine {
                         std::time::Instant::now,
                     )
                     .0;
+                if resolved_enr.is_none() {
+                    self.last_attempt_situation = if matches!(
+                        result,
+                        Err(irlume_common::Error::DeadlineExpired)
+                            | Ok(Outcome {
+                                kind: OutcomeKind::DeadlineExpired,
+                                ..
+                            })
+                    ) {
+                        Some(AttemptSituation::TimedOut)
+                    } else {
+                        None
+                    };
+                }
+                return result;
             }
             let mut boost = (!self.ir_available && diagnostics.wants_brightness_boost())
                 .then(|| guidance::BrightnessBoostGuard::new(diagnostics));
@@ -10450,7 +10528,7 @@ impl Engine {
         let (first_result, held_pair_failed, deferred_release) = {
             let overlap_flags = pending_loader
                 .as_ref()
-                .filter(|_| can_overlap_stream)
+                .filter(|_| can_overlap_pair_stream)
                 .map(|loader| (loader.failed_flag(), loader.stop_draining.clone()));
             let mut overlap_join_closure = |engine: &mut Engine| {
                 let loader = pending_loader

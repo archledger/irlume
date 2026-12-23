@@ -46,13 +46,16 @@ if [[ -e "$target" || -L "$target" ]]; then
 fi
 
 if [[ -n "$donor" ]]; then
-    # The released 0.16.0 Debian package is an offline donor for the unchanged
-    # Hybrid runtime files and models, not for any executable or unit.
+    # Only the Hybrid runtime files and models come from the signed 0.19.0
+    # release. Keep the donor path out of the checksum manifest.
+    readonly DONOR_SHA256=c8e6f779f37a496dc8d2f6db01ad30b132916bbac84da5a30d356aa1388a7c6d
+    if ! sha256sum --strict -c <(printf '%s  -\n' "$DONOR_SHA256") < "$donor"; then
+        echo "refusing: expected Debian donor SHA-256 $DONOR_SHA256" >&2
+        exit 1
+    fi
     grep -Fxq ID=debian /usr/lib/os-release
     grep -Fxq 'VERSION_ID="12"' /usr/lib/os-release
     [[ $(dpkg --print-architecture) == amd64 && $(rustc --version) == 'rustc 1.88.0 '* ]]
-    printf '3279d09a2f4e37a08a524172ee141993f9b21a3feba5fb0ae769c7c60d4bb171  %s\n' \
-        "$donor" | sha256sum --strict -c -
     # Private build output, never a pre-existing staging tree.
     mkdir -m 0700 "$STAGE"
     cleanup+=("$STAGE")

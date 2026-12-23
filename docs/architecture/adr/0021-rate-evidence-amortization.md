@@ -457,3 +457,34 @@ startup errors those clauses list:
 4. **Cooperative bound:** The watchdog clips poll waits and is checked when
    driver calls return. It does not interrupt a blocked driver call, so it
    gives no absolute wall-clock bound.
+
+## Amendment 2026-12-22: credit clean Pass-1 discards toward Pass-2 startup flush
+
+Amends clause 1 of the 2026-12-18 amendment. When Pass 1 exits early because
+only one stream parked a startup buffer (for example RGB parking during cold
+auto-exposure on Logitech BRIO `046d:085e`) while the peer stream stayed open
+without restarting or parking, Pass 2 no longer duplicates the peer's already
+completed `STREAMON` startup flush:
+
+1. **Fail-closed Pass-2 flush credit (`pass2_startup_flush_count`):** Before
+   and after Pass 1, `establish_concurrent_rate_with_obs_hooks` snapshots each
+   stream's observation count, sound observation count, sequence span sum,
+   recovery-epoch flag, and corruption-taint flag (`Pass1StreamSnapshot`). A
+   stream credits its clean Pass-1 sound observations toward
+   `startup_flush(role)` only when it did not park during priming or Pass 1,
+   neither entered nor held a pending recovery epoch, had zero corruption taint
+   and zero corrupt dequeues, and observed a contiguous Pass-1 sequence span
+   with zero dropped frames (`sequence_span_sum` delta equals `observations`
+   delta). Any ambiguity, underflow, park, recovery, corruption, or sequence
+   gap fails closed to the full `startup_flush(role)`. Every stream still
+   discards at least `startup_flush(role)` clean post-`STREAMON` frames before
+   Pass 2's fresh rate window begins.
+2. **Explicit Pass-1 to Pass-2 metadata boundary reset:** Even when a clean IR
+   peer owes zero additional Pass-2 startup flushes,
+   `establish_concurrent_rate_with_obs_hooks` invokes each stream's dequeue
+   observation hook with a `None` boundary marker after resetting Pass-1
+   admissions and retained rings and before Pass 2 begins.
+   `run_concurrent_pair_rate_with_rgb_hook` drains IR metadata
+   (`ir_meta.drain_bounded(0)` and `ir_uvch.drain()`) on that boundary marker
+   without calling the RGB pass hook, preserving full Pass-1/Pass-2 metadata
+   and retention isolation.

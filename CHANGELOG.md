@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Credit clean Pass 1 `STREAMON` discards toward a peer stream's startup flush
+  when paired concurrent rate establishment runs Pass 2 after only the
+  companion stream parked a startup buffer (`ADR-0021` amendment 2026-12-22,
+  `#1645`), clearing Pass 1 metadata at the pass boundary and keeping the full
+  flush whenever the stream itself parked, recovered, dropped a sequence, or
+  observed a corrupt frame.
+
 - Pipeline per-sample RGB detection and ViT PAD (`RgbHalfModels`) on a scoped
   worker thread during grouped RGB-only batch capture
   (`capture_rgb_denoised_batch_from_session_overlapped` and

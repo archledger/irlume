@@ -680,6 +680,39 @@ pub(crate) fn composed_startup_log(
     )
 }
 
+pub(crate) fn scripted_lit_log() -> (
+    IlluminationLog,
+    impl Fn(i64) + Send + Sync,
+    std::os::unix::net::UnixStream,
+) {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCM, 10240))));
+    let mut payload = vec![0u8; 28];
+    payload[10] = 18;
+    payload[11] = 0x82; // UVC EOH | EOF, then one complete illumination item
+    payload[12..16].copy_from_slice(&METADATA_ID_FRAME_ILLUMINATION.to_le_bytes());
+    payload[16..20].copy_from_slice(&16u32.to_le_bytes());
+    payload[20..24].copy_from_slice(&1u32.to_le_bytes());
+    {
+        let mut fake = device.lock().unwrap();
+        fake.payload = Some(payload);
+        // Mark the one-shot fallback buffer already consumed so DQBUF returns
+        // EAGAIN until the test pushes an explicit scripted frame.
+        fake.dequeued = true;
+    }
+    let (mut log, peer) = log_for(&device);
+    log.start().unwrap();
+    let update = device.clone();
+    (
+        log,
+        move |timestamp| {
+            let mut fake = update.lock().unwrap();
+            fake.frame_flags.push_back(0);
+            fake.timestamps.push_back(timestamp);
+        },
+        peer,
+    )
+}
+
 #[test]
 fn error_metadata_after_a_delivered_buffer_retires_the_ring() {
     let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));

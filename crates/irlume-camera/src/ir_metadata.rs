@@ -1427,6 +1427,15 @@ pub(crate) fn composed_startup_test_log(
     tests::lifecycle::composed_startup_log(events)
 }
 
+#[cfg(test)]
+pub(crate) fn scripted_lit_test_log() -> (
+    IlluminationLog,
+    impl Fn(i64) + Send + Sync,
+    std::os::unix::net::UnixStream,
+) {
+    tests::lifecycle::scripted_lit_log()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetadataSelection<'a> {
     Discover,

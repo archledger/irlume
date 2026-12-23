@@ -20,6 +20,18 @@ All notable changes to irlume are documented here. This project adheres to
   preserving user-cancellation precedence, the `IRLUME_OVERLAP_TPM_UNSEAL=0`
   rollback valve, and single-unseal reuse (`ADR-0025`).
 
+### Fixed
+
+- Avoid stalling IR burst plateau early exit (`burst_plateau_reached`) on
+  sub-percent steady-state sensor noise and upward auto-exposure micro-drift
+  by anchoring plateau comparisons with a `max(0.5 luma, 2%)` improvement
+  margin, requiring two trailing frames after the plateau anchor (plus one
+  extra frame if micro-drift moves `best_gate_frame` onto the tail of a
+  strobing burst without an adjacent `Dark` partner yet), failing closed on
+  non-finite metrics and post-anchor rising unclassified frames, and judging
+  partial-burst strobe inversion in `burst_plateau_guard` against the median
+  `Lit` mean.
+
 ## [0.19.0] - 2026-12-22
 
 ### Added

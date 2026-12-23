@@ -2110,13 +2110,15 @@ fn pass2_completes_exact_remaining_ir_flush_after_partial_pass1() {
     rate_amortization::test_support::force_completion(ir_key.clone(), Some(now));
 
     let ir_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let rgb_pass1_sound = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rgb_pass1_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 66_667));
     rgb_fixture.park_on_calls.push_back(1);
     // Allow RGB to park as soon as IR has observed 2 frames (< 5), and hold IR
-    // on its 2nd StartupFlush callback until RGB observes its first Pass 1
-    // sound frame (strictly after `pair_parked` is set), so Pass 1 exits with
-    // `pass1_sound == 2` deterministically.
+    // on its 2nd StartupFlush callback until RGB enters its Pass 1 trailing
+    // drain (`PostFlushRetaining`, strictly after RGB has incremented
+    // `ready_count` to 1). Because IR observes `ready_count >= 1` via the
+    // Acquire load on `rgb_pass1_ready`, IR increments `ready_count` to 2 and
+    // exits Pass 1 with `pass1_sound == 2` deterministically.
     rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_seen), 2));
     let mut ir_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 66_667));
     ir_fixture.notify_count = Some(std::sync::Arc::clone(&ir_seen));
@@ -2129,21 +2131,30 @@ fn pass2_completes_exact_remaining_ir_flush_after_partial_pass1() {
     ir.enable_probe_retention(IR_BURST, 1);
 
     let mut ir_events: Vec<(Option<DequeuePhase>, u64)> = Vec::new();
-    let rgb_done_flag = std::sync::Arc::clone(&rgb_pass1_sound);
+    let rgb_ready_flag = std::sync::Arc::clone(&rgb_pass1_ready);
+    let mut rgb_saw_boundary = false;
     establish_concurrent_rate_with_obs_hooks(
         &mut rgb,
         &mut ir,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         &mut |phase, sound_obs| {
-            if phase.is_some() && sound_obs >= 1 {
-                rgb_done_flag.store(true, std::sync::atomic::Ordering::Release);
+            if phase.is_none() {
+                rgb_saw_boundary = true;
+            } else if !rgb_saw_boundary
+                && phase == Some(DequeuePhase::PostFlushRetaining)
+                && sound_obs >= 2
+            {
+                rgb_ready_flag.store(true, std::sync::atomic::Ordering::Release);
+                // Pace Pass 1 trailing drain so RGB cannot exhaust its drain
+                // budget before IR wakes and increments `ready_count` to 2.
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         },
         &mut |phase, sound_obs| {
             ir_events.push((phase, sound_obs));
             if phase == Some(DequeuePhase::StartupFlush) && sound_obs == 2 {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while !rgb_pass1_sound.load(std::sync::atomic::Ordering::Acquire)
+                while !rgb_pass1_ready.load(std::sync::atomic::Ordering::Acquire)
                     && std::time::Instant::now() < deadline
                 {
                     std::thread::yield_now();

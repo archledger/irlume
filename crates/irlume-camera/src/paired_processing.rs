@@ -118,6 +118,18 @@ fn check_leases(rgb: &RgbSession<'_>, ir: &IrSession<'_>) -> Result<()> {
         .map_err(|error| Error::Hardware(error.to_string()))
 }
 
+fn check_rgb_lease(rgb: &RgbSession<'_>) -> Result<()> {
+    rgb.cam
+        .lease
+        .require_endpoint(&rgb.cam.device)
+        .map_err(|error| Error::Hardware(error.to_string()))
+}
+
+fn check_rgb(rgb: &RgbSession<'_>) -> Result<()> {
+    rgb.stream.control.check()?;
+    check_rgb_lease(rgb)
+}
+
 // This final gate is also reached on transport failure so request control can
 // take precedence before the caller classifies a camera fault.
 pub(super) fn finish_processing<T>(
@@ -217,6 +229,59 @@ pub fn discard_pair_until_ready(
     finish_processing(result, || check_controls(rgb, ir), || check_leases(rgb, ir))
 }
 
+/// Warm up one RGB session (stream start, recovery discards, stale-ROI reset,
+/// AE settle, and delivered-rate window fill) and, if `stop` has not risen yet,
+/// keep discarding validated frames until the overlapped enrollment loader
+/// finishes or `budget` runs out.
+///
+/// Only validated discards run here: no frame pixels are decoded or retained.
+///
+/// # Errors
+/// Returns control, lease, warm-up, rate, continuity, or transport failures.
+/// These take precedence over [`StartupWait::Exhausted`].
+pub fn warm_up_rgb_until_ready(
+    rgb: &mut RgbSession<'_>,
+    stop: &AtomicBool,
+    budget: &mut StartupDrainBudget,
+) -> Result<StartupWait> {
+    finish_processing(
+        Ok(()),
+        || rgb.stream.control.check(),
+        || check_rgb_lease(rgb),
+    )?;
+    rgb.clear_retained_probe_frames();
+    let rgb_lease = rgb.cam.lease.clone();
+    let established = rgb_lease.run_active(|| rgb.establish_rate_window());
+    if let Err(error) = established {
+        return finish_processing(
+            Err(error),
+            || rgb.stream.control.check(),
+            || check_rgb_lease(rgb),
+        );
+    }
+    if stop.load(Ordering::Acquire) {
+        return finish_processing(
+            Ok(StartupWait::Ready),
+            || rgb.stream.control.check(),
+            || check_rgb_lease(rgb),
+        );
+    }
+    rgb.clear_retained_probe_frames();
+    finish_processing(
+        Ok(()),
+        || rgb.stream.control.check(),
+        || check_rgb_lease(rgb),
+    )?;
+    let result = wait_until_ready(stop, &mut budget.rgb, || {
+        rgb_lease.run_active(|| rgb.discard_startup_frame())
+    });
+    finish_processing(
+        result,
+        || rgb.stream.control.check(),
+        || check_rgb_lease(rgb),
+    )
+}
+
 fn discard_until_ready(
     stop: &AtomicBool,
     budget: &mut StartupDrainBudget,
@@ -300,6 +365,59 @@ pub fn serve_pair_while_authorizing<T>(
         ir.clear_retained_probe_frames();
     }
     (authorized, served)
+}
+
+/// Keep one held RGB session serviced with validated discards while `authorize`
+/// runs on the calling thread after an overlapped enrollment load finishes.
+///
+/// Mirrors [`serve_pair_while_authorizing`] for RGB-only sessions so the V4L2
+/// queue cannot overflow during post-load authorization and policy checks.
+///
+/// # Panics
+/// Resumes an authorization or service panic after the service worker joins.
+pub fn serve_rgb_while_authorizing<T>(
+    rgb: &mut RgbSession<'_>,
+    budget: &mut StartupDrainBudget,
+    authorize: impl FnOnce() -> T,
+) -> (T, Result<StartupWait>) {
+    let (authorized, served) = match check_rgb(rgb) {
+        Ok(()) => {
+            let (authorized, served) = serve_rgb_while(budget, rgb, authorize);
+            let served = finish_processing(
+                served,
+                || rgb.stream.control.check(),
+                || check_rgb_lease(rgb),
+            );
+            (authorized, served)
+        }
+        Err(error) => (authorize(), Err(error)),
+    };
+    if !matches!(served, Ok(StartupWait::Ready)) {
+        rgb.clear_retained_probe_frames();
+    }
+    (authorized, served)
+}
+
+fn serve_rgb_while<T>(
+    budget: &mut StartupDrainBudget,
+    rgb: &mut (impl ServedQueue + Send),
+    authorize: impl FnOnce() -> T,
+) -> (T, Result<StartupWait>) {
+    let finished = AtomicBool::new(false);
+    let rgb_left = &mut budget.rgb;
+    std::thread::scope(|scope| {
+        let finished = &finished;
+        let completion = Finished(finished);
+        let rgb = scope.spawn(crate::hostfs::inherit(move || {
+            serve_until_finished(finished, rgb_left, rgb)
+        }));
+        let authorized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(authorize));
+        drop(completion);
+        let rgb = rgb.join();
+        let authorized = authorized.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let rgb = rgb.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (authorized, rgb)
+    })
 }
 
 // The post-load service's readiness timeout, not a bound on the join: a
@@ -878,6 +996,109 @@ fn post_load_service_reports_a_fault_and_still_returns_the_authorization() {
             );
         }
     }
+}
+
+#[test]
+fn serve_rgb_while_discards_arriving_frames_and_enforces_budget_and_panic_join() {
+    use std::sync::atomic::AtomicUsize;
+    const BOUND: usize = 2 * MAX_RATE_FILL_ATTEMPTS;
+    let timeout = std::time::Duration::from_secs(5);
+    let (arrived, discarded) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mut rgb = FakeQueue {
+        readable: || Ok(arrived.load(Ordering::Acquire) > discarded.load(Ordering::Acquire)),
+        discard: || {
+            discarded.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        },
+    };
+    let mut budget = StartupDrainBudget::default();
+    let (authorized, served) = serve_rgb_while(&mut budget, &mut rgb, || {
+        for _ in 0..3 {
+            arrived.fetch_add(1, Ordering::AcqRel);
+            let started = std::time::Instant::now();
+            while discarded.load(Ordering::Acquire) < arrived.load(Ordering::Acquire) {
+                assert!(
+                    started.elapsed() < timeout,
+                    "arriving RGB frame must be discarded during authorization"
+                );
+                std::thread::yield_now();
+            }
+        }
+        "authorized"
+    });
+    assert_eq!(authorized, "authorized");
+    assert_eq!(served.unwrap(), StartupWait::Ready);
+    assert_eq!(discarded.into_inner(), 3);
+    assert_eq!((budget.rgb, budget.ir), (BOUND - 3, BOUND));
+
+    // Deterministic exhaustion under a 1-frame bound (zero sleep races).
+    let finished = AtomicBool::new(false);
+    let mut left = 1;
+    let mut busy = FakeQueue {
+        readable: || Ok(true),
+        discard: || Ok(()),
+    };
+    assert_eq!(
+        serve_until_finished(&finished, &mut left, &mut busy).unwrap(),
+        StartupWait::Exhausted
+    );
+    assert_eq!(left, 0);
+    assert!(finished.load(Ordering::Acquire));
+
+    // A service fault still returns the authorization value and reports the fault.
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let mut seen_tx = Some(seen_tx);
+    let mut fault = Some(Error::Hardware("real v4l2 EIO".into()));
+    let mut faulty = FakeQueue {
+        readable: || Ok(true),
+        discard: || {
+            if let Some(tx) = seen_tx.take() {
+                let _ = tx.send(());
+            }
+            Err(fault.take().expect("one fault"))
+        },
+    };
+    let mut fault_budget = StartupDrainBudget::default();
+    let (value, served) = serve_rgb_while(&mut fault_budget, &mut faulty, || {
+        seen_rx.recv_timeout(timeout).unwrap();
+        42
+    });
+    assert_eq!(value, 42);
+    assert!(matches!(served, Err(Error::Hardware(_))), "{served:?}");
+
+    // Authorization panic joins the RGB worker before resuming unwind.
+    let mut idle = FakeQueue {
+        readable: || Ok(false),
+        discard: || -> Result<()> { panic!("no frame was readable") },
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serve_rgb_while(&mut budget, &mut idle, || panic!("rgb auth panic"))
+    }));
+    assert!(panicked.is_err());
+
+    // Source-shape check: `warm_up_rgb_until_ready` establishes the full
+    // delivered-rate window before returning or entering `serve_rgb_while_authorizing`.
+    let paired_src = include_str!("paired_processing.rs");
+    let warm_start = paired_src
+        .find("pub fn warm_up_rgb_until_ready(")
+        .expect("warm_up_rgb_until_ready");
+    let warm_body = &paired_src
+        [warm_start..warm_start + paired_src[warm_start..].find("\n}\n").expect("fn end")];
+    assert!(
+        warm_body.contains("rgb.establish_rate_window()"),
+        "warm_up_rgb_until_ready must establish the delivered-rate window: {warm_body}"
+    );
+    let lib_src = include_str!("lib.rs");
+    let est_start = lib_src
+        .find("pub(crate) fn establish_rate_window(&mut self)")
+        .expect("establish_rate_window");
+    let est_body = &lib_src
+        [est_start..est_start + lib_src[est_start..].find("\n    }\n").expect("method end")];
+    assert!(
+        est_body.contains("self.warm_up()?;")
+            && est_body.contains("self.stream\n            .fill_rate_evidence()"),
+        "establish_rate_window must run warm_up then fill_rate_evidence: {est_body}"
+    );
 }
 
 struct Finished<'a>(&'a AtomicBool);

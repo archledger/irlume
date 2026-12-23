@@ -5,6 +5,21 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Extend overlapped TPM enrollment unseal (`ADR-0029` amendment 2026-12-19) to
+  automatic standing RGB-only hosts (`!ir_available` whose standing RGB node is
+  present in the same Current supervisor inventory with zero ordinary pairs,
+  zero unclassified cameras, and zero split pairs, external-camera policy
+  satisfied, lid open) and overlap the background enrollment load with grouped
+  RGB-only `RgbSession` `STREAMON`, AE warm-up, and delivered-rate window
+  establishment (`warm_up_rgb_until_ready`). The RGB queue stays serviced while
+  joining and enforcing all classified account, binding, lid, and policy gates
+  strictly before Sample 1 capture, dropping the session with zero biometric
+  frames collected on any loader failure, exhaustion, or authorization refusal,
+  preserving user-cancellation precedence, the `IRLUME_OVERLAP_TPM_UNSEAL=0`
+  rollback valve, and single-unseal reuse (`ADR-0025`).
+
 ## [0.19.0] - 2026-12-22
 
 ### Added

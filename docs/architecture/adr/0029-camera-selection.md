@@ -342,19 +342,24 @@ requirement to updates that both authorize and select a split pair.
   - When `IRLUME_OVERLAP_TPM_UNSEAL != "0"`, `inspect_primary_precheck(user)`
     returns `PrimaryPrecheck::Encrypted`, `LidState != Closed` for built-in
     cameras, and either `!routes_accounts` (no pending pin or installed split
-    key) or `routes_accounts` with exactly 1 Current ordinary candidate pair
-    and 0 split candidates (and permitted by external-camera policy),
-    `open_pair` plus managed concurrent `arm_pair_transactionally` and
-    `establish_pair_rate` may run concurrently with `PendingEnrollmentLoad` on
-    attempt 1; `PendingEnrollmentLoad` joins and runs all authorization,
-    binding, and policy gates strictly before
+    key), `routes_accounts` with exactly 1 Current ordinary candidate pair and
+    0 split candidates (and permitted by external-camera policy), or
+    `routes_accounts` on a standing automatic RGB-only camera (`!ir_available`)
+    present in the same Current supervisor inventory with 0 ordinary pairs, 0
+    unclassified cameras, and 0 split candidates (and permitted by
+    external-camera policy), `open_pair` plus managed concurrent
+    `arm_pair_transactionally` and `establish_pair_rate` (or `open_rgb` plus
+    grouped RGB-only `warm_up_rgb_until_ready`) may run concurrently with
+    `PendingEnrollmentLoad` on attempt 1; `PendingEnrollmentLoad` joins and
+    runs all authorization, binding, and policy gates strictly before
     `calibrated_registration_for_live_pair`, frame admission, detection, PAD,
     or matching.
-  - Multi-candidate automatic routing (`>= 2` Current ordinary pairs), any
-    split-candidate or `pending_pin` configuration, `IRLUME_OVERLAP_TPM_UNSEAL=0`,
-    non-encrypted or unreadable/missing-key prechecks, and closed built-in
-    lids remain strictly serial with zero camera opens before enrollment
-    selection.
+  - Multi-candidate automatic routing (`>= 2` Current ordinary pairs),
+    0-camera/unplugged or unclassified-camera inventories, any split-candidate
+    or `pending_pin` configuration, forbidden external cameras,
+    `IRLUME_OVERLAP_TPM_UNSEAL=0`, non-encrypted or unreadable/missing-key
+    prechecks, and closed built-in lids remain strictly serial with zero
+    camera opens before enrollment selection.
   - Single-candidate `routes_accounts` binds the sole candidate pair's tier
     and devices onto `Engine` under an RAII revert guard before calling
     `admission(self, request_window)` so Convenience-on-privileged refuses
@@ -559,10 +564,14 @@ conditions hold:
    also remain strictly serial).
 4. Either `!routes_accounts` (pinned `cameras.conf` or `IRLUME_RGB_DEVICE` +
    `IRLUME_IR_DEVICE` override, with `pending_pin().is_none()` and
-   `installed_split_key().is_none()`) **or** `routes_accounts` with exactly 1
-   Current ordinary candidate pair and 0 split candidates (and no
-   `pending_pin`). Multi-candidate automatic routing (`>= 2` ordinary pairs)
-   and all split routes remain permanently serial.
+   `installed_split_key().is_none()`), `routes_accounts` with exactly 1 Current
+   ordinary candidate pair and 0 split candidates (and no `pending_pin`),
+   **or** `routes_accounts` on a standing automatic RGB-only camera
+   (`!ir_available`) whose endpoint is uniquely present in the same Current
+   supervisor inventory with 0 ordinary pairs, 0 unclassified cameras, and 0
+   split candidates (and permitted by external-camera policy). Multi-candidate
+   automatic routing (`>= 2` ordinary pairs), 0-camera/unplugged or
+   unclassified inventories, and all split routes remain permanently serial.
 5. For single-candidate `routes_accounts`, the sole candidate pair's tier and
    devices are bound onto `Engine` under an RAII revert guard (saving prior
    engine and selection state and restoring on any refusal, error, or panic
@@ -583,12 +592,13 @@ conditions hold:
    camera, the request fails closed without capturing and restores the prior
    standing camera state.
 
-Non-managed routes (grouped, grouped RGB-only, sequential, `open_pair`
-failure) continue to join `PendingEnrollmentLoad` before `emit_capture_context`
-and before any `STREAMON`. On managed concurrent attempt 1,
-`emit_capture_context` and `emit_attempt_schedule` are likewise deferred until
-post-establish authorization succeeds so aborted or refused attempts never
-publish capture context or schedule markers.
+Non-overlapped routes (grouped dual, sequential, eager RGB-only, and
+`open_pair`/`open_rgb` failure) continue to join `PendingEnrollmentLoad` before
+`emit_capture_context` and before any `STREAMON`. On managed concurrent and
+grouped RGB-only attempt 1, `emit_capture_context` and `emit_attempt_schedule`
+are likewise deferred until post-establish/post-warmup authorization succeeds
+so aborted or refused attempts never publish capture context or schedule
+markers.
 
 If the loader is still running after rate establishment, discard frames from
 both queues until it finishes. Clear retained startup frames before draining.
@@ -687,3 +697,20 @@ releases streaming sessions, handles, and the camera lease strictly before
 authorizes and stores the unsealed `Enrollment`, subsequent grace-window
 retries (`attempt >= 2`) and any later sequential fallback reuse that
 enrollment with zero second TPM unseal (ADR-0025).
+
+Standing automatic RGB-only and grouped RGB-only warm-up overlap: an automatic
+RGB-only request (`!ir_available`) whose standing RGB endpoint is uniquely
+present in the same `Current` supervisor inventory with zero ordinary pairs,
+zero unclassified cameras, zero split pairs, no pending/installed split,
+external-camera policy satisfied, and an open lid for built-in cameras also
+qualifies for bounded TPM-unseal overlap without altering devices or tier.
+When the grouped RGB-only route (`authenticate_grouped_rgb_only_once`) is
+eligible, the overlapped load may continue across `RgbSession` `STREAMON`, AE
+warm-up, and full delivered-rate window establishment (`warm_up_rgb_until_ready`
+-> `establish_rate_window`), servicing the queue (`serve_rgb_while_authorizing`)
+while joining and running `select_account_classified_with_lid` and all
+policy/binding gates strictly before Sample 1 capture. Any loader failure,
+exhaustion, or refusal drops the RGB session immediately with zero biometric
+frames captured and zero deferred capture context or schedule markers
+published; user cancellation retains strict precedence over post-load refusals
+and loader errors.

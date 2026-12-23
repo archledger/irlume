@@ -194,6 +194,44 @@ impl PreparedSelection {
         }
         self.view.ordinary.pairs.first().cloned()
     }
+    /// Whether an automatic RGB-only request (`!ir_available`) has a live
+    /// standing camera present in the same Current supervisor inventory with
+    /// zero ordinary pairs, zero unclassified cameras, and zero split pairs,
+    /// making it eligible for bounded TPM-unseal overlap without changing
+    /// camera devices or tier (ADR-0029 amendment 2026-12-19).
+    pub(super) fn standing_rgb_only_automatic(&self, rgb_dev: &str, ir_available: bool) -> bool {
+        if ir_available
+            || !self.automatic
+            || self.retains_split()
+            || self.view.ordinary.state != irlume_common::live_camera::CameraInventoryState::Current
+            || !self.view.ordinary.pairs.is_empty()
+            || !self.view.ordinary.unclassified.is_empty()
+            || !self.view.split_pairs.is_empty()
+        {
+            return false;
+        }
+        let snapshot = irlume_camera::camera_inventory_snapshot();
+        if snapshot.state != irlume_common::live_camera::CameraInventoryState::Current
+            || snapshot.supervisor_id != self.view.ordinary.supervisor_id
+        {
+            return false;
+        }
+        let resolved = std::fs::canonicalize(rgb_dev)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .unwrap_or_else(|| rgb_dev.to_owned());
+        snapshot
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .endpoint_paths
+                    .iter()
+                    .any(|path| path == rgb_dev || path == &resolved)
+            })
+            .count()
+            == 1
+    }
     pub(super) fn view(&self) -> &irlume_camera::ResolvedConnectedPairs {
         &self.view
     }

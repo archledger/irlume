@@ -216,7 +216,7 @@ mod paired_processing;
 pub mod profiles;
 pub use paired_processing::{
     discard_pair_until_ready, process_pair_while_draining, serve_pair_while_authorizing,
-    StartupDrainBudget, StartupWait,
+    serve_rgb_while_authorizing, warm_up_rgb_until_ready, StartupDrainBudget, StartupWait,
 };
 mod rate_amortization;
 pub use rate_amortization::IrRateRenewal;
@@ -224,10 +224,10 @@ mod rate_gate;
 mod sequential_batch;
 mod split_capture;
 pub use sequential_batch::{
-    capture_rgb_denoised_batch_with_control, capture_sequential_batch_observed,
-    capture_sequential_batch_overlapped, capture_sequential_batch_with_control,
-    capture_sequential_batch_with_progress, OverlapStop, OverlappedBatch, RgbBatchRequest,
-    SequentialBatchPhase, SequentialBatchRequest,
+    capture_rgb_denoised_batch_from_session, capture_rgb_denoised_batch_with_control,
+    capture_sequential_batch_observed, capture_sequential_batch_overlapped,
+    capture_sequential_batch_with_control, capture_sequential_batch_with_progress, OverlapStop,
+    OverlappedBatch, RgbBatchRequest, SequentialBatchPhase, SequentialBatchRequest,
 };
 pub use split_capture::{
     capture_split_batch_observed, capture_split_pair_observed, capture_split_pair_with_control,
@@ -10396,6 +10396,23 @@ impl<'a> RgbSession<'a> {
             warmup_started.elapsed().as_millis()
         );
         Ok(())
+    }
+
+    /// Run stream warm-up (stream start, recovery discards, stale-ROI reset,
+    /// and AE settle) and establish the delivered-rate window using validated
+    /// discards only (zero pixels decoded or retained).
+    ///
+    /// Used by overlapped RGB-only startup so the delivered-rate window is
+    /// already ready before post-load queue service or Sample 1 begins.
+    pub(crate) fn establish_rate_window(&mut self) -> irlume_common::Result<()> {
+        self.warm_up()?;
+        self.cam
+            .lease
+            .require_endpoint(&self.cam.device)
+            .map_err(|error| Error::Hardware(error.to_string()))?;
+        self.stream
+            .fill_rate_evidence()
+            .map_err(|error| map_io(&self.cam.device, error))
     }
 
     /// Capture `n` (≥1) frames. All share the same dimensions.

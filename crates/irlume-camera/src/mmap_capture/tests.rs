@@ -552,6 +552,9 @@ impl crate::ValidatedStream for ValidatedMmap {
     fn quiesce(&mut self) -> io::Result<()> {
         self.0.quiesce()
     }
+    fn start_streaming(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        self.0.start_streaming(deadline)
+    }
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], crate::frame_provenance::DequeuedBufferFacts), crate::ValidatedDequeueError>
@@ -1302,4 +1305,274 @@ fn first_frame_watchdog_never_widens_base_mmap_poll_timeout() {
 
     tracked.next_discarded().unwrap();
     assert_eq!(fake.lock().unwrap().poll_timeouts, vec![1500]);
+}
+
+#[test]
+fn mmap_start_streaming_queues_and_starts_without_polling_or_reissuing_on_dequeue() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let mut stream = stream(&fake);
+
+    stream
+        .start_streaming(None)
+        .expect("start_streaming succeeds");
+    assert!(stream.active);
+    assert!(!stream.failed);
+    assert_eq!(calls(&fake, "QBUF"), 4);
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+    assert_eq!(calls(&fake, "poll"), 0);
+    assert_eq!(calls(&fake, "DQBUF"), 0);
+
+    // Calling start_streaming again while active with no held buffer is idempotent.
+    stream
+        .start_streaming(None)
+        .expect("idempotent start_streaming");
+    assert_eq!(calls(&fake, "QBUF"), 4);
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+
+    // Subsequent dequeue reuses the already-started ring without re-queuing or re-starting.
+    let (bytes, meta) = stream.dequeue().expect("first dequeue succeeds");
+    assert_eq!(bytes, &[42; 16]);
+    assert_eq!(meta.sequence, 1);
+    assert_eq!(calls(&fake, "QBUF"), 4);
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+    assert_eq!(calls(&fake, "poll"), 1);
+    assert_eq!(calls(&fake, "DQBUF"), 1);
+}
+
+#[test]
+fn mmap_start_streaming_streamon_eio_retires_ring_marks_producer_started_and_cleans_up() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.fail = Some("STREAMON");
+        io.fail_errno = libc::EIO;
+    }
+    let mut stream = stream(&fake);
+    let err = stream
+        .start_streaming(None)
+        .expect_err("STREAMON EIO must fail start_streaming");
+    assert_eq!(source_io(&err).raw_os_error(), Some(libc::EIO));
+    assert!(matches!(
+        capture_error(&err).map(|e| e.operation),
+        Some(Operation::Start)
+    ));
+    assert!(!stream.active);
+    assert!(stream.failed);
+    assert!(stream.producer.was_started());
+    assert_eq!(calls(&fake, "QBUF"), 4);
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+    assert_eq!(calls(&fake, "poll"), 0);
+
+    // A retired stream must reject further start_streaming calls without retrying ioctls.
+    let second = stream
+        .start_streaming(None)
+        .expect_err("retired stream must reject further start_streaming");
+    assert!(matches!(
+        capture_error(&second).map(|e| e.operation),
+        Some(Operation::Retired)
+    ));
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+
+    // Drop must run STREAMOFF, unmap all 4 buffers, and release REQBUFS(0).
+    drop(stream);
+    assert_eq!(calls(&fake, "STREAMOFF"), 1);
+    assert_eq!(calls(&fake, "unmap"), 4);
+    assert_eq!(calls(&fake, "REQBUFS(0)"), 1);
+}
+
+#[test]
+fn mmap_start_streaming_aborts_before_streamon_on_qbuf_deadline_or_cancel() {
+    // 1. Deadline expiring during QBUF never calls STREAMON.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().qbuf_delay = Duration::from_millis(90);
+    let mut s = stream(&fake);
+    let end = std::time::Instant::now() + Duration::from_millis(40);
+    let err = s
+        .start_streaming(Some(end))
+        .expect_err("deadline during QBUF must abort start_streaming");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(!s.active);
+    assert!(s.failed);
+    assert_eq!(calls(&fake, "QBUF"), 1);
+    assert_eq!(calls(&fake, "STREAMON"), 0);
+    assert_eq!(calls(&fake, "poll"), 0);
+    drop(s);
+    assert_eq!(calls(&fake, "REQBUFS(0)"), 1);
+
+    // 2. Cancellation during QBUF never calls STREAMON.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let observed = fake.clone();
+    let mut s = stream(&fake);
+    s.bind_control(&crate::CaptureControl::new(
+        crate::no_progress(),
+        Arc::new(move || calls(&observed, "QBUF") > 0),
+    ));
+    let err = s
+        .start_streaming(None)
+        .expect_err("cancel during QBUF must abort start_streaming");
+    assert!(crate::capture_control::is_cancelled(&err));
+    assert!(!s.active);
+    assert!(s.failed);
+    assert_eq!(calls(&fake, "QBUF"), 1);
+    assert_eq!(calls(&fake, "STREAMON"), 0);
+    drop(s);
+    assert_eq!(calls(&fake, "REQBUFS(0)"), 1);
+}
+
+#[test]
+fn tracked_start_streaming_first_frame_timeout_emits_heartbeat_and_invalidates_amortization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    // 1. Timeout during STREAMON emits a progress heartbeat, invalidates amort_key, and maps to StartupTimedOut.
+    let device = "/dev/video-tracked-start-ff-timeout";
+    let key = crate::rate_amortization::Key::new(device, crate::contracts::StreamRole::Ir);
+    crate::rate_amortization::record_completion(key.clone());
+    assert!(crate::rate_amortization::amortizable(&key));
+
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().streamon_delay = Duration::from_millis(90);
+    let heartbeats = Arc::new(AtomicUsize::new(0));
+    let mark = heartbeats.clone();
+    let control = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_first_frame_timeout(Some(Duration::from_millis(45)));
+    let mut tracked1 = tracked(&fake, &control).with_rate_amortization(device);
+
+    let err = tracked1
+        .start_streaming()
+        .expect_err("slow STREAMON exceeding first_frame_timeout must time out");
+    let still_amortizable = crate::rate_amortization::amortizable(&key);
+    crate::rate_amortization::invalidate(&key);
+
+    assert!(
+        crate::capture_control::is_first_frame_timed_out(&err),
+        "{err:?}"
+    );
+    assert!(matches!(
+        crate::map_io(device, err),
+        irlume_common::Error::StartupTimedOut(msg) if msg.contains(device)
+    ));
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
+    assert!(
+        !still_amortizable,
+        "StartupTimedOut during start_streaming must invalidate amort_key"
+    );
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+    assert_eq!(calls(&fake, "poll"), 0);
+
+    // 2. Pre-expired first_frame_deadline before start_streaming also invalidates amort_key without ioctls.
+    let pre_device = "/dev/video-tracked-start-ff-preexpired";
+    let pre_key = crate::rate_amortization::Key::new(pre_device, crate::contracts::StreamRole::Ir);
+    crate::rate_amortization::record_completion(pre_key.clone());
+    let fake2 = Arc::new(Mutex::new(FakeIo::default()));
+    let heartbeats2 = Arc::new(AtomicUsize::new(0));
+    let mark2 = heartbeats2.clone();
+    let control2 = crate::CaptureControl::with_progress(Arc::new(move || {
+        mark2.fetch_add(1, Ordering::SeqCst);
+    }))
+    .with_first_frame_timeout(Some(Duration::from_secs(5)));
+    let mut tracked2 = tracked(&fake2, &control2).with_rate_amortization(pre_device);
+    tracked2.first_frame_deadline = Some(std::time::Instant::now() - Duration::from_millis(10));
+
+    let err2 = tracked2
+        .start_streaming()
+        .expect_err("pre-expired first_frame_deadline must fail before STREAMON");
+    let still_amortizable2 = crate::rate_amortization::amortizable(&pre_key);
+    crate::rate_amortization::invalidate(&pre_key);
+
+    assert!(
+        crate::capture_control::is_first_frame_timed_out(&err2),
+        "{err2:?}"
+    );
+    assert_eq!(heartbeats2.load(Ordering::SeqCst), 1);
+    assert!(!still_amortizable2);
+    assert_eq!(calls(&fake2, "QBUF"), 0);
+    assert_eq!(calls(&fake2, "STREAMON"), 0);
+}
+
+#[test]
+fn tracked_start_streaming_auth_deadline_and_cancellation_beat_first_frame_watchdog() {
+    use std::time::Instant;
+
+    // 1. Tighter auth_deadline beats first_frame_timeout and maps to DeadlineExpired.
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    fake.lock().unwrap().streamon_delay = Duration::from_millis(90);
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_deadline(Some(Instant::now() + Duration::from_millis(45)))
+        .with_first_frame_timeout(Some(crate::FIRST_FRAME_TIMEOUT));
+    let mut t = tracked(&fake, &control);
+    let err = t
+        .start_streaming()
+        .expect_err("tighter auth_deadline must expire");
+    assert!(crate::capture_control::is_expired(&err), "{err:?}");
+    assert!(matches!(
+        crate::map_io("fake", err),
+        irlume_common::Error::DeadlineExpired
+    ));
+
+    // 2. Cancellation before start_streaming beats watchdog without issuing QBUF/STREAMON.
+    let fake_cancel = Arc::new(Mutex::new(FakeIo::default()));
+    let control_cancel = crate::CaptureControl::new(crate::no_progress(), Arc::new(|| true))
+        .with_first_frame_timeout(Some(Duration::from_millis(1)));
+    let mut t_cancel = tracked(&fake_cancel, &control_cancel);
+    let err = t_cancel
+        .start_streaming()
+        .expect_err("cancelled control must preempt start_streaming");
+    assert!(crate::capture_control::is_cancelled(&err), "{err:?}");
+    assert!(matches!(
+        crate::map_io("fake", err),
+        irlume_common::Error::Preempted(_)
+    ));
+    assert_eq!(calls(&fake_cancel, "QBUF"), 0);
+    assert_eq!(calls(&fake_cancel, "STREAMON"), 0);
+}
+
+#[test]
+fn tracked_start_streaming_anchors_first_frame_deadline_for_subsequent_dequeue() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    {
+        let mut io = fake.lock().unwrap();
+        io.streamon_delay = Duration::from_millis(40);
+        io.polls = [Ok(0); 8].into();
+        io.poll_delay = Some(Duration::from_millis(95));
+    }
+    let control = crate::CaptureControl::with_progress(crate::no_progress())
+        .with_first_frame_timeout(Some(Duration::from_millis(120)));
+    let mut t = tracked(&fake, &control);
+
+    t.start_streaming()
+        .expect("start_streaming within first_frame_timeout succeeds");
+    assert!(
+        t.awaiting_first_frame,
+        "start_streaming has not observed a sound frame yet"
+    );
+    let anchored = t
+        .first_frame_deadline
+        .expect("start_streaming must anchor first_frame_deadline");
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+    assert_eq!(calls(&fake, "poll"), 0);
+
+    // Subsequent silent dequeue must share the anchored budget instead of resetting it.
+    let err = t
+        .next_discarded()
+        .expect_err("silent dequeue exceeding remaining anchored budget must time out");
+    assert!(
+        crate::capture_control::is_first_frame_timed_out(&err),
+        "{err:?}"
+    );
+    assert_eq!(
+        t.first_frame_deadline,
+        Some(anchored),
+        "first_frame_deadline must remain anchored to start_streaming"
+    );
+    let timeouts = fake.lock().unwrap().poll_timeouts.clone();
+    assert_eq!(timeouts.len(), 1, "{timeouts:?}");
+    assert!(
+        (1..=90).contains(&timeouts[0]),
+        "first poll after 40 ms STREAMON must be clipped to remaining <= 80 ms budget: {timeouts:?}"
+    );
 }

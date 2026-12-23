@@ -492,6 +492,10 @@ impl CaptureDequeue for MmapCapture {
         self.dequeue_inner(deadline)
     }
 
+    fn start_streaming(&mut self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        self.prepare_wait(deadline)
+    }
+
     fn quiesce(&mut self) -> io::Result<()> {
         self.failed = true;
         if self.stop_attempted {

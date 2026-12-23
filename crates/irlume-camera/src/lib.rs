@@ -5786,8 +5786,16 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
     on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
     on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
 ) -> std::io::Result<()> {
-    let mut primary_obs = |phase: DequeuePhase, _sound_obs: u64| on_primary_dequeue(phase);
-    let mut secondary_obs = |phase: DequeuePhase, _sound_obs: u64| on_secondary_dequeue(phase);
+    let mut primary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+        if let Some(phase) = phase {
+            on_primary_dequeue(phase);
+        }
+    };
+    let mut secondary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+        if let Some(phase) = phase {
+            on_secondary_dequeue(phase);
+        }
+    };
     establish_concurrent_rate_with_obs_hooks(
         primary,
         secondary,
@@ -5797,6 +5805,84 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
     )
 }
 
+#[derive(Clone, Copy)]
+struct Pass1StreamSnapshot {
+    sound_observations: u64,
+    observations: u64,
+    sequence_span_sum: u64,
+    recovery_epoch_pending: bool,
+    tainted_by_corruption: bool,
+}
+
+impl Pass1StreamSnapshot {
+    const fn capture<S>(stream: &TrackedStream<S>) -> Self {
+        Self {
+            sound_observations: stream.sound_observations,
+            observations: stream.observations,
+            sequence_span_sum: stream.sequence_span_sum,
+            recovery_epoch_pending: stream.recovery_epoch_pending,
+            tainted_by_corruption: stream.drain_retention.tainted_by_corruption,
+        }
+    }
+}
+
+/// Remaining `STREAMON` startup-flush frames owed by a stream entering Pass 2
+/// of paired rate establishment after Pass 1 exited on a parked startup buffer.
+///
+/// A stream that itself parked (during priming or Pass 1), entered or exited
+/// Pass 1 with a pending recovery epoch or corruption taint, or experienced
+/// any corrupt dequeue or sequence gap during Pass 1 keeps the full role flush
+/// (`rate_gate::startup_flush`). A clean peer stream whose only reason for
+/// Pass 2 was its companion parking already streamed past `STREAMON` without
+/// restarting, so it owes only whatever fraction of its role flush remains
+/// uncompleted before Pass 2 resets its rate window and begins fresh
+/// collection.
+fn pass2_startup_flush_count(
+    required_flush: usize,
+    before: Pass1StreamSnapshot,
+    after: Pass1StreamSnapshot,
+    pass1_parked: u32,
+    primed_parked: u32,
+) -> usize {
+    if required_flush == 0
+        || pass1_parked != 0
+        || primed_parked != 0
+        || before.recovery_epoch_pending
+        || after.recovery_epoch_pending
+        || before.tainted_by_corruption
+        || after.tainted_by_corruption
+    {
+        return required_flush;
+    }
+    let Some(pass1_sound) = after
+        .sound_observations
+        .checked_sub(before.sound_observations)
+    else {
+        return required_flush;
+    };
+    let Some(pass1_obs) = after.observations.checked_sub(before.observations) else {
+        return required_flush;
+    };
+    if pass1_obs != pass1_sound {
+        return required_flush;
+    }
+    let Some(delta_seq_span) = after
+        .sequence_span_sum
+        .checked_sub(before.sequence_span_sum)
+    else {
+        return required_flush;
+    };
+    let expected_seq_span = if before.observations == 0 {
+        pass1_sound.saturating_sub(1)
+    } else {
+        pass1_sound
+    };
+    if delta_seq_span != expected_seq_span {
+        return required_flush;
+    }
+    required_flush.saturating_sub(usize::try_from(pass1_sound).unwrap_or(usize::MAX))
+}
+
 fn establish_concurrent_rate_with_obs_hooks<
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
@@ -5804,8 +5890,8 @@ fn establish_concurrent_rate_with_obs_hooks<
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
-    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
 ) -> std::io::Result<()> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
@@ -5814,6 +5900,8 @@ fn establish_concurrent_rate_with_obs_hooks<
     let secondary_primed_parked = std::mem::take(&mut secondary.primed_parked_startup_buffers);
     primary.parked_startup_buffers = primary_primed_parked;
     secondary.parked_startup_buffers = secondary_primed_parked;
+    let primary_before = Pass1StreamSnapshot::capture(primary);
+    let secondary_before = Pass1StreamSnapshot::capture(secondary);
     // Clear any pre-pass retained buffers so only frames captured inside the
     // clean completed paired pass can reach Sample 1 (ADR-0021 amendment 2026-12-18).
     primary.clear_retained_probe_frames();
@@ -5825,6 +5913,8 @@ fn establish_concurrent_rate_with_obs_hooks<
         started,
         true,
         true,
+        rate_gate::startup_flush(primary.rate_config.role()),
+        rate_gate::startup_flush(secondary.rate_config.role()),
         on_primary_dequeue,
         on_secondary_dequeue,
     );
@@ -5855,8 +5945,27 @@ fn establish_concurrent_rate_with_obs_hooks<
     let result = preparation.and_then(|()| {
         primary.parked_startup_buffers = primary_primed_parked.saturating_add(primary_parked);
         secondary.parked_startup_buffers = secondary_primed_parked.saturating_add(secondary_parked);
+        let primary_pass2_flush = pass2_startup_flush_count(
+            rate_gate::startup_flush(primary.rate_config.role()),
+            primary_before,
+            Pass1StreamSnapshot::capture(primary),
+            primary_parked,
+            primary_primed_parked,
+        );
+        let secondary_pass2_flush = pass2_startup_flush_count(
+            rate_gate::startup_flush(secondary.rate_config.role()),
+            secondary_before,
+            Pass1StreamSnapshot::capture(secondary),
+            secondary_parked,
+            secondary_primed_parked,
+        );
         reset_paired_rate_admission(primary);
         reset_paired_rate_admission(secondary);
+        // Signal the Pass 1 -> Pass 2 boundary (`None`) so callers clear any
+        // Pass 1 metadata retained alongside discarded Pass 1 frames even when
+        // a clean peer stream owes zero additional Pass 2 startup flushes.
+        on_primary_dequeue(None, primary.sound_observations);
+        on_secondary_dequeue(None, secondary.sound_observations);
         let (fresh, fresh_primary_parked, fresh_secondary_parked) = establish_paired_rate_pass(
             primary,
             secondary,
@@ -5864,6 +5973,8 @@ fn establish_concurrent_rate_with_obs_hooks<
             started,
             false,
             true,
+            primary_pass2_flush,
+            secondary_pass2_flush,
             on_primary_dequeue,
             on_secondary_dequeue,
         );
@@ -5902,7 +6013,7 @@ fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStre
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "paired rate pass threads two mutable streams, shared cancellation, timing origin, policy flags, and two dequeue hooks"
+    reason = "paired rate pass threads two mutable streams, shared cancellation, timing origin, policy flags, per-stream flush counts, and two dequeue hooks"
 )]
 fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Send>(
     primary: &mut TrackedStream<A>,
@@ -5911,8 +6022,10 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     pair_fill_started: std::time::Instant,
     allow_early_exit_on_park: bool,
     allow_retention: bool,
-    on_primary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
-    on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    primary_startup_flush: usize,
+    secondary_startup_flush: usize,
+    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
 ) -> (std::io::Result<()>, u32, u32) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
@@ -5936,6 +6049,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
                     parked,
                     pair_parked.as_deref(),
                     allow_retention,
+                    primary_startup_flush,
                     on_primary_dequeue,
                 )
             }))
@@ -5954,6 +6068,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
                     parked,
                     pair_parked.as_deref(),
                     allow_retention,
+                    secondary_startup_flush,
                     on_secondary_dequeue,
                 )
             }))
@@ -6137,7 +6252,11 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     allow_retention: bool,
     on_dequeue: &mut dyn FnMut(DequeuePhase),
 ) -> std::io::Result<std::time::Instant> {
-    let mut obs_hook = |phase: DequeuePhase, _sound_obs: u64| on_dequeue(phase);
+    let mut obs_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+        if let Some(phase) = phase {
+            on_dequeue(phase);
+        }
+    };
     drain_until_both_ready_with_obs_hook(
         stream,
         ready_count,
@@ -6145,11 +6264,16 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
         parked_startup,
         pair_parked,
         allow_retention,
+        rate_gate::startup_flush(stream.rate_config.role()),
         &mut obs_hook,
     )
 }
 
 // Date the window at the worker's last drain, not the later pair join.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired stream drain threads mutable stream, pair synchronization atomics, park state, retention flag, flush count, and dequeue hook"
+)]
 fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
@@ -6157,7 +6281,8 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
     allow_retention: bool,
-    on_dequeue: &mut dyn FnMut(DequeuePhase, u64),
+    startup_flush_frames: usize,
+    on_dequeue: &mut dyn FnMut(Option<DequeuePhase>, u64),
 ) -> std::io::Result<std::time::Instant> {
     use std::sync::atomic::Ordering;
     let start_sound_observations = stream.sound_observations;
@@ -6166,8 +6291,9 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     let pair_parked_now = || pair_parked.is_some_and(|flag| flag.load(Ordering::Acquire));
     // Flush the STREAMON transient (per role, measured; see
     // [`rate_gate::startup_flush`]); its delivery pattern would poison the
-    // window.
-    for _ in 0..rate_gate::startup_flush(stream.rate_config.role()) {
+    // window. Pass 2 passes only the remaining uncompleted flush count for a
+    // clean peer stream that did not park or restart during Pass 1.
+    for _ in 0..startup_flush_frames {
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
@@ -6177,7 +6303,7 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(DequeuePhase::StartupFlush, stream.sound_observations);
+        on_dequeue(Some(DequeuePhase::StartupFlush), stream.sound_observations);
         if pair_parked_now() && observed_sound_in_pass(stream) {
             break;
         }
@@ -6224,7 +6350,10 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
+            on_dequeue(
+                Some(DequeuePhase::PostFlushRetaining),
+                stream.sound_observations,
+            );
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -6259,7 +6388,10 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
+            on_dequeue(
+                Some(DequeuePhase::PostFlushRetaining),
+                stream.sound_observations,
+            );
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -6341,7 +6473,10 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(DequeuePhase::PostFlushRetaining, stream.sound_observations);
+        on_dequeue(
+            Some(DequeuePhase::PostFlushRetaining),
+            stream.sound_observations,
+        );
         if pair_parked_now() {
             stream.clear_retained_probe_frames();
         }
@@ -14385,7 +14520,12 @@ where
     }
     let ir_retaining = ir.probe_retention_enabled();
     let mut ir_meta_ref = ir_meta.as_mut();
-    let mut ir_hook = |phase: DequeuePhase, _sound_obs: u64| {
+    let mut rgb_pass_hook = |phase: Option<DequeuePhase>, sound_obs: u64| {
+        if let Some(phase) = phase {
+            rgb_hook(phase, sound_obs);
+        }
+    };
+    let mut ir_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| {
         if let Some(log) = ir_uvch.as_mut() {
             log.drain();
         }
@@ -14394,8 +14534,8 @@ where
         }
         if let Some(log) = ir_meta_ref.as_mut() {
             match phase {
-                DequeuePhase::StartupFlush => log.drain_bounded(0),
-                DequeuePhase::PostFlushRetaining => {
+                None | Some(DequeuePhase::StartupFlush) => log.drain_bounded(0),
+                Some(DequeuePhase::PostFlushRetaining) => {
                     log.drain_bounded(ir_metadata::MAX_RETAINED_META);
                 }
             }
@@ -14405,7 +14545,7 @@ where
         rgb,
         ir,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        rgb_hook,
+        &mut rgb_pass_hook,
         &mut ir_hook,
     )
 }

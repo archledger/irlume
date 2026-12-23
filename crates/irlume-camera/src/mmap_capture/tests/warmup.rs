@@ -535,15 +535,24 @@ fn paired_startup_native_park_preserves_cache_for_fresh_post_park_probe() {
         ir.amort_key = Some(ir_key.clone());
         let result = crate::establish_concurrent_rate(&mut rgb, &mut ir);
         result.unwrap();
-        for (stream, key, flush) in [(&rgb, &rgb_key, 0), (&ir, &ir_key, 5)] {
+        for (side, stream, key, flush) in [(0, &rgb, &rgb_key, 0), (1, &ir, &ir_key, 5)] {
             let completion = crate::rate_amortization::test_support::completion_instant(key);
             crate::rate_amortization::invalidate(key);
             // A trailing drain can slide the ring beyond the admission count.
             let deltas = stream.rate_window.count() as u64;
             assert_eq!(stream.health_admitted, reuse);
             assert_eq!(stream.rate_window.span_us(), deltas * 1_000);
-            // One preparation frame, then a fresh flush, seed and deltas.
-            assert!(stream.sound_observations >= 1 + flush + 1 + deltas);
+            if side == parked_side {
+                // Parked side: one preparation sound frame, then a full Pass 2
+                // flush, seed, and deltas.
+                assert!(stream.sound_observations >= 1 + flush + 1 + deltas);
+            } else {
+                // Clean peer side: Pass 1 sound frames count toward its
+                // STREAMON startup flush, leaving at least max(1, flush) clean
+                // post-STREAMON discards across Pass 1 + Pass 2 before Pass 2's
+                // seed and deltas.
+                assert!(stream.sound_observations >= flush.max(1) + 1 + deltas);
+            }
             if reuse {
                 assert!(deltas >= 5);
                 if deltas < 30 {

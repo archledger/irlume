@@ -1280,6 +1280,7 @@ struct ParkedRawPayloadFixture {
     calls: usize,
     wait_for_peer_on_call: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
     notify_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    on_sound_call: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 impl ParkedRawPayloadFixture {
@@ -1302,6 +1303,7 @@ impl ParkedRawPayloadFixture {
             calls: 0,
             wait_for_peer_on_call: None,
             notify_count: None,
+            on_sound_call: None,
         }
     }
 }
@@ -1356,6 +1358,9 @@ impl ValidatedStream for ParkedRawPayloadFixture {
         }
         let res = self.inner.next_validated();
         if res.is_ok() {
+            if let Some(callback) = self.on_sound_call.as_mut() {
+                callback(self.calls);
+            }
             if let Some(counter) = &self.notify_count {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
@@ -1867,4 +1872,526 @@ fn probe_retention_pass2_park_pass1_corrupt_and_pass2_floor_miss_still_clear_ret
     rate_amortization::test_support::force_completion(corrupt_ir_key, None);
     rate_amortization::test_support::force_completion(slow_rgb_key, None);
     rate_amortization::test_support::force_completion(slow_ir_key, None);
+}
+
+#[test]
+fn pass2_startup_flush_count_credits_only_clean_peer_observations() {
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+    assert_eq!(ir_flush, 5);
+    let snap = |sound_observations, observations, sequence_span_sum| Pass1StreamSnapshot {
+        sound_observations,
+        observations,
+        sequence_span_sum,
+        recovery_epoch_pending: false,
+        tainted_by_corruption: false,
+    };
+
+    // Clean IR peer on a fresh stream (start_obs = 0) credits Pass 1 sound frames.
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(0, 0, 0), 0, 0),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(2, 2, 1), 0, 0),
+        3
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(5, 5, 4), 0, 0),
+        0
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(12, 12, 11), 0, 0),
+        0
+    );
+
+    // Clean IR peer that already had observations before Pass 1 (start_obs > 0)
+    // expects delta_seq_span == pass1_sound.
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(1, 1, 0), snap(4, 4, 3), 0, 0),
+        2
+    );
+
+    // Any own park, primed park, pre/post pending recovery, pre/post corruption
+    // taint, corrupt dequeue, sequence gap, or inverted snapshot keeps the full
+    // flush fail-closed.
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(5, 5, 4), 1, 0),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(5, 5, 4), 0, 1),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(
+            ir_flush,
+            Pass1StreamSnapshot {
+                recovery_epoch_pending: true,
+                ..snap(2, 2, 1)
+            },
+            snap(7, 7, 6),
+            0,
+            0,
+        ),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(
+            ir_flush,
+            snap(0, 0, 0),
+            Pass1StreamSnapshot {
+                recovery_epoch_pending: true,
+                ..snap(5, 5, 4)
+            },
+            0,
+            0,
+        ),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(
+            ir_flush,
+            Pass1StreamSnapshot {
+                tainted_by_corruption: true,
+                ..snap(0, 0, 0)
+            },
+            snap(5, 5, 4),
+            0,
+            0,
+        ),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(
+            ir_flush,
+            snap(0, 0, 0),
+            Pass1StreamSnapshot {
+                tainted_by_corruption: true,
+                ..snap(5, 5, 4)
+            },
+            0,
+            0,
+        ),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(5, 6, 4), 0, 0),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(0, 0, 0), snap(5, 5, 5), 0, 0),
+        5
+    );
+    assert_eq!(
+        pass2_startup_flush_count(ir_flush, snap(5, 5, 4), snap(2, 2, 1), 0, 0),
+        5
+    );
+
+    // RGB role (required_flush == 0) always returns 0.
+    assert_eq!(
+        pass2_startup_flush_count(
+            rate_gate::startup_flush(contracts::StreamRole::Rgb),
+            snap(0, 0, 0),
+            snap(0, 0, 0),
+            1,
+            0,
+        ),
+        0
+    );
+}
+
+#[test]
+fn pass2_skips_duplicate_ir_flush_when_only_rgb_parked_after_ir_flushed_cleanly() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+
+    // Warm pair: RGB parks on call 1 after IR has already completed all 5 clean
+    // STREAMON startup flushes during Pass 1 (the Logitech BRIO startup shape).
+    let node = "/dev/video-probe-pass2-skip-ir-flush";
+    let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    let now = std::time::Instant::now();
+    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(now));
+    rate_amortization::test_support::force_completion(ir_key.clone(), Some(now));
+
+    let ir_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 33_333));
+    rgb_fixture.park_on_calls.push_back(1);
+    rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_seen), ir_flush));
+    let mut ir_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 33_333));
+    ir_fixture.notify_count = Some(std::sync::Arc::clone(&ir_seen));
+
+    let mut rgb = TrackedStream::new(rgb_fixture, role_config(contracts::StreamRole::Rgb))
+        .with_rate_amortization(node);
+    let mut ir = TrackedStream::new(ir_fixture, role_config(contracts::StreamRole::Ir))
+        .with_rate_amortization(node);
+    rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
+    ir.enable_probe_retention(IR_BURST, 1);
+
+    let mut ir_events: Vec<(Option<DequeuePhase>, u64)> = Vec::new();
+    let mut rgb_resets = 0usize;
+    establish_concurrent_rate_with_obs_hooks(
+        &mut rgb,
+        &mut ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |phase, _| {
+            if phase.is_none() {
+                rgb_resets += 1;
+            }
+        },
+        &mut |phase, sound_obs| {
+            ir_events.push((phase, sound_obs));
+        },
+    )
+    .expect("warm Pass 2 after RGB park succeeds without duplicate IR flush");
+
+    assert_eq!(rgb.parked_startup_buffers(), 1);
+    assert_eq!(ir.parked_startup_buffers(), 0);
+    assert_eq!(recorded_parked_startup_buffers(&rgb), Some(1));
+    assert_eq!(recorded_parked_startup_buffers(&ir), None);
+    assert_eq!(rgb_resets, 1, "Pass 1 -> Pass 2 boundary must fire once");
+
+    let reset_idx = ir_events
+        .iter()
+        .position(|(phase, _)| phase.is_none())
+        .expect("IR must observe Pass 1 -> Pass 2 metadata reset boundary");
+    let pass1_flushes = ir_events[..reset_idx]
+        .iter()
+        .filter(|(phase, _)| *phase == Some(DequeuePhase::StartupFlush))
+        .count();
+    let pass2_flushes = ir_events[reset_idx + 1..]
+        .iter()
+        .filter(|(phase, _)| *phase == Some(DequeuePhase::StartupFlush))
+        .count();
+    assert_eq!(pass1_flushes, ir_flush);
+    assert_eq!(
+        pass2_flushes, 0,
+        "clean IR peer that finished its {ir_flush}-frame flush in Pass 1 must not flush again in Pass 2: {ir_events:?}"
+    );
+    assert!(
+        ir_events[reset_idx + 1..]
+            .iter()
+            .all(|(phase, _)| *phase == Some(DequeuePhase::PostFlushRetaining)),
+        "Pass 2 on clean IR peer must move directly to PostFlushRetaining after boundary reset"
+    );
+
+    let pass1_end_sound = ir_events[reset_idx].1;
+    let ir_retained = ir.take_retained_probe_frames(std::time::Instant::now());
+    assert!(
+        (5..=IR_BURST).contains(&ir_retained.len()),
+        "clean IR Pass 2 must retain its validated probe frames (got {})",
+        ir_retained.len()
+    );
+    assert!(
+        ir_retained
+            .iter()
+            .all(|frame| frame.sound_observation > pass1_end_sound),
+        "retained IR frames must come strictly from Pass 2, never Pass 1"
+    );
+
+    rate_amortization::test_support::force_completion(rgb_key, None);
+    rate_amortization::test_support::force_completion(ir_key, None);
+}
+
+#[test]
+fn pass2_completes_exact_remaining_ir_flush_after_partial_pass1() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+
+    let node = "/dev/video-probe-pass2-partial-ir-flush";
+    let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    let now = std::time::Instant::now();
+    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(now));
+    rate_amortization::test_support::force_completion(ir_key.clone(), Some(now));
+
+    let ir_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rgb_pass1_sound = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 66_667));
+    rgb_fixture.park_on_calls.push_back(1);
+    // Allow RGB to park as soon as IR has observed 2 frames (< 5), and hold IR
+    // on its 2nd StartupFlush callback until RGB observes its first Pass 1
+    // sound frame (strictly after `pair_parked` is set), so Pass 1 exits with
+    // `pass1_sound == 2` deterministically.
+    rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_seen), 2));
+    let mut ir_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 66_667));
+    ir_fixture.notify_count = Some(std::sync::Arc::clone(&ir_seen));
+
+    let mut rgb = TrackedStream::new(rgb_fixture, role_config(contracts::StreamRole::Rgb))
+        .with_rate_amortization(node);
+    let mut ir = TrackedStream::new(ir_fixture, role_config(contracts::StreamRole::Ir))
+        .with_rate_amortization(node);
+    rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
+    ir.enable_probe_retention(IR_BURST, 1);
+
+    let mut ir_events: Vec<(Option<DequeuePhase>, u64)> = Vec::new();
+    let rgb_done_flag = std::sync::Arc::clone(&rgb_pass1_sound);
+    establish_concurrent_rate_with_obs_hooks(
+        &mut rgb,
+        &mut ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |phase, sound_obs| {
+            if phase.is_some() && sound_obs >= 1 {
+                rgb_done_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        },
+        &mut |phase, sound_obs| {
+            ir_events.push((phase, sound_obs));
+            if phase == Some(DequeuePhase::StartupFlush) && sound_obs == 2 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !rgb_pass1_sound.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+            }
+        },
+    )
+    .expect("Pass 2 completes remaining IR flush and succeeds");
+
+    let reset_idx = ir_events
+        .iter()
+        .position(|(phase, _)| phase.is_none())
+        .expect("IR must observe Pass 1 -> Pass 2 boundary");
+    let pass1_sound = ir_events[reset_idx].1;
+    assert_eq!(
+        pass1_sound, 2,
+        "partial Pass 1 handshake must stop IR at exactly 2 clean Pass 1 frames"
+    );
+    let pass2_flushes = ir_events[reset_idx + 1..]
+        .iter()
+        .filter(|(phase, _)| *phase == Some(DequeuePhase::StartupFlush))
+        .count();
+    assert_eq!(
+        pass2_flushes,
+        ir_flush - 2,
+        "Pass 2 must flush exactly {} remaining frames after 2 clean Pass 1 frames",
+        ir_flush - 2
+    );
+    let first_pass2_retaining_obs = ir_events[reset_idx + 1..]
+        .iter()
+        .find_map(|(phase, obs)| (*phase == Some(DequeuePhase::PostFlushRetaining)).then_some(*obs))
+        .expect("Pass 2 must reach PostFlushRetaining");
+    assert!(
+        first_pass2_retaining_obs > ir_flush as u64,
+        "first Pass 2 rate-window frame ({first_pass2_retaining_obs}) must follow at least {ir_flush} clean STREAMON discards"
+    );
+
+    rate_amortization::test_support::force_completion(rgb_key, None);
+    rate_amortization::test_support::force_completion(ir_key, None);
+}
+
+#[test]
+fn pass2_keeps_full_ir_flush_after_recovery_with_pass1_sequence_gap() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+
+    let node = "/dev/video-probe-pass2-recovered-gap";
+    let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    let now = std::time::Instant::now();
+    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(now));
+    rate_amortization::test_support::force_completion(ir_key.clone(), Some(now));
+
+    let ir_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 33_333));
+    rgb_fixture.park_on_calls.push_back(1);
+    rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_seen), ir_flush));
+
+    // Pre-recovery IR stream observes 2 clean frames so `before.observations == 2`.
+    let mut ir = TrackedStream::new(
+        ParkedRawPayloadFixture::new(raw_yuyv_fixture(20, 33_333)),
+        role_config(contracts::StreamRole::Ir),
+    )
+    .with_rate_amortization(node);
+    ir.next_discarded().expect("pre-recovery frame 1");
+    ir.next_discarded().expect("pre-recovery frame 2");
+    assert_eq!(ir.observations, 2);
+
+    // Recovered replacement stream drops sequence 3 (`1, 2, 4, 5, 6, ...`), so
+    // across 5 Pass 1 sound frames `delta_seq_span = 0 + 1 + 2 + 1 + 1 == 5`,
+    // matching `pass1_sound` even though a frame dropped. Because recovery was
+    // pending BEFORE Pass 1, Pass 2 must stay fail-closed with the full flush.
+    let mut recovered_raw = raw_yuyv_fixture(400, 33_333);
+    for (idx, (_, meta)) in recovered_raw.frames.iter_mut().enumerate() {
+        if idx >= 2 {
+            meta.sequence += 1;
+        }
+    }
+    let mut recovered_ir = ParkedRawPayloadFixture::new(recovered_raw);
+    recovered_ir.notify_count = Some(std::sync::Arc::clone(&ir_seen));
+    let _ = ir.take();
+    ir.install_recovered(&mut Some(recovered_ir))
+        .expect("install recovered IR stream");
+    assert!(ir.recovery_epoch_pending);
+
+    let mut rgb = TrackedStream::new(rgb_fixture, role_config(contracts::StreamRole::Rgb))
+        .with_rate_amortization(node);
+    rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
+    ir.enable_probe_retention(IR_BURST, 1);
+
+    let mut ir_events: Vec<(Option<DequeuePhase>, u64)> = Vec::new();
+    establish_concurrent_rate_with_obs_hooks(
+        &mut rgb,
+        &mut ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_, _| {},
+        &mut |phase, sound_obs| {
+            ir_events.push((phase, sound_obs));
+        },
+    )
+    .expect("recovered IR with Pass 1 gap completes full Pass 2 flush");
+
+    let reset_idx = ir_events
+        .iter()
+        .position(|(phase, _)| phase.is_none())
+        .expect("IR must observe Pass 1 -> Pass 2 boundary");
+    let pass2_flushes = ir_events[reset_idx + 1..]
+        .iter()
+        .filter(|(phase, _)| *phase == Some(DequeuePhase::StartupFlush))
+        .count();
+    assert_eq!(
+        pass2_flushes, ir_flush,
+        "recovered stream with Pass 1 sequence gap must keep the full {ir_flush}-frame Pass 2 flush"
+    );
+
+    rate_amortization::test_support::force_completion(rgb_key, None);
+    rate_amortization::test_support::force_completion(ir_key, None);
+}
+
+#[test]
+fn run_concurrent_pair_rate_clears_pass1_metadata_at_boundary_without_pass2_ir_flush() {
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let ir_flush = rate_gate::startup_flush(contracts::StreamRole::Ir);
+
+    const PASS1_TS: i64 = 1_200_000;
+    const PASS2_TS: i64 = 2_200_000;
+
+    let node = "/dev/video-probe-pass2-meta-boundary";
+    let rgb_key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    let now = std::time::Instant::now();
+    rate_amortization::test_support::force_completion(rgb_key.clone(), Some(now));
+    rate_amortization::test_support::force_completion(ir_key.clone(), Some(now));
+
+    let (log, push_ts, _peer) = ir_metadata::scripted_lit_test_log();
+    let push_ts = std::sync::Arc::new(push_ts);
+    let mut ir_meta = Some(log);
+    let mut ir_uvch = None;
+
+    let ir_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pass2_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass2_meta_stage = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut rgb_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(2000, 33_333));
+    rgb_fixture.park_on_calls.push_back(1);
+    // Hold RGB's parked call 1 until IR has completed 5 StartupFlush frames
+    // plus at least 2 PostFlushRetaining frames (ensuring call 6's `ir_hook`
+    // has already drained PASS1_TS into `ir_meta` before Pass 1 ends).
+    rgb_fixture.wait_for_peer_on_call = Some((1, std::sync::Arc::clone(&ir_seen), ir_flush + 2));
+    let rgb_ir_seen = std::sync::Arc::clone(&ir_seen);
+    let rgb_wait_stage = std::sync::Arc::clone(&pass2_meta_stage);
+    rgb_fixture.on_sound_call = Some(Box::new(move |call| {
+        if call == 2 {
+            // Runs strictly after call 1 parked (`pair_parked = true`) and
+            // before RGB increments `ready_count`. Wait for IR to dequeue two
+            // more frames so IR observes `pair_parked` and increments
+            // `ready_count` first, guaranteeing RGB exits Pass 1 immediately
+            // after call 2 (`sound_obs == 1`) so call 3 (`sound_obs == 2`) and
+            // call 5 execute strictly inside Pass 2.
+            let baseline = rgb_ir_seen.load(std::sync::atomic::Ordering::Acquire);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rgb_ir_seen.load(std::sync::atomic::Ordering::Acquire) < baseline + 2
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+        } else if call == 5 {
+            // Strictly inside Pass 2 while RGB is still below probe admission,
+            // so IR stays active and deterministically drains PASS2_TS.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rgb_wait_stage.load(std::sync::atomic::Ordering::Acquire) < 2
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+        }
+    }));
+
+    let mut ir_fixture = ParkedRawPayloadFixture::new(raw_yuyv_fixture(2000, 33_333));
+    ir_fixture.notify_count = Some(std::sync::Arc::clone(&ir_seen));
+    let ir_push_ts = std::sync::Arc::clone(&push_ts);
+    let ir_pass2_started = std::sync::Arc::clone(&pass2_started);
+    let ir_stage = std::sync::Arc::clone(&pass2_meta_stage);
+    ir_fixture.on_sound_call = Some(Box::new(move |call| {
+        if call == ir_flush + 1 {
+            ir_push_ts(PASS1_TS);
+        } else if ir_pass2_started.load(std::sync::atomic::Ordering::Acquire) {
+            let stage = ir_stage.load(std::sync::atomic::Ordering::Acquire);
+            if stage == 0 {
+                ir_push_ts(PASS2_TS);
+                ir_stage.store(1, std::sync::atomic::Ordering::Release);
+            } else if stage == 1 {
+                // Reaching the next dequeue guarantees the previous dequeue's
+                // `ir_hook(PostFlushRetaining)` already drained PASS2_TS.
+                ir_stage.store(2, std::sync::atomic::Ordering::Release);
+            }
+        } else if call > ir_flush + 2 {
+            // Pace IR slightly until RGB starts Pass 2 (`sound_obs == 2`) so
+            // IR cannot burn its 128-frame trailing budget before RGB call 3.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }));
+
+    let mut rgb = TrackedStream::new(rgb_fixture, role_config(contracts::StreamRole::Rgb))
+        .with_rate_amortization(node);
+    let mut ir = TrackedStream::new(ir_fixture, role_config(contracts::StreamRole::Ir))
+        .with_rate_amortization(node);
+    rgb.enable_probe_retention(RGB_BURST, 2 + AE_WARMUP as u64);
+    ir.enable_probe_retention(IR_BURST, 1);
+
+    let mut rgb_hook_obs: Vec<u64> = Vec::new();
+    let rgb_pass2_started = std::sync::Arc::clone(&pass2_started);
+    let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
+        rgb_hook_obs.push(sound_obs);
+        if sound_obs == 2 {
+            rgb_pass2_started.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+    run_concurrent_pair_rate_with_rgb_hook(&mut rgb, &mut ir, &mut ir_meta, &mut ir_uvch, &mut rgb_hook)
+        .expect("run_concurrent_pair_rate_with_rgb_hook succeeds across Pass 1 -> Pass 2 boundary");
+
+    assert_eq!(rgb.parked_startup_buffers(), 1);
+    assert_eq!(ir.parked_startup_buffers(), 0);
+    assert_eq!(
+        pass2_meta_stage.load(std::sync::atomic::Ordering::Acquire),
+        2,
+        "Pass 2 metadata drain handshake must complete"
+    );
+    assert_eq!(
+        ir_meta.as_ref().unwrap().illumination_at(PASS1_TS),
+        None,
+        "Pass 1 -> Pass 2 boundary must clear Pass 1 metadata via drain_bounded(0) even when Pass 2 runs 0 IR startup flushes"
+    );
+    assert_eq!(
+        ir_meta.as_ref().unwrap().illumination_at(PASS2_TS),
+        Some(ir_metadata::Illumination::Lit),
+        "Pass 2 PostFlushRetaining must retain Pass 2 metadata"
+    );
+    assert_eq!(
+        rgb_hook_obs,
+        (1..=rgb.sound_observations).collect::<Vec<u64>>(),
+        "rgb_hook must run strictly once per real RGB sound dequeue and never on the None boundary"
+    );
+
+    rate_amortization::test_support::force_completion(rgb_key, None);
+    rate_amortization::test_support::force_completion(ir_key, None);
 }

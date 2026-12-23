@@ -319,8 +319,14 @@ forcing Sample 1 to pay a full fresh RGB and IR burst after Pass 2 (about
    on both streams during that pass), rather than on `parked_startup_buffers == 0`
    across earlier priming or discarded Pass 1 preparation. Priming never retains
    frames, any park during Pass 1 clears both streams' retained rings before
-   Pass 2 starts, and Pass 2 runs its fresh IR startup flush (draining metadata
-   to zero) before retaining any post-flush Pass 2 frames.
+   Pass 2 starts, and Pass 2 drains Pass 1 metadata to zero at the Pass 1 to
+   Pass 2 boundary before retaining any post-flush Pass 2 frames. A stream that
+   itself parked, recovered, saw corruption, or had a sequence gap keeps its
+   full `startup_flush(role)` in Pass 2; a clean peer stream whose only reason
+   for Pass 2 was its companion parking credits its clean Pass 1 post-`STREAMON`
+   sound frames toward `startup_flush(role)` so it still discards at least
+   `startup_flush(role)` clean frames before Pass 2's fresh rate window without
+   duplicating an already-completed flush.
 2. **Preserved fail-closed invariants and telemetry:** Every other 2026-12-16
    clearing rule stays unchanged: any park inside Pass 2 fails closed and clears
    both rings, any corrupt observation in priming, Pass 1, or Pass 2 leaves

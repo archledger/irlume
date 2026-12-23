@@ -114,3 +114,27 @@ fi
 grep -F 'local Git attributes' "$tmp/attributes.log"
 test ! -e "$CALLS"
 echo 'PASS: Debian builder rejects bad epoch, tracked drift and local archive attributes.'
+
+# Exercise both offline entry points without a release download or a Debian host.
+cp -- "$repo/packaging/debian/"{build-deb.sh,nfpm.yaml} "$src/packaging/debian/"
+for tool in nfpm dpkg-deb cargo curl; do
+    cat > "$tmp/bin/$tool" <<'EOF'
+#!/bin/sh
+echo "$0" >> "$CALLS"
+exit 1
+EOF
+    chmod +x "$tmp/bin/$tool"
+done
+donor="$tmp/irlume_0.19.0_amd64.deb"
+printf 'wrong package\n' > "$donor"
+wrong=$(sha256sum < "$donor" | cut -d' ' -f1)
+expected=c8e6f779f37a496dc8d2f6db01ad30b132916bbac84da5a30d356aa1388a7c6d
+for mode in --offline --litert-capable; do
+    if DONOR_SHA256="$wrong" bash "$src/packaging/debian/build-deb.sh" "$mode" "$donor" > "$tmp/donor.log" 2>&1; then
+        echo "FAIL: $mode accepted incorrect donor bytes" >&2
+        exit 1
+    fi
+    grep -F "$expected" "$tmp/donor.log" || { cat "$tmp/donor.log" >&2; exit 1; }
+    test ! -e "$CALLS"
+done
+echo 'PASS: both offline builds require the signed 0.19.0 donor digest before extraction.'

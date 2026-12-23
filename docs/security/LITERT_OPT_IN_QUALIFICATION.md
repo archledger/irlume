@@ -12,11 +12,13 @@ explicit even on a capable base.
 Use a disposable, offline Debian 12 amd64 build environment with Rust 1.88.0,
 the locked Cargo inputs, nFPM, binutils, and Debian package tools. Use a clean,
 writable scratch checkout. Keep the working directory private, but preserve
-the tracked input modes if extracting a Git archive (`tar -xpf`). The offline
-build path takes the signed standard 0.16.0 package as a pinned donor for the
-unchanged Hybrid models and runtimes only. Verify the donor with the existing
-release checksum signature and key before use. Both variants compile the
-application from the checkout.
+the tracked input modes if extracting a Git archive (`tar -xpf`).
+
+Verify `irlume_0.19.0_amd64.deb` against the signed v0.19.0 release checksums
+with the release key. Keep it outside the checkout, for example at
+`/private/verified-stable.deb`. Both builds check the pinned SHA-256 before
+extraction and reuse only the Hybrid models and runtimes, including ONNX
+Runtime 1.32.0. Both compile the application from the checkout.
 
 ```sh
 bash packaging/debian/build-deb.sh --offline /private/verified-stable.deb
@@ -41,7 +43,7 @@ packaged image or payload checks. The standard base has no receipt and
 needs only to find no selector entry to use stock Hybrid.
 
 The local standard and capable builds share the public `irlume` package
-identity, version `0.16.0` and architecture `amd64`. They are private
+identity, version `0.19.0` and architecture `amd64`. They are private
 experiment artifacts, not interchangeable candidates for the same APT feed.
 Before offering the capable build outside the isolated guest, give it a
 distinct Debian package version or separately review an equivalent package
@@ -58,6 +60,10 @@ references. The historical offer does not sign the new archive. The runtime
 goes in `/usr/lib/irlume/litert-v1/` and models in
 `/usr/share/irlume/litert-v1/`; neither directory belongs to the base.
 The addon has no maintainer scripts, PAM modules, selector, or units.
+
+Recheck the donor whenever the online runtime version or archive digest
+changes. The archive test below checks the ONNX Runtime library digest in
+both builds along with the activation receipt and add-on contents.
 
 ```sh
 python3 -B packaging/debian/test-litert-backend-package.py \

@@ -21,6 +21,10 @@ RECEIPT = "usr/share/irlume/backend-activation-v1.json"
 GUARD = "usr/libexec/irlume/check-legacy-downgrade"
 ABI = "usr/share/irlume/litert-v1/payload-abi"
 CAPABILITY = "irlume-backend-activation-v1-"
+# Version and shared library digest from the signed 0.19.0 Debian donor.
+ORT_VERSION = "1.32.0"
+ORT_LIBRARY = f"opt/irlume/onnxruntime/lib/libonnxruntime.so.{ORT_VERSION}"
+ORT_LIBRARY_SHA256 = "89ecab30e6e5ba196194fa39af54c436105e910746dd2ef483a19aef6c3254fc"
 ASSETS = {
     "usr/lib/irlume/litert-v1/libtensorflowlite_c.so":
         "8fbdab61b184bd36979c2159dac0ea9569652e37962ca0b0985c72ddda92e034",
@@ -72,6 +76,13 @@ def archive(path, names=(), *, control=False):
 
 
 class PackageContract(unittest.TestCase):
+    def test_offline_donor_matches_online_runtime(self):
+        fetcher = (REPO / "scripts/fetch-ort.sh").read_text().splitlines()
+        self.assertIn(f"PINNED_VER={ORT_VERSION}", fetcher,
+                      "recheck the Debian donor when updating ONNX Runtime")
+        self.assertIn("PINNED_SHA256=44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73",
+                      fetcher, "recheck the Debian donor when rebuilding ONNX Runtime")
+
     def test_backend_package_coinstall_no_overwrite(self):
         manifest = DEBIAN / "nfpm-litert-backend.yaml"
         self.assertTrue(manifest.is_file(), "missing optional nFPM payload manifest")
@@ -227,7 +238,7 @@ class ActualPackages(unittest.TestCase):
             "socket_sha256": "usr/lib/systemd/system/irlumed.socket",
             "ort_drop_in_sha256": "usr/lib/systemd/system/irlumed.service.d/10-ort.conf",
         }
-        base, base_bytes = archive(capable, [RECEIPT, *stock.values()])
+        base, base_bytes = archive(capable, [RECEIPT, ORT_LIBRARY, *stock.values()])
         receipt = base_bytes[RECEIPT]
         self.assertEqual(json.loads(receipt),
                          {"version": 1, **{key: sha(base_bytes[name]) for key, name in stock.items()}})
@@ -245,7 +256,9 @@ class ActualPackages(unittest.TestCase):
         self.assertEqual(fields(addon, "Depends"), f"irlume (= {version}), {cap}")
         for field in ("Conflicts", "Replaces", "Pre-Depends"):
             self.assertEqual(fields(addon, field), "")
-        std, std_bytes = archive(standard, stock.values())
+        std, std_bytes = archive(standard, [ORT_LIBRARY, *stock.values()])
+        for path, contents in ((standard, std_bytes), (capable, base_bytes)):
+            self.assertEqual(sha(contents[ORT_LIBRARY]), ORT_LIBRARY_SHA256, path)
         self.assertNotEqual(sha(std_bytes[stock["daemon_sha256"]]), sha(base_bytes[stock["daemon_sha256"]]))
         self.assertEqual(set(std) - set(base), set())
         self.assertEqual({name for name in set(base) - set(std) if not base[name].isdir()},

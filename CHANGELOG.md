@@ -39,6 +39,9 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Use the signed 0.19.0 Debian package for both offline builds so they
+  bundle the same ONNX Runtime 1.32.0 as the online build.
+
 - Avoid stalling IR burst plateau early exit (`burst_plateau_reached`) on
   sub-percent steady-state sensor noise and upward auto-exposure micro-drift
   by anchoring plateau comparisons with a `max(0.5 luma, 2%)` improvement

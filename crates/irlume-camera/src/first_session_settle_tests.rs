@@ -192,3 +192,207 @@ fn first_session_settle_recheck_matches_only_the_recorded_usb_endpoint_and_link(
         assert!(!nexigo_ir_recheck_endpoint(&facts));
     }
 }
+
+#[test]
+fn adaptive_ir_records_rate_amortization_after_sliding_past_slow_startup_tail() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let node = "/dev/video-adaptive-ir-amort-slide";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&key);
+
+    // Round 1: NexiGo N930W measured session has a 164 ms initial delta, so
+    // the initial 30-delta window seeded at dequeue 0 misses the 14.55 fps
+    // floor, and `adaptive_ir` slides past the slow initial delta until the
+    // full 30-delta window passes.
+    let mut round1 = ir_startup_timing_fixture(&SECOND_IR_SESSION_US).with_rate_amortization(node);
+    let startup = IrSessionStartup::Adaptive;
+    startup
+        .warm_up("fixture", &mut round1, &no_progress())
+        .unwrap();
+    startup.fill_with_recheck(&mut round1, || false).unwrap();
+    let policy = round1.rate_config.policy();
+    let round1_cached = rate_amortization::amortizable(&key);
+
+    // Round 2: with the completion recorded, a healthy warm session admits on
+    // the short continuity probe instead of re-paying the full 30-delta fill.
+    let mut round2 = ir_startup_timing_fixture(&SECOND_IR_SESSION_US).with_rate_amortization(node);
+    startup
+        .warm_up("fixture", &mut round2, &no_progress())
+        .unwrap();
+    startup.fill_with_recheck(&mut round2, || false).unwrap();
+    let round2_delivered = round2.next().is_ok();
+    rate_amortization::invalidate(&key);
+
+    assert!(
+        round1.accounting().0 > 31,
+        "test fixture must require adaptive_ir sliding past the slow initial delta (observed {})",
+        round1.accounting().0
+    );
+    assert!(
+        round1.rate_window.ready()
+            && round1.rate_window.meets_floor(
+                policy.floor_num(),
+                policy.floor_den(),
+                policy.tolerance_percent(),
+            ),
+        "adaptive startup must settle on a floor-passing full window"
+    );
+    assert!(
+        round1_cached,
+        "adaptive IR must record rate-amortization completion once its full post-slide window meets the floor"
+    );
+    assert!(
+        round2.health_admitted,
+        "warm second session must admit through the ADR-0021 continuity probe"
+    );
+    assert!(
+        round2.accounting().0 < 20,
+        "continuity probe must not pay a full 30-delta fill (observed {} frames)",
+        round2.accounting().0
+    );
+    assert!(
+        round2_delivered,
+        "probe-admitted warm second session must deliver its first frame"
+    );
+}
+
+#[test]
+fn fixed_startup_recheck_records_rate_amortization_only_when_recheck_window_passes_floor() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let pass_node = "/dev/video-nexigo-recheck-amort-pass";
+    let pass_key = rate_amortization::Key::new(pass_node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&pass_key);
+
+    let mut settled =
+        ir_startup_timing_fixture(&FIRST_IR_SESSION_US).with_rate_amortization(pass_node);
+    let startup = IrSessionStartup::Fixed;
+    startup
+        .warm_up("fixture", &mut settled, &no_progress())
+        .unwrap();
+    startup.fill_with_recheck(&mut settled, || true).unwrap();
+    let settled_obs = settled.accounting().0;
+    let recheck_ran = settled.take_startup_window_refused().is_some();
+    let settled_cached = rate_amortization::amortizable(&pass_key);
+
+    // Follow-up warm session on the same node admits via continuity probe.
+    let mut warm_follow_up =
+        ir_startup_timing_fixture(&SECOND_IR_SESSION_US).with_rate_amortization(pass_node);
+    startup
+        .warm_up("fixture", &mut warm_follow_up, &no_progress())
+        .unwrap();
+    startup
+        .fill_with_recheck(&mut warm_follow_up, || false)
+        .unwrap();
+    let warm_admitted = warm_follow_up.health_admitted;
+    let warm_obs = warm_follow_up.accounting().0;
+    let warm_delivered = warm_follow_up.next().is_ok();
+    rate_amortization::invalidate(&pass_key);
+
+    assert_eq!(
+        settled_obs, 40,
+        "positive Fixed+recheck test must consume all 3 bounded recheck discards"
+    );
+    assert!(
+        recheck_ran,
+        "positive Fixed+recheck test must have exercised the startup recheck path"
+    );
+    assert!(
+        settled_cached,
+        "a measured-profile recheck whose clean 30-delta window meets the floor must record completion"
+    );
+    assert!(
+        warm_admitted && warm_obs < 20 && warm_delivered,
+        "warm session after clean Fixed+recheck must admit via continuity probe and deliver (admitted={warm_admitted}, obs={warm_obs}, delivered={warm_delivered})"
+    );
+
+    // Unrecognized profile skips recheck and must never record completion.
+    let unmatched_node = "/dev/video-nexigo-recheck-amort-unmatched";
+    let unmatched_key = rate_amortization::Key::new(unmatched_node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&unmatched_key);
+    let mut unmatched =
+        ir_startup_timing_fixture(&FIRST_IR_SESSION_US).with_rate_amortization(unmatched_node);
+    startup
+        .warm_up("fixture", &mut unmatched, &no_progress())
+        .unwrap();
+    startup.fill_with_recheck(&mut unmatched, || false).unwrap();
+    let unmatched_cached = rate_amortization::amortizable(&unmatched_key);
+    rate_amortization::invalidate(&unmatched_key);
+    assert!(
+        !unmatched_cached,
+        "skipped recheck on unrecognized profile must not record rate amortization"
+    );
+
+    // A uniformly slow stream must never record amortization under either
+    // Fixed+recheck or Adaptive startup.
+    let slow_fixed_node = "/dev/video-nexigo-recheck-amort-slow-fixed";
+    let slow_fixed_key = rate_amortization::Key::new(slow_fixed_node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&slow_fixed_key);
+    let mut slow_fixed =
+        ir_startup_timing_fixture(&[71_429; 42]).with_rate_amortization(slow_fixed_node);
+    IrSessionStartup::Fixed
+        .warm_up("fixture", &mut slow_fixed, &no_progress())
+        .unwrap();
+    IrSessionStartup::Fixed
+        .fill_with_recheck(&mut slow_fixed, || true)
+        .unwrap();
+    let slow_fixed_cached = rate_amortization::amortizable(&slow_fixed_key);
+    rate_amortization::invalidate(&slow_fixed_key);
+    assert!(
+        !slow_fixed_cached,
+        "uniformly slow Fixed+recheck stream must not record rate amortization"
+    );
+
+    let slow_adaptive_node = "/dev/video-nexigo-recheck-amort-slow-adaptive";
+    let slow_adaptive_key =
+        rate_amortization::Key::new(slow_adaptive_node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&slow_adaptive_key);
+    let mut slow_adaptive =
+        ir_startup_timing_fixture(&[71_429; 42]).with_rate_amortization(slow_adaptive_node);
+    IrSessionStartup::Adaptive
+        .warm_up("fixture", &mut slow_adaptive, &no_progress())
+        .unwrap();
+    IrSessionStartup::Adaptive
+        .fill_with_recheck(&mut slow_adaptive, || false)
+        .unwrap();
+    let slow_adaptive_cached = rate_amortization::amortizable(&slow_adaptive_key);
+    rate_amortization::invalidate(&slow_adaptive_key);
+    assert!(
+        !slow_adaptive_cached,
+        "uniformly slow Adaptive IR stream must not record rate amortization"
+    );
+}
+
+#[test]
+fn fixed_startup_recheck_with_corrupt_trailing_discard_never_records_amortization() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let node = "/dev/video-nexigo-recheck-corrupt-tail";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+    rate_amortization::invalidate(&key);
+
+    // Discard #2 of the 3-frame recheck restores meets_floor, but discard #3
+    // (metadata[39]) is driver-marked ERROR (Corrupt), leaving rate_window at
+    // its stale pre-corruption snapshot until stream.next() spans the corrupt
+    // frame and fails BelowFloor. Must fail closed and never cache completion.
+    let mut stream = ir_startup_timing_fixture(&FIRST_IR_SESSION_US).with_rate_amortization(node);
+    stream.stream_mut().unwrap().metadata[39].flags |= v4l::buffer::Flags::ERROR;
+    let startup = IrSessionStartup::Fixed;
+    startup
+        .warm_up("fixture", &mut stream, &no_progress())
+        .unwrap();
+    startup.fill_with_recheck(&mut stream, || true).unwrap();
+    let cached = rate_amortization::amortizable(&key);
+    let delivery = stream.next();
+    rate_amortization::invalidate(&key);
+
+    assert!(
+        !cached,
+        "corrupt discard during Fixed+recheck must never record rate amortization on a stale pre-corruption window"
+    );
+    assert!(
+        matches!(delivery, Err(DeliveryError::BelowFloor(_))),
+        "first delivery spanning the corrupt recheck frame must still fail BelowFloor"
+    );
+}

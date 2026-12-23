@@ -1209,6 +1209,13 @@ fn has_adjacent_dark(idx: usize, flags: &[Option<Illumination>]) -> bool {
         .any(|neighbor| matches!(flags.get(neighbor), Some(Some(Illumination::Dark))))
 }
 
+fn has_adjacent_dark_or_unclassified(idx: usize, flags: &[Option<Illumination>]) -> bool {
+    [idx.checked_sub(1), idx.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .any(|neighbor| matches!(flags.get(neighbor), Some(Some(Illumination::Dark) | None)))
+}
+
 /// The IR gate burst's early-exit rule: once the plateau-setting CLEAN,
 /// camera-flagged-lit anchor is at least two frames behind the head and no
 /// later clean lit (or lagging unclassified) frame improves on that anchor
@@ -1218,11 +1225,12 @@ fn has_adjacent_dark(idx: usize, flags: &[Option<Illumination>]) -> bool {
 /// the attempt.
 ///
 /// Two trailing frames follow the plateau anchor; if upward micro-drift moves
-/// [`best_gate_frame`]'s strict-max clean-lit winner onto the final frame of a
-/// strobing burst (one where the anchor had an adjacent `Dark` frame) without
-/// an adjacent `Dark` neighbor yet (for example after a dropped dark flag),
-/// early exit waits one extra frame so the trailing `Dark` partner can arrive
-/// for [`ambient_partner`] and paired saturation checks.
+/// [`best_gate_frame`]'s strict-max clean-lit winner onto the final frame
+/// without an adjacent `Dark` neighbor yet, and the anchor had an adjacent
+/// `Dark` or unclassified (`None`) neighbor (a strobing burst or one with a
+/// dropped dark flag beside the initial anchor), early exit waits at most one
+/// extra frame so a trailing `Dark` partner can arrive for [`ambient_partner`]
+/// and paired saturation checks.
 ///
 /// Fires only when BOTH the camera's illumination flags and the format's
 /// clip ceiling are measurable, and fails closed on non-finite metrics:
@@ -1278,11 +1286,13 @@ pub(crate) fn burst_plateau_reached(
     if post_anchor_unclassified_rise {
         return false;
     }
-    // If the anchor had an adjacent Dark neighbor (strobing burst) and micro-
-    // drift placed `best_gate_frame` on the newest frame without an adjacent
-    // Dark neighbor yet, allow at most one extra frame for its trailing Dark
-    // partner so monotonic upward drift cannot stall to the burst cap.
-    if has_adjacent_dark(anchor_i, flags)
+    // If the anchor had an adjacent Dark or unclassified (`None`) neighbor
+    // (strobing burst, including a dropped Dark flag beside the initial
+    // anchor) and micro-drift placed `best_gate_frame` on the newest frame
+    // without an adjacent Dark neighbor yet, allow at most one extra frame for
+    // its trailing Dark partner so monotonic upward drift cannot stall to the
+    // burst cap while steady-on `[Lit, Lit, Lit]` exits at frame 3.
+    if has_adjacent_dark_or_unclassified(anchor_i, flags)
         && !has_adjacent_dark(best_i, flags)
         && best_i + 1 == means.len()
         && means.len() < anchor_i + 4
@@ -3705,6 +3715,70 @@ mod tests {
             ambient_partner(chosen, &dropped_dark_means, &dropped_dark_flags),
             Some(4)
         );
+
+        // Missing Dark flag beside the initial anchor (`[Lit, None, Lit, Dark, Lit]`):
+        // frame 3 waits one extra frame so frame 4's Dark partner is captured for
+        // `ambient_partner` and paired saturation evidence, while steady-on
+        // bursts with a single dropped flag stay bounded to +1 frame.
+        let initial_dropped_flags = [Some(Lit), None, Some(Lit), Some(Dark), Some(Lit)];
+        let initial_dropped_means = [80.0, 0.5, 80.1, 0.5, 80.2];
+        assert!(!burst_plateau_reached(
+            &initial_dropped_means[..3],
+            &initial_dropped_flags[..3],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &initial_dropped_means[..4],
+            &initial_dropped_flags[..4],
+            Some(&clean[..4])
+        ));
+        let chosen_at_4 = best_gate_frame(
+            &initial_dropped_means[..4],
+            &initial_dropped_flags[..4],
+            Some(&clean[..4]),
+        )
+        .expect("winner at len 4 exists");
+        assert_eq!(chosen_at_4, 2);
+        assert_eq!(
+            ambient_partner(
+                chosen_at_4,
+                &initial_dropped_means[..4],
+                &initial_dropped_flags[..4]
+            ),
+            Some(3)
+        );
+        assert!(burst_plateau_reached(
+            &initial_dropped_means,
+            &initial_dropped_flags,
+            Some(&clean)
+        ));
+        let chosen_at_5 =
+            best_gate_frame(&initial_dropped_means, &initial_dropped_flags, Some(&clean))
+                .expect("winner at len 5 exists");
+        assert_eq!(chosen_at_5, 4);
+        assert_eq!(
+            ambient_partner(chosen_at_5, &initial_dropped_means, &initial_dropped_flags),
+            Some(3)
+        );
+        // Steady-on emitter with a dropped flag still exits at len 4 (bounded +1),
+        // and clean steady-on `[Lit, Lit, Lit]` exits immediately at len 3.
+        let steady_dropped_flags = [Some(Lit), None, Some(Lit), Some(Lit)];
+        let steady_dropped_means = [80.0, 80.0, 80.1, 80.2];
+        assert!(!burst_plateau_reached(
+            &steady_dropped_means[..3],
+            &steady_dropped_flags[..3],
+            Some(&clean[..3])
+        ));
+        assert!(burst_plateau_reached(
+            &steady_dropped_means,
+            &steady_dropped_flags,
+            Some(&clean[..4])
+        ));
+        assert!(burst_plateau_reached(
+            &[80.0, 80.1, 80.2],
+            &all_lit[..3],
+            Some(&clean[..3])
+        ));
 
         // If the extra trailing frame is Lit instead of Dark (steady-on emitter
         // after one leading dark frame), wait at most one extra frame even

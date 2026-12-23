@@ -5028,20 +5028,8 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 CaptureEvidenceError::IncompleteWindow,
             ));
         }
-        // A completed window only becomes reusable evidence when it met its
-        // floor (ADR-0021: "completed a full 30-delta window that met its
-        // floor").
-        if let Some(key) = &self.amort_key {
-            let policy = self.rate_config.policy();
-            if self.rate_window.meets_floor(
-                policy.floor_num(),
-                policy.floor_den(),
-                policy.tolerance_percent(),
-            ) {
-                rate_amortization::record_completion(key.clone());
-            }
-        }
         let policy = self.rate_config.policy();
+        let mut recheck_clean = true;
         if fixed_ir_start
             && !probe_eligible
             && attempts == policy.window() + 1
@@ -5058,6 +5046,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             // Advance it once by a fixed amount, not until a window passes.
             // next() still enforces the full window before handing out a
             // frame. Healthy fills never pay this cost or read the profile.
+            let sound_before = self.sound_observations;
             self.startup_window_refused = Some(RefusedStartupWindow {
                 requested: self.rate_config.requested().parts(),
                 accepted: self.rate_config.accepted().parts(),
@@ -5071,6 +5060,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
             for _ in 0..NEXIGO_IR_RECHECK_DISCARDS {
                 self.next_discarded()?;
             }
+            recheck_clean = self.sound_observations
+                == sound_before + NEXIGO_IR_RECHECK_DISCARDS as u64
+                && self.sequence_span_sum == self.observations - 1;
         }
         if adaptive_ir {
             // One-shot IR may settle before the fixed exclusion is needed.
@@ -5088,6 +5080,22 @@ impl<S: ValidatedStream> TrackedStream<S> {
                     break;
                 }
                 self.next_discarded()?;
+            }
+        }
+        // A completed window only becomes reusable evidence when it met its
+        // floor (ADR-0021: "completed a full 30-delta window that met its
+        // floor"), including after clean bounded startup recheck or adaptive IR
+        // sliding clears a slow initial transient.
+        if let Some(key) = &self.amort_key {
+            if recheck_clean
+                && self.rate_window.ready()
+                && self.rate_window.meets_floor(
+                    policy.floor_num(),
+                    policy.floor_den(),
+                    policy.tolerance_percent(),
+                )
+            {
+                rate_amortization::record_completion(key.clone());
             }
         }
         self.record_rate_evidence(

@@ -39,6 +39,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Record `ADR-0021` rate-evidence amortization completion after adaptive IR
+  startup sliding or bounded `NEXIGO_IR_RECHECK_DISCARDS` recheck clears slow
+  initial frames and reaches a floor-passing full 30-delta window in
+  `fill_rate_evidence_with_recheck`, avoiding repeated full 30-delta IR fills
+  on sequential captures and `camera-tune` rounds on slow-startup USB 2.0 IR
+  cameras such as NexiGo N930W (`3443:c803`).
+
 - Use the signed 0.19.0 Debian package for both offline builds so they
   bundle the same ONNX Runtime 1.32.0 as the online build.
 

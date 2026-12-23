@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::sequential_batch::{
-    capture_rgb_batch_controlled_with, capture_rgb_batch_with, OverlapStop, RgbBatchRequest,
+    capture_rgb_batch_controlled_with, capture_rgb_batch_overlapped_with, capture_rgb_batch_with,
+    OverlapStop, RgbBatchRequest,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -711,6 +712,7 @@ impl RgbBatchFixture {
                 false,
             );
             f.data[0] = n as u8;
+            f.captured = CaptureWindow::at(base + Duration::from_millis(33 * n as u64));
             frames.push_back(f);
         }
         Self {
@@ -908,4 +910,643 @@ fn rgb_batch_cancellation_releases_session_and_returns_no_partial() {
     );
     assert!(matches!(result, Err(Error::Preempted(_))));
     assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+}
+
+#[test]
+fn rgb_batch_overlapped_runs_worker_before_next_sample_and_preserves_order() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let mut fixture = RgbBatchFixture::new(5);
+    let (sample1_started_tx, sample1_started_rx) = mpsc::channel();
+    let sample_idx = AtomicUsize::new(0);
+    let worker_seen = Arc::new(AtomicUsize::new(0));
+    let worker_seen_ref = Arc::clone(&worker_seen);
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    let expected_windows: Vec<CaptureWindow> = fixture.frames.iter().map(|f| f.captured).collect();
+    let expected_ptrs: Vec<usize> = fixture
+        .frames
+        .iter()
+        .map(|f| f.data.as_ptr() as usize)
+        .collect();
+    let paired = capture_rgb_batch_overlapped_with(
+        fixture.request,
+        (
+            || {
+                events.borrow_mut().push("rgb open".into());
+                Ok(Owner {
+                    role: "rgb",
+                    events,
+                    now,
+                    expire_on_drop: false,
+                    deadline,
+                })
+            },
+            |_owner| {
+                let idx = sample_idx.fetch_add(1, Ordering::AcqRel);
+                if idx == 1 {
+                    // Sample 2 capture waits for the overlap worker to start
+                    // Sample 1, proving pipelined concurrency across samples.
+                    sample1_started_rx
+                        .recv_timeout(OVERLAP_WAIT)
+                        .expect("overlap worker must start Sample 1 before Sample 2 captures");
+                }
+                Ok(fixture.frames.pop_front().unwrap())
+            },
+        ),
+        || now.get(),
+        &CaptureControl::with_progress(no_progress()),
+        || {
+            events.borrow_mut().push("lease check".into());
+            Ok(())
+        },
+        Some(move |frame: &Frame, _stop: &OverlapStop<'_>| {
+            let n = worker_seen_ref.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                let _ = sample1_started_tx.send(());
+            }
+            Some((frame.captured, frame.data[0]))
+        }),
+    )
+    .expect("overlapped RGB batch succeeds");
+
+    assert_eq!(paired.len(), 5);
+    assert!(
+        worker_seen.load(Ordering::Acquire) >= 1,
+        "worker must have overlapped at least Sample 1"
+    );
+    for (n, (frame, computed)) in paired.iter().enumerate() {
+        assert_eq!(frame.captured, expected_windows[n]);
+        assert_eq!(frame.data[0], n as u8);
+        assert_eq!(
+            frame.data.as_ptr() as usize,
+            expected_ptrs[n],
+            "channel transport must be zero-copy"
+        );
+        if let Some((window, tag)) = computed {
+            assert_eq!(*window, frame.captured, "computed half must match its own frame");
+            assert_eq!(*tag, n as u8);
+        }
+    }
+    assert_eq!(*events.borrow(), ["rgb open", "rgb close", "lease check"]);
+}
+
+#[test]
+fn rgb_batch_overlapped_healthy_capture_raises_stop_for_slow_worker() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let mut fixture = RgbBatchFixture::new(5);
+    let (worker_entered_tx, worker_entered_rx) = mpsc::channel();
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls_ref = Arc::clone(&worker_calls);
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    let expected_windows: Vec<CaptureWindow> = fixture.frames.iter().map(|f| f.captured).collect();
+    let expected_ptrs: Vec<usize> = fixture
+        .frames
+        .iter()
+        .map(|f| f.data.as_ptr() as usize)
+        .collect();
+    let idx = AtomicUsize::new(0);
+    let paired = capture_rgb_batch_overlapped_with(
+        fixture.request,
+        (
+            || {
+                events.borrow_mut().push("rgb open".into());
+                Ok(Owner {
+                    role: "rgb",
+                    events,
+                    now,
+                    expire_on_drop: false,
+                    deadline,
+                })
+            },
+            |_owner| {
+                let n = idx.fetch_add(1, Ordering::AcqRel);
+                if n == 1 {
+                    worker_entered_rx
+                        .recv_timeout(OVERLAP_WAIT)
+                        .expect("worker entered Sample 1");
+                }
+                Ok(fixture.frames.pop_front().unwrap())
+            },
+        ),
+        || now.get(),
+        &CaptureControl::with_progress(no_progress()),
+        || {
+            events.borrow_mut().push("lease check".into());
+            Ok(())
+        },
+        Some(move |frame: &Frame, stop: &OverlapStop<'_>| {
+            let n = worker_calls_ref.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                let _ = worker_entered_tx.send(());
+                let waited = Instant::now();
+                while !stop.requested() {
+                    assert!(
+                        waited.elapsed() < OVERLAP_WAIT,
+                        "healthy capture end must raise OverlapStop"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            Some(frame.data[0])
+        }),
+    )
+    .expect("healthy batch with slow worker succeeds");
+
+    assert_eq!(worker_calls.load(Ordering::Acquire), 1);
+    assert_eq!(paired.len(), 5);
+    assert_eq!(paired[0].1, Some(0));
+    assert!(
+        paired[1..].iter().all(|(_, computed)| computed.is_none()),
+        "queued frames after OverlapStop must return None for evaluation fallback"
+    );
+    for (n, (frame, _)) in paired.iter().enumerate() {
+        assert_eq!(frame.captured, expected_windows[n]);
+        assert_eq!(frame.data[0], n as u8);
+        assert_eq!(frame.data.as_ptr() as usize, expected_ptrs[n]);
+    }
+    assert_eq!(*events.borrow(), ["rgb open", "rgb close", "lease check"]);
+}
+
+#[test]
+fn rgb_batch_overlapped_fault_raises_stop_releases_session_and_returns_no_partial() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let mut fixture = RgbBatchFixture::new(5);
+    let (in_flight_tx, in_flight_rx) = mpsc::channel();
+    let stop_observed = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_observed);
+    let idx = AtomicUsize::new(0);
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    let result = capture_rgb_batch_overlapped_with(
+        fixture.request,
+        (
+            || {
+                events.borrow_mut().push("rgb open".into());
+                Ok(Owner {
+                    role: "rgb",
+                    events,
+                    now,
+                    expire_on_drop: false,
+                    deadline,
+                })
+            },
+            |_owner| {
+                let n = idx.fetch_add(1, Ordering::AcqRel);
+                if n == 1 {
+                    in_flight_rx
+                        .recv_timeout(OVERLAP_WAIT)
+                        .expect("worker entered Sample 1");
+                    return Err(Error::Hardware("injected Sample 2 capture fault".into()));
+                }
+                Ok(fixture.frames.pop_front().unwrap())
+            },
+        ),
+        || now.get(),
+        &CaptureControl::with_progress(no_progress()),
+        || panic!("failed overlapped batch must not be lease-checked"),
+        Some(move |_: &Frame, stop: &OverlapStop<'_>| {
+            let _ = in_flight_tx.send(());
+            let wait_deadline = Instant::now() + OVERLAP_WAIT;
+            while !stop.requested() && Instant::now() < wait_deadline {
+                std::thread::yield_now();
+            }
+            stop_flag.store(stop.requested(), Ordering::Release);
+            Some(())
+        }),
+    );
+    assert!(result.is_err());
+    assert!(
+        stop_observed.load(Ordering::Acquire),
+        "capture failure must raise OverlapStop for the worker"
+    );
+    assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+}
+
+#[test]
+fn rgb_batch_overlapped_caller_panic_stops_joins_worker_and_skips_lease() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let mut fixture = RgbBatchFixture::new(5);
+    let (in_flight_tx, in_flight_rx) = mpsc::channel();
+    let worker_joined = Arc::new(AtomicBool::new(false));
+    let worker_joined_ref = Arc::clone(&worker_joined);
+    let idx = AtomicUsize::new(0);
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture_rgb_batch_overlapped_with(
+            fixture.request,
+            (
+                || {
+                    events.borrow_mut().push("rgb open".into());
+                    Ok(Owner {
+                        role: "rgb",
+                        events,
+                        now,
+                        expire_on_drop: false,
+                        deadline,
+                    })
+                },
+                |_owner| {
+                    let n = idx.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 {
+                        in_flight_rx
+                            .recv_timeout(OVERLAP_WAIT)
+                            .expect("worker entered Sample 1");
+                        panic!("scripted caller capture panic");
+                    }
+                    Ok(fixture.frames.pop_front().unwrap())
+                },
+            ),
+            || now.get(),
+            &CaptureControl::with_progress(no_progress()),
+            || panic!("unwinding overlapped batch must not be lease-checked"),
+            Some(move |_: &Frame, stop: &OverlapStop<'_>| {
+                let _ = in_flight_tx.send(());
+                let waited = Instant::now();
+                while !stop.requested() {
+                    assert!(
+                        waited.elapsed() < OVERLAP_WAIT,
+                        "caller unwind must raise OverlapStop"
+                    );
+                    std::thread::yield_now();
+                }
+                worker_joined_ref.store(true, Ordering::Release);
+                Some(())
+            }),
+        )
+    }));
+    let Err(payload) = outcome else {
+        panic!("caller panic must propagate");
+    };
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("scripted caller capture panic")
+    );
+    assert!(
+        worker_joined.load(Ordering::Acquire),
+        "worker must observe OverlapStop and join before caller panic resumes"
+    );
+    assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+}
+
+#[test]
+fn rgb_batch_overlapped_worker_panic_early_and_late_releases_session_and_skips_lease() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    // Case A: worker panics immediately on Sample 1 before Sample 2 sends.
+    {
+        let mut fixture = RgbBatchFixture::new(5);
+        let (panic_armed_tx, panic_armed_rx) = mpsc::channel();
+        let idx = AtomicUsize::new(0);
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let deadline = fixture.request.deadline;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_rgb_batch_overlapped_with(
+                fixture.request,
+                (
+                    || {
+                        events.borrow_mut().push("rgb open".into());
+                        Ok(Owner {
+                            role: "rgb",
+                            events,
+                            now,
+                            expire_on_drop: false,
+                            deadline,
+                        })
+                    },
+                    |_owner| {
+                        let n = idx.fetch_add(1, Ordering::AcqRel);
+                        if n == 1 {
+                            panic_armed_rx
+                                .recv_timeout(OVERLAP_WAIT)
+                                .expect("worker about to panic on Sample 1");
+                        }
+                        Ok(fixture.frames.pop_front().unwrap())
+                    },
+                ),
+                || now.get(),
+                &CaptureControl::with_progress(no_progress()),
+                || panic!("worker panic must skip lease check"),
+                Some(move |_: &Frame, _: &OverlapStop<'_>| -> Option<()> {
+                    let _ = panic_armed_tx.send(());
+                    panic!("early worker panic");
+                }),
+            )
+        }));
+        let Err(payload) = outcome else {
+            panic!("early worker panic must propagate");
+        };
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("early worker panic")
+        );
+        assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+    }
+
+    // Case B: worker panics late AFTER all 5 frames are sent, the RGB session
+    // closes, and OverlapStop rises (`capture_result == Ok(())`), proving
+    // `live()` never runs before worker panic resume.
+    {
+        let mut fixture = RgbBatchFixture::new(5);
+        let (worker_entered_tx, worker_entered_rx) = mpsc::channel();
+        let idx = AtomicUsize::new(0);
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let deadline = fixture.request.deadline;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_rgb_batch_overlapped_with(
+                fixture.request,
+                (
+                    || {
+                        events.borrow_mut().push("rgb open".into());
+                        Ok(Owner {
+                            role: "rgb",
+                            events,
+                            now,
+                            expire_on_drop: false,
+                            deadline,
+                        })
+                    },
+                    |_owner| {
+                        let n = idx.fetch_add(1, Ordering::AcqRel);
+                        if n == 1 {
+                            worker_entered_rx
+                                .recv_timeout(OVERLAP_WAIT)
+                                .expect("worker entered Sample 1 before capture finishes");
+                        }
+                        Ok(fixture.frames.pop_front().unwrap())
+                    },
+                ),
+                || now.get(),
+                &CaptureControl::with_progress(no_progress()),
+                || panic!("late worker panic must skip lease check"),
+                Some(move |frame: &Frame, stop: &OverlapStop<'_>| -> Option<()> {
+                    if frame.data[0] == 0 {
+                        let _ = worker_entered_tx.send(());
+                        let waited = Instant::now();
+                        while !stop.requested() {
+                            assert!(
+                                waited.elapsed() < OVERLAP_WAIT,
+                                "all 5 samples and session drop must raise OverlapStop"
+                            );
+                            std::thread::yield_now();
+                        }
+                        panic!("late worker panic");
+                    }
+                    Some(())
+                }),
+            )
+        }));
+        let Err(payload) = outcome else {
+            panic!("late worker panic must propagate");
+        };
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("late worker panic")
+        );
+        assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+    }
+}
+
+#[test]
+fn rgb_batch_overlapped_post_join_deadline_cancel_and_lease_error_reject_batch() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    // 1. Pre-expired deadline fails before spawning worker or opening camera.
+    {
+        let fixture = RgbBatchFixture::new(5);
+        fixture.now.set(fixture.request.deadline);
+        let result = capture_rgb_batch_overlapped_with(
+            fixture.request,
+            (
+                || -> irlume_common::Result<Owner<'_>> {
+                    panic!("expired batch must not open camera")
+                },
+                |_owner| panic!("expired batch must not capture"),
+            ),
+            || fixture.now.get(),
+            &CaptureControl::with_progress(no_progress()),
+            || panic!("expired batch must not check lease"),
+            Some(|_: &Frame, _: &OverlapStop<'_>| -> Option<()> {
+                panic!("expired batch must not spawn worker")
+            }),
+        );
+        assert!(matches!(result, Err(Error::Hardware(_))));
+    }
+
+    // 2. Deadline expiring DURING handle.join() rejects the batch without
+    //    invoking `live()`.
+    {
+        let mut fixture = RgbBatchFixture::new(5);
+        let (worker_entered_tx, worker_entered_rx) = mpsc::channel();
+        let idx = AtomicUsize::new(0);
+        let expired = Arc::new(AtomicBool::new(false));
+        let expired_for_worker = Arc::clone(&expired);
+        let base = fixture.now.get();
+        let deadline = fixture.request.deadline;
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let result = capture_rgb_batch_overlapped_with(
+            fixture.request,
+            (
+                || {
+                    events.borrow_mut().push("rgb open".into());
+                    Ok(Owner {
+                        role: "rgb",
+                        events,
+                        now,
+                        expire_on_drop: false,
+                        deadline,
+                    })
+                },
+                |_owner| {
+                    let n = idx.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 {
+                        worker_entered_rx
+                            .recv_timeout(OVERLAP_WAIT)
+                            .expect("worker entered Sample 1 before capture finishes");
+                    }
+                    Ok(fixture.frames.pop_front().unwrap())
+                },
+            ),
+            || {
+                if expired.load(Ordering::Acquire) {
+                    deadline
+                } else {
+                    base
+                }
+            },
+            &CaptureControl::with_progress(no_progress()),
+            || panic!("batch expired during join must not be lease-checked"),
+            Some(move |_: &Frame, stop: &OverlapStop<'_>| {
+                let _ = worker_entered_tx.send(());
+                let waited = Instant::now();
+                while !stop.requested() {
+                    assert!(waited.elapsed() < OVERLAP_WAIT);
+                    std::thread::yield_now();
+                }
+                expired_for_worker.store(true, Ordering::Release);
+                Some(())
+            }),
+        );
+        assert!(matches!(result, Err(Error::Hardware(_))));
+        assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+    }
+
+    // 3. Cooperative cancellation arriving DURING handle.join() returns
+    //    Preempted without invoking `live()`.
+    {
+        let mut fixture = RgbBatchFixture::new(5);
+        let (worker_entered_tx, worker_entered_rx) = mpsc::channel();
+        let idx = AtomicUsize::new(0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_for_worker = Arc::clone(&cancelled);
+        let cancelled_for_ctl = Arc::clone(&cancelled);
+        let control = CaptureControl::new(
+            no_progress(),
+            Arc::new(move || cancelled_for_ctl.load(Ordering::Acquire)),
+        );
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let deadline = fixture.request.deadline;
+        let result = capture_rgb_batch_overlapped_with(
+            fixture.request,
+            (
+                || {
+                    events.borrow_mut().push("rgb open".into());
+                    Ok(Owner {
+                        role: "rgb",
+                        events,
+                        now,
+                        expire_on_drop: false,
+                        deadline,
+                    })
+                },
+                |_owner| {
+                    let n = idx.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 {
+                        worker_entered_rx
+                            .recv_timeout(OVERLAP_WAIT)
+                            .expect("worker entered Sample 1 before capture finishes");
+                    }
+                    Ok(fixture.frames.pop_front().unwrap())
+                },
+            ),
+            || now.get(),
+            &control,
+            || panic!("batch cancelled during join must not be lease-checked"),
+            Some(move |_: &Frame, stop: &OverlapStop<'_>| {
+                let _ = worker_entered_tx.send(());
+                let waited = Instant::now();
+                while !stop.requested() {
+                    assert!(waited.elapsed() < OVERLAP_WAIT);
+                    std::thread::yield_now();
+                }
+                cancelled_for_worker.store(true, Ordering::Release);
+                Some(())
+            }),
+        );
+        assert!(matches!(result, Err(Error::Preempted(_))));
+        assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
+    }
+
+    // 4. Stale lease (`live` returns Err) after session drop and worker join
+    //    returns Err with no partial batch.
+    {
+        let mut fixture = RgbBatchFixture::new(5);
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let deadline = fixture.request.deadline;
+        let result = capture_rgb_batch_overlapped_with(
+            fixture.request,
+            (
+                || {
+                    events.borrow_mut().push("rgb open".into());
+                    Ok(Owner {
+                        role: "rgb",
+                        events,
+                        now,
+                        expire_on_drop: false,
+                        deadline,
+                    })
+                },
+                |_owner| Ok(fixture.frames.pop_front().unwrap()),
+            ),
+            || now.get(),
+            &CaptureControl::with_progress(no_progress()),
+            || {
+                events.borrow_mut().push("lease check".into());
+                Err(Error::Hardware("stale lease after join".into()))
+            },
+            Some(|_: &Frame, _: &OverlapStop<'_>| Some(())),
+        );
+        assert!(matches!(result, Err(Error::Hardware(_))));
+        assert_eq!(*events.borrow(), ["rgb open", "rgb close", "lease check"]);
+    }
+}
+
+#[test]
+fn rgb_batch_overlapped_drops_preopened_session_before_join_when_pre_open_checkpoint_trips() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let fixture = RgbBatchFixture::new(5);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_for_control = Arc::clone(&checks);
+    // Pass the pre-spawn checkpoint (call 0), then trip cancellation on the
+    // first checkpoint inside the scoped capture closure (call 1) before the
+    // already-constructed pre-opened session closure runs.
+    let control = CaptureControl::new(
+        no_progress(),
+        Arc::new(move || checks_for_control.fetch_add(1, Ordering::AcqRel) >= 1),
+    );
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    events.borrow_mut().push("preopened rgb".into());
+    let preopened = Owner {
+        role: "rgb",
+        events,
+        now,
+        expire_on_drop: false,
+        deadline,
+    };
+    let result = capture_rgb_batch_overlapped_with(
+        fixture.request,
+        (
+            move || Ok(preopened),
+            |_owner| panic!("cancelled pre-open batch must not capture"),
+        ),
+        || now.get(),
+        &control,
+        || panic!("cancelled pre-open batch must not be lease-checked"),
+        Some(|_: &Frame, _: &OverlapStop<'_>| -> Option<()> {
+            panic!("cancelled pre-open batch must not feed frames to worker")
+        }),
+    );
+    assert!(matches!(result, Err(Error::Preempted(_))));
+    assert_eq!(*events.borrow(), ["preopened rgb", "rgb close"]);
 }

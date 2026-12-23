@@ -132,14 +132,16 @@ pub fn capture_sequential_batch_observed(
     .map(|(pairs, _)| pairs)
 }
 
-/// What an overlap worker of [`capture_sequential_batch_overlapped`] asks
-/// between units of its work: whether the IR phase it overlaps has ended,
-/// so the batch waits at most for the unit in flight and the caller does
-/// whatever the worker did not reach.
+/// What an overlap worker of [`capture_sequential_batch_overlapped`],
+/// [`capture_rgb_denoised_batch_from_session_overlapped`], or
+/// [`capture_rgb_denoised_batch_overlapped`] asks between units of its work:
+/// whether the overlapped capture phase has ended, so the batch waits at most
+/// for the unit in flight and the caller does whatever the worker did not
+/// reach.
 pub struct OverlapStop<'a>(&'a AtomicBool);
 
 impl OverlapStop<'_> {
-    /// True once the overlapped IR phase has ended, with or without its
+    /// True once the overlapped capture phase has ended, with or without its
     /// samples, or is unwinding.
     pub fn requested(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -304,6 +306,101 @@ pub fn capture_rgb_denoised_batch_from_session(
     Ok(frames)
 }
 
+/// Collect `request.samples` denoised RGB frames from an already armed and
+/// warmed [`RgbSession`] while running `overlap` on a scoped worker thread over
+/// each captured frame as it arrives, composing overlapped TPM-unseal warm-up
+/// with pipelined per-sample RGB detection and ViT PAD.
+///
+/// Frames move to the worker in capture order without copying pixels. When
+/// capture finishes, fails, cancels, or unwinds, the session is released
+/// (`STREAMOFF`) before [`OverlapStop`] rises, the worker joins, or the lease
+/// is rechecked. If the OS refuses to spawn the worker thread, capture runs
+/// serially on `session` and every frame carries `None`.
+///
+/// # Errors
+/// Returns an error on invalid count, capture/lease failure or deadline.
+///
+/// # Panics
+/// Resumes a panic of `overlap` after the RGB session has been released.
+pub fn capture_rgb_denoised_batch_from_session_overlapped<W: Send>(
+    session: RgbSession<'_>,
+    request: RgbBatchRequest,
+    control: &CaptureControl,
+    overlap: impl FnMut(&Frame, &OverlapStop<'_>) -> Option<W> + Send,
+) -> Result<Vec<(Frame, Option<W>)>> {
+    let started = Instant::now();
+    let device = session.cam.device.clone();
+    let lease = session.cam.lease.clone();
+    let frames = capture_rgb_batch_overlapped_with(
+        request,
+        (|| Ok(session), |session| session.denoised()),
+        Instant::now,
+        control,
+        || {
+            lease
+                .require_endpoint(&device)
+                .map_err(|error| Error::Hardware(error.to_string()))
+        },
+        Some(overlap),
+    )?;
+    irlume_common::dlog!(
+        "[capture-stage] rgb-batch {device}: samples={} elapsed={}ms",
+        frames.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(frames)
+}
+
+/// Collect `request.samples` denoised RGB frames from ONE armed session on an
+/// already negotiated camera while running `overlap` on a scoped worker thread
+/// over each captured frame as it arrives, so per-sample RGB detection and ViT
+/// PAD for earlier samples overlap later sample captures.
+///
+/// Frames move to the worker in capture order without copying pixels. When
+/// capture finishes, fails, cancels, or unwinds, the session is released
+/// (`STREAMOFF`) before [`OverlapStop`] rises, the worker joins, or the lease
+/// is rechecked; the worker finishes at most the call in flight and returns
+/// every received frame paired with either `Some(W)` or `None` for any sample
+/// not reached (which the caller computes in order). If the OS refuses to
+/// spawn the worker thread, capture runs normally and every frame carries
+/// `None`.
+///
+/// # Errors
+/// Returns an error on invalid count, capture/lease failure or deadline.
+///
+/// # Panics
+/// Resumes a panic of `overlap` after the RGB session has been released.
+pub fn capture_rgb_denoised_batch_overlapped<W: Send>(
+    rgb: &RgbCamera,
+    request: RgbBatchRequest,
+    control: &CaptureControl,
+    overlap: impl FnMut(&Frame, &OverlapStop<'_>) -> Option<W> + Send,
+) -> Result<Vec<(Frame, Option<W>)>> {
+    let started = Instant::now();
+    let frames = capture_rgb_batch_overlapped_with(
+        request,
+        (
+            || rgb.session_with_control(control),
+            |session| session.denoised(),
+        ),
+        Instant::now,
+        control,
+        || {
+            rgb.lease
+                .require_endpoint(&rgb.device)
+                .map_err(|error| Error::Hardware(error.to_string()))
+        },
+        Some(overlap),
+    )?;
+    irlume_common::dlog!(
+        "[capture-stage] rgb-batch {}: samples={} elapsed={}ms",
+        rgb.device,
+        frames.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(frames)
+}
+
 #[cfg(test)]
 pub(super) fn capture_rgb_batch_with<R>(
     request: RgbBatchRequest,
@@ -325,7 +422,7 @@ pub(super) fn capture_rgb_batch_with<R>(
 
 pub(super) fn capture_rgb_batch_controlled_with<R>(
     request: RgbBatchRequest,
-    (open, mut denoised): (
+    rgb: (
         impl FnOnce() -> Result<R>,
         impl FnMut(&mut R) -> Result<Frame>,
     ),
@@ -333,6 +430,30 @@ pub(super) fn capture_rgb_batch_controlled_with<R>(
     control: &CaptureControl,
     live: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Frame>> {
+    let paired = capture_rgb_batch_overlapped_with(
+        request,
+        rgb,
+        now,
+        control,
+        live,
+        None::<fn(&Frame, &OverlapStop<'_>) -> Option<()>>,
+    )?;
+    Ok(paired.into_iter().map(|(frame, _)| frame).collect())
+}
+
+pub(super) fn capture_rgb_batch_overlapped_with<
+    R,
+    W: Send,
+    FOpen: FnOnce() -> Result<R>,
+    FLive: FnOnce() -> Result<()>,
+>(
+    request: RgbBatchRequest,
+    (open, mut denoised): (FOpen, impl FnMut(&mut R) -> Result<Frame>),
+    now: impl Fn() -> Instant,
+    control: &CaptureControl,
+    live: FLive,
+    overlap: Option<impl FnMut(&Frame, &OverlapStop<'_>) -> Option<W> + Send>,
+) -> Result<Vec<(Frame, Option<W>)>> {
     if !(1..=5).contains(&request.samples) {
         return Err(Error::Hardware(
             "RGB batch requires one through five samples".into(),
@@ -346,23 +467,116 @@ pub(super) fn capture_rgb_batch_controlled_with<R>(
             Ok(())
         }
     };
-    // The session owns the stream across every sample in the group, including
-    // all error/unwind paths, exactly like the sequential pair phases above.
     checkpoint()?;
-    let mut session = open()?;
-    checkpoint()?;
-    let mut samples = Vec::with_capacity(request.samples);
-    for _ in 0..request.samples {
+    let collect_serial = |open: &mut Option<FOpen>,
+                          denoised: &mut dyn FnMut(&mut R) -> Result<Frame>,
+                          live: &mut Option<FLive>|
+     -> Result<Vec<(Frame, Option<W>)>> {
+        // The session owns the stream across every sample in the group,
+        // including all error/unwind paths, exactly like the sequential pair
+        // phases above. Take `open` first so any pre-opened session captured
+        // inside `open` drops before `live()` even if `checkpoint()?` trips.
+        let open_fn = open.take().expect("open called once");
         checkpoint()?;
-        samples.push(denoised(&mut session)?);
+        let mut session = open_fn()?;
         checkpoint()?;
+        let mut samples = Vec::with_capacity(request.samples);
+        for _ in 0..request.samples {
+            checkpoint()?;
+            samples.push((denoised(&mut session)?, None));
+            checkpoint()?;
+        }
+        checkpoint()?;
+        drop(session);
+        checkpoint()?;
+        (live.take().expect("live called once"))()?;
+        checkpoint()?;
+        Ok(samples)
+    };
+    let mut open = Some(open);
+    let mut live = Some(live);
+    let Some(mut work) = overlap else {
+        return collect_serial(&mut open, &mut denoised, &mut live);
+    };
+    if request.samples == 1 {
+        return collect_serial(&mut open, &mut denoised, &mut live);
     }
-    checkpoint()?;
-    drop(session);
-    checkpoint()?;
-    live()?;
-    checkpoint()?;
-    Ok(samples)
+
+    struct RaiseOnDrop<'a>(&'a AtomicBool);
+    impl Drop for RaiseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<Frame>();
+        let worker = std::thread::Builder::new()
+            .name("irlume-rgb-only-overlap".into())
+            .spawn_scoped(scope, || {
+                let mut out = Vec::with_capacity(request.samples);
+                let stop_view = OverlapStop(&stop);
+                for frame in rx {
+                    let computed = if stop_view.requested() {
+                        None
+                    } else {
+                        work(&frame, &stop_view)
+                    };
+                    out.push((frame, computed));
+                }
+                out
+            });
+        let handle = match worker {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(tx);
+                irlume_common::dlog!(
+                    "rgb batch: the RGB overlap thread did not start ({error}); \
+                     detection and ViT PAD are left to the evaluation"
+                );
+                return collect_serial(&mut open, &mut denoised, &mut live);
+            }
+        };
+        // `tx` was declared before `raise`, so on unwind `raise` sets
+        // `stop = true` BEFORE `tx` closes the channel, ensuring the worker
+        // skips any remaining queued frames and joins cleanly after `session`
+        // drops.
+        let raise = RaiseOnDrop(&stop);
+        let capture_result: Result<()> = (|| {
+            // Move `open` inside this scope before the first checkpoint so an
+            // already-armed `RgbSession` captured inside `open` drops before
+            // `raise`, `tx`, `handle.join()`, or `live()` on any early fault.
+            let open_fn = open.take().expect("open called once");
+            checkpoint()?;
+            let mut session = open_fn()?;
+            checkpoint()?;
+            for _ in 0..request.samples {
+                checkpoint()?;
+                let frame = denoised(&mut session)?;
+                checkpoint()?;
+                if tx.send(frame).is_err() {
+                    return Err(Error::Hardware(
+                        "RGB overlap worker stopped unexpectedly".into(),
+                    ));
+                }
+            }
+            checkpoint()?;
+            drop(session);
+            Ok(())
+        })();
+        drop(raise);
+        drop(tx);
+        let paired = match handle.join() {
+            Ok(done) => done,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        capture_result?;
+        checkpoint()?;
+        (live.take().expect("live called once"))()?;
+        checkpoint()?;
+        Ok(paired)
+    })
 }
 
 #[cfg(test)]

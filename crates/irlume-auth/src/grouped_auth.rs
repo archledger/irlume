@@ -168,21 +168,23 @@ pub(super) fn in_grouped_evaluation<T>(
     evaluate()
 }
 
-/// The ViT RGB PAD answer for one RGB face, computed while the IR session
-/// captured; [`Engine::assess_captured_pair`] uses it in place of the same
-/// call for the same unreplaced frame and the bit-identical box.
+/// The ViT RGB PAD answer for one RGB face, computed during an overlapped
+/// grouped capture phase; [`Engine::assess_captured_pair`] and
+/// [`Engine::assess_rgb_only_frame_deferred_with_half`] use it in place of the
+/// same call for the same unreplaced frame and the bit-identical box.
 pub(super) struct RgbPadScore {
     pub(super) bbox: [f32; 4],
     pub(super) answer: Result<f32, String>,
 }
 
-/// The RGB half of one grouped sample, computed during the IR phase: the
-/// detector's answer and, when it found a face, the ViT answer for its top
-/// face. The evaluation consumes it at the points it would have made these
-/// calls, so every check, log line and vote keeps its order, and so does
-/// every outcome unless a deadline falls in the wait for the worker's call
-/// in flight (`authenticate_grouped_once`); the rescue detector and the
-/// decision itself still run there.
+/// The RGB half of one grouped sample, computed during an overlapped capture
+/// phase (either the IR phase of sequential pair capture or subsequent RGB
+/// sample captures on the grouped RGB-only route): the detector's answer and,
+/// when it found a face, the ViT answer for its top face. The evaluation
+/// consumes it at the points it would have made these calls, so every check,
+/// log line and vote keeps its order, and so does every outcome unless a
+/// deadline falls in the wait for the worker's call in flight; the rescue
+/// detector (on the pair route) and the decision itself still run there.
 pub(super) struct RgbHalf {
     /// The capture window of the frame it was computed from, carried with
     /// that frame through the worker; the evaluation consumes the half only
@@ -201,9 +203,10 @@ pub(super) fn half_for_frame(
     half.filter(|half| half.captured == captured)
 }
 
-/// What the RGB-half worker borrows from the engine for the IR phase: the
-/// detector and the ViT session (the IR phase uses neither), and side-effect
-/// free reads of the request's cancellation and window.
+/// What the RGB-half overlap worker borrows from the engine during an
+/// overlapped capture phase: the detector and the ViT session (capture uses
+/// neither), and side-effect-free reads of the request's cancellation and
+/// window.
 pub(super) struct RgbHalfModels<'a> {
     pub(super) det: &'a mut Detector,
     pub(super) vit: Option<&'a mut irlume_vision::PadVit>,
@@ -248,6 +251,98 @@ impl RgbHalfModels<'_> {
             diagnostics,
         )
     }
+    /// Compute the RGB half of one frame for a streaming overlap worker
+    /// (RGB-only grouped capture), returning `(Some(half), failed)` where
+    /// `failed` signals that detection errored so later samples stop early.
+    pub(super) fn precompute_frame(
+        &mut self,
+        frame: &irlume_camera::Frame,
+        stop: &dyn Fn() -> bool,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> (Option<RgbHalf>, bool) {
+        let view = align::RgbView {
+            data: &frame.data,
+            width: frame.width,
+            height: frame.height,
+        };
+        self.precompute_view(view, frame.captured, stop, diagnostics)
+    }
+
+    pub(super) fn precompute_view(
+        &mut self,
+        view: align::RgbView<'_>,
+        captured: irlume_camera::CaptureWindow,
+        stop: &dyn Fn() -> bool,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> (Option<RgbHalf>, bool) {
+        let should_stop = || {
+            stop()
+                || self.cancelled.as_ref().is_some_and(|cancelled| cancelled())
+                || self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        };
+        let det = &mut *self.det;
+        let vit = self.vit.as_deref_mut();
+        precompute_one_rgb_half(
+            view,
+            captured,
+            |view| det.detect(view),
+            vit.map(|pad| {
+                move |view: &align::RgbView<'_>, bbox: &[f32; 4]| pad.p_spoof(view, bbox)
+            }),
+            &should_stop,
+            diagnostics,
+        )
+    }
+}
+
+pub(super) fn precompute_one_rgb_half(
+    view: align::RgbView<'_>,
+    captured: irlume_camera::CaptureWindow,
+    mut detect: impl FnMut(&align::RgbView<'_>) -> irlume_common::Result<Vec<Detection>>,
+    mut score: Option<impl FnMut(&align::RgbView<'_>, &[f32; 4]) -> irlume_common::Result<f32>>,
+    should_stop: &dyn Fn() -> bool,
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+) -> (Option<RgbHalf>, bool) {
+    use irlume_common::diagnostics::{TraceEventKind, TraceStage};
+    if should_stop() {
+        return (None, false);
+    }
+    let started = Instant::now();
+    let faces = detect(&view);
+    if faces.is_ok() {
+        diagnostics.emit_trace(TraceEventKind::StageTiming {
+            stage: TraceStage::Detection,
+            elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        });
+    }
+    let top = faces
+        .as_ref()
+        .ok()
+        .and_then(|faces| top_detection(faces))
+        .map(|face| face.bbox);
+    let mut vit = None;
+    if let (Some(bbox), Some(score)) = (top, score.as_mut()) {
+        if !should_stop() {
+            let started = Instant::now();
+            let answer = score(&view, &bbox).map_err(|e| e.to_string());
+            diagnostics.emit_trace(TraceEventKind::StageTiming {
+                stage: TraceStage::Liveness,
+                elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            });
+            vit = Some(RgbPadScore { bbox, answer });
+        }
+    }
+    let failed = faces.is_err();
+    (
+        Some(RgbHalf {
+            captured,
+            faces,
+            vit,
+        }),
+        failed,
+    )
 }
 
 /// The RGB half of each view in order, each stamped with its own frame's
@@ -262,44 +357,23 @@ pub(super) fn precompute_rgb_halves<'v>(
     should_stop: &dyn Fn() -> bool,
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
 ) -> Vec<Option<RgbHalf>> {
-    use irlume_common::diagnostics::{TraceEventKind, TraceStage};
     let count = views.len();
     let mut halves = Vec::with_capacity(count);
     for (view, captured) in views {
-        if should_stop() {
-            break;
-        }
-        let started = Instant::now();
-        let faces = detect(&view);
-        if faces.is_ok() {
-            diagnostics.emit_trace(TraceEventKind::StageTiming {
-                stage: TraceStage::Detection,
-                elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            });
-        }
-        let top = faces
-            .as_ref()
-            .ok()
-            .and_then(|faces| top_detection(faces))
-            .map(|face| face.bbox);
-        let mut vit = None;
-        if let (Some(bbox), Some(score)) = (top, score.as_mut()) {
-            if !should_stop() {
-                let started = Instant::now();
-                let answer = score(&view, &bbox).map_err(|e| e.to_string());
-                diagnostics.emit_trace(TraceEventKind::StageTiming {
-                    stage: TraceStage::Liveness,
-                    elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-                });
-                vit = Some(RgbPadScore { bbox, answer });
-            }
-        }
-        let failed = faces.is_err();
-        halves.push(Some(RgbHalf {
+        let (half, failed) = precompute_one_rgb_half(
+            view,
             captured,
-            faces,
-            vit,
-        }));
+            &mut detect,
+            score
+                .as_mut()
+                .map(|f| move |v: &align::RgbView<'_>, b: &[f32; 4]| f(v, b)),
+            should_stop,
+            diagnostics,
+        );
+        let Some(half) = half else {
+            break;
+        };
+        halves.push(Some(half));
         if failed {
             break;
         }
@@ -933,16 +1007,7 @@ impl Engine {
         }
     }
 
-    /// Capture phase of a grouped RGB-only attempt, supporting optional
-    /// overlapped TPM-unseal warm-up (ADR-0029 amendment 2026-12-19).
-    ///
-    /// When `overlap_join` is `Some`, opens and warms up the RGB session using
-    /// validated discards only (zero biometric frames decoded or retained),
-    /// keeps the stream serviced while joining and authorizing the in-flight
-    /// enrollment load strictly before Sample 1, emits deferred
-    /// `CaptureContext` and `AttemptSchedule` only after authorization
-    /// succeeds, and drops the session immediately on any loader abort,
-    /// exhaustion, refusal, or error with zero frames collected.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "injectable grouped RGB-only capture phase shares production and unit test overlap paths"
@@ -970,6 +1035,59 @@ impl Engine {
             &irlume_camera::CaptureControl,
         ) -> irlume_common::Result<Vec<irlume_camera::Frame>>,
     ) -> Result<Vec<irlume_camera::Frame>, irlume_common::Result<Outcome>> {
+        self.grouped_rgb_only_capture_samples_with(
+            resolved_enr,
+            overlap_join,
+            mode,
+            deadline,
+            diagnostics,
+            open_session,
+            warm_up_and_wait,
+            serve_session,
+            |_engine, session, control| collect_batch(session, control),
+        )
+    }
+
+    /// Capture phase of a grouped RGB-only attempt, supporting optional
+    /// overlapped TPM-unseal warm-up (ADR-0029 amendment 2026-12-19) and
+    /// generic post-authorization batch collection (such as pipelined RGB
+    /// detection and ViT PAD).
+    ///
+    /// When `overlap_join` is `Some`, opens and warms up the RGB session using
+    /// validated discards only (zero biometric frames decoded or retained),
+    /// keeps the stream serviced while joining and authorizing the in-flight
+    /// enrollment load strictly before Sample 1, emits deferred
+    /// `CaptureContext` and `AttemptSchedule` only after authorization
+    /// succeeds, and drops the session immediately on any loader abort,
+    /// exhaustion, refusal, or error with zero frames collected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "injectable grouped RGB-only capture phase shares production pipelined capture and unit test overlap paths"
+    )]
+    pub(super) fn grouped_rgb_only_capture_samples_with<S, T>(
+        &mut self,
+        resolved_enr: &mut Option<irlume_core::storage::Enrollment>,
+        overlap_join: Option<crate::managed_pad::OverlappedStreamJoin<'_>>,
+        mode: &CaptureModeSelection,
+        deadline: Instant,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        open_session: impl FnOnce(&irlume_camera::CaptureControl) -> irlume_common::Result<S>,
+        warm_up_and_wait: impl FnOnce(
+            &mut S,
+            &std::sync::atomic::AtomicBool,
+            &mut irlume_camera::StartupDrainBudget,
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        serve_session: impl FnOnce(
+            &mut S,
+            &mut irlume_camera::StartupDrainBudget,
+            &mut dyn FnMut(),
+        ) -> irlume_common::Result<irlume_camera::StartupWait>,
+        collect_batch: impl FnOnce(
+            &mut Self,
+            S,
+            &irlume_camera::CaptureControl,
+        ) -> irlume_common::Result<Vec<T>>,
+    ) -> Result<Vec<T>, irlume_common::Result<Outcome>> {
         if Instant::now() >= deadline {
             if let Err(active_err) = self.check_request_active() {
                 return Err(Err(active_err));
@@ -982,7 +1100,7 @@ impl Engine {
             let control = self.capture_control();
             let started = Instant::now();
             let frames =
-                open_session(&control).and_then(|session| collect_batch(session, &control));
+                open_session(&control).and_then(|session| collect_batch(self, session, &control));
             if frames.is_ok() {
                 self.arm_finalization();
             }
@@ -1101,7 +1219,7 @@ impl Engine {
         emit_attempt_schedule(mode, self.ir_available, diagnostics);
         self.emit_capture_setup(diagnostics);
         let started = Instant::now();
-        let frames = collect_batch(session, &control);
+        let frames = collect_batch(self, session, &control);
         if frames.is_ok() {
             self.arm_finalization();
         }
@@ -1146,7 +1264,7 @@ impl Engine {
             samples: VIT_PAD_VOTE_N,
             deadline,
         };
-        let frames = match self.grouped_rgb_only_capture_with(
+        let samples = match self.grouped_rgb_only_capture_samples_with(
             resolved_enr,
             overlap_join,
             mode,
@@ -1157,19 +1275,47 @@ impl Engine {
             |session, budget, authorize| {
                 irlume_camera::serve_rgb_while_authorizing(session, budget, authorize).1
             },
-            |session, control| {
-                irlume_camera::capture_rgb_denoised_batch_from_session(session, request, control)
+            |engine, session, control| {
+                let mut rgb_half = RgbHalfModels {
+                    det: &mut engine.det,
+                    vit: engine.vit_pad.as_mut(),
+                    cancelled: engine.request_cancelled.clone(),
+                    deadline: Some(
+                        engine
+                            .authentication_deadline
+                            .map_or(deadline, |request_deadline| request_deadline.min(deadline)),
+                    ),
+                };
+                let mut detector_failed = false;
+                irlume_camera::capture_rgb_denoised_batch_from_session_overlapped(
+                    session,
+                    request,
+                    control,
+                    move |frame, stop| {
+                        if detector_failed {
+                            return None;
+                        }
+                        let (half, failed) =
+                            rgb_half.precompute_frame(frame, &|| stop.requested(), diagnostics);
+                        if failed {
+                            detector_failed = true;
+                        }
+                        half
+                    },
+                )
             },
         ) {
-            Ok(frames) => frames,
+            Ok(samples) => samples,
             Err(stop) => return stop,
         };
         let prepared = in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_rgb_batch_with(
-                frames,
+                samples,
                 deadline,
                 boost,
-                |engine, frame| engine.assess_rgb_only_frame_deferred(frame, diagnostics),
+                |engine, (frame, half)| {
+                    engine.assess_rgb_only_frame_deferred_with_half(frame, half, diagnostics)
+                },
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
                 Instant::now,
             )

@@ -7083,40 +7083,79 @@ impl Engine {
         rgb: irlume_camera::Frame,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<DeferredAssessment<PairIdentity>> {
+        self.assess_rgb_only_frame_deferred_with_half(rgb, None, diagnostics)
+    }
+
+    fn assess_rgb_only_frame_deferred_with_half(
+        &mut self,
+        rgb: irlume_camera::Frame,
+        half: Option<grouped_auth::RgbHalf>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<DeferredAssessment<PairIdentity>> {
+        self.assess_rgb_only_view_deferred_with_half(
+            rgb.data,
+            rgb.width,
+            rgb.height,
+            rgb.captured,
+            half,
+            diagnostics,
+        )
+    }
+
+    fn assess_rgb_only_view_deferred_with_half(
+        &mut self,
+        rgb_data: Vec<u8>,
+        rgb_width: u32,
+        rgb_height: u32,
+        captured: irlume_camera::CaptureWindow,
+        half: Option<grouped_auth::RgbHalf>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<DeferredAssessment<PairIdentity>> {
         let rgb_view = align::RgbView {
-            data: &rgb.data,
-            width: rgb.width,
-            height: rgb.height,
+            data: &rgb_data,
+            width: rgb_width,
+            height: rgb_height,
         };
         self.check_request_active()?;
-        let detection_started = std::time::Instant::now();
-        let rgb_faces = self.det.detect(&rgb_view)?;
+        let (rgb_faces, precomputed_vit) = match grouped_auth::half_for_frame(half, captured) {
+            Some(grouped_auth::RgbHalf { faces, vit, .. }) => {
+                let rgb_faces = faces?;
+                (rgb_faces, vit)
+            }
+            None => {
+                let detection_started = std::time::Instant::now();
+                let rgb_faces = self.det.detect(&rgb_view)?;
+                diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+                    stage: irlume_common::diagnostics::TraceStage::Detection,
+                    elapsed_us: u64::try_from(detection_started.elapsed().as_micros())
+                        .unwrap_or(u64::MAX),
+                });
+                (rgb_faces, None)
+            }
+        };
+        self.check_request_active()?;
         let rgb_top = top_detection(&rgb_faces).cloned();
-        diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
-            stage: irlume_common::diagnostics::TraceStage::Detection,
-            elapsed_us: u64::try_from(detection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        });
         diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::DetectorCount {
             role: irlume_common::diagnostics::CameraRoleLabel::Rgb,
             count: u32::try_from(rgb_faces.len()).unwrap_or(u32::MAX),
         });
         let rgb_luma_opt = rgb_top
             .as_ref()
-            .and_then(|f| rgb_luma_stats_opt(&rgb.data, rgb.width, rgb.height, &f.bbox));
+            .and_then(|f| rgb_luma_stats_opt(&rgb_data, rgb_width, rgb_height, &f.bbox));
         let (rgb_brightness, rgb_specular) = rgb_luma_opt.unwrap_or((0.0, 0.0));
         let raw_rgb_face_brightness = rgb_luma_opt.map(|(mean, _)| mean);
         let rgb_sharpness = rgb_top.as_ref().map(|f| {
-            irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+            irlume_vision::quality::laplacian_var_bbox(&rgb_data, rgb_width, rgb_height, 3, &f.bbox)
         });
         let rgb_contrast = rgb_top.as_ref().map(|f| {
-            irlume_vision::quality::contrast_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+            irlume_vision::quality::contrast_bbox(&rgb_data, rgb_width, rgb_height, 3, &f.bbox)
         });
         // 2D-FFT moiré / pixel-grid cue (screen-replay deterrent).
         let rgb_moire = rgb_top
             .as_ref()
             .map(|f| {
                 irlume_vision::moire::moire_score(&irlume_vision::moire::face_gray_n(
-                    &rgb.data, rgb.width, rgb.height, &f.bbox,
+                    &rgb_data, rgb_width, rgb_height, &f.bbox,
                 ))
             })
             .unwrap_or(0.0);
@@ -7125,8 +7164,8 @@ impl Engine {
             .map(|f| irlume_vision::head_pose(&f.landmarks));
         let signals = Signals {
             rgb_face: rgb_top.as_ref().map(|f| irlume_liveness::FaceBox {
-                cx: (f.bbox[0] + f.bbox[2]) / 2.0 / rgb.width as f32,
-                cy: (f.bbox[1] + f.bbox[3]) / 2.0 / rgb.height as f32,
+                cx: (f.bbox[0] + f.bbox[2]) / 2.0 / rgb_width as f32,
+                cy: (f.bbox[1] + f.bbox[3]) / 2.0 / rgb_height as f32,
                 score: f.score,
             }),
             ir_face: None,
@@ -7137,7 +7176,7 @@ impl Engine {
             head_yaw_asym: pose.map(|p| p.yaw_asym).unwrap_or(0.0),
             head_pitch_frac: pose.map(|p| p.pitch_frac).unwrap_or(0.5),
             ir_ambient: 0.0, // RGB-only path: no IR burst to measure
-            face_frac: face_frac_of(rgb_top.as_ref().map(|f| &f.bbox), rgb.width),
+            face_frac: face_frac_of(rgb_top.as_ref().map(|f| &f.bbox), rgb_width),
             // RGB-only path: no IR frame exists to clip.
             ir_saturated_frac: None,
             ir_persistent_saturated_frac: None,
@@ -7174,18 +7213,15 @@ impl Engine {
         // breach species; IR face-presence does not exist here). Same deny-only
         // 5-median contract as the cross-spectrum path.
         self.check_request_active()?;
-        let rgb_pad = match (verdict, rgb_top.as_ref(), self.vit_pad.as_mut()) {
-            (Verdict::Live, Some(_), None) => PadEvidence::Unavailable,
-            (Verdict::Live, Some(f), Some(pad)) => match pad.p_spoof(&rgb_view, &f.bbox) {
-                Ok(p) if p.is_finite() => PadEvidence::Score(p),
-                Ok(_) => PadEvidence::InferenceFailed,
-                Err(e) => {
-                    irlume_common::dlog!("pad-vit: inference failed ({e})");
-                    PadEvidence::InferenceFailed
-                }
-            },
-            _ => PadEvidence::NotApplicable,
-        };
+        let rgb_pad = vit_pad_evidence(
+            verdict,
+            rgb_top.as_ref(),
+            self.vit_pad.as_mut().map(|pad| {
+                |bbox: &[f32; 4]| pad.p_spoof(&rgb_view, bbox).map_err(|e| e.to_string())
+            }),
+            precomputed_vit,
+            false,
+        );
         self.check_request_active()?;
         let (verdict, reason, deny_cause) = match rgb_pad {
             PadEvidence::Score(p) => {
@@ -7206,11 +7242,11 @@ impl Engine {
             _ => (verdict, reason, deny_cause),
         };
         self.check_request_active()?;
-        let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
+        let rgb_frame_mean = irlume_camera::frame_mean(&rgb_data);
         let rgb_backlight_contrast = rgb_backlight_contrast_for_guidance(
-            &rgb.data,
-            rgb.width,
-            rgb.height,
+            &rgb_data,
+            rgb_width,
+            rgb_height,
             rgb_top.as_ref(),
             rgb_brightness,
         );
@@ -7243,9 +7279,9 @@ impl Engine {
             assessment,
             identity: (
                 rgb_top.map(|face| IdentityImage {
-                    data: rgb.data,
-                    width: rgb.width,
-                    height: rgb.height,
+                    data: rgb_data,
+                    width: rgb_width,
+                    height: rgb_height,
                     face,
                 }),
                 None,

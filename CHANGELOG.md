@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Pipeline per-sample RGB detection and ViT PAD (`RgbHalfModels`) on a scoped
+  worker thread during grouped RGB-only batch capture
+  (`capture_rgb_denoised_batch_from_session_overlapped` and
+  `capture_rgb_denoised_batch_overlapped`), composing with overlapped RGB-only
+  TPM startup so Samples 1 through 4 inference overlap Samples 2 through 5
+  capture while keeping frame ownership zero-copy, binding every precomputed
+  result to its frame's `CaptureWindow` and bit-identical detection box,
+  releasing the RGB session before joining, and preserving identical 5-vote PAD
+  thresholds and outcomes.
+
 - Extend overlapped TPM enrollment unseal (`ADR-0029` amendment 2026-12-19) to
   automatic standing RGB-only hosts (`!ir_available` whose standing RGB node is
   present in the same Current supervisor inventory with zero ordinary pairs,

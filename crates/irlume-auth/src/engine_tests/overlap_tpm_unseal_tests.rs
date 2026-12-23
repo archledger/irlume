@@ -5398,27 +5398,29 @@ fn overlap_source_shape_preserves_reverse_drop_order_and_pre_capture_join() {
     // CaptureContext/AttemptSchedule and strictly before collect_batch.
     let grouped = include_str!("../grouped_auth.rs");
     let grouped_start = grouped
-        .find("    pub(super) fn grouped_rgb_only_capture_with<")
-        .expect("grouped_rgb_only_capture_with exists");
+        .find("    pub(super) fn grouped_rgb_only_capture_samples_with<")
+        .expect("grouped_rgb_only_capture_samples_with exists");
     let grouped_end = grouped[grouped_start..]
         .find("\n    pub(super) fn authenticate_grouped_rgb_only_once(")
         .map(|offset| grouped_start + offset)
-        .expect("authenticate_grouped_rgb_only_once follows grouped_rgb_only_capture_with");
+        .expect("authenticate_grouped_rgb_only_once follows grouped_rgb_only_capture_samples_with");
     let gcap = &grouped[grouped_start..grouped_end];
     let g_join = gcap
         .find("authorized = Some((join.finish)(self));")
-        .expect("post-warmup join.finish exists in grouped_rgb_only_capture_with");
+        .expect("post-warmup join.finish exists in grouped_rgb_only_capture_samples_with");
     let g_ctx = gcap
         .find("emit_capture_context(mode, self.ir_available, diagnostics);")
-        .expect("deferred emit_capture_context exists in grouped_rgb_only_capture_with");
+        .expect("deferred emit_capture_context exists in grouped_rgb_only_capture_samples_with");
     let g_sched = gcap[g_join..]
         .find("emit_attempt_schedule(mode, self.ir_available, diagnostics);")
         .map(|offset| g_join + offset)
-        .expect("deferred emit_attempt_schedule follows join in grouped_rgb_only_capture_with");
+        .expect(
+            "deferred emit_attempt_schedule follows join in grouped_rgb_only_capture_samples_with",
+        );
     let g_collect = gcap[g_join..]
-        .find("collect_batch(session, &control)")
+        .find("collect_batch(self, session, &control)")
         .map(|offset| g_join + offset)
-        .expect("collect_batch follows join in grouped_rgb_only_capture_with");
+        .expect("collect_batch follows join in grouped_rgb_only_capture_samples_with");
     assert!(
         g_join < g_ctx && g_ctx < g_sched && g_sched < g_collect,
         "grouped RGB-only post-warmup join -> emit_capture_context -> emit_attempt_schedule -> collect_batch order violated"

@@ -224,7 +224,8 @@ mod rate_gate;
 mod sequential_batch;
 mod split_capture;
 pub use sequential_batch::{
-    capture_rgb_denoised_batch_from_session, capture_rgb_denoised_batch_with_control,
+    capture_rgb_denoised_batch_from_session, capture_rgb_denoised_batch_from_session_overlapped,
+    capture_rgb_denoised_batch_overlapped, capture_rgb_denoised_batch_with_control,
     capture_sequential_batch_observed, capture_sequential_batch_overlapped,
     capture_sequential_batch_with_control, capture_sequential_batch_with_progress, OverlapStop,
     OverlappedBatch, RgbBatchRequest, SequentialBatchPhase, SequentialBatchRequest,

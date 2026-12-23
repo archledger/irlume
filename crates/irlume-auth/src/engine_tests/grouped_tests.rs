@@ -2187,7 +2187,7 @@ fn the_grouped_route_wires_each_half_to_its_own_sample() {
     let models = grouped
         .split("pub(super) fn precompute(")
         .nth(1)
-        .and_then(|rest| rest.split("\n    }\n}").next())
+        .and_then(|rest| rest.split("\n    /// Compute the RGB half").next())
         .expect("RgbHalfModels::precompute");
     for stop in [
         "stop()",
@@ -2195,7 +2195,26 @@ fn the_grouped_route_wires_each_half_to_its_own_sample() {
         "deadline.is_some_and(|deadline| Instant::now() >= deadline)",
         "(view, frame.captured)",
     ] {
-        assert!(models.contains(stop), "missing: {stop}");
+        assert!(models.contains(stop), "missing in precompute: {stop}");
+    }
+    let frame_models = grouped
+        .split("pub(super) fn precompute_frame(")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split("\npub(super) fn precompute_one_rgb_half(")
+                .next()
+        })
+        .expect("RgbHalfModels::precompute_frame/precompute_view");
+    for stop in [
+        "stop()",
+        "self.cancelled.as_ref().is_some_and(|cancelled| cancelled())",
+        ".deadline",
+        "frame.captured",
+    ] {
+        assert!(
+            frame_models.contains(stop),
+            "missing in precompute_frame/view: {stop}"
+        );
     }
     let lib = include_str!("../lib.rs");
     let adopt = lib
@@ -2206,10 +2225,450 @@ fn the_grouped_route_wires_each_half_to_its_own_sample() {
     assert!(adopt
         .trim_end()
         .ends_with("self.finish_rgb_detection(rgb, None, rgb_faces)"));
-    let site = lib
+    let pair_assess = lib
+        .split("fn assess_captured_pair(")
+        .nth(1)
+        .expect("assess_captured_pair");
+    let site = pair_assess
         .split("let rgb_pad = vit_pad_evidence(")
         .nth(1)
         .and_then(|rest| rest.split("\n        );\n").next())
         .expect("the ViT site");
     assert!(site.contains("rgb_pad_score,\n            rgb_recaptured,"));
+
+    let rgb_only = grouped
+        .split("pub(super) fn authenticate_grouped_rgb_only_once(")
+        .nth(1)
+        .expect("authenticate_grouped_rgb_only_once");
+    for wiring in [
+        "grouped_rgb_only_capture_samples_with(",
+        "capture_rgb_denoised_batch_from_session_overlapped(",
+        "rgb_half.precompute_frame(frame, &|| stop.requested(), diagnostics)",
+        "engine.assess_rgb_only_frame_deferred_with_half(frame, half, diagnostics)",
+    ] {
+        assert!(
+            rgb_only.contains(wiring),
+            "missing RGB-only wiring: {wiring}"
+        );
+    }
+    let rgb_only_assess = lib
+        .split("fn assess_rgb_only_view_deferred_with_half(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    fn ").next())
+        .expect("assess_rgb_only_view_deferred_with_half");
+    assert!(
+        rgb_only_assess.contains("grouped_auth::half_for_frame(half, captured)"),
+        "RGB-only assessment must bind precomputed half to its own CaptureWindow"
+    );
+    assert!(
+        rgb_only_assess.contains("let rgb_pad = vit_pad_evidence("),
+        "RGB-only assessment must consume precomputed ViT answer through vit_pad_evidence"
+    );
+}
+
+#[test]
+fn rgb_only_precompute_frame_honors_stop_and_detector_error_bounds() {
+    use crate::grouped_auth::{precompute_one_rgb_half, RgbHalf, RgbHalfModels, RgbPadScore};
+    use irlume_liveness::Verdict;
+    let _guard = env_guard();
+    let mut shared = shared();
+    let base = Instant::now();
+    let w1 = irlume_camera::CaptureWindow::at(base);
+    let w2 = irlume_camera::CaptureWindow::at(base + Duration::from_millis(33));
+    let (width, height) = (640u32, 480u32);
+    let dark_bytes = || vec![0u8; (width * height * 3) as usize];
+    let lit_bytes = || vec![128u8; (width * height * 3) as usize];
+    let face = Detection {
+        bbox: [200.0, 120.0, 440.0, 360.0],
+        score: 0.9,
+        landmarks: [
+            (280.0, 200.0),
+            (360.0, 200.0),
+            (320.0, 240.0),
+            (290.0, 290.0),
+            (350.0, 290.0),
+        ],
+    };
+
+    // 1. Precomputed ViT score is ignored when RGB-only gate returns non-Live
+    //    (too-dark frame -> PadEvidence::NotApplicable, zero vit_scores push).
+    shared.engine.vit_scores.clear();
+    let dark_half = RgbHalf {
+        captured: w1,
+        faces: Ok(vec![face.clone()]),
+        vit: Some(RgbPadScore {
+            bbox: face.bbox,
+            answer: Ok(0.99),
+        }),
+    };
+    let deferred = shared
+        .engine
+        .assess_rgb_only_view_deferred_with_half(
+            dark_bytes(),
+            width,
+            height,
+            w1,
+            Some(dark_half),
+            &(),
+        )
+        .expect("dark RGB-only frame assesses cleanly");
+    assert_eq!(deferred.assessment.rgb_pad, PadEvidence::NotApplicable);
+    assert!(shared.engine.vit_scores.is_empty());
+
+    // 2. On a Live frame with a matching CaptureWindow and bit-identical bbox,
+    //    the precomputed ViT score is consumed directly (pushed to vit_scores);
+    //    a 1-ULP bbox mismatch rejects the precomputed score and falls back to
+    //    direct ViT scoring. Temporarily install a real ViT session and restore
+    //    the shared engine even if an assertion panics.
+    let prior_vit = shared.engine.vit_pad.replace(
+        irlume_vision::PadVit::load_from_file(&model_path("liveness_vit.onnx")).expect("vit pad"),
+    );
+    let live_checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.engine.vit_scores.clear();
+        let live_half = RgbHalf {
+            captured: w1,
+            faces: Ok(vec![face.clone()]),
+            vit: Some(RgbPadScore {
+                bbox: face.bbox,
+                answer: Ok(0.123_456),
+            }),
+        };
+        let deferred_live = shared
+            .engine
+            .assess_rgb_only_view_deferred_with_half(
+                lit_bytes(),
+                width,
+                height,
+                w1,
+                Some(live_half),
+                &(),
+            )
+            .expect("live RGB-only frame assesses cleanly");
+        assert_eq!(deferred_live.assessment.verdict, Verdict::Live);
+        assert_eq!(
+            deferred_live.assessment.rgb_pad,
+            PadEvidence::Score(0.123_456)
+        );
+        assert_eq!(shared.engine.vit_scores, vec![0.123_456]);
+
+        shared.engine.vit_scores.clear();
+        let mut ulp_bbox = face.bbox;
+        ulp_bbox[0] = f32::from_bits(ulp_bbox[0].to_bits() + 1);
+        let ulp_half = RgbHalf {
+            captured: w1,
+            faces: Ok(vec![face.clone()]),
+            vit: Some(RgbPadScore {
+                bbox: ulp_bbox,
+                answer: Ok(0.987_654),
+            }),
+        };
+        let deferred_ulp = shared
+            .engine
+            .assess_rgb_only_view_deferred_with_half(
+                lit_bytes(),
+                width,
+                height,
+                w1,
+                Some(ulp_half),
+                &(),
+            )
+            .expect("1-ULP mismatch falls back cleanly to direct ViT");
+        assert!(
+            matches!(
+                deferred_ulp.assessment.rgb_pad,
+                PadEvidence::Score(p) if p.to_bits() != 0.987_654_f32.to_bits()
+            ),
+            "1-ULP bbox mismatch must fall back to real direct ViT score, got {:?}",
+            deferred_ulp.assessment.rgb_pad
+        );
+        assert_eq!(shared.engine.vit_scores.len(), 1);
+        assert_ne!(
+            shared.engine.vit_scores[0].to_bits(),
+            0.987_654_f32.to_bits(),
+            "1-ULP bbox mismatch must not push precomputed score"
+        );
+    }));
+    shared.engine.vit_pad = prior_vit;
+    shared.engine.vit_scores.clear();
+    if let Err(panic) = live_checks {
+        std::panic::resume_unwind(panic);
+    }
+
+    // 3. Mismatched CaptureWindow rejects the precomputed half inside
+    //    assess_rgb_only_view_deferred_with_half and falls back to direct
+    //    detection (uniform dark frame -> no face found).
+    let wrong_window_half = RgbHalf {
+        captured: w2,
+        faces: Ok(vec![face.clone()]),
+        vit: Some(RgbPadScore {
+            bbox: face.bbox,
+            answer: Ok(0.11),
+        }),
+    };
+    let deferred_mismatch = shared
+        .engine
+        .assess_rgb_only_view_deferred_with_half(
+            dark_bytes(),
+            width,
+            height,
+            w1,
+            Some(wrong_window_half),
+            &(),
+        )
+        .expect("window mismatch falls back to direct detection");
+    assert!(
+        deferred_mismatch.assessment.signals.rgb_face.is_none(),
+        "mismatched CaptureWindow must fall back to direct detection instead of reusing stale faces"
+    );
+    assert!(shared.engine.vit_scores.is_empty());
+
+    // 4. Detector error in `precompute_one_rgb_half` sets `failed = true` so
+    //    streaming workers latch `detector_failed` for later samples while
+    //    preserving the error on the failing sample; stop between detection
+    //    and ViT keeps the detected faces without running ViT.
+    let small_buf = vec![128u8; 4 * 4 * 3];
+    let small_view = || align::RgbView {
+        data: &small_buf,
+        width: 4,
+        height: 4,
+    };
+    let (err_half, failed) = precompute_one_rgb_half(
+        small_view(),
+        w1,
+        |_| Err(irlume_common::Error::Hardware("scripted det error".into())),
+        Some(
+            |_: &align::RgbView<'_>, _: &[f32; 4]| -> irlume_common::Result<f32> {
+                panic!("ViT must not run after detector error")
+            },
+        ),
+        &|| false,
+        &(),
+    );
+    assert!(failed, "detector error must return failed = true");
+    let err_half = err_half.expect("failing sample keeps its error half");
+    assert!(matches!(
+        err_half.faces,
+        Err(irlume_common::Error::Hardware(_))
+    ));
+    assert!(err_half.vit.is_none());
+
+    let stop_checks = Cell::new(0usize);
+    let (mid_stop_half, mid_failed) = precompute_one_rgb_half(
+        small_view(),
+        w1,
+        |_| Ok(vec![face.clone()]),
+        Some(
+            |_: &align::RgbView<'_>, _: &[f32; 4]| -> irlume_common::Result<f32> {
+                panic!("stop between detection and ViT must skip ViT")
+            },
+        ),
+        &|| {
+            stop_checks.set(stop_checks.get() + 1);
+            stop_checks.get() >= 2
+        },
+        &(),
+    );
+    assert!(!mid_failed);
+    let mid_stop_half = mid_stop_half.expect("detected half kept when stop rises before ViT");
+    assert!(mid_stop_half.faces.is_ok());
+    assert!(mid_stop_half.vit.is_none());
+
+    // 5. Request cancellation and deadline expiry supersede a precomputed
+    //    detector error inside `assess_rgb_only_view_deferred_with_half`.
+    let prior = (
+        shared.engine.request_cancelled.take(),
+        shared.engine.authentication_deadline.take(),
+        shared.engine.last_attempt_situation.take(),
+    );
+    let precedence = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let make_err_half = || RgbHalf {
+            captured: w1,
+            faces: Err(irlume_common::Error::Hardware("precomputed det err".into())),
+            vit: None,
+        };
+        // Without cancellation/deadline, the precomputed detector error surfaces.
+        let direct_err = shared.engine.assess_rgb_only_view_deferred_with_half(
+            dark_bytes(),
+            width,
+            height,
+            w1,
+            Some(make_err_half()),
+            &(),
+        );
+        assert!(matches!(direct_err, Err(irlume_common::Error::Hardware(_))));
+
+        shared.engine.request_cancelled = Some(std::sync::Arc::new(|| true));
+        let cancelled = shared.engine.assess_rgb_only_view_deferred_with_half(
+            dark_bytes(),
+            width,
+            height,
+            w1,
+            Some(make_err_half()),
+            &(),
+        );
+        assert!(matches!(cancelled, Err(irlume_common::Error::Preempted(_))));
+
+        shared.engine.request_cancelled = None;
+        shared.engine.authentication_deadline = Some(Instant::now());
+        let expired = shared.engine.assess_rgb_only_view_deferred_with_half(
+            dark_bytes(),
+            width,
+            height,
+            w1,
+            Some(make_err_half()),
+            &(),
+        );
+        assert!(matches!(
+            expired,
+            Err(irlume_common::Error::DeadlineExpired)
+        ));
+    }));
+    (
+        shared.engine.request_cancelled,
+        shared.engine.authentication_deadline,
+        shared.engine.last_attempt_situation,
+    ) = prior;
+    shared.engine.vit_scores.clear();
+    if let Err(panic) = precedence {
+        std::panic::resume_unwind(panic);
+    }
+
+    // 6. `RgbHalfModels::precompute_view` stops immediately on `stop`,
+    //    `cancelled`, or expired `deadline`.
+    for (stop_flag, cancelled, deadline) in [
+        (true, None, None),
+        (
+            false,
+            Some(std::sync::Arc::new(|| true) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
+            None,
+        ),
+        (false, None, Some(Instant::now())),
+    ] {
+        let engine = &mut shared.engine;
+        let mut models = RgbHalfModels {
+            det: &mut engine.det,
+            vit: engine.vit_pad.as_mut(),
+            cancelled,
+            deadline,
+        };
+        let (half, failed) = models.precompute_view(small_view(), w1, &|| stop_flag, &());
+        assert!(half.is_none());
+        assert!(!failed);
+    }
+}
+
+#[test]
+fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halves() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let _guard = env_guard();
+    let mut shared = shared();
+    let mode = measured_sequential_configuration();
+    let (enr, _) = pad_matching_fixture(0.1, false);
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    struct GuardSession(Rc<RefCell<Vec<&'static str>>>);
+    impl Drop for GuardSession {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("drop-session");
+        }
+    }
+
+    // 1. Authorization refusal drops the warmed session strictly before any
+    //    pipelined `collect_batch` closure runs.
+    let refusal_log = Rc::new(RefCell::new(Vec::new()));
+    let mut resolved = None;
+    let mut finish_refuse =
+        |_engine: &mut Engine| Err(Err(irlume_common::Error::Enrollment("not enrolled".into())));
+    let join_refuse = crate::managed_pad::OverlappedStreamJoin {
+        stop_draining: Arc::new(AtomicBool::new(true)),
+        loader_failed: Arc::new(AtomicBool::new(false)),
+        finish: &mut finish_refuse,
+    };
+    let refusal = shared.engine.grouped_rgb_only_capture_samples_with(
+        &mut resolved,
+        Some(join_refuse),
+        &mode,
+        deadline,
+        &(),
+        |_| {
+            refusal_log.borrow_mut().push("open");
+            Ok(GuardSession(Rc::clone(&refusal_log)))
+        },
+        |_s, _stop, _budget| {
+            refusal_log.borrow_mut().push("warm-up");
+            Ok(irlume_camera::StartupWait::Ready)
+        },
+        |_s, _budget, authorize| {
+            refusal_log.borrow_mut().push("serve");
+            authorize();
+            Ok(irlume_camera::StartupWait::Ready)
+        },
+        |_engine, _s, _control| -> irlume_common::Result<Vec<(u8, Option<u8>)>> {
+            panic!("collect_batch must not run when overlap authorization fails")
+        },
+    );
+    assert!(matches!(
+        refusal,
+        Err(Err(irlume_common::Error::Enrollment(_)))
+    ));
+    assert!(resolved.is_none());
+    assert_eq!(
+        *refusal_log.borrow(),
+        ["open", "warm-up", "serve", "drop-session"]
+    );
+
+    // 2. Authorized overlap join populates `resolved_enr` first and hands the
+    //    warmed session directly to the pipelined `collect_batch` closure.
+    let ok_log = Rc::new(RefCell::new(Vec::new()));
+    let mut resolved_ok = None;
+    let mut enr_slot = Some(enr);
+    let mut finish_ok = |_engine: &mut Engine| Ok(enr_slot.take().expect("called once"));
+    let join_ok = crate::managed_pad::OverlappedStreamJoin {
+        stop_draining: Arc::new(AtomicBool::new(true)),
+        loader_failed: Arc::new(AtomicBool::new(false)),
+        finish: &mut finish_ok,
+    };
+    let samples = shared
+        .engine
+        .grouped_rgb_only_capture_samples_with(
+            &mut resolved_ok,
+            Some(join_ok),
+            &mode,
+            deadline,
+            &(),
+            |_| {
+                ok_log.borrow_mut().push("open");
+                Ok(GuardSession(Rc::clone(&ok_log)))
+            },
+            |_s, _stop, _budget| {
+                ok_log.borrow_mut().push("warm-up");
+                Ok(irlume_camera::StartupWait::Ready)
+            },
+            |_s, _budget, authorize| {
+                ok_log.borrow_mut().push("serve");
+                authorize();
+                Ok(irlume_camera::StartupWait::Ready)
+            },
+            |_engine, session, _control| {
+                ok_log.borrow_mut().push("collect-overlapped");
+                drop(session);
+                Ok(vec![(1u8, Some(10u8)), (2u8, Some(20u8))])
+            },
+        )
+        .expect("authorized overlap capture succeeds");
+    assert!(resolved_ok.is_some());
+    assert_eq!(samples, vec![(1, Some(10)), (2, Some(20))]);
+    assert_eq!(
+        *ok_log.borrow(),
+        [
+            "open",
+            "warm-up",
+            "serve",
+            "collect-overlapped",
+            "drop-session"
+        ]
+    );
 }

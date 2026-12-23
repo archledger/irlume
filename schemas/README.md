@@ -85,6 +85,11 @@ right after a clean install. The set differs from the 0.18.0 one only in
 `engine_version`, in `doctor`'s new `rgb-usb-streaming` check, and in
 `status-daemon-running`'s additive `camera.capture_blocked` field.
 
+The `*-0.19.1.json` fixtures were captured the same way from the installed
+0.19.1 candidate (`8a9cb744` / `0dbab36e`) in a disposable Ubuntu 24.04 guest
+right after a clean install. The set differs from the 0.19.0 one only in
+`engine_version`.
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

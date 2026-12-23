@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-23
+
 ### Changed
 
 - Issue IR `VIDIOC_STREAMON` immediately before paired concurrent rate
@@ -3282,7 +3284,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/archledger/irlume/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/archledger/irlume/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/archledger/irlume/compare/v0.17.1...v0.18.0
 [0.17.1]: https://github.com/archledger/irlume/compare/v0.17.0...v0.17.1

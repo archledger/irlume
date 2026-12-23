@@ -369,6 +369,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Wed Dec 23 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.19.1-1
+- Issue IR-first VIDIOC_STREAMON on Logitech BRIO (046d:085e) paired rate startup (ADR-0021 amendment 2026-12-23) and credit clean Pass 1 discards toward Pass 2 startup flush
+- Overlap TPM enrollment unseal and pipeline per-sample RGB detection and ViT PAD during grouped RGB-only capture
+- Record rate-evidence amortization after adaptive and recheck IR windows (NexiGo N930W 3443:c803) and tolerate steady-scene IR jitter in burst plateau early exit
+- Pin offline Debian builds to the verified 0.19.0 donor bundling ONNX Runtime 1.32.0
+
 * Tue Dec 22 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.19.0-1
 - Accelerate concurrent RGB+IR authentication with 2x tracked-ROI YuNet detection (Votes 2-4), overlapped TPM template-key unseal, Vote-4 speculative identity, parallel pair startup, inter-vote drain retention, and persistent logind monitoring with RAM-gated ONNX prefetch
 - Fix Logitech BRIO (046d:085e) concurrent reliability with EOH=0/mid-frame PTS UVC metadata parsing, per-USB EP0 open serialization, cooldown-gated IR reopen AE warmup, and Vote-5 speculative join stream draining

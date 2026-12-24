@@ -350,7 +350,7 @@
     });
   }
 
-  // 6. Distro install switcher (exact v0.19.1 commands) + clipboard copy
+  // 6. Distro install switcher (exact v0.20.0 commands) + clipboard copy
   const distroPanel = document.getElementById("distro-panel");
   const distroTitle = document.getElementById("distro-title");
   const distroCmd = document.getElementById("distro-cmd");
@@ -371,7 +371,7 @@
       },
       debian: {
         title: "Debian 12+ / Ubuntu 22.04, 24.04 / Mint / Pop!_OS (.deb)",
-        cmd: "curl -LO https://github.com/archledger/irlume/releases/download/v0.19.1/irlume_0.19.1_amd64.deb\nsudo apt install ./irlume_0.19.1_amd64.deb",
+        cmd: "curl -LO https://github.com/archledger/irlume/releases/download/v0.20.0/irlume_0.20.0_amd64.deb\nsudo apt install ./irlume_0.20.0_amd64.deb",
         note: "Verify SHA256SUMS.asc GPG signatures and SLSA provenance via ",
         link: {
           text: "docs/security/VERIFY.md",
@@ -391,7 +391,7 @@
       },
       script: {
         title: "One-step distro & verified release installer",
-        cmd: "curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.19.1/scripts/install.sh -o install.sh\nless install.sh && sh install.sh",
+        cmd: "curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh\nless install.sh && sh install.sh",
         note: "Inspect first, then run as your normal user (never pipe into sudo sh). Routes to Copr, PPA, AUR, or GPG-verified .deb without editing /etc/pam.d."
       }
     };

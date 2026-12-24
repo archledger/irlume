@@ -90,6 +90,12 @@ The `*-0.19.1.json` fixtures were captured the same way from the installed
 right after a clean install. The set differs from the 0.19.0 one only in
 `engine_version`.
 
+The `*-0.20.0.json` fixtures were captured the same way from the installed
+0.20.0 candidate (`dcd87ccf` / `f1ddd214`) in a disposable Ubuntu 24.04 guest
+right after a clean install. The set differs from the 0.19.1 one only in
+`engine_version` and `doctor`'s `model-cache` size (`949 MiB` -> `466 MiB`
+with the quantized `models-v2` ViT PAD).
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

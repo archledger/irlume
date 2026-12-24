@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
 ### Changed
 
 - Deliver the final grouped sequential authentication decision before tearing
@@ -17,6 +19,7 @@ All notable changes to irlume are documented here. This project adheres to
   and unconfirmed-shutdown containment while removing 1.3-1.6 s of post-capture
   USB `STREAMOFF` teardown from the user-visible unlock path on sequential-only
   cameras such as NexiGo N930W.
+
 - Skip the 5-frame IR `STREAMON` startup flush on warm ADR-0021 continuity
   probes when a clean cold full 30-delta fill for the exact same
   `(node, StreamRole::Ir, StreamContract)` empirically proved frames `0..=5`
@@ -3346,7 +3349,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/archledger/irlume/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/archledger/irlume/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/archledger/irlume/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/archledger/irlume/compare/v0.17.1...v0.18.0

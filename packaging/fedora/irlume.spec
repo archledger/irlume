@@ -369,6 +369,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Thu Dec 24 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.20.0-1
+- Pin immutable models-v2 release with selective post-GELU-exempt quantized ViT PAD (85.81 MiB, -73.8% model size, 1.39-1.78x faster CPU inference; ADR-0013 amendment 2026-12-23) and guard MatMulNBits prepacked cache builds on ORT >= 1.32.0 with cold self-test (ADR-0047 amendment 2026-12-23)
+- Defer grouped sequential final IrSession release past authentication decision delivery (ADR-0027 amendment 2026-12-24), removing 1.3-1.6 s of USB STREAMOFF teardown from sequential-only unlock paths
+- Skip the 5-frame warm IR startup flush after empirically settled cold 30-delta fills (ADR-0021 amendment 2026-12-24, IRLUME_ADAPTIVE_IR_FLUSH=0 opt-out) and preserve settled post-ROI RGB and paired IR probe frames during concurrent rate startup
+- Stabilize paired camera and CLI test fixtures
+
 * Wed Dec 23 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.19.1-1
 - Issue IR-first VIDIOC_STREAMON on Logitech BRIO (046d:085e) paired rate startup (ADR-0021 amendment 2026-12-23) and credit clean Pass 1 discards toward Pass 2 startup flush
 - Overlap TPM enrollment unseal and pipeline per-sample RGB detection and ViT PAD during grouped RGB-only capture

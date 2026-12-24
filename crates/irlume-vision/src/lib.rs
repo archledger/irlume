@@ -5137,12 +5137,24 @@ mod model_tests {
     /// quantized weights (`hybrid_qint8_60_nbits8_12fc2`, recorded under ONNX
     /// Runtime 1.32.0, bit-exact across non-VNNI AVX2 and AVX-VNNI CPUs per
     /// ADR-0013 amendment 2026-12-23).
-    /// The 1e-4 tolerance absorbs runtime and CPU kernel drift. A one-pixel
-    /// crop shift moves the scores well past twice the tolerance, so the test
-    /// keeps seeing crop changes.
+    ///
+    /// On AVX-512 hosts, ONNX Runtime MLAS dispatches 16-wide `__m512` kernels
+    /// (`MlasQ8Int8GemmKernelBlkLen128Avx512`, `QuantizeARow_CompInt8_avx512`,
+    /// `MlasGeluErfKernelAvx512F`) instead of 8-wide `__m256` AVX2 kernels;
+    /// across 72 dynamic int8 activation boundaries (60 `DynamicQuantizeLinear`
+    /// and 12 `MatMulNBits` `CompInt8`), FP32 reduction-order ties shift the
+    /// final score by ~2.6e-3 (observed `0.5004564` vs `0.497843` on
+    /// `face_roi_300x260`) while remaining bit-exact across thread pools and
+    /// prepacked reloads within each ISA family. `SCORE_TOL = 8e-3` absorbs
+    /// that cross-ISA kernel drift while staying 3x-9x below channel-order
+    /// (`>= 0.025`), missing-crop (`0.036`), normalization (`0.042`), and
+    /// inverted-logit (`0.073`) regressions. `SHIFT_MIN = 2e-4` compares the
+    /// shifted crop against `p` in the same host session, keeping the
+    /// one-pixel crop sensitivity check unchanged.
     #[test]
     fn pad_vit_textured_fixture_frames_reproduce_recorded_scores() {
-        const TOL: f32 = 1e-4;
+        const SCORE_TOL: f32 = 8e-3;
+        const SHIFT_MIN: f32 = 2e-4;
         let mut pad = pad_vit();
         for (name, recorded) in [
             ("face_roi_300x260", 0.497_843_f32),
@@ -5161,13 +5173,13 @@ mod model_tests {
                 "{name}: nondeterministic {p} vs {again}"
             );
             assert!(
-                (p - recorded).abs() < TOL,
+                (p - recorded).abs() < SCORE_TOL,
                 "{name}: p_spoof {p}, recorded {recorded}"
             );
             let shifted = [bbox[0] + 1.0, bbox[1], bbox[2] + 1.0, bbox[3]];
             let moved = pad.p_spoof(&view, &shifted).expect("score");
             assert!(
-                (moved - p).abs() > 2.0 * TOL,
+                (moved - p).abs() > SHIFT_MIN,
                 "{name}: a one-pixel crop shift moved p_spoof only {p} -> {moved}"
             );
         }

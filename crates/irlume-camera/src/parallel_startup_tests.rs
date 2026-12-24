@@ -2051,6 +2051,7 @@ fn post_roi_reset_preserves_settled_probe_suffix_and_prunes_pre_reset_frames() {
     let _env = crate::testenv::env_lock();
     let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
     let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
     clear_parallel_startup_blocklist();
 
     // 1. Mixed pre-reset and post-reset frames: raising the retention floor
@@ -2211,6 +2212,46 @@ fn post_roi_reset_preserves_settled_probe_suffix_and_prunes_pre_reset_frames() {
     assert!(should_clear_ir_after_rgb_roi_reset(false, false));
     assert!(should_clear_ir_after_rgb_roi_reset(true, false));
     assert!(!should_clear_ir_after_rgb_roi_reset(true, true));
+
+    // 6. Consumable-frame predicate matches take_valid_retained_suffix: a ring
+    //    whose newest frame is older than MAX_RETAINED_FRAME_AGE or failed its
+    //    rate floor is rejected so paired IR clears fail-closed.
+    let mut aged = raw_yuyv_stream(contracts::StreamRole::Rgb, partial_node, 40, 33_333);
+    aged.enable_probe_retention(RGB_BURST, 2);
+    for _ in 0..(1 + AE_WARMUP + RGB_BURST) {
+        aged.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    aged.health_admitted = true;
+    let now = std::time::Instant::now();
+    assert!(aged.has_consumable_retained_probe_frames_at(now));
+    assert!(
+        !aged.has_consumable_retained_probe_frames_at(
+            now + MAX_RETAINED_FRAME_AGE + std::time::Duration::from_millis(1)
+        ),
+        "stale newest retained RGB frame must not be reported consumable"
+    );
+    if let ProbeRetention::Enabled { frames, .. } = &mut aged.probe_retention {
+        let newest = frames.back_mut().expect("retained newest frame");
+        newest.rate_evidence = frame_provenance::DeliveredRateEvidence::new(
+            contracts::StreamRole::Rgb,
+            (30, 1),
+            (30, 1),
+            (15, 2),
+            97,
+            30,
+            6_000_000,
+            (5, 1),
+            200_000,
+            false,
+            &newest.sequence,
+            &newest.timestamp,
+        );
+    }
+    assert!(
+        !aged.has_consumable_retained_probe_frames_at(now),
+        "below-floor newest retained RGB frame must not be reported consumable"
+    );
 
     clear_parallel_startup_blocklist();
 }

@@ -4132,6 +4132,10 @@ impl<S> TrackedStream<S> {
     }
 
     fn has_consumable_retained_probe_frames(&self) -> bool {
+        self.has_consumable_retained_probe_frames_at(std::time::Instant::now())
+    }
+
+    fn has_consumable_retained_probe_frames_at(&self, now: std::time::Instant) -> bool {
         if !self.probe_retention_enabled()
             || self.recovery_epoch_pending
             || !self.current_window_meets_floor()
@@ -4145,7 +4149,11 @@ impl<S> TrackedStream<S> {
                 epoch,
                 tainted_by_corruption: false,
                 ..
-            } if !frames.is_empty() && *epoch == self.retention_epoch
+            } if *epoch == self.retention_epoch
+                && frames.back().is_some_and(|newest| {
+                    now.saturating_duration_since(newest.observed_at) <= MAX_RETAINED_FRAME_AGE
+                        && retained_frame_rate_ok(newest)
+                })
         )
     }
 
@@ -33119,10 +33127,12 @@ mod tests {
             live_target.contains("self.rgb.apply_post_roi_reset_warmup(reset_obs);"),
             "LivePairRateTarget must reset RGB AE warmup baseline after parallel-startup ROI change"
         );
+        let live_compact = live_target.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            live_target.contains("should_clear_ir_after_rgb_roi_reset(")
-                && live_target.contains("self.ir.stream.clear_retained_probe_frames();"),
-            "LivePairRateTarget must gate retained IR clearing on should_clear_ir_after_rgb_roi_reset after RGB ROI reset"
+            live_compact.contains(
+                "if should_clear_ir_after_rgb_roi_reset( self.rgb.ae_warmup_satisfied(), self.rgb.stream.has_consumable_retained_probe_frames(), ) { self.ir.stream.clear_retained_probe_frames(); }"
+            ),
+            "LivePairRateTarget must gate retained IR clearing on the unnegated should_clear_ir_after_rgb_roi_reset(ae_warmup_satisfied, has_consumable_retained_probe_frames) check"
         );
     }
 

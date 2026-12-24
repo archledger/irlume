@@ -60,6 +60,16 @@ regenerate scores from your own captures.
   photon-noise arms on LFW through the scorer contract, with the per-frame
   scores and a check against the recorded 2026-08-21 LFW scores
   (`docs/research/2026-10-21-vit-dim-room-cue-evaluation.md`).
+- `quantize_liveness_vit_selective.py --src <fp32.onnx> --out <out.onnx> [--mode hybrid-nbits8|skip-fc2-fp32]`:
+  reproducible post-GELU-exempt selective quantization builder for
+  `liveness_vit.onnx` (ADR-0013 amendment 2026-12-23). Quantizes the 60
+  non-`fc2` transformer `MatMul` projections with dynamic per-channel `QInt8`
+  and `reduce_range=True` (bit-exact across non-VNNI AVX2 and AVX-VNNI CPUs),
+  while keeping the 12 outlier-heavy post-GELU `fc2` projections out of INT8
+  activation quantization (`hybrid-nbits8`: 8-bit `MatMulNBits` `block_size=128`
+  `accuracy_level=4`, `85.81 MiB`; `skip-fc2-fp32`: FP32 `fc2`, `165.97 MiB`).
+  Requires `onnx`, `onnx-ir`, and `onnxruntime` (`1.32.0` used for the recorded
+  qualification artifact).
 
 Python deps: `numpy`, `opencv-python` (>= 4.6 for `FaceDetectorYN`),
 `onnxruntime`. Detection uses irlume's shipped YuNet file.

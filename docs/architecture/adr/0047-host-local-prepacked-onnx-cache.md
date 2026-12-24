@@ -249,3 +249,61 @@ Arch, Arch-git, and Fedora packaging.
   passing with byte-identical `packaging/systemd/irlumed.service`.
 - `scripts/check-packaging-parity.sh`, `apparmor_parser -QK`,
   `scripts/test-package-service-hooks.py`, and `scripts/test-ppa-service-hooks.py`.
+
+## Amendment 2026-12-23: `MatMulNBits` ORT `>= 1.32.0` prepack gate and ViT prepack self-test
+
+Testing 8-bit `MatMulNBits` (`accuracy_level=4`) graphs on ONNX Runtime
+`1.29.0` (`Intel N100`) uncovered a prepack-reload defect: raw in-memory loads
+scored `50/50` valid outputs, whereas loading the exported external prepacked
+`.onnx` + `.onnx.data` files returned `NaN`. The same prepacked artifacts
+reloaded cleanly and matched bit-for-bit across hosts under ONNX Runtime
+`1.32.0`.
+
+Two layers of protection are added so prepacked caching stays fail-safe across
+both `models-v1` and future `MatMulNBits`-bearing `models-v2` weights:
+
+1. **ONNX Runtime `>= 1.32.0` version gate for `MatMulNBits` graphs:**
+   `ort_supports_matmul_nbits_prepack` enforces strict SemVer 2.0 comparison
+   against `1.32.0` (accepting `1.32.0+build` and `1.32.1-rc.1`, failing closed
+   on `1.32.0` pre-releases and malformed version strings). Node scanning
+   inspects `NodeProto.op_type` (field `4`) across the root graph, nested
+   subgraphs (`AttributeProto.g` / `AttributeProto.graphs`), `TrainingInfoProto`
+   (`initialization` / `algorithm`), and `FunctionProto` (`node` /
+   `attribute_proto`):
+   - **Pre-export fast check (`onnx_proto_has_matmul_nbits`):** skips tensor
+     payload bytes in O(1) so ORT `< 1.32.0` hosts reject `MatMulNBits` source
+     graphs before creating `.tmp-*` staging directories, writing exported
+     weights, or consuming the verified in-memory source buffer.
+   - **Post-export defense-in-depth (`inspect_exported_artifact`):** rejects
+     publishing any staged artifact whose exported graph contains `MatMulNBits`
+     on ORT `< 1.32.0`.
+   - **Warm-hit legacy purge (`verify_cached_entry`):** on ORT `< 1.32.0`,
+     re-validates cached `model.onnx` and rejects and purges any pre-existing
+     `MatMulNBits` cache entry before `load_prepacked` is invoked (zero
+     additional work on ORT `>= 1.32.0`).
+2. **Cold-build finite-output self-test (`PadVit::verify_prepacked_output`) and
+   fail-closed logit validation (`vit_p_spoof`):**
+   Before publishing a freshly exported ViT prepacked cache entry
+   (`load_or_build_cached_with_verify`), `irlumed` runs one deterministic
+   textured `64x64` synthetic RGB frame through `PadVit::verify_prepacked_output`
+   and rejects any error, non-finite value, or out-of-range score outside
+   `[0.0, 1.0]`. Running the probe on cold builds prior to `rename_at` blocks
+   corrupt cache entries from ever being published for a `(model, ORT version,
+   ORT build, CPU ISA)` tuple while preserving ADR-0047's `47.0 MiB` idle
+   pre-auth `VmRSS`, `412 ms` warm startup, `IRLUME_MODEL_PREFETCH=0`, and `2x
+   MemAvailable` RAM headroom guard on warm hits. In parallel, `vit_p_spoof`
+   requires exact 2-logit output and rejects non-finite logits or scores on
+   every inference instead of returning `Ok(NaN)`.
+
+Additional acceptance tests:
+- `crates/irlume-vision/src/lib.rs`:
+  `vit_p_spoof_rejects_non_finite_and_bounds_valid_logits`,
+  `pad_vit_verify_prepacked_output_accepts_finite_and_rejects_corrupt_logits`,
+  and `prepacked_heavy_models_match_memory_load_bit_for_bit` (exercising
+  `PadVit::verify_prepacked_output` on the real model).
+- `crates/irlume-daemon/src/onnx_cache.rs`:
+  `ort_supports_matmul_nbits_prepack_enforces_1_32_floor`,
+  `protobuf_validator_detects_matmul_nbits_in_graph_subgraphs_and_functions`,
+  `load_or_build_cached_rejects_matmul_nbits_below_ort_1_32_and_accepts_at_1_32`,
+  and `cold_build_verify_staged_failure_prevents_publish_and_warm_hit_skips_reverify`.
+

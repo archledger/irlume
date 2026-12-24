@@ -5,6 +5,23 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- Reject non-finite or non-2-logit ViT PAD outputs in `vit_p_spoof`, run a
+  deterministic synthetic finite-output self-test
+  (`PadVit::verify_prepacked_output`) on cold prepacked RGB PAD cache builds
+  before promoting `<cache_key>`, and gate ADR-0047 prepacked caching of
+  `MatMulNBits` graphs on ONNX Runtime `>= 1.32.0` (pre-export fast check,
+  post-export validation, and warm-hit legacy purge) with automatic in-memory
+  fallback on older runtimes (`ADR-0047` amendment 2026-12-23).
+
+### Added
+
+- Add `benchmarks/pad-candidates/quantize_liveness_vit_selective.py` and the
+  `ADR-0013` 2026-12-23 qualification amendment documenting selective
+  post-GELU-exempt INT8 quantization (`hybrid_qint8_60_nbits8_12fc2`,
+  `85.81 MiB`) ahead of immutable `models-v2` publication.
+
 ### Fixed
 
 - Make the paired BRIO hot-reopen test wait for RGB readiness, keep mouse

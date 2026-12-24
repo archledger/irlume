@@ -259,3 +259,78 @@ liveness and policy gates still apply.
 
 This clarifies existing startup and availability behavior. It changes no
 defaults, operating points, recorded measurements or runtime policy.
+
+## Amendment 2026-12-23: selective post-GELU-exempt INT8 quantization qualification
+
+Offline and live hardware qualification evaluated 16 CPU quantization schemes
+derived strictly from the shipped `models-v1` `liveness_vit.onnx` (`327.53 MiB`,
+SHA-256 `c7f8a6f3054b11f9719f5e24d37ec227721608fff8b90373c6c3e7659864161c`)
+across four x86-64 CPUs (`Ryzen 7 5700G` non-VNNI AVX2, `Core Ultra 7 258V`
+AVX-VNNI, `Core i5-1335U` AVX-VNNI, `Intel N100` AVX-VNNI), `5,816` strictly
+held-out offline face images scored through production `irlume_vision::{Detector,
+PadVit}`, and `105` owner-attended live webcam frames (`21` five-frame ADR-0013
+windows across three cameras).
+
+Rejected schemes (NO-GO):
+- Static QDQ (`U8S8`): ViT activation collapse (`mean|d| = 0.056-0.087`,
+  `max|d| = 0.165`, `100%` APCER on the 50-frame OULU-NPU pilot).
+- All-72 dynamic INT8 (`dyn_qint8_mm_rr`): systematic `-0.0064` downward
+  `p_spoof` bias (`+30` extra missed spoofs, `+12` prints, `-0.0190` ROC-AUC on
+  `OULU-NPU`; `-0.0131` ROC-AUC and `+33` genuine denials on `CASIA-FASD test`).
+  Activation profiling isolated the root cause to `27-160 sigma` post-GELU
+  positive outliers entering the 12 MLP `fc2` down-projections (peaking at
+  `+46.16` with `std = 0.289` in `layer.6`), which causes per-tensor
+  `DynamicQuantizeLinear` to compress `99.9%` of activations into ~10 integer
+  levels.
+- Universal `QInt8` with `reduce_range=False`: measured up to `0.0244`
+  cross-ISA `p_spoof` divergence between non-VNNI AVX2 (`5700G`) and AVX-VNNI
+  (`258V`) from 16-bit `VPMADDUBSW` saturation. `reduce_range=True` produced
+  bit-exact (`0.0000000` delta) outputs across both ISAs on ONNX Runtime
+  `1.32.0`.
+- `QUInt8` weights and 4-bit / `accuracy_level=1` `MatMulNBits`: `QUInt8` drops
+  to `1.16x` on Alder/Raptor Lake AVX-VNNI (`U8S8` native `VPDPBUSD`); 8-bit
+  `accuracy_level=1` runs slower than FP32 (`0.64-0.82x`); 4-bit regresses
+  fidelity without meaningful speedup (`0.94-1.16x`).
+
+Qualified candidate (`hybrid_qint8_60_nbits8_12fc2`, reproducible via
+`benchmarks/pad-candidates/quantize_liveness_vit_selective.py --mode hybrid-nbits8`):
+- Structure: 60 non-`fc2` transformer `MatMul` ops in dynamic per-channel
+  `QInt8` (`reduce_range=True`), 12 post-GELU `fc2` `MatMul` ops in weight-only
+  8-bit `MatMulNBits` (`block_size=128`, `accuracy_level=4`, FP32 activations),
+  and patch `Conv`, attention `QK^T`/`AV`, `LayerNorm`, `Softmax`, `GELU`, and
+  `/classifier/Gemm` kept in FP32.
+- Footprint and speed (ADR-0047 prepacked on ONNX Runtime `1.32.0`): `85.81 MiB`
+  raw (`-73.8%` vs `327.53 MiB`), `168.5 MiB` prepacked `.onnx.data` (`-74.1%`
+  vs `651.4 MiB`), `402.5 MiB` peak single-session RSS on `258V` (vs
+  `1,491.8 MiB` FP32), `3.1-4.6x` faster warm prepack load, and `1.44-1.73x`
+  interleaved p50 speedup (`52.9 ms` `258V`, `67.8-72.1 ms` `5700G`,
+  `90.0-138.9 ms` `1335U`, `169.8-189.2 ms` `N100`).
+- Offline `0.55` parity (`5,816` held-out frames):
+  - `OULU-NPU` (`1,701` full-res frames: `343` genuine, `642` print, `716`
+    display): `0` extra missed spoofs (`-22` additional spoofs caught; print
+    APCER `73.68% -> 72.27%`), `0.00%` genuine BPCER, `ROC-AUC 0.8860` vs
+    `0.8883` FP32, `Pearson r = 0.9982`.
+  - `LFW` (`2,115` frames across all `423` identities with >= 5 images):
+    five-frame median BPCER `1.42%` (`6/423`) vs `0.95%` (`4/423`) FP32; the
+    `+2` flipped identities had FP32 medians of `0.54993` and `0.54547`, with
+    zero flips below `0.545`.
+  - `CASIA-FASD test` (`2,000` held-out tight crops): APCER `46.20% -> 45.30%`
+    (`+2` missed / `-11` gained), `ROC-AUC 0.6173 -> 0.6215`.
+- Live webcam side-by-side qualification (`7` runs, `105` frames, `21`
+  five-frame windows across Logitech BRIO `800x600`, ASUS FHD `640x480`, and
+  ThinkPad Integrated `640x480`): `105/105` (`100%`) per-frame parity and
+  `21/21` (`100%`) five-frame window parity at `0.55` (`12/12` genuine windows
+  PASS, max genuine frame `0.4745`; `9/9` phone-screen spoof windows DENY,
+  minimum spoof five-frame median `0.5927` vs `0.5901` FP32; overall
+  `mean|d| = 0.00414`, `max|d| = 0.01348`; live inference speedup
+  `1.39-1.78x`). Live physical paper-print spoofs were not re-run in this pass
+  (offline `OULU-NPU` covered `642` print frames with `0` additional misses
+  relative to FP32, print APCER `73.68% -> 72.27%`).
+
+Decision: the `0.55` threshold and five-frame median rule remain unchanged.
+`models-v1` remains immutable. The qualified `hybrid_qint8_60_nbits8_12fc2`
+artifact (SHA-256
+`bd97ec01fc990f22b825f51005c883a5f073cdd6c78bcd2a688b3493cf261cbd`) is cleared
+for immutable `models-v2` release publication once the ADR-0047 prepack safety
+gates (amendment 2026-12-23) are merged.
+

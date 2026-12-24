@@ -656,6 +656,16 @@ fn load_recognizer_for_engine(
                 if let Some(cfg) = cache_ctx.config.clone() {
                     match irlume_auth::ort_runtime_identity() {
                         Ok((ort_ver, ort_build)) => {
+                            if !onnx_cache::ort_supports_matmul_nbits_prepack(ort_ver)
+                                && onnx_cache::onnx_proto_has_matmul_nbits(model.bytes())
+                            {
+                                let reason = onnx_cache::matmul_nbits_ort_floor_reason(ort_ver);
+                                jout_notice!(
+                                    "irlumed: prepacked ONNX cache fallback for recognizer ({reason}); loading in-memory"
+                                );
+                                cache_ctx.record_fallback(reason);
+                                return irlume_auth::Engine::load_with_weights(detector, &model);
+                            }
                             let mut held = Some(model);
                             let outcome = onnx_cache::load_or_build_cached(
                                 &cfg,
@@ -839,7 +849,7 @@ fn try_load_warm_cached_vit_pad(
         }
         Ok(model)
     };
-    match onnx_cache::load_or_build_cached(
+    match onnx_cache::load_or_build_cached_with_verify(
         &cfg,
         onnx_cache::HeavyRole::RgbPad,
         &sha256,
@@ -849,6 +859,7 @@ fn try_load_warm_cached_vit_pad(
         read_source,
         irlume_auth::PadVit::export_prepacked_model,
         irlume_auth::PadVit::load_from_prepacked_file,
+        irlume_auth::PadVit::verify_prepacked_output,
     ) {
         Ok(outcome) => {
             jout_info!(
@@ -905,8 +916,18 @@ fn try_build_cold_cached_vit_pad(
             return Err(Some(model));
         }
     };
+    if !onnx_cache::ort_supports_matmul_nbits_prepack(ort_ver)
+        && onnx_cache::onnx_proto_has_matmul_nbits(model.bytes())
+    {
+        let reason = onnx_cache::matmul_nbits_ort_floor_reason(ort_ver);
+        jout_notice!(
+            "irlumed: prepacked ONNX cache fallback for RGB PAD ({reason}); loading in-memory"
+        );
+        cache_ctx.record_fallback(reason);
+        return Err(Some(model));
+    }
     let mut held = Some(model);
-    match onnx_cache::load_or_build_cached(
+    match onnx_cache::load_or_build_cached_with_verify(
         &cfg,
         onnx_cache::HeavyRole::RgbPad,
         &sha256,
@@ -920,6 +941,7 @@ fn try_build_cold_cached_vit_pad(
         },
         irlume_auth::PadVit::export_prepacked_model,
         irlume_auth::PadVit::load_from_prepacked_file,
+        irlume_auth::PadVit::verify_prepacked_output,
     ) {
         Ok(outcome) => {
             jout_info!(

@@ -12,6 +12,29 @@ pub(super) enum PreparedGroup {
     Refused(Outcome),
 }
 
+/// Deferred teardown of a grouped sequential batch's final IR session
+/// (ADR-0027 amendment 2026-12-24). Dropping this guard stops the IR stream,
+/// closes metadata, restores the emitter (or retains on unconfirmed shutdown),
+/// and reports `TraceStage::SequentialIrRelease`.
+pub(super) struct DeferredSequentialIrRelease<'c, 'd> {
+    session: Option<irlume_camera::IrSession<'c>>,
+    diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+}
+
+impl Drop for DeferredSequentialIrRelease<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let started = Instant::now();
+            drop(session);
+            emit_batch_phase(
+                self.diagnostics,
+                irlume_camera::SequentialBatchPhase::IrRelease,
+                started.elapsed(),
+            );
+        }
+    }
+}
+
 pub(super) fn eligible(
     mode: &CaptureModeSelection,
     has_ir: bool,
@@ -153,10 +176,11 @@ pub(super) fn emit_batch_phase(
 }
 
 /// Run a grouped route's evaluation of its collected samples inside the
-/// `GroupedEvaluation` stage, reported once whatever the result. The batch
-/// released its sessions before returning, so this lies inside
-/// `Finalization`; the rest of that interval is the final matching, camera
-/// handle close and lease release.
+/// `GroupedEvaluation` stage, reported once whatever the result. Routes that
+/// release their sessions before returning place this inside `Finalization`;
+/// the grouped sequential pair route defers `SequentialIrRelease` until after
+/// decision delivery (ADR-0027 amendment 2026-12-24), so `Finalization` starts
+/// after that release.
 pub(super) fn in_grouped_evaluation<T>(
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     evaluate: impl FnOnce() -> T,
@@ -723,32 +747,38 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "mirrors the existing scoped authentication attempt"
     )]
-    pub(super) fn authenticate_grouped_once(
+    pub(super) fn authenticate_grouped_once<'c, 'd>(
         &mut self,
         enr: &irlume_core::storage::Enrollment,
         purpose: AuthenticationPurpose,
         service: Option<&str>,
-        cameras: &(irlume_camera::RgbCamera, irlume_camera::IrCamera),
+        cameras: &'c (irlume_camera::RgbCamera, irlume_camera::IrCamera),
         mode: &CaptureModeSelection,
         operation: &irlume_camera::lease::CameraOperationSession,
         deadline: Instant,
-        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-    ) -> irlume_common::Result<Outcome> {
+        diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> (
+        irlume_common::Result<Outcome>,
+        Option<DeferredSequentialIrRelease<'c, 'd>>,
+    ) {
         self.begin_grouped_attempt();
         if Instant::now() >= deadline {
-            return Ok(expired());
+            return (Ok(expired()), None);
         }
-        let contract = mode.runtime_contract.as_ref().ok_or_else(|| {
-            irlume_common::Error::Hardware(
-                "grouped capture requires an exact runtime contract".into(),
-            )
-        })?;
+        let contract = match mode.runtime_contract.as_ref() {
+            Some(contract) => contract,
+            None => {
+                return (
+                    Err(irlume_common::Error::Hardware(
+                        "grouped capture requires an exact runtime contract".into(),
+                    )),
+                    None,
+                );
+            }
+        };
         let control = self.capture_control();
         self.emit_capture_setup(diagnostics);
         let started = Instant::now();
-        // When the IR session was released: the batch returns only after the
-        // worker's call in flight, which the capture marker reports apart.
-        let ir_released = std::cell::Cell::new(None);
         // The RGB half of every sample depends on its RGB frame alone, so it
         // runs while the IR session captures; the detector and the ViT
         // session are the worker's until the batch returns. When the IR phase
@@ -771,7 +801,8 @@ impl Engine {
             cancelled: self.request_cancelled.clone(),
             deadline: self.authentication_deadline,
         };
-        let batch = irlume_camera::capture_sequential_batch_overlapped(
+        let session_released = std::cell::Cell::new(false);
+        let batch = irlume_camera::capture_sequential_batch_overlapped_deferred(
             &cameras.0,
             &cameras.1,
             contract,
@@ -782,27 +813,39 @@ impl Engine {
             },
             &control,
             &|phase, elapsed| {
-                if phase == irlume_camera::SequentialBatchPhase::IrRelease {
-                    ir_released.set(Some(Instant::now()));
+                if matches!(
+                    phase,
+                    irlume_camera::SequentialBatchPhase::RgbRelease
+                        | irlume_camera::SequentialBatchPhase::IrRelease
+                ) {
+                    session_released.set(true);
                 }
                 emit_batch_phase(diagnostics, phase, elapsed);
             },
             move |frames, stop| rgb_half.precompute(frames, &|| stop.requested(), diagnostics),
         );
         let returned = Instant::now();
-        // A completed batch opened and released both streams; a failed one
-        // may have opened none.
-        if batch.is_ok() {
-            self.arm_finalization();
-        }
-        let (samples, halves) = batch?;
+        let irlume_camera::DeferredSequentialBatch {
+            pairs: samples,
+            overlapped: halves,
+            ir_session,
+        } = match batch {
+            Ok(batch) => batch,
+            Err(error) => {
+                if session_released.get() {
+                    self.arm_finalization();
+                }
+                return (Err(error), None);
+            }
+        };
+        let deferred = DeferredSequentialIrRelease {
+            session: Some(ir_session),
+            diagnostics,
+        };
         irlume_common::dlog!(
-            "[assessment-stage] grouped-capture: pairs={} elapsed={}ms after-ir-release={}ms",
+            "[assessment-stage] grouped-capture: pairs={} elapsed={}ms deferred-ir-release=true",
             samples.len(),
-            returned.duration_since(started).as_millis(),
-            ir_released.get().map_or(0, |released: Instant| returned
-                .saturating_duration_since(released)
-                .as_millis())
+            returned.duration_since(started).as_millis()
         );
         let samples: Vec<_> = samples
             .into_iter()
@@ -815,7 +858,7 @@ impl Engine {
             .collect();
         let registration =
             crate::calibrated_registration_for_live_pair(enr, &self.current_binding()).cloned();
-        let prepared = in_grouped_evaluation(diagnostics, || {
+        let prepared = match in_grouped_evaluation(diagnostics, || {
             self.evaluate_grouped_samples_with(
                 samples,
                 deadline,
@@ -841,7 +884,7 @@ impl Engine {
                                 sequential: true,
                                 pair_sequential_retried: false,
                                 rgb_hard_retried: false,
-                                held_sessions: false,
+                                held_sessions: true,
                                 ir_ms: None,
                                 rgb_pad_score,
                                 ir_to_rgb_registration: registration.clone(),
@@ -854,21 +897,37 @@ impl Engine {
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
                 Instant::now,
             )
-        })?;
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(deferred);
+                self.arm_finalization();
+                return (Err(error), None);
+            }
+        };
         match prepared {
-            PreparedGroup::Refused(outcome) => Ok(outcome),
+            PreparedGroup::Refused(outcome) => (Ok(outcome), Some(deferred)),
             PreparedGroup::Ready(a) => {
                 if Instant::now() >= deadline {
                     self.vit_scores.clear();
-                    return Ok(expired());
+                    return (Ok(expired()), Some(deferred));
                 }
                 let outcome =
                     self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
                 self.vit_scores.clear();
-                if Instant::now() >= deadline {
-                    return Ok(expired());
+                match outcome {
+                    Err(error) => {
+                        drop(deferred);
+                        self.arm_finalization();
+                        (Err(error), None)
+                    }
+                    Ok(outcome) => {
+                        if Instant::now() >= deadline {
+                            return (Ok(expired()), Some(deferred));
+                        }
+                        (Ok(outcome), Some(deferred))
+                    }
                 }
-                outcome
             }
         }
     }

@@ -2169,11 +2169,13 @@ fn vit_pad_evidence_consumes_a_precomputed_answer_only_where_the_model_would_run
 fn the_grouped_route_wires_each_half_to_its_own_sample() {
     let grouped = include_str!("../grouped_auth.rs");
     let attempt = grouped
-        .split("pub(super) fn authenticate_grouped_once(")
+        .split("pub(super) fn authenticate_grouped_once<'c, 'd>(")
         .nth(1)
         .and_then(|rest| rest.split("\n    pub(super) fn ").next())
         .expect("authenticate_grouped_once");
     for wiring in [
+        "capture_sequential_batch_overlapped_deferred(",
+        "DeferredSequentialIrRelease {",
         "rgb_half.precompute(frames, &|| stop.requested(), diagnostics)",
         ".chain(std::iter::repeat_with(|| None))",
         "match half_for_frame(half, rgb.captured) {",
@@ -2671,4 +2673,325 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
             "drop-session"
         ]
     );
+}
+
+/// ADR-0027 amendment 2026-12-24: grouped sequential authentication delivers
+/// its final outcome before dropping the deferred IR release handle, releases
+/// the handle before a retry begins, and drops without delivering when a grant
+/// expires or the request is cancelled.
+#[test]
+fn grouped_deferred_ir_release_delivers_before_teardown_and_releases_before_retry() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let _guard = env_guard();
+    struct DeferredIrGuard {
+        label: &'static str,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+    impl Drop for DeferredIrGuard {
+        fn drop(&mut self) {
+            self.events
+                .borrow_mut()
+                .push(format!("release:{}", self.label));
+        }
+    }
+
+    // 1. Final granted outcome: deliver runs strictly before deferred IR release.
+    {
+        let mut shared = shared();
+        shared.engine.last_release_cost = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            10_000,
+            &mut costliest,
+            |_| {
+                events.borrow_mut().push("attempt:1".into());
+                (
+                    Ok(Outcome::grant(0.95, "granted")),
+                    false,
+                    Some(DeferredIrGuard {
+                        label: "attempt-1",
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || now,
+        );
+        let delivered_events = Rc::clone(&events);
+        let outcome = shared
+            .engine
+            .deliver_then_release(result, deferred, &mut |_engine, outcome| {
+                assert!(outcome.granted);
+                delivered_events.borrow_mut().push("deliver:grant".into());
+            })
+            .expect("granted");
+        assert!(outcome.granted);
+        assert_eq!(
+            *events.borrow(),
+            ["attempt:1", "deliver:grant", "release:attempt-1"]
+        );
+    }
+
+    // 2. Retryable attempt 1 followed by granted attempt 2: attempt 1 releases
+    //    IR strictly before attempt 2 starts, and attempt 2 delivers before
+    //    releasing its deferred IR handle.
+    {
+        let mut shared = shared();
+        shared.engine.last_release_cost = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let clock = Cell::new(Instant::now());
+        let deadline = clock.get() + Duration::from_secs(15);
+        let attempt = Cell::new(0u32);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            15_000,
+            &mut costliest,
+            |_| {
+                let n = attempt.get() + 1;
+                attempt.set(n);
+                events.borrow_mut().push(format!("attempt:{n}"));
+                clock.set(clock.get() + Duration::from_millis(500));
+                let outcome = if n == 1 {
+                    Outcome::deny(OutcomeKind::NoFace, "no face")
+                } else {
+                    Outcome::grant(0.95, "granted")
+                };
+                (
+                    Ok(outcome),
+                    false,
+                    Some(DeferredIrGuard {
+                        label: if n == 1 { "attempt-1" } else { "attempt-2" },
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || clock.get(),
+        );
+        let delivered_events = Rc::clone(&events);
+        let outcome = shared
+            .engine
+            .deliver_then_release(result, deferred, &mut |_engine, outcome| {
+                assert!(outcome.granted);
+                delivered_events.borrow_mut().push("deliver:grant".into());
+            })
+            .expect("granted on retry");
+        assert!(outcome.granted);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "attempt:1",
+                "release:attempt-1",
+                "attempt:2",
+                "deliver:grant",
+                "release:attempt-2"
+            ]
+        );
+    }
+
+    // 3. Expired grant releases IR immediately and never calls `deliver`.
+    {
+        let mut shared = shared();
+        shared.engine.last_release_cost = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let deadline = start + Duration::from_secs(2);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            2_000,
+            &mut costliest,
+            |_| {
+                events.borrow_mut().push("attempt:1".into());
+                clock.set(deadline + Duration::from_millis(1));
+                (
+                    Ok(Outcome::grant(0.95, "granted")),
+                    false,
+                    Some(DeferredIrGuard {
+                        label: "attempt-1",
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || clock.get(),
+        );
+        assert!(deferred.is_none());
+        let delivered_events = Rc::clone(&events);
+        let err = shared
+            .engine
+            .deliver_then_release(result, deferred, &mut |_engine, _| {
+                delivered_events
+                    .borrow_mut()
+                    .push("deliver:unexpected".into());
+            })
+            .unwrap_err();
+        assert!(matches!(err, irlume_common::Error::DeadlineExpired));
+        assert_eq!(*events.borrow(), ["attempt:1", "release:attempt-1"]);
+    }
+
+    // 4. Final non-retryable refusal delivers before dropping deferred IR, and
+    //    Finalization is armed strictly after the deferred drop.
+    {
+        let mut shared = shared();
+        *shared.engine.finalization_started.lock().unwrap() = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            10_000,
+            &mut costliest,
+            |_| {
+                events.borrow_mut().push("attempt:1".into());
+                (
+                    Ok(Outcome::deny(OutcomeKind::Spoof, "spoof detected")),
+                    false,
+                    Some(DeferredIrGuard {
+                        label: "refusal",
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || now,
+        );
+        assert!(shared.engine.finalization_started.lock().unwrap().is_none());
+        let delivered_events = Rc::clone(&events);
+        let outcome = shared
+            .engine
+            .deliver_then_release(result, deferred, &mut |_engine, outcome| {
+                assert!(!outcome.granted);
+                delivered_events.borrow_mut().push("deliver:refusal".into());
+            })
+            .expect("refusal outcome");
+        assert!(!outcome.granted);
+        assert!(shared.engine.finalization_started.lock().unwrap().is_some());
+        assert_eq!(
+            *events.borrow(),
+            ["attempt:1", "deliver:refusal", "release:refusal"]
+        );
+    }
+
+    // 5. Cancellation or hardware error drops deferred IR without invoking `deliver`.
+    for is_cancel in [true, false] {
+        let mut shared = shared();
+        shared.engine.last_release_cost = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            10_000,
+            &mut costliest,
+            |_| {
+                events.borrow_mut().push("attempt:1".into());
+                let err = if is_cancel {
+                    irlume_common::Error::Preempted("cancelled".into())
+                } else {
+                    irlume_common::Error::Hardware("stale lease".into())
+                };
+                (
+                    Err(err),
+                    false,
+                    Some(DeferredIrGuard {
+                        label: "err-ir",
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || now,
+        );
+        assert!(deferred.is_none());
+        let delivered_events = Rc::clone(&events);
+        let err = shared
+            .engine
+            .deliver_then_release(result, deferred, &mut |_engine, _| {
+                delivered_events
+                    .borrow_mut()
+                    .push("deliver:unexpected".into());
+            })
+            .unwrap_err();
+        if is_cancel {
+            assert!(matches!(err, irlume_common::Error::Preempted(_)));
+        } else {
+            assert!(matches!(err, irlume_common::Error::Hardware(_)));
+        }
+        assert_eq!(*events.borrow(), ["attempt:1", "release:err-ir"]);
+    }
+
+    // 6. Slow deferred release that eats past `costliest_capture` settles
+    //    cleanly instead of launching a doomed retry Attempt 2.
+    {
+        struct SlowDropGuard {
+            clock: Rc<Cell<Instant>>,
+            release_cost: Duration,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+        impl Drop for SlowDropGuard {
+            fn drop(&mut self) {
+                self.clock.set(self.clock.get() + self.release_cost);
+                self.events.borrow_mut().push("slow-release".into());
+            }
+        }
+        let mut shared = shared();
+        shared.engine.last_release_cost = None;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut costliest = Duration::ZERO;
+        let start = Instant::now();
+        let clock = Rc::new(Cell::new(start));
+        // Window 10 s; attempt 1 takes 4 s (6 s left >= 1.8 s floor + 4 s = 5.8 s -> retry admitted),
+        // then actual release takes 2.5 s leaving 3.5 s < 4 s costliest_capture -> settles without attempt 2!
+        let deadline = start + Duration::from_secs(10);
+        let clock_for_attempt = Rc::clone(&clock);
+        let clock_for_now = Rc::clone(&clock);
+        let (result, _, deferred) = shared.engine.authentication_attempt_loop_with(
+            deadline,
+            10_000,
+            &mut costliest,
+            |_| {
+                events.borrow_mut().push("attempt".into());
+                clock_for_attempt.set(clock_for_attempt.get() + Duration::from_secs(4));
+                (
+                    Ok(Outcome::deny(OutcomeKind::NoFace, "no face")),
+                    false,
+                    Some(SlowDropGuard {
+                        clock: Rc::clone(&clock_for_attempt),
+                        release_cost: Duration::from_millis(2500),
+                        events: Rc::clone(&events),
+                    }),
+                )
+            },
+            || clock_for_now.get(),
+        );
+        assert!(
+            deferred.is_none(),
+            "slow release already dropped deferred handle"
+        );
+        let outcome = result.expect("settles with refusal instead of doomed retry");
+        assert_eq!(outcome.kind, OutcomeKind::NoFace);
+        assert_eq!(*events.borrow(), ["attempt", "slow-release"]);
+        shared.engine.last_release_cost = None;
+    }
+
+    // 7. Wiring check: grouped_cams branch passes deferred IR through
+    //    `deliver_then_release` in lib.rs, and grouped_auth re-arms
+    //    Finalization on post-release batch errors.
+    let lib = include_str!("../lib.rs");
+    let grouped_branch = lib
+        .split("if let Some(cameras) = grouped_cams {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n        if held_cams.is_none()").next())
+        .expect("grouped_cams branch");
+    assert!(grouped_branch.contains("engine.authenticate_grouped_once("));
+    assert!(grouped_branch.contains("return self.deliver_then_release(result, deferred, deliver);"));
+    let grouped_src = include_str!("../grouped_auth.rs");
+    assert!(grouped_src
+        .contains("if session_released.get() {\n                    self.arm_finalization();"));
 }

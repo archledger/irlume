@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 use super::{
-    CaptureControl, Frame, IrCamera, IrCaptureStats, Progress, RgbCamera, RgbSession,
+    CaptureControl, Frame, IrCamera, IrCaptureStats, IrSession, Progress, RgbCamera, RgbSession,
     RuntimePairContract,
 };
 use irlume_common::{Error, Result};
@@ -151,6 +151,73 @@ impl OverlapStop<'_> {
 /// The pairs of an overlapped batch and its worker's result, `None` when the
 /// worker never ran (see [`capture_sequential_batch_overlapped`]).
 pub type OverlappedBatch<W> = (Vec<(Frame, Frame, IrCaptureStats)>, Option<W>);
+
+/// Validated sequential batch pairs, optional RGB overlap worker output, and
+/// the still-open final [`IrSession`] held for post-decision teardown
+/// (ADR-0027 amendment 2026-12-24).
+pub struct DeferredSequentialBatch<'a, W> {
+    /// Ordered, validated `(RGB, IR, IrCaptureStats)` sample pairs.
+    pub pairs: Vec<(Frame, Frame, IrCaptureStats)>,
+    /// Output of the RGB overlap worker, or `None` if the thread could not start.
+    pub overlapped: Option<W>,
+    /// Still-open final IR streaming session to drop after decision delivery.
+    pub ir_session: IrSession<'a>,
+}
+
+/// [`capture_sequential_batch_overlapped`] that returns the validated batch's
+/// final [`IrSession`] instead of dropping it before evaluation, so the caller
+/// can deliver a final decision before paying IR `STREAMOFF` and emitter
+/// restoration (ADR-0027 amendment 2026-12-24).
+///
+/// The RGB session is still fully released (`SequentialBatchPhase::RgbRelease`)
+/// strictly before the IR session opens, the RGB overlap worker joins before
+/// validation, and every error, overlap-worker panic, cancellation, deadline,
+/// contract, ordering, pair-gap, or lease failure drops the IR session
+/// immediately (emitting `SequentialBatchPhase::IrRelease`) before returning
+/// `Err` or resuming the panic.
+///
+/// # Errors
+/// The errors of [`capture_sequential_batch_with_control`].
+///
+/// # Panics
+/// Resumes a panic of `overlap` once the IR session has been released.
+pub fn capture_sequential_batch_overlapped_deferred<'a, W: Send>(
+    rgb: &RgbCamera,
+    ir: &'a IrCamera,
+    contract: &RuntimePairContract,
+    request: SequentialBatchRequest,
+    control: &CaptureControl,
+    observe: &dyn Fn(SequentialBatchPhase, Duration),
+    overlap: impl FnOnce(&[Frame], &OverlapStop<'_>) -> W + Send,
+) -> Result<DeferredSequentialBatch<'a, W>> {
+    let (pairs, overlapped, ir_session) = capture_batch_overlapped_deferred_with(
+        request,
+        contract,
+        (
+            || rgb.session_with_control(control),
+            |session| session.denoised(),
+        ),
+        (
+            || ir.session_with_control_and_startup(control, super::IrSessionStartup::Adaptive),
+            |session| session.capture_with_stats(),
+        ),
+        Instant::now,
+        control,
+        || {
+            rgb.lease
+                .require_endpoint(&rgb.device)
+                .and_then(|()| ir.lease.require_endpoint(&ir.device))
+                .map_err(|error| Error::Hardware(error.to_string()))
+        },
+        observe,
+        Some(overlap),
+    )?;
+    Ok(DeferredSequentialBatch {
+        pairs,
+        overlapped,
+        ir_session,
+    })
+}
 
 /// [`capture_sequential_batch_observed`] that also runs `overlap` over the
 /// RGB samples while the IR session captures, so work that depends only on
@@ -664,6 +731,101 @@ pub(super) fn capture_batch_overlapped_with<R, I, W: Send>(
         None => (ir_phase(), None),
     };
     let ir = ir?;
+    let pairs = validate_sequential_batch_pairs(rgb, ir, request, contract, &checkpoint, live)?;
+    Ok((pairs, overlapped))
+}
+
+pub(super) type DeferredOverlappedBatch<W, I> = (Vec<(Frame, Frame, IrCaptureStats)>, Option<W>, I);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the camera boundaries stay injectable for the scripted batch tests"
+)]
+pub(super) fn capture_batch_overlapped_deferred_with<R, I, W: Send>(
+    request: SequentialBatchRequest,
+    contract: &RuntimePairContract,
+    rgb: (
+        impl FnOnce() -> Result<R>,
+        impl FnMut(&mut R) -> Result<Frame>,
+    ),
+    ir: (
+        impl FnOnce() -> Result<I>,
+        impl FnMut(&mut I) -> Result<(Frame, IrCaptureStats)>,
+    ),
+    now: impl Fn() -> Instant,
+    control: &CaptureControl,
+    live: impl FnOnce() -> Result<()>,
+    observe: &dyn Fn(SequentialBatchPhase, Duration),
+    overlap: Option<impl FnOnce(&[Frame], &OverlapStop<'_>) -> W + Send>,
+) -> Result<DeferredOverlappedBatch<W, I>> {
+    if !(1..=5).contains(&request.pairs) {
+        return Err(Error::Hardware(
+            "sequential batch requires one through five pairs".into(),
+        ));
+    }
+    let checkpoint = || {
+        control.check()?;
+        if now() >= request.deadline {
+            Err(Error::Hardware("sequential batch deadline expired".into()))
+        } else {
+            Ok(())
+        }
+    };
+    // RGB still owns and drops its stream strictly before IR opens. IR stays
+    // open across overlap join and validation only on the success path; any
+    // capture, overlap-panic, validation, deadline, cancellation, or lease
+    // failure drops the IR session immediately and emits `IrRelease`.
+    let rgb = collect_phase(request.pairs, rgb, &checkpoint, RGB_PHASES, observe)?;
+    struct DeferredIrGuard<'o, I> {
+        session: Option<I>,
+        observe: &'o dyn Fn(SequentialBatchPhase, Duration),
+    }
+    impl<I> Drop for DeferredIrGuard<'_, I> {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take() {
+                let released = Instant::now();
+                drop(session);
+                if !std::thread::panicking() {
+                    (self.observe)(IR_PHASES.release, released.elapsed());
+                }
+            }
+        }
+    }
+    let ir_phase = || {
+        collect_phase_returning_session(request.pairs, ir, &checkpoint, IR_PHASES, observe).map(
+            |(samples, session)| {
+                (
+                    samples,
+                    DeferredIrGuard {
+                        session: Some(session),
+                        observe,
+                    },
+                )
+            },
+        )
+    };
+    let (ir, overlapped) = match overlap {
+        Some(work) => overlap_ir_phase(&rgb, work, ir_phase),
+        None => (ir_phase(), None),
+    };
+    let (ir_samples, mut ir_guard) = ir?;
+    let pairs =
+        validate_sequential_batch_pairs(rgb, ir_samples, request, contract, &checkpoint, live)?;
+    let ir_session = ir_guard
+        .session
+        .take()
+        .expect("IR session held for deferred return");
+    Ok((pairs, overlapped, ir_session))
+}
+
+fn validate_sequential_batch_pairs(
+    rgb: Vec<Frame>,
+    ir: Vec<(Frame, IrCaptureStats)>,
+    request: SequentialBatchRequest,
+    contract: &RuntimePairContract,
+    checkpoint: &impl Fn() -> Result<()>,
+    live: impl FnOnce() -> Result<()>,
+) -> Result<Vec<(Frame, Frame, IrCaptureStats)>> {
     checkpoint()?;
     if rgb
         .last()
@@ -703,7 +865,7 @@ pub(super) fn capture_batch_overlapped_with<R, I, W: Send>(
     checkpoint()?;
     live()?;
     checkpoint()?;
-    Ok((pairs, overlapped))
+    Ok(pairs)
 }
 
 /// Run `ir_phase` on the calling thread while `work` reads `rgb` on a scoped
@@ -742,7 +904,13 @@ fn overlap_ir_phase<T, W: Send>(
         let overlapped = match worker {
             Ok(handle) => match handle.join() {
                 Ok(done) => Some(done),
-                Err(panic) => std::panic::resume_unwind(panic),
+                Err(panic) => {
+                    // Release any deferred session held inside `ir` strictly
+                    // before resuming the worker's panic (matching the
+                    // `capture_sequential_batch_overlapped` contract).
+                    drop(ir);
+                    std::panic::resume_unwind(panic);
+                }
             },
             Err(_) => None,
         };
@@ -771,6 +939,38 @@ pub(crate) fn collect_phase<S, T>(
     let samples = samples?;
     checkpoint()?;
     Ok(samples)
+}
+
+fn collect_phase_returning_session<S, T>(
+    count: usize,
+    (open, capture): (impl FnOnce() -> Result<S>, impl FnMut(&mut S) -> Result<T>),
+    checkpoint: &impl Fn() -> Result<()>,
+    phases: PhaseLabels,
+    observe: &dyn Fn(SequentialBatchPhase, Duration),
+) -> Result<(Vec<T>, S)> {
+    checkpoint()?;
+    let started = Instant::now();
+    let session = open();
+    observe(phases.start, started.elapsed());
+    let mut session = session?;
+    let samples = collect_samples(count, &mut session, capture, checkpoint, phases, observe);
+    match samples {
+        Ok(samples) => {
+            if let Err(error) = checkpoint() {
+                let released = Instant::now();
+                drop(session);
+                observe(phases.release, released.elapsed());
+                return Err(error);
+            }
+            Ok((samples, session))
+        }
+        Err(error) => {
+            let released = Instant::now();
+            drop(session);
+            observe(phases.release, released.elapsed());
+            Err(error)
+        }
+    }
 }
 
 fn collect_samples<S, T>(

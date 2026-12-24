@@ -810,8 +810,11 @@ diagnostic_enum!(TraceWarning {
 // session except on unwinding. `GroupedEvaluation` covers a grouped route's
 // evaluation of its collected samples (detection, liveness and PAD per
 // sample, identity for the final admissible one), reported once per group
-// whatever its result; it follows the batch, so it lies inside
-// `Finalization`. On the grouped sequential pair and grouped RGB-only routes
+// whatever its result; on split sequential and grouped RGB-only routes the
+// batch releases sessions before returning so it lies inside `Finalization`,
+// whereas on the ordinary grouped sequential pair route (ADR-0027 amendment
+// 2026-12-24) `SequentialIrRelease` is deferred past decision delivery and
+// `Finalization` begins after that release. On the grouped sequential pair and grouped RGB-only routes
 // an overlap worker runs each sample's RGB detection and ViT PAD score during
 // the remaining capture phase (the call in flight when capture ends may finish
 // just after it), reported there as `Detection` and `Liveness`; the evaluation

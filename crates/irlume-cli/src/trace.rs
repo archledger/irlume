@@ -2496,6 +2496,97 @@ mod tests {
     }
 
     #[test]
+    fn analyze_handles_deferred_sequential_ir_release_after_grouped_evaluation() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, OperationId, TraceStage,
+        };
+        let stage_record =
+            |sequence: u64, monotonic_us: u64, stage: TraceStage, elapsed_us: u64| {
+                let mut record = fixture_record(
+                    sequence,
+                    TraceEventKind::StageTiming { stage, elapsed_us },
+                    false,
+                );
+                record.monotonic_us = monotonic_us;
+                record
+            };
+        let control = |sequence: u64, event: TraceEventKind, monotonic_us: u64, terminal: bool| {
+            let mut record = fixture_record(sequence, event, terminal);
+            record.monotonic_us = monotonic_us;
+            record.operation_id = OperationId::from_bytes([9; 16]);
+            record
+        };
+        let mut sched = fixture_record(
+            1,
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::CaptureScheduleSelected {
+                    schedule: CaptureSchedule::Sequential,
+                    source: CaptureScheduleSource::SequentialDefault,
+                },
+            },
+            false,
+        );
+        sched.monotonic_us = 1_000;
+        let mut finished = fixture_record(
+            10,
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::OperationFinished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            },
+            false,
+        );
+        finished.monotonic_us = 560_000;
+        let records = vec![
+            control(
+                0,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(1_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                0,
+                false,
+            ),
+            sched,
+            stage_record(2, 100_000, TraceStage::SequentialRgbStart, 10_000),
+            stage_record(3, 200_000, TraceStage::SequentialRgbSample, 100_000),
+            stage_record(4, 210_000, TraceStage::SequentialRgbRelease, 10_000),
+            stage_record(5, 310_000, TraceStage::SequentialIrStart, 100_000),
+            stage_record(6, 400_000, TraceStage::SequentialIrSample, 90_000),
+            stage_record(7, 450_000, TraceStage::GroupedEvaluation, 50_000),
+            stage_record(8, 550_000, TraceStage::SequentialIrRelease, 100_000),
+            stage_record(9, 555_000, TraceStage::Finalization, 5_000),
+            finished,
+            control(
+                11,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                565_000,
+                true,
+            ),
+        ];
+        let (dir, _sandbox) = sandbox("analyze-v5-deferred-ir");
+        let path = dir.join("trace.jsonl");
+        let mut bytes = Vec::new();
+        for record in &records {
+            serde_json::to_writer(&mut bytes, record).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let rendered = analyze(&path).unwrap();
+        assert!(
+            rendered.contains("sequential_union_us=410000"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("finalization_us=5000 contains=-"),
+            "{rendered}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn issue1150_capture_less_operation_has_a_zero_sequential_envelope() {
         let records = [
             fixture_record(

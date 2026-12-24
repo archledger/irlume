@@ -39,11 +39,11 @@
         "name": "irlume",
         "applicationCategory": "SecurityApplication",
         "operatingSystem": "Linux (x86-64, systemd, PAM)",
-        "softwareVersion": "0.19.1",
+        "softwareVersion": "0.20.0",
         "license": "https://www.gnu.org/licenses/gpl-3.0.html",
         "isAccessibleForFree": true,
         "url": "https://irlume.org/",
-        "downloadUrl": "https://github.com/archledger/irlume/releases/tag/v0.19.1",
+        "downloadUrl": "https://github.com/archledger/irlume/releases/tag/v0.20.0",
         "codeRepository": "https://github.com/archledger/irlume",
         "description": "Local face and fingerprint authentication for Linux written in Rust, with default-on RGB and IR presentation-attack detection (PAD), TPM 2.0 sealed templates, automatic GNOME Keyring and KDE KWallet unlock, built-in IR emitter control, and always-available password fallback.",
         "offers": {
@@ -120,7 +120,7 @@
           </g>
         </svg>
         <span>irlume</span>
-        <span class="version-chip tabular">v0.19.1</span>
+        <span class="version-chip tabular">v0.20.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -381,8 +381,8 @@
               </div>
               <div class="install-box">
                 <div class="install-label noscript-label">Debian 12+ / Ubuntu 22.04, 24.04 / Mint / Pop!_OS (.deb)</div>
-                <pre class="cmd-pre"><code>curl -LO https://github.com/archledger/irlume/releases/download/v0.19.1/irlume_0.19.1_amd64.deb
-sudo apt install ./irlume_0.19.1_amd64.deb</code></pre>
+                <pre class="cmd-pre"><code>curl -LO https://github.com/archledger/irlume/releases/download/v0.20.0/irlume_0.20.0_amd64.deb
+sudo apt install ./irlume_0.20.0_amd64.deb</code></pre>
                 <p class="install-foot">Verify SHA256SUMS.asc GPG signatures and SLSA provenance via <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">docs/security/VERIFY.md</a> before installing.</p>
               </div>
               <div class="install-box">
@@ -398,7 +398,7 @@ services.irlume = { enable = true; pam.services = { sddm = {}; kde = {}; }; };</
               </div>
               <div class="install-box">
                 <div class="install-label noscript-label">Inspect-first installer script</div>
-                <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.19.1/scripts/install.sh -o install.sh
+                <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh
 less install.sh &amp;&amp; sh install.sh</code></pre>
                 <p class="install-foot">Inspect first, then run as your normal user (never pipe into sudo sh). Routes to Copr, PPA, AUR, or GPG-verified .deb without editing /etc/pam.d.</p>
               </div>

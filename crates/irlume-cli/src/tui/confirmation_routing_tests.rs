@@ -239,6 +239,8 @@ fn read_only_shortcuts_remain_direct() {
 
 #[test]
 fn parity_keys_route_to_the_right_actions() {
+    use ratatui::crossterm::Command;
+
     // The new per-screen actions: keys must set the right suspend/confirm,
     // and destructive ones must go through the y/n gate, not act directly.
     //
@@ -327,12 +329,17 @@ fn parity_keys_route_to_the_right_actions() {
     assert!(matches!(app.suspend, Some(Suspend::Biopolicy(true))));
     app.suspend = None;
 
-    // The mouse toggle flips state and logs; second press restores.
+    // Check the capture commands as well as the selection state.
+    let mut expected = String::new();
     assert!(!app.mouse_select);
     app.on_key(KeyCode::Char('M'));
     assert!(app.mouse_select);
+    event::DisableMouseCapture.write_ansi(&mut expected).unwrap();
+    assert_eq!(app.mouse_output, expected.as_bytes());
     app.on_key(KeyCode::Char('M'));
     assert!(!app.mouse_select);
+    event::EnableMouseCapture.write_ansi(&mut expected).unwrap();
+    assert_eq!(app.mouse_output, expected.as_bytes());
     match old_cfg {
         Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
         None => std::env::remove_var("IRLUME_CONFIG_DIR"),

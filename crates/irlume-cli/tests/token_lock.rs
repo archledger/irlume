@@ -49,7 +49,26 @@ impl RaceFixture {
             "[Service]\nExecStart=/usr/bin/irlumed\n",
         )
         .unwrap();
-        std::fs::write(root.join("bin/systemctl"), "#!/bin/sh\nif [ \"$1\" = show-environment ]; then exit 0; fi\nprintf '%s\\n' 'LoadState=loaded' 'ActiveState=inactive' 'MainPID=0' 'NeedDaemonReload=no' 'RootDirectory=' 'RootImage=' 'InvocationID=' 'ExecMainPID=0' 'ExecMainStartTimestampMonotonic=0'\n").unwrap();
+        std::fs::write(
+            root.join("bin/systemctl"),
+            r#"#!/bin/sh
+phase=
+if [ -f ./released ]; then
+    case "$1 $2" in
+        "show irlumed.service")
+            if [ -f ./environment.begin ]; then phase=final; else phase=initial; fi ;;
+        "show-environment ") phase=environment ;;
+    esac
+fi
+if [ -n "$phase" ]; then : > "./$phase.begin"; fi
+if [ "$1" != show-environment ]; then
+    printf '%s\n' 'LoadState=loaded' 'ActiveState=inactive' 'MainPID=0' 'NeedDaemonReload=no' \
+        'RootDirectory=' 'RootImage=' 'InvocationID=' 'ExecMainPID=0' 'ExecMainStartTimestampMonotonic=0' || exit 1
+fi
+if [ -n "$phase" ]; then : > "./$phase.reply"; fi
+"#,
+        )
+        .unwrap();
         std::fs::set_permissions(
             root.join("bin/systemctl"),
             std::fs::Permissions::from_mode(0o755),
@@ -59,6 +78,31 @@ impl RaceFixture {
     }
     const STACK: &'static str =
         "auth optional pam_irlume.so unseal ondemand\nsession optional pam_irlume.so reseal\n";
+
+    // Empty marker files keep arguments and output out of the report. Their
+    // mtimes are approximate offsets from lock release, never test criteria.
+    fn observation_timing(&self, elapsed: Duration) -> String {
+        let work = self.0.join("work");
+        let modified = |name: &str| std::fs::metadata(work.join(name)).ok()?.modified().ok();
+        let start = modified("released");
+        let offset = |name| match modified(name) {
+            None => "-".to_owned(),
+            Some(time) => start
+                .and_then(|t| time.duration_since(t).ok())
+                .map_or_else(|| "?".to_owned(), |d| d.as_millis().to_string()),
+        };
+        format!(
+            "release_elapsed_ms={} stub begin/reply ms initial={}/{} environment={}/{} final={}/{}",
+            elapsed.as_millis(),
+            offset("initial.begin"),
+            offset("initial.reply"),
+            offset("environment.begin"),
+            offset("environment.reply"),
+            offset("final.begin"),
+            offset("final.reply"),
+        )
+    }
+
     fn command(&self, args: &[&str]) -> std::process::Command {
         support::assert_system_command_isolation(&self.0, &["semodule", "systemctl"]);
         let mut command = support::isolated_root_command(
@@ -145,9 +189,13 @@ fn arm_first_holds_disable_until_the_envelope_is_visible() {
         assert!(Instant::now() < deadline, "disable never reached the lock");
         std::thread::yield_now();
     }
-    assert_eq!(
-        std::fs::read_to_string(fixture.0.join("pam/lightdm")).unwrap(),
-        RaceFixture::STACK
+    let stack_unchanged = || {
+        std::fs::read_to_string(fixture.0.join("pam/lightdm"))
+            .is_ok_and(|stack| stack == RaceFixture::STACK)
+    };
+    assert!(
+        stack_unchanged(),
+        "disable changed the stack under the lock"
     );
     // This is a synthetic kind-only envelope, as in the existing disable
     // fixture. TPM publication is covered by the daemon's software-TPM lane.
@@ -162,6 +210,8 @@ fn arm_first_holds_disable_until_the_envelope_is_visible() {
         .unwrap()
         .sync_all()
         .unwrap();
+    File::create(fixture.0.join("work/released")).unwrap();
+    let released = Instant::now();
     drop(guard);
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -169,16 +219,23 @@ fn arm_first_holds_disable_until_the_envelope_is_visible() {
         }
         assert!(
             Instant::now() < deadline,
-            "disable did not finish after publication"
+            "disable did not finish after publication, {} stack_unchanged={}",
+            fixture.observation_timing(released.elapsed()),
+            stack_unchanged()
         );
         std::thread::yield_now();
     };
-    assert!(!status.success());
-    let error = std::fs::read_to_string(&log).unwrap();
-    assert!(error.contains("keyed to an irlume-held token"), "{error}");
-    assert_eq!(
-        std::fs::read_to_string(fixture.0.join("pam/lightdm")).unwrap(),
-        RaceFixture::STACK
+    let elapsed = released.elapsed();
+    let stack_unchanged = stack_unchanged();
+    let error = std::fs::read_to_string(&log).unwrap_or_default();
+    let token_refusal = error.contains("keyed to an irlume-held token");
+    assert!(
+        !status.success() && token_refusal && stack_unchanged,
+        "expected disable to refuse the token, {status} token_refusal={token_refusal} \
+         stack_unchanged={stack_unchanged} helper_deadline={} unit_unknown={} {}",
+        error.contains("helper observation deadline expired"),
+        error.contains("installed irlumed unit cannot be observed"),
+        fixture.observation_timing(elapsed),
     );
 }
 

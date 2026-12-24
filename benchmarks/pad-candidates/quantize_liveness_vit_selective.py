@@ -28,11 +28,6 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-import onnx
-import onnxruntime
-from onnxruntime.quantization import QuantType, quant_pre_process, quantize_dynamic
-from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
-
 EXPECTED_SOURCE_SHA256 = "c7f8a6f3054b11f9719f5e24d37ec227721608fff8b90373c6c3e7659864161c"
 SUPPORTED_MODES = ("hybrid-nbits8", "skip-fc2-fp32")
 
@@ -60,6 +55,11 @@ def build(src: Path, out: Path, mode: str, verify_source_hash: bool = True) -> N
         raise ValueError(
             f"Unexpected source SHA-256: got {src_hash}, expected {EXPECTED_SOURCE_SHA256}"
         )
+
+    import onnx
+    import onnxruntime
+    from onnxruntime.quantization import QuantType, quant_pre_process, quantize_dynamic
+    from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(

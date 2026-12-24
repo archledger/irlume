@@ -324,7 +324,8 @@ Qualified candidate (`hybrid_qint8_60_nbits8_12fc2`, reproducible via
   minimum spoof five-frame median `0.5927` vs `0.5901` FP32; overall
   `mean|d| = 0.00414`, `max|d| = 0.01348`; live inference speedup
   `1.39-1.78x`). Live physical paper-print spoofs were not re-run in this pass
-  (offline `OULU-NPU` covered `642` print frames with `0` missed).
+  (offline `OULU-NPU` covered `642` print frames with `0` additional misses
+  relative to FP32, print APCER `73.68% -> 72.27%`).
 
 Decision: the `0.55` threshold and five-frame median rule remain unchanged.
 `models-v1` remains immutable. The qualified `hybrid_qint8_60_nbits8_12fc2`

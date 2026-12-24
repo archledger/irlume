@@ -1960,10 +1960,20 @@ pub(crate) fn matmul_nbits_ort_floor_reason(ort_version: &str) -> String {
     )
 }
 
-fn is_valid_semver_ident_list(s: &str) -> bool {
+fn is_valid_semver_ident_list(s: &str, reject_numeric_leading_zero: bool) -> bool {
     !s.is_empty()
         && s.split('.').all(|seg| {
-            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return false;
+            }
+            if reject_numeric_leading_zero
+                && seg.len() > 1
+                && seg.starts_with('0')
+                && seg.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            true
         })
 }
 
@@ -1980,27 +1990,25 @@ fn parse_semver_u32(part: &str) -> Option<u32> {
 /// Return `true` only when `ort_version` parses as a valid SemVer 2.0 (or
 /// `major.minor`) version at or above `1.32.0`. Pre-releases of `1.32.0`
 /// (e.g. `1.32.0-rc.1`) precede `1.32.0` and fail closed (`false`), while
-/// build metadata (`1.32.0+git.1234`) and later versions (`1.32.1-rc.1`)
-/// satisfy the floor. Unparseable strings fail closed (`false`).
+/// build metadata (`1.32.0+git.1234`, `1.32.1+build.01`) and later versions
+/// (`1.32.1-rc.1`) satisfy the floor. Unparseable strings (including numeric
+/// prerelease identifiers with leading zeros per SemVer 2.0.0 section 9) fail
+/// closed (`false`).
 pub(crate) fn ort_supports_matmul_nbits_prepack(ort_version: &str) -> bool {
     let trimmed = ort_version.trim();
     let (before_build, build_opt) = match trimmed.split_once('+') {
         Some((before, build)) => (before, Some(build)),
         None => (trimmed, None),
     };
-    if let Some(build) = build_opt {
-        if !is_valid_semver_ident_list(build) {
-            return false;
-        }
+    if build_opt.is_some_and(|build| !is_valid_semver_ident_list(build, false)) {
+        return false;
     }
     let (core, pre_opt) = match before_build.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (before_build, None),
     };
-    if let Some(pre) = pre_opt {
-        if !is_valid_semver_ident_list(pre) {
-            return false;
-        }
+    if pre_opt.is_some_and(|pre| !is_valid_semver_ident_list(pre, true)) {
+        return false;
     }
     let mut parts = core.split('.');
     let (Some(major_str), Some(minor_str)) = (parts.next(), parts.next()) else {
@@ -3537,6 +3545,8 @@ mod tests {
             "1.32.0",
             "1.32.1",
             "1.32.1-rc.1",
+            "1.32.1-0a",
+            "1.32.1+build.01",
             "1.32.0+g1234",
             "1.32.0+git.1234",
             "1.33.0",
@@ -3563,6 +3573,8 @@ mod tests {
             "1.32.0-rc1",
             "1.32.0-rc.1",
             "1.32.0-alpha.1",
+            "1.32.1-rc.01",
+            "1.32.1-01",
             "1.32-",
             "1.32+",
             "1.32.0-",

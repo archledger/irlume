@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the irlume .deb: cargo build, pull LFS models, stage the bundled
+# Build the irlume .deb: cargo build, fetch models-v2 weights, stage the bundled
 # onnxruntime (>=1.24; Ubuntu's archive first gained onnxruntime in 26.04 at
 # 1.23.2, below irlume's floor, and older LTSs have none), then nfpm pkg.
 #   bash packaging/debian/build-deb.sh
@@ -47,7 +47,10 @@ fi
 
 if [[ -n "$donor" ]]; then
     # Only the Hybrid runtime files and models come from the signed 0.19.0
-    # release. Keep the donor path out of the checksum manifest.
+    # release (until the first signed release carrying models-v2 updates
+    # DONOR_SHA256, offline/LiteRT builds must pre-seed models-v2
+    # models/liveness_vit.onnx before invoking --offline/--litert-capable).
+    # Keep the donor path out of the checksum manifest.
     readonly DONOR_SHA256=c8e6f779f37a496dc8d2f6db01ad30b132916bbac84da5a30d356aa1388a7c6d
     if ! sha256sum --strict -c <(printf '%s  -\n' "$DONOR_SHA256") < "$donor"; then
         echo "refusing: expected Debian donor SHA-256 $DONOR_SHA256" >&2
@@ -76,7 +79,7 @@ if [[ -n "$donor" ]]; then
     # The packaging manifest consumes this checkout's target directory.
     CARGO_TARGET_DIR="$REPO/target" cargo build --offline --release --locked "${features[@]}"
 else
-    # Real model weights (from the models-v1 release, not Git LFS).
+    # Real model weights (from the models-v2 release, not Git LFS).
     bash "$REPO/scripts/fetch-models.sh"
     cargo build --release --locked
 fi

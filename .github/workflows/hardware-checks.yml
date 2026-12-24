@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Fetch pinned full-range TFLite test model

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
-# Fetch irlume's ONNX model weights from the `models-v1` GitHub release and
+# Fetch irlume's ONNX model weights from the `models-v2` GitHub release and
 # verify them by sha256. This replaces `git lfs pull`: the weights are static
 # (they do not change between releases) and are hosted as release assets, which
 # are NOT counted against the account's Git LFS bandwidth quota. So CI, the AUR
 # PKGBUILD, and the .deb/PPA builds get the models without draining the 10 GB/mo
-# LFS bandwidth (a full pull is ~614 MB since the PAD pair shipped, so a few
-# dozen builds exhausted it even at the old ~266 MB).
+# LFS bandwidth (a full pull is ~360 MB / 344 MiB with the quantized ViT PAD,
+# down from ~614 MB in models-v1).
 #
 # Idempotent: a model already present with the right hash is left untouched, so
 # a local dev tree that already has the weights does no network at all.
@@ -17,15 +17,15 @@
 set -euo pipefail
 
 REPO="${IRLUME_MODELS_REPO:-archledger/irlume}"
-TAG="${IRLUME_MODELS_TAG:-models-v1}"
+TAG="${IRLUME_MODELS_TAG:-models-v2}"
 BASE="https://github.com/${REPO}/releases/download/${TAG}"
 DEST="${1:-$(cd "$(dirname "$0")/.." && pwd)/models}"
 
 command -v curl >/dev/null || { echo "fetch-models: need curl" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "fetch-models: need sha256sum" >&2; exit 1; }
 
-# name  sha256 (must match the assets on the models-v1 release; bump the tag to
-# models-v2 and update these if a weight ever changes).
+# name  sha256 (must match the assets on the models-v2 release; bump the tag to
+# models-v3 and update these if a weight ever changes).
 verify_or_fetch() {
     local name="$1" sha="$2" out="$DEST/$1"
     if [ -f "$out" ] && [ "$(sha256sum "$out" | cut -d' ' -f1)" = "$sha" ]; then
@@ -55,6 +55,6 @@ verify_or_fetch face_detection_yunet_2023mar.onnx 8f2383e4dd3cfbb4553ea8718107fc
 verify_or_fetch face_landmark.onnx               821683be088447839638f79d64268bd501bdb72e5d9e262ec981c7e252956caf
 verify_or_fetch blaze_face_short_range.onnx      c5453678015f6289c1d77bda88a8ba9c87574f01de1a05ba1909b9a7e08b237b
 verify_or_fetch face_landmarks_detector.tflite    c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5
-verify_or_fetch liveness_vit.onnx                 c7f8a6f3054b11f9719f5e24d37ec227721608fff8b90373c6c3e7659864161c
+verify_or_fetch liveness_vit.onnx                 bd97ec01fc990f22b825f51005c883a5f073cdd6c78bcd2a688b3493cf261cbd
 verify_or_fetch flir.onnx                         df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72
 echo "fetch-models: all model weights present in $DEST"

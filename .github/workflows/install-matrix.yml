@@ -38,9 +38,9 @@ jobs:
             models/blaze_face_short_range.onnx
             models/liveness_vit.onnx
             models/flir.onnx
-          key: deb-downloaded-models-v1-${{ hashFiles('models/SHA256SUMS') }}
+          key: deb-downloaded-models-v2-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Build the .deb (packaging/debian/build-deb-container.sh)
@@ -108,7 +108,7 @@ jobs:
           path: models
           key: models-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Build and test in rootless Arch

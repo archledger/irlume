@@ -13,7 +13,7 @@
 //!
 //! The weights ship inside the distro packages (installed to
 //! /usr/share/irlume/models and loaded from disk at daemon start; a git clone
-//! fetches them from the models-v1 release via scripts/fetch-models.sh). Do NOT swap
+//! fetches them from the models-v2 release via scripts/fetch-models.sh). Do NOT swap
 //! in InsightFace buffalo_l/antelopev2 or YuNet's bundled SCRFD: their weights
 //! are non-commercial, which CONFLICTS with GPL's downstream-commercial freedom.
 
@@ -5133,18 +5133,20 @@ mod model_tests {
     /// normalization, inference) must reproduce the scores recorded for
     /// them. Their input tensors are pinned bit-exact to the scorer oracle
     /// by `fixture_tensors_match_the_recorded_scorer_contract`, so these are
-    /// the recorded scorer pipeline's scores on the shipped weights
-    /// (recorded under ONNX Runtime 1.28.1, 1.29.0 and 1.32.0, equal to 9 digits).
+    /// the recorded scorer pipeline's scores on the shipped `models-v2`
+    /// quantized weights (`hybrid_qint8_60_nbits8_12fc2`, recorded under ONNX
+    /// Runtime 1.32.0, bit-exact across non-VNNI AVX2 and AVX-VNNI CPUs per
+    /// ADR-0013 amendment 2026-12-23).
     /// The 1e-4 tolerance absorbs runtime and CPU kernel drift. A one-pixel
-    /// crop shift moves the scores by 3.2e-3 to 3.5e-3 and must move each
-    /// past twice the tolerance, so the test keeps seeing crop changes.
+    /// crop shift moves the scores well past twice the tolerance, so the test
+    /// keeps seeing crop changes.
     #[test]
     fn pad_vit_textured_fixture_frames_reproduce_recorded_scores() {
         const TOL: f32 = 1e-4;
         let mut pad = pad_vit();
         for (name, recorded) in [
-            ("face_roi_300x260", 0.496_063_f32),
-            ("clipped_roi_521x463", 0.466_778_f32),
+            ("face_roi_300x260", 0.497_843_f32),
+            ("clipped_roi_521x463", 0.463_419_f32),
         ] {
             let (data, width, height, bbox) = crate::onnx::pad_vit_input_tests::fixture_frame(name);
             let view = align::RgbView {
@@ -5411,6 +5413,42 @@ mod model_tests {
         }
     }
 
+    /// Return `true` when `ort_version` is a release at or above `1.32.0`
+    /// (matching ADR-0047's `MatMulNBits` prepack floor in `irlume-daemon`).
+    fn ort_version_at_least_1_32(ort_version: &str) -> bool {
+        let trimmed = ort_version.trim();
+        let before_build = trimmed.split_once('+').map_or(trimmed, |(b, _)| b);
+        let (core, has_pre) = match before_build.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (before_build, false),
+        };
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let patch_str = parts.next();
+        if parts.next().is_some() {
+            return false;
+        }
+        let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>()) else {
+            return false;
+        };
+        let patch = match patch_str {
+            Some(p) => match p.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            None => 0,
+        };
+        if (maj, min) > (1, 32) {
+            return true;
+        }
+        if (maj, min) < (1, 32) {
+            return false;
+        }
+        patch > 0 || !has_pre
+    }
+
     #[test]
     fn prepacked_heavy_models_match_memory_load_bit_for_bit() {
         ort_init();
@@ -5451,28 +5489,50 @@ mod model_tests {
         drop(pre_emb);
 
         let vit_bytes = std::fs::read(&vit_path).expect("vit weights");
-        let vit_out = dir.path().join("vit.onnx");
-        PadVit::export_prepacked_model(&vit_bytes, &vit_out, "vit.onnx.data")
-            .expect("export prepacked vit");
         let mut mem_vit = PadVit::load_from_memory(&vit_bytes).expect("memory vit");
-        let mut pre_vit = PadVit::load_from_prepacked_file(&vit_out).expect("prepacked vit");
-        pre_vit
-            .verify_prepacked_output()
-            .expect("prepacked real vit self-test");
-        for name in ["face_roi_300x260", "clipped_roi_521x463"] {
-            let (data, width, height, bbox) = crate::onnx::pad_vit_input_tests::fixture_frame(name);
-            let view = align::RgbView {
-                data: &data,
-                width,
-                height,
-            };
-            let mem_s = mem_vit.p_spoof(&view, &bbox).expect("mem vit p_spoof");
-            let pre_s = pre_vit.p_spoof(&view, &bbox).expect("pre vit p_spoof");
-            assert_eq!(
-                mem_s.to_bits(),
-                pre_s.to_bits(),
-                "prepacked PadVit::p_spoof must be bit-identical to memory load for {name}"
-            );
+        let (ort_ver, _) = ort_runtime_identity().expect("ort runtime identity");
+        if ort_version_at_least_1_32(ort_ver) {
+            let vit_out = dir.path().join("vit.onnx");
+            PadVit::export_prepacked_model(&vit_bytes, &vit_out, "vit.onnx.data")
+                .expect("export prepacked vit");
+            let mut pre_vit = PadVit::load_from_prepacked_file(&vit_out).expect("prepacked vit");
+            pre_vit
+                .verify_prepacked_output()
+                .expect("prepacked real vit self-test");
+            for name in ["face_roi_300x260", "clipped_roi_521x463"] {
+                let (data, width, height, bbox) =
+                    crate::onnx::pad_vit_input_tests::fixture_frame(name);
+                let view = align::RgbView {
+                    data: &data,
+                    width,
+                    height,
+                };
+                let mem_s = mem_vit.p_spoof(&view, &bbox).expect("mem vit p_spoof");
+                let pre_s = pre_vit.p_spoof(&view, &bbox).expect("pre vit p_spoof");
+                assert_eq!(
+                    mem_s.to_bits(),
+                    pre_s.to_bits(),
+                    "prepacked PadVit::p_spoof must be bit-identical to memory load for {name}"
+                );
+            }
+        } else {
+            // ADR-0047 amendment 2026-12-23: ORT < 1.32.0 falls back to
+            // in-memory loading for MatMulNBits graphs (models-v2 ViT); verify
+            // in-memory scoring stays valid on both fixture frames.
+            for name in ["face_roi_300x260", "clipped_roi_521x463"] {
+                let (data, width, height, bbox) =
+                    crate::onnx::pad_vit_input_tests::fixture_frame(name);
+                let view = align::RgbView {
+                    data: &data,
+                    width,
+                    height,
+                };
+                let mem_s = mem_vit.p_spoof(&view, &bbox).expect("mem vit p_spoof");
+                assert!(
+                    mem_s.is_finite() && (0.0..=1.0).contains(&mem_s),
+                    "in-memory PadVit::p_spoof produced invalid score {mem_s} for {name}"
+                );
+            }
         }
     }
 

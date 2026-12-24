@@ -32,37 +32,36 @@
   src ? lib.cleanSource ../.,
   # The ONNX model weights are NOT in the source tree (moved out of Git LFS so
   # builds do not consume the account's LFS bandwidth quota); fetch them by hash
-  # from the models-v1 release. A directory of the four *.onnx files that
-  # postInstall copies into the result. Keep these hashes in step with
+  # from the models-v2 release. Keep these hashes in step with
   # models/SHA256SUMS (nix prints the correct hash on a mismatch).
   models ?
     runCommand "irlume-models" {
       glintr100 = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/glintr100.onnx";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/glintr100.onnx";
         sha256 = "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60";
       };
       yunet = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/face_detection_yunet_2023mar.onnx";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/face_detection_yunet_2023mar.onnx";
         sha256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
       };
       landmark = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/face_landmark.onnx";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/face_landmark.onnx";
         sha256 = "821683be088447839638f79d64268bd501bdb72e5d9e262ec981c7e252956caf";
       };
       blaze = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/blaze_face_short_range.onnx";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/blaze_face_short_range.onnx";
         sha256 = "c5453678015f6289c1d77bda88a8ba9c87574f01de1a05ba1909b9a7e08b237b";
       };
       landmarkTflite = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/face_landmarks_detector.tflite";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/face_landmarks_detector.tflite";
         sha256 = "c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5";
       };
       livenessVit = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/liveness_vit.onnx";
-        sha256 = "c7f8a6f3054b11f9719f5e24d37ec227721608fff8b90373c6c3e7659864161c";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/liveness_vit.onnx";
+        sha256 = "bd97ec01fc990f22b825f51005c883a5f073cdd6c78bcd2a688b3493cf261cbd";
       };
       flir = fetchurl {
-        url = "https://github.com/archledger/irlume/releases/download/models-v1/flir.onnx";
+        url = "https://github.com/archledger/irlume/releases/download/models-v2/flir.onnx";
         sha256 = "df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72";
       };
     } ''

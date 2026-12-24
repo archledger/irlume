@@ -156,7 +156,7 @@ For headless SPICE consoles, use `-vga qxl` or `virtio` without 3D acceleration 
 
 ## Model weights and building from a remote flake
 
-The six ONNX models plus the TFLite mesh are fetched via hash-pinned `fetchurl` inputs from the `models-v1` GitHub release into `$out/share/irlume/models/` (no Git LFS required), so `nix build github:archledger/irlume` works out of the box. Under `IRLUME_MODELS_STRICT=1`, a broken core model refuses startup, while a rejected PAD model blocks affected face grants without stopping the daemon ([ADR-0019](../architecture/adr/0019-fail-closed-pad-availability.md)).
+The six ONNX models plus the TFLite mesh are fetched via hash-pinned `fetchurl` inputs from the `models-v2` GitHub release into `$out/share/irlume/models/` (no Git LFS required), so `nix build github:archledger/irlume` works out of the box. Under `IRLUME_MODELS_STRICT=1`, a broken core model refuses startup, while a rejected PAD model blocks affected face grants without stopping the daemon ([ADR-0019](../architecture/adr/0019-fail-closed-pad-availability.md)).
 
 ## Native .tflite models need `IRLUME_TFLITE_LIB`
 

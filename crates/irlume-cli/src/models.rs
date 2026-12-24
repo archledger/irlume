@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Surfaces over the SHIPPED model set (the models-v1 release artifacts).
+//! Surfaces over the SHIPPED model set (the models-v2 release artifacts).
 //!
 //! The third-party / bring-your-own model lane was removed (ADR-0015): irlume
 //! ships and supports exactly the models it was validated with — YuNet
@@ -17,7 +17,7 @@ use std::process::ExitCode;
 pub fn removed_notice() -> ExitCode {
     eprintln!(
         "[models] third-party model support was removed; irlume ships its full model \
-         set (models-v1). Check installed weights with: irlume doctor"
+         set (models-v2). Check installed weights with: irlume doctor"
     );
     ExitCode::from(2)
 }

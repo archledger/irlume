@@ -19,7 +19,7 @@ biometric-data and model-license policy, PAD self-tests), read
 ## Get the source (with model weights)
 
 The ONNX models are hosted as release assets (on the version-independent
-`models-v1` release), not committed to the repo, so a plain clone stays small
+`models-v2` release), not committed to the repo, so a plain clone stays small
 and a fetch pulls the real weights. You need them to *run* irlume or run tests
 that load a model (you can compile without them).
 

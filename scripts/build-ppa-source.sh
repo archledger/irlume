@@ -5,7 +5,7 @@
 #
 # Launchpad builders have NO network, so the orig tarball must be
 # self-contained: vendored crates (cargo vendor), the bundled onnxruntime
-# release libs, and the real ONNX model weights (fetched from the models-v1
+# release libs, and the real ONNX model weights (fetched from the models-v2
 # release, see scripts/fetch-models.sh).
 #
 # Run on an Ubuntu/Debian box from a repo checkout (the script fetches models).

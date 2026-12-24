@@ -10,16 +10,16 @@ License:        GPL-3.0-or-later
 URL:            https://github.com/archledger/irlume
 # Packit fills VCS source from the signed tag.
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
-# Model weights: release assets on the version-independent models-v1 release,
+# Model weights: release assets on the version-independent models-v2 release,
 # kept OUT of Git LFS so builds do not consume the account's LFS bandwidth
 # quota. Packit/Copr fetch remote sources (net-on); verified by sha256 in %prep.
-Source2:        %{url}/releases/download/models-v1/glintr100.onnx
-Source3:        %{url}/releases/download/models-v1/face_detection_yunet_2023mar.onnx
-Source4:        %{url}/releases/download/models-v1/face_landmark.onnx
-Source5:        %{url}/releases/download/models-v1/blaze_face_short_range.onnx
-Source7:        %{url}/releases/download/models-v1/face_landmarks_detector.tflite
-Source8:        %{url}/releases/download/models-v1/liveness_vit.onnx
-Source9:        %{url}/releases/download/models-v1/flir.onnx
+Source2:        %{url}/releases/download/models-v2/glintr100.onnx
+Source3:        %{url}/releases/download/models-v2/face_detection_yunet_2023mar.onnx
+Source4:        %{url}/releases/download/models-v2/face_landmark.onnx
+Source5:        %{url}/releases/download/models-v2/blaze_face_short_range.onnx
+Source7:        %{url}/releases/download/models-v2/face_landmarks_detector.tflite
+Source8:        %{url}/releases/download/models-v2/liveness_vit.onnx
+Source9:        %{url}/releases/download/models-v2/flir.onnx
 # Bundled onnxruntime runtime (MIT, with Eigen under MPL-2.0 compiled in).
 # irlume needs the api-24 ABI (>=1.24); Fedora's own onnxruntime is below
 # that in every release we build for (verified 2026-07-16: f43 1.20.1,
@@ -125,7 +125,7 @@ bash scripts/check-ort-runtime.sh onnxruntime-linux-x64-%{ort_ver}
 # Same verify-then-unpack for the bundled TFLite C runtime (Source6).
 echo 'dd3abcdbc0f35a9466a682358955ac3826a9a81590cd6b8abcf98548e17bd311  %{SOURCE6}' | sha256sum -c -
 tar -xzf %{SOURCE6}
-# Verify the release-hosted model weights (Source2-5) the same way: they load in
+# Verify the release-hosted model weights (Source2-5, Source7-9) the same way: they load in
 # the privileged daemon, and Copr fetches remote sources without a lookaside
 # checksum. Keep these in sync with models/SHA256SUMS.
 echo 'a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60  %{SOURCE2}' | sha256sum -c -
@@ -133,7 +133,7 @@ echo '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  %{SOURCE
 echo '821683be088447839638f79d64268bd501bdb72e5d9e262ec981c7e252956caf  %{SOURCE4}' | sha256sum -c -
 echo 'c5453678015f6289c1d77bda88a8ba9c87574f01de1a05ba1909b9a7e08b237b  %{SOURCE5}' | sha256sum -c -
 echo 'c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5  %{SOURCE7}' | sha256sum -c -
-echo 'c7f8a6f3054b11f9719f5e24d37ec227721608fff8b90373c6c3e7659864161c  %{SOURCE8}' | sha256sum -c -
+echo 'bd97ec01fc990f22b825f51005c883a5f073cdd6c78bcd2a688b3493cf261cbd  %{SOURCE8}' | sha256sum -c -
 echo 'df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72  %{SOURCE9}' | sha256sum -c -
 
 %build
@@ -419,7 +419,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - Safely evict the owned TPM storage root key after a complete data wipe
 - Remove the rsa dependency and ship release SBOMs and VEX
 
-* Thu Sep 17 2026 archledger <archledger236@gmail.com> - 0.13.0-1
+* Thu Sep 17 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.13.0-1
 - Multi-camera enrollment (ADR-0024): secondary camera groups, per-group
   stores and management surfaces; grouped RGB-only convenience capture
 - Latency workstream: plateau exit, enrollment inactivity budget,
@@ -441,7 +441,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
   (`irlume auth sensor ir-only --yes`); grouped sequential and managed
   concurrent PAD evidence collection
 
-* Sat Aug 29 2026 archledger <archledger236@gmail.com> - 0.11.3-1
+* Sat Aug 29 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.11.3-1
 - AppArmor: emitter-journal ancestor-fsync reads and the qualification-store
   file lock are granted in both profiles (set-cameras persist, camera-tune and
   ir-setup work on enforcing hosts) (#573/#582/#590)
@@ -458,17 +458,17 @@ restorecon /run/irlume.sock 2>/dev/null || :
   XFCE-lock unsupported note, calibration campaign foundations (#578/#579/#581/
   #593/#596)
 
-* Tue Aug 25 2026 archledger <archledger236@gmail.com> - 0.11.2-1
+* Tue Aug 25 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.11.2-1
 - rpm-ostree: %post survives the scriptlet sandbox (touch instead of `: >`,
   guarded mkdir); layering was impossible on Silverblue/Kinoite before this
 - docs: one page for turning irlume off (docs/DISABLE.md)
 
-* Mon Aug 24 2026 archledger <archledger236@gmail.com> - 0.11.1-1
+* Mon Aug 24 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.11.1-1
 - IR emitter lock: shared with non-root camera tools under the sandboxed daemon (#542)
 - IR emitter lock: setgid /run/lock/irlume via tmpfiles.d, group-strip hardening
 - Emitter journal: an unexaminable store reports "could not check", not a phantom record
 
-* Sun Aug 23 2026 archledger <archledger236@gmail.com> - 0.11.0-1
+* Sun Aug 23 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.11.0-1
 - SecureDark: scene gate + 0.635 dark threshold (ADR-0016)
 - Capture-path: role-aware flush (-3.3s/auth), schedule-aware pairing (ADR-0014)
 - IR emitter lock: clean installs keep IR auth under confinement
@@ -477,7 +477,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - install.sh: verified channel fallbacks for Copr/PPA outages
 - uninstall: socket, units, AppArmor profile, user XDG state swept
 
-* Wed Aug 12 2026 archledger <archledger236@gmail.com> - 0.10.0-1
+* Wed Aug 12 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.10.0-1
 - Per-service consent gestures with a head-shake decline; elevation and polkit prompts require a nod by default
 - The keyring-release gesture default changed from ON to OFF; opt back in with irlume credential-release-challenge credential_release on
 - The landmark mesh is now the published .tflite on a bundled TFLite runtime; a runtime that fails to load degrades to nod-only instead of stopping the daemon
@@ -485,7 +485,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - login enable refuses to act on an unestablished camera reading, closing a path that could unwire face auth from every greeter
 - Camera fixes: session recovery keeps the emitter lit, scanning opens fewer nodes, capture verifies the negotiated format, backlight compensation is restored after sessions
 - Repair and doctor report the TFLite runtime, a starting daemon, and per-service gesture state accurately
-* Wed Aug 05 2026 archledger <archledger236@gmail.com> - 0.9.0-1
+* Wed Aug 05 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.9.0-1
 - A sandboxed run could delete live template keys and recovery envelopes, because those paths ignored IRLUME_STATE_DIR; all state paths now honor the override
 - recovery setup accepted an empty passphrase when stdin was a pipe; the 12-character floor now applies to both paths
 - The AppArmor profile blocked every Tier 2 TPM unseal by omitting /var/lib/systemd/pcrlock.json, so the keyring stopped opening at login
@@ -502,7 +502,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - A scan budget an older daemon did not report reads as unknown rather than zero, which had silently under-enrolled during the upgrade window
 - Packit could not build an SRPM at all since the TFLite runtime tag was published; .packit.yaml now filters to release tags
 - CI validates the AppArmor profiles, which nothing checked before
-* Tue Aug 04 2026 archledger <archledger236@gmail.com> - 0.8.1-1
+* Tue Aug 04 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.8.1-1
 - A printed photograph of an enrolled face passes the built-in liveness gate; the cue cannot be repaired by tuning it, and the mitigation is `irlume models enable flir` (advisory, #235)
 - A blown infrared frame is refused rather than judged, so clipping no longer silences the PAD cue (#237)
 - Burst selection prefers a lit frame that is not clipped, which is how ordinary captures reached that regime (#221)
@@ -513,7 +513,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - irlume no longer names itself as the application holding its own camera, and enrolment stops opening one camera twice (#187)
 - A status read can no longer make a login wait (#212)
 
-* Sun Aug 02 2026 archledger <archledger236@gmail.com> - 0.8.0-1
+* Sun Aug 02 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.8.0-1
 - Emitter write honours the Windows exclusive-control model; consumer scan reports its blind spot (#169, #207)
 - fingerprint enable and status print per-surface coverage; the fingerprint-only gate parses PAM rule fields (#155)
 - Keyring hand-off check for KWallet and GNOME Keyring; openSUSE and renamed-substack wiring fixes
@@ -523,12 +523,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - TUI: all machine probes moved off the UI thread; slow-TPM machines get a responsive TUI and a visible profile list
 - pamwire split into submodules; origin_tests flake fixed structurally (#194)
 
-* Thu Jul 30 2026 archledger <archledger236@gmail.com> - 0.7.2-1
+* Thu Jul 30 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.7.2-1
 - IRLUME_IR_EMITTER is checked against the camera's descriptor before any write
 - Login transactions in the machine API: plan, apply, verify, rollback
 - IR frames are classified by the camera's illumination flag, not by brightness
 
-* Wed Jul 29 2026 archledger <archledger236@gmail.com> - 0.7.1-1
+* Wed Jul 29 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.7.1-1
 - Security: irlume no longer searches for an IR-emitter control by writing
   guessed values to UVC extension units. That search destroyed a reporter's
   camera (#159) and ran unattended: from 0.1.0 on enrolment, from 0.3.0 on every
@@ -537,7 +537,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
   builds the value from the camera's own answers, and runs only when asked.
 - Configurations written by the old search are refused on upgrade.
 
-* Tue Jul 28 2026 archledger <archledger236@gmail.com> - 0.7.0-1
+* Tue Jul 28 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.7.0-1
 - Camera arbitration: an authentication is no longer queued behind preview work
 - Versioned read-only JSON machine API for desktop integrations
 - Consent gesture: measured thresholds, discoverable prompts, diagnosable refusals
@@ -545,7 +545,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - ly display manager support
 - Fix: the control socket is reachable again from a user-context PAM stack
 
-* Fri Jul 24 2026 archledger <archledger236@gmail.com> - 0.6.1-1
+* Fri Jul 24 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.6.1-1
 - Update resilience: login self-heal survives an inactive watcher and a
   pre-marker upgrade; doctor warns on an unrecognized display manager; a pinned
   camera pair re-anchors by device identity after a udev renumber.
@@ -554,19 +554,19 @@ restorecon /run/irlume.sock 2>/dev/null || :
   challenge model.
 - Model weights are fetched from the models-v1 release (Source2-5), off Git LFS.
 
-* Thu Jul 23 2026 archledger <archledger236@gmail.com> - 0.6.0-1
+* Thu Jul 23 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.6.0-1
 - Face-approve app prompts via polkit (Bitwarden biometric unlock, pkexec) with
   a deliberate consent gesture (head nod, or eye closure after calibrate-closure);
   fingerprint coexistence (face OR fingerprint); distro-update PAM self-heal
   (login reconcile + irlume-reconcile.path); doctor login-keyring probe.
 - Security: pam_irlume ignores IRLUME_SOCKET in setuid contexts (local root fix).
 
-* Tue Jul 21 2026 archledger <archledger236@gmail.com> - 0.5.0-1
+* Tue Jul 21 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.5.0-1
 - Field-hardening release: Tier-1 signed-PCR sealing fix with automatic
   tier upgrade, fingerprint robustness batch, IR format negotiation
   (Y16/NV12/YUYV), PAM panic firewall, hardware-validated in CI
 
-* Tue Jul 21 2026 archledger <archledger236@gmail.com> - 0.4.0-1
+* Tue Jul 21 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.4.0-1
 - New: RGB pixel-format negotiation (NV12 alongside YUYV); MJPEG-only cameras
   get a clear error and an `irlume doctor` diagnosis instead of failing at
   capture. Doctor now recognizes Intel IPU6/IPU7 cameras and warns when a user
@@ -581,7 +581,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
   atomically. The daemon unit is sandboxed and stops within 10s.
 - Fixed: malformed `pcrlock.json` hex, a non-finite detector score, and a
   truncated IR frame no longer panic the daemon.
-* Sun Jul 19 2026 archledger <archledger236@gmail.com> - 0.3.0-1
+* Sun Jul 19 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.3.0-1
 - New: `irlume uninstall` (CLI and TUI) removes irlume the way it was installed,
   un-wiring PAM and stopping the daemon first so a box is never left locked out,
   then removing the package (dnf/apt/pacman/source) and cleaning residual repo
@@ -600,7 +600,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
   correct merge-prompt rendering, a static footer with a scrollable activity
   panel, and scroll-handling fixes.
 
-* Thu Jul 16 2026 archledger <archledger236@gmail.com> - 0.2.1-1
+* Thu Jul 16 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.2.1-1
 - irlume enroll now merges into the profile the captured face already matches,
   adding the scans instead of refusing with "this face is already enrolled".
   This makes plain `irlume enroll` the working upgrade remedy the 0.2.0 notes
@@ -609,7 +609,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
   profile with 5 slots left gets a 5-scan top-up instead of a 10-scan session
   that discards half, and a full profile is refused after one probe scan.
 
-* Wed Jul 15 2026 archledger <archledger236@gmail.com> - 0.2.0-1
+* Wed Jul 15 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.2.0-1
 - BREAKING: re-enroll needed for dark/dim (IR) login. The IR adapter was
   removed (its training data was research-only), so IR templates enrolled under
   0.1.x no longer match. Bright-light (RGB) login keeps working and the password
@@ -621,7 +621,7 @@ restorecon /run/irlume.sock 2>/dev/null || :
 - Presence grace window after the consent gesture (15s login/lock, 5s sudo/su),
   retrying only presence-class failures.
 - cargo-deny license gate enabled; dead ndarray dependency dropped.
-* Sun Jul 12 2026 archledger <archledger236@gmail.com> - 0.1.5-1
+* Sun Jul 12 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.5-1
 - Tier 2 TPM sealing via systemd-pcrlock: on a pcrlock-provisioned machine new
   seals bind to the pcrlock NV index, so a firmware/Secure Boot update needs one
   `make-policy` re-run instead of a re-arm. Sealing tries signed, then pcrlock,
@@ -634,20 +634,20 @@ restorecon /run/irlume.sock 2>/dev/null || :
   upstream PR #530 session-leak fix), pinned to an exact commit.
 - Opt-in IR ambient subtraction gate reworked against a real sunlight dataset.
 
-* Tue Jul 07 2026 archledger <archledger236@gmail.com> - 0.1.4-1
+* Tue Jul 07 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.4-1
 - Distribution/maintenance release (face auth unchanged): `irlume update` now
   adapts to distro, install channel, and CPU arch, and reports the real
   installed package version; universal .deb for Ubuntu derivatives; Arch makepkg
   git-lfs fix; deterministic PPA orig; declared MSRV raised to Rust 1.88.
 
-* Tue Jul 07 2026 archledger <archledger236@gmail.com> - 0.1.3-1
+* Tue Jul 07 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.3-1
 - Every major login manager profiled for on-demand face auth (GDM/SDDM/LightDM/
   greetd/COSMIC/Plasma Login); `irlume logs` + IRLUME_LOG=debug diagnostics.
 - Directional, per-user auto-calibrated enrollment guidance; 5 scans; frontal
   framing enforced at capture. TUI hint bar.
 - Security: peer-authenticated 1:N identify; redacted journal deny lines.
 
-* Sun Jul 05 2026 archledger <archledger236@gmail.com> - 0.1.2-1
+* Sun Jul 05 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.2-1
 - First-run: daemon enabled+started at install (systemd preset + %%post);
   irlume-selinux pulled in by default (Recommends) and the daemon restarts
   after policy load so the greeter can reach the freshly labeled socket.
@@ -655,9 +655,9 @@ restorecon /run/irlume.sock 2>/dev/null || :
   resumes, [w] wires login from the Done tab, version subcommand.
 - login disable --apply now always unwires /etc/pam.d/sudo.
 
-* Sat Jul 04 2026 archledger <archledger236@gmail.com> - 0.1.1-1
+* Sat Jul 04 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.1-1
 - Copr pipeline fixes: enable_net for cargo, committed Cargo.lock,
   bindgen/pkg-config BuildRequires, SELinux policy built from source.
 
-* Thu Jul 02 2026 archledger <archledger236@gmail.com> - 0.1.0-1
+* Thu Jul 02 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.1.0-1
 - Initial package: daemon + CLI + PAM module, bundled models, SELinux subpackage.

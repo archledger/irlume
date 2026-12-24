@@ -100,7 +100,7 @@ build_in_container() {
     chmod 0644 -- /build/pkg/PKGBUILD
 
     # Link host-seeded verified models into /build/pkg so makepkg reuses them
-    # without copying 614 MB into overlayfs and still checks every sha256sum.
+    # without copying ~344 MiB into overlayfs and still checks every sha256sum.
     local model
     shopt -s nullglob
     for model in /models/*; do

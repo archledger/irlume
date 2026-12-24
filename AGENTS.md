@@ -78,7 +78,7 @@ The main TUI, camera, daemon and auth files run 18k to 31k lines: search, do not
   makes them all fail ([the PAM AGENTS.md](crates/irlume-pam/AGENTS.md)).
 - There is no `rust-toolchain` file. Outside Nix, run fmt, clippy and doc as
   `cargo +1.88.0 ...`; a newer clippy reports lints CI does not.
-- `bash scripts/fetch-models.sh` fetches and verifies the weights (about 614 MB)
+- `bash scripts/fetch-models.sh` fetches and verifies the weights (about 360 MB / 344 MiB)
   into `models/`; without them the engine-backed tests fail with `engine load`.
 - Point `ORT_DYLIB_PATH` at a `libonnxruntime.so` (1.24 or newer) unpacked
   outside the repo (its tarball is not git-ignored). Without it the first
@@ -326,7 +326,7 @@ documentation applies; it does not bypass the generation or link checks.
 
 - Never commit biometric data (frames, embeddings, templates), even as fixtures,
   or attach it to issues. Never add model weights to git: they come from the
-  `models-v1` release, pinned in `models/SHA256SUMS` (the tracked
+  `models-v2` release, pinned in `models/SHA256SUMS` (the tracked
   `models/face_landmarks_detector.tflite` is the one exception). A new model is
   permissive in code, weights and training data ([CONTRIBUTING.md](.github/CONTRIBUTING.md)
   "Ground rules for a security project", [models/README.md](models/README.md)).

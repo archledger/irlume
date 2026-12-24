@@ -3598,6 +3598,11 @@ mod onnx {
         /// whose external prepacked initializers sit beside `model_path`
         /// (ADR-0047).
         ///
+        /// Callers publishing a freshly exported cache entry should follow this
+        /// with [`Self::verify_prepacked_output`] before promoting the staging
+        /// directory so runtime prepack-reload corruption is rejected prior to
+        /// publication without faulting weight pages on warm cache hits.
+        ///
         /// # Errors
         ///
         /// Returns an error if ONNX Runtime cannot initialize or load the
@@ -3608,6 +3613,40 @@ mod onnx {
             Ok(Self {
                 session: InferenceSession::Onnx(build_heavy_from_prepacked_file(model_path)?),
             })
+        }
+
+        /// Probe a freshly loaded prepacked session on a small deterministic
+        /// textured frame so runtime prepack-reload corruption (for example,
+        /// non-finite outputs on older ONNX Runtime builds) rejects the staged
+        /// cache entry before publication and triggers clean in-memory fallback
+        /// (ADR-0047 amendment 2026-12-23).
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if inference fails or produces a non-finite or
+        /// out-of-range score outside `[0.0, 1.0]`.
+        pub fn verify_prepacked_output(&mut self) -> irlume_common::Result<()> {
+            const PROBE_W: u32 = 64;
+            const PROBE_H: u32 = 64;
+            const PROBE_BBOX: [f32; 4] = [16.0, 12.0, 48.0, 52.0];
+            let mut rgb = vec![0u8; (PROBE_W * PROBE_H * 3) as usize];
+            for (i, px) in rgb.iter_mut().enumerate() {
+                *px = ((i.wrapping_mul(5).wrapping_add(i / 11)) % 256) as u8;
+            }
+            let view = align::RgbView {
+                data: &rgb,
+                width: PROBE_W,
+                height: PROBE_H,
+            };
+            let score = self.p_spoof(&view, &PROBE_BBOX).map_err(|e| {
+                irlume_common::Error::Hardware(format!("ViT PAD prepacked self-test failed: {e}"))
+            })?;
+            if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                return Err(irlume_common::Error::Hardware(format!(
+                    "ViT PAD prepacked self-test produced invalid score: {score}"
+                )));
+            }
+            Ok(())
         }
 
         /// [`Self::load_from_memory`] with an explicit pool and without the
@@ -3657,17 +3696,25 @@ mod onnx {
         }
     }
 
-    /// P(spoof) from the ViT PAD logits;
-    /// outputs.
-    fn vit_p_spoof(raw: &[f32]) -> irlume_common::Result<f32> {
-        if raw.len() < 2 {
+    /// P(spoof) from the ViT PAD logits; rejects non-finite logits or scores so
+    /// runtime corruption fails closed as an inference error rather than
+    /// propagating `NaN`.
+    pub(crate) fn vit_p_spoof(raw: &[f32]) -> irlume_common::Result<f32> {
+        if raw.len() != 2 {
             return Err(err("ViT PAD model: expected 2 output logits"));
         }
         // id2label: 0 = real, 1 = spoof.
         let (a, b) = (raw[0], raw[1]);
+        if !a.is_finite() || !b.is_finite() {
+            return Err(err("ViT PAD model: non-finite output logits"));
+        }
         let m = a.max(b);
         let (ea, eb) = ((a - m).exp(), (b - m).exp());
-        Ok(eb / (ea + eb))
+        let p = eb / (ea + eb);
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(err("ViT PAD model: non-finite or out-of-range score"));
+        }
+        Ok(p)
     }
 
     /// Independently generated regression fixtures for [`pad_vit_input`]
@@ -5194,6 +5241,149 @@ mod model_tests {
     }
 
     #[test]
+    fn vit_p_spoof_rejects_non_finite_and_bounds_valid_logits() {
+        assert!(crate::onnx::vit_p_spoof(&[]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[0.0]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[0.0, 0.0, 0.0]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[f32::NAN, 0.0]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[0.0, f32::NAN]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[f32::NAN, f32::NAN]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[f32::INFINITY, 0.0]).is_err());
+        assert!(crate::onnx::vit_p_spoof(&[0.0, f32::NEG_INFINITY]).is_err());
+
+        let half = crate::onnx::vit_p_spoof(&[0.0, 0.0]).expect("equal logits");
+        assert!((half - 0.5).abs() < 1e-6, "expected 0.5, got {half}");
+        let real = crate::onnx::vit_p_spoof(&[1000.0, -1000.0]).expect("real extreme");
+        assert_eq!(real, 0.0);
+        let spoof = crate::onnx::vit_p_spoof(&[-1000.0, 1000.0]).expect("spoof extreme");
+        assert_eq!(spoof, 1.0);
+        let max_real = crate::onnx::vit_p_spoof(&[f32::MAX, -f32::MAX]).expect("max real");
+        assert_eq!(max_real, 0.0);
+        let max_spoof = crate::onnx::vit_p_spoof(&[-f32::MAX, f32::MAX]).expect("max spoof");
+        assert_eq!(max_spoof, 1.0);
+        let subnormal =
+            crate::onnx::vit_p_spoof(&[f32::MIN_POSITIVE * 0.5, 0.0]).expect("subnormal logits");
+        assert!(
+            (subnormal - 0.5).abs() < 1e-6,
+            "expected ~0.5, got {subnormal}"
+        );
+    }
+
+    fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_varint_field(field: u32, val: u64, out: &mut Vec<u8>) {
+        pb_varint(u64::from(field) << 3, out);
+        pb_varint(val, out);
+    }
+
+    fn pb_bytes_field(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+        pb_varint((u64::from(field) << 3) | 2, out);
+        pb_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    /// Minimal valid ONNX `ModelProto` taking `[1, 3, 224, 224]` `f32` and
+    /// emitting constant `[1, logits.len()]` `f32` via an `Identity` node over
+    /// an inline initializer (mutation guard for `PadVit::verify_prepacked_output`).
+    fn synthetic_constant_vit_onnx(logits: &[f32]) -> Vec<u8> {
+        let value_info = |name: &str, dims: &[u64]| -> Vec<u8> {
+            let mut shape = Vec::new();
+            for &d in dims {
+                let mut dim = Vec::new();
+                pb_varint_field(1, d, &mut dim);
+                pb_bytes_field(1, &dim, &mut shape);
+            }
+            let mut tensor_type = Vec::new();
+            pb_varint_field(1, 1, &mut tensor_type); // FLOAT = 1
+            pb_bytes_field(2, &shape, &mut tensor_type);
+            let mut type_proto = Vec::new();
+            pb_bytes_field(1, &tensor_type, &mut type_proto);
+            let mut vi = Vec::new();
+            pb_bytes_field(1, name.as_bytes(), &mut vi);
+            pb_bytes_field(2, &type_proto, &mut vi);
+            vi
+        };
+
+        let mut raw_data = Vec::with_capacity(logits.len() * 4);
+        for &v in logits {
+            raw_data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut init = Vec::new();
+        pb_varint_field(1, 1, &mut init);
+        pb_varint_field(1, logits.len() as u64, &mut init);
+        pb_varint_field(2, 1, &mut init); // FLOAT = 1
+        pb_bytes_field(8, b"c", &mut init);
+        pb_bytes_field(9, &raw_data, &mut init);
+
+        let mut node = Vec::new();
+        pb_bytes_field(1, b"c", &mut node);
+        pb_bytes_field(2, b"y", &mut node);
+        pb_bytes_field(4, b"Identity", &mut node);
+
+        let mut graph = Vec::new();
+        pb_bytes_field(1, &node, &mut graph);
+        pb_bytes_field(2, b"synthetic_vit_probe", &mut graph);
+        pb_bytes_field(5, &init, &mut graph);
+        pb_bytes_field(11, &value_info("x", &[1, 3, 224, 224]), &mut graph);
+        pb_bytes_field(12, &value_info("y", &[1, logits.len() as u64]), &mut graph);
+
+        let mut opset = Vec::new();
+        pb_bytes_field(1, b"", &mut opset);
+        pb_varint_field(2, 13, &mut opset);
+
+        let mut model = Vec::new();
+        pb_varint_field(1, 7, &mut model); // ir_version = 7
+        pb_bytes_field(7, &graph, &mut model);
+        pb_bytes_field(8, &opset, &mut model);
+        model
+    }
+
+    #[test]
+    fn pad_vit_verify_prepacked_output_accepts_finite_and_rejects_corrupt_logits() {
+        ort_init();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let ok_path = dir.path().join("ok.onnx");
+        std::fs::write(&ok_path, synthetic_constant_vit_onnx(&[0.0, 0.0])).expect("write ok");
+        let mut ok_vit = PadVit::load_from_prepacked_file(&ok_path).expect("load healthy fixture");
+        ok_vit
+            .verify_prepacked_output()
+            .expect("finite 2-logit prepacked fixture must pass self-test");
+
+        for (label, bad_logits, expected_substr) in [
+            ("nan", &[f32::NAN, 0.0][..], "non-finite"),
+            ("inf", &[0.0, f32::INFINITY][..], "non-finite"),
+            ("short", &[0.0][..], "expected 2 output logits"),
+            ("extra", &[0.0, 0.0, 0.0][..], "expected 2 output logits"),
+        ] {
+            let bad_path = dir.path().join(format!("bad_{label}.onnx"));
+            std::fs::write(&bad_path, synthetic_constant_vit_onnx(bad_logits)).expect("write bad");
+            let mut bad_vit =
+                PadVit::load_from_prepacked_file(&bad_path).expect("load corrupt fixture");
+            let err = bad_vit
+                .verify_prepacked_output()
+                .expect_err("corrupt prepacked fixture must fail self-test");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ViT PAD prepacked self-test failed") && msg.contains(expected_substr),
+                "case {label}: unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[test]
     fn ort_runtime_identity_returns_non_empty_version_and_build_info() {
         ort_init();
         let (version, build_info) = ort_runtime_identity().expect("ort runtime identity");
@@ -5266,6 +5456,9 @@ mod model_tests {
             .expect("export prepacked vit");
         let mut mem_vit = PadVit::load_from_memory(&vit_bytes).expect("memory vit");
         let mut pre_vit = PadVit::load_from_prepacked_file(&vit_out).expect("prepacked vit");
+        pre_vit
+            .verify_prepacked_output()
+            .expect("prepacked real vit self-test");
         for name in ["face_roi_300x260", "clipped_roi_521x463"] {
             let (data, width, height, bbox) = crate::onnx::pad_vit_input_tests::fixture_frame(name);
             let view = align::RgbView {

@@ -393,6 +393,41 @@ pub(crate) fn load_or_build_cached<T>(
     export_prepacked: impl FnOnce(&[u8], &Path, &str) -> irlume_common::Result<()>,
     load_prepacked: impl FnOnce(&Path) -> irlume_common::Result<T>,
 ) -> Result<CacheLoadOutcome<T>, CacheError> {
+    load_or_build_cached_with_verify(
+        config,
+        role,
+        source_sha256,
+        ort_version,
+        ort_build_info,
+        heartbeat,
+        read_verified_source,
+        export_prepacked,
+        load_prepacked,
+        |_| Ok(()),
+    )
+}
+
+/// Like [`load_or_build_cached`], but also executes `verify_staged` on a newly
+/// built cold-path session before promoting `.tmp-*` to `<cache_key>`
+/// (ADR-0047 amendment 2026-12-23). Warm cache hits skip `verify_staged` so
+/// idle pre-auth `VmRSS`, warm startup latency, and `IRLUME_MODEL_PREFETCH=0`
+/// page-fault boundaries are preserved.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit closures keep vision session construction, self-testing, and source verification decoupled from cache I/O"
+)]
+pub(crate) fn load_or_build_cached_with_verify<T>(
+    config: &CacheConfig,
+    role: HeavyRole,
+    source_sha256: &str,
+    ort_version: &str,
+    ort_build_info: &str,
+    heartbeat: &dyn Fn(),
+    read_verified_source: impl FnOnce() -> Result<irlume_common::HashedModel, CacheError>,
+    export_prepacked: impl FnOnce(&[u8], &Path, &str) -> irlume_common::Result<()>,
+    load_prepacked: impl FnOnce(&Path) -> irlume_common::Result<T>,
+    verify_staged: impl FnOnce(&mut T) -> irlume_common::Result<()>,
+) -> Result<CacheLoadOutcome<T>, CacheError> {
     let cpu_isa = cpu_isa_fingerprint();
     let cache_key = compute_cache_key(role, source_sha256, ort_version, ort_build_info, &cpu_isa);
     let cache_root_fd = open_cache_root(config)?;
@@ -409,6 +444,7 @@ pub(crate) fn load_or_build_cached<T>(
         config.expected_uid,
         role,
         source_sha256,
+        ort_version,
     ) {
         let model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
         match load_prepacked(&model_path) {
@@ -451,6 +487,7 @@ pub(crate) fn load_or_build_cached<T>(
         config.expected_uid,
         role,
         source_sha256,
+        ort_version,
     ) {
         let model_path = onnx_dir_path.join(&cache_key).join(MODEL_FILENAME);
         match load_prepacked(&model_path) {
@@ -477,7 +514,9 @@ pub(crate) fn load_or_build_cached<T>(
     // abandoned `.tmp-*` staging directories under LOCK_EX BEFORE checking
     // free space so a killed prior export cannot wedge future starts in
     // InsufficientSpace.
-    let _ = remove_entry_at(&onnx_fd, &cache_key);
+    if remove_entry_at(&onnx_fd, &cache_key).is_ok() {
+        let _ = onnx_fd.sync_all();
+    }
     prune_abandoned_staging_dirs(&onnx_fd);
 
     // Ensure enough free disk space before staging a new entry.
@@ -494,6 +533,16 @@ pub(crate) fn load_or_build_cached<T>(
         return Err(CacheError::SourceChanged(format!(
             "expected {source_sha256}, read {}",
             source_model.sha256()
+        )));
+    }
+    // Fast pre-export gate (ADR-0047 amendment 2026-12-23): avoid creating a
+    // staging directory or writing ~168 MiB of exported weights on ORT < 1.32
+    // hosts when the source graph already contains `MatMulNBits`.
+    if !ort_supports_matmul_nbits_prepack(ort_version)
+        && onnx_proto_has_matmul_nbits(source_model.bytes())
+    {
+        return Err(CacheError::InvalidArtifact(matmul_nbits_ort_floor_reason(
+            ort_version,
         )));
     }
 
@@ -524,6 +573,7 @@ pub(crate) fn load_or_build_cached<T>(
         config.expected_uid,
         true,
         DATA_FILENAME,
+        ort_version,
     )?;
     let (data_sha256, data_len, data_fd) = inspect_exported_artifact(
         &staging_fd,
@@ -531,6 +581,7 @@ pub(crate) fn load_or_build_cached<T>(
         config.expected_uid,
         false,
         DATA_FILENAME,
+        ort_version,
     )?;
 
     fchmod_checked(&model_fd, 0o600)?;
@@ -559,12 +610,14 @@ pub(crate) fn load_or_build_cached<T>(
     staging_fd.sync_all()?;
     drop(staging_fd);
 
-    // Load the staged artifact while still under LOCK_EX and BEFORE publishing
-    // or pruning any previous same-role key: if ORT rejects the export,
-    // `staging_guard` cleans `.tmp-*` and the previous key stays intact.
+    // Load and self-test the staged artifact while still under LOCK_EX and
+    // BEFORE publishing or pruning any previous same-role key: if ORT rejects
+    // the export or the cold-build output probe fails, `staging_guard` cleans
+    // `.tmp-*` and the previous key stays intact.
     // On POSIX/Linux, ORT's mmap holds the open inode of `model.onnx.data`, so
     // the subsequent same-filesystem `rename_at` preserves the live mapping.
-    let session = load_prepacked(&staging_model_path).map_err(CacheError::Load)?;
+    let mut session = load_prepacked(&staging_model_path).map_err(CacheError::Load)?;
+    verify_staged(&mut session).map_err(CacheError::Load)?;
 
     rename_at(&onnx_fd, &staging_name, &cache_key)?;
     staging_guard.defuse();
@@ -1010,6 +1063,7 @@ fn verify_cached_entry(
     expected_uid: u32,
     role: HeavyRole,
     source_sha256: &str,
+    ort_version: &str,
 ) -> Result<VerifiedEntry, CacheError> {
     let key_c = CString::new(cache_key)
         .map_err(|_| CacheError::InvalidArtifact("cache key contains NUL".into()))?;
@@ -1082,6 +1136,28 @@ fn verify_cached_entry(
         }
         false
     };
+
+    if !ort_supports_matmul_nbits_prepack(ort_version) {
+        if model_len > MAX_MODEL_PROTO_BYTES {
+            return Err(CacheError::InvalidArtifact(
+                "cached model.onnx exceeds size bound".into(),
+            ));
+        }
+        model_fd.seek(SeekFrom::Start(0))?;
+        let mut model_bytes = Vec::with_capacity(model_len as usize);
+        Read::take(&mut model_fd, MAX_MODEL_PROTO_BYTES + 1).read_to_end(&mut model_bytes)?;
+        if model_bytes.len() as u64 > MAX_MODEL_PROTO_BYTES {
+            return Err(CacheError::InvalidArtifact(
+                "cached model.onnx grew beyond bound".into(),
+            ));
+        }
+        let validated = validate_prepacked_onnx_proto(&model_bytes, DATA_FILENAME)?;
+        if validated.has_matmul_nbits {
+            return Err(CacheError::InvalidArtifact(matmul_nbits_ort_floor_reason(
+                ort_version,
+            )));
+        }
+    }
 
     Ok(VerifiedEntry {
         fsverity_active,
@@ -1377,6 +1453,7 @@ fn inspect_exported_artifact(
     expected_uid: u32,
     validate_onnx_proto: bool,
     expected_ext_location: &str,
+    ort_version: &str,
 ) -> Result<(String, u64, File), CacheError> {
     let (mut file, len) = open_verified_readonly_file(staging_fd, name, expected_uid, false)?;
     if len == 0 {
@@ -1398,7 +1475,12 @@ fn inspect_exported_artifact(
                 "exported {name} grew beyond bound"
             )));
         }
-        validate_prepacked_onnx_proto(&bytes, expected_ext_location)?;
+        let validated = validate_prepacked_onnx_proto(&bytes, expected_ext_location)?;
+        if validated.has_matmul_nbits && !ort_supports_matmul_nbits_prepack(ort_version) {
+            return Err(CacheError::InvalidArtifact(matmul_nbits_ort_floor_reason(
+                ort_version,
+            )));
+        }
         file.seek(SeekFrom::Start(0))?;
         hex_lower(&Sha256::digest(&bytes))
     } else {
@@ -1862,27 +1944,137 @@ fn path_to_cstring(path: &Path) -> Result<CString, CacheError> {
 // Safe ONNX protobuf wire validator (no external protobuf dependency)
 // ---------------------------------------------------------------------------
 
+/// Minimum ONNX Runtime `(major, minor)` version required to trust ADR-0047
+/// external prepacked initializers for `MatMulNBits` graphs (ADR-0047 amendment
+/// 2026-12-23). ONNX Runtime `1.29.0` returned `NaN` after reloading prepacked
+/// 8-bit `MatMulNBits` (`accuracy_level=4`) initializers while raw loads
+/// succeeded; fixed in `1.32.0`.
+const MIN_ORT_MATMUL_NBITS_PREPACK: (u32, u32) = (1, 32);
+
+/// Human-readable reason used when a `MatMulNBits` graph falls back to
+/// in-memory loading on ONNX Runtime `< 1.32.0`.
+pub(crate) fn matmul_nbits_ort_floor_reason(ort_version: &str) -> String {
+    format!(
+        "MatMulNBits prepacked cache requires ONNX Runtime >= {}.{}.0 (found {ort_version})",
+        MIN_ORT_MATMUL_NBITS_PREPACK.0, MIN_ORT_MATMUL_NBITS_PREPACK.1
+    )
+}
+
+fn is_valid_semver_ident_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|seg| {
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_semver_u32(part: &str) -> Option<u32> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Return `true` only when `ort_version` parses as a valid SemVer 2.0 (or
+/// `major.minor`) version at or above `1.32.0`. Pre-releases of `1.32.0`
+/// (e.g. `1.32.0-rc.1`) precede `1.32.0` and fail closed (`false`), while
+/// build metadata (`1.32.0+git.1234`) and later versions (`1.32.1-rc.1`)
+/// satisfy the floor. Unparseable strings fail closed (`false`).
+pub(crate) fn ort_supports_matmul_nbits_prepack(ort_version: &str) -> bool {
+    let trimmed = ort_version.trim();
+    let (before_build, build_opt) = match trimmed.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (trimmed, None),
+    };
+    if let Some(build) = build_opt {
+        if !is_valid_semver_ident_list(build) {
+            return false;
+        }
+    }
+    let (core, pre_opt) = match before_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (before_build, None),
+    };
+    if let Some(pre) = pre_opt {
+        if !is_valid_semver_ident_list(pre) {
+            return false;
+        }
+    }
+    let mut parts = core.split('.');
+    let (Some(major_str), Some(minor_str)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let patch_opt = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let (Some(major), Some(minor)) = (parse_semver_u32(major_str), parse_semver_u32(minor_str))
+    else {
+        return false;
+    };
+    let patch = match patch_opt {
+        Some(patch_str) => match parse_semver_u32(patch_str) {
+            Some(p) => p,
+            None => return false,
+        },
+        None => 0,
+    };
+    if (major, minor) > MIN_ORT_MATMUL_NBITS_PREPACK {
+        return true;
+    }
+    if (major, minor) < MIN_ORT_MATMUL_NBITS_PREPACK {
+        return false;
+    }
+    patch > 0 || pre_opt.is_none()
+}
+
+/// Fast pre-export scan checking whether a raw source ONNX `ModelProto` uses
+/// `MatMulNBits` in any node (root graph, nested subgraphs, training info, or
+/// functions). Skips tensor initializers and raw weight payloads in O(1) slice
+/// arithmetic without requiring external prepacked metadata. Non-protobuf
+/// buffers return `false`; post-export [`validate_prepacked_onnx_proto`] still
+/// enforces full structural validation.
+pub(crate) fn onnx_proto_has_matmul_nbits(bytes: &[u8]) -> bool {
+    let mut state = ProtoScanState::default();
+    match scan_model_proto(bytes, None, &mut state, 0) {
+        Ok(()) => state.matmul_nbits_seen,
+        Err(_) => false,
+    }
+}
+
+/// Summary extracted while validating an exported ONNX `ModelProto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValidatedOnnxProto {
+    /// Whether any `NodeProto` (root graph, nested subgraph, training info, or
+    /// function) uses the `MatMulNBits` operator.
+    pub(crate) has_matmul_nbits: bool,
+}
+
 #[derive(Default)]
 struct ProtoScanState {
     graph_seen: bool,
     external_tensors: usize,
     prepacked_0_seen: bool,
+    matmul_nbits_seen: bool,
 }
 
 /// Validate a freshly exported ONNX `ModelProto` wire buffer:
 /// - Confirm a `GraphProto` (field 7) is present.
 /// - Confirm every `TensorProto.external_data` `"location"` entry anywhere in
 ///   the model (initializers, sparse initializers, node attributes, subgraphs,
-///   functions) equals `expected_location` (rejecting `/`, `..`, or any foreign
-///   filename).
+///   training info, functions) equals `expected_location` (rejecting `/`, `..`,
+///   or any foreign filename).
 /// - Confirm every tensor with `data_location == EXTERNAL (1)` declares a
 ///   validated `"location"`.
 /// - Confirm at least one `"prepacked_0"` entry exists (proving ONNX Runtime
 ///   honored `session.save_external_prepacked_constant_initializers`).
+/// - Record whether any `NodeProto` invokes `MatMulNBits`.
 pub(crate) fn validate_prepacked_onnx_proto(
     bytes: &[u8],
     expected_location: &str,
-) -> Result<(), CacheError> {
+) -> Result<ValidatedOnnxProto, CacheError> {
     if expected_location.is_empty()
         || expected_location == "."
         || expected_location == ".."
@@ -1893,7 +2085,7 @@ pub(crate) fn validate_prepacked_onnx_proto(
         ));
     }
     let mut state = ProtoScanState::default();
-    scan_model_proto(bytes, expected_location, &mut state, 0)?;
+    scan_model_proto(bytes, Some(expected_location), &mut state, 0)?;
     if !state.graph_seen {
         return Err(CacheError::InvalidArtifact(
             "exported ONNX model has no GraphProto".into(),
@@ -1909,17 +2101,22 @@ pub(crate) fn validate_prepacked_onnx_proto(
             "exported ONNX model lacks prepacked_0 entries (runtime ignored prepacking)".into(),
         ));
     }
-    Ok(())
+    Ok(ValidatedOnnxProto {
+        has_matmul_nbits: state.matmul_nbits_seen,
+    })
 }
 
 fn scan_model_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
             (7, 2) => {
@@ -1945,12 +2142,15 @@ fn scan_model_proto(
 
 fn scan_training_info_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
             (1 | 2, 2) => {
@@ -1965,12 +2165,15 @@ fn scan_training_info_proto(
 
 fn scan_function_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
             // ONNX FunctionProto.node = 7 (repeated NodeProto).
@@ -1991,12 +2194,15 @@ fn scan_function_proto(
 
 fn scan_graph_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
             (1, 2) => {
@@ -2005,11 +2211,15 @@ fn scan_graph_proto(
             }
             (5, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
-                scan_tensor_proto(msg, expected_location, state, depth + 1)?;
+                if let Some(loc) = expected_location {
+                    scan_tensor_proto(msg, loc, state, depth + 1)?;
+                }
             }
             (15, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
-                scan_sparse_tensor_proto(msg, expected_location, state, depth + 1)?;
+                if let Some(loc) = expected_location {
+                    scan_sparse_tensor_proto(msg, loc, state, depth + 1)?;
+                }
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -2019,14 +2229,24 @@ fn scan_graph_proto(
 
 fn scan_node_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
+            // ONNX NodeProto.op_type = 4 (optional string).
+            (4, 2) => {
+                let op_type = read_len_delimited(&mut buf)?;
+                if op_type == b"MatMulNBits" {
+                    state.matmul_nbits_seen = true;
+                }
+            }
             (5, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
                 scan_attribute_proto(msg, expected_location, state, depth + 1)?;
@@ -2039,17 +2259,22 @@ fn scan_node_proto(
 
 fn scan_attribute_proto(
     mut buf: &[u8],
-    expected_location: &str,
+    expected_location: Option<&str>,
     state: &mut ProtoScanState,
     depth: usize,
 ) -> Result<(), CacheError> {
     check_proto_depth(depth)?;
     while !buf.is_empty() {
+        if expected_location.is_none() && state.matmul_nbits_seen {
+            return Ok(());
+        }
         let (field_num, wire_type) = read_tag(&mut buf)?;
         match (field_num, wire_type) {
             (5 | 10, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
-                scan_tensor_proto(msg, expected_location, state, depth + 1)?;
+                if let Some(loc) = expected_location {
+                    scan_tensor_proto(msg, loc, state, depth + 1)?;
+                }
             }
             (6 | 11, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
@@ -2057,7 +2282,9 @@ fn scan_attribute_proto(
             }
             (22 | 23, 2) => {
                 let msg = read_len_delimited(&mut buf)?;
-                scan_sparse_tensor_proto(msg, expected_location, state, depth + 1)?;
+                if let Some(loc) = expected_location {
+                    scan_sparse_tensor_proto(msg, loc, state, depth + 1)?;
+                }
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -3277,6 +3504,499 @@ mod tests {
         let warm_flags = unsafe { libc::fcntl(warm.data_fd.as_raw_fd(), libc::F_GETFL) };
         assert!(warm_flags >= 0);
         assert_eq!(warm_flags & libc::O_ACCMODE, libc::O_RDONLY);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn synthetic_model_proto_with_node_op(
+        op_type: &[u8],
+        ext_kv: &[(&str, &str)],
+        data_location: Option<u64>,
+    ) -> Vec<u8> {
+        let mut tensor = Vec::new();
+        for (k, v) in ext_kv {
+            pb_bytes_field(13, &pb_kv(k, v), &mut tensor);
+        }
+        if let Some(dl) = data_location {
+            pb_varint_field(14, dl, &mut tensor);
+        }
+        let mut node = Vec::new();
+        pb_bytes_field(4, op_type, &mut node);
+        let mut graph = Vec::new();
+        pb_bytes_field(1, &node, &mut graph);
+        pb_bytes_field(5, &tensor, &mut graph);
+        let mut model = Vec::new();
+        pb_bytes_field(7, &graph, &mut model);
+        model
+    }
+
+    #[test]
+    fn ort_supports_matmul_nbits_prepack_enforces_1_32_floor() {
+        for ok in [
+            "1.32",
+            "1.32.0",
+            "1.32.1",
+            "1.32.1-rc.1",
+            "1.32.0+g1234",
+            "1.32.0+git.1234",
+            "1.33.0",
+            "1.33.0-dev",
+            "2.0.0",
+            "2.0.0-alpha.1",
+            " 1.32.0 ",
+        ] {
+            assert!(
+                ort_supports_matmul_nbits_prepack(ok),
+                "expected ORT {ok:?} to satisfy MatMulNBits prepack floor"
+            );
+        }
+        for bad in [
+            "",
+            "1",
+            "1.24.0",
+            "1.28.1",
+            "1.29.0",
+            "1.31.9",
+            "0.99.0",
+            "1.32-rc1",
+            "1.32-foo",
+            "1.32.0-rc1",
+            "1.32.0-rc.1",
+            "1.32.0-alpha.1",
+            "1.32-",
+            "1.32+",
+            "1.32.0-",
+            "1.32.0+",
+            "1.32.0-???",
+            "1.32.0+a..b",
+            "+1.32.0",
+            "1.+32.0",
+            "01.032.00",
+            "1.032.0",
+            "1.32.foo",
+            "1.32.0.1",
+            "v1.32.0",
+            "unknown",
+        ] {
+            assert!(
+                !ort_supports_matmul_nbits_prepack(bad),
+                "expected ORT {bad:?} to fail closed for MatMulNBits prepack"
+            );
+        }
+    }
+
+    #[test]
+    fn protobuf_validator_detects_matmul_nbits_in_graph_subgraphs_and_functions() {
+        let kv = [
+            ("location", DATA_FILENAME),
+            ("prepacked_0", "MatMul+1|0;16;0"),
+        ];
+        let plain = synthetic_model_proto_with_node_op(b"MatMulInteger", &kv, Some(1));
+        assert!(
+            !validate_prepacked_onnx_proto(&plain, DATA_FILENAME)
+                .expect("valid plain proto")
+                .has_matmul_nbits
+        );
+        assert!(!onnx_proto_has_matmul_nbits(&plain));
+
+        let root_nbits = synthetic_model_proto_with_node_op(b"MatMulNBits", &kv, Some(1));
+        assert!(
+            validate_prepacked_onnx_proto(&root_nbits, DATA_FILENAME)
+                .expect("valid root MatMulNBits proto")
+                .has_matmul_nbits
+        );
+        assert!(onnx_proto_has_matmul_nbits(&root_nbits));
+
+        let mut nbits_node = Vec::new();
+        pb_bytes_field(4, b"MatMulNBits", &mut nbits_node);
+        let mut sub_graph = Vec::new();
+        pb_bytes_field(1, &nbits_node, &mut sub_graph);
+
+        let build_model_with_attr_subgraph = |attr_field: u32| -> Vec<u8> {
+            let mut attr = Vec::new();
+            pb_bytes_field(1, b"body", &mut attr);
+            pb_bytes_field(attr_field, &sub_graph, &mut attr);
+            let mut if_node = Vec::new();
+            pb_bytes_field(4, b"If", &mut if_node);
+            pb_bytes_field(5, &attr, &mut if_node);
+
+            let mut tensor = Vec::new();
+            for (k, v) in kv {
+                pb_bytes_field(13, &pb_kv(k, v), &mut tensor);
+            }
+            pb_varint_field(14, 1, &mut tensor);
+            let mut graph = Vec::new();
+            pb_bytes_field(1, &if_node, &mut graph);
+            pb_bytes_field(5, &tensor, &mut graph);
+            let mut model = Vec::new();
+            pb_bytes_field(7, &graph, &mut model);
+            model
+        };
+
+        // Nested subgraph in AttributeProto.g (field 6) and AttributeProto.graphs (field 11).
+        for (label, attr_field) in [("AttributeProto.g", 6u32), ("AttributeProto.graphs", 11u32)] {
+            let sub_model = build_model_with_attr_subgraph(attr_field);
+            assert!(
+                validate_prepacked_onnx_proto(&sub_model, DATA_FILENAME)
+                    .expect(label)
+                    .has_matmul_nbits,
+                "validate_prepacked_onnx_proto must detect MatMulNBits in {label}"
+            );
+            assert!(
+                onnx_proto_has_matmul_nbits(&sub_model),
+                "onnx_proto_has_matmul_nbits must detect MatMulNBits in {label}"
+            );
+        }
+
+        // TrainingInfoProto.initialization (field 20 -> 1) and .algorithm (field 20 -> 2).
+        for (label, ti_field) in [
+            ("TrainingInfoProto.initialization", 1u32),
+            ("TrainingInfoProto.algorithm", 2u32),
+        ] {
+            let mut ti = Vec::new();
+            pb_bytes_field(ti_field, &sub_graph, &mut ti);
+            let mut ti_model = plain.clone();
+            pb_bytes_field(20, &ti, &mut ti_model);
+            assert!(
+                validate_prepacked_onnx_proto(&ti_model, DATA_FILENAME)
+                    .expect(label)
+                    .has_matmul_nbits,
+                "validate_prepacked_onnx_proto must detect MatMulNBits in {label}"
+            );
+            assert!(
+                onnx_proto_has_matmul_nbits(&ti_model),
+                "onnx_proto_has_matmul_nbits must detect MatMulNBits in {label}"
+            );
+        }
+
+        // ModelProto.functions (field 25 -> FunctionProto.node field 7).
+        let mut func = Vec::new();
+        pb_bytes_field(1, b"quant_fn", &mut func);
+        pb_bytes_field(7, &nbits_node, &mut func);
+        let mut fn_model = plain.clone();
+        pb_bytes_field(25, &func, &mut fn_model);
+        assert!(
+            validate_prepacked_onnx_proto(&fn_model, DATA_FILENAME)
+                .expect("valid FunctionProto.node MatMulNBits")
+                .has_matmul_nbits
+        );
+        assert!(onnx_proto_has_matmul_nbits(&fn_model));
+
+        // ModelProto.functions (field 25 -> FunctionProto.attribute_proto field 11 -> AttributeProto.g field 6).
+        let mut fn_attr = Vec::new();
+        pb_bytes_field(1, b"sub", &mut fn_attr);
+        pb_bytes_field(6, &sub_graph, &mut fn_attr);
+        let mut func_with_attr = Vec::new();
+        pb_bytes_field(1, b"quant_attr_fn", &mut func_with_attr);
+        pb_bytes_field(11, &fn_attr, &mut func_with_attr);
+        let mut fn_attr_model = plain.clone();
+        pb_bytes_field(25, &func_with_attr, &mut fn_attr_model);
+        assert!(
+            validate_prepacked_onnx_proto(&fn_attr_model, DATA_FILENAME)
+                .expect("valid FunctionProto.attribute_proto MatMulNBits")
+                .has_matmul_nbits
+        );
+        assert!(onnx_proto_has_matmul_nbits(&fn_attr_model));
+    }
+
+    #[test]
+    fn load_or_build_cached_rejects_matmul_nbits_below_ort_1_32_and_accepts_at_1_32() {
+        let (base, cfg) = make_trusted_tree("nbits-ort-floor");
+        let nbits_proto = synthetic_model_proto_with_node_op(
+            b"MatMulNBits",
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "MatMulNBits+1|0;16;0"),
+            ],
+            Some(1),
+        );
+        let weights = b"prepacked-nbits-weights-blob";
+
+        // 1. Pre-export fast rejection when source ONNX already contains MatMulNBits
+        //    on ORT < 1.32: exporter and loader must never be called (zero disk writes).
+        let nbits_src = synthetic_model_proto_with_node_op(b"MatMulNBits", &[], None);
+        let nbits_sha = hex_lower(&Sha256::digest(&nbits_src));
+        let pre_err = load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(nbits_src.clone())),
+            |_b, _out, _ext| panic!("pre-export gate must skip export on ORT 1.29.0"),
+            |_| -> irlume_common::Result<usize> {
+                panic!("pre-export gate must skip load on ORT 1.29.0")
+            },
+        )
+        .expect_err("ORT 1.29.0 must reject MatMulNBits source before export");
+        assert!(
+            matches!(&pre_err, CacheError::InvalidArtifact(msg) if msg.contains("MatMulNBits") && msg.contains("1.32.0")),
+            "unexpected pre-export error: {pre_err:?}"
+        );
+        assert!(!has_published_entry(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.29.0",
+            "b1"
+        ));
+
+        // 2. Post-export defense-in-depth when a non-MatMulNBits source exports a
+        //    MatMulNBits graph on ORT 1.29.0: staging dir must be cleaned up.
+        let src = b"fake-non-nbits-source-model";
+        let sha = hex_lower(&Sha256::digest(src));
+        let err = load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &nbits_proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                Ok(())
+            },
+            |_| -> irlume_common::Result<usize> {
+                panic!("must reject MatMulNBits prepack before loading on ORT 1.29.0")
+            },
+        )
+        .expect_err("ORT 1.29.0 must reject MatMulNBits prepacked cache");
+        assert!(
+            matches!(&err, CacheError::InvalidArtifact(msg) if msg.contains("MatMulNBits") && msg.contains("1.32.0")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !has_published_entry(&cfg, HeavyRole::RgbPad, &sha, "1.29.0", "b1"),
+            "rejected ORT 1.29.0 build must not publish a cache entry"
+        );
+        let onnx_dir = cfg.cache_root.join(ONNX_SUBDIR);
+        let leftover_tmps: Vec<_> = fs::read_dir(&onnx_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "staging dir must be cleaned up");
+
+        // 3. ORT 1.32.0 accepts MatMulNBits prepacked cache cleanly.
+        let ok = load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(nbits_src.clone())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &nbits_proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                Ok(())
+            },
+            |_| Ok(99usize),
+        )
+        .expect("ORT 1.32.0 accepts MatMulNBits prepacked cache");
+        assert!(!ok.cache_hit);
+        assert_eq!(ok.session, 99);
+        assert!(has_published_entry(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.32.0",
+            "b1"
+        ));
+
+        // 4. Pre-existing ORT 1.29.0 MatMulNBits cache entry written by an older
+        //    daemon prior to this gate: warm load must reject and purge it without
+        //    calling export or load.
+        let legacy_key = compute_cache_key(
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.29.0",
+            "b1",
+            &cpu_isa_fingerprint(),
+        );
+        let legacy_dir = onnx_dir.join(&legacy_key);
+        fs::create_dir(&legacy_dir).unwrap();
+        fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let legacy_model = legacy_dir.join(MODEL_FILENAME);
+        let legacy_data = legacy_dir.join(DATA_FILENAME);
+        let legacy_receipt = legacy_dir.join(RECEIPT_FILENAME);
+        fs::write(&legacy_model, &nbits_proto).unwrap();
+        fs::write(&legacy_data, weights).unwrap();
+        let receipt = CacheReceipt {
+            schema_version: RECEIPT_SCHEMA_VERSION,
+            role_tag: HeavyRole::RgbPad.tag().to_string(),
+            source_sha256: nbits_sha.clone(),
+            model_sha256: hex_lower(&Sha256::digest(&nbits_proto)),
+            data_sha256: hex_lower(&Sha256::digest(weights)),
+            fsverity: None,
+        };
+        fs::write(&legacy_receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        for f in [&legacy_model, &legacy_data, &legacy_receipt] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        assert!(has_published_entry(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.29.0",
+            "b1"
+        ));
+
+        let legacy_err = load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &nbits_sha,
+            "1.29.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(nbits_src.clone())),
+            |_b, _out, _ext| panic!("legacy ORT 1.29.0 MatMulNBits entry must not re-export"),
+            |_| -> irlume_common::Result<usize> {
+                panic!("pre-existing ORT 1.29.0 MatMulNBits cache entry must never load")
+            },
+        )
+        .expect_err("legacy ORT 1.29.0 MatMulNBits cache entry must be rejected");
+        assert!(matches!(legacy_err, CacheError::InvalidArtifact(_)));
+        assert!(
+            !has_published_entry(&cfg, HeavyRole::RgbPad, &nbits_sha, "1.29.0", "b1"),
+            "pre-existing ORT 1.29.0 MatMulNBits cache entry must be purged"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cold_build_verify_staged_failure_prevents_publish_and_warm_hit_skips_reverify() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (base, cfg) = make_trusted_tree("verify-staged");
+        let proto = synthetic_model_proto(
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "MatMul+1|0;16;0"),
+            ],
+            Some(1),
+        );
+        let src = b"verify-staged-source";
+        let sha = hex_lower(&Sha256::digest(src));
+        let onnx_dir = cfg.cache_root.join(ONNX_SUBDIR);
+
+        // Publish a healthy previous key first so we confirm failure preserves it.
+        load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.31.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights-v1").unwrap();
+                Ok(())
+            },
+            |_| Ok(1usize),
+        )
+        .expect("baseline key build succeeds");
+        assert!(has_published_entry(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.31.0",
+            "b1"
+        ));
+
+        // Cold build whose self-test fails must never publish or drop the old key.
+        let fail_err = load_or_build_cached_with_verify(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                Ok(())
+            },
+            |_| Ok(2usize),
+            |_| {
+                Err(irlume_common::Error::Hardware(
+                    "ViT PAD prepacked self-test failed: non-finite output logits".into(),
+                ))
+            },
+        )
+        .expect_err("failing cold-build self-test must reject cache entry");
+        assert!(matches!(fail_err, CacheError::Load(_)));
+        assert!(
+            !has_published_entry(&cfg, HeavyRole::RgbPad, &sha, "1.32.0", "b1"),
+            "failed self-test must not publish cache key"
+        );
+        assert!(
+            has_published_entry(&cfg, HeavyRole::RgbPad, &sha, "1.31.0", "b1"),
+            "previous same-role key must remain intact after failed self-test"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(&onnx_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "staging dir must be cleaned up on self-test failure"
+        );
+
+        // Passing cold build invokes verify_staged once; subsequent warm hit skips it.
+        let verify_calls = AtomicUsize::new(0);
+        let cold = load_or_build_cached_with_verify(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                Ok(())
+            },
+            |_| Ok(42usize),
+            |_| {
+                verify_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("healthy cold build publishes");
+        assert!(!cold.cache_hit);
+        assert_eq!(verify_calls.load(Ordering::Relaxed), 1);
+
+        let warm = load_or_build_cached_with_verify(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || panic!("warm hit must not read source"),
+            |_, _, _| panic!("warm hit must not export"),
+            |_| Ok(42usize),
+            |_| {
+                verify_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("warm hit succeeds without re-running self-test");
+        assert!(warm.cache_hit);
+        assert_eq!(
+            verify_calls.load(Ordering::Relaxed),
+            1,
+            "warm cache hit must not re-run cold-build self-test"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

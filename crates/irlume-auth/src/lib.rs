@@ -10958,14 +10958,15 @@ impl Engine {
             // its deferral, so the final refusal is still delivered before the
             // teardown; a round that retries pays the teardown now, inside its
             // own measured whole-round cost, as before.
-            let retry_estimate = || {
-                let pending_release = if deferred.is_some() {
-                    self.last_release_cost.unwrap_or(RELEASE_ALLOWANCE_FLOOR)
-                } else {
-                    std::time::Duration::ZERO
+            let retry_estimate =
+                |has_deferred: bool, last_release_cost: Option<std::time::Duration>| {
+                    let pending_release = if has_deferred {
+                        last_release_cost.unwrap_or(RELEASE_ALLOWANCE_FLOOR)
+                    } else {
+                        std::time::Duration::ZERO
+                    };
+                    pending_release + costliest_capture
                 };
-                pending_release + costliest_capture
-            };
             // #1063: an RGB PAD vote still incomplete when the window closes,
             // or when no further attempt fits in it, ran out of time. It is
             // classified as the deadline, as grouped expiry is, not as advice
@@ -10976,10 +10977,31 @@ impl Engine {
             // an attempt classified here as settling also settles there. A zero
             // window is the one-shot mode, whose deadline is its start, so it
             // keeps the framing label.
+            let initial_estimate = retry_estimate(deferred.is_some(), self.last_release_cost);
+            let expired_before_line = now() >= deadline;
+            let fits_before_line = !expired_before_line
+                && deadline.saturating_duration_since(now()) >= initial_estimate;
+            // When a retry is still viable and a deferred teardown is pending,
+            // release it before emitting the single situation line so a slow
+            // teardown that exhausts the remaining budget classifies an
+            // incomplete RGB PAD vote as DeadlineExpired/TimedOut in both the
+            // journal and wire situation (#1063 / #616). A settling round keeps
+            // its deferral so the final decision is still delivered first.
+            let (deferred, blocked_after_release) =
+                if deferred.is_some() && presence_retryable(&out) && fits_before_line {
+                    self.release_deferred(deferred, &now);
+                    *costliest_attempt =
+                        (*costliest_attempt).max(now().duration_since(attempt_started));
+                    let left_after_release = deadline.saturating_duration_since(now());
+                    let blocked = window != 0
+                        && (now() >= deadline || left_after_release < costliest_capture);
+                    (None, Some((blocked, left_after_release)))
+                } else {
+                    (deferred, None)
+                };
             let settles_at_line = window != 0
                 && out.kind == OutcomeKind::RgbPadPending
-                && (now() >= deadline
-                    || deadline.saturating_duration_since(now()) < retry_estimate());
+                && (!fits_before_line || matches!(blocked_after_release, Some((true, _))));
             let situation_kind = if settles_at_line {
                 OutcomeKind::DeadlineExpired
             } else {
@@ -11006,6 +11028,20 @@ impl Engine {
                 // reader can never prompt off a stale failure.
                 self.last_attempt_situation = None;
             }
+            if let Some((true, left_after_release)) = blocked_after_release {
+                irlume_common::dlog!(
+                    "grace: retry skipped after deferred release ({}ms left, costliest capture {}ms); settling",
+                    left_after_release.as_millis(),
+                    costliest_capture.as_millis()
+                );
+                if attempt > 1 {
+                    irlume_common::dlog!(
+                        "grace: settled after {attempt} attempts ({}ms window)",
+                        window
+                    );
+                }
+                return (Ok(out), false, None);
+            }
             let expired = now() >= deadline;
             if window != 0 && expired && out.granted {
                 self.release_deferred(deferred, &now);
@@ -11023,7 +11059,7 @@ impl Engine {
                 }
                 return (Ok(out), false, deferred);
             }
-            let estimate = retry_estimate();
+            let estimate = retry_estimate(deferred.is_some(), self.last_release_cost);
             let retry_wont_fit = deadline.saturating_duration_since(now()) < estimate;
             if retry_wont_fit {
                 irlume_common::dlog!(
@@ -11039,25 +11075,10 @@ impl Engine {
                 }
                 return (Ok(out), false, deferred);
             }
-            self.release_deferred(deferred, &now);
-            *costliest_attempt = (*costliest_attempt).max(now().duration_since(attempt_started));
-            // Re-check remaining budget after the actual deferred teardown
-            // finishes so an unexpectedly slow release cannot launch a doomed
-            // retry that would expire mid-capture.
-            let left_after_release = deadline.saturating_duration_since(now());
-            if window != 0 && left_after_release < costliest_capture {
-                irlume_common::dlog!(
-                    "grace: retry skipped after deferred release ({}ms left, costliest capture {}ms); settling",
-                    left_after_release.as_millis(),
-                    costliest_capture.as_millis()
-                );
-                if attempt > 1 {
-                    irlume_common::dlog!(
-                        "grace: settled after {attempt} attempts ({}ms window)",
-                        window
-                    );
-                }
-                return (Ok(out), false, None);
+            if blocked_after_release.is_none() {
+                self.release_deferred(deferred, &now);
+                *costliest_attempt =
+                    (*costliest_attempt).max(now().duration_since(attempt_started));
             }
             irlume_common::dlog!(
                 "grace: attempt {attempt} has incomplete face evidence ({}); retrying within window",
@@ -20395,6 +20416,80 @@ mod engine_tests {
             s.engine.last_attempt_situation_label(),
             Some("too dark"),
             "the label the line carried, not a later timeout"
+        );
+    }
+
+    #[test]
+    fn a_slow_deferred_release_classifies_pending_pad_as_timed_out() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        struct SlowDeferred<'a> {
+            clock: &'a Cell<Instant>,
+            release_cost: Duration,
+        }
+        impl Drop for SlowDeferred<'_> {
+            fn drop(&mut self) {
+                self.clock.set(self.clock.get() + self.release_cost);
+            }
+        }
+
+        let _guard = env_guard();
+        let mut s = shared();
+        s.engine.last_release_cost = None;
+        s.engine.vit_scores.clear();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(10_000);
+        let clock = Cell::new(start);
+        let calls = Cell::new(0u32);
+        let mut costliest = Duration::ZERO;
+
+        let (result, fallback, deferred) = s.engine.authentication_attempt_loop_with(
+            deadline,
+            10_000,
+            &mut costliest,
+            |engine| {
+                calls.set(calls.get() + 1);
+                // 4 s attempt leaves 6 s >= 4 s + 1.8 s RELEASE_ALLOWANCE_FLOOR,
+                // so retry initially fits before release, then a 2.5 s deferred
+                // release leaves 3.5 s < 4 s costliest_capture and settles.
+                clock.set(clock.get() + Duration::from_millis(4_000));
+                let (enr, mut assessment) = pad_matching_fixture(0.20, false);
+                dim_face(&mut assessment);
+                engine.last_attempt_facts = AttemptFacts::from_assessment(&assessment);
+                (
+                    engine.authenticate_assessment(
+                        &enr,
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        assessment,
+                        &(),
+                    ),
+                    false,
+                    Some(SlowDeferred {
+                        clock: &clock,
+                        release_cost: Duration::from_millis(2_500),
+                    }),
+                )
+            },
+            || clock.get(),
+        );
+        s.engine.vit_scores.clear();
+        s.engine.last_release_cost = None;
+
+        assert!(!fallback);
+        assert!(deferred.is_none());
+        assert_eq!(
+            calls.get(),
+            1,
+            "slow deferred release must settle without launching a doomed retry"
+        );
+        let out = result.unwrap();
+        assert_eq!(out.kind, OutcomeKind::RgbPadPending);
+        assert_eq!(
+            s.engine.last_attempt_situation_label(),
+            Some("timed out"),
+            "budget-exhausted pending PAD vote after slow release must classify as timed out"
         );
     }
 

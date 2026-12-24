@@ -45,6 +45,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Preserve retained post-reset RGB probe frames and paired IR probe frames
+  after a post-`STREAMON` stale RGB ROI reset during paired concurrent rate
+  establishment when RGB has already cleared its post-reset auto-exposure
+  warm-up floor and retains consumable contiguous post-reset frames, discarding
+  only frames strictly below the raised `min_sound_observation` floor instead
+  of unconditionally clearing both rings and forcing Sample 1 to wait for fresh
+  bursts.
+
 - Make the paired BRIO hot-reopen test wait for RGB readiness, keep mouse
   control sequences out of TUI test output, and report which simulated
   `systemctl` calls completed when the token-lock test fails.

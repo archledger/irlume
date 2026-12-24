@@ -2045,3 +2045,213 @@ fn usb_stream_endpoint_info_derives_brio_ir_first_only_from_matching_brio_fd_con
         );
     }
 }
+
+#[test]
+fn post_roi_reset_preserves_settled_probe_suffix_and_prunes_pre_reset_frames() {
+    let _env = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
+    clear_parallel_startup_blocklist();
+
+    // 1. Mixed pre-reset and post-reset frames: raising the retention floor
+    //    discards strictly pre-floor frames and keeps the contiguous post-reset
+    //    suffix intact, which stitches cleanly with fresh frames in Sample 1.
+    let partial_node = "/dev/video-roi-retain-partial-rgb";
+    let mut partial_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, partial_node, 60, 33_333);
+    partial_rgb.enable_probe_retention(RGB_BURST, 2);
+    for _ in 0..(1 + AE_WARMUP + RGB_BURST) {
+        partial_rgb
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    partial_rgb.health_admitted = true;
+    assert_eq!(partial_rgb.retained_probe_timestamps().len(), RGB_BURST);
+    let newest_obs = partial_rgb.sound_observations;
+    let partial_floor = newest_obs.saturating_sub(2);
+    partial_rgb.update_probe_retention_min_sound_observation(partial_floor);
+    assert!(
+        !partial_rgb.has_retained_probe_frame_before(partial_floor),
+        "no frame below the raised floor may remain retained"
+    );
+    assert_eq!(
+        partial_rgb.retained_probe_timestamps().len(),
+        3,
+        "contiguous post-reset suffix (newest-2..=newest) must stay retained"
+    );
+    assert!(partial_rgb.has_consumable_retained_probe_frames());
+    let obs_before_burst = partial_rgb.observations;
+    let binding = test_frame_binding(contracts::StreamRole::Rgb);
+    let format = test_yuyv_2x1_format();
+    let stitched = capture_rgb_burst_from_stream(
+        &mut partial_rgb,
+        RGB_BURST,
+        true,
+        partial_node,
+        *b"YUYV",
+        2,
+        1,
+        binding,
+        format,
+        || Ok(()),
+    )
+    .expect("3 retained post-reset frames + 2 fresh frames stitch cleanly");
+    assert_eq!(stitched.len(), RGB_BURST);
+    assert_eq!(
+        partial_rgb.observations - obs_before_burst,
+        2,
+        "Sample 1 must dequeue only the remaining 2 fresh frames"
+    );
+    let median = median_frame(stitched).expect("median_frame succeeds on stitched burst");
+    assert!(median.provenance().is_continuous());
+    assert!(median.provenance().rate_evidence().meets_floor());
+
+    // 2. Exact AE-warmup boundary (`sound_obs == reset_obs + 1 + AE_WARMUP`):
+    //    ae_warmup_satisfied is already true, yet raising the retention floor
+    //    to `reset_obs + 2 + AE_WARMUP` empties RGB's ring and requires IR clear.
+    let mut boundary_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, partial_node, 40, 33_333);
+    boundary_rgb.enable_probe_retention(RGB_BURST, 2);
+    let reset_obs = 1u64;
+    let boundary_obs = reset_obs + 1 + AE_WARMUP as u64;
+    for _ in 0..boundary_obs {
+        boundary_rgb
+            .next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    boundary_rgb.health_admitted = true;
+    assert_eq!(boundary_rgb.sound_observations, boundary_obs);
+    let boundary_floor = reset_obs + 2 + AE_WARMUP as u64;
+    boundary_rgb.update_probe_retention_min_sound_observation(boundary_floor);
+    assert!(
+        !boundary_rgb.has_consumable_retained_probe_frames(),
+        "exact warmup boundary leaves zero post-reset frames in RGB ring"
+    );
+    assert!(
+        should_clear_ir_after_rgb_roi_reset(
+            true,
+            boundary_rgb.has_consumable_retained_probe_frames()
+        ),
+        "IR must clear when RGB is warmup-satisfied yet has zero post-reset retained frames"
+    );
+
+    // 3. Fully settled post-reset pair (both RGB and IR probe retention active):
+    //    every retained RGB frame >= new_min survives and IR stays preserved.
+    let new_min = reset_obs + 2 + AE_WARMUP as u64;
+    let mut settled = TestPairRateTarget::new(
+        "/dev/video-roi-retain-settled-rgb",
+        "/dev/video-roi-retain-settled-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120),
+    );
+    settled.rgb.enable_probe_retention(RGB_BURST, 8);
+    settled.ir.enable_probe_retention(IR_BURST, 1);
+    establish_pair_rate_target(&mut settled, PairStartupOrder::ParallelWithRgbFallback)
+        .expect("parallel startup succeeds");
+    assert!(settled.rgb.sound_observations >= new_min + RGB_BURST as u64);
+    settled
+        .rgb
+        .update_probe_retention_min_sound_observation(new_min);
+    assert!(!settled.rgb.has_retained_probe_frame_before(new_min));
+    assert!(settled.rgb.has_consumable_retained_probe_frames());
+    assert!(
+        !should_clear_ir_after_rgb_roi_reset(
+            true,
+            settled.rgb.has_consumable_retained_probe_frames()
+        ),
+        "settled post-reset RGB ring keeps paired IR retained frames"
+    );
+    assert_eq!(
+        settled.ir.retained_probe_timestamps().len(),
+        IR_BURST,
+        "paired IR ring remains populated when RGB settled past ROI reset"
+    );
+    let taken = settled
+        .rgb
+        .take_retained_probe_frames(std::time::Instant::now());
+    assert_eq!(
+        taken.len(),
+        RGB_BURST,
+        "preserved post-reset suffix must be valid and contiguous for Sample 1"
+    );
+    assert!(
+        taken.iter().all(|f| f.sound_observation >= new_min),
+        "every consumed frame must satisfy the post-reset floor"
+    );
+
+    // 4. Raising the floor also prunes pre-floor frames from drain_retention
+    //    using the monotonic clamped floor (a lower argument never weakens it).
+    let mut drain = TestPairRateTarget::new(
+        "/dev/video-roi-retain-drain-rgb",
+        "/dev/video-roi-retain-drain-ir",
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::healthy(120),
+    );
+    drain.rgb.enable_probe_retention(RGB_BURST, 2);
+    establish_pair_rate_target(&mut drain, PairStartupOrder::ParallelWithRgbFallback)
+        .expect("parallel startup succeeds");
+    for _ in 0..3 {
+        drain_pair_frame_retaining(&mut drain.rgb, "/dev/video-roi-retain-drain-rgb", true)
+            .expect("drain retaining succeeds");
+    }
+    let drain_floor = drain.rgb.sound_observations;
+    drain
+        .rgb
+        .update_probe_retention_min_sound_observation(drain_floor);
+    assert!(!drain.rgb.has_retained_probe_frame_before(drain_floor));
+    assert_eq!(drain.rgb.drain_retention.frames.len(), 1);
+    // Calling with a lower floor keeps the monotonic higher floor active.
+    drain
+        .rgb
+        .update_probe_retention_min_sound_observation(drain_floor.saturating_sub(2));
+    assert_eq!(drain.rgb.drain_retention.frames.len(), 1);
+
+    // 5. IR alignment predicate clears IR whenever RGB still owes AE warmup OR
+    //    lacks consumable post-reset retained frames (including disabled RGB
+    //    probe retention), and keeps IR only when both hold.
+    assert!(should_clear_ir_after_rgb_roi_reset(false, true));
+    assert!(should_clear_ir_after_rgb_roi_reset(false, false));
+    assert!(should_clear_ir_after_rgb_roi_reset(true, false));
+    assert!(!should_clear_ir_after_rgb_roi_reset(true, true));
+
+    // 6. Consumable-frame predicate matches take_valid_retained_suffix: a ring
+    //    whose newest frame is older than MAX_RETAINED_FRAME_AGE or failed its
+    //    rate floor is rejected so paired IR clears fail-closed.
+    let mut aged = raw_yuyv_stream(contracts::StreamRole::Rgb, partial_node, 40, 33_333);
+    aged.enable_probe_retention(RGB_BURST, 2);
+    for _ in 0..(1 + AE_WARMUP + RGB_BURST) {
+        aged.next_discarded_tracking_parks_inner(&mut 0, true)
+            .unwrap();
+    }
+    aged.health_admitted = true;
+    let now = std::time::Instant::now();
+    assert!(aged.has_consumable_retained_probe_frames_at(now));
+    assert!(
+        !aged.has_consumable_retained_probe_frames_at(
+            now + MAX_RETAINED_FRAME_AGE + std::time::Duration::from_millis(1)
+        ),
+        "stale newest retained RGB frame must not be reported consumable"
+    );
+    if let ProbeRetention::Enabled { frames, .. } = &mut aged.probe_retention {
+        let newest = frames.back_mut().expect("retained newest frame");
+        newest.rate_evidence = frame_provenance::DeliveredRateEvidence::new(
+            contracts::StreamRole::Rgb,
+            (30, 1),
+            (30, 1),
+            (15, 2),
+            97,
+            30,
+            6_000_000,
+            (5, 1),
+            200_000,
+            false,
+            &newest.sequence,
+            &newest.timestamp,
+        );
+    }
+    assert!(
+        !aged.has_consumable_retained_probe_frames_at(now),
+        "below-floor newest retained RGB frame must not be reported consumable"
+    );
+
+    clear_parallel_startup_blocklist();
+}

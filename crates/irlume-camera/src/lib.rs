@@ -4114,15 +4114,47 @@ impl<S> TrackedStream<S> {
     }
 
     fn update_probe_retention_min_sound_observation(&mut self, min_sound_observation: u64) {
-        if let ProbeRetention::Enabled {
+        let effective_floor = if let ProbeRetention::Enabled {
             min_sound_observation: floor,
             frames,
             ..
         } = &mut self.probe_retention
         {
             *floor = (*floor).max(min_sound_observation);
-            frames.clear();
+            frames.retain(|frame| frame.sound_observation >= *floor);
+            *floor
+        } else {
+            min_sound_observation
+        };
+        self.drain_retention
+            .frames
+            .retain(|frame| frame.sound_observation >= effective_floor);
+    }
+
+    fn has_consumable_retained_probe_frames(&self) -> bool {
+        self.has_consumable_retained_probe_frames_at(std::time::Instant::now())
+    }
+
+    fn has_consumable_retained_probe_frames_at(&self, now: std::time::Instant) -> bool {
+        if !self.probe_retention_enabled()
+            || self.recovery_epoch_pending
+            || !self.current_window_meets_floor()
+        {
+            return false;
         }
+        matches!(
+            &self.probe_retention,
+            ProbeRetention::Enabled {
+                frames,
+                epoch,
+                tainted_by_corruption: false,
+                ..
+            } if *epoch == self.retention_epoch
+                && frames.back().is_some_and(|newest| {
+                    now.saturating_duration_since(newest.observed_at) <= MAX_RETAINED_FRAME_AGE
+                        && retained_frame_rate_ok(newest)
+                })
+        )
     }
 
     fn retained_probe_timestamps(&self) -> Vec<i64> {
@@ -15016,8 +15048,16 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
         );
         if let Some(reset_obs) = reset_sound_obs {
             self.rgb.apply_post_roi_reset_warmup(reset_obs);
-            // Keep RGB and IR aligned on Sample 1 after an RGB ROI reset.
-            self.ir.stream.clear_retained_probe_frames();
+            // Keep RGB and IR aligned on Sample 1 whenever RGB still owes
+            // post-reset AE warm-up discards or lacks consumable post-reset
+            // retained frames; preserve both rings only when RGB already
+            // settled past the reset floor with valid retained frames.
+            if should_clear_ir_after_rgb_roi_reset(
+                self.rgb.ae_warmup_satisfied(),
+                self.rgb.stream.has_consumable_retained_probe_frames(),
+            ) {
+                self.ir.stream.clear_retained_probe_frames();
+            }
         }
         result
     }
@@ -15318,6 +15358,21 @@ fn enforce_pair_retention_skew_guard<I>(rgb_ae_warmup_satisfied: bool, ir: &mut 
     if !rgb_ae_warmup_satisfied {
         ir.clear_retained_probe_frames();
     }
+}
+
+/// Whether retained IR probe frames must be cleared after a post-`STREAMON`
+/// RGB stale-ROI reset during paired rate establishment.
+///
+/// Clears IR whenever RGB still owes post-reset AE warm-up discards or lacks
+/// consumable post-reset retained RGB probe frames (including when RGB probe
+/// retention is disabled, tainted, below floor, or emptied at the exact
+/// `sound_obs == reset_obs + 1 + ae_warmup` boundary), preventing Sample 1
+/// from pairing retained IR frames against a fresh RGB burst.
+const fn should_clear_ir_after_rgb_roi_reset(
+    rgb_ae_warmup_satisfied: bool,
+    rgb_has_consumable_retained_probe_frames: bool,
+) -> bool {
+    !rgb_ae_warmup_satisfied || !rgb_has_consumable_retained_probe_frames
 }
 
 /// Frame counts observed during an inter-burst IR Face-AE ROI settle drain
@@ -33072,9 +33127,12 @@ mod tests {
             live_target.contains("self.rgb.apply_post_roi_reset_warmup(reset_obs);"),
             "LivePairRateTarget must reset RGB AE warmup baseline after parallel-startup ROI change"
         );
+        let live_compact = live_target.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            live_target.contains("self.ir.stream.clear_retained_probe_frames();"),
-            "LivePairRateTarget must clear retained IR frames when RGB ROI changes during parallel startup"
+            live_compact.contains(
+                "if should_clear_ir_after_rgb_roi_reset( self.rgb.ae_warmup_satisfied(), self.rgb.stream.has_consumable_retained_probe_frames(), ) { self.ir.stream.clear_retained_probe_frames(); }"
+            ),
+            "LivePairRateTarget must gate retained IR clearing on the unnegated should_clear_ir_after_rgb_roi_reset(ae_warmup_satisfied, has_consumable_retained_probe_frames) check"
         );
     }
 

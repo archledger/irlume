@@ -4986,19 +4986,39 @@ impl<S: ValidatedStream> TrackedStream<S> {
         if self.rate_window.ready() || self.health_admitted {
             return Ok(());
         }
+        let start_obs = self.observations;
+        let start_recovery_pending = self.recovery_epoch_pending;
         // A fixed IR session starts with one successful warm-up dequeue.
         // Never recheck a recovered stream or a later fill in this session.
         let fixed_ir_start = !adaptive_ir
             && self.rate_config.role() == contracts::StreamRole::Ir
-            && self.observations == 1
-            && !self.recovery_epoch_pending;
+            && start_obs == 1
+            && !start_recovery_pending;
         // A probe-eligible stream always measures post-flush, so it takes the
         // fixed-flush path even when the caller asked for adaptive startup:
         // the probe cannot distinguish a STREAMON transient from degradation.
-        // The basis is also what the rate evidence later names when the
-        // session pays the full window.
-        let reuse = rate_amortization::Reuse::for_key(self.amort_key.as_ref());
+        // When a prior clean full fill for this exact stream contract already
+        // proved frames `0..=5` cleared the IR floor without parks, gaps, or
+        // corruption, a warm IR continuity probe may skip the 5-frame flush
+        // (ADR-0021 amendment 2026-12-24). Resolve reuse and zero-flush under
+        // one lock so a concurrent staleness tick or invalidation cannot split
+        // flush selection from probe admission.
+        let primed_parked = std::mem::take(&mut self.primed_parked_startup_buffers);
+        let (reuse, _reference, cached_zero_ir_flush) =
+            rate_amortization::Reuse::lookup_with_flush(self.amort_key.as_ref());
         let probe_eligible = reuse == rate_amortization::Reuse::Recent;
+        if primed_parked > 0 && self.rate_config.role() == contracts::StreamRole::Ir {
+            if let Some(key) = &self.amort_key {
+                rate_amortization::revoke_startup_flush_settled(key);
+            }
+        }
+        let zero_ir_flush = probe_eligible
+            && cached_zero_ir_flush
+            && primed_parked == 0
+            && self.rate_config.role() == contracts::StreamRole::Ir
+            && start_obs <= 1
+            && self.observations == self.sound_observations
+            && !start_recovery_pending;
         let adaptive_ir = adaptive_ir && !probe_eligible;
         // Exclude a role's measured STREAMON transient. With no exclusion
         // (RGB), retain successful timing observations from AE warm-up: they
@@ -5006,14 +5026,39 @@ impl<S: ValidatedStream> TrackedStream<S> {
         // floor remain unchanged. Warm-up pixels are still discarded.
         let flush = rate_gate::startup_flush(self.rate_config.role());
         let adaptive_ir = adaptive_ir && self.rate_config.role() == contracts::StreamRole::Ir;
-        // Warm-up already validated one successful timestamp. Adaptive IR can
-        // use it as the seed instead of discarding it and waiting for another
-        // seed frame. Pixels are still discarded; all 30 deltas remain owed.
-        let retained_seed = usize::from(adaptive_ir && self.rate_window.has_only_seed());
+        // Warm-up already validated one successful timestamp. Adaptive IR (and
+        // an empirically settled zero-flush warm IR probe) can use it as the
+        // seed instead of discarding it and waiting for another seed frame.
+        // Pixels are still discarded; all required deltas remain owed.
+        let retained_seed =
+            usize::from((adaptive_ir || zero_ir_flush) && self.rate_window.has_only_seed());
+        let mut startup_five_settled: Option<bool> = None;
+        let mut cold_flush_probe: Option<rate_gate::RateWindow> = None;
         if flush > 0 {
-            if !adaptive_ir {
+            if !adaptive_ir && !zero_ir_flush {
                 for _ in 0..flush {
                     self.next_discarded()?;
+                }
+                if !probe_eligible
+                    && primed_parked == 0
+                    && self.rate_config.role() == contracts::StreamRole::Ir
+                    && start_obs <= 1
+                    && !start_recovery_pending
+                    && self.observations == self.sound_observations
+                    && self.sequence.drops_since_start() == Some(0)
+                {
+                    let policy = self.rate_config.policy();
+                    if self.rate_window.count() == rate_amortization::CONTINUITY_PROBE_DELTAS {
+                        startup_five_settled = Some(self.rate_window.meets_floor(
+                            policy.floor_num(),
+                            policy.floor_den(),
+                            policy.tolerance_percent(),
+                        ));
+                    } else if self.rate_window.count() + 1
+                        == rate_amortization::CONTINUITY_PROBE_DELTAS
+                    {
+                        cold_flush_probe = Some(self.rate_window.clone());
+                    }
                 }
             }
             if retained_seed == 0 {
@@ -5032,11 +5077,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
         // sliding judgment below keeps running for the whole burst either
         // way, and any probe failure falls back to the full fill.
         if probe_eligible {
-            if let Some(key) = self
-                .amort_key
-                .clone()
-                .filter(rate_amortization::amortizable)
-            {
+            if let Some(key) = self.amort_key.clone() {
                 let mut attempts = 0;
                 while self.rate_window.count() < rate_amortization::CONTINUITY_PROBE_DELTAS
                     && attempts < MAX_PROBE_FILL_ATTEMPTS
@@ -5076,6 +5117,13 @@ impl<S: ValidatedStream> TrackedStream<S> {
                         policy.tolerance_percent(),
                     )
                 {
+                    if zero_ir_flush
+                        && (self.rate_window.count() != rate_amortization::CONTINUITY_PROBE_DELTAS
+                            || self.observations != self.sound_observations
+                            || self.sequence.drops_since_start() != Some(0))
+                    {
+                        rate_amortization::revoke_startup_flush_settled(&key);
+                    }
                     self.health_admitted = true;
                     self.record_rate_evidence(
                         irlume_common::diagnostics::RateEvidenceDecision::ProbeAdmitted,
@@ -5110,8 +5158,35 @@ impl<S: ValidatedStream> TrackedStream<S> {
             }
         }
         let mut attempts = 0;
-        while !self.rate_window.ready() && attempts < MAX_RATE_FILL_ATTEMPTS - retained_seed {
+        let full_fill_budget = if probe_missed.is_some() {
+            MAX_RATE_FILL_ATTEMPTS
+        } else {
+            MAX_RATE_FILL_ATTEMPTS - retained_seed
+        };
+        while !self.rate_window.ready() && attempts < full_fill_budget {
             self.next_discarded()?;
+            if let Some(ok) =
+                try_finish_cold_flush_probe(self, &mut cold_flush_probe, primed_parked, false)
+            {
+                startup_five_settled = Some(ok);
+            } else if adaptive_ir
+                && primed_parked == 0
+                && start_obs <= 1
+                && !start_recovery_pending
+                && startup_five_settled.is_none()
+                && self.rate_window.count() == rate_amortization::CONTINUITY_PROBE_DELTAS
+            {
+                let policy = self.rate_config.policy();
+                startup_five_settled = Some(
+                    self.observations == self.sound_observations
+                        && self.sequence.drops_since_start() == Some(0)
+                        && self.rate_window.meets_floor(
+                            policy.floor_num(),
+                            policy.floor_den(),
+                            policy.tolerance_percent(),
+                        ),
+                );
+            }
             attempts += 1;
         }
         if !self.rate_window.ready() {
@@ -5155,6 +5230,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 == sound_before + NEXIGO_IR_RECHECK_DISCARDS as u64
                 && self.sequence_span_sum == self.observations - 1;
         }
+        let mut adaptive_slid = false;
         if adaptive_ir {
             // One-shot IR may settle before the fixed exclusion is needed.
             // A retained seed shifts the initial window back one frame. Give
@@ -5170,6 +5246,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 ) {
                     break;
                 }
+                adaptive_slid = true;
                 self.next_discarded()?;
             }
         }
@@ -5186,7 +5263,18 @@ impl<S: ValidatedStream> TrackedStream<S> {
                     policy.tolerance_percent(),
                 )
             {
-                rate_amortization::record_completion(key.clone());
+                let settled = primed_parked == 0
+                    && !adaptive_slid
+                    && self.startup_window_refused.is_none()
+                    && probe_missed.is_none()
+                    && self.observations == self.sound_observations
+                    && self.sequence.drops_since_start() == Some(0)
+                    && startup_five_settled.unwrap_or(false);
+                rate_amortization::record_completion_with_startup_flush(
+                    key.clone(),
+                    std::time::Instant::now(),
+                    settled,
+                );
             }
         }
         self.record_rate_evidence(
@@ -5982,6 +6070,39 @@ fn pass2_startup_flush_count(
     required_flush.saturating_sub(usize::try_from(pass1_sound).unwrap_or(usize::MAX))
 }
 
+/// Startup flush frame count for Pass 1 of paired concurrent rate
+/// establishment.
+///
+/// Decide whether Pass 1 of paired rate establishment forces the fixed role
+/// flush (`Some(required)`) or lets [`drain_until_both_ready_with_obs_hook`]
+/// resolve warm IR zero-flush atomically alongside [`rate_amortization::Reuse::lookup_with_flush`]
+/// (`None`).
+fn pass1_startup_flush_override<S>(stream: &TrackedStream<S>, primed_parked: u32) -> Option<usize> {
+    let role = stream.rate_config.role();
+    let required = rate_gate::startup_flush(role);
+    if primed_parked > 0 && role == contracts::StreamRole::Ir {
+        if let Some(key) = &stream.amort_key {
+            rate_amortization::revoke_startup_flush_settled(key);
+        }
+    }
+    if required == 0
+        || role != contracts::StreamRole::Ir
+        || primed_parked != 0
+        || stream.observations != 0
+        || stream.recovery_epoch_pending
+    {
+        Some(required)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PairedRateCompletion {
+    completed_at: std::time::Instant,
+    startup_flush_settled: bool,
+}
+
 fn establish_concurrent_rate_with_obs_hooks<
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
@@ -6005,6 +6126,8 @@ fn establish_concurrent_rate_with_obs_hooks<
     // clean completed paired pass can reach Sample 1 (ADR-0021 amendment 2026-12-18).
     primary.clear_retained_probe_frames();
     secondary.clear_retained_probe_frames();
+    let primary_pass1_flush = pass1_startup_flush_override(primary, primary_primed_parked);
+    let secondary_pass1_flush = pass1_startup_flush_override(secondary, secondary_primed_parked);
     let (preparation, primary_parked, secondary_parked) = establish_paired_rate_pass(
         primary,
         secondary,
@@ -6012,8 +6135,8 @@ fn establish_concurrent_rate_with_obs_hooks<
         started,
         true,
         true,
-        rate_gate::startup_flush(primary.rate_config.role()),
-        rate_gate::startup_flush(secondary.rate_config.role()),
+        primary_pass1_flush,
+        secondary_pass1_flush,
         on_primary_dequeue,
         on_secondary_dequeue,
     );
@@ -6072,8 +6195,8 @@ fn establish_concurrent_rate_with_obs_hooks<
             started,
             false,
             true,
-            primary_pass2_flush,
-            secondary_pass2_flush,
+            Some(primary_pass2_flush),
+            Some(secondary_pass2_flush),
             on_primary_dequeue,
             on_secondary_dequeue,
         );
@@ -6121,8 +6244,8 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     pair_fill_started: std::time::Instant,
     allow_early_exit_on_park: bool,
     allow_retention: bool,
-    primary_startup_flush: usize,
-    secondary_startup_flush: usize,
+    primary_startup_flush: Option<usize>,
+    secondary_startup_flush: Option<usize>,
     on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
     on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
 ) -> (std::io::Result<()>, u32, u32) {
@@ -6207,6 +6330,18 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     // A fast worker can exhaust its drain budget before its peer reports
     // Parked. Never publish a completion from a pass we have to discard.
     let parked = primary_parked != 0 || secondary_parked != 0;
+    if parked {
+        for (role, key) in [
+            (primary.rate_config.role(), &primary.amort_key),
+            (secondary.rate_config.role(), &secondary.amort_key),
+        ] {
+            if role == contracts::StreamRole::Ir {
+                if let Some(key) = key {
+                    rate_amortization::revoke_startup_flush_settled(key);
+                }
+            }
+        }
+    }
     if parked || result.is_err() {
         primary.clear_retained_probe_frames();
         secondary.clear_retained_probe_frames();
@@ -6313,9 +6448,9 @@ fn drain_until_both_ready<S: ValidatedStream>(
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
 ) -> std::io::Result<bool> {
-    let completed_at =
+    let completion =
         drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)?;
-    record_paired_rate_completion(stream, completed_at);
+    record_paired_rate_completion(stream, completion);
     Ok(*parked_startup != 0)
 }
 
@@ -6327,7 +6462,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
-) -> std::io::Result<std::time::Instant> {
+) -> std::io::Result<PairedRateCompletion> {
     let mut noop = |_phase: DequeuePhase| {};
     drain_until_both_ready_with_hook(
         stream,
@@ -6350,7 +6485,7 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
     allow_retention: bool,
     on_dequeue: &mut dyn FnMut(DequeuePhase),
-) -> std::io::Result<std::time::Instant> {
+) -> std::io::Result<PairedRateCompletion> {
     let mut obs_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| {
         if let Some(phase) = phase {
             on_dequeue(phase);
@@ -6363,15 +6498,48 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
         parked_startup,
         pair_parked,
         allow_retention,
-        rate_gate::startup_flush(stream.rate_config.role()),
+        Some(rate_gate::startup_flush(stream.rate_config.role())),
         &mut obs_hook,
+    )
+}
+
+/// Once the first post-flush frame seeds `stream.rate_window`, feed its
+/// timestamp into the saved cold startup-flush window (`0..=4`) so frames
+/// `0..=5` are judged through the exact `CONTINUITY_PROBE_DELTAS` floor
+/// arithmetic. Returns `Some(true)` only when every frame from startup was
+/// sound, drop-free, unparked, and floor-meeting; returns `None` while still
+/// waiting for the first post-flush seed timestamp.
+fn try_finish_cold_flush_probe<S: ValidatedStream>(
+    stream: &TrackedStream<S>,
+    cold_flush_probe: &mut Option<rate_gate::RateWindow>,
+    parked_startup: u32,
+    pair_parked: bool,
+) -> Option<bool> {
+    let mut probe = cold_flush_probe.take()?;
+    let Some(ts) = stream.rate_window.last_timestamp_micros() else {
+        *cold_flush_probe = Some(probe);
+        return None;
+    };
+    let policy = stream.rate_config.policy();
+    Some(
+        parked_startup == 0
+            && !pair_parked
+            && stream.observations == stream.sound_observations
+            && stream.sequence.drops_since_start() == Some(0)
+            && probe.observe_success(ts).is_ok()
+            && probe.count() == rate_amortization::CONTINUITY_PROBE_DELTAS
+            && probe.meets_floor(
+                policy.floor_num(),
+                policy.floor_den(),
+                policy.tolerance_percent(),
+            ),
     )
 }
 
 // Date the window at the worker's last drain, not the later pair join.
 #[expect(
     clippy::too_many_arguments,
-    reason = "paired stream drain threads mutable stream, pair synchronization atomics, park state, retention flag, flush count, and dequeue hook"
+    reason = "paired stream drain threads mutable stream, pair synchronization atomics, park state, retention flag, flush override, and dequeue hook"
 )]
 fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
@@ -6380,14 +6548,40 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
     allow_retention: bool,
-    startup_flush_frames: usize,
+    startup_flush_override: Option<usize>,
     on_dequeue: &mut dyn FnMut(Option<DequeuePhase>, u64),
-) -> std::io::Result<std::time::Instant> {
+) -> std::io::Result<PairedRateCompletion> {
     use std::sync::atomic::Ordering;
+    let start_observations = stream.observations;
+    let start_recovery_pending = stream.recovery_epoch_pending;
     let start_sound_observations = stream.sound_observations;
     let observed_sound_in_pass =
         |s: &TrackedStream<S>| s.sound_observations > start_sound_observations;
     let pair_parked_now = || pair_parked.is_some_and(|flag| flag.load(Ordering::Acquire));
+    // Snapshot reuse and warm IR zero-flush eligibility under a single cache
+    // lock so a concurrent staleness tick or invalidation cannot split the
+    // flush decision from probe admission.
+    let (reuse, reference, cached_zero_ir_flush) =
+        rate_amortization::Reuse::lookup_with_flush(stream.amort_key.as_ref());
+    let required_flush = rate_gate::startup_flush(stream.rate_config.role());
+    let startup_flush_frames = match startup_flush_override {
+        Some(override_flush) => override_flush,
+        None if required_flush > 0
+            && stream.rate_config.role() == contracts::StreamRole::Ir
+            && start_observations == 0
+            && !start_recovery_pending
+            && cached_zero_ir_flush =>
+        {
+            0
+        }
+        None => required_flush,
+    };
+    let used_zero_ir_flush = startup_flush_override.is_none()
+        && startup_flush_frames == 0
+        && required_flush > 0
+        && stream.rate_config.role() == contracts::StreamRole::Ir
+        && start_observations == 0
+        && !start_recovery_pending;
     // Flush the STREAMON transient (per role, measured; see
     // [`rate_gate::startup_flush`]); its delivery pattern would poison the
     // window. Pass 2 passes only the remaining uncompleted flush count for a
@@ -6407,6 +6601,19 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             break;
         }
     }
+    let mut cold_flush_probe = (reuse != rate_amortization::Reuse::Recent
+        && stream.rate_config.role() == contracts::StreamRole::Ir
+        && startup_flush_frames == required_flush
+        && start_observations == 0
+        && !start_recovery_pending
+        && *parked_startup == 0
+        && !pair_parked_now()
+        && stream.observations == stream.sound_observations
+        && stream.sequence.drops_since_start() == Some(0)
+        && stream.rate_window.count() + 1 == rate_amortization::CONTINUITY_PROBE_DELTAS)
+        .then(|| stream.rate_window.clone());
+    let mut cold_flush_settled = false;
+    let mut warm_zero_flush_clean = false;
     stream.rate_window.reset();
     // Whatever window this stream held is gone: a stream that a standalone
     // fill established before the pair fill leaves no record of it behind,
@@ -6428,9 +6635,6 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     // pair from paying the cold fill on every attempt (measured ~4.4s per
     // concurrent attempt before this).
     let mut reported = false;
-    // What the probe could reuse, as it stands now; a full window below is
-    // paid under the decision this implies.
-    let (reuse, reference) = rate_amortization::Reuse::lookup(stream.amort_key.as_ref());
     let mut probe_missed: Option<usize> = None;
     if let Some(key) = stream.amort_key.clone().filter(|_| {
         *parked_startup == 0 && !pair_parked_now() && reuse == rate_amortization::Reuse::Recent
@@ -6512,6 +6716,16 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                     policy.tolerance_percent(),
                 )
             {
+                if used_zero_ir_flush {
+                    if stream.rate_window.count() == rate_amortization::CONTINUITY_PROBE_DELTAS
+                        && stream.observations == stream.sound_observations
+                        && stream.sequence.drops_since_start() == Some(0)
+                    {
+                        warm_zero_flush_clean = true;
+                    } else {
+                        rate_amortization::revoke_startup_flush_settled(&key);
+                    }
+                }
                 stream.health_admitted = true;
                 stream.note_rate_admission(reference);
                 ready_count.fetch_add(1, Ordering::AcqRel);
@@ -6576,6 +6790,14 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             Some(DequeuePhase::PostFlushRetaining),
             stream.sound_observations,
         );
+        if let Some(ok) = try_finish_cold_flush_probe(
+            stream,
+            &mut cold_flush_probe,
+            *parked_startup,
+            pair_parked_now(),
+        ) {
+            cold_flush_settled = ok;
+        }
         if pair_parked_now() {
             stream.clear_retained_probe_frames();
         }
@@ -6603,6 +6825,11 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     }
     if pair_parked_now() {
         stream.clear_retained_probe_frames();
+        if used_zero_ir_flush {
+            if let Some(key) = &stream.amort_key {
+                rate_amortization::revoke_startup_flush_settled(key);
+            }
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
@@ -6612,7 +6839,10 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                 "paired startup remained pending after the bounded preparation phase",
             ));
         }
-        return Ok(std::time::Instant::now());
+        return Ok(PairedRateCompletion {
+            completed_at: std::time::Instant::now(),
+            startup_flush_settled: false,
+        });
     }
     // A probe-admitted session carries a partial window by design; the
     // per-frame sliding judgment governs from here, exactly as after the
@@ -6623,12 +6853,20 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             "could not establish delivered-rate evidence within the bounded fill",
         ));
     }
-    Ok(std::time::Instant::now())
+    let startup_flush_settled = *parked_startup == 0
+        && probe_missed.is_none()
+        && stream.observations == stream.sound_observations
+        && stream.sequence.drops_since_start() == Some(0)
+        && (cold_flush_settled || warm_zero_flush_clean);
+    Ok(PairedRateCompletion {
+        completed_at: std::time::Instant::now(),
+        startup_flush_settled,
+    })
 }
 
 fn record_paired_rate_completion<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
-    completed_at: std::time::Instant,
+    completion: PairedRateCompletion,
 ) {
     // A trailing drain can complete a probe's window. A partial probe
     // alone must never renew the 24-hour bound (#1034).
@@ -6641,7 +6879,11 @@ fn record_paired_rate_completion<S: ValidatedStream>(
                 policy.tolerance_percent(),
             )
         {
-            let record = rate_amortization::record_completion_at(key.clone(), completed_at);
+            let record = rate_amortization::record_completion_with_startup_flush(
+                key.clone(),
+                completion.completed_at,
+                completion.startup_flush_settled,
+            );
             if let Some(admission) = &mut stream.admission {
                 admission.recorded(record);
             }
@@ -19259,7 +19501,10 @@ fn warm_up_stream<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     progress: &Progress,
 ) -> irlume_common::Result<()> {
-    warm_up_stream_tracking_parks(device, stream, progress).map(|_| ())
+    let parked = warm_up_stream_tracking_parks(device, stream, progress)?;
+    stream.primed_parked_startup_buffers =
+        stream.primed_parked_startup_buffers.saturating_add(parked);
+    Ok(())
 }
 
 /// Convert a positive remaining duration into a positive `poll(2)` timeout in
@@ -22927,30 +23172,73 @@ mod tests {
     #[test]
     fn an_adaptive_startup_still_admits_on_a_probe_when_amortizable() {
         // The sequential auth path runs IR with Adaptive startup; the probe
-        // must win over the adaptive fill when evidence is amortizable, and a
-        // probe-eligible stream must pay the fixed flush first (the probe
-        // cannot tell a STREAMON transient from degradation).
+        // must win over the adaptive fill when evidence is amortizable.
+        // Under ADR-0021 amendment 2026-12-24:
+        //  - an unsettled completion (or IRLUME_ADAPTIVE_IR_FLUSH=0) pays the
+        //    5-frame IR flush + seed + 5 deltas (11 frames);
+        //  - a clean steady cold fill that proved frames 0..=5 cleared floor
+        //    admits on seed + 5 deltas (6 frames) without the 5-frame flush.
+        struct ClearKey(rate_amortization::Key);
+        impl Drop for ClearKey {
+            fn drop(&mut self) {
+                rate_amortization::test_support::force_completion(self.0.clone(), None);
+            }
+        }
         let node = "/dev/video-amort-adaptive";
-        // Admission depends on the kill switch being clear; hold the env lock
-        // so the kill-switch test cannot flip it mid-assertion.
         let _guard = crate::testenv::env_lock();
+        let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _adaptive = crate::testenv::EnvGuard::unset("IRLUME_ADAPTIVE_IR_FLUSH");
         let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+        let _cleanup = ClearKey(key.clone());
         rate_amortization::test_support::force_completion(key.clone(), None);
+
+        // 1. Clean steady cold fill sets startup_flush_settled -> warm adaptive
+        //    probe skips the 5-frame flush (seed + 5 deltas = 6 frames).
         let mut first =
             rate_fill_fixture(contracts::StreamRole::Ir, 60, 66_667).with_rate_amortization(node);
         first
             .fill_rate_evidence_with_startup(false)
             .expect("cold full fill");
         assert!(rate_amortization::amortizable(&key));
+        assert!(rate_amortization::test_support::startup_flush_settled(&key));
         let mut second =
             rate_fill_fixture(contracts::StreamRole::Ir, 60, 66_667).with_rate_amortization(node);
         second
             .fill_rate_evidence_with_startup(true)
-            .expect("probe admission on the adaptive path");
+            .expect("zero-flush probe admission on the adaptive path");
         let (_, discarded, _) = second.accounting();
-        // IR flush is 10, then seed + 5 probe deltas: never the adaptive
-        // full-window walk.
-        assert_eq!(discarded, 11, "adaptive probe pays flush + seed + 5");
+        assert_eq!(discarded, 6, "settled adaptive probe pays seed + 5");
+
+        // 2. Rollback valve restores the full 5-frame flush + seed + 5 = 11.
+        {
+            let _off = crate::testenv::EnvGuard::set("IRLUME_ADAPTIVE_IR_FLUSH", "0");
+            let mut rolled_back = rate_fill_fixture(contracts::StreamRole::Ir, 60, 66_667)
+                .with_rate_amortization(node);
+            rolled_back
+                .fill_rate_evidence_with_startup(true)
+                .expect("rolled-back probe admission on the adaptive path");
+            let (_, discarded, _) = rolled_back.accounting();
+            assert_eq!(
+                discarded, 11,
+                "IRLUME_ADAPTIVE_IR_FLUSH=0 restores flush + seed + 5"
+            );
+        }
+
+        // 3. Unsettled completion keeps the full 5-frame flush + seed + 5 = 11.
+        rate_amortization::test_support::force_completion(
+            key.clone(),
+            Some(std::time::Instant::now()),
+        );
+        let mut unsettled =
+            rate_fill_fixture(contracts::StreamRole::Ir, 60, 66_667).with_rate_amortization(node);
+        unsettled
+            .fill_rate_evidence_with_startup(true)
+            .expect("unsettled probe admission on the adaptive path");
+        let (_, discarded, _) = unsettled.accounting();
+        assert_eq!(
+            discarded, 11,
+            "unsettled adaptive probe pays flush + seed + 5"
+        );
     }
 
     #[test]

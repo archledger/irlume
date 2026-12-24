@@ -709,7 +709,7 @@ fn paired_preparation_cannot_publish_a_full_window_before_its_peer_reports() {
         record_paired_rate_completion(&mut rgb, completed_at);
         let published = rate_amortization::test_support::completion_instant(&key).unwrap();
         rate_amortization::invalidate(&key);
-        assert_eq!(published, completed_at);
+        assert_eq!(published, completed_at.completed_at);
     }
 }
 

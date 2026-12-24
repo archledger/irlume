@@ -47,6 +47,19 @@ pub(crate) fn enabled() -> bool {
     !matches!(std::env::var("IRLUME_RATE_AMORTIZATION"), Ok(v) if v == "0")
 }
 
+/// Rollback valve for skipping the IR role startup flush on warm continuity
+/// probes after a cold full fill empirically proved frames `0..=5` already
+/// cleared the IR floor without parks, gaps, or corruption (ADR-0021
+/// amendment 2026-12-24). `IRLUME_ADAPTIVE_IR_FLUSH=0` or
+/// `IRLUME_RATE_AMORTIZATION=0` restores the fixed 5-frame IR startup flush.
+pub(crate) fn adaptive_ir_flush_enabled() -> bool {
+    enabled()
+        && !matches!(
+            std::env::var("IRLUME_ADAPTIVE_IR_FLUSH"),
+            Ok(v) if v.trim() == "0"
+        )
+}
+
 /// Negotiated stream contract used to scope rate-evidence amortization so a
 /// completion recorded for one format, geometry, or interval (for example YUYV
 /// after fallback) never authorizes short-probe admission for a different
@@ -103,8 +116,15 @@ impl Key {
     }
 }
 
-// Allocation identity distinguishes a replacement even at the same clock tick.
-type Cache = Mutex<HashMap<Key, Arc<Instant>>>;
+// Allocation identity of `completed_at` distinguishes a replacement even at
+// the same clock tick.
+#[derive(Clone)]
+struct CacheEntry {
+    completed_at: Arc<Instant>,
+    startup_flush_settled: bool,
+}
+
+type Cache = Mutex<HashMap<Key, CacheEntry>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -112,7 +132,8 @@ fn cache() -> &'static Cache {
 }
 
 /// Whether a session for this key may try the continuity probe, and when
-/// not, why. [`amortizable`] asks whether it is `Recent`.
+/// not, why. [`Reuse::lookup_with_flush`] returns `Recent` together with
+/// its completion reference and warm zero-flush eligibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reuse {
     /// Reuse is switched off by `IRLUME_RATE_AMORTIZATION=0`.
@@ -130,45 +151,98 @@ pub(crate) enum Reuse {
 impl Reuse {
     /// Why a session for `key` may or may not try the continuity probe. A
     /// session created without an amortization key has nothing recorded.
+    #[cfg(test)]
     pub(crate) fn for_key(key: Option<&Key>) -> Self {
         Self::lookup(key).0
     }
 
     /// Keep the exact record that authorized a probe, without a second lookup.
+    #[cfg(test)]
     pub(crate) fn lookup(key: Option<&Key>) -> (Self, Option<Arc<Instant>>) {
+        let (reuse, reference, _) = Self::lookup_with_flush(key);
+        (reuse, reference)
+    }
+
+    /// Keep the exact record that authorized a probe and whether warm IR
+    /// zero-flush startup is authorized, atomically under one cache lock.
+    pub(crate) fn lookup_with_flush(key: Option<&Key>) -> (Self, Option<Arc<Instant>>, bool) {
         let Some(key) = key else {
-            return (Self::Unrecorded, None);
+            return (Self::Unrecorded, None, false);
         };
         if !enabled() {
-            return (Self::Disabled, None);
+            return (Self::Disabled, None, false);
         }
         let entries = cache().lock().unwrap_or_else(|e| e.into_inner());
         match entries.get(key) {
-            Some(at) if at.elapsed() <= MAX_STALENESS => (Self::Recent, Some(Arc::clone(at))),
-            Some(_) => (Self::Stale, None),
-            None => (Self::Unrecorded, None),
+            Some(entry) if entry.completed_at.elapsed() <= MAX_STALENESS => {
+                let zero_ir_flush = key.role == StreamRole::Ir
+                    && entry.startup_flush_settled
+                    && adaptive_ir_flush_enabled();
+                (
+                    Self::Recent,
+                    Some(Arc::clone(&entry.completed_at)),
+                    zero_ir_flush,
+                )
+            }
+            Some(_) => (Self::Stale, None, false),
+            None => (Self::Unrecorded, None, false),
         }
     }
 }
 
+/// Whether a warm IR continuity probe for `key` may skip the fixed 5-frame IR
+/// startup flush because a recent full fill for the exact same stream contract
+/// empirically proved frames `0..=5` cleared the IR floor without parks, gaps,
+/// or corruption.
+#[cfg(test)]
+pub(crate) fn warm_ir_zero_flush_eligible(key: Option<&Key>) -> bool {
+    Reuse::lookup_with_flush(key).2
+}
+
 /// Whether a session for this key may admit on a continuity probe: enabled,
 /// and a full window completed within the staleness bound.
+#[cfg(test)]
 pub(crate) fn amortizable(key: &Key) -> bool {
     Reuse::for_key(Some(key)) == Reuse::Recent
 }
 
 /// Record that a full 30-delta window completed for this key now.
+#[cfg(test)]
 pub(crate) fn record_completion(key: Key) {
     record_completion_at(key, Instant::now());
 }
 
+#[cfg(test)]
 pub(crate) fn record_completion_at(key: Key, completed_at: Instant) -> Arc<Instant> {
+    record_completion_with_startup_flush(key, completed_at, false)
+}
+
+pub(crate) fn record_completion_with_startup_flush(
+    key: Key,
+    completed_at: Instant,
+    startup_flush_settled: bool,
+) -> Arc<Instant> {
     let record = Arc::new(completed_at);
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Arc::clone(&record));
+    let settled = startup_flush_settled && key.role == StreamRole::Ir;
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key,
+        CacheEntry {
+            completed_at: Arc::clone(&record),
+            startup_flush_settled: settled,
+        },
+    );
     record
+}
+
+/// Revoke only the empirical zero-flush flag for `key` (for example after a
+/// warm zero-flush IR probe had to escalate past 5 deltas) while keeping the
+/// underlying 24-hour completion record unless a full probe miss invalidates
+/// the key.
+pub(crate) fn revoke_startup_flush_settled(key: &Key) {
+    let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = entries.get_mut(key) {
+        entry.startup_flush_settled = false;
+    }
 }
 
 /// Remove any cached evidence for this key. Called on every invalidating
@@ -293,15 +367,24 @@ impl IrRateRenewal {
             let Some(current) = entries.get(&completion.key) else {
                 return;
             };
-            if !Arc::ptr_eq(current, &completion.previous)
-                || completion.measured <= **current
+            if !Arc::ptr_eq(&current.completed_at, &completion.previous)
+                || completion.measured <= *current.completed_at
                 || completion.measured > now
-                || now.duration_since(**current) > MAX_STALENESS
+                || now.duration_since(*current.completed_at) > MAX_STALENESS
             {
                 return;
             }
         }
-        entries.insert(self.ir.key, Arc::new(self.ir.measured));
+        let startup_flush_settled = entries
+            .get(&self.ir.key)
+            .is_some_and(|entry| entry.startup_flush_settled);
+        entries.insert(
+            self.ir.key,
+            CacheEntry {
+                completed_at: Arc::new(self.ir.measured),
+                startup_flush_settled,
+            },
+        );
     }
 }
 
@@ -355,10 +438,27 @@ pub(crate) mod test_support {
 
     /// Install an entry with an arbitrary completion instant, or remove it.
     pub(crate) fn force_completion(key: Key, completed_at: Option<Instant>) {
+        force_completion_with_flush(key, completed_at, false);
+    }
+
+    /// Install an entry with explicit completion instant and empirical IR
+    /// zero-flush eligibility, or remove it.
+    pub(crate) fn force_completion_with_flush(
+        key: Key,
+        completed_at: Option<Instant>,
+        startup_flush_settled: bool,
+    ) {
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         match completed_at {
             Some(at) => {
-                guard.insert(key, Arc::new(at));
+                let settled = startup_flush_settled && key.role == StreamRole::Ir;
+                guard.insert(
+                    key,
+                    CacheEntry {
+                        completed_at: Arc::new(at),
+                        startup_flush_settled: settled,
+                    },
+                );
             }
             None => {
                 guard.remove(&key);
@@ -374,7 +474,15 @@ pub(crate) mod test_support {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .map(|at| **at)
+            .map(|entry| *entry.completed_at)
+    }
+
+    pub(crate) fn startup_flush_settled(key: &Key) -> bool {
+        cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|entry| entry.startup_flush_settled)
     }
 }
 
@@ -504,5 +612,64 @@ mod tests {
         invalidate_all();
         assert!(!amortizable(&rgb));
         assert!(!amortizable(&ir));
+    }
+
+    #[test]
+    fn adaptive_ir_zero_flush_respects_role_staleness_revocation_and_valves() {
+        struct ClearKeys(Vec<Key>);
+        impl Drop for ClearKeys {
+            fn drop(&mut self) {
+                for key in &self.0 {
+                    invalidate(key);
+                }
+            }
+        }
+        let _g = env_lock();
+        let _amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _flush = EnvGuard::unset("IRLUME_ADAPTIVE_IR_FLUSH");
+        let ir = Key::new("/dev/video-adaptive-flush-ir", StreamRole::Ir);
+        let rgb = Key::new("/dev/video-adaptive-flush-rgb", StreamRole::Rgb);
+        let _cleanup = ClearKeys(vec![ir.clone(), rgb.clone()]);
+
+        // Default force_completion leaves zero-flush disabled.
+        force_completion(ir.clone(), Some(Instant::now()));
+        assert!(!warm_ir_zero_flush_eligible(Some(&ir)));
+
+        // Recording a clean settled IR full window enables zero-flush for IR only.
+        record_completion_with_startup_flush(ir.clone(), Instant::now(), true);
+        record_completion_with_startup_flush(rgb.clone(), Instant::now(), true);
+        assert!(warm_ir_zero_flush_eligible(Some(&ir)));
+        assert!(!warm_ir_zero_flush_eligible(Some(&rgb)));
+
+        // Rollback valves disable zero-flush immediately.
+        {
+            let _off = EnvGuard::set("IRLUME_ADAPTIVE_IR_FLUSH", "0");
+            assert!(!warm_ir_zero_flush_eligible(Some(&ir)));
+            assert!(
+                amortizable(&ir),
+                "IRLUME_ADAPTIVE_IR_FLUSH=0 keeps rate amortization on"
+            );
+        }
+        {
+            let _off = EnvGuard::set("IRLUME_RATE_AMORTIZATION", "0");
+            assert!(!warm_ir_zero_flush_eligible(Some(&ir)));
+        }
+        assert!(warm_ir_zero_flush_eligible(Some(&ir)));
+
+        // Revoking startup_flush_settled keeps the 24h completion alive while restoring 5-frame flush.
+        revoke_startup_flush_settled(&ir);
+        assert!(!warm_ir_zero_flush_eligible(Some(&ir)));
+        assert!(amortizable(&ir));
+
+        // Stale settled entry is never eligible.
+        test_support::force_completion_with_flush(
+            ir.clone(),
+            Some(Instant::now() - MAX_STALENESS - Duration::from_secs(1)),
+            true,
+        );
+        assert!(!warm_ir_zero_flush_eligible(Some(&ir)));
+
+        invalidate(&ir);
+        invalidate(&rgb);
     }
 }

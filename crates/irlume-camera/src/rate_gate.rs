@@ -221,6 +221,12 @@ impl RateWindow {
         self.len == 0 && self.last_successful_timestamp_micros.is_some()
     }
 
+    /// Most recent successful dequeue timestamp observed by this window.
+    #[must_use]
+    pub(crate) const fn last_timestamp_micros(&self) -> Option<i64> {
+        self.last_successful_timestamp_micros
+    }
+
     /// Whether the window holds its configured number of deltas.
     #[must_use]
     pub(crate) const fn ready(&self) -> bool {

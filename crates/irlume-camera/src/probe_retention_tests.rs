@@ -2406,3 +2406,395 @@ fn run_concurrent_pair_rate_clears_pass1_metadata_at_boundary_without_pass2_ir_f
     rate_amortization::test_support::force_completion(rgb_key, None);
     rate_amortization::test_support::force_completion(ir_key, None);
 }
+
+#[test]
+fn adaptive_ir_startup_flush_skips_warm_flush_only_when_cold_fill_proved_settled_start() {
+    struct ClearKeys(Vec<rate_amortization::Key>);
+    impl Drop for ClearKeys {
+        fn drop(&mut self) {
+            for key in &self.0 {
+                rate_amortization::test_support::force_completion(key.clone(), None);
+            }
+        }
+    }
+
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _flush = crate::testenv::EnvGuard::unset("IRLUME_ADAPTIVE_IR_FLUSH");
+    let _retain = crate::testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+
+    let rgb_node = "/dev/video-t2-steady-rgb";
+    let ir_node = "/dev/video-t2-steady-ir";
+    let nexigo_rgb_node = "/dev/video-t2-nexigo-rgb";
+    let nexigo_ir_node = "/dev/video-t2-nexigo-ir";
+    let seq_ir_node = "/dev/video-t2-seq-ir";
+    let park_rgb_node = "/dev/video-t2-park-rgb";
+    let park_ir_node = "/dev/video-t2-park-ir";
+    let rgb_key = rate_amortization::Key::new(rgb_node, contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new(ir_node, contracts::StreamRole::Ir);
+    let nexigo_rgb_key = rate_amortization::Key::new(nexigo_rgb_node, contracts::StreamRole::Rgb);
+    let nexigo_ir_key = rate_amortization::Key::new(nexigo_ir_node, contracts::StreamRole::Ir);
+    let seq_ir_key = rate_amortization::Key::new(seq_ir_node, contracts::StreamRole::Ir);
+    let park_rgb_key = rate_amortization::Key::new(park_rgb_node, contracts::StreamRole::Rgb);
+    let park_ir_key = rate_amortization::Key::new(park_ir_node, contracts::StreamRole::Ir);
+    let _cleanup = ClearKeys(vec![
+        rgb_key.clone(),
+        ir_key.clone(),
+        nexigo_rgb_key.clone(),
+        nexigo_ir_key.clone(),
+        seq_ir_key.clone(),
+        park_rgb_key.clone(),
+        park_ir_key.clone(),
+    ]);
+    for k in [
+        &rgb_key,
+        &ir_key,
+        &nexigo_rgb_key,
+        &nexigo_ir_key,
+        &seq_ir_key,
+        &park_rgb_key,
+        &park_ir_key,
+    ] {
+        rate_amortization::test_support::force_completion(k.clone(), None);
+    }
+
+    // 1. Cold paired fill with steady 15 fps IR from frame 0 -> proves startup_flush_settled.
+    let mut cold_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, rgb_node, 250, 33_333);
+    let mut cold_ir = raw_yuyv_stream(contracts::StreamRole::Ir, ir_node, 250, 66_667);
+    let mut cold_ir_phases = Vec::new();
+    establish_concurrent_rate_with_hooks(
+        &mut cold_rgb,
+        &mut cold_ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_| {},
+        &mut |p| cold_ir_phases.push(p),
+    )
+    .expect("cold steady pair fill succeeds");
+    assert_eq!(
+        cold_ir_phases
+            .iter()
+            .filter(|&&p| p == DequeuePhase::StartupFlush)
+            .count(),
+        rate_gate::startup_flush(contracts::StreamRole::Ir),
+        "cold fill must still execute full 5-frame IR startup flush"
+    );
+    assert!(
+        rate_amortization::test_support::startup_flush_settled(&ir_key),
+        "clean steady 15 fps cold fill from frame 0 must record startup_flush_settled"
+    );
+
+    // 2. Warm paired repeat skips all 5 IR startup flushes (0 StartupFlush) and admits on 5 deltas.
+    let mut warm_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, rgb_node, 200, 33_333);
+    let mut warm_ir = raw_yuyv_stream(contracts::StreamRole::Ir, ir_node, 200, 66_667);
+    let mut warm_ir_phases = Vec::new();
+    establish_concurrent_rate_with_hooks(
+        &mut warm_rgb,
+        &mut warm_ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_| {},
+        &mut |p| warm_ir_phases.push(p),
+    )
+    .expect("warm zero-flush pair fill succeeds");
+    assert_eq!(
+        warm_ir_phases
+            .iter()
+            .filter(|&&p| p == DequeuePhase::StartupFlush)
+            .count(),
+        0,
+        "warm repeat on empirically settled IR stream must skip 5-frame flush"
+    );
+    assert!(warm_ir.health_admitted);
+    let (warm_decision, warm_deltas, _, _, _) = recorded_evidence(&warm_ir);
+    assert_eq!(
+        warm_decision,
+        irlume_common::diagnostics::RateEvidenceDecision::ProbeAdmitted
+    );
+    assert_eq!(
+        warm_deltas,
+        rate_amortization::CONTINUITY_PROBE_DELTAS as u32,
+        "warm zero-flush probe must snapshot admission at exact 5-delta continuity probe"
+    );
+    assert!(rate_amortization::test_support::startup_flush_settled(
+        &ir_key
+    ));
+
+    // 3. Rollback valve IRLUME_ADAPTIVE_IR_FLUSH=0 restores the 5-frame flush
+    //    immediately (driven with twin already ready so trailing drain cannot
+    //    race to 30 deltas and alter the cached completion before Step 4).
+    {
+        let _off = crate::testenv::EnvGuard::set("IRLUME_ADAPTIVE_IR_FLUSH", "0");
+        let mut off_ir = raw_yuyv_stream(contracts::StreamRole::Ir, ir_node, 200, 66_667);
+        let mut off_ir_phases = Vec::new();
+        let mut hook = |phase: Option<DequeuePhase>, _: u64| {
+            if let Some(phase) = phase {
+                off_ir_phases.push(phase);
+            }
+        };
+        let off_done = drain_until_both_ready_with_obs_hook(
+            &mut off_ir,
+            &std::sync::atomic::AtomicUsize::new(1),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut 0,
+            None,
+            true,
+            None,
+            &mut hook,
+        )
+        .expect("rollback valve IR probe succeeds");
+        record_paired_rate_completion(&mut off_ir, off_done);
+        assert_eq!(
+            off_ir_phases
+                .iter()
+                .filter(|&&p| p == DequeuePhase::StartupFlush)
+                .count(),
+            rate_gate::startup_flush(contracts::StreamRole::Ir),
+            "IRLUME_ADAPTIVE_IR_FLUSH=0 must restore full 5-frame IR flush"
+        );
+    }
+
+    // 4. Escalation on a warm zero-flush IR probe (misses 5-delta floor at
+    //    360_001 us = 13.89 fps, clears floor at 13 deltas = 893_337 us = 14.552 fps)
+    //    admits via ProbeAdmitted WITHOUT invalidating the 24h completion, and
+    //    revokes startup_flush_settled fail-closed so the next warm repeat pays
+    //    the full 5-frame flush. Driven with twin already ready so trailing
+    //    drain cannot race to 30 deltas and overwrite `completed_at`.
+    let prior_instant = rate_amortization::test_support::completion_instant(&ir_key)
+        .expect("settled key has completion instant");
+    let mut esc_deltas = vec![80_000i64; 2];
+    esc_deltas.extend(std::iter::repeat_n(66_667i64, 200));
+    let mut esc_ir =
+        stream_with_deltas(contracts::StreamRole::Ir, &esc_deltas).with_rate_amortization(ir_node);
+    let mut esc_phases = Vec::new();
+    let mut esc_hook = |phase: Option<DequeuePhase>, _: u64| {
+        if let Some(phase) = phase {
+            esc_phases.push(phase);
+        }
+    };
+    let esc_done = drain_until_both_ready_with_obs_hook(
+        &mut esc_ir,
+        &std::sync::atomic::AtomicUsize::new(1),
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut 0,
+        None,
+        true,
+        None,
+        &mut esc_hook,
+    )
+    .expect("escalated warm probe still admits cleanly");
+    record_paired_rate_completion(&mut esc_ir, esc_done);
+    assert_eq!(
+        esc_phases
+            .iter()
+            .filter(|&&p| p == DequeuePhase::StartupFlush)
+            .count(),
+        0,
+        "step 4 must enter the zero-flush path before escalating"
+    );
+    assert!(esc_ir.health_admitted);
+    let (esc_decision, esc_deltas_count, _, _, _) = recorded_evidence(&esc_ir);
+    assert_eq!(
+        esc_decision,
+        irlume_common::diagnostics::RateEvidenceDecision::ProbeAdmitted,
+        "step 4 must exercise escalated ProbeAdmitted, not ProbeMissed"
+    );
+    assert!(
+        (rate_amortization::CONTINUITY_PROBE_DELTAS as u32 + 1
+            ..=rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS as u32)
+            .contains(&esc_deltas_count),
+        "escalated probe must admit in 6..=15 deltas (got {esc_deltas_count})"
+    );
+    assert_eq!(
+        rate_amortization::test_support::completion_instant(&ir_key),
+        Some(prior_instant),
+        "escalated ProbeAdmitted keeps the prior 24h completion instant without refilling"
+    );
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&ir_key),
+        "warm zero-flush escalation must revoke startup_flush_settled"
+    );
+    let mut post_esc_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, rgb_node, 200, 33_333);
+    let mut post_esc_ir = raw_yuyv_stream(contracts::StreamRole::Ir, ir_node, 200, 66_667);
+    let mut post_esc_phases = Vec::new();
+    establish_concurrent_rate_with_hooks(
+        &mut post_esc_rgb,
+        &mut post_esc_ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_| {},
+        &mut |p| post_esc_phases.push(p),
+    )
+    .expect("post-revocation warm pair succeeds");
+    assert_eq!(
+        post_esc_phases
+            .iter()
+            .filter(|&&p| p == DequeuePhase::StartupFlush)
+            .count(),
+        rate_gate::startup_flush(contracts::StreamRole::Ir),
+        "revoked warm repeat must restore the 5-frame IR startup flush"
+    );
+
+    // 5. Cold NexiGo-like IR with slow initial frames (0..4 at 95 ms, then 66.667 ms)
+    //    must NOT set startup_flush_settled and keeps full 5-frame flush on warm repeat.
+    let mut nexigo_deltas = vec![95_000i64; 4];
+    nexigo_deltas.extend(std::iter::repeat_n(66_667i64, 250));
+    let mut nex_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, nexigo_rgb_node, 250, 33_333);
+    let mut nex_ir = stream_with_deltas(contracts::StreamRole::Ir, &nexigo_deltas)
+        .with_rate_amortization(nexigo_ir_node);
+    establish_concurrent_rate_with_hooks(
+        &mut nex_rgb,
+        &mut nex_ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .expect("cold NexiGo-like pair fill succeeds after 5-frame flush");
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&nexigo_ir_key),
+        "slow initial IR frames must keep startup_flush_settled = false"
+    );
+
+    let mut nex_warm_rgb = raw_yuyv_stream(contracts::StreamRole::Rgb, nexigo_rgb_node, 200, 33_333);
+    let mut nex_warm_ir = stream_with_deltas(contracts::StreamRole::Ir, &nexigo_deltas)
+        .with_rate_amortization(nexigo_ir_node);
+    let mut nex_warm_phases = Vec::new();
+    establish_concurrent_rate_with_hooks(
+        &mut nex_warm_rgb,
+        &mut nex_warm_ir,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |_| {},
+        &mut |p| nex_warm_phases.push(p),
+    )
+    .expect("warm NexiGo-like repeat succeeds with full 5-frame flush");
+    assert_eq!(
+        nex_warm_phases
+            .iter()
+            .filter(|&&p| p == DequeuePhase::StartupFlush)
+            .count(),
+        rate_gate::startup_flush(contracts::StreamRole::Ir),
+        "slow-start IR camera must preserve full 5-frame startup flush on warm repeats"
+    );
+
+    // 6. Single-stream adaptive cold fill, warm zero-flush, priming-park
+    //    rejection/revocation, and warm escalation revocation.
+    let steady_deltas = vec![66_667i64; 80];
+    let mut seq_parked_cold = stream_with_deltas(contracts::StreamRole::Ir, &steady_deltas)
+        .with_rate_amortization(seq_ir_node);
+    seq_parked_cold.primed_parked_startup_buffers = 1;
+    seq_parked_cold.next_discarded().expect("warm-up seed");
+    seq_parked_cold
+        .fill_rate_evidence_with_recheck(true, || false)
+        .expect("cold adaptive fill after priming park succeeds");
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&seq_ir_key),
+        "priming park during warm_up_stream must prevent recording startup_flush_settled"
+    );
+
+    rate_amortization::test_support::force_completion(seq_ir_key.clone(), None);
+    let mut seq_cold = stream_with_deltas(contracts::StreamRole::Ir, &steady_deltas)
+        .with_rate_amortization(seq_ir_node);
+    seq_cold.next_discarded().expect("warm-up seed");
+    seq_cold
+        .fill_rate_evidence_with_recheck(true, || false)
+        .expect("cold adaptive single-stream fill succeeds");
+    assert!(rate_amortization::test_support::startup_flush_settled(
+        &seq_ir_key
+    ));
+
+    let mut seq_warm = stream_with_deltas(contracts::StreamRole::Ir, &steady_deltas)
+        .with_rate_amortization(seq_ir_node);
+    seq_warm.next_discarded().expect("warm-up seed");
+    seq_warm
+        .fill_rate_evidence_with_recheck(true, || false)
+        .expect("warm zero-flush single-stream probe succeeds");
+    assert_eq!(
+        seq_warm.sound_observations,
+        1 + rate_amortization::CONTINUITY_PROBE_DELTAS as u64,
+        "warm single-stream zero-flush IR probe reuses warm-up seed + 5 deltas (6 frames vs 12)"
+    );
+
+    // Priming park on a warm single-stream repeat revokes startup_flush_settled
+    // and immediately restores the 5-frame flush.
+    let mut seq_warm_park = stream_with_deltas(contracts::StreamRole::Ir, &steady_deltas)
+        .with_rate_amortization(seq_ir_node);
+    seq_warm_park.primed_parked_startup_buffers = 1;
+    seq_warm_park.next_discarded().expect("warm-up seed");
+    seq_warm_park
+        .fill_rate_evidence_with_recheck(true, || false)
+        .expect("warm single-stream repeat with priming park succeeds");
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&seq_ir_key),
+        "priming park on warm single-stream repeat must revoke startup_flush_settled"
+    );
+    assert_eq!(
+        seq_warm_park.sound_observations,
+        1 + rate_gate::startup_flush(contracts::StreamRole::Ir) as u64
+            + 1
+            + rate_amortization::CONTINUITY_PROBE_DELTAS as u64,
+        "priming park on warm repeat must pay full 5-frame flush + seed + 5 deltas"
+    );
+
+    // Warm single-stream escalation also revokes startup_flush_settled.
+    rate_amortization::test_support::force_completion_with_flush(
+        seq_ir_key.clone(),
+        Some(std::time::Instant::now()),
+        true,
+    );
+    let mut seq_esc = stream_with_deltas(contracts::StreamRole::Ir, &esc_deltas)
+        .with_rate_amortization(seq_ir_node);
+    seq_esc.next_discarded().expect("warm-up seed");
+    seq_esc
+        .fill_rate_evidence_with_recheck(true, || false)
+        .expect("warm single-stream escalated probe admits");
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&seq_ir_key),
+        "warm single-stream escalation must revoke startup_flush_settled"
+    );
+
+    // 7. Paired Pass 1 warm zero-flush encountering an IR self-park revokes
+    //    startup_flush_settled and completes cleanly through Pass 2.
+    rate_amortization::test_support::force_completion(
+        park_rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    rate_amortization::test_support::force_completion_with_flush(
+        park_ir_key.clone(),
+        Some(std::time::Instant::now()),
+        true,
+    );
+    let (mut park_rgb, mut park_ir) = parked_pair(2, &floor_deltas(400), Duration::ZERO);
+    park_rgb.amort_key = Some(park_rgb_key.clone());
+    park_ir.amort_key = Some(park_ir_key.clone());
+    establish_concurrent_rate(&mut park_rgb, &mut park_ir)
+        .expect("IR self-park Pass 1 -> Pass 2 completes cleanly");
+    assert_eq!(park_ir.parked_startup_buffers(), 1);
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&park_ir_key),
+        "paired Pass 1 IR self-park during zero-flush probe must revoke startup_flush_settled"
+    );
+
+    // 8. Paired Pass 1 warm zero-flush encountering a peer RGB park revokes
+    //    startup_flush_settled while Pass 2 finishes any remaining IR flush
+    //    via `pass2_startup_flush_count`.
+    rate_amortization::test_support::force_completion(
+        park_rgb_key.clone(),
+        Some(std::time::Instant::now()),
+    );
+    rate_amortization::test_support::force_completion_with_flush(
+        park_ir_key.clone(),
+        Some(std::time::Instant::now()),
+        true,
+    );
+    let mut peer_park_rgb_fix = ParkedRawPayloadFixture::new(raw_yuyv_fixture(400, 33_333));
+    peer_park_rgb_fix.park_on_calls.push_back(1);
+    let mut peer_park_rgb =
+        TrackedStream::new(peer_park_rgb_fix, role_config(contracts::StreamRole::Rgb))
+            .with_rate_amortization(park_rgb_node);
+    let mut peer_park_ir = raw_yuyv_stream(contracts::StreamRole::Ir, park_ir_node, 400, 66_667);
+    establish_concurrent_rate(&mut peer_park_rgb, &mut peer_park_ir)
+        .expect("peer RGB park Pass 1 -> Pass 2 completes cleanly");
+    assert_eq!(peer_park_rgb.parked_startup_buffers(), 1);
+    assert_eq!(peer_park_ir.parked_startup_buffers(), 0);
+    assert!(
+        !rate_amortization::test_support::startup_flush_settled(&park_ir_key),
+        "paired Pass 1 peer RGB park during zero-flush IR probe must revoke startup_flush_settled"
+    );
+}

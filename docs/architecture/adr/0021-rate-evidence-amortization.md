@@ -527,3 +527,44 @@ streams and overlaps IR's first-frame settle behind RGB's `STREAMON`
    one-shot `RgbBeforeIr` fallback; privacy refusals, cancellations, deadlines,
    first-frame watchdog expiry, shutdown faults, and lease errors never trigger
    fallback or blocklisting.
+
+## Amendment 2026-12-24: empirical zero-transient IR startup flush on warm probes
+
+Amends item 4 of the original decision (`The role startup flush still runs`):
+`rate_gate::startup_flush(StreamRole::Ir) = 5` exists solely to exclude the
+4-frame `STREAMON` rate transient measured on NexiGo N930W IR (`14.018 fps`
+at flush-0 in `docs/research/2026-08-22-startup-flush-fleet-measurement.md`),
+whereas cameras such as ASUS `3277:0059` deliver steady `15.000 fps` from
+frame 0 (`0` sequence gaps). Paying 5 unconditional IR flush frames on every
+warm continuity probe adds `333 ms` at 15 fps directly to the critical path.
+
+1. **Empirical measurement on cold full fills (zero device tables):** During a
+   clean cold full 30-delta IR fill (zero parked startup buffers, zero corrupt
+   observations, zero sequence gaps, no recovery epoch, and no adaptive slide
+   or startup recheck), the stream also judges the first 5 inter-frame deltas
+   spanning frames `0..=5` through the exact same integer `meets_floor`
+   arithmetic (`15 fps @ 97%`). Only when both the 5-delta startup window and
+   the full 30-delta window clear the floor does the process-local
+   `(node, StreamRole::Ir, StreamContract)` cache entry record
+   `startup_flush_settled = true`. Cameras with slow initial frames (such as
+   NexiGo N930W) or startup buffer parks (such as `04f2:b6bf`) fail this check
+   automatically and retain the full 5-frame flush.
+2. **Fail-closed warm probe admission and revocation:** On a warm repeat
+   (`Reuse::Recent` with `startup_flush_settled == true`, fresh stream epoch,
+   and zero priming parks), both paired concurrent Pass 1 and single-stream IR
+   continuity probes skip the 5-frame flush (`0` flush frames; single-stream
+   also retains the already-validated warm-up seed) while still running the
+   full 5-delta (escalating to 15-delta) continuity probe, per-frame sliding
+   30-delta ring, device pinning, and metadata/clipping burst gates. If a warm
+   zero-flush probe escalates past 5 deltas or encounters a parked buffer,
+   `startup_flush_settled` is revoked immediately so subsequent starts restore
+   the 5-frame flush; a full probe miss invalidates the cache entry and pays a
+   fresh 30-delta fill as before. `IrRateRenewal` preserves the renewed entry's
+   `startup_flush_settled` state, and Pass 2 after any parked Pass 1 never
+   uses the empirical zero-flush bypass: it falls back to
+   `pass2_startup_flush_count` (full 5-frame flush if IR parked or saw any
+   fault/gap, or the remaining uncompleted portion of the 5-frame flush if only
+   RGB parked).
+3. **Rollback valve:** `IRLUME_ADAPTIVE_IR_FLUSH=0` disables zero-flush IR
+   warm probes independently while leaving 24-hour rate amortization active;
+   `IRLUME_RATE_AMORTIZATION=0` disables both.

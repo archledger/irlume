@@ -194,8 +194,8 @@ jobs:
           python3 -B scripts/arch-git-pkgbuild.py --check
           python3 -B scripts/test-check-aur-recipe.py
 
-      # The ONNX weights (~614 MB: the five recognizers/landmarkers plus the
-      # two PAD models) are fetched from the models-v1 release, not
+      # The ONNX weights (~344 MiB: the five recognizers/landmarkers plus the
+      # two PAD models) are fetched from the models-v2 release, not
       # Git LFS; cache them keyed on models/SHA256SUMS (changes exactly when the
       # weights do) so a warm run skips the download (fetch-models.sh verifies
       # the cached copies and no-ops).
@@ -205,7 +205,7 @@ jobs:
           path: models
           key: models-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Prepare and verify isolated CLI test namespaces
@@ -646,7 +646,7 @@ jobs:
           path: models
           key: models-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Install system build dependencies

@@ -7,7 +7,7 @@
 *.embedding
 *.template
 
-# Model weights are fetched from the models-v1 GitHub release
+# Model weights are fetched from the models-v2 GitHub release
 # (scripts/fetch-models.sh, sha256-verified), NOT committed, so a clone stays
 # small and no build touches the Git LFS bandwidth quota. Ignore the downloaded
 # weights and the superseded backups kept locally for revert.

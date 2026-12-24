@@ -506,7 +506,7 @@ unreadable file) means the daemon's load of that same candidate would fail.
 
 Each stage also reports whether the daemon requires the file to start, and
 `open`, which is `false` on every stage since third-party model support was
-removed (ADR-0015): irlume ships and supports exactly the models-v1 set. A
+removed (ADR-0015): irlume ships and supports exactly the models-v2 set. A
 closed stage never carries a `third_party` object.
 
 The command needs no daemon, so it still answers when the daemon will not

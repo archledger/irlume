@@ -88,7 +88,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
 
-      # The ONNX weights (~614 MB) are fetched from the models-v1 release,
+      # The ONNX weights (~344 MiB) are fetched from the models-v2 release,
       # not Git LFS; cache them exactly like ci.yml's check job, keyed on
       # models/SHA256SUMS (changes exactly when the weights do) so a warm run
       # skips the download (fetch-models.sh verifies the cached copies).
@@ -98,7 +98,7 @@ jobs:
           path: models
           key: models-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Prepare and verify isolated CLI test namespaces

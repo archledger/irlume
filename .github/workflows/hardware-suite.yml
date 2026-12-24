@@ -54,7 +54,7 @@ jobs:
       # run; a round-trip to the Actions cache service would be pure overhead. Incremental build state
       # likewise persists via the runner-level CARGO_TARGET_DIR (set in the
       # runner's .env, outside the work dir so checkout's clean never wipes it).
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: build (system rust, self-hosted)
@@ -379,7 +379,7 @@ jobs:
           printf 'CARGO_LLVM_COV_TARGET_DIR=%s\nCARGO_LLVM_COV_BUILD_DIR=%s\n' \
             "$coverage_dir" "$coverage_dir" >> "$GITHUB_ENV"
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Coverage (workspace + real-TPM + loopback cameras + PAM FFI)

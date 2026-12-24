@@ -86,7 +86,7 @@ jobs:
           path: models
           key: models-${{ hashFiles('models/SHA256SUMS') }}
 
-      - name: Fetch model weights (models-v1 release, sha256-verified)
+      - name: Fetch model weights (models-v2 release, sha256-verified)
         run: bash scripts/fetch-models.sh
 
       - name: Install system build dependencies

@@ -5,6 +5,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Pin the immutable `models-v2` release across `models/SHA256SUMS`,
+  `scripts/fetch-models.sh`, Nix, Arch (`irlume` and `irlume-git`), Fedora,
+  Debian/PPA packaging, and CI workflows, updating `liveness_vit.onnx` from
+  FP32 (`327.53 MiB`) to the selective post-GELU-exempt quantized artifact
+  (`hybrid_qint8_60_nbits8_12fc2`, `85.81 MiB`, `-73.8%` size, `1.39-1.78x`
+  faster CPU inference, bit-exact across non-VNNI AVX2 and AVX-VNNI CPUs on
+  ONNX Runtime `1.32.0`, `ADR-0013` amendment 2026-12-23). `models-v1` remains
+  untouched for older releases, and all six companion models are unchanged.
+
 ### Security
 
 - Reject non-finite or non-2-logit ViT PAD outputs in `vit_p_spoof`, run a

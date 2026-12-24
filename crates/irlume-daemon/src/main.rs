@@ -337,7 +337,7 @@ fn default_model_cache_config() -> Option<onnx_cache::CacheConfig> {
 
 /// Whether the trusted cache root already contains a published entry for any
 /// release-manifest digest of `model_role` under the current ORT runtime.
-/// Checking this first avoids streaming/hashing a 249-352 MiB model file twice
+/// Checking this first avoids streaming/hashing an 86-249 MiB model file twice
 /// on cold cache misses or custom-model hosts.
 fn has_manifest_cache_candidate(
     cache_cfg: &onnx_cache::CacheConfig,
@@ -815,7 +815,7 @@ fn verified_pad_model(role: ModelRole, path: &str, strict: bool) -> Option<Hashe
 }
 
 /// Try to load `vit_path` from an already-published prepacked ONNX cache entry
-/// without allocating the 352 MiB source file in heap memory. Only streams and
+/// without allocating the 86 MiB source file in heap memory. Only streams and
 /// hashes `vit_path` when a published entry already exists for a release
 /// manifest RGB PAD digest; cold misses and custom weights skip this path so
 /// `load_pad_models` reads `vit_path` at most once.
@@ -1758,7 +1758,7 @@ fn main() {
                 if let Some(name) = irlume_common::config::read_kv("settings.conf", legacy_key) {
                     jout_notice!(
                         "irlumed: NOTICE: settings.conf key '{legacy_key}={name}' is ignored: \
-                         third-party model support was removed; the shipped models-v1 \
+                         third-party model support was removed; the shipped models-v2 \
                          stack is the only supported set (re-enroll if you enrolled under \
                          a third-party recognizer)"
                     );
@@ -15257,8 +15257,20 @@ mod tests {
         };
         std::env::set_var("IRLUME_MODELS_STRICT", "1");
 
+        let (ort_ver, _) = irlume_auth::ort_runtime_identity().expect("ort identity");
+        let vit_cacheable = onnx_cache::ort_supports_matmul_nbits_prepack(ort_ver)
+            || !onnx_cache::onnx_proto_has_matmul_nbits(
+                &std::fs::read(&config.vit_pad).expect("read vit pad"),
+            );
+        let expected_roles: Vec<&str> = if vit_cacheable {
+            vec!["recognizer", "rgb_pad"]
+        } else {
+            vec!["recognizer"]
+        };
+        let min_cold_beats = if vit_cacheable { 4 } else { 2 };
+
         let previous_bits = engine_bits().lock().unwrap().clone();
-        // Cold build: derives both heavy models and invokes heartbeat before/after each.
+        // Cold build: derives each cacheable heavy model and invokes heartbeat before/after each.
         let beats = AtomicUsize::new(0);
         let beat = || {
             beats.fetch_add(1, Ordering::Relaxed);
@@ -15276,8 +15288,8 @@ mod tests {
         assert_eq!(rgb_pad, irlume_common::PadModelStatus::Loaded);
         assert_eq!(ir_pad, irlume_common::PadModelStatus::Loaded);
         assert!(
-            beats.load(Ordering::Relaxed) >= 4,
-            "heartbeat must fire before and after each heavy model cache export"
+            beats.load(Ordering::Relaxed) >= min_cold_beats,
+            "heartbeat must fire before and after each cached heavy model export"
         );
         match latest_model_cache_status() {
             Some(irlume_common::ModelCacheStatus::Active {
@@ -15285,7 +15297,7 @@ mod tests {
                 disk_bytes,
                 ..
             }) => {
-                assert_eq!(cached_roles, vec!["recognizer", "rgb_pad"]);
+                assert_eq!(cached_roles, expected_roles);
                 assert!(disk_bytes > 0);
             }
             other => panic!("expected Active model cache status, got {other:?}"),
@@ -15293,7 +15305,7 @@ mod tests {
         drop(engine);
 
         // Warm reload: verify_models returns StreamVerified (no 249 MiB heap read)
-        // and Health surfaces both cached roles from the warm build itself.
+        // and Health surfaces all cacheable heavy roles from the warm build itself.
         publish_latest_model_cache_status(None);
         let verified_warm = verify_models_with_cache_config(
             [&config.det, &config.model, &config.mesh, &config.blaze],
@@ -15312,6 +15324,7 @@ mod tests {
             build_engine_from_config(&config, verified_warm, Some(&cache_cfg), None)
                 .expect("warm cached reload succeeds");
         assert!(warm_engine.has_vit_pad());
+        assert_eq!(warm_rgb_pad, irlume_common::PadModelStatus::Loaded);
         publish_engine_bits(&warm_engine, warm_rgb_pad, warm_ir_pad);
         match dispatch_status(&Request::Health, &peer(0)) {
             Some(Response::Health {
@@ -15324,9 +15337,8 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(
-                    cached_roles,
-                    vec!["recognizer", "rgb_pad"],
-                    "warm reload must load both heavy roles from prepacked cache, not in-memory fallback"
+                    cached_roles, expected_roles,
+                    "warm reload must load every cacheable heavy role from prepacked cache"
                 );
                 assert!(disk_bytes > 0);
             }

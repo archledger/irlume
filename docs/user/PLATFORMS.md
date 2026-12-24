@@ -40,7 +40,7 @@ All packaged lanes are `x86_64` only today (the arm64 blocker is ONNX Runtime + 
 | Fedora (current stable + Rawhide) | Copr `archledger/irlume` (`dnf copr enable` + `dnf install irlume`) | SELinux policy ships as `irlume-selinux`. |
 | Ubuntu (current LTS: 26.04) | PPA `ppa:archledger/irlume` | Current LTS only. |
 | Debian 12+, Ubuntu 22.04/24.04, Mint, Pop!_OS, Zorin, elementary | Universal `.deb` from [Releases](https://github.com/archledger/irlume/releases) | Requires glibc 2.35+. |
-| Arch | AUR [`irlume`](https://aur.archlinux.org/packages/irlume) | Builds from the signed release tag; weights come from `models-v1`. |
+| Arch | AUR [`irlume`](https://aur.archlinux.org/packages/irlume) | Builds from the signed release tag; weights come from `models-v2`. |
 | NixOS | `nixosModules.irlume` flake module | Declarative daemon and PAM wiring (`login enable`/`disable` refuse); login-password keyring unlock only ([NIXOS.md](NIXOS.md)). |
 | Other Linux | From source | Rust 1.88+ and ONNX Runtime 1.24+ ([DEVELOPMENT.md](../architecture/DEVELOPMENT.md)). |
 

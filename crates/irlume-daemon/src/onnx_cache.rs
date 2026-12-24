@@ -1218,7 +1218,7 @@ pub(crate) fn has_prefetch_ram_headroom(
 }
 
 /// Linux caps the readahead initiated by a single `POSIX_FADV_WILLNEED` call
-/// (e.g. 8 MiB per call on Linux 6.18), so advising `(0, 0)` on a 297-651 MiB
+/// (e.g. 8 MiB per call on Linux 6.18), so advising `(0, 0)` on a 168-298 MiB
 /// weight blob leaves almost the entire file cold. Advise successive 4 MiB
 /// ranges across the complete retained length so all pages actually warm.
 const PREFETCH_CHUNK_BYTES: u64 = 4 * 1024 * 1024;

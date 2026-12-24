@@ -80,7 +80,7 @@
         };
       in {
         # `nix build` / `nix run .#irlume`: build irlume from source. The model
-        # weights are fetched by hash inside nix/package.nix (from the models-v1
+        # weights are fetched by hash inside nix/package.nix (from the models-v2
         # release, not Git LFS) and install into the result; the NixOS module
         # points the daemon at them. `src = self` uses the flake's own tree.
         packages.default = pkgs.callPackage ./nix/package.nix { src = self; };

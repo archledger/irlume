@@ -1,8 +1,9 @@
 # Models
 
 irlume bundles a **permissive, GPLv3-compatible** model stack. The weights are
-hosted as release assets on the version-independent `models-v1` release (kept
-OUT of Git LFS so builds do not consume the account's LFS bandwidth quota) and
+hosted as release assets on the version-independent `models-v2` release (kept
+OUT of Git LFS so builds do not consume the account's LFS bandwidth quota;
+`models-v1` remains immutable for older builds) and
 loaded from `/usr/share/irlume/models/` (packages) or this dir (dev). After a
 clone, fetch and sha256-verify them with `bash ../scripts/fetch-models.sh`; a
 distro package bundles them, so an installed system needs no download.
@@ -13,10 +14,11 @@ The manifest names are release identifiers, not required install paths.
 If a release filename changes, update `ModelRole::accepts` in
 `crates/irlume-daemon/src/main.rs` and its role tests.
 The same hashes are pinned in `scripts/fetch-models.sh`, the Fedora spec, the
-Arch PKGBUILD, and `flake.nix`. To change a shipped model: upload the new file
-to a fresh `models-vN` release, regenerate `SHA256SUMS`
-(`cd models && sha256sum *.onnx *.tflite > SHA256SUMS`), and update the hash in
-all four places above plus the `models-vN` reference.
+Arch `PKGBUILD` (plus generated `packaging/arch-git/{PKGBUILD,.SRCINFO}` via
+`scripts/arch-git-pkgbuild.py`), and `nix/package.nix`. To change a shipped
+model: upload the new file to a fresh `models-vN` release, regenerate
+`SHA256SUMS` (`cd models && sha256sum *.onnx *.tflite > SHA256SUMS`), and
+update the hash and `models-vN` reference across all of those places.
 
 The `*.tflite` half of that glob is not decoration. `face_landmarks_detector.tflite`
 is the one weight COMMITTED to git rather than fetched, so it is the only model
@@ -32,8 +34,8 @@ model. Regenerating with `*.onnx` alone drops the line and breaks both.
 | `glintr100.onnx` | recognition | [fal/AuraFace-v1](https://huggingface.co/fal/AuraFace-v1) | **Apache-2.0** | 512-D ArcFace; use ONLY this file from the repo |
 | `face_landmark.onnx` | dense landmarks + rescue alignment | Google MediaPipe FaceLandmarker mesh (`face_landmarks_detector.tflite` from `face_landmarker.task`) | **Apache-2.0** | 478 landmarks (468 + iris); input `[1,256,256,3]` RGB → `1434` + face flag. Refines BlazeFace rescue boxes into alignment points. Replaced the legacy 192px/468pt FaceMesh 2026-07-15 (measured 28% better eye accuracy on CBSR ground truth, NME 0.0378 → 0.0273 through the YuNet-crop pipeline); the loader auto-detects either generation, legacy banked as `.legacy-192`. |
 | `blaze_face_short_range.onnx` | detection rescue | Google MediaPipe BlazeFace short-range (`blaze_face_short_range.tflite`) | **Apache-2.0** | Cascade stage 2: runs only when YuNet finds no face. 2026-07-15 bench: on saturated outdoor-walking frames the cascade (YuNet→BlazeFace) detects 98.5% vs YuNet-alone's 76.9%; BlazeFace-alone weakens to 40% on shaded faces where YuNet holds 99%, so it is a rescue, never a YuNet replacement. Box refined by FaceMesh before alignment. |
-| `liveness_vit.onnx` | RGB PAD (default-on) | [Adedev-W/LivenessModels-ONNX](https://github.com/Adedev-W/LivenessModels-ONNX) (upstream Google Drive artifact, re-hosted on the models-v1 release) | **MIT** | ViT-base liveness classifier, m96 crop, deny-only at 0.55 with 5-frame-median voting (ADR-0013). Measured: Zenbook banner presentation medians 0.656 at login distance and 0.594 close (caught), NexiGo banner per-call scores 0.576-0.607 at login distance and 0.516-0.603 close (no median recorded), genuine presentation medians 0.368-0.465 incl. dim/close/glasses (0 of 143 genuine five-frame windows reach the line) and fleet genuine per-call scores 0.27-0.428 (ADR-0013 amendment 2026-10-22); offline on LFW stills, each identity's images taken in fives, 4 of 1,072 groups reach the line, every group of one identity (ADR-0013 amendment 2026-10-21); the phone-at-login-distance species is NOT covered (disclosed; IR covers it). Training data undocumented by the publisher; shipped default-on under the ADR-0013 deny-only amendment, not the ADR-0001 shipped bar. |
-| `flir.onnx` | IR PAD (default-on) | [Alibaba DAMO ModelScope `cv_manual_face-liveness_flir`](https://modelscope.cn/models/damo/cv_manual_face-liveness_flir) (upstream artifact, re-hosted on the models-v1 release) | **MIT** | IR anti-spoof classifier, deny-only at 0.9, lit-phase frames (ADR-0013). Measured: 122/123 banner frames flagged on 2 cameras, revalidated at 197 identities on CBSR 850nm (0/3,940 above the wired threshold); genuine-side failure regimes mapped (dim strobe phase, direct sun). Training data undocumented by the publisher — same ADR-0013 basis as the ViT. |
+| `liveness_vit.onnx` | RGB PAD (default-on) | [Adedev-W/LivenessModels-ONNX](https://github.com/Adedev-W/LivenessModels-ONNX) (selective post-GELU-exempt quantized derivative of the upstream MIT Google Drive artifact via `benchmarks/pad-candidates/quantize_liveness_vit_selective.py`, hosted on the `models-v2` release) | **MIT** | ViT-base liveness classifier (`hybrid_qint8_60_nbits8_12fc2`, `85.81 MiB`, 60 per-channel `QInt8` `reduce_range=True` + 12 8-bit `MatMulNBits` `fc2` projections), m96 crop, deny-only at 0.55 with 5-frame-median voting (ADR-0013 and amendment 2026-12-23). Qualified across 4 CPUs (bit-exact `0.0000000` across non-VNNI AVX2 and AVX-VNNI on ORT 1.32.0), 5,816 held-out offline frames (`OULU-NPU` 0 extra missed spoofs, `LFW` 6/423 vs 4/423 FP32 five-frame medians, `CASIA-FASD` APCER 45.30% vs 46.20% FP32), and 7 live webcam runs (105/105 per-frame and 21/21 five-frame window parity vs FP32; 1.39-1.78x faster inference; ADR-0047 prepack cache gated on ORT >= 1.32.0 with clean in-memory fallback on older runtimes). Original FP32 baseline (`models-v1`): Zenbook banner medians 0.656 at login distance and 0.594 close, genuine medians 0.368-0.465 incl. dim/close/glasses (0/143 genuine five-frame windows reached 0.55; ADR-0013 amendment 2026-10-22); the phone-at-login-distance species is NOT covered on its own (disclosed; IR covers it). Training data undocumented by the publisher; shipped default-on under the ADR-0013 deny-only amendment, not the ADR-0001 shipped bar. |
+| `flir.onnx` | IR PAD (default-on) | [Alibaba DAMO ModelScope `cv_manual_face-liveness_flir`](https://modelscope.cn/models/damo/cv_manual_face-liveness_flir) (upstream artifact, re-hosted on the `models-v2` release, unchanged from `models-v1`) | **MIT** | IR anti-spoof classifier, deny-only at 0.9, lit-phase frames (ADR-0013). Measured: 122/123 banner frames flagged on 2 cameras, revalidated at 197 identities on CBSR 850nm (0/3,940 above the wired threshold); genuine-side failure regimes mapped (dim strobe phase, direct sun). Training data undocumented by the publisher; same ADR-0013 basis as the ViT. |
 
 Every file above is MIT or Apache-2.0. The two liveness models' weights are
 MIT-licensed but their training data is undocumented by their publishers; they

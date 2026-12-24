@@ -23,16 +23,17 @@ digests below is [`RELEASING.md`](../architecture/RELEASING.md).
 | Rust crates | committed `Cargo.lock`; forks by `rev` in `Cargo.toml` |
 | Rust compiler | 1.88.0, the MSRV (the lanes that build with it directly: the CI check job, `nix develop`, the universal `.deb` container, the PPA container route; the nix package build uses the toolchain of the pinned nixpkgs/rust-overlay revisions) |
 | Nix package set | `flake.lock` (nixpkgs, rust-overlay, flake-utils) |
-| Model weights | per-file sha256, `models-v1` release assets |
+| Model weights | per-file sha256, `models-v2` release assets |
 | ONNX Runtime | 1.32.0, built by `scripts/build-ort-runtime.sh` from upstream commit `fab30a46491a`; archive sha256 (`scripts/fetch-ort.sh`) |
 | TensorFlow Lite runtime | v2.19.0 asset sha256 (`build-ppa-source.sh`) |
 | Container base images | digest-pinned `ubuntu:26.04`, `debian:12`, and `archlinux:base-devel` (Arch's container runs `pacman -Syu` against rolling Arch repositories for clean `.BUILDINFO` isolation, not a frozen mirror); the PPA container's build toolchain is rustup-pinned `RUST_VER` (1.88.0, the same pin the universal `.deb` lane uses; the archive's `cargo`/`rustc` stay installed only to satisfy the source package's Build-Depends gate) |
 | Universal `.deb` build packages | Debian Bookworm, updates and security from the same dated [Debian snapshot](https://snapshot.debian.org/), verified using the Debian archive keyring |
 
-The model digests are recorded in `scripts/fetch-models.sh`,
-`models/SHA256SUMS` and `nix/package.nix`, and the two bundled runtimes'
-digests in the packaging scripts that fetch them (the Fedora spec repeats
-both).
+The model digests are recorded in `models/SHA256SUMS`,
+`scripts/fetch-models.sh`, `nix/package.nix`, `packaging/arch/PKGBUILD` (and
+generated `packaging/arch-git/{PKGBUILD,.SRCINFO}`), and the Fedora spec, and
+the two bundled runtimes' digests in the packaging scripts that fetch them (the
+Fedora spec repeats both).
 
 Every lane the repository builds itself pins cargo 1.88.0: `nix develop`
 takes it from rust-overlay, which `flake.lock` pins; the CI `check` job
@@ -228,7 +229,7 @@ machine and compare those digests.
   `.github/release-signing-key.asc`. `scripts/verify-release-assets.py`
   checks the manifest's coverage and structure.
 - The model weights' digests are in `models/SHA256SUMS` and match the
-  `models-v1` release assets.
+  `models-v2` release assets.
 - Each crate SBOM and the release VEX document are themselves `SHA256SUMS`
   entries; see [`SBOM-INTEGRITY.md`](SBOM-INTEGRITY.md) and
   [`RELEASING.md`](../architecture/RELEASING.md).

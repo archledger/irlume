@@ -5,6 +5,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Make the paired BRIO hot-reopen test wait for RGB readiness, keep mouse
+  control sequences out of TUI test output, and report which simulated
+  `systemctl` calls completed when the token-lock test fails.
+
 ## [0.19.1] - 2026-12-23
 
 ### Changed

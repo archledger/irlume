@@ -933,7 +933,11 @@ impl App {
     /// copy) works while released. State survives suspend/resume.
     pub(super) fn toggle_mouse(&mut self) {
         self.mouse_select = !self.mouse_select;
+        #[cfg(not(test))]
         let mut out = std::io::stdout();
+        // Keep terminal escapes out of libtest's result lines.
+        #[cfg(test)]
+        let out = &mut self.mouse_output;
         if self.mouse_select {
             self.pointer = None;
             let _ =

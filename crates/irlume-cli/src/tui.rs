@@ -1167,6 +1167,8 @@ struct App {
     /// True while mouse capture is released so the terminal's own selection
     /// works (the `[M]` toggle); wheel scroll is unavailable meanwhile.
     mouse_select: bool,
+    #[cfg(test)]
+    mouse_output: Vec<u8>,
     /// Last observed mouse pointer cell for ANSI-native hover highlights.
     /// Cleared on keyboard input or when mouse capture is released.
     pointer: Option<(u16, u16)>,
@@ -1520,6 +1522,8 @@ impl App {
             input: None,
             confirm: None,
             mouse_select: false,
+            #[cfg(test)]
+            mouse_output: Vec::new(),
             pointer: None,
             action_click: None,
             overlay_rect: std::cell::Cell::new(None),

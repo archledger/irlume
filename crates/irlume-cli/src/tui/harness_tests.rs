@@ -94,6 +94,7 @@ fn test_app() -> App {
         input: None,
         confirm: None,
         mouse_select: false,
+        mouse_output: Vec::new(),
         pointer: None,
         action_click: None,
         overlay_rect: std::cell::Cell::new(None),

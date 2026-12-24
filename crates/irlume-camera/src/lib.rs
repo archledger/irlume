@@ -37850,11 +37850,19 @@ mod tests {
 
     #[test]
     fn brio_ir_reopen_paired_establish_pair_rate_target_settles_and_clears_both_probe_rings() {
+        // RGB primes one frame before the flush and seeds the probe with one more.
+        const FIRST_RGB_DRAIN_SEQ: usize = 1
+            + rate_gate::startup_flush(contracts::StreamRole::Rgb)
+            + 1
+            + rate_amortization::CONTINUITY_PROBE_DELTAS;
+
         struct MonotonicPairFixture {
             next_seq: u32,
             next_ts_us: i64,
             payload: [u8; 1],
             initial_error: Option<std::io::Error>,
+            release_ir: Option<std::sync::mpsc::Sender<()>>,
+            wait_for_rgb: Option<std::sync::mpsc::Receiver<()>>,
         }
         impl MonotonicPairFixture {
             fn healthy() -> Self {
@@ -37863,6 +37871,8 @@ mod tests {
                     next_ts_us: 1_000_000,
                     payload: [0x80],
                     initial_error: None,
+                    release_ir: None,
+                    wait_for_rgb: None,
                 }
             }
             fn fail_immediately(error: std::io::Error) -> Self {
@@ -37880,7 +37890,16 @@ mod tests {
                 if let Some(error) = self.initial_error.take() {
                     return Err(ValidatedDequeueError::Io(error));
                 }
+                if let Some(rx) = self.wait_for_rgb.take() {
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("RGB probe did not reach its trailing drain");
+                }
                 let sequence = self.next_seq;
+                if sequence as usize == FIRST_RGB_DRAIN_SEQ {
+                    if let Some(tx) = self.release_ir.take() {
+                        tx.send(()).expect("IR fixture must still be listening");
+                    }
+                }
                 self.next_seq = self.next_seq.wrapping_add(1);
                 let micros = self.next_ts_us;
                 self.next_ts_us += 33_333;
@@ -38060,16 +38079,25 @@ mod tests {
 
         // Case A: Hot BRIO reopen (< 2.5 s) settles IR to >= 24, drains RGB non-stalling,
         // and clears BOTH retained probe rings.
+        // Hold the first IR frame until RGB reports readiness. Otherwise IR can
+        // drain all 24 settle frames while waiting for the RGB probe to finish.
+        let (release_ir, wait_for_rgb) = std::sync::mpsc::channel();
         let hot_tracker = brio_ir_reopen::BrioIrCloseTracker::new();
         hot_tracker.record_close(brio_reopen_key.clone(), std::time::Instant::now());
         let mut rgb_hot = TrackedStream::new(
-            MonotonicPairFixture::healthy(),
+            MonotonicPairFixture {
+                release_ir: Some(release_ir),
+                ..MonotonicPairFixture::healthy()
+            },
             rate_cfg(contracts::StreamRole::Rgb),
         )
         .with_rate_amortization(rgb_node);
         rgb_hot.enable_probe_retention(RGB_BURST, 1);
         let mut ir_hot = TrackedStream::new(
-            MonotonicPairFixture::healthy(),
+            MonotonicPairFixture {
+                wait_for_rgb: Some(wait_for_rgb),
+                ..MonotonicPairFixture::healthy()
+            },
             rate_cfg(contracts::StreamRole::Ir),
         )
         .with_rate_amortization(ir_node);

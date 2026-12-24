@@ -1550,3 +1550,180 @@ fn rgb_batch_overlapped_drops_preopened_session_before_join_when_pre_open_checkp
     assert!(matches!(result, Err(Error::Preempted(_))));
     assert_eq!(*events.borrow(), ["preopened rgb", "rgb close"]);
 }
+
+#[test]
+fn deferred_overlapped_batch_holds_ir_owner_past_validation_and_lease_until_caller_drops_it() {
+    let mut fixture = BatchFixture::new(5);
+    let events = &fixture.events;
+    let now = &fixture.now;
+    let deadline = fixture.request.deadline;
+    let open = |role: &'static str| {
+        events.borrow_mut().push(format!("{role} open"));
+        Ok(Owner {
+            role,
+            events,
+            now,
+            deadline,
+            expire_on_drop: false,
+        })
+    };
+    let observe = |phase: SequentialBatchPhase, _elapsed: Duration| {
+        events.borrow_mut().push(format!("{phase:?}"));
+    };
+    let (pairs, overlapped, ir_owner) = crate::sequential_batch::capture_batch_overlapped_deferred_with(
+        fixture.request,
+        &runtime_gate_contract(),
+        (
+            || open("rgb"),
+            |_: &mut Owner<'_>| {
+                events.borrow_mut().push("rgb capture".into());
+                Ok(fixture.rgb.pop_front().expect("rgb frame"))
+            },
+        ),
+        (
+            || open("ir"),
+            |_: &mut Owner<'_>| {
+                events.borrow_mut().push("ir capture".into());
+                Ok(fixture.ir.pop_front().expect("ir frame"))
+            },
+        ),
+        || now.get(),
+        &CaptureControl::with_progress(no_progress()),
+        || {
+            events.borrow_mut().push("lease check".into());
+            Ok(())
+        },
+        &observe,
+        Some(|rgb: &[Frame], _: &OverlapStop<'_>| rgb.len()),
+    )
+    .expect("valid deferred batch");
+
+    assert_eq!(pairs.len(), 5);
+    assert_eq!(overlapped, Some(5));
+    {
+        let log = events.borrow();
+        let pos = |name: &str| log.iter().position(|e| e == name);
+        assert!(pos("rgb close") < pos("ir open"), "RGB closes before IR opens: {log:?}");
+        assert!(pos("RgbRelease") < pos("ir open"), "RgbRelease emitted before IR opens: {log:?}");
+        assert!(pos("lease check").is_some(), "lease checked before returning deferred batch: {log:?}");
+        assert!(pos("ir close").is_none(), "IR owner stays open until caller drops it: {log:?}");
+        assert!(pos("IrRelease").is_none(), "IrRelease not emitted before caller drops owner: {log:?}");
+    }
+    events.borrow_mut().push("decision delivered".into());
+    drop(ir_owner);
+    let log = events.borrow();
+    let pos = |name: &str| log.iter().position(|e| e == name).unwrap();
+    assert!(pos("lease check") < pos("decision delivered"));
+    assert!(pos("decision delivered") < pos("ir close"));
+}
+
+#[test]
+fn deferred_overlapped_batch_releases_ir_immediately_on_error_validation_lease_and_worker_panic() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    for case in [
+        "ir open error",
+        "ir capture error",
+        "cancelled",
+        "post-capture deadline",
+        "gap violation",
+        "lease stale",
+        "worker panic",
+    ] {
+        let mut fixture = BatchFixture::new(5);
+        if case == "gap violation" {
+            fixture.request.pair_gap_limit = Duration::from_secs(1) - Duration::from_nanos(1);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_ctl = Arc::clone(&cancelled);
+        let control = CaptureControl::new(
+            no_progress(),
+            Arc::new(move || cancelled_ctl.load(Ordering::Acquire)),
+        );
+        let events = &fixture.events;
+        let now = &fixture.now;
+        let deadline = fixture.request.deadline;
+        let open = |role: &'static str| {
+            events.borrow_mut().push(format!("{role} open"));
+            if case == "ir open error" && role == "ir" {
+                return Err(Error::Hardware("scripted ir open failure".into()));
+            }
+            Ok(Owner {
+                role,
+                events,
+                now,
+                deadline,
+                expire_on_drop: false,
+            })
+        };
+        let observe = |phase: SequentialBatchPhase, _elapsed: Duration| {
+            events.borrow_mut().push(format!("{phase:?}"));
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::sequential_batch::capture_batch_overlapped_deferred_with(
+                fixture.request,
+                &runtime_gate_contract(),
+                (
+                    || open("rgb"),
+                    |_: &mut Owner<'_>| {
+                        events.borrow_mut().push("rgb capture".into());
+                        Ok(fixture.rgb.pop_front().expect("rgb frame"))
+                    },
+                ),
+                (
+                    || open("ir"),
+                    |_: &mut Owner<'_>| {
+                        events.borrow_mut().push("ir capture".into());
+                        if case == "ir capture error" && fixture.ir.len() == 3 {
+                            return Err(Error::Hardware("scripted ir capture failure".into()));
+                        }
+                        if case == "cancelled" && fixture.ir.len() == 2 {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                        let frame = fixture.ir.pop_front().expect("ir frame");
+                        if case == "post-capture deadline" && fixture.ir.is_empty() {
+                            now.set(deadline);
+                        }
+                        Ok(frame)
+                    },
+                ),
+                || now.get(),
+                &control,
+                || {
+                    events.borrow_mut().push("lease check".into());
+                    if case == "lease stale" {
+                        Err(Error::Hardware("stale lease".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &observe,
+                Some(move |_: &[Frame], _: &OverlapStop<'_>| {
+                    assert_ne!(case, "worker panic", "scripted worker panic");
+                }),
+            )
+        }));
+        let log = events.borrow();
+        let pos = |name: &str| log.iter().position(|e| e == name);
+        if case == "ir open error" {
+            assert!(outcome.unwrap().is_err());
+            assert!(pos("ir close").is_none(), "unopened IR never closes: {log:?}");
+            assert!(pos("IrRelease").is_none(), "unopened IR never emits IrRelease: {log:?}");
+            continue;
+        }
+        assert!(pos("ir close").is_some(), "{case}: IR owner must drop immediately: {log:?}");
+        assert!(
+            pos("ir close") < pos("IrRelease"),
+            "{case}: IR close must emit IrRelease before returning or resuming panic: {log:?}"
+        );
+        if case == "worker panic" {
+            assert!(outcome.is_err(), "worker panic must resume");
+        } else if case == "cancelled" {
+            assert!(matches!(outcome.unwrap(), Err(Error::Preempted(_))));
+        } else {
+            assert!(outcome.unwrap().is_err(), "{case} must fail");
+        }
+    }
+}

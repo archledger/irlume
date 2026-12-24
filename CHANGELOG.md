@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Deliver the final grouped sequential authentication decision before tearing
+  down the batch's final `IrSession` (`ADR-0027` amendment 2026-12-24 via
+  `capture_sequential_batch_overlapped_deferred` and
+  `DeferredSequentialIrRelease`), preserving RGB-before-IR release, immediate
+  release before any retry or on batch/evaluation/matching errors,
+  cancellations, or expired grants, `SequentialIrRelease` trace accounting,
+  post-release retry budget re-checks (`RELEASE_ALLOWANCE_FLOOR = 1800 ms`),
+  and unconfirmed-shutdown containment while removing 1.3-1.6 s of post-capture
+  USB `STREAMOFF` teardown from the user-visible unlock path on sequential-only
+  cameras such as NexiGo N930W.
 - Skip the 5-frame IR `STREAMON` startup flush on warm ADR-0021 continuity
   probes when a clean cold full 30-delta fill for the exact same
   `(node, StreamRole::Ir, StreamContract)` empirically proved frames `0..=5`

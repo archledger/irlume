@@ -2065,11 +2065,12 @@ const SEQUENTIAL_MAX_CROSS_SPECTRUM_SKEW: std::time::Duration = std::time::Durat
 /// re-opening cameras.
 const SEQUENTIAL_PAIR_ATTEMPT_COST: std::time::Duration = std::time::Duration::from_secs(7);
 
-/// What a deferred pair release is assumed to cost before this request has
-/// measured one (ADR-0027): above the 1.0–1.2 s measured on the NexiGo N930W,
-/// so the retry estimator never admits a retry the teardown would push past
-/// the window.
-const RELEASE_ALLOWANCE_FLOOR: std::time::Duration = std::time::Duration::from_millis(1500);
+/// What a deferred stream release is assumed to cost before this request has
+/// measured one (ADR-0027): above the 1.32-1.59 s measured on the NexiGo N930W
+/// grouped sequential IR teardown (and 1.0-1.2 s concurrent pair release), so
+/// the retry estimator never admits a retry the teardown would push past the
+/// window.
+const RELEASE_ALLOWANCE_FLOOR: std::time::Duration = std::time::Duration::from_millis(1800);
 
 #[derive(Debug, Eq, PartialEq)]
 enum EligiblePairEvidence<T> {
@@ -5917,14 +5918,16 @@ impl Engine {
     /// the outcome over, then release what the attempt deferred, then arm the
     /// finalization interval. The completion check mirrors the one the public
     /// entry runs afterwards, so a request cancelled or expired by now is not
-    /// delivered as a grant. The release measures `stream_owner_release`
-    /// (RGB first, as always), and finalization starts only after it, which
-    /// is the schema 4 meaning of that stage. An error result is returned
+    /// delivered as a grant. For managed concurrent pairs the release measures
+    /// `stream_owner_release` (RGB first, as always); for grouped sequential
+    /// pairs it measures `sequential_ir_release` (ADR-0027 amendment
+    /// 2026-12-24). Finalization starts only after the deferred drop, which is
+    /// the schema 4/5 meaning of that stage. An error result is returned
     /// untouched, after the same release.
-    fn deliver_then_release<R, I>(
+    fn deliver_then_release<D>(
         &mut self,
         result: irlume_common::Result<Outcome>,
-        deferred: Option<DeferredPairRelease<'_, R, I>>,
+        deferred: Option<D>,
         deliver: DecisionDelivery<'_>,
     ) -> irlume_common::Result<Outcome> {
         if let Ok(outcome) = &result {
@@ -10421,33 +10424,32 @@ impl Engine {
                 .as_ref()
                 .expect("enrollment resolved before grouped capture");
             let mut costliest_attempt = std::time::Duration::ZERO;
-            return self
-                .authentication_attempt_loop_with(
-                    deadline,
-                    window,
-                    &mut costliest_attempt,
-                    |engine| {
-                        emit_attempt_schedule(&capture_mode, ir_available, diagnostics);
-                        (
-                            Self::run_camera_operation(&camera_operation, || {
-                                engine.authenticate_grouped_once(
-                                    enr,
-                                    purpose,
-                                    service,
-                                    &cameras,
-                                    &capture_mode,
-                                    &camera_operation,
-                                    deadline,
-                                    diagnostics,
-                                )
-                            }),
-                            false,
-                            None::<()>,
-                        )
-                    },
-                    std::time::Instant::now,
-                )
-                .0;
+            let (result, _, deferred) = self.authentication_attempt_loop_with(
+                deadline,
+                window,
+                &mut costliest_attempt,
+                |engine| {
+                    emit_attempt_schedule(&capture_mode, ir_available, diagnostics);
+                    let mut deferred_ir = None;
+                    let outcome = Self::run_camera_operation(&camera_operation, || {
+                        let (outcome, release) = engine.authenticate_grouped_once(
+                            enr,
+                            purpose,
+                            service,
+                            &cameras,
+                            &capture_mode,
+                            &camera_operation,
+                            deadline,
+                            diagnostics,
+                        );
+                        deferred_ir = release;
+                        outcome
+                    });
+                    (outcome, false, deferred_ir)
+                },
+                std::time::Instant::now,
+            );
+            return self.deliver_then_release(result, deferred, deliver);
         }
         if held_cams.is_none() || !self.ir_available {
             drop(held_cams);
@@ -11039,6 +11041,24 @@ impl Engine {
             }
             self.release_deferred(deferred, &now);
             *costliest_attempt = (*costliest_attempt).max(now().duration_since(attempt_started));
+            // Re-check remaining budget after the actual deferred teardown
+            // finishes so an unexpectedly slow release cannot launch a doomed
+            // retry that would expire mid-capture.
+            let left_after_release = deadline.saturating_duration_since(now());
+            if window != 0 && left_after_release < costliest_capture {
+                irlume_common::dlog!(
+                    "grace: retry skipped after deferred release ({}ms left, costliest capture {}ms); settling",
+                    left_after_release.as_millis(),
+                    costliest_capture.as_millis()
+                );
+                if attempt > 1 {
+                    irlume_common::dlog!(
+                        "grace: settled after {attempt} attempts ({}ms window)",
+                        window
+                    );
+                }
+                return (Ok(out), false, None);
+            }
             irlume_common::dlog!(
                 "grace: attempt {attempt} has incomplete face evidence ({}); retrying within window",
                 out.reason

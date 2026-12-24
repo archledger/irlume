@@ -227,8 +227,9 @@ pub use sequential_batch::{
     capture_rgb_denoised_batch_from_session, capture_rgb_denoised_batch_from_session_overlapped,
     capture_rgb_denoised_batch_overlapped, capture_rgb_denoised_batch_with_control,
     capture_sequential_batch_observed, capture_sequential_batch_overlapped,
-    capture_sequential_batch_with_control, capture_sequential_batch_with_progress, OverlapStop,
-    OverlappedBatch, RgbBatchRequest, SequentialBatchPhase, SequentialBatchRequest,
+    capture_sequential_batch_overlapped_deferred, capture_sequential_batch_with_control,
+    capture_sequential_batch_with_progress, DeferredSequentialBatch, OverlapStop, OverlappedBatch,
+    RgbBatchRequest, SequentialBatchPhase, SequentialBatchRequest,
 };
 pub use split_capture::{
     capture_split_batch_observed, capture_split_pair_observed, capture_split_pair_with_control,

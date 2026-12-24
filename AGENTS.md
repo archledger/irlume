@@ -302,7 +302,9 @@ documentation applies; it does not bypass the generation or link checks.
    every build, so never widen its matching (THREAT_MODEL.md "Camera trust:
    device pinning"). The capture-mode probe never runs during authentication
    (ADR-0007). On the managed concurrent path a final outcome is delivered
-   before the pair is released, RGB then IR (ADR-0027).
+   before the pair is released, RGB then IR (ADR-0027), and on the ordinary
+   grouped sequential pair route a final outcome is delivered before the
+   batch's final IR session is released (ADR-0027 amendment 2026-12-24).
 9. **Retry ceiling.** 50 consecutive unsuccessful requests per account,
    shared by face verification and credential release; errors, cancellations
    and no-face results keep their charge; only a written face grant, a

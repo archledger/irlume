@@ -13,6 +13,12 @@ Clarified 2026-11-17: the
 [teardown amendment](#amendment-2026-11-17-teardown-attempts-and-unconfirmed-shutdown)
 distinguishes ordinary release from unconfirmed shutdown and failed restoration.
 
+Amended 2026-12-24: the
+[grouped sequential IR deferral amendment](#amendment-2026-12-24-deliver-the-decision-before-releasing-the-grouped-sequential-ir-session)
+extends decision-before-teardown to the ordinary grouped sequential pair route's
+final `IrSession` and raises `RELEASE_ALLOWANCE_FLOOR` to `1800 ms` above the
+measured NexiGo N930W `SequentialIrRelease` ceiling (`1.59 s`).
+
 ## Context
 
 On the concurrent capture path the engine arms an RGB and an IR streaming
@@ -174,3 +180,37 @@ Forced process termination and kernel faults are outside that containment
 guarantee. A teardown failure after a reply has been written cannot retract
 that reply. The measurements above describe the original attended series,
 not a bound or qualification of these failure paths.
+
+## Amendment 2026-12-24: deliver the decision before releasing the grouped sequential IR session
+
+Amends Decision 5 ("The sequential, one-shot and RGB-only paths hold no pair
+across the decision and are unchanged") for the ordinary grouped sequential
+route (`authenticate_grouped_once`): on sequential-only hardware such as the
+NexiGo N930W (`3443:c803`), `SequentialIrRelease` (IR `STREAMOFF`, metadata
+teardown, buffer release, and emitter restore) blocks synchronously for
+`1.32-1.59 s` before `GroupedEvaluation` and reply delivery even though no
+further IR frames are dequeued after Sample 5.
+
+1. **RGB-before-IR release preserved; final IR teardown deferred:**
+   `capture_sequential_batch_overlapped_deferred` still releases `RgbSession`
+   (`SequentialRgbRelease`) strictly before opening `IrSession`, joins the RGB
+   overlap worker before validation, and drops `IrSession` immediately
+   (emitting `SequentialIrRelease`) on any capture, overlap-panic, validation,
+   deadline, cancellation, or lease failure. Only on a fully validated batch
+   does it return the still-open `IrSession` wrapped in
+   `DeferredSequentialIrRelease`.
+2. **Exact ADR-0027 delivery, retry, and containment parity:**
+   `authenticate_prepared_body` (under `authenticate_in_window_inner`) passes
+   `DeferredSequentialIrRelease` through the existing
+   `authentication_attempt_loop_with` and `deliver_then_release` path. On a
+   final outcome (grant, final refusal, or post-capture evaluation expiry
+   refusal), `deliver` hands the reply to the connection thread before
+   `DeferredSequentialIrRelease` drops `IrSession`, emits
+   `TraceStage::SequentialIrRelease`, restores the emitter (or retains on
+   unconfirmed shutdown per the 2026-11-17 amendment), and arms `Finalization`.
+   On any retried round, error, cancellation, or expired grant,
+   `release_deferred` drops `IrSession` before starting another attempt (and
+   re-checks remaining budget against `costliest_capture` after the release
+   finishes, with `RELEASE_ALLOWANCE_FLOOR` raised to `1800 ms` above NexiGo's
+   `1.59 s` measured ceiling). One-shot, split sequential, and RGB-only routes
+   remain unchanged.

@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Skip the 5-frame IR `STREAMON` startup flush on warm ADR-0021 continuity
+  probes when a clean cold full 30-delta fill for the exact same
+  `(node, StreamRole::Ir, StreamContract)` empirically proved frames `0..=5`
+  already cleared the exact integer IR floor without parked buffers, sequence
+  gaps, or corruption (`ADR-0021` amendment 2026-12-24). Cameras with slow
+  initial frames (such as NexiGo N930W) or startup buffer parks keep the full
+  5-frame flush automatically, warm zero-flush escalation or parks revoke the
+  flag fail-closed, and `IRLUME_ADAPTIVE_IR_FLUSH=0` restores the fixed
+  5-frame flush independently of `IRLUME_RATE_AMORTIZATION=0`.
+
 - Pin the immutable `models-v2` release across `models/SHA256SUMS`,
   `scripts/fetch-models.sh`, Nix, Arch (`irlume` and `irlume-git`), Fedora,
   Debian/PPA packaging, and CI workflows, updating `liveness_vit.onnx` from

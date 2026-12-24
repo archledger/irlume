@@ -215,7 +215,13 @@ fn stale_rgb_must_pass_at_its_own_decision_and_at_pair_completion() {
             rgb.next_discarded().unwrap();
         }
         assert_eq!(rgb.full_rate_passed(), fail_first);
-        record_paired_rate_completion(&mut rgb, Instant::now());
+        record_paired_rate_completion(
+            &mut rgb,
+            PairedRateCompletion {
+                completed_at: Instant::now(),
+                startup_flush_settled: false,
+            },
+        );
         for _ in 0..30 {
             rgb.next_discarded().unwrap();
         }
@@ -229,5 +235,59 @@ fn stale_rgb_must_pass_at_its_own_decision_and_at_pair_completion() {
     }
     for role in [Rgb, Ir] {
         force_completion(key(role), None);
+    }
+}
+
+#[test]
+fn ir_rate_renewal_preserves_startup_flush_settled_flag() {
+    struct ClearNode;
+    impl Drop for ClearNode {
+        fn drop(&mut self) {
+            for role in [Rgb, Ir] {
+                force_completion(key(role), None);
+            }
+        }
+    }
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let _adaptive = crate::testenv::EnvGuard::unset("IRLUME_ADAPTIVE_IR_FLUSH");
+    let _cleanup = ClearNode;
+    let old = Instant::now() - Duration::from_secs(90);
+    for (settled, revoke_before_commit) in [(true, false), (false, false), (true, true)] {
+        let mut rgb = fill(Rgb, Some(old), false);
+        rate_amortization::test_support::force_completion_with_flush(key(Ir), Some(old), settled);
+        let mut ir = stream_with_deltas(Ir, &[33_333; 130]).with_rate_amortization(NODE);
+        let mut noop = |_: Option<DequeuePhase>, _: u64| {};
+        let completion = drain_until_both_ready_with_obs_hook(
+            &mut ir,
+            &AtomicUsize::new(1),
+            &AtomicBool::new(false),
+            &mut 0,
+            None,
+            true,
+            None,
+            &mut noop,
+        )
+        .unwrap();
+        // Partial warm probe must never extend the 24-hour completion instant.
+        record_paired_rate_completion(&mut ir, completion);
+        assert_eq!(completion_instant(&key(Ir)), Some(old));
+        for _ in 0..25 {
+            rgb.next().unwrap();
+            ir.next().unwrap();
+        }
+        let renewal = IrRateRenewal::from_streams(&mut rgb, &mut ir)
+            .expect("clean steady probe-admitted streams build a renewal");
+        if revoke_before_commit {
+            rate_amortization::revoke_startup_flush_settled(&key(Ir));
+        }
+        renewal.commit_at(Instant::now);
+        assert!(completion_instant(&key(Ir)).unwrap() > old);
+        let expected = settled && !revoke_before_commit;
+        assert_eq!(
+            rate_amortization::test_support::startup_flush_settled(&key(Ir)),
+            expected,
+            "renewal must preserve live startup_flush_settled={expected} (initial={settled}, revoked={revoke_before_commit})"
+        );
     }
 }

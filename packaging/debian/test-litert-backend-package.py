@@ -21,7 +21,7 @@ RECEIPT = "usr/share/irlume/backend-activation-v1.json"
 GUARD = "usr/libexec/irlume/check-legacy-downgrade"
 ABI = "usr/share/irlume/litert-v1/payload-abi"
 CAPABILITY = "irlume-backend-activation-v1-"
-# Version and shared library digest from the signed 0.19.0 Debian donor.
+# Version and shared library digest from the signed 0.20.0 Debian donor.
 ORT_VERSION = "1.32.0"
 ORT_LIBRARY = f"opt/irlume/onnxruntime/lib/libonnxruntime.so.{ORT_VERSION}"
 ORT_LIBRARY_SHA256 = "89ecab30e6e5ba196194fa39af54c436105e910746dd2ef483a19aef6c3254fc"

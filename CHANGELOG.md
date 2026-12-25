@@ -5,6 +5,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Pin both offline Debian builds (`--offline` and `--litert-capable`) to the
+  signed `0.20.0` Debian donor so they reuse ONNX Runtime 1.32.0 and all seven
+  `models-v2` weights without manual `liveness_vit.onnx` pre-seeding.
+
 ## [0.20.0] - 2026-12-24
 
 ### Changed

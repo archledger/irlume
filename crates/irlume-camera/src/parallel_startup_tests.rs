@@ -282,6 +282,7 @@ impl PairRateTarget for TestPairRateTarget {
         let ir_meta = &mut self.ir_meta;
         let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
             seen.push(sound_obs);
+            None
         };
         let res = run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, &mut self.ir_uvch, &mut rgb_hook);
         self.concurrent_rgb_hook_obs.extend(seen);

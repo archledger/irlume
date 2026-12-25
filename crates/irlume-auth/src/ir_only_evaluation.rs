@@ -1073,6 +1073,9 @@ mod tests {
             width: None,
             height: None,
             parked_startup_buffers: None,
+            startup_ms: None,
+            ae_warmup_frames: None,
+            ae_warmup_ms: None,
         };
         let json = Report::new(error_category(irlume_common::Error::DeliveredRate(
             Box::new(evidence),

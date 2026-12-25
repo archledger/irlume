@@ -3039,6 +3039,21 @@ pub struct CameraStreamRateEvidence {
     /// or on sequential bursts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_startup_buffers: Option<u32>,
+    /// Sum of this role's wall-clock milliseconds spent in device open, session
+    /// setup, and stream start through the first valid frame (excluding
+    /// interleaved peer-role open/setup in concurrent diagnostics; omitted when
+    /// not measured or by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_ms: Option<u64>,
+    /// Frames consumed during AE warmup or startup flush after the first valid
+    /// frame and before steady-state measurement (omitted when not measured or
+    /// by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ae_warmup_frames: Option<u32>,
+    /// Wall-clock milliseconds spent in AE warmup or startup flush after the
+    /// first valid frame (omitted when not measured or by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ae_warmup_ms: Option<u64>,
 }
 
 /// One role's diagnostic result: whether it is known, its state, and the exact
@@ -4613,6 +4628,9 @@ mod tests {
             width: None,
             height: None,
             parked_startup_buffers: None,
+            startup_ms: None,
+            ae_warmup_frames: None,
+            ae_warmup_ms: None,
         };
 
         // snake_case JSON round-trips every field exactly.
@@ -6398,21 +6416,33 @@ mod live_status_request_tests {
         assert_eq!(decoded.width, None);
         assert_eq!(decoded.height, None);
         assert_eq!(decoded.parked_startup_buffers, None);
+        assert_eq!(decoded.startup_ms, None);
+        assert_eq!(decoded.ae_warmup_frames, None);
+        assert_eq!(decoded.ae_warmup_ms, None);
 
         let reencoded = serde_json::to_value(&decoded).expect("reencode legacy");
         assert!(reencoded.get("fourcc").is_none());
         assert!(reencoded.get("width").is_none());
         assert!(reencoded.get("height").is_none());
         assert!(reencoded.get("parked_startup_buffers").is_none());
+        assert!(reencoded.get("startup_ms").is_none());
+        assert!(reencoded.get("ae_warmup_frames").is_none());
+        assert!(reencoded.get("ae_warmup_ms").is_none());
 
         let mut enriched = decoded;
         enriched.fourcc = Some("MJPG".into());
         enriched.width = Some(640);
         enriched.height = Some(480);
         enriched.parked_startup_buffers = Some(1);
+        enriched.startup_ms = Some(142);
+        enriched.ae_warmup_frames = Some(6);
+        enriched.ae_warmup_ms = Some(201);
+        let serialized = serde_json::to_value(&enriched).expect("serialize enriched");
+        assert_eq!(serialized["startup_ms"], 142);
+        assert_eq!(serialized["ae_warmup_frames"], 6);
+        assert_eq!(serialized["ae_warmup_ms"], 201);
         let round_trip: CameraStreamRateEvidence =
-            serde_json::from_value(serde_json::to_value(&enriched).expect("serialize enriched"))
-                .expect("round-trip enriched");
+            serde_json::from_value(serialized).expect("round-trip enriched");
         assert_eq!(round_trip, enriched);
     }
 

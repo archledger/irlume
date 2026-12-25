@@ -2042,9 +2042,11 @@ fn pass2_skips_duplicate_ir_flush_when_only_rgb_parked_after_ir_flushed_cleanly(
             if phase.is_none() {
                 rgb_resets += 1;
             }
+            None
         },
         &mut |phase, sound_obs| {
             ir_events.push((phase, sound_obs));
+            None
         },
     )
     .expect("warm Pass 2 after RGB park succeeds without duplicate IR flush");
@@ -2151,6 +2153,7 @@ fn pass2_completes_exact_remaining_ir_flush_after_partial_pass1() {
                 // budget before IR wakes and increments `ready_count` to 2.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            None
         },
         &mut |phase, sound_obs| {
             ir_events.push((phase, sound_obs));
@@ -2162,6 +2165,7 @@ fn pass2_completes_exact_remaining_ir_flush_after_partial_pass1() {
                     std::thread::yield_now();
                 }
             }
+            None
         },
     )
     .expect("Pass 2 completes remaining IR flush and succeeds");
@@ -2254,9 +2258,10 @@ fn pass2_keeps_full_ir_flush_after_recovery_with_pass1_sequence_gap() {
         &mut rgb,
         &mut ir,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        &mut |_, _| {},
+        &mut |_, _| None,
         &mut |phase, sound_obs| {
             ir_events.push((phase, sound_obs));
+            None
         },
     )
     .expect("recovered IR with Pass 1 gap completes full Pass 2 flush");
@@ -2378,6 +2383,7 @@ fn run_concurrent_pair_rate_clears_pass1_metadata_at_boundary_without_pass2_ir_f
         if sound_obs == 2 {
             rgb_pass2_started.store(true, std::sync::atomic::Ordering::Release);
         }
+        None
     };
     run_concurrent_pair_rate_with_rgb_hook(&mut rgb, &mut ir, &mut ir_meta, &mut ir_uvch, &mut rgb_hook)
         .expect("run_concurrent_pair_rate_with_rgb_hook succeeds across Pass 1 -> Pass 2 boundary");
@@ -2531,6 +2537,7 @@ fn adaptive_ir_startup_flush_skips_warm_flush_only_when_cold_fill_proved_settled
             if let Some(phase) = phase {
                 off_ir_phases.push(phase);
             }
+            None
         };
         let off_done = drain_until_both_ready_with_obs_hook(
             &mut off_ir,
@@ -2571,6 +2578,7 @@ fn adaptive_ir_startup_flush_skips_warm_flush_only_when_cold_fill_proved_settled
         if let Some(phase) = phase {
             esc_phases.push(phase);
         }
+        None
     };
     let esc_done = drain_until_both_ready_with_obs_hook(
         &mut esc_ir,

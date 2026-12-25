@@ -244,17 +244,33 @@ class ContractTests(unittest.TestCase):
             base.update(extra)
             return base
 
-        # 1. Single-run sequential with additive fourcc/width/height.
+        # 1. Single-run sequential with additive fourcc/width/height and startup/warmup timings.
         single = {
             "rgb": {
                 "known": True,
                 "state": "measured",
-                "evidence": evidence("rgb", fourcc="YUYV", width=640, height=480),
+                "evidence": evidence(
+                    "rgb",
+                    fourcc="YUYV",
+                    width=640,
+                    height=480,
+                    startup_ms=142,
+                    ae_warmup_frames=6,
+                    ae_warmup_ms=201,
+                ),
             },
             "ir": {
                 "known": True,
                 "state": "measured",
-                "evidence": evidence("ir", fourcc="GREY", width=640, height=360),
+                "evidence": evidence(
+                    "ir",
+                    fourcc="GREY",
+                    width=640,
+                    height=360,
+                    startup_ms=118,
+                    ae_warmup_frames=5,
+                    ae_warmup_ms=334,
+                ),
             },
             "skew_us": 14200,
             "capture_strategy": "burst",
@@ -292,7 +308,7 @@ class ContractTests(unittest.TestCase):
         }
         self.assertEqual(validate(envelope(rgb_only)), [])
 
-        # 4. Concurrent --compare-formats report with parked_startup_buffers and two comparisons.
+        # 4. Concurrent --compare-formats report with parked_startup_buffers, startup/warmup, and two comparisons.
         pass_yuyv = {
             "rgb_format": "YUYV",
             "rgb": {
@@ -305,12 +321,23 @@ class ContractTests(unittest.TestCase):
                     height=480,
                     meets_floor=False,
                     parked_startup_buffers=1,
+                    startup_ms=185,
+                    ae_warmup_frames=6,
+                    ae_warmup_ms=802,
                 ),
             },
             "ir": {
                 "known": True,
                 "state": "measured",
-                "evidence": evidence("ir", fourcc="GREY", width=640, height=360),
+                "evidence": evidence(
+                    "ir",
+                    fourcc="GREY",
+                    width=640,
+                    height=360,
+                    startup_ms=118,
+                    ae_warmup_frames=4,
+                    ae_warmup_ms=267,
+                ),
             },
             "skew_us": 14200,
             "capture_strategy": "concurrent",
@@ -370,6 +397,30 @@ class ContractTests(unittest.TestCase):
                     "known": True,
                     "state": "measured",
                     "evidence": evidence("rgb", parked_startup_buffers=-1),
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    "known": True,
+                    "state": "measured",
+                    "evidence": evidence("rgb", startup_ms=-1),
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    "known": True,
+                    "state": "measured",
+                    "evidence": evidence("rgb", ae_warmup_frames=-1),
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    "known": True,
+                    "state": "measured",
+                    "evidence": evidence("rgb", ae_warmup_ms="200"),
                 },
             },
             {

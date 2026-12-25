@@ -590,8 +590,8 @@ no camera is opened. Both carry `known: true`.
 
 ```json
 {
-  "rgb": { "known": true, "state": "measured", "evidence": { "fourcc": "YUYV", "width": 640, "height": 480, ... } },
-  "ir": { "known": true, "state": "measured", "evidence": { "fourcc": "GREY", "width": 640, "height": 360, "parked_startup_buffers": 1, ... } },
+  "rgb": { "known": true, "state": "measured", "evidence": { "fourcc": "YUYV", "width": 640, "height": 480, "startup_ms": 142, "ae_warmup_frames": 6, "ae_warmup_ms": 201, ... } },
+  "ir": { "known": true, "state": "measured", "evidence": { "fourcc": "GREY", "width": 640, "height": 360, "parked_startup_buffers": 1, "startup_ms": 118, "ae_warmup_frames": 4, "ae_warmup_ms": 267, ... } },
   "skew_us": 14200,
   "capture_strategy": "concurrent",
   "illumination": { "node": "present", "frames_classified": 10, "frames_lit": 5, "ambient_observed": true },
@@ -605,7 +605,7 @@ no camera is opened. Both carry `known: true`.
 | Field | Meaning |
 | --- | --- |
 | `rgb`, `ir` | Per-role diagnostic: `"measured"` (floor cleared), `"fail"` (under-rate), `"missing"` (no node), or `"unknown"` (open/transport failure) |
-| `rgb.evidence` / `ir.evidence` | Exact requested/accepted/delivered rationals, floor, tolerance, window count/span, sequence gap, cumulative drops, timestamp clock and source, latest timestamp, plus optional additive `fourcc`, `width`, `height`, and `parked_startup_buffers` (omitted when zero or on sequential bursts) |
+| `rgb.evidence` / `ir.evidence` | Exact requested/accepted/delivered rationals, floor, tolerance, window count/span, sequence gap, cumulative drops, timestamp clock and source, latest timestamp, plus optional additive `fourcc`, `width`, `height`, `parked_startup_buffers` (omitted when zero or on sequential bursts), `startup_ms` (sum of this role's wall-clock ms in device open, session setup, and stream start to first valid frame, excluding interleaved peer-role open/setup in concurrent diagnostics), `ae_warmup_frames` (frames consumed in RGB AE warmup or IR startup flush after the first valid frame), and `ae_warmup_ms` (wall-clock ms spent in AE warmup or startup flush; omitted when not measured or by older daemons) |
 | `skew_us` | Same-domain RGB/IR skew in microseconds. `null` means unknown (the two latest timestamps do not share clock and source, or a role is missing) |
 | `capture_strategy` | The strategy the diagnostic used (`"burst"` or `"concurrent"`) |
 | `illumination` | The MS-XU illumination metadata stream state (#568): `node` (`"present"`/`"absent"`), `frames_classified`, `frames_lit`, `ambient_observed`, plus optional additive `capture_stats` (`exposure_time_100ns`, `iso_speed`, `sensor_framerate_num`, `sensor_framerate_den`, omitted when absent) and `metadata_inverted` (`true` only when firmware illumination flags were detected inverted, omitted otherwise). `null` on an RGB-only pair (no IR node to probe). Reports written before #568 deserialize this as `null` |

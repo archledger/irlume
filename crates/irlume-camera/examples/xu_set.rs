@@ -86,6 +86,42 @@ fn snapshot_line(
     )
 }
 
+fn validate_target(
+    id: &uvc_descriptor::CameraIdentity,
+    unit: u8,
+    selector: u8,
+) -> Result<(), String> {
+    irlume_camera::xu_safety::check_dfu_device(id.vid, id.pid)
+        .map_err(|reason| format!("refusing unsafe XU target on {}: {reason}", id.usb_id()))?;
+    match irlume_camera::xu_safety::check_identity_write_allowed(id, unit, selector) {
+        Ok(()) => {}
+        Err(irlume_camera::xu_safety::UnsafeXuTarget::UnresolvedUnit { .. }) => {
+            return Err(format!(
+                "{} does not publish unit {unit} selector {selector} on its Microsoft XU; \
+                 refusing to write to a control the camera never said it has",
+                id.usb_id()
+            ));
+        }
+        Err(reason) => {
+            return Err(format!(
+                "refusing unsafe XU target on {}: {reason}",
+                id.usb_id()
+            ));
+        }
+    }
+    let published = id
+        .microsoft_xu()
+        .is_some_and(|ms| ms.unit_id == unit && ms.advertises(selector));
+    if !published {
+        return Err(format!(
+            "{} does not publish unit {unit} selector {selector} on its Microsoft XU; \
+             refusing to write to a control the camera never said it has",
+            id.usb_id()
+        ));
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (device, unit, selector, value, expected_camera) = match args.as_slice() {
@@ -114,20 +150,12 @@ fn run() -> Result<(), String> {
     let handle = dev.handle();
     let fd = handle.fd();
 
-    // The same gate every irlume write passes: the camera must say the control
-    // exists. Identity comes from the open descriptor, not the path.
+    // The same gate every irlume write passes: the camera must not be blocked
+    // by the #159 safety denylist and must say the control exists. Identity
+    // comes from the open descriptor, not the path.
     let id = uvc_descriptor::identity_from_fd(fd)
         .map_err(|e| format!("read {device}'s USB descriptors: {e}"))?;
-    let published = id
-        .microsoft_xu()
-        .is_some_and(|ms| ms.unit_id == unit && ms.advertises(selector));
-    if !published {
-        return Err(format!(
-            "{} does not publish unit {unit} selector {selector} on its Microsoft XU; \
-             refusing to write to a control the camera never said it has",
-            id.usb_id()
-        ));
-    }
+    validate_target(&id, unit, selector)?;
     let current_camera = live_identity_token(&id)?;
     if value == "identity" {
         if expected_camera.is_some() {
@@ -245,6 +273,96 @@ mod tests {
         assert_eq!(
             snapshot_line(&id, "identity-token", 14, 6, &[1, 3, 1]),
             "identity-token 3277:0059 1 14 6 010301"
+        );
+    }
+
+    #[test]
+    fn validate_target_refuses_dfu_and_denylisted_vendor_xus_and_allows_msxu() {
+        let asus = irlume_camera::uvc_descriptor::CameraIdentity {
+            descriptors: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors").to_vec(),
+            active_configuration: 1,
+            interface_number: 2,
+            vid: 0x3277,
+            pid: 0x0059,
+            serial: None,
+            usb_devpath: "/devices/test/asus".into(),
+        };
+        assert_eq!(validate_target(&asus, 14, 6), Ok(()));
+
+        let absent_err = validate_target(&asus, 99, 1)
+            .expect_err("absent unit must report missing Microsoft XU control");
+        assert!(
+            absent_err.contains("does not publish unit 99 selector 1 on its Microsoft XU"),
+            "{absent_err}"
+        );
+
+        let realtek_err = validate_target(&asus, 10, 10)
+            .expect_err("Realtek vendor command XU must be refused by #159 denylist");
+        assert!(realtek_err.contains("#159"), "{realtek_err}");
+
+        let dfu = irlume_camera::uvc_descriptor::CameraIdentity {
+            vid: 0x1BCF,
+            pid: 0x0B1D,
+            ..asus
+        };
+        let dfu_err = validate_target(&dfu, 14, 6)
+            .expect_err("SunplusIT DFU bootloader must be refused even with MS-XU descriptors");
+        assert!(
+            dfu_err.contains("1bcf:0b1d") && dfu_err.contains("#159"),
+            "{dfu_err}"
+        );
+
+        let sonix = irlume_camera::uvc_descriptor::CameraIdentity {
+            descriptors: include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors").to_vec(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x3443,
+            pid: 0xC803,
+            serial: None,
+            usb_devpath: "/devices/test/sonix".into(),
+        };
+        let sonix_err = validate_target(&sonix, 3, 1).expect_err("Sonix vendor XU must be refused");
+        assert!(sonix_err.contains("#159"), "{sonix_err}");
+
+        let sunplus = irlume_camera::uvc_descriptor::CameraIdentity {
+            descriptors: include_bytes!("../tests/fixtures/bison-5986-2113.descriptors").to_vec(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x5986,
+            pid: 0x2113,
+            serial: None,
+            usb_devpath: "/devices/test/sunplus".into(),
+        };
+        let sunplus_err = validate_target(&sunplus, 4, 0x0E)
+            .expect_err("SunplusIT SPI flash selector must be refused");
+        assert!(sunplus_err.contains("#159"), "{sunplus_err}");
+
+        let brio = irlume_camera::uvc_descriptor::CameraIdentity {
+            descriptors: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors")
+                .to_vec(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x046D,
+            pid: 0x085E,
+            serial: None,
+            usb_devpath: "/devices/test/brio".into(),
+        };
+        assert_eq!(validate_target(&brio, 12, 6), Ok(()));
+        for (unit, selector) in [(6, 0x03), (6, 0x04), (9, 0x03), (9, 0x04), (11, 0x11)] {
+            let err = validate_target(&brio, unit, selector)
+                .expect_err("Logitech BRIO dangerous XU selector must be refused");
+            assert!(err.contains("#159"), "unit {unit} sel {selector}: {err}");
+        }
+        let hp_dfu = irlume_camera::uvc_descriptor::CameraIdentity {
+            vid: 0x03F0,
+            pid: 0x714B,
+            ..brio
+        };
+        let hp_dfu_err = validate_target(&hp_dfu, 12, 6)
+            .expect_err("HP DFU bootloader must be refused even with MS-XU descriptors");
+        assert!(
+            hp_dfu_err.contains("03f0:714b") && hp_dfu_err.contains("#159"),
+            "{hp_dfu_err}"
         );
     }
 }

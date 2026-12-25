@@ -245,6 +245,7 @@ pub use suspend_epoch::{
     suspend_clock_offset, SUSPEND_GAP_THRESHOLD,
 };
 pub mod uvc_descriptor;
+pub mod xu_safety;
 mod yuyv_exposure;
 mod yuyv_fd;
 

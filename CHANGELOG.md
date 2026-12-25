@@ -48,6 +48,26 @@ All notable changes to irlume are documented here. This project adheres to
   `1,200 ms` ceilings on non-`Grey8` formats, persistent clipping, or inverted
   strobe metadata (ADR-0048 §7).
 
+### Security
+
+- Enforce a compile-time `#159` vendor UVC Extension Unit and USB DFU
+  bootloader safety denylist (`irlume_camera::xu_safety`) across emitter
+  override, automatic enable, discovery, recovery, raw test-tool, and `xu_set`
+  write boundaries, blocking all emitter `SET_CUR` writes to USB DFU
+  bootloader identities (SunplusIT `1bcf:0b12` and `1bcf:0b1d..0b26` excluding
+  `0b1f`, plus HP `03f0:714b` and `03f0:0761`), Realtek's vendor command XU
+  (`{1229A78C-47B4-4094-B0CE-DB07386FB938}`), Sonix's sole vendor XU
+  (`{28F03370-6311-4A2E-BA2C-6890EB334016}`), SPI-flash/DFU (`0x09`, `0x0E`,
+  `0x0F`, `0x16`, `0x18`) and raw ASIC/I2C/MCU-RAM (`0x02`, `0x03`, `0x04`,
+  `0x05`, `0x1A`, `0x1B`) selectors on the SunplusIT primary XU chain,
+  AIT/SigmaStar DFU/flash XU (`{23E49ED0-1178-4F31-AE52-D2FB8A8D3B48}`)
+  selectors `0x03`/`0x04`, Logitech BRIO raw EEPROM XU
+  (`{1F5D4CA9-DE11-4487-840D-50933C8EC8D1}`) selectors `0x03`/`0x04`, and
+  Logitech BRIO device-reset XU (`{FFE52D21-8030-4E2C-82D9-F587D00540BD}`)
+  selector `0x11` while leaving Microsoft's camera-control XU and isolated
+  emitter controls (`{52182091-...}` selector `0x02`, `{26B8105A-...}` selector
+  `0x0E`) unaffected (`#159`).
+
 ### Fixed
 
 - Pin both offline Debian builds (`--offline` and `--litert-capable`) to the

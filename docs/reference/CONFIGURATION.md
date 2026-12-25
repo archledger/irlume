@@ -159,7 +159,7 @@ If your vendor documents an extension-unit control that irlume cannot discover, 
 IRLUME_IR_EMITTER=unit:selector:b,b,b
 ```
 
-Use only values documented by the camera vendor; never guess bytes ([#159](https://github.com/archledger/irlume/issues/159)). Before writing, irlume checks that the USB descriptor publishes that unit and selector, `GET_INFO` allows writes, payload length matches `GET_LEN`, and `GET_CUR` responds. Any failed check or syntax error refuses to write without falling back to built-in discovery; unset the variable to restore built-in behavior. The override is applied at most once per camera per daemon run (fixing [#179](https://github.com/archledger/irlume/issues/179)).
+Use only values documented by the camera vendor; never guess bytes ([#159](https://github.com/archledger/irlume/issues/159)). Before writing, irlume checks that the USB descriptor publishes that unit and selector, `GET_INFO` allows writes, payload length matches `GET_LEN`, and `GET_CUR` responds. Targets on the `#159` safety denylist (known USB DFU bootloader VID:PIDs and vendor extension units that expose raw MCU memory, ASIC register, SPI flash/DFU, raw EEPROM, or forced device-reboot writes) are refused even when published in the USB descriptor. Any failed check or syntax error refuses to write without falling back to built-in discovery; unset the variable to restore built-in behavior. The override is applied at most once per camera per daemon run (fixing [#179](https://github.com/archledger/irlume/issues/179)).
 
 ## Enrollment and recovery authorization
 

@@ -985,9 +985,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Two runs of the 0.17.0 candidate (CI run 48090788678, attempts 1 and 2)
     # hit the 20-minute limit while the runner's Ubuntu mirror was slow (apt
-    # output spans about 16 minutes in each); a healthy run takes about 9
-    # minutes, so the headroom is what covers it.
-    timeout-minutes: 30
+    # output spans about 16 minutes in each); with 12 targets a healthy run
+    # takes about 12-13 minutes, so 35 minutes preserves mirror-slowdown
+    # headroom.
+    timeout-minutes: 35
     env:
       # Every cargo/rustc in this job (including the child rustc that
       # cargo-fuzz spawns, which otherwise resolves the runner's default
@@ -1066,7 +1067,7 @@ jobs:
           # cargo-fuzz has no --locked flag. Refuse a stale detached lockfile
           # before its build can silently update shared path dependencies.
           cargo fetch --locked
-          for t in ipc_request pcr_signature sealed_envelope uvc_illumination event_log ek_certificate split_key_text split_generation mjpg_decode; do
+          for t in ipc_request pcr_signature sealed_envelope uvc_illumination event_log ek_certificate split_key_text split_generation mjpg_decode smbios_shutter onnx_proto camera_profiles; do
             echo "::group::fuzz $t"
             mkdir -p "corpus/$t"
             cp -n "seeds/$t"/* "corpus/$t"/ 2>/dev/null || true

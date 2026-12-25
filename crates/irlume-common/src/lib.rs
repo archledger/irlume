@@ -28,6 +28,7 @@ pub mod journal_out;
 pub mod live;
 pub mod live_camera;
 pub mod memlock;
+pub mod onnx_proto;
 #[doc(hidden)]
 pub mod pam_lock_handoff;
 pub mod pam_service;

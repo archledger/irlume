@@ -4817,7 +4817,9 @@ pub(crate) fn override_is_published(
     id: &crate::uvc_descriptor::CameraIdentity,
     ctrl: &EmitterControl,
 ) -> std::result::Result<(), OverrideRefusal> {
-    if let Err(reason) = crate::xu_safety::check_dfu_device(id.vid, id.pid) {
+    if let Err(reason) =
+        crate::xu_safety::check_unit_id_write_allowed(id.vid, id.pid, ctrl.unit, ctrl.selector)
+    {
         return Err(OverrideRefusal::UnsafeTarget {
             unit: ctrl.unit,
             selector: ctrl.selector,
@@ -16313,8 +16315,9 @@ mod tests {
     #[test]
     fn apply_override_issues_zero_set_cur_for_denylisted_vendor_units_and_dfu() {
         use crate::xu_safety::{
-            UnsafeXuTarget, HP_USB_VID, SUNPLUS_PRIMARY_XU_1, SUNPLUS_PRIMARY_XU_2,
-            SUNPLUS_PRIMARY_XU_2_SWAPPED, SUNPLUS_PRIMARY_XU_3, SUNPLUS_USB_VID,
+            UnsafeXuTarget, DELL_USB_VID, DELL_WB7022_USB_PID, DELL_WB7022_VENDOR_UNIT_ID,
+            HP_USB_VID, SUNPLUS_PRIMARY_XU_1, SUNPLUS_PRIMARY_XU_2, SUNPLUS_PRIMARY_XU_2_SWAPPED,
+            SUNPLUS_PRIMARY_XU_3, SUNPLUS_USB_VID,
         };
         use std::os::fd::AsRawFd as _;
         use std::sync::atomic::Ordering::SeqCst;
@@ -16365,6 +16368,7 @@ mod tests {
         let dfu_sunplus_0b12 = identity(SUNPLUS_USB_VID, 0x0B12);
         let dfu_hp_714b = identity(HP_USB_VID, 0x714B);
         let dfu_hp_0761 = identity(HP_USB_VID, 0x0761);
+        let dell_wb7022 = identity(DELL_USB_VID, DELL_WB7022_USB_PID);
 
         let cases: Vec<(
             &str,
@@ -16550,6 +16554,46 @@ mod tests {
                 UnsafeXuTarget::DfuBootloader {
                     vid: HP_USB_VID,
                     pid: 0x0761,
+                },
+            ),
+            (
+                "Dell WB7022 Unit 6 resetUVC sel 0x01",
+                &dell_wb7022,
+                ctrl(
+                    DELL_WB7022_VENDOR_UNIT_ID,
+                    0x01,
+                    vec![0xFE, 0xF6, 0, 0, 0, 0, 0, 0],
+                ),
+                UnsafeXuTarget::DellWb7022ResetSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x01,
+                },
+            ),
+            (
+                "Dell WB7022 Unit 6 firmware flash sel 0x03",
+                &dell_wb7022,
+                ctrl(DELL_WB7022_VENDOR_UNIT_ID, 0x03, vec![0x00; 32]),
+                UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x03,
+                },
+            ),
+            (
+                "Dell WB7022 Unit 6 firmware flash sel 0x04",
+                &dell_wb7022,
+                ctrl(DELL_WB7022_VENDOR_UNIT_ID, 0x04, vec![0x01, 0x00, 0x03, 0]),
+                UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x04,
+                },
+            ),
+            (
+                "Dell WB7022 Unit 6 firmware flash sel 0x0D",
+                &dell_wb7022,
+                ctrl(DELL_WB7022_VENDOR_UNIT_ID, 0x0D, vec![0x00; 64]),
+                UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x0D,
                 },
             ),
         ];

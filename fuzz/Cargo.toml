@@ -1,12 +1,16 @@
 # cargo-fuzz harness for irlume's untrusted-input parsers.
 #
-# irlumed runs as root and reads three kinds of attacker-reachable input: the
-# IPC request line on /run/irlume.sock (any local process can write it), the
-# sealed envelope on disk, and the systemd PCR-signature file. A panic or
-# memory error in any of those parsers is a local denial of service against a
-# root daemon, so each gets a target here. `irlume doctor`, run as root, also
-# parses the firmware event log, some of whose data comes from devices, and
-# irlumed reads TPM EK certificate and chain NV indices (ek_certificate).
+# irlumed and `irlume doctor` run as root and parse untrusted or externally
+# sourced bytes across 12 targets: IPC requests on /run/irlume.sock
+# (ipc_request), sealed envelopes (sealed_envelope), systemd PCR signatures
+# (pcr_signature), TPM firmware event logs (event_log), TPM EK certificate and
+# chain NV indices (ek_certificate), USB/UVC descriptors and MS-XU illumination
+# metadata (uvc_illumination), raw USB MJPEG frames (mjpg_decode), split-pair
+# key and generation files (split_key_text, split_generation), Lenovo SMBIOS
+# Type 11 OEM shutter tables (smbios_shutter), ONNX ModelProto protobuf buffers
+# (onnx_proto), and camera profile TOML files (camera_profiles). A panic or
+# memory error in any of these parsers is a local denial of service against a
+# root daemon, so each gets a target and checked-in seed corpus here.
 #
 # This is its own workspace (the empty [workspace] table below) so the stable
 # MSRV build of the main workspace never pulls in libfuzzer-sys, which needs
@@ -97,6 +101,27 @@ bench = false
 [[bin]]
 name = "mjpg_decode"
 path = "fuzz_targets/mjpg_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smbios_shutter"
+path = "fuzz_targets/smbios_shutter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "onnx_proto"
+path = "fuzz_targets/onnx_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "camera_profiles"
+path = "fuzz_targets/camera_profiles.rs"
 test = false
 doc = false
 bench = false

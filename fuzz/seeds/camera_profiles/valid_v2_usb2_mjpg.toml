@@ -1,0 +1,16 @@
+schema_version = 2
+
+[identity]
+vid = "04f2"
+pid = "b6bf"
+model = "Integrated Camera"
+
+[evidence]
+measured_at_unix = 1789495789
+method = "irlume camera-tune --emit-record"
+artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[capture]
+preferred_rgb_format = "MJPG"
+preferred_rgb_bus_speed = "usb2"
+parallel_stream_start = true

@@ -20,6 +20,8 @@
 //! permission bits each reject that one file (recorded with a reason); the
 //! rest of the set still loads. Loading is startup-only.
 
+#![forbid(unsafe_code)]
+
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -243,12 +245,17 @@ fn is_four_hex(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-struct LoadOneRefusal {
-    reason: String,
-    future_schema: bool,
+/// Parse or validation refusal for one camera profile document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileParseError {
+    /// Human-readable refusal reason matching [`IgnoredProfile::reason`].
+    pub reason: String,
+    /// True when refused only because `schema_version` exceeds the highest
+    /// schema version supported by this build (ADR-0023 §1 future data).
+    pub future_schema: bool,
 }
 
-impl LoadOneRefusal {
+impl ProfileParseError {
     fn malformed(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
@@ -264,9 +271,17 @@ impl LoadOneRefusal {
     }
 }
 
+impl std::fmt::Display for ProfileParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for ProfileParseError {}
+
 struct LoadedDirWithRefusals {
     profiles: Vec<CameraProfile>,
-    ignored: Vec<(PathBuf, LoadOneRefusal)>,
+    ignored: Vec<(PathBuf, ProfileParseError)>,
 }
 
 fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError> {
@@ -298,7 +313,7 @@ fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError
                 if already {
                     ignored.push((
                         path,
-                        LoadOneRefusal::malformed(format!(
+                        ProfileParseError::malformed(format!(
                             "duplicate identity {}:{} (first file wins)",
                             profile.identity.vid, profile.identity.pid
                         )),
@@ -336,103 +351,93 @@ pub fn load_dir(dir: &Path) -> Result<LoadedProfiles, LoadError> {
     })
 }
 
-/// Loads and validates one file. The checks, in order: the filename is the
-/// canonical `<vid>-<pid>.toml` (no traversal shape survives this), the
-/// file is a regular non-symlink file within the trusted tree with sane
-/// size and no group/world-write permission bits, TOML syntax parses and
-/// `schema_version` is checked before strict schema deserialization (so a
-/// valid future `schema_version > 2` file carrying new fields is ignored as
-/// future data per ADR-0023 §1), supported versions deserialize with no
-/// unknown keys at any level, field bounds hold, and the identity agrees
-/// with the filename.
-fn load_one(path: &Path) -> Result<CameraProfile, LoadOneRefusal> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| LoadOneRefusal::malformed("filename is not UTF-8"))?;
+fn parse_canonical_filename(file_name: &str) -> Result<(&str, &str), ProfileParseError> {
+    if file_name.len() > MAX_STRING_BYTES {
+        return Err(ProfileParseError::malformed(format!(
+            "filename larger than {MAX_STRING_BYTES} bytes"
+        )));
+    }
     let stem = file_name
         .strip_suffix(".toml")
-        .ok_or_else(|| LoadOneRefusal::malformed("not a .toml file"))?;
+        .ok_or_else(|| ProfileParseError::malformed("not a .toml file"))?;
     let (vid, pid) = stem.split_once('-').ok_or_else(|| {
-        LoadOneRefusal::malformed(format!("filename {file_name} is not <vid>-<pid>.toml"))
+        ProfileParseError::malformed(format!("filename {file_name} is not <vid>-<pid>.toml"))
     })?;
     if !is_four_hex(vid) || !is_four_hex(pid) {
-        return Err(LoadOneRefusal::malformed(format!(
+        return Err(ProfileParseError::malformed(format!(
             "filename {file_name} does not name lowercase four-hex vid and pid"
         )));
     }
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| LoadOneRefusal::malformed(format!("cannot stat: {error}")))?;
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.is_file() {
-        return Err(LoadOneRefusal::malformed("not a regular file"));
-    }
-    if metadata.len() > MAX_PROFILE_BYTES {
-        return Err(LoadOneRefusal::malformed(format!(
+    Ok((vid, pid))
+}
+
+fn parse_profile_body(
+    file_name: &str,
+    vid: &str,
+    pid: &str,
+    text: &str,
+) -> Result<CameraProfile, ProfileParseError> {
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(ProfileParseError::malformed(format!(
             "larger than {MAX_PROFILE_BYTES} bytes"
         )));
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err(LoadOneRefusal::malformed("group- or world-writable"));
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| LoadOneRefusal::malformed(format!("cannot read: {error}")))?;
     // Parse into a generic TOML table first so syntax/duplicate-key errors
     // still fail as malformed while valid future `schema_version > 2` profiles
     // carrying new fields/tables are recognized before strict
     // `#[serde(deny_unknown_fields)]` deserialization (ADR-0023 §1).
-    let table: toml::Table = toml::from_str(&text)
-        .map_err(|error| LoadOneRefusal::malformed(format!("rejected: {error}")))?;
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|error| ProfileParseError::malformed(format!("rejected: {error}")))?;
     if let Some(toml::Value::Integer(version)) = table.get("schema_version") {
         if *version > i64::from(PROFILE_SCHEMA_VERSION_V2) {
-            return Err(LoadOneRefusal::future_schema(format!(
+            return Err(ProfileParseError::future_schema(format!(
                 "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})"
             )));
         }
         if *version <= 0 {
-            return Err(LoadOneRefusal::malformed(format!(
+            return Err(ProfileParseError::malformed(format!(
                 "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})"
             )));
         }
     }
-    let profile: CameraProfile = toml::from_str(&text)
-        .map_err(|error| LoadOneRefusal::malformed(format!("rejected: {error}")))?;
+    let profile: CameraProfile = toml::from_str(text)
+        .map_err(|error| ProfileParseError::malformed(format!("rejected: {error}")))?;
     if !matches!(
         profile.schema_version,
         PROFILE_SCHEMA_VERSION_V1 | PROFILE_SCHEMA_VERSION_V2
     ) {
-        return Err(LoadOneRefusal::malformed(format!(
+        return Err(ProfileParseError::malformed(format!(
             "unsupported schema_version {} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})",
             profile.schema_version
         )));
     }
     if profile.schema_version == PROFILE_SCHEMA_VERSION_V1 && profile.capture.is_some() {
-        return Err(LoadOneRefusal::malformed(
+        return Err(ProfileParseError::malformed(
             "[capture] section is only allowed in schema_version 2",
         ));
     }
     if let Some(capture) = profile.capture.as_ref() {
         if capture.preferred_rgb_bus_speed.is_some() && capture.preferred_rgb_format.is_none() {
-            return Err(LoadOneRefusal::malformed(
+            return Err(ProfileParseError::malformed(
                 "preferred_rgb_bus_speed requires preferred_rgb_format",
             ));
         }
     }
-    for text in [
+    for field in [
         &profile.identity.vid,
         &profile.identity.pid,
         &profile.identity.model,
         &profile.evidence.method,
         &profile.evidence.artifact_sha256,
     ] {
-        if text.is_empty() || text.len() > MAX_STRING_BYTES {
-            return Err(LoadOneRefusal::malformed(
+        if field.is_empty() || field.len() > MAX_STRING_BYTES {
+            return Err(ProfileParseError::malformed(
                 "string field empty or out of bounds",
             ));
         }
     }
     if profile.identity.vid != vid || profile.identity.pid != pid {
-        return Err(LoadOneRefusal::malformed(format!(
+        return Err(ProfileParseError::malformed(format!(
             "identity {}:{} disagrees with filename {file_name}",
             profile.identity.vid, profile.identity.pid
         )));
@@ -444,11 +449,63 @@ fn load_one(path: &Path) -> Result<CameraProfile, LoadOneRefusal> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err(LoadOneRefusal::malformed(
+        return Err(ProfileParseError::malformed(
             "artifact_sha256 is not 64 lowercase hex characters",
         ));
     }
     Ok(profile)
+}
+
+/// Parses and strictly validates one camera profile TOML document against its
+/// canonical `<vid>-<pid>.toml` `file_name` without performing filesystem I/O.
+///
+/// Enforces the canonical filename grammar, [`MAX_PROFILE_BYTES`] size ceiling,
+/// future-schema detection (`schema_version > 2`), strict schema v1/v2
+/// deserialization (`#[serde(deny_unknown_fields)]`), field length bounds,
+/// identity/filename agreement, and 64-hex `artifact_sha256` validation.
+///
+/// # Errors
+/// Returns [`ProfileParseError`] when `file_name` is noncanonical, `text`
+/// exceeds [`MAX_PROFILE_BYTES`], TOML syntax or strict schema deserialization
+/// fails, `schema_version` is unsupported, or field bounds, identity, or
+/// digest checks fail.
+pub fn parse_profile_str(file_name: &str, text: &str) -> Result<CameraProfile, ProfileParseError> {
+    let (vid, pid) = parse_canonical_filename(file_name)?;
+    parse_profile_body(file_name, vid, pid, text)
+}
+
+/// Loads and validates one file. The checks, in order: the filename is the
+/// canonical `<vid>-<pid>.toml` (no traversal shape survives this), the
+/// file is a regular non-symlink file within the trusted tree with sane
+/// size and no group/world-write permission bits, TOML syntax parses and
+/// `schema_version` is checked before strict schema deserialization (so a
+/// valid future `schema_version > 2` file carrying new fields is ignored as
+/// future data per ADR-0023 §1), supported versions deserialize with no
+/// unknown keys at any level, field bounds hold, and the identity agrees
+/// with the filename.
+fn load_one(path: &Path) -> Result<CameraProfile, ProfileParseError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ProfileParseError::malformed("filename is not UTF-8"))?;
+    let (vid, pid) = parse_canonical_filename(file_name)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| ProfileParseError::malformed(format!("cannot stat: {error}")))?;
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() {
+        return Err(ProfileParseError::malformed("not a regular file"));
+    }
+    if metadata.len() > MAX_PROFILE_BYTES {
+        return Err(ProfileParseError::malformed(format!(
+            "larger than {MAX_PROFILE_BYTES} bytes"
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(ProfileParseError::malformed("group- or world-writable"));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| ProfileParseError::malformed(format!("cannot read: {error}")))?;
+    parse_profile_body(file_name, vid, pid, &text)
 }
 
 fn load_and_install_into(
@@ -1588,5 +1645,66 @@ mod tests {
         assert!(profile_rgb_format_enabled());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_profile_str_validates_v1_v2_future_oversized_and_malformed_inputs() {
+        let v1 = parse_profile_str("046d-085e.toml", &valid_body("046d", "085e"))
+            .expect("valid v1 profile");
+        assert_eq!(v1.schema_version, PROFILE_SCHEMA_VERSION_V1);
+        assert_eq!(v1.capture, None);
+
+        let v2_text = format!(
+            "{}[capture]\npreferred_rgb_format = \"MJPG\"\npreferred_rgb_bus_speed = \"usb2\"\nparallel_stream_start = true\n",
+            valid_body("04f2", "b6bf").replace("schema_version = 1", "schema_version = 2")
+        );
+        let v2 = parse_profile_str("04f2-b6bf.toml", &v2_text).expect("valid v2 profile");
+        assert_eq!(v2.schema_version, PROFILE_SCHEMA_VERSION_V2);
+        assert_eq!(
+            v2.capture,
+            Some(ProfileCapturePreferences {
+                preferred_rgb_format: Some(PreferredRgbFormat::Mjpg),
+                preferred_rgb_bus_speed: Some(BusSpeedScope::Usb2),
+                parallel_stream_start: Some(true),
+            })
+        );
+
+        let future_text = format!(
+            "{}future_flag = true\n",
+            valid_body("04f2", "b6bf").replace("schema_version = 1", "schema_version = 3")
+        );
+        let future_err =
+            parse_profile_str("04f2-b6bf.toml", &future_text).expect_err("v3 must be refused");
+        assert!(future_err.future_schema);
+        assert!(future_err
+            .to_string()
+            .contains("unsupported schema_version 3"));
+
+        let oversized = "a".repeat((MAX_PROFILE_BYTES as usize) + 1);
+        let size_err =
+            parse_profile_str("04f2-b6bf.toml", &oversized).expect_err("oversized must fail");
+        assert!(!size_err.future_schema);
+        assert!(size_err.reason.contains("larger than"));
+
+        let name_err = parse_profile_str("../04f2-b6bf.toml", &valid_body("04f2", "b6bf"))
+            .expect_err("traversal filename must fail");
+        assert!(!name_err.future_schema);
+
+        let huge_name = format!("{}.toml", "x".repeat(4096));
+        let huge_name_err = parse_profile_str(&huge_name, &valid_body("04f2", "b6bf"))
+            .expect_err("oversized filename must fail with bounded error");
+        assert!(!huge_name_err.future_schema);
+        assert!(huge_name_err.reason.contains("larger than"));
+        assert!(
+            huge_name_err.reason.len() < 128,
+            "oversized filename error must not echo input (got {} bytes)",
+            huge_name_err.reason.len()
+        );
+
+        // Deeply nested TOML must fail cleanly without stack overflow.
+        let deep = format!("a = {}{}", "[".repeat(256), "]".repeat(256));
+        let deep_err =
+            parse_profile_str("04f2-b6bf.toml", &deep).expect_err("deep nesting must fail");
+        assert!(!deep_err.future_schema);
     }
 }

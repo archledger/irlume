@@ -1,0 +1,19 @@
+schema_version = 3
+future_top_level_flag = true
+
+[identity]
+vid = "04f2"
+pid = "b6bf"
+model = "Future Camera"
+
+[evidence]
+measured_at_unix = 1789495789
+method = "irlume camera-tune --emit-record"
+artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[capture]
+preferred_rgb_format = "H264"
+future_knob = 42
+
+[future_v3_section]
+enabled = true

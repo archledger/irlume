@@ -248,6 +248,11 @@ function censusClass(entry) {
     case "mipi_ipu":
         return entry.generation ? ("Intel " + entry.generation + " MIPI camera pipeline")
                                 : "Intel MIPI camera pipeline";
+    case "mipi_isp": {
+        const platform = text(entry.platform).trim();
+        return platform.length > 0 ? (platform + " MIPI camera pipeline")
+                                   : "MIPI camera pipeline";
+    }
     case "mipi_vendor_bridge":
         return entry.usb_id ? ("vendor MIPI camera bridge (USB " + entry.usb_id + ")")
                             : "vendor MIPI camera bridge";

@@ -68,6 +68,7 @@ pub mod ir_emitter;
 pub mod ir_metadata;
 pub mod ir_roi;
 mod ir_target;
+pub mod rgb_controls;
 pub mod sensor_mount;
 pub mod smbios_shutter;
 pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, IrTargetError};
@@ -1440,7 +1441,7 @@ impl Drop for ExposurePriorityRestore<'_> {
             {
                 irlume_common::dlog!(
                     "{}: skipped exposure-auto-priority restore after lease invalidation",
-                    self.cam.device
+                    camera_text(&self.cam.device)
                 );
                 return;
             }
@@ -1451,7 +1452,12 @@ impl Drop for ExposurePriorityRestore<'_> {
             if restored.is_err() {
                 irlume_common::dlog!(
                     "{}: exposure-auto-priority left at false; restoring {put_back} failed",
-                    self.cam.device
+                    camera_text(&self.cam.device)
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: exposure-auto-priority restore write accepted (false -> {put_back})",
+                    camera_text(&self.cam.device)
                 );
             }
         }
@@ -1460,6 +1466,10 @@ impl Drop for ExposurePriorityRestore<'_> {
 
 fn apply_exposure_auto_priority(cam: &RgbCamera) -> Option<ExposurePriorityRestore<'_>> {
     if !rgb_fixed_framerate_enabled() {
+        irlume_common::dlog!(
+            "{}: exposure-auto-priority skipped (IRLUME_RGB_FIXED_FRAMERATE=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_exposure_auto_priority_with(
@@ -1496,13 +1506,39 @@ fn apply_exposure_auto_priority_with(
         return None;
     }
     lease.require_endpoint(endpoint).ok()?;
-    write(false).ok()?;
+    if let Err(err) = write(false) {
+        irlume_common::dlog!(
+            "{}: exposure-auto-priority write {displaced} -> false failed: {err}",
+            camera_text(endpoint)
+        );
+        return None;
+    }
     let confirm = read();
     if exposure_auto_priority_restore_decision(displaced, confirm).is_some() {
+        irlume_common::dlog!(
+            "{}: exposure-auto-priority applied {displaced} -> false",
+            camera_text(endpoint)
+        );
         Some(displaced)
     } else {
-        lease.require_restore_fd(endpoint, fd).ok()?;
-        let _ = write(displaced);
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: exposure-auto-priority write to false unconfirmed; skipped immediate undo after lease invalidation",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+        if let Err(err) = write(displaced) {
+            irlume_common::dlog!(
+                "{}: exposure-auto-priority write to false unconfirmed; immediate undo to {displaced} failed: {err}",
+                camera_text(endpoint)
+            );
+        } else {
+            irlume_common::dlog!(
+                "{}: exposure-auto-priority write to false unconfirmed; immediate undo write to {displaced} accepted",
+                camera_text(endpoint)
+            );
+        }
         None
     }
 }
@@ -1578,17 +1614,21 @@ fn restore_zoom_with(
         if lease.require_restore_fd(endpoint, fd).is_err() {
             irlume_common::dlog!(
                 "{}: skipped zoom restore after lease invalidation",
-                endpoint
+                camera_text(endpoint)
             );
             return false;
         }
         if write(put_back).is_err() {
             irlume_common::dlog!(
                 "{}: zoom_absolute left at {target}; restoring {put_back} failed",
-                endpoint
+                camera_text(endpoint)
             );
             return false;
         }
+        irlume_common::dlog!(
+            "{}: zoom_absolute restore write accepted ({target} -> {put_back})",
+            camera_text(endpoint)
+        );
         return true;
     }
     false
@@ -1655,6 +1695,10 @@ fn set_v4l2_ext_ctrl_int(dev: &v4l::Device, id: u32, value: i64) -> std::io::Res
 
 fn apply_zoom_reset(cam: &RgbCamera) -> Option<ZoomRestore<'_>> {
     if !rgb_zoom_reset_enabled() {
+        irlume_common::dlog!(
+            "{}: zoom_absolute skipped (IRLUME_RGB_ZOOM_RESET=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_zoom_reset_with(
@@ -1685,33 +1729,67 @@ fn apply_zoom_reset_with(
     let target = zoom_capability_target(&query().ok()?)?;
     let displaced = zoom_write_decision(target, read())?;
     lease.require_endpoint(endpoint).ok()?;
-    let applied = write(target).ok()?;
+    let applied = match write(target) {
+        Ok(applied) => applied,
+        Err(err) => {
+            irlume_common::dlog!(
+                "{}: zoom_absolute write {displaced} -> {target} failed: {err}",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+    };
     let confirm = read();
     let confirmed_val = match confirm.as_ref().ok().map(|c| &c.value) {
         Some(v4l::control::Value::Integer(now)) => Some(*now),
         _ => None,
     };
     if confirmed_val == Some(target) {
+        irlume_common::dlog!(
+            "{}: zoom_absolute applied {displaced} -> {target}",
+            camera_text(endpoint)
+        );
         Some((target, displaced))
     } else if applied != target && confirmed_val == Some(applied) {
         // The driver clamped our requested write (for example 100 -> 120) and
         // the control still holds that driver-applied value: roll back to
         // `displaced`. If another writer already moved the control (for
         // example to 350), leave their newer setting untouched.
-        lease.require_restore_fd(endpoint, fd).ok()?;
-        if write(displaced).is_ok() {
-            None
-        } else {
-            // Immediate rollback failed while the lease is still valid: keep
-            // ownership of the clamped value so teardown can retry after
-            // confirming ownership and producer quiescence.
-            Some((applied, displaced))
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: zoom_absolute clamped {displaced} -> {applied} (requested {target}); skipped immediate undo after lease invalidation",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+        match write(displaced) {
+            Ok(undo_applied) => {
+                irlume_common::dlog!(
+                    "{}: zoom_absolute clamped {displaced} -> {applied} (requested {target}); immediate undo write to {displaced} accepted (effective {undo_applied})",
+                    camera_text(endpoint)
+                );
+                None
+            }
+            Err(err) => {
+                // Immediate rollback failed while the lease is still valid: keep
+                // ownership of the clamped value so teardown can retry after
+                // confirming ownership and producer quiescence.
+                irlume_common::dlog!(
+                    "{}: zoom_absolute clamped {displaced} -> {applied} (requested {target}); immediate undo to {displaced} failed ({err}); retaining restore ownership",
+                    camera_text(endpoint)
+                );
+                Some((applied, displaced))
+            }
         }
     } else if confirmed_val.is_none() && applied != displaced {
         // Forward VIDIOC_S_EXT_CTRLS succeeded and reported `applied`, but
         // confirmation readback failed (for example a transient I/O error).
         // Retain cleanup ownership so teardown re-confirms `now == applied`
         // under quiescence and lease checks rather than abandoning our write.
+        irlume_common::dlog!(
+            "{}: zoom_absolute write {displaced} -> {target} unconfirmed on readback (effective {applied}); retaining restore ownership",
+            camera_text(endpoint)
+        );
         Some((applied, displaced))
     } else {
         None
@@ -1865,7 +1943,7 @@ fn restore_manual_controls_with(
         if lease.require_restore_fd(endpoint, fd).is_err() {
             irlume_common::dlog!(
                 "{}: skipped {label} manual control {:#x} restore after lease invalidation",
-                endpoint,
+                camera_text(endpoint),
                 saved.id
             );
             return;
@@ -1873,7 +1951,14 @@ fn restore_manual_controls_with(
         if write_manual(saved.id, saved.value).is_err() {
             irlume_common::dlog!(
                 "{}: restoring {label} manual control {:#x} to {} failed",
-                endpoint,
+                camera_text(endpoint),
+                saved.id,
+                saved.value
+            );
+        } else {
+            irlume_common::dlog!(
+                "{}: {label} manual control {:#x} restore write accepted (-> {})",
+                camera_text(endpoint),
                 saved.id,
                 saved.value
             );
@@ -1894,7 +1979,7 @@ fn apply_menu_control_with(
         lease,
         endpoint,
         fd,
-        ..
+        label,
     } = target_ctx;
     lease.require_endpoint(endpoint).ok()?;
     let displaced = match read().ok()?.value {
@@ -1904,26 +1989,60 @@ fn apply_menu_control_with(
     let target = target()?;
     let saved_manual = read_manual();
     lease.require_endpoint(endpoint).ok()?;
-    let applied = write(target).ok()?;
+    let applied = match write(target) {
+        Ok(applied) => applied,
+        Err(err) => {
+            irlume_common::dlog!(
+                "{}: {label} write {displaced} -> {target} failed: {err}",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+    };
     let confirm = read();
     let confirmed_val = match confirm.as_ref().ok().map(|c| &c.value) {
         Some(v4l::control::Value::Integer(now)) => Some(*now),
         _ => None,
     };
     if confirmed_val == Some(target) {
+        irlume_common::dlog!(
+            "{}: {label} applied {displaced} -> {target}",
+            camera_text(endpoint)
+        );
         Some((target, displaced, saved_manual))
     } else if applied != target && confirmed_val == Some(applied) {
-        lease.require_restore_fd(endpoint, fd).ok()?;
-        if write(displaced).is_ok() {
-            restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
-            None
-        } else {
-            Some((applied, displaced, saved_manual))
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: {label} clamped {displaced} -> {applied} (requested {target}); skipped immediate undo after lease invalidation",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+        match write(displaced) {
+            Ok(undo_applied) => {
+                irlume_common::dlog!(
+                    "{}: {label} clamped {displaced} -> {applied} (requested {target}); immediate undo write to {displaced} accepted (effective {undo_applied})",
+                    camera_text(endpoint)
+                );
+                restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
+                None
+            }
+            Err(err) => {
+                irlume_common::dlog!(
+                    "{}: {label} clamped {displaced} -> {applied} (requested {target}); immediate undo to {displaced} failed ({err}); retaining restore ownership",
+                    camera_text(endpoint)
+                );
+                Some((applied, displaced, saved_manual))
+            }
         }
     } else if confirmed_val.is_none() && applied != displaced {
         // Forward VIDIOC_S_EXT_CTRLS succeeded and reported `applied`, but
         // confirmation readback failed. Retain cleanup ownership so teardown
         // re-confirms `now == applied` under quiescence and lease checks.
+        irlume_common::dlog!(
+            "{}: {label} write {displaced} -> {target} unconfirmed on readback (effective {applied}); retaining restore ownership",
+            camera_text(endpoint)
+        );
         Some((applied, displaced, saved_manual))
     } else {
         None
@@ -1964,17 +2083,21 @@ fn restore_menu_control_with(
     if lease.require_restore_fd(endpoint, fd).is_err() {
         irlume_common::dlog!(
             "{}: skipped {label} restore after lease invalidation",
-            endpoint
+            camera_text(endpoint)
         );
         return false;
     }
     if write(displaced).is_err() {
         irlume_common::dlog!(
             "{}: {label} left at {target}; restoring {displaced} failed",
-            endpoint
+            camera_text(endpoint)
         );
         return false;
     }
+    irlume_common::dlog!(
+        "{}: {label} restore write accepted ({target} -> {displaced})",
+        camera_text(endpoint)
+    );
     restore_manual_controls_with(target_ctx, saved_manual, write_manual);
     true
 }
@@ -2057,6 +2180,10 @@ impl Drop for ExposureAutoModeRestore<'_> {
 
 fn apply_exposure_auto_mode(cam: &RgbCamera) -> Option<ExposureAutoModeRestore<'_>> {
     if !rgb_auto_exposure_enabled() {
+        irlume_common::dlog!(
+            "{}: exposure-auto skipped (IRLUME_RGB_AUTO_EXPOSURE=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_exposure_auto_mode_with(
@@ -2119,6 +2246,10 @@ impl Drop for PowerLineFrequencyRestore<'_> {
 
 fn apply_power_line_frequency(cam: &RgbCamera) -> Option<PowerLineFrequencyRestore<'_>> {
     if !rgb_antiflicker_enabled() {
+        irlume_common::dlog!(
+            "{}: power-line-frequency skipped (IRLUME_RGB_ANTIFLICKER=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_power_line_frequency_with(
@@ -2187,7 +2318,7 @@ fn apply_bool_enable_with(
         lease,
         endpoint,
         fd,
-        ..
+        label,
     } = target_ctx;
     lease.require_endpoint(endpoint).ok()?;
     if !bool_enable_capability_accepts(id, &query().ok()?) {
@@ -2196,25 +2327,55 @@ fn apply_bool_enable_with(
     let displaced = bool_enable_write_decision(read())?;
     let saved_manual = read_manual();
     lease.require_endpoint(endpoint).ok()?;
-    write(true).ok()?;
+    if let Err(err) = write(true) {
+        irlume_common::dlog!(
+            "{}: {label} write {displaced} -> true failed: {err}",
+            camera_text(endpoint)
+        );
+        return None;
+    }
     let confirm = read();
     match confirm.as_ref().ok().map(|c| &c.value) {
-        Some(v4l::control::Value::Boolean(true)) => Some((displaced, saved_manual)),
+        Some(v4l::control::Value::Boolean(true)) => {
+            irlume_common::dlog!(
+                "{}: {label} applied {displaced} -> true",
+                camera_text(endpoint)
+            );
+            Some((displaced, saved_manual))
+        }
         Some(v4l::control::Value::Boolean(false)) => {
             // Control already reads back as false (driver ignored our write or
             // a concurrent writer already returned to manual mode); do not
             // clobber.
+            irlume_common::dlog!(
+                "{}: {label} write {displaced} -> true read back as false; left unarmed",
+                camera_text(endpoint)
+            );
             None
         }
         _ => {
-            lease.require_restore_fd(endpoint, fd).ok()?;
-            if write(displaced).is_ok() {
-                restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
-                None
-            } else {
+            if lease.require_restore_fd(endpoint, fd).is_err() {
+                irlume_common::dlog!(
+                    "{}: {label} write to true unconfirmed; skipped immediate undo after lease invalidation",
+                    camera_text(endpoint)
+                );
+                return None;
+            }
+            if let Err(err) = write(displaced) {
                 // Immediate rollback failed while lease is still valid; retain
                 // ownership so teardown can re-check ownership and restore.
+                irlume_common::dlog!(
+                    "{}: {label} write to true unconfirmed; immediate undo to {displaced} failed ({err}); retaining restore ownership",
+                    camera_text(endpoint)
+                );
                 Some((displaced, saved_manual))
+            } else {
+                irlume_common::dlog!(
+                    "{}: {label} write to true unconfirmed; immediate undo write to {displaced} accepted",
+                    camera_text(endpoint)
+                );
+                restore_manual_controls_with(target_ctx, &saved_manual, &mut write_manual);
+                None
             }
         }
     }
@@ -2248,17 +2409,21 @@ fn restore_bool_control_with(
         if lease.require_restore_fd(endpoint, fd).is_err() {
             irlume_common::dlog!(
                 "{}: skipped {label} restore after lease invalidation",
-                endpoint
+                camera_text(endpoint)
             );
             return false;
         }
         if write(put_back).is_err() {
             irlume_common::dlog!(
                 "{}: {label} left at true; restoring {put_back} failed",
-                endpoint
+                camera_text(endpoint)
             );
             return false;
         }
+        irlume_common::dlog!(
+            "{}: {label} restore write accepted (true -> {put_back})",
+            camera_text(endpoint)
+        );
         restore_manual_controls_with(target_ctx, saved_manual, write_manual);
         return true;
     }
@@ -2304,6 +2469,10 @@ impl Drop for BoolControlRestore<'_> {
 
 fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
     if !rgb_auto_focus_enabled() {
+        irlume_common::dlog!(
+            "{}: focus-auto skipped (IRLUME_RGB_AUTO_FOCUS=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_bool_enable_with(
@@ -2337,6 +2506,10 @@ fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
 
 fn apply_white_balance_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
     if !rgb_auto_wb_enabled() {
+        irlume_common::dlog!(
+            "{}: auto-white-balance skipped (IRLUME_RGB_AUTO_WB=0)",
+            camera_text(&cam.device)
+        );
         return None;
     }
     apply_bool_enable_with(
@@ -2407,7 +2580,14 @@ impl Drop for IrZoomRestore<'_> {
 }
 
 fn apply_ir_zoom_reset(cam: &IrCamera) -> Option<IrZoomRestore<'_>> {
-    if !ir_zoom_reset_enabled() || privacy_permits_ir_capture(privacy_state(&cam.dev)).is_err() {
+    if !ir_zoom_reset_enabled() {
+        irlume_common::dlog!(
+            "{}: ir zoom_absolute skipped (IRLUME_IR_ZOOM_RESET=0)",
+            camera_text(&cam.device)
+        );
+        return None;
+    }
+    if privacy_permits_ir_capture(privacy_state(&cam.dev)).is_err() {
         return None;
     }
     let mut forward_written = false;
@@ -10698,6 +10878,7 @@ impl RgbCamera {
         // Apply AE mode rescue BEFORE AE priority: UVC 1.50 §4.2.2.1.3 requires
         // auto/aperture-priority mode before AE priority can take effect, and
         // reverse local drop order ensures early unwind drops AE priority first.
+        rgb_controls::log_rgb_control_snapshot(self);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
         let mut blc_restore = apply_blc(self);
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
@@ -36183,6 +36364,147 @@ mod tests {
             ir_recover.contains("self._zoom_restore.as_mut()"),
             "IrSession::recover must refresh _zoom_restore producer"
         );
+    }
+
+    #[test]
+    fn rgb_control_snapshot_gates_on_dbglog_and_runs_before_rgb_control_writes() {
+        let rgb_controls = include_str!("rgb_controls.rs");
+        let rgb_controls_code: String = source_code_lines(rgb_controls)
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            rgb_controls_code.contains("#![forbid(unsafe_code)]"),
+            "rgb_controls.rs must forbid unsafe code"
+        );
+        for forbidden_write in [
+            "set_control(",
+            "set_v4l2_ext_ctrl_int(",
+            "VIDIOC_S_EXT_CTRLS",
+            "VIDIOC_S_CTRL",
+        ] {
+            assert!(
+                !rgb_controls_code.contains(forbidden_write),
+                "rgb_controls.rs must remain strictly read-only (found {forbidden_write})"
+            );
+        }
+
+        let log_fn = source_body(rgb_controls, "\npub(crate) fn log_rgb_control_snapshot(");
+        let log_compact: String = source_code_lines(log_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let dbglog_guard = log_compact
+            .find("if!irlume_common::dbglog::on(){return;}")
+            .expect("log_rgb_control_snapshot must short-circuit on !dbglog::on()");
+        let probe_pos = log_compact
+            .find("probe_rgb_controls(&cam.dev)")
+            .expect("log_rgb_control_snapshot must probe controls");
+        let format_pos = log_compact
+            .find("format_rgb_control_snapshot(&entries)")
+            .expect("log_rgb_control_snapshot must format snapshot");
+        let sanitize_pos = log_compact
+            .find("crate::camera_text(&cam.device)")
+            .expect("log_rgb_control_snapshot must sanitize cam.device with camera_text");
+        assert!(
+            dbglog_guard < probe_pos && probe_pos < format_pos && format_pos < sanitize_pos,
+            "dbglog::on() gate must run before probing, formatting, and camera_text allocation"
+        );
+
+        let lib = include_str!("lib.rs");
+        let session_fn = source_body(lib, "\n    fn session_with_control_inner(");
+        let session_compact: String = source_code_lines(session_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let snapshot_pos = session_compact
+            .find("rgb_controls::log_rgb_control_snapshot(self);")
+            .expect("session_with_control_inner must call log_rgb_control_snapshot(self)");
+        for apply_call in [
+            "apply_exposure_auto_mode(self)",
+            "apply_blc(self)",
+            "apply_exposure_auto_priority(self)",
+            "apply_power_line_frequency(self)",
+            "apply_focus_auto(self)",
+            "apply_white_balance_auto(self)",
+            "apply_zoom_reset(self)",
+        ] {
+            let apply_pos = session_compact
+                .find(apply_call)
+                .unwrap_or_else(|| panic!("session_with_control_inner missing {apply_call}"));
+            assert!(
+                snapshot_pos < apply_pos,
+                "log_rgb_control_snapshot must run BEFORE {apply_call}"
+            );
+        }
+    }
+
+    #[test]
+    fn rgb_and_ir_control_dlog_lines_sanitize_device_and_avoid_unverified_restore_claims() {
+        let lib = include_str!("lib.rs");
+        let signatures = [
+            "\nimpl Drop for BlcRestore<'_> {",
+            "\nfn apply_blc_gated(",
+            "\nfn apply_blc_with(",
+            "\nimpl Drop for ExposurePriorityRestore<'_> {",
+            "\nfn apply_exposure_auto_priority(",
+            "\nfn apply_exposure_auto_priority_with(",
+            "\nfn restore_zoom_with(",
+            "\nfn apply_zoom_reset(",
+            "\nfn apply_zoom_reset_with(",
+            "\nfn restore_manual_controls_with(",
+            "\nfn apply_menu_control_with(",
+            "\nfn restore_menu_control_with(",
+            "\nfn apply_exposure_auto_mode(",
+            "\nfn apply_power_line_frequency(",
+            "\nfn apply_bool_enable_with(",
+            "\nfn restore_bool_control_with(",
+            "\nfn apply_focus_auto(",
+            "\nfn apply_white_balance_auto(",
+            "\nfn apply_ir_zoom_reset(",
+        ];
+
+        for sig in signatures {
+            let body = source_body(lib, sig);
+            let code: String = source_code_lines(body)
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut rest = code.as_str();
+            let mut dlog_count = 0usize;
+            while let Some(idx) = rest.find("irlume_common::dlog!(") {
+                let after = &rest[idx + "irlume_common::dlog!(".len()..];
+                let mut depth = 1usize;
+                let mut end = None;
+                for (pos, ch) in after.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(pos);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let end = end.unwrap_or_else(|| panic!("unterminated dlog! in {sig}"));
+                let call = &after[..end];
+                dlog_count += 1;
+                assert!(
+                    call.contains("camera_text("),
+                    "{sig} has dlog! without camera_text(...): {call}"
+                );
+                let lower = call.to_ascii_lowercase();
+                assert!(
+                    !lower.contains(" restored") && !lower.contains(" undone"),
+                    "{sig} must not claim unverified restored/undone in dlog!: {call}"
+                );
+                rest = &after[end + 1..];
+            }
+            assert!(
+                dlog_count > 0,
+                "{sig} must emit at least one camera_text-sanitized dlog! message"
+            );
+        }
     }
 
     #[test]

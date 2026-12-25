@@ -2218,3 +2218,209 @@ fn split_batch_refuses_counts_outside_one_through_five_and_expired_deadlines() {
         "an expired deadline refuses before any capture"
     );
 }
+
+#[test]
+fn rgb_control_write_failures_and_rollback_retentions_preserve_invariants() {
+    use std::os::unix::fs::symlink;
+    use v4l::v4l_sys as raw;
+
+    let _roots = crate::hostfs::test::fixture_with(|_, sys| {
+        let hub = sys.join("devices/pci0000:00/0000:00:14.0/usb2");
+        let usb = hub.join("2-1");
+        let iface = usb.join("2-1:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+        symlink(&iface, sys.join("dev/char/1:3")).unwrap();
+        std::fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "0001\n").unwrap();
+        std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+        std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
+        std::fs::write(
+            usb.join("descriptors"),
+            [
+                18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 1, 0, 0, 1, 0, 0, 0, 1, 9, 2, 18, 0, 1, 1, 0,
+                0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0,
+            ],
+        )
+        .unwrap();
+    });
+    let camera = |port, path: &str, format| Camera {
+        topology: format!("/devices/pci0000:00/0000:00:14.0/usb2/2-{port}"),
+        identity: format!("1234:000{port}"),
+        fixed: true,
+        controller: "0000:00:14.0".into(),
+        domain: irlume_common::split_key::SplitDomain::Usb2,
+        ports: vec![port],
+        endpoints: vec![Endpoint {
+            path: path.into(),
+            formats: vec![format],
+        }],
+    };
+    let guard =
+        Guard::install(&[camera(1, "/dev/null", *b"YUYV"), camera(2, IR, *b"GREY")]).unwrap();
+    let (snapshot, sides) = camera_inventory_publication();
+    let side = |role| {
+        let e = sides.iter().find(|e| e.role == role).unwrap();
+        SplitSideExpectation {
+            instance_id: e.instance_id.clone(),
+            generation: e.generation,
+            endpoint: e.endpoint.clone(),
+            identity: e.identity.clone(),
+            controller: e.controller.clone(),
+            domain: e.domain.clone(),
+            ports: e.ports.clone(),
+        }
+    };
+    let expected = SplitLeaseRequest {
+        supervisor_id: snapshot.supervisor_id.unwrap(),
+        revision: snapshot.revision,
+        rgb: side(Role::Rgb),
+        ir: side(Role::Ir),
+    };
+    let operation = acquire(&expected);
+    let dev = v4l::Device::with_path("/dev/null").unwrap();
+
+    // Exposure auto priority forward write failure returns None without confirmation read.
+    let reads = Cell::new(0usize);
+    let ae_prio_failed = crate::apply_exposure_auto_priority_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            reads.set(reads.get() + 1);
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+                value: v4l::control::Value::Boolean(true),
+            })
+        },
+        || Ok(exposure_auto_priority_capability(0)),
+        |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+    );
+    assert!(ae_prio_failed.is_none());
+    assert_eq!(reads.get(), 1);
+
+    // Zoom clamped to 120 where immediate undo write fails: retains ownership of (120, 200).
+    let zoom_cur = Cell::new(200_i64);
+    let zoom_calls = Cell::new(0usize);
+    let zoom_retained = crate::apply_zoom_reset_with(
+        operation.lease(),
+        "/dev/null",
+        dev.handle().fd(),
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                value: v4l::control::Value::Integer(zoom_cur.get()),
+            })
+        },
+        || Ok(zoom_capability(100, 500)),
+        |_| {
+            let n = zoom_calls.get();
+            zoom_calls.set(n + 1);
+            if n == 0 {
+                zoom_cur.set(120);
+                Ok(120)
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+    );
+    assert_eq!(zoom_retained, Some((120, 200)));
+    assert_eq!(zoom_calls.get(), 2);
+
+    // Menu control clamped to 2 where immediate undo fails: retains ownership of (2, 1, saved).
+    // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+    let mut menu_q: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+    menu_q.id = crate::V4L2_CID_EXPOSURE_AUTO;
+    menu_q.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU;
+    menu_q.minimum = 0;
+    menu_q.maximum = 3;
+    let menu_ctx = crate::ControlRestoreTarget {
+        lease: operation.lease(),
+        endpoint: "/dev/null",
+        fd: dev.handle().fd(),
+        label: "exposure-auto",
+    };
+    let saved = vec![crate::SavedManualControl {
+        id: crate::V4L2_CID_EXPOSURE_ABSOLUTE,
+        value: 250,
+    }];
+    let menu_cur = Cell::new(1_i64);
+    let menu_writes = Cell::new(0usize);
+    let menu_retained = crate::apply_exposure_auto_mode_with(
+        menu_ctx,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_EXPOSURE_AUTO,
+                value: v4l::control::Value::Integer(menu_cur.get()),
+            })
+        },
+        || Ok(menu_q),
+        |idx| idx == 3,
+        || saved.clone(),
+        |_| {
+            let n = menu_writes.get();
+            menu_writes.set(n + 1);
+            if n == 0 {
+                menu_cur.set(2);
+                Ok(2)
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        |_, _| panic!("failed menu undo must not restore manual controls"),
+    );
+    assert_eq!(menu_retained, Some((2, 1, saved)));
+    assert_eq!(menu_writes.get(), 2);
+
+    // Bool control unconfirmed readback where immediate undo fails: retains ownership.
+    // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+    let mut bool_q: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+    bool_q.id = crate::V4L2_CID_FOCUS_AUTO;
+    bool_q.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+    bool_q.minimum = 0;
+    bool_q.maximum = 1;
+    let bool_ctx = crate::ControlRestoreTarget {
+        lease: operation.lease(),
+        endpoint: "/dev/null",
+        fd: dev.handle().fd(),
+        label: "focus-auto",
+    };
+    let bool_saved = vec![crate::SavedManualControl {
+        id: crate::V4L2_CID_FOCUS_ABSOLUTE,
+        value: 80,
+    }];
+    let bool_reads = Cell::new(0usize);
+    let bool_writes = Cell::new(0usize);
+    let bool_retained = crate::apply_bool_enable_with(
+        crate::V4L2_CID_FOCUS_AUTO,
+        bool_ctx,
+        || {
+            let n = bool_reads.get();
+            bool_reads.set(n + 1);
+            if n == 0 {
+                Ok(v4l::control::Control {
+                    id: crate::V4L2_CID_FOCUS_AUTO,
+                    value: v4l::control::Value::Boolean(false),
+                })
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        || Ok(bool_q),
+        || bool_saved.clone(),
+        |_| {
+            let n = bool_writes.get();
+            bool_writes.set(n + 1);
+            if n == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        },
+        |_, _| panic!("failed bool undo must not restore manual focus"),
+    );
+    assert_eq!(bool_retained, Some((false, bool_saved)));
+    assert_eq!(bool_writes.get(), 2);
+    drop(guard);
+}

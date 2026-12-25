@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Read-only V4L2 RGB control snapshot for `IRLUME_LOG=debug` and diagnostics.
+//!
+//! Queries the seven tuned RGB V4L2 controls via read-only
+//! `VIDIOC_QUERY_EXT_CTRL` and `VIDIOC_G_EXT_CTRLS` without ever writing a
+//! control. Callers on the session hot path go through
+//! `log_rgb_control_snapshot`, which short-circuits immediately when
+//! `irlume_common::dbglog::on()` is false so default-off runs issue zero V4L2
+//! ioctls and perform zero heap allocations.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+
+/// V4L2 control classification captured in a read-only RGB control snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RgbControlKind {
+    /// Signed 32-bit or 64-bit integer control (`V4L2_CTRL_TYPE_INTEGER[64]`).
+    Integer,
+    /// Boolean control (`V4L2_CTRL_TYPE_BOOLEAN`), formatted as `0` or `1`.
+    Boolean,
+    /// Menu or integer-menu control (`V4L2_CTRL_TYPE_[INTEGER_]MENU`).
+    Menu,
+    /// Any other V4L2 control type identifier reported by the driver.
+    Other(u32),
+}
+
+impl RgbControlKind {
+    /// Classify a raw `v4l2_query_ext_ctrl.type_` constant.
+    #[must_use]
+    pub const fn from_v4l2_type(ctrl_type: u32) -> Self {
+        use v4l::v4l_sys as raw;
+
+        match ctrl_type {
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER
+            | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER64 => Self::Integer,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN => Self::Boolean,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+            | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER_MENU => Self::Menu,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// Read-only snapshot of one tuned RGB V4L2 control.
+///
+/// Share-safe by construction: contains only static control keys, numeric
+/// bounds/values, and V4L2 control flag bits (never device paths, driver name
+/// strings, or serial numbers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbControlSnapshotEntry {
+    /// V4L2 control identifier (`V4L2_CID_*`).
+    pub id: u32,
+    /// Short share-safe identifier key (for example `"blc"` or `"ae_prio"`).
+    pub key: &'static str,
+    /// Control type reported by `VIDIOC_QUERY_EXT_CTRL`.
+    pub kind: RgbControlKind,
+    /// Current control value (`0`/`1` for booleans), or `None` when unreadable.
+    pub current: Option<i64>,
+    /// Driver-advertised default value (`v4l2_query_ext_ctrl.default_value`).
+    pub default: i64,
+    /// Inclusive lower bound (`v4l2_query_ext_ctrl.minimum`).
+    pub minimum: i64,
+    /// Inclusive upper bound (`v4l2_query_ext_ctrl.maximum`).
+    pub maximum: i64,
+    /// Step size (`v4l2_query_ext_ctrl.step`).
+    pub step: u64,
+    /// Raw `V4L2_CTRL_FLAG_*` bitmask from `VIDIOC_QUERY_EXT_CTRL`.
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ControlSpec {
+    id: u32,
+    key: &'static str,
+}
+
+/// Ordered list of the seven RGB V4L2 controls tuned during RGB sessions.
+const RGB_SNAPSHOT_CONTROLS: [ControlSpec; 7] = [
+    ControlSpec {
+        id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+        key: "blc",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_EXPOSURE_AUTO,
+        key: "ae",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+        key: "ae_prio",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_POWER_LINE_FREQUENCY,
+        key: "plf",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_AUTO_WHITE_BALANCE,
+        key: "awb",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_FOCUS_AUTO,
+        key: "af",
+    },
+    ControlSpec {
+        id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+        key: "zoom",
+    },
+];
+
+/// Safe projection of `v4l2_query_ext_ctrl` for transport-injectable probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawControlQuery {
+    id: u32,
+    ctrl_type: u32,
+    minimum: i64,
+    maximum: i64,
+    step: u64,
+    default_value: i64,
+    flags: u32,
+    name_safe_utf8: bool,
+}
+
+/// Verify that `v4l2_query_ext_ctrl.name` contains a NUL terminator and valid
+/// UTF-8 before calling `v4l::Device::control`, whose internal `Description`
+/// conversion unwraps `CStr::to_str`.
+fn query_name_is_safe_utf8(name: &[std::os::raw::c_char]) -> bool {
+    let mut bytes = [0u8; 32];
+    let mut nul_pos = None;
+    for (i, &ch) in name.iter().take(bytes.len()).enumerate() {
+        let byte = ch.to_ne_bytes()[0];
+        if byte == 0 {
+            nul_pos = Some(i);
+            break;
+        }
+        bytes[i] = byte;
+    }
+    nul_pos.is_some_and(|len| std::str::from_utf8(&bytes[..len]).is_ok())
+}
+
+fn raw_query_from_v4l2(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> RawControlQuery {
+    RawControlQuery {
+        id: query.id,
+        ctrl_type: query.type_,
+        minimum: query.minimum,
+        maximum: query.maximum,
+        step: query.step,
+        default_value: query.default_value,
+        flags: query.flags,
+        name_safe_utf8: query_name_is_safe_utf8(&query.name),
+    }
+}
+
+/// Guard `v4l::Device::control` against panicking on unknown control types or
+/// malformed driver names and skip guaranteed-unreadable controls.
+fn can_safely_read_value(query: &RawControlQuery) -> bool {
+    use v4l::v4l_sys as raw;
+
+    let unreadable_flags = raw::V4L2_CTRL_FLAG_DISABLED
+        | raw::V4L2_CTRL_FLAG_WRITE_ONLY
+        | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD;
+    let v4l_supported_type = matches!(
+        query.ctrl_type,
+        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER
+            | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER64
+            | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN
+            | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+    );
+    query.name_safe_utf8 && v4l_supported_type && (query.flags & unreadable_flags) == 0
+}
+
+fn control_value_to_i64(ctrl: &v4l::control::Control) -> Option<i64> {
+    match ctrl.value {
+        v4l::control::Value::Integer(val) => Some(val),
+        v4l::control::Value::Boolean(val) => Some(i64::from(val)),
+        _ => None,
+    }
+}
+
+fn probe_rgb_controls_with(
+    mut query: impl FnMut(u32) -> std::io::Result<RawControlQuery>,
+    mut read: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+) -> Vec<RgbControlSnapshotEntry> {
+    let mut entries = Vec::with_capacity(RGB_SNAPSHOT_CONTROLS.len());
+    for spec in RGB_SNAPSHOT_CONTROLS {
+        let Ok(meta) = query(spec.id) else {
+            continue;
+        };
+        if meta.id != spec.id {
+            continue;
+        }
+        let current = if can_safely_read_value(&meta) {
+            read(spec.id).ok().as_ref().and_then(control_value_to_i64)
+        } else {
+            None
+        };
+        entries.push(RgbControlSnapshotEntry {
+            id: spec.id,
+            key: spec.key,
+            kind: RgbControlKind::from_v4l2_type(meta.ctrl_type),
+            current,
+            default: meta.default_value,
+            minimum: meta.minimum,
+            maximum: meta.maximum,
+            step: meta.step,
+            flags: meta.flags,
+        });
+    }
+    entries
+}
+
+/// Probe the seven tuned RGB V4L2 controls on an already-opened capture device
+/// using read-only `VIDIOC_QUERY_EXT_CTRL` and `VIDIOC_G_EXT_CTRLS` ioctls.
+///
+/// Performs zero control writes. Controls not advertised by the driver are
+/// omitted from the returned vector.
+#[must_use]
+pub fn probe_rgb_controls(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
+    probe_rgb_controls_with(
+        |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
+        |id| dev.control(id),
+    )
+}
+
+/// Write-blocking or diagnostic V4L2 control flags rendered in `flags=...`.
+///
+/// Advisory UI/notification flags (`UPDATE`, `SLIDER`, `VOLATILE`) are
+/// preserved on [`RgbControlSnapshotEntry::flags`] but omitted from compact
+/// summaries so ordinary UVC controls stay quiet.
+const SNAPSHOT_FLAG_LABELS: [(u32, &str); 6] = [
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_DISABLED, "disabled"),
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_GRABBED, "grabbed"),
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_READ_ONLY, "ro"),
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_INACTIVE, "inactive"),
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_WRITE_ONLY, "wo"),
+    (v4l::v4l_sys::V4L2_CTRL_FLAG_HAS_PAYLOAD, "payload"),
+];
+
+/// Format a read-only RGB control snapshot into a compact, share-safe summary.
+///
+/// Returns `"none"` when no controls were advertised. Never includes device
+/// paths, driver strings, or serial numbers.
+#[must_use]
+pub fn format_rgb_control_snapshot(entries: &[RgbControlSnapshotEntry]) -> String {
+    if entries.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::with_capacity(entries.len().saturating_mul(28));
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(entry.key);
+        out.push('=');
+        match entry.current {
+            Some(val) => {
+                let _ = write!(out, "{val}");
+            }
+            None => out.push('?'),
+        }
+        let _ = write!(out, "(def={}", entry.default);
+        let show_range = entry.minimum < entry.maximum
+            || (matches!(entry.kind, RgbControlKind::Integer | RgbControlKind::Menu)
+                && entry.minimum <= entry.maximum);
+        if show_range {
+            let _ = write!(out, ",{}..={}", entry.minimum, entry.maximum);
+        }
+        if entry.kind == RgbControlKind::Integer && entry.step > 1 {
+            let _ = write!(out, ",step={}", entry.step);
+        }
+        let mut wrote_flag = false;
+        for (bit, label) in SNAPSHOT_FLAG_LABELS {
+            if entry.flags & bit != 0 {
+                if !wrote_flag {
+                    out.push_str(",flags=");
+                    wrote_flag = true;
+                } else {
+                    out.push('|');
+                }
+                out.push_str(label);
+            }
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`.
+///
+/// Short-circuits immediately when `irlume_common::dbglog::on()` is false so
+/// default-off runs issue zero V4L2 ioctls and perform zero allocations.
+pub(crate) fn log_rgb_control_snapshot(cam: &crate::RgbCamera) {
+    if !irlume_common::dbglog::on() {
+        return;
+    }
+    if cam.lease.require_endpoint(&cam.device).is_err() {
+        return;
+    }
+    let entries = probe_rgb_controls(&cam.dev);
+    let summary = format_rgb_control_snapshot(&entries);
+    irlume_common::dlog!(
+        "{}: rgb controls (pre-tune): {summary}",
+        crate::camera_text(&cam.device)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use v4l::v4l_sys as raw;
+
+    fn raw_query(
+        id: u32,
+        ctrl_type: u32,
+        minimum: i64,
+        maximum: i64,
+        step: u64,
+        default_value: i64,
+        flags: u32,
+    ) -> RawControlQuery {
+        RawControlQuery {
+            id,
+            ctrl_type,
+            minimum,
+            maximum,
+            step,
+            default_value,
+            flags,
+            name_safe_utf8: true,
+        }
+    }
+
+    #[test]
+    fn format_empty_snapshot_returns_none() {
+        assert_eq!(format_rgb_control_snapshot(&[]), "none");
+    }
+
+    #[test]
+    fn probe_and_format_typical_rgb_controls() {
+        let entries = probe_rgb_controls_with(
+            |id| match id {
+                crate::V4L2_CID_BACKLIGHT_COMPENSATION => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    2,
+                    1,
+                    1,
+                    raw::V4L2_CTRL_FLAG_SLIDER,
+                )),
+                crate::V4L2_CID_EXPOSURE_AUTO => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+                    0,
+                    3,
+                    1,
+                    3,
+                    raw::V4L2_CTRL_FLAG_UPDATE,
+                )),
+                crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                )),
+                crate::V4L2_CID_POWER_LINE_FREQUENCY => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+                    0,
+                    2,
+                    1,
+                    1,
+                    0,
+                )),
+                crate::V4L2_CID_AUTO_WHITE_BALANCE => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+                    0,
+                    0,
+                    0,
+                    1,
+                    raw::V4L2_CTRL_FLAG_UPDATE,
+                )),
+                // Focus auto and zoom absent on this camera.
+                _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            |id| {
+                let value = match id {
+                    crate::V4L2_CID_BACKLIGHT_COMPENSATION => v4l::control::Value::Integer(1),
+                    crate::V4L2_CID_EXPOSURE_AUTO => v4l::control::Value::Integer(3),
+                    crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY => v4l::control::Value::Boolean(true),
+                    crate::V4L2_CID_POWER_LINE_FREQUENCY => v4l::control::Value::Integer(1),
+                    crate::V4L2_CID_AUTO_WHITE_BALANCE => v4l::control::Value::Boolean(true),
+                    other => panic!("unexpected read for absent control {other:#x}"),
+                };
+                Ok(v4l::control::Control { id, value })
+            },
+        );
+
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].kind, RgbControlKind::Integer);
+        assert_eq!(entries[0].flags, raw::V4L2_CTRL_FLAG_SLIDER);
+        assert_eq!(entries[1].kind, RgbControlKind::Menu);
+        assert_eq!(entries[2].kind, RgbControlKind::Boolean);
+        assert_eq!(entries[2].current, Some(1));
+        assert_eq!(
+            format_rgb_control_snapshot(&entries),
+            "blc=1(def=1,0..=2) ae=3(def=3,0..=3) ae_prio=1(def=0,0..=1) plf=1(def=1,0..=2) awb=1(def=1)"
+        );
+    }
+
+    #[test]
+    fn probe_and_format_flags_step_and_unreadable_controls() {
+        let mut reads = Vec::new();
+        let entries = probe_rgb_controls_with(
+            |id| match id {
+                crate::V4L2_CID_BACKLIGHT_COMPENSATION => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    2,
+                    1,
+                    0,
+                    raw::V4L2_CTRL_FLAG_READ_ONLY,
+                )),
+                crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+                    0,
+                    1,
+                    1,
+                    0,
+                    raw::V4L2_CTRL_FLAG_INACTIVE,
+                )),
+                crate::V4L2_CID_FOCUS_AUTO => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+                    0,
+                    1,
+                    1,
+                    1,
+                    raw::V4L2_CTRL_FLAG_DISABLED | raw::V4L2_CTRL_FLAG_GRABBED,
+                )),
+                crate::V4L2_CID_ZOOM_ABSOLUTE => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    100,
+                    500,
+                    10,
+                    100,
+                    raw::V4L2_CTRL_FLAG_GRABBED,
+                )),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            |id| {
+                reads.push(id);
+                match id {
+                    crate::V4L2_CID_BACKLIGHT_COMPENSATION => Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::Integer(1),
+                    }),
+                    crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY => Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::Boolean(false),
+                    }),
+                    crate::V4L2_CID_ZOOM_ABSOLUTE => Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::Integer(200),
+                    }),
+                    other => panic!("disabled control {other:#x} must not be read"),
+                }
+            },
+        );
+
+        assert_eq!(
+            reads,
+            vec![
+                crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                crate::V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+                crate::V4L2_CID_ZOOM_ABSOLUTE,
+            ]
+        );
+        assert_eq!(
+            format_rgb_control_snapshot(&entries),
+            "blc=1(def=0,0..=2,flags=ro) ae_prio=0(def=0,0..=1,flags=inactive) af=?(def=1,0..=1,flags=disabled|grabbed) zoom=200(def=100,100..=500,step=10,flags=grabbed)"
+        );
+    }
+
+    #[test]
+    fn probe_guards_against_mismatched_id_bad_utf8_and_non_numeric_values() {
+        let mut reads = Vec::new();
+        let entries = probe_rgb_controls_with(
+            |id| match id {
+                // Driver returned wrong control id: must be ignored.
+                crate::V4L2_CID_BACKLIGHT_COMPENSATION => Ok(raw_query(
+                    crate::V4L2_CID_PRIVACY,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    2,
+                    1,
+                    0,
+                    0,
+                )),
+                // Malformed non-UTF-8 name: must skip v4l::Device::control read.
+                crate::V4L2_CID_EXPOSURE_AUTO => Ok(RawControlQuery {
+                    id,
+                    ctrl_type: raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+                    minimum: 0,
+                    maximum: 3,
+                    step: 1,
+                    default_value: 3,
+                    flags: 0,
+                    name_safe_utf8: false,
+                }),
+                // Write-only or payload-backed controls must not be read.
+                crate::V4L2_CID_POWER_LINE_FREQUENCY => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+                    0,
+                    3,
+                    1,
+                    3,
+                    raw::V4L2_CTRL_FLAG_WRITE_ONLY,
+                )),
+                // Read returns string payload: never logged, becomes None.
+                crate::V4L2_CID_AUTO_WHITE_BALANCE => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+                    0,
+                    1,
+                    1,
+                    1,
+                    0,
+                )),
+                // Read fails with EIO: becomes None.
+                crate::V4L2_CID_ZOOM_ABSOLUTE => Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                )),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            |id| {
+                reads.push(id);
+                match id {
+                    crate::V4L2_CID_AUTO_WHITE_BALANCE => Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::String(String::from("SENSITIVE-SERIAL")),
+                    }),
+                    crate::V4L2_CID_ZOOM_ABSOLUTE => {
+                        Err(std::io::Error::from_raw_os_error(libc::EIO))
+                    }
+                    other => panic!("unsafe or unreadable control {other:#x} must not be read"),
+                }
+            },
+        );
+
+        assert_eq!(
+            reads,
+            vec![
+                crate::V4L2_CID_AUTO_WHITE_BALANCE,
+                crate::V4L2_CID_ZOOM_ABSOLUTE,
+            ]
+        );
+        let formatted = format_rgb_control_snapshot(&entries);
+        assert!(!formatted.contains("SENSITIVE-SERIAL"));
+        assert_eq!(
+            formatted,
+            "ae=?(def=3,0..=3) plf=?(def=3,0..=3,flags=wo) awb=?(def=1,0..=1) zoom=?(def=0,0..=0)"
+        );
+    }
+
+    #[test]
+    fn query_name_utf8_guard_rejects_unterminated_and_invalid_utf8() {
+        let mut ok = [0 as std::os::raw::c_char; 32];
+        for (slot, byte) in ok.iter_mut().zip(b"Backlight Compensation\0") {
+            *slot = *byte as std::os::raw::c_char;
+        }
+        assert!(query_name_is_safe_utf8(&ok));
+
+        let unterminated = [b'A' as std::os::raw::c_char; 32];
+        assert!(!query_name_is_safe_utf8(&unterminated));
+
+        let mut bad_utf8 = [0 as std::os::raw::c_char; 32];
+        bad_utf8[0] = 0xffu8 as std::os::raw::c_char;
+        bad_utf8[1] = 0;
+        assert!(!query_name_is_safe_utf8(&bad_utf8));
+    }
+
+    #[test]
+    fn control_kind_classification_covers_all_v4l2_types() {
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER),
+            RgbControlKind::Integer
+        );
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER64),
+            RgbControlKind::Integer
+        );
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN),
+            RgbControlKind::Boolean
+        );
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU),
+            RgbControlKind::Menu
+        );
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER_MENU),
+            RgbControlKind::Menu
+        );
+        assert_eq!(
+            RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BUTTON),
+            RgbControlKind::Other(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BUTTON)
+        );
+    }
+}

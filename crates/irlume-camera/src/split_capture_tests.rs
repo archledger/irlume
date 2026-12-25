@@ -633,6 +633,101 @@ fn rgb_backlight_write_rechecks_the_lease_after_the_capability_query() {
     assert!(operation.lease().validate().is_err());
 }
 
+#[test]
+fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
+    let (disabled, enabled) = {
+        let _lock = crate::testenv::env_lock();
+        let disabled = {
+            let _off = crate::testenv::EnvGuard::set("IRLUME_RGB_BLC", "0");
+            crate::rgb_blc_enabled()
+        };
+        let enabled = {
+            let _unset = crate::testenv::EnvGuard::unset("IRLUME_RGB_BLC");
+            crate::rgb_blc_enabled()
+        };
+        (disabled, enabled)
+    };
+    assert!(!disabled);
+    assert!(enabled);
+
+    let (guard, expected) = fixture();
+    let operation = acquire(&expected);
+    let skipped = crate::apply_blc_gated(
+        disabled,
+        operation.lease(),
+        RGB,
+        -1,
+        || panic!("IRLUME_RGB_BLC=0 must not read backlight compensation"),
+        || panic!("IRLUME_RGB_BLC=0 must not query backlight capability"),
+        |_| panic!("IRLUME_RGB_BLC=0 must not write backlight compensation"),
+    );
+    assert!(skipped.is_none());
+
+    let current = Cell::new(0_i64);
+    let writes = std::cell::RefCell::new(Vec::new());
+    let applied = crate::apply_blc_gated(
+        enabled,
+        operation.lease(),
+        RGB,
+        -1,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(current.get()),
+            })
+        },
+        || Ok(backlight_capability(1)),
+        |value| {
+            writes.borrow_mut().push(value);
+            current.set(value);
+            Ok(())
+        },
+    );
+    assert_eq!(applied, Some((1, 0)));
+    assert_eq!(*writes.borrow(), [1]);
+
+    // Already at target: leaves control untouched with zero writes.
+    let already = crate::apply_blc_with(
+        operation.lease(),
+        RGB,
+        -1,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(1),
+            })
+        },
+        || Ok(backlight_capability(1)),
+        |_| panic!("BLC already at target must not write"),
+    );
+    assert!(already.is_none());
+
+    // Forward write failure: returns None without confirmation read or undo.
+    let reads = Cell::new(0usize);
+    let write_attempts = Cell::new(0usize);
+    let failed = crate::apply_blc_with(
+        operation.lease(),
+        RGB,
+        -1,
+        || {
+            reads.set(reads.get() + 1);
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(0),
+            })
+        },
+        || Ok(backlight_capability(1)),
+        |_| {
+            write_attempts.set(write_attempts.get() + 1);
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        },
+    );
+    assert!(failed.is_none());
+    assert_eq!(reads.get(), 1);
+    assert_eq!(write_attempts.get(), 1);
+    drop(guard);
+}
+
 fn backlight_capability(maximum: i64) -> v4l::v4l_sys::v4l2_query_ext_ctrl {
     // SAFETY: this V4L2 query consists only of integer scalars and arrays.
     let mut query: v4l::v4l_sys::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };

@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add an `IRLUME_RGB_BLC=0` rollback valve and `IRLUME_LOG=debug` trace
+  messages for `V4L2_CID_BACKLIGHT_COMPENSATION` tuning in RGB sessions,
+  leaving the control completely untouched with zero V4L2 ioctls when
+  disabled and logging skipped, applied, already-at-target, write-failed,
+  unconfirmed-undo, and restored transitions when debug tracing is enabled
+  (#1672).
+
 - Expand passive, read-only MIPI/ISP camera census detection across Intel,
   AMD, Qualcomm, and USBIO/LJCA platforms: add the four remaining verified
   USBIO/LJCA MIPI camera control bridges (`2ac1:20c1`, `2ac1:20c9`,

@@ -1934,6 +1934,165 @@ mod tests {
     }
 
     #[test]
+    fn raw_set_cur_fails_closed_for_dfu_denylisted_xus_and_unreadable_sysfs() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::symlink;
+
+        let _env = crate::testenv::env_lock();
+        let (_authority, _inventory, lease) = lease_fixture();
+        let session = CameraOperationSession::new(lease);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+
+        let install_sysfs = |vid: &str, pid: &str, iface: u8, desc: &[u8]| {
+            crate::hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("devices/pci0000:00/0000:00:14.0/usb3/3-5");
+                let iface_dir = usb.join(format!("3-5:1.{iface}"));
+                std::fs::create_dir_all(&iface_dir).unwrap();
+                std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+                symlink(&iface_dir, sys.join("dev/char/1:3")).unwrap();
+                std::fs::write(usb.join("idVendor"), format!("{vid}\n")).unwrap();
+                std::fs::write(usb.join("idProduct"), format!("{pid}\n")).unwrap();
+                std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+                std::fs::write(iface_dir.join("bInterfaceNumber"), format!("{iface:02x}\n"))
+                    .unwrap();
+                std::fs::write(usb.join("descriptors"), desc).unwrap();
+            })
+        };
+
+        // 1. Unreadable sysfs / non-UVC fd must fail closed even when fake_camera
+        //    is installed (zero SET_CUR ioctls).
+        {
+            let _roots = crate::hostfs::test::empty_fixture();
+            let _camera =
+                crate::ir_emitter::fake_camera::install(crate::ir_emitter::fake_camera::Camera {
+                    ..Default::default()
+                });
+            let error = crate::ir_emitter::raw::set_cur(&session, fd, 14, 6, &[1, 3, 2])
+                .expect_err("unreadable USB descriptors must fail closed");
+            assert!(error.contains("USB descriptors"), "{error}");
+            assert!(crate::ir_emitter::fake_camera::log().is_empty());
+        }
+
+        // 2. SunplusIT DFU bootloader PID 1BCF:0B1D refused even with MS-XU descriptors.
+        {
+            let _roots = install_sysfs(
+                "1bcf",
+                "0b1d",
+                2,
+                include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+            );
+            let _camera =
+                crate::ir_emitter::fake_camera::install(crate::ir_emitter::fake_camera::Camera {
+                    ..Default::default()
+                });
+            let error = crate::ir_emitter::raw::set_cur(&session, fd, 14, 6, &[1, 3, 2])
+                .expect_err("SunplusIT DFU bootloader must be refused");
+            assert!(
+                error.contains("1bcf:0b1d") && error.contains("#159"),
+                "{error}"
+            );
+            assert!(crate::ir_emitter::fake_camera::log().is_empty());
+        }
+
+        // 3. Denylisted vendor XUs (Realtek, Sonix, SunplusIT) and unresolved unit.
+        struct RawCase<'a> {
+            label: &'a str,
+            vid: &'a str,
+            pid: &'a str,
+            iface: u8,
+            desc: &'a [u8],
+            unit: u8,
+            selector: u8,
+            needle: &'a str,
+        }
+        let cases = [
+            RawCase {
+                label: "Realtek vendor command XU",
+                vid: "3277",
+                pid: "0059",
+                iface: 2,
+                desc: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+                unit: 10,
+                selector: 0x0A,
+                needle: "1229A78C",
+            },
+            RawCase {
+                label: "Sonix sole vendor XU",
+                vid: "3443",
+                pid: "c803",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors"),
+                unit: 3,
+                selector: 0x01,
+                needle: "28F03370",
+            },
+            RawCase {
+                label: "SunplusIT primary SPI flash selector",
+                vid: "5986",
+                pid: "2113",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/bison-5986-2113.descriptors"),
+                unit: 4,
+                selector: 0x0E,
+                needle: "63610682",
+            },
+            RawCase {
+                label: "unresolved unit ID",
+                vid: "3277",
+                pid: "0059",
+                iface: 2,
+                desc: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+                unit: 99,
+                selector: 1,
+                needle: "unit 99",
+            },
+        ];
+        for case in cases {
+            let _roots = install_sysfs(case.vid, case.pid, case.iface, case.desc);
+            let _camera =
+                crate::ir_emitter::fake_camera::install(crate::ir_emitter::fake_camera::Camera {
+                    ..Default::default()
+                });
+            let error =
+                crate::ir_emitter::raw::set_cur(&session, fd, case.unit, case.selector, &[1, 2])
+                    .expect_err(case.label);
+            assert!(
+                error.contains(case.needle) && error.contains("#159"),
+                "{}: {error}",
+                case.label
+            );
+            assert!(
+                crate::ir_emitter::fake_camera::log().is_empty(),
+                "{}: zero SET_CUR permitted",
+                case.label
+            );
+        }
+
+        // 4. Positive control: valid MS-XU target reaches SET_CUR cleanly.
+        {
+            let _roots = install_sysfs(
+                "3277",
+                "0059",
+                2,
+                include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+            );
+            let _camera =
+                crate::ir_emitter::fake_camera::install(crate::ir_emitter::fake_camera::Camera {
+                    ..Default::default()
+                });
+            assert_eq!(
+                crate::ir_emitter::raw::set_cur(&session, fd, 14, 6, &[1, 3, 2]),
+                Ok(())
+            );
+            assert_eq!(
+                crate::ir_emitter::fake_camera::log(),
+                vec![crate::ir_emitter::fake_camera::Request::Set(vec![1, 3, 2])]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires an operator-controlled UVC interface unbind"]
     fn production_active_pair_lease_becomes_stale_on_uvc_loss() {
         use std::io::Write;

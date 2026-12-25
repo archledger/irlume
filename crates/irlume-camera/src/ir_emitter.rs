@@ -538,6 +538,9 @@ pub(crate) fn control_is_documented(
     id: &crate::uvc_descriptor::CameraIdentity,
     ctrl: &EmitterControl,
 ) -> bool {
+    if crate::xu_safety::check_identity_write_allowed(id, ctrl.unit, ctrl.selector).is_err() {
+        return false;
+    }
     match id.microsoft_xu() {
         Some(ms) => ms.unit_id == ctrl.unit && ms.advertises(ctrl.selector),
         None => false,
@@ -1276,6 +1279,28 @@ fn validate_write_lease(fd: c_int) -> XuResult<()> {
     }
 }
 
+fn validate_write_safety(fd: c_int, unit: u8, selector: u8) -> Result<(), (XuError, String)> {
+    #[cfg(test)]
+    if fake_camera::installed() && fd < 0 {
+        return Ok(());
+    }
+    let id = crate::uvc_descriptor::identity_from_fd(fd).map_err(|err| {
+        (
+            XuError::Unresponsive(libc::ESTALE),
+            format!(
+                "refusing XU write to unit{unit}/sel{selector}: could not read the open \
+                 camera's USB descriptors ({err})"
+            ),
+        )
+    })?;
+    crate::xu_safety::check_identity_write_allowed(&id, unit, selector).map_err(|reason| {
+        (
+            XuError::Unsupported,
+            format!("refusing unsafe XU write: {reason}"),
+        )
+    })
+}
+
 fn set_cur(fd: c_int, unit: u8, selector: u8, payload: &[u8]) -> XuResult<()> {
     validate_write_lease(fd)?;
     set_cur_admitted(fd, unit, selector, payload)
@@ -1284,7 +1309,20 @@ fn set_cur(fd: c_int, unit: u8, selector: u8, payload: &[u8]) -> XuResult<()> {
 // One shared write implementation. Forward writes require whole-operation
 // admission; an owned restore checks its surviving original fd separately.
 fn set_cur_admitted(fd: c_int, unit: u8, selector: u8, payload: &[u8]) -> XuResult<()> {
-    validate_query_configuration(fd)?;
+    set_cur_admitted_checked(fd, unit, selector, payload).map_err(|(err, _)| err)
+}
+
+fn set_cur_admitted_checked(
+    fd: c_int,
+    unit: u8,
+    selector: u8,
+    payload: &[u8],
+) -> Result<(), (XuError, String)> {
+    validate_query_configuration(fd).map_err(|err| (err, err.to_string()))?;
+    if let Err((err, why)) = validate_write_safety(fd, unit, selector) {
+        irlume_common::dlog!("[ir_emitter] {why}");
+        return Err((err, why));
+    }
     let traced = std::env::var_os("IRLUME_LOG_EMITTER_WRITES")
         .is_some()
         .then(|| trace_node(fd));
@@ -1298,7 +1336,7 @@ fn set_cur_admitted(fd: c_int, unit: u8, selector: u8, payload: &[u8]) -> XuResu
     if let Some(node) = &traced {
         emit_trace(&write_outcome_trace(unit, selector, node, &result));
     }
-    result
+    result.map_err(|err| (err, err.to_string()))
 }
 
 /// Counts every write this module attempts, so a test can assert that a path
@@ -1379,7 +1417,10 @@ pub mod raw {
     /// # Errors
     ///
     /// Returns an error when the operation is stale or does not cover the open
-    /// endpoint, or when the camera refuses or does not answer the write.
+    /// endpoint, when the open descriptor's USB identity cannot be read, when
+    /// the open device or target extension unit is blocked by the `#159`
+    /// safety denylist (`crate::xu_safety`), or when the camera refuses or
+    /// does not answer the write.
     pub fn set_cur(
         operation: &CameraOperationSession,
         fd: c_int,
@@ -1387,10 +1428,10 @@ pub mod raw {
         selector: u8,
         payload: &[u8],
     ) -> Result<(), String> {
-        operation
-            .lease()
-            .run_active(|| super::set_cur(fd, unit, selector, payload))
-            .map_err(|error| error.to_string())
+        operation.lease().run_active(|| {
+            super::validate_write_lease(fd).map_err(|error| error.to_string())?;
+            super::set_cur_admitted_checked(fd, unit, selector, payload).map_err(|(_, why)| why)
+        })
     }
 }
 
@@ -1517,6 +1558,11 @@ fn write_if_different_inner(
     id: &crate::uvc_descriptor::CameraIdentity,
     before_forward_write: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<CaptureWrite, CaptureWriteError> {
+    if let Err(reason) = crate::xu_safety::check_identity_write_allowed(id, unit, selector) {
+        irlume_common::dlog!("[ir_emitter] refusing write to unit{unit}/sel{selector}: {reason}");
+        eprintln!("irlume: not driving unit{unit}/sel{selector}: {reason}");
+        return Ok(CaptureWrite::refused());
+    }
     let lock = match crate::stream_record::acquire(id) {
         Ok(lock) => Some(lock),
         // A LIVE irlume guard owns this camera. Writing anyway — even
@@ -2651,6 +2697,18 @@ fn enable_guarded(
         }
     };
 
+    if let Err(reason) = crate::xu_safety::check_dfu_device(id.vid, id.pid) {
+        irlume_common::dlog!(
+            "[ir_emitter] {}: refusing emitter operation: {reason}",
+            crate::camera_text(device)
+        );
+        eprintln!(
+            "irlume: refusing to drive the IR emitter on {}: {reason}",
+            crate::camera_text(device)
+        );
+        return Ok(StreamMode::inert());
+    }
+
     // Before anything is applied. A control an interrupted setup left changed is
     // not where its owner left it, and the value applied below would be layered
     // on top of it.
@@ -3760,6 +3818,13 @@ fn enable_metadata_opt_in_controlled(
         return None;
     }
     let unit = ms.unit_id;
+    if let Err(reason) = crate::xu_safety::check_identity_write_allowed(id, unit, selector) {
+        irlume_common::dlog!(
+            "[ir_metadata] {}: skipping MSXU 0x09 opt-in ({reason})",
+            crate::camera_text(device)
+        );
+        return None;
+    }
     match override_setting(std::env::var("IRLUME_IR_EMITTER")) {
         OverrideSetting::Disabled => return None,
         OverrideSetting::Control(ctrl) if ctrl.unit == unit && ctrl.selector == selector => {
@@ -4010,14 +4075,13 @@ mod shutdown_tests {
             std::fs::write(usb.join("idProduct"), "0002\n").unwrap();
             std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
             std::fs::write(iface.join("bInterfaceNumber"), "00\n").unwrap();
-            std::fs::write(
-                usb.join("descriptors"),
-                [
-                    18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 2, 0, 0, 1, 0, 0, 0, 1, 9, 2, 18, 0, 1,
-                    1, 0, 0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0,
-                ],
-            )
-            .unwrap();
+            let mut descriptors = vec![
+                18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 2, 0, 0, 1, 0, 0, 0, 1, 9, 2, 45, 0, 1, 1, 0,
+                0x80, 50, 9, 4, 0, 0, 0, 14, 1, 0, 0, 27, 0x24, 6, 14,
+            ];
+            descriptors.extend_from_slice(&crate::uvc_descriptor::MS_CAMERA_CONTROL_XU);
+            descriptors.extend_from_slice(&[1, 1, 1, 2, 0x20, 0x00, 0]);
+            std::fs::write(usb.join("descriptors"), descriptors).unwrap();
         });
         let camera = |port, path: &str, format| Camera {
             topology: format!("/devices/pci0000:00/0000:00:14.0/usb2/2-{port}"),
@@ -4132,6 +4196,9 @@ fn planned_action(
     // a camera that never enumerated again after unverified extension-unit
     // writes, and a control that has already failed to read back what was
     // written to it is the clearest available sign of that territory.
+    if crate::xu_safety::check_dfu_device(id.vid, id.pid).is_err() {
+        return CaptureAction::Nothing;
+    }
     if !recovery.permits_capture_write() {
         return CaptureAction::Nothing;
     }
@@ -4217,6 +4284,13 @@ pub(crate) enum OverrideRefusal {
         selector: u8,
         err: XuError,
     },
+    /// The target device or vendor extension unit selector is blocked by the
+    /// `#159` hardware safety denylist.
+    UnsafeTarget {
+        unit: u8,
+        selector: u8,
+        reason: crate::xu_safety::UnsafeXuTarget,
+    },
 }
 
 impl std::fmt::Display for OverrideRefusal {
@@ -4257,26 +4331,39 @@ impl std::fmt::Display for OverrideRefusal {
                 "unit {unit} selector {selector} did not answer a request its own descriptor \
                  says it implements ({err})"
             ),
+            Self::UnsafeTarget {
+                unit,
+                selector,
+                reason,
+            } => write!(f, "unit {unit} selector {selector} is blocked: {reason}"),
         }
     }
 }
 
-/// The descriptor half of the override's gate: the named unit must exist on this
-/// camera and advertise the named selector.
+/// The descriptor and safety-denylist half of the override's gate: the open
+/// camera must not be a USB DFU bootloader, the named unit must exist on this
+/// camera and advertise the named selector, and the resolved unit and selector
+/// must not appear on the `#159` safety denylist (`crate::xu_safety`).
 ///
-/// This is what separates a control someone read out of vendor documentation
-/// from a coordinate they guessed. It deliberately does NOT require Microsoft's
-/// camera-control GUID, which [`control_is_documented`] does: the override
-/// exists for cameras that have no Microsoft unit, so requiring one would leave
-/// it reachable only where discovery already works. A vendor unit that publishes
-/// a selector has stated the control is there. What #159 destroyed a camera by
-/// doing was writing to units and selectors nothing had published at all.
+/// This is what separates a safe vendor-documented control from a guessed
+/// coordinate or a dangerous vendor command/flash/ASIC tunnel. It deliberately
+/// does NOT require Microsoft's camera-control GUID, which
+/// [`control_is_documented`] does: the override exists for cameras whose
+/// emitter lives on a non-denylisted vendor unit, so requiring MS-XU would
+/// leave it reachable only where discovery already works.
 ///
 /// Pure, given an identity, so every refusal is tested without a camera.
 pub(crate) fn override_is_published(
     id: &crate::uvc_descriptor::CameraIdentity,
     ctrl: &EmitterControl,
 ) -> std::result::Result<(), OverrideRefusal> {
+    if let Err(reason) = crate::xu_safety::check_dfu_device(id.vid, id.pid) {
+        return Err(OverrideRefusal::UnsafeTarget {
+            unit: ctrl.unit,
+            selector: ctrl.selector,
+            reason,
+        });
+    }
     let units = id.extension_units();
     let Some(unit) = units.iter().find(|u| u.unit_id == ctrl.unit) else {
         return Err(OverrideRefusal::NoSuchUnit {
@@ -4288,6 +4375,15 @@ pub(crate) fn override_is_published(
         return Err(OverrideRefusal::NotAdvertised {
             unit: ctrl.unit,
             selector: ctrl.selector,
+        });
+    }
+    if let Err(reason) =
+        crate::xu_safety::check_identity_write_allowed(id, ctrl.unit, ctrl.selector)
+    {
+        return Err(OverrideRefusal::UnsafeTarget {
+            unit: ctrl.unit,
+            selector: ctrl.selector,
+            reason,
         });
     }
     Ok(())
@@ -4691,9 +4787,22 @@ fn check_and_apply_override_guarded(
     #[cfg(test)]
     park_inside_for_test();
 
-    // First, and before the fd is touched at all: a unit this camera does not
-    // publish is refused without a single ioctl reaching the device.
-    override_is_published(id, ctrl).map_err(GuardedApplyError::Apply)?;
+    // First, and before the fd is touched at all: DFU bootloaders, unpublished
+    // controls, and targets on the #159 safety denylist are refused without a
+    // single ioctl reaching the device.
+    if let Err(refusal) = override_is_published(id, ctrl) {
+        if let OverrideRefusal::UnsafeTarget {
+            unit,
+            selector,
+            reason,
+        } = &refusal
+        {
+            irlume_common::dlog!(
+                "[ir_emitter] refusing override unit{unit}/sel{selector}: {reason}"
+            );
+        }
+        return Err(GuardedApplyError::Apply(refusal));
+    }
 
     let (unit, selector) = (ctrl.unit, ctrl.selector);
     // Every query failure below is reported the same way for the reason
@@ -4778,6 +4887,16 @@ fn apply_known_payload_guarded(
     ctrl: &EmitterControl,
     before_forward_write: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<CaptureWrite, GuardedApplyError<XuError>> {
+    if let Err(reason) =
+        crate::xu_safety::check_identity_write_allowed(id, ctrl.unit, ctrl.selector)
+    {
+        irlume_common::dlog!(
+            "[ir_emitter] refusing built-in control unit{}/sel{}: {reason}",
+            ctrl.unit,
+            ctrl.selector
+        );
+        return Err(GuardedApplyError::Apply(XuError::Unsupported));
+    }
     if !info_allows_set(get_info(fd, ctrl.unit, ctrl.selector).map_err(GuardedApplyError::Apply)?) {
         return Err(GuardedApplyError::Apply(XuError::Unsupported));
     }
@@ -4930,6 +5049,12 @@ fn apply_device_default_guarded(
     selector: u8,
     before_forward_write: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(CaptureWrite, Vec<u8>), GuardedApplyError<XuError>> {
+    if let Err(reason) = crate::xu_safety::check_identity_write_allowed(id, unit, selector) {
+        irlume_common::dlog!(
+            "[ir_emitter] refusing configured control unit{unit}/sel{selector}: {reason}"
+        );
+        return Err(GuardedApplyError::Apply(XuError::Unsupported));
+    }
     if !info_allows_set(get_info(fd, unit, selector).map_err(GuardedApplyError::Apply)?) {
         return Err(GuardedApplyError::Apply(XuError::Unsupported));
     }
@@ -4993,6 +5118,9 @@ pub enum DiscoveryError {
     /// the privacy shutter engaged after setup began. Anything already changed
     /// was restored before this was returned.
     WriteRefused(String),
+    /// The device or candidate extension-unit control is blocked by the `#159`
+    /// hardware safety denylist, so nothing was sent to the camera.
+    UnsafeTarget(crate::xu_safety::UnsafeXuTarget),
 }
 
 impl std::fmt::Display for DiscoveryError {
@@ -5081,6 +5209,9 @@ impl std::fmt::Display for DiscoveryError {
                 "{why}; setup stopped without sending anything further, and anything it had \
                  already changed was put back"
             ),
+            Self::UnsafeTarget(reason) => {
+                write!(f, "setup refused before writing to the camera: {reason}")
+            }
         }
     }
 }
@@ -5495,6 +5626,10 @@ fn recover_pending_write_locked(
 ) -> RecoveryOutcome {
     use crate::emitter_journal as journal;
 
+    if let Err(reason) = crate::xu_safety::check_dfu_device(id.vid, id.pid) {
+        return RecoveryOutcome::Unresolved(reason.to_string());
+    }
+
     let (record_path, record) = match journal::load(id) {
         Ok(journal::Situation::Nothing) => return RecoveryOutcome::NothingPending,
         Ok(journal::Situation::Mine { path, record }) => (path, *record),
@@ -5541,7 +5676,12 @@ fn recover_pending_write_locked(
             Mismatch::DifferentCamera => RecoveryOutcome::ForAnotherCamera,
             Mismatch::OwnerStillRunning { pid } => RecoveryOutcome::OwnerStillRunning { pid },
             Mismatch::OutOfAttempts { attempts } => {
-                return spent_record_recovery(fd, &record, &record_path, attempts)
+                if let Err(reason) =
+                    crate::xu_safety::check_identity_write_allowed(id, record.unit, record.selector)
+                {
+                    return RecoveryOutcome::Unresolved(reason.to_string());
+                }
+                return spent_record_recovery(fd, &record, &record_path, attempts);
             }
             Mismatch::UnsupportedSchema { found, supported } => RecoveryOutcome::Unresolved(
                 format!("the record is schema {found} and this build implements {supported}"),
@@ -5551,6 +5691,11 @@ fn recover_pending_write_locked(
                 "the record names a control this camera does not publish".into(),
             ),
         };
+    }
+    if let Err(reason) =
+        crate::xu_safety::check_identity_write_allowed(id, record.unit, record.selector)
+    {
+        return RecoveryOutcome::Unresolved(reason.to_string());
     }
 
     // Read the control before deciding anything. A restore that is not needed is
@@ -6032,6 +6177,8 @@ pub(crate) fn discover_with_measurements<
     measure: &mut F,
     before_forward_write: &mut G,
 ) -> std::result::Result<DiscoveryOutcome, DiscoveryError> {
+    crate::xu_safety::check_dfu_device(id.vid, id.pid).map_err(DiscoveryError::UnsafeTarget)?;
+
     let ms = id
         .microsoft_xu()
         .ok_or_else(|| DiscoveryError::NoMicrosoftXu {
@@ -6072,6 +6219,8 @@ pub(crate) fn discover_with_measurements<
             tried.push(format!("selector {selector:#04x} not advertised"));
             continue;
         }
+        crate::xu_safety::check_identity_write_allowed(id, ms.unit_id, selector)
+            .map_err(DiscoveryError::UnsafeTarget)?;
         match try_documented_control(fd, id, ms.unit_id, selector, measure, before_forward_write) {
             // The lock travels with the open record: the camera stays held until
             // the configuration naming the applied control is durable, so nothing
@@ -6104,6 +6253,9 @@ pub(crate) fn discover_with_measurements<
             }
             Err(TryFailure::Journal(why)) => return Err(DiscoveryError::JournalUnwritable(why)),
             Err(TryFailure::Guard(why)) => return Err(DiscoveryError::WriteRefused(why)),
+            Err(TryFailure::UnsafeTarget(reason)) => {
+                return Err(DiscoveryError::UnsafeTarget(reason))
+            }
             // Any error at all stops everything. Only selectors the descriptor
             // advertises are reached, so a failure here is the camera
             // contradicting its own descriptor, and the errno cannot be relied
@@ -6276,6 +6428,9 @@ enum TryFailure {
     /// The caller's pre-write guard (the privacy-shutter re-check) refused the
     /// next forward write. Nothing was sent; carries the guard's own reason.
     Guard(String),
+    /// The target device or extension-unit control is blocked by the `#159`
+    /// hardware safety denylist.
+    UnsafeTarget(crate::xu_safety::UnsafeXuTarget),
 }
 
 impl From<XuError> for TryFailure {
@@ -6297,6 +6452,8 @@ fn try_documented_control<
     measure: &mut F,
     before_forward_write: &mut G,
 ) -> std::result::Result<Attempt, TryFailure> {
+    crate::xu_safety::check_identity_write_allowed(id, unit, selector)
+        .map_err(TryFailure::UnsafeTarget)?;
     if !info_allows_set(get_info(fd, unit, selector)?) {
         return Ok(Attempt::NotUsable(
             "the camera reports it does not accept a write to this control right now".into(),
@@ -12803,23 +12960,48 @@ mod tests {
         }
     }
 
-    /// The override may address a VENDOR unit, which is the whole reason it
-    /// exists: the message that advertises it prints when a camera has no
-    /// Microsoft unit at all. What it may not address is a unit or selector the
-    /// camera never published.
+    /// The override may address a safe, non-denylisted VENDOR unit, which is
+    /// the whole reason it exists: the message that advertises it prints when a
+    /// camera has no Microsoft unit at all. What it may not address is a unit
+    /// or selector the camera never published, or a vendor unit blocked by the
+    /// `#159` safety denylist.
     #[test]
     fn the_override_accepts_a_vendor_unit_but_only_one_the_camera_publishes() {
         let asus = identity(0x3277, 0x0059);
 
-        // Unit 10 on this camera's VideoControl interface is a vendor unit, not
-        // Microsoft's, and its descriptor advertises selectors 10 and 11.
-        let vendor = ctrl(10, 11, vec![1]);
-        assert_eq!(override_is_published(&asus, &vendor), Ok(()));
+        // Unit 6 on the T480 IR camera is Realtek's non-denylisted ISP XU
+        // ({26B8105A-...}), which advertises selector 0x0E (14).
+        let t480_ir = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+            0,
+            0x5986,
+            0x1141,
+            "override-safe-vendor",
+        );
+        let safe_vendor = ctrl(6, 0x0E, vec![1, 80]);
+        assert_eq!(override_is_published(&t480_ir, &safe_vendor), Ok(()));
         // The automatic paths still refuse it, and that difference is the point:
         // a vendor control is reachable only when a person names it.
         assert!(
-            !control_is_documented(&asus, &vendor),
+            !control_is_documented(&t480_ir, &safe_vendor),
             "a vendor unit must never be written without someone naming it"
+        );
+
+        // Unit 10 on the ASUS camera is Realtek's Vendor Command XU
+        // ({1229A78C-...}); even though the descriptor advertises selector 11,
+        // the #159 safety denylist refuses it.
+        let denylisted_vendor = ctrl(10, 11, vec![1]);
+        assert_eq!(
+            override_is_published(&asus, &denylisted_vendor),
+            Err(OverrideRefusal::UnsafeTarget {
+                unit: 10,
+                selector: 11,
+                reason: crate::xu_safety::UnsafeXuTarget::RealtekVendorCommandXu { selector: 11 },
+            })
+        );
+        assert!(
+            !control_is_documented(&asus, &denylisted_vendor),
+            "a denylisted vendor unit must never be written automatically"
         );
 
         // Microsoft's own unit is equally acceptable when named.
@@ -13236,6 +13418,16 @@ mod tests {
                     err: XuError::Unresponsive(libc::ETIMEDOUT),
                 },
                 vec!["14", "6", "did not answer"],
+            ),
+            (
+                OverrideRefusal::UnsafeTarget {
+                    unit: 10,
+                    selector: 11,
+                    reason: crate::xu_safety::UnsafeXuTarget::RealtekVendorCommandXu {
+                        selector: 11,
+                    },
+                },
+                vec!["10", "11", "blocked", "#159"],
             ),
         ] {
             let msg = refusal.to_string();
@@ -15249,5 +15441,965 @@ mod tests {
             region.contains("get_len_raw(self.0, unit, selector)"),
             "FdXuReportIo::get_len must use get_len_raw so 65..=256 byte payloads reach valid_report_len"
         );
+    }
+
+    // --- #159 vendor XU and DFU safety denylist integration tests ----------
+
+    fn synthetic_xu_descriptor(units: &[(u8, [u8; 16], &[u8])]) -> Vec<u8> {
+        let mut desc = vec![
+            // Device descriptor (18 B), bNumConfigurations = 1
+            18, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0xCF, 0x1B, 0x95, 0x2B, 0x00, 0x01, 0, 0, 0,
+            1, // Configuration descriptor (9 B), bConfigurationValue = 1
+            9, 0x02, 0, 0, 1, 1, 0, 0x80, 50, // VideoControl Interface 0 descriptor (9 B)
+            9, 0x04, 0, 0, 0, 0x0E, 0x01, 0, 0,
+        ];
+        for &(unit_id, guid, bm_controls) in units {
+            let num_controls = bm_controls.iter().map(|b| b.count_ones() as u8).sum::<u8>();
+            // UVC 1.5 section 3.7.2.7: bLength = 24 + bNrInPins (1) + bControlSize.
+            let b_length = u8::try_from(25 + bm_controls.len()).expect("XU fits in u8");
+            desc.push(b_length);
+            desc.push(0x24); // CS_INTERFACE
+            desc.push(0x06); // VC_EXTENSION_UNIT
+            desc.push(unit_id);
+            desc.extend_from_slice(&guid);
+            desc.push(num_controls);
+            desc.push(1); // bNrInPins
+            desc.push(1); // baSourceID[0]
+            desc.push(u8::try_from(bm_controls.len()).expect("bm_controls fits in u8"));
+            desc.extend_from_slice(bm_controls);
+            desc.push(0); // iExtension
+        }
+        desc
+    }
+
+    fn identity_from_fixture(
+        descriptors: &[u8],
+        interface_number: u8,
+        vid: u16,
+        pid: u16,
+        tag: &str,
+    ) -> crate::uvc_descriptor::CameraIdentity {
+        crate::uvc_descriptor::CameraIdentity {
+            descriptors: descriptors.to_vec(),
+            active_configuration: 1,
+            interface_number,
+            vid,
+            pid,
+            serial: None,
+            usb_devpath: format!("/devices/test/xu-safety/{tag}"),
+        }
+    }
+
+    fn writable_fake_camera(len: usize) -> fake_camera::Camera {
+        fake_camera::Camera {
+            current: vec![0; len],
+            len,
+            info: 0b0000_0011,
+            def: vec![0; len],
+            max: vec![0xFF; len],
+            min: vec![0; len],
+            res: vec![1; len],
+            ..Default::default()
+        }
+    }
+
+    /// Clears a test's keys from the process-global `override_memo()` on entry
+    /// and on drop so tests remain isolated under both parallel and
+    /// `--test-threads=1` execution.
+    struct OverrideMemoGuard {
+        keys: Vec<OverrideKey>,
+    }
+
+    impl OverrideMemoGuard {
+        fn new(keys: Vec<OverrideKey>) -> Self {
+            Self::clear(&keys);
+            Self { keys }
+        }
+
+        fn clear(keys: &[OverrideKey]) {
+            if let Ok(mut memo) = override_memo().lock() {
+                for key in keys {
+                    memo.remove(key);
+                }
+            }
+        }
+    }
+
+    impl Drop for OverrideMemoGuard {
+        fn drop(&mut self) {
+            Self::clear(&self.keys);
+        }
+    }
+
+    fn set_cur_count(requests: &[fake_camera::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|req| matches!(req, fake_camera::Request::Set(_)))
+            .count()
+    }
+
+    #[test]
+    fn apply_override_issues_zero_set_cur_for_denylisted_vendor_units_and_dfu() {
+        use crate::xu_safety::{
+            UnsafeXuTarget, HP_USB_VID, SUNPLUS_PRIMARY_XU_1, SUNPLUS_PRIMARY_XU_2,
+            SUNPLUS_PRIMARY_XU_2_SWAPPED, SUNPLUS_PRIMARY_XU_3, SUNPLUS_USB_VID,
+        };
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _lock = env_guard();
+        let file = non_uvc_fd();
+        let fd = file.as_raw_fd();
+
+        // Real committed fixtures for Sonix, Realtek, SunplusIT Primary #1,
+        // and Logitech BRIO, plus synthetic SunplusIT Primary #2 / #2-swapped
+        // / #3 and SunplusIT/HP DFU bootloader PIDs.
+        let nexigo_sonix = identity_from_fixture(
+            include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors"),
+            0,
+            0x3443,
+            0xC803,
+            "nexigo-sonix",
+        );
+        let asus_realtek = identity_from_fixture(
+            include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+            2,
+            0x3277,
+            0x0059,
+            "asus-realtek",
+        );
+        let t480_sunplus = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-2113.descriptors"),
+            0,
+            0x5986,
+            0x2113,
+            "t480-sunplus",
+        );
+        let brio = identity_from_fixture(
+            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+            0,
+            0x046D,
+            0x085E,
+            "logitech-brio",
+        );
+        let sunplus_chain_desc = synthetic_xu_descriptor(&[
+            (4, SUNPLUS_PRIMARY_XU_2, &[0xFF, 0xFF, 0xFF, 0x0F]),
+            (5, SUNPLUS_PRIMARY_XU_2_SWAPPED, &[0xFF, 0xFF, 0xFF, 0x0F]),
+            (6, SUNPLUS_PRIMARY_XU_3, &[0xFF, 0xFF, 0xFF, 0x0F]),
+        ]);
+        let sunplus_chain =
+            identity_from_fixture(&sunplus_chain_desc, 0, SUNPLUS_USB_VID, 0x2B95, "sp-chain");
+        let dfu_sunplus_0b1d = identity(SUNPLUS_USB_VID, 0x0B1D);
+        let dfu_sunplus_0b12 = identity(SUNPLUS_USB_VID, 0x0B12);
+        let dfu_hp_714b = identity(HP_USB_VID, 0x714B);
+        let dfu_hp_0761 = identity(HP_USB_VID, 0x0761);
+
+        let cases: Vec<(
+            &str,
+            &crate::uvc_descriptor::CameraIdentity,
+            EmitterControl,
+            UnsafeXuTarget,
+        )> = vec![
+            (
+                "Sonix sole XU sel 0x01",
+                &nexigo_sonix,
+                ctrl(3, 0x01, vec![0x01, 0x00, 0x00, 0x00]),
+                UnsafeXuTarget::SonixVendorXu { selector: 0x01 },
+            ),
+            (
+                "Sonix sole XU sel 0x02",
+                &nexigo_sonix,
+                ctrl(3, 0x02, vec![0x01]),
+                UnsafeXuTarget::SonixVendorXu { selector: 0x02 },
+            ),
+            (
+                "Realtek vendor command XU sel 0x0A",
+                &asus_realtek,
+                ctrl(10, 0x0A, vec![0x00, 0x82]),
+                UnsafeXuTarget::RealtekVendorCommandXu { selector: 0x0A },
+            ),
+            (
+                "Realtek vendor command XU sel 0x0B",
+                &asus_realtek,
+                ctrl(10, 0x0B, vec![0x00, 0x8A]),
+                UnsafeXuTarget::RealtekVendorCommandXu { selector: 0x0B },
+            ),
+            (
+                "SunplusIT Primary #1 DFU enable sel 0x09",
+                &t480_sunplus,
+                ctrl(4, 0x09, vec![0x01]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x09,
+                },
+            ),
+            (
+                "SunplusIT Primary #1 SPI flash sel 0x0E",
+                &t480_sunplus,
+                ctrl(4, 0x0E, vec![0, 0, 0, 0]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x0E,
+                },
+            ),
+            (
+                "SunplusIT Primary #1 SPI flash sel 0x0F",
+                &t480_sunplus,
+                ctrl(4, 0x0F, vec![0xFF; 4]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x0F,
+                },
+            ),
+            (
+                "SunplusIT Primary #1 SPI flash sel 0x16",
+                &t480_sunplus,
+                ctrl(4, 0x16, vec![0xFF; 4]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x16,
+                },
+            ),
+            (
+                "SunplusIT Primary #1 ASIC latch sel 0x02",
+                &t480_sunplus,
+                ctrl(4, 0x02, vec![0xFE, 0xFF]),
+                UnsafeXuTarget::SunplusPrimaryRawAsicSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x02,
+                },
+            ),
+            (
+                "SunplusIT Primary #1 ASIC data sel 0x03",
+                &t480_sunplus,
+                ctrl(4, 0x03, vec![0x01]),
+                UnsafeXuTarget::SunplusPrimaryRawAsicSelector {
+                    guid: SUNPLUS_PRIMARY_XU_1,
+                    selector: 0x03,
+                },
+            ),
+            (
+                "SunplusIT Primary #2 SPI flash sel 0x0E",
+                &sunplus_chain,
+                ctrl(4, 0x0E, vec![0, 0, 0, 0]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_2,
+                    selector: 0x0E,
+                },
+            ),
+            (
+                "SunplusIT Primary #2 DFU access sel 0x18",
+                &sunplus_chain,
+                ctrl(4, 0x18, vec![0x01, 0x00]),
+                UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid: SUNPLUS_PRIMARY_XU_2,
+                    selector: 0x18,
+                },
+            ),
+            (
+                "SunplusIT Primary #2-swapped ASIC sel 0x1A",
+                &sunplus_chain,
+                ctrl(5, 0x1A, vec![0, 0, 0, 0]),
+                UnsafeXuTarget::SunplusPrimaryRawAsicSelector {
+                    guid: SUNPLUS_PRIMARY_XU_2_SWAPPED,
+                    selector: 0x1A,
+                },
+            ),
+            (
+                "SunplusIT Primary #3 ASIC sel 0x1B",
+                &sunplus_chain,
+                ctrl(6, 0x1B, vec![0, 0, 0, 0]),
+                UnsafeXuTarget::SunplusPrimaryRawAsicSelector {
+                    guid: SUNPLUS_PRIMARY_XU_3,
+                    selector: 0x1B,
+                },
+            ),
+            (
+                "Logitech BRIO AIT DFU/Flash XU sel 0x03",
+                &brio,
+                ctrl(6, 0x03, vec![0x00; 8]),
+                UnsafeXuTarget::AitDfuFlashSelector { selector: 0x03 },
+            ),
+            (
+                "Logitech BRIO AIT DFU/Flash XU sel 0x04",
+                &brio,
+                ctrl(6, 0x04, vec![0x00; 8]),
+                UnsafeXuTarget::AitDfuFlashSelector { selector: 0x04 },
+            ),
+            (
+                "Logitech BRIO Raw EEPROM XU sel 0x03",
+                &brio,
+                ctrl(9, 0x03, vec![0x00; 4]),
+                UnsafeXuTarget::LogitechBrioEepromSelector { selector: 0x03 },
+            ),
+            (
+                "Logitech BRIO Raw EEPROM XU sel 0x04",
+                &brio,
+                ctrl(9, 0x04, vec![0x00; 4]),
+                UnsafeXuTarget::LogitechBrioEepromSelector { selector: 0x04 },
+            ),
+            (
+                "Logitech BRIO Device Reset XU sel 0x11",
+                &brio,
+                ctrl(11, 0x11, vec![0x01]),
+                UnsafeXuTarget::LogitechBrioDeviceResetSelector { selector: 0x11 },
+            ),
+            (
+                "SunplusIT DFU bootloader 1BCF:0B1D",
+                &dfu_sunplus_0b1d,
+                ctrl(14, 6, vec![1, 3, 2, 0, 0, 0, 0, 0, 0]),
+                UnsafeXuTarget::DfuBootloader {
+                    vid: SUNPLUS_USB_VID,
+                    pid: 0x0B1D,
+                },
+            ),
+            (
+                "SunplusIT HP 430/435 DFU bootloader 1BCF:0B12",
+                &dfu_sunplus_0b12,
+                ctrl(14, 6, vec![1, 3, 2, 0, 0, 0, 0, 0, 0]),
+                UnsafeXuTarget::DfuBootloader {
+                    vid: SUNPLUS_USB_VID,
+                    pid: 0x0B12,
+                },
+            ),
+            (
+                "HP 620/625 DFU bootloader 03F0:714B",
+                &dfu_hp_714b,
+                ctrl(14, 6, vec![1, 3, 2, 0, 0, 0, 0, 0, 0]),
+                UnsafeXuTarget::DfuBootloader {
+                    vid: HP_USB_VID,
+                    pid: 0x714B,
+                },
+            ),
+            (
+                "HP 920/925 DFU bootloader 03F0:0761",
+                &dfu_hp_0761,
+                ctrl(14, 6, vec![1, 3, 2, 0, 0, 0, 0, 0, 0]),
+                UnsafeXuTarget::DfuBootloader {
+                    vid: HP_USB_VID,
+                    pid: 0x0761,
+                },
+            ),
+        ];
+
+        let memo_keys: Vec<OverrideKey> = cases
+            .iter()
+            .filter_map(|(_, id, control, _)| override_key(fd, id, control).ok())
+            .collect();
+        let _memo_guard = OverrideMemoGuard::new(memo_keys);
+
+        for (label, id, control, expected_reason) in cases {
+            let _fake = fake_camera::install(writable_fake_camera(control.payload.len()));
+            let before = writes_attempted().load(SeqCst);
+
+            let err = check_and_apply_override(-1, id, &control)
+                .expect_err(&format!("{label}: check_and_apply_override must refuse"));
+            assert_eq!(
+                err,
+                OverrideRefusal::UnsafeTarget {
+                    unit: control.unit,
+                    selector: control.selector,
+                    reason: expected_reason,
+                },
+                "{label}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(&control.unit.to_string()), "{msg}");
+            assert!(msg.contains(&control.selector.to_string()), "{msg}");
+            assert!(msg.contains("#159"), "{msg}");
+            assert!(!msg.contains('\u{2014}'), "no em dash in {msg}");
+
+            let applied = apply_override(fd, id, &control);
+            assert_eq!(applied.outcome, Applied::Nothing, "{label}");
+            assert_eq!(
+                set_cur_count(&fake_camera::log()),
+                0,
+                "{label}: zero SET_CUR requests permitted"
+            );
+            assert!(
+                fake_camera::log().is_empty(),
+                "{label}: zero UVC queries permitted before safety refusal, saw {:?}",
+                fake_camera::log()
+            );
+            assert_eq!(
+                writes_attempted().load(SeqCst) - before,
+                0,
+                "{label}: writes_attempted must remain 0"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_override_still_allows_valid_non_denylisted_vendor_emitter_controls() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("xu-safety-allowed-override");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        // 1. Realtek ISP XU {26B8105A-...} Sel 0x0E on real T480 IR descriptors.
+        let t480_ir = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+            0,
+            0x5986,
+            0x1141,
+            "t480-isp-safe",
+        );
+        {
+            let _fake = fake_camera::install(writable_fake_camera(2));
+            let write = check_and_apply_override(-1, &t480_ir, &ctrl(6, 0x0E, vec![0x01, 0x50]))
+                .expect("Realtek ISP XU {26B8105A} sel 0x0E must remain allowed");
+            assert_eq!(write.outcome, Applied::Wrote);
+            assert_eq!(set_cur_count(&fake_camera::log()), 1);
+        }
+
+        // 2. SunplusIT isolated IR LED XU {52182091-...} Sel 0x02 under VID 1BCF
+        // on a non-DFU camera PID.
+        let sunplus_led_guid: [u8; 16] = [
+            0x91, 0x20, 0x18, 0x52, 0xD0, 0x70, 0xF5, 0x4F, 0xAC, 0xBC, 0x0D, 0x04, 0xCC, 0x5F,
+            0x5A, 0x64,
+        ];
+        let sunplus_led_desc = synthetic_xu_descriptor(&[(5, sunplus_led_guid, &[0x02])]);
+        let sunplus_led = identity_from_fixture(
+            &sunplus_led_desc,
+            0,
+            crate::xu_safety::SUNPLUS_USB_VID,
+            0x2B95,
+            "sunplus-led-safe",
+        );
+        {
+            let _fake = fake_camera::install(writable_fake_camera(1));
+            let write = check_and_apply_override(-1, &sunplus_led, &ctrl(5, 0x02, vec![0x65]))
+                .expect("SunplusIT isolated IR LED XU {52182091} sel 2 must remain allowed");
+            assert_eq!(write.outcome, Applied::Wrote);
+            assert_eq!(set_cur_count(&fake_camera::log()), 1);
+        }
+
+        // 3. Logitech BRIO non-denylisted controls: MS-XU unit 12 sel 0x06 and
+        //    AIT XU unit 6 sel 0x0A remain allowed.
+        let brio_msxu = identity_from_fixture(
+            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+            0,
+            0x046D,
+            0x085E,
+            "brio-safe-msxu",
+        );
+        {
+            let _fake = fake_camera::install(writable_fake_camera(9));
+            let write = check_and_apply_override(
+                -1,
+                &brio_msxu,
+                &ctrl(12, 0x06, vec![1, 2, 2, 0, 0, 0, 0, 0, 0]),
+            )
+            .expect("Logitech BRIO MS-XU unit 12 sel 0x06 must remain allowed");
+            assert_eq!(write.outcome, Applied::Wrote);
+            assert_eq!(set_cur_count(&fake_camera::log()), 1);
+        }
+        let brio_ait = identity_from_fixture(
+            include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+            0,
+            0x046D,
+            0x085E,
+            "brio-safe-ait",
+        );
+        {
+            let _fake = fake_camera::install(writable_fake_camera(4));
+            let write = check_and_apply_override(-1, &brio_ait, &ctrl(6, 0x0A, vec![1, 0, 0, 0]))
+                .expect("Logitech BRIO AIT XU sel 0x0A must remain allowed");
+            assert_eq!(write.outcome, Applied::Wrote);
+            assert_eq!(set_cur_count(&fake_camera::log()), 1);
+        }
+    }
+
+    #[test]
+    fn enable_issues_zero_set_cur_for_dfu_bootloader_and_denylisted_overrides() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("xu-safety-enable");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        // Use a 0660 stand-in file (st_rdev = 0:0) instead of world-writable
+        // 0666 /dev/null so emitter_journal::lock_camera trusts its permissions
+        // and enable reaches planned_action + apply_override_guarded.
+        let device_standin = fixture.root.join("fake-video-node");
+        {
+            let file = std::fs::File::create(&device_standin).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o660))
+                .unwrap();
+        }
+        let open_standin_handle = || {
+            v4l::Device::with_path(&device_standin)
+                .expect("open 0660 stand-in node")
+                .handle()
+        };
+
+        let install_sysfs_camera = |vid: &str, pid: &str, iface: u8, desc: &[u8]| {
+            crate::hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("devices/pci0000:00/0000:00:14.0/usb3/3-5");
+                let iface_dir = usb.join(format!("3-5:1.{iface}"));
+                std::fs::create_dir_all(&iface_dir).unwrap();
+                std::fs::create_dir_all(sys.join("dev/char")).unwrap();
+                // Regular file stand-in reports st_rdev = 0 -> major 0, minor 0.
+                symlink(&iface_dir, sys.join("dev/char/0:0")).unwrap();
+                std::fs::write(usb.join("idVendor"), format!("{vid}\n")).unwrap();
+                std::fs::write(usb.join("idProduct"), format!("{pid}\n")).unwrap();
+                std::fs::write(usb.join("bConfigurationValue"), "1\n").unwrap();
+                std::fs::write(iface_dir.join("bInterfaceNumber"), format!("{iface:02x}\n"))
+                    .unwrap();
+                std::fs::write(usb.join("descriptors"), desc).unwrap();
+            })
+        };
+
+        // 1. DFU bootloader 1BCF:0B1D with valid MS-XU descriptors + persisted
+        //    conf + explicit override: enable must refuse up front with 0 ioctls.
+        {
+            let _roots = install_sysfs_camera(
+                "1bcf",
+                "0b1d",
+                2,
+                include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+            );
+            let handle = open_standin_handle();
+            let id = crate::uvc_descriptor::identity_from_fd(handle.fd())
+                .expect("sysfs fixture must resolve DFU identity");
+            let _memo_guard = OverrideMemoGuard::new(
+                override_key(handle.fd(), &id, &ctrl(14, 6, vec![1; 9]))
+                    .into_iter()
+                    .collect(),
+            );
+            let conf = fixture.root.join("ir_emitter.conf");
+            std::fs::write(&conf, "1bcf:0b1d 14:6\n").unwrap();
+            let _conf_env = EnvGuard::set("IRLUME_IR_EMITTER_CONF", &conf);
+            for override_val in ["", "14:6:1,3,2,0,0,0,0,0,0"] {
+                let _ov = EnvGuard::set("IRLUME_IR_EMITTER", override_val);
+                let _fake = fake_camera::install(a_face_auth_camera());
+                let before = writes_attempted().load(SeqCst);
+                let mode = enable(open_standin_handle(), "Sunplus DFU", "/dev/irlume-test-dfu");
+                assert!(!mode.lit());
+                assert!(!mode.owns_restore());
+                assert!(fake_camera::log().is_empty());
+                assert_eq!(writes_attempted().load(SeqCst) - before, 0);
+            }
+        }
+
+        // 2. Denylisted vendor XU overrides via IRLUME_IR_EMITTER on real
+        //    Sonix, Realtek, and SunplusIT descriptor fixtures: 0 SET_CUR.
+        struct OverrideCase<'a> {
+            vid: &'a str,
+            pid: &'a str,
+            iface: u8,
+            desc: &'a [u8],
+            env_val: &'a str,
+            unit: u8,
+            selector: u8,
+            len: usize,
+        }
+        let override_cases = [
+            OverrideCase {
+                vid: "3443",
+                pid: "c803",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/nexigo-3443-c803.descriptors"),
+                env_val: "3:1:1,0,0,0",
+                unit: 3,
+                selector: 1,
+                len: 4,
+            },
+            OverrideCase {
+                vid: "3277",
+                pid: "0059",
+                iface: 2,
+                desc: include_bytes!("../tests/fixtures/asus-3277-0059.descriptors"),
+                env_val: "10:11:0,130",
+                unit: 10,
+                selector: 11,
+                len: 2,
+            },
+            OverrideCase {
+                vid: "5986",
+                pid: "2113",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/bison-5986-2113.descriptors"),
+                env_val: "4:14:0,0,0,0",
+                unit: 4,
+                selector: 14,
+                len: 4,
+            },
+            OverrideCase {
+                vid: "046d",
+                pid: "085e",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+                env_val: "6:4:0,0,0,0",
+                unit: 6,
+                selector: 4,
+                len: 4,
+            },
+            OverrideCase {
+                vid: "046d",
+                pid: "085e",
+                iface: 0,
+                desc: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors"),
+                env_val: "11:17:1",
+                unit: 11,
+                selector: 17,
+                len: 1,
+            },
+        ];
+        for case in override_cases {
+            let _roots = install_sysfs_camera(case.vid, case.pid, case.iface, case.desc);
+            let handle = open_standin_handle();
+            let id = crate::uvc_descriptor::identity_from_fd(handle.fd())
+                .expect("sysfs fixture must resolve vendor XU identity");
+            let _memo_guard = OverrideMemoGuard::new(
+                override_key(
+                    handle.fd(),
+                    &id,
+                    &ctrl(case.unit, case.selector, vec![0; case.len]),
+                )
+                .into_iter()
+                .collect(),
+            );
+            let _ov = EnvGuard::set("IRLUME_IR_EMITTER", case.env_val);
+            let _fake = fake_camera::install(writable_fake_camera(case.len));
+            let before = writes_attempted().load(SeqCst);
+            let mode = enable(handle, "Denylisted XU", "/dev/irlume-test-xu");
+            assert!(
+                !mode.lit(),
+                "override {} on {}:{} must stay inert",
+                case.env_val,
+                case.vid,
+                case.pid
+            );
+            assert!(!mode.owns_restore());
+            assert_eq!(set_cur_count(&fake_camera::log()), 0);
+            assert!(
+                fake_camera::log().is_empty(),
+                "override {} on {}:{} sent unexpected requests: {:?}",
+                case.env_val,
+                case.vid,
+                case.pid,
+                fake_camera::log()
+            );
+            assert_eq!(writes_attempted().load(SeqCst) - before, 0);
+        }
+
+        // 3. Positive control: non-denylisted Realtek ISP XU (5986:1141 unit 6
+        //    sel 0x0E) genuinely reaches fake_camera through install_sysfs_camera.
+        {
+            let _roots = install_sysfs_camera(
+                "5986",
+                "1141",
+                0,
+                include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+            );
+            let handle = open_standin_handle();
+            let id = crate::uvc_descriptor::identity_from_fd(handle.fd())
+                .expect("sysfs fixture must resolve T480 IR identity");
+            let _memo_guard = OverrideMemoGuard::new(
+                override_key(handle.fd(), &id, &ctrl(6, 0x0E, vec![1, 80]))
+                    .into_iter()
+                    .collect(),
+            );
+            let _ov = EnvGuard::set("IRLUME_IR_EMITTER", "6:14:1,80");
+            let _fake = fake_camera::install(writable_fake_camera(2));
+            let before = writes_attempted().load(SeqCst);
+            let mode = enable(handle, "T480 IR ISP", "/dev/irlume-test-t480-isp");
+            assert!(
+                mode.lit(),
+                "safe Realtek ISP override 6:14 must activate through sysfs fixture"
+            );
+            assert!(mode.owns_restore());
+            assert_eq!(set_cur_count(&fake_camera::log()), 1);
+            assert_eq!(writes_attempted().load(SeqCst) - before, 1);
+            // Drop mode while _fake and _roots are still live so restore runs cleanly.
+            drop(mode);
+            assert_eq!(fake_camera::current(), vec![0, 0]);
+        }
+
+        // 4. Automatic helpers also refuse DFU bootloader identities directly.
+        let dfu_id = identity(crate::xu_safety::SUNPLUS_USB_VID, 0x0B1D);
+        let control = ctrl(14, 6, vec![1, 3, 2, 0, 0, 0, 0, 0, 0]);
+        assert!(!control_is_documented(&dfu_id, &control));
+        assert_eq!(
+            planned_action(
+                &RecoveryOutcome::NothingPending,
+                Some(control.clone()),
+                &dfu_id
+            ),
+            CaptureAction::Nothing
+        );
+        {
+            let _fake = fake_camera::install(a_face_auth_camera());
+            assert_eq!(
+                apply_known_payload(-1, &dfu_id, &control).unwrap_err(),
+                XuError::Unsupported
+            );
+            assert_eq!(
+                apply_device_default(-1, &dfu_id, 14, 6).unwrap_err(),
+                XuError::Unsupported
+            );
+            assert!(fake_camera::log().is_empty());
+        }
+    }
+
+    #[test]
+    fn discover_issues_zero_set_cur_for_dfu_bootloader_and_denylisted_units() {
+        use crate::xu_safety::{
+            UnsafeXuTarget, HP_USB_VID, SONIX_VENDOR_XU, SUNPLUS_PRIMARY_XU_1, SUNPLUS_USB_VID,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("xu-safety-discover");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        // 1. SunplusIT (1BCF:0B1D, 1BCF:0B12) and HP (03F0:714B, 03F0:0761) DFU
+        //    bootloaders are refused before lock, journal, or ioctl.
+        for (vid, pid, expected_hex) in [
+            (SUNPLUS_USB_VID, 0x0B1D, "1bcf:0b1d"),
+            (SUNPLUS_USB_VID, 0x0B12, "1bcf:0b12"),
+            (HP_USB_VID, 0x714B, "03f0:714b"),
+            (HP_USB_VID, 0x0761, "03f0:0761"),
+        ] {
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let dfu = identity(vid, pid);
+            let before = writes_attempted().load(SeqCst);
+            let mut measured = 0usize;
+            let err = discover_with_measurements(
+                -1,
+                &dfu,
+                &mut || {
+                    measured += 1;
+                    Some(SetupMeasurement::optical(10.0))
+                },
+                &mut || Ok(()),
+            )
+            .expect_err("discover must refuse USB DFU bootloader");
+            assert_eq!(
+                err,
+                DiscoveryError::UnsafeTarget(UnsafeXuTarget::DfuBootloader { vid, pid })
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(expected_hex) && msg.contains("#159"), "{msg}");
+            assert!(!msg.contains('\u{2014}'), "no em dash in {msg}");
+            assert_eq!(measured, 0);
+            assert!(fake_camera::log().is_empty());
+            assert_eq!(writes_attempted().load(SeqCst) - before, 0);
+        }
+
+        // 2. Crafted descriptor with duplicate unit_id 14 (MS-XU + Sonix XU)
+        //    refused before any exploratory query or SET_CUR.
+        {
+            let dup_desc = synthetic_xu_descriptor(&[
+                (
+                    14,
+                    crate::uvc_descriptor::MS_CAMERA_CONTROL_XU,
+                    &[0x20, 0x01],
+                ),
+                (14, SONIX_VENDOR_XU, &[0x20, 0x01]),
+            ]);
+            let dup_id = identity_from_fixture(&dup_desc, 0, 0x3277, 0x0059, "dup-unit-discover");
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let before = writes_attempted().load(SeqCst);
+            let err = discover_with_measurements(
+                -1,
+                &dup_id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("duplicate unit colliding with Sonix XU must be refused");
+            assert_eq!(
+                err,
+                DiscoveryError::UnsafeTarget(UnsafeXuTarget::SonixVendorXu {
+                    selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                })
+            );
+            assert_eq!(set_cur_count(&fake_camera::log()), 0);
+            assert!(fake_camera::log().is_empty());
+            assert_eq!(writes_attempted().load(SeqCst) - before, 0);
+        }
+
+        // 3. Direct try_documented_control defense-in-depth rejects Realtek,
+        //    Sonix, and SunplusIT Primary flash/ASIC selectors with zero ioctls.
+        let t480_sunplus = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-2113.descriptors"),
+            0,
+            0x5986,
+            0x2113,
+            "try-sunplus",
+        );
+        {
+            let _fake = fake_camera::install(writable_fake_camera(4));
+            let err = try_documented_control(
+                -1,
+                &t480_sunplus,
+                4,
+                0x0E,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("SunplusIT SPI flash selector must fail closed");
+            assert!(matches!(
+                err,
+                TryFailure::UnsafeTarget(UnsafeXuTarget::SunplusPrimarySpiFlashSelector {
+                    guid,
+                    selector: 0x0E,
+                }) if guid == SUNPLUS_PRIMARY_XU_1
+            ));
+            assert!(fake_camera::log().is_empty());
+        }
+    }
+
+    #[test]
+    fn recover_pending_write_refuses_dfu_and_denylisted_records_including_spent() {
+        use crate::emitter_journal as journal;
+        use crate::xu_safety::{SONIX_VENDOR_XU, SUNPLUS_USB_VID};
+
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("xu-safety-recover");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        // 1. DFU bootloader PID is refused up front with zero ioctls.
+        {
+            let dfu = identity(SUNPLUS_USB_VID, 0x0B1D);
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let outcome = recover_pending_write(-1, &dfu);
+            assert!(
+                matches!(&outcome, RecoveryOutcome::Unresolved(why) if why.contains("1bcf:0b1d") && why.contains("#159")),
+                "{outcome:?}"
+            );
+            assert!(!outcome.permits_capture_write());
+            assert!(outcome.blocks_discovery());
+            assert!(fake_camera::log().is_empty());
+        }
+
+        // 2. Pending journal record (both active and spent restore_attempts)
+        //    targeting a duplicate unit colliding with Sonix XU refuses before
+        //    control_now / spent_record_recovery with zero ioctls.
+        let dup_desc = synthetic_xu_descriptor(&[
+            (
+                14,
+                crate::uvc_descriptor::MS_CAMERA_CONTROL_XU,
+                &[0x20, 0x01],
+            ),
+            (14, SONIX_VENDOR_XU, &[0x20, 0x01]),
+        ]);
+        let dup_id = identity_from_fixture(&dup_desc, 0, 0x3277, 0x0059, "recover-dup");
+        for attempts in [0, journal::MAX_RESTORE_ATTEMPTS] {
+            let record = journal::PendingWrite {
+                schema_version: journal::SCHEMA_VERSION,
+                engine_version: env!("CARGO_PKG_VERSION").to_string(),
+                descriptor_sha256: journal::fingerprint(&dup_id),
+                usb_id: dup_id.usb_id(),
+                interface_number: dup_id.interface_number,
+                unit: 14,
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                len: 9,
+                original: journal::to_hex(&[1, 3, 1, 0, 0, 0, 0, 0, 0]),
+                attempted: journal::to_hex(&[1, 3, 2, 0, 0, 0, 0, 0, 0]),
+                restore_attempts: attempts,
+                boot_id: None,
+                pid: None,
+                serial: dup_id.serial.clone(),
+                usb_devpath: dup_id.usb_devpath.clone(),
+            };
+            let path = journal::save(&record).unwrap();
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let outcome = recover_pending_write_locked(-1, &dup_id);
+            assert!(
+                matches!(&outcome, RecoveryOutcome::Unresolved(why) if why.contains("28F03370") && why.contains("#159")),
+                "attempts={attempts}: expected #159 refusal, got {outcome:?}"
+            );
+            assert!(
+                fake_camera::log().is_empty(),
+                "attempts={attempts}: zero recovery ioctls permitted, saw {:?}",
+                fake_camera::log()
+            );
+            journal::clear(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn metadata_opt_in_refuses_dfu_and_duplicate_unit_colliding_with_denylisted_xu() {
+        use crate::xu_safety::{SONIX_VENDOR_XU, SUNPLUS_USB_VID};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("xu-safety-meta-opt-in");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _emitter_unset = EnvGuard::unset("IRLUME_IR_EMITTER");
+        let _meta_unset = EnvGuard::unset("IRLUME_NO_ILLUM_META");
+
+        struct CountingIo {
+            calls: Arc<AtomicUsize>,
+        }
+        impl MetadataXuIo for CountingIo {
+            fn get_info(&self, _unit: u8, _selector: u8) -> XuResult<u8> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(0x03)
+            }
+            fn get_len(&self, _unit: u8, _selector: u8) -> XuResult<usize> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(4)
+            }
+            fn get_max(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(4096u32.to_le_bytes().to_vec())
+            }
+            fn get_cur(&self, _unit: u8, _selector: u8, _len: usize) -> XuResult<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(0u32.to_le_bytes().to_vec())
+            }
+            fn set_cur(&self, _unit: u8, _selector: u8, _data: &[u8]) -> XuResult<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let empty_proc = fixture.root.join("proc");
+        let empty_v4l = fixture.root.join("v4l");
+        std::fs::create_dir_all(&empty_proc).unwrap();
+        std::fs::create_dir_all(&empty_v4l).unwrap();
+
+        // 1. SunplusIT DFU bootloader with MS-XU advertising selector 0x09.
+        let dfu_id = identity(SUNPLUS_USB_VID, 0x0B1D);
+        // 2. Duplicate unit_id 14 (MS-XU advertising 0x09 + Sonix XU).
+        let dup_desc = synthetic_xu_descriptor(&[
+            (
+                14,
+                crate::uvc_descriptor::MS_CAMERA_CONTROL_XU,
+                &[0x20, 0x01],
+            ),
+            (14, SONIX_VENDOR_XU, &[0x20, 0x01]),
+        ]);
+        let dup_id = identity_from_fixture(&dup_desc, 0, 0x3277, 0x0059, "meta-dup");
+
+        for (label, id) in [("DFU bootloader", &dfu_id), ("duplicate Sonix XU", &dup_id)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let io: Arc<dyn MetadataXuIo> = Arc::new(CountingIo {
+                calls: Arc::clone(&calls),
+            });
+            let guard = enable_metadata_opt_in_with_io(
+                io,
+                "/dev/video-test-meta",
+                id,
+                &empty_proc,
+                &empty_v4l,
+            );
+            assert!(guard.is_none(), "{label}: metadata opt-in must refuse");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{label}: zero MetadataXuIo queries or writes permitted"
+            );
+        }
     }
 }

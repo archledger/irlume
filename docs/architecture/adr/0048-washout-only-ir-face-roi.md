@@ -232,21 +232,8 @@ ambient subtraction and ADR-0031 §4 YUYV alternation):
   entering the 5-second dequeue timeout) and `28` IR frames. Skip ROI when
   `remaining_deadline < settle_cap + costliest_sample`. Cancellation, deadline
   expiry, privacy refusal (running `stop_after_privacy_refusal`), and transport
-  errors propagate immediately.
-  - **Amended 2026-12-24 (Closed-loop early settle exit):** On `Grey8` streams
-    with a known clipping ceiling (`255` full-range / `235` limited-range) and
-    the single-use sensor-coordinate face bbox recorded by `apply_face_roi`,
-    `drain_pair_for_roi_settle` inspects raw face ROI luma and clipped pixel
-    fraction in place (zero allocation) and exits early once clipping clears to
-    `<= 0.05` (half of `IR_SATURATED_FRAC_MAX`), mean luma stays `>= 25.0`, and
-    two consecutive lit observations stabilize within `[-3.0, +1.5]` luma units
-    after a minimum pipeline-lag floor (`>= 4` `Lit` frames with `UVCM`
-    metadata, or `>= 3` completed 3-frame brightest-of-window samples without
-    `UVCM`, resetting on 4-frame metadata fallback). Adjacent `Dark`/`Lit`
-    inversion (`>= 20.0` luma) disarms early exit permanently for that settle;
-    unclassified lagging clipped frames break the clean streak; non-`Grey8`
-    formats and non-converging cameras fall back unchanged to the `12` `Lit` /
-    `24` IR / `28` frame / `1_200 ms` ceilings.
+  errors propagate immediately. (Amended 2026-12-24; see `Amendment 2026-12-24`
+  below.)
 - **Integration points:**
   - Managed concurrent authentication and `Request::VerifyTest` (ADR-0046) in
     `crates/irlume-auth/src/managed_pad.rs`.
@@ -311,3 +298,31 @@ omitted counts `Applied (settle incomplete)`).
   `authenticate_once`/`assess_prepared` scoping).
 - `scripts/check-packaging-parity.sh`: AppArmor lock-rule parity across
   `usr.bin.irlumed` and `usr.local.bin.irlumed`.
+
+## Amendment 2026-12-24: Closed-loop early settle exit
+
+Amends §7 (`drain_pair_for_roi_settle`) while keeping the original `12` `Lit` /
+`24` IR / `28` frame / `min(1_200 ms, remaining_deadline / 3)` ceilings as the
+fail-closed fallback bound:
+
+- When `apply_face_roi` returns `RoiApplyOutcome::Applied`, `IrSession` records
+  the single-use rotated sensor-coordinate face bbox (cleared on non-`Applied`,
+  `stop_after_privacy_refusal`, and `recover()`, and consumed via `.take()` by
+  `drain_pair_for_roi_settle`).
+- On `Grey8` streams with a known clipping ceiling (`255` full-range / `235`
+  limited-range), `drain_pair_for_roi_settle` samples raw face ROI mean luma
+  and clipped pixel fraction in place (`sample_grey8_roi_luma`, zero
+  allocation, honoring padded strides and sensor rotation).
+- `RoiSettleTracker` exits early once clipping clears to `<= 0.05` (half of
+  `IR_SATURATED_FRAC_MAX`), mean luma stays `>= 25.0`, and two consecutive lit
+  observations stabilize within `[-3.0, +1.5]` luma units after a minimum
+  pipeline-lag floor (`>= 4` `Lit` frames with `UVCM` metadata, or `>= 3`
+  completed three-frame brightest-of-window samples without `UVCM`, resetting
+  on the four-frame metadata fallback).
+- Fail-closed guards: strictly adjacent `Dark`/`Lit` inversion (`>= 20.0` luma)
+  disarms early exit permanently for that settle; clipped `Dark` or
+  unclassified frames break the `UVCM` clean streak; any frame exceeding `0.05`
+  clipping inside a non-`UVCM` three-frame window vetoes convergence for that
+  window even when a higher-mean clean frame is selected; absent/non-finite
+  stats reset active streak/window state; and non-`Grey8` formats or
+  non-converging streams fall back unchanged to the §7 fixed ceilings.

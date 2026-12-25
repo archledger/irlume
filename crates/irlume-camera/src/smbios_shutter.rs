@@ -100,10 +100,11 @@ fn match_lenovo_shutter_token(raw: &[u8]) -> Option<SmbiosCameraShutter> {
 /// Lenovo camera shutter classification if present.
 ///
 /// Validates the DMTF DSP0134 structure header (`type == 11`, `length >= 5`,
-/// buffer bounded to [`MAX_SMBIOS_TYPE11_BYTES`]) and walks the NUL-terminated
-/// unformatted string section up to the mandatory double-NUL terminator. Any
-/// malformed, truncated, non-Type-11, oversized, or non-Lenovo buffer returns
-/// `None`.
+/// buffer bounded to [`MAX_SMBIOS_TYPE11_BYTES`]), walks the NUL-terminated
+/// unformatted string section up to the mandatory double-NUL terminator, and
+/// verifies that the parsed string count matches the header `Count` byte at
+/// offset 4. Any malformed, truncated, count-mismatched, non-Type-11,
+/// oversized, or non-Lenovo buffer returns `None`.
 #[must_use]
 pub fn parse_smbios_type11_shutter(bytes: &[u8]) -> Option<SmbiosCameraShutter> {
     if bytes.len() > MAX_SMBIOS_TYPE11_BYTES || bytes.len() < SMBIOS_TYPE11_MIN_HEADER_LEN {
@@ -116,6 +117,10 @@ pub fn parse_smbios_type11_shutter(bytes: &[u8]) -> Option<SmbiosCameraShutter> 
     if header_len < SMBIOS_TYPE11_MIN_HEADER_LEN || bytes.len() < header_len + 2 {
         return None;
     }
+    let declared_count = usize::from(bytes[4]);
+    if declared_count == 0 {
+        return None;
+    }
 
     let mut pos = header_len;
     // Empty unformatted string-set is encoded as two NUL bytes immediately
@@ -125,9 +130,11 @@ pub fn parse_smbios_type11_shutter(bytes: &[u8]) -> Option<SmbiosCameraShutter> 
     }
 
     let mut found: Option<SmbiosCameraShutter> = None;
+    let mut parsed_count = 0usize;
     while pos < bytes.len() {
         let rel_nul = bytes[pos..].iter().position(|&b| b == 0)?;
         let segment = &bytes[pos..pos + rel_nul];
+        parsed_count += 1;
         if let Some(shutter) = match_lenovo_shutter_token(segment) {
             if let Some(previous) = found {
                 if previous != shutter {
@@ -140,7 +147,12 @@ pub fn parse_smbios_type11_shutter(bytes: &[u8]) -> Option<SmbiosCameraShutter> 
         }
         pos += rel_nul + 1;
         match bytes.get(pos) {
-            Some(&0) => return found,
+            Some(&0) => {
+                if parsed_count == declared_count {
+                    return found;
+                }
+                return None;
+            }
             Some(_) => {}
             None => return None,
         }
@@ -288,6 +300,19 @@ mod tests {
             parse_smbios_type11_shutter(&build_type11_table(&[b"CAM_ST_ME", b"CAM_ST_EL"])),
             None
         );
+
+        // Declared Count mismatch (fewer, more, or zero declared strings) -> None.
+        let mut fewer_than_declared = build_type11_table(&[b"CAM_ST_ME"]);
+        fewer_than_declared[4] = 2;
+        assert_eq!(parse_smbios_type11_shutter(&fewer_than_declared), None);
+
+        let mut more_than_declared = build_type11_table(&[b"Lenovo OEM", b"CAM_ST_ME"]);
+        more_than_declared[4] = 1;
+        assert_eq!(parse_smbios_type11_shutter(&more_than_declared), None);
+
+        let mut zero_declared = build_type11_table(&[b"CAM_ST_ME"]);
+        zero_declared[4] = 0;
+        assert_eq!(parse_smbios_type11_shutter(&zero_declared), None);
 
         // Oversized buffer (> 64 KiB) is rejected.
         let mut oversized = vec![11, 5, 0, 0, 1];

@@ -17772,7 +17772,10 @@ mod tests {
             assert!(!fake_camera::log()
                 .iter()
                 .any(|r| matches!(r, fake_camera::Request::Set(_))));
-            std::mem::forget(mode);
+            // Drop/restore must leave the displaced third-writer value untouched
+            // and free the guard cleanly (no LeakSanitizer leak).
+            mode.restore().expect("displaced restore stands down");
+            assert_eq!(fake_camera::current(), d2);
         }
 
         // 3. Privacy guard refusal blocks write with zero ioctls.
@@ -17799,7 +17802,7 @@ mod tests {
                 FaceAuthRearmOutcome::Refused("hardware privacy switch is ON".into())
             );
             assert!(fake_camera::log().is_empty());
-            std::mem::forget(mode);
+            drop(mode);
         }
 
         // 4. Non-D1 controls (IR Torch, D0 payload, vendor LED, or unarmed) are NotApplicable.
@@ -17848,7 +17851,7 @@ mod tests {
                 FaceAuthRearmOutcome::NotApplicable
             );
             assert!(fake_camera::log().is_empty());
-            std::mem::forget(mode);
+            drop(mode);
         }
 
         // 5. Check-to-write race: guard permits early check (before get_cur)
@@ -17895,7 +17898,7 @@ mod tests {
                     .any(|r| matches!(r, fake_camera::Request::Set(_))),
                 "zero SET_CUR writes when pre-write guard flips"
             );
-            std::mem::forget(mode);
+            drop(mode);
         }
     }
 

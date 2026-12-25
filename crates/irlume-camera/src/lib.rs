@@ -10604,10 +10604,13 @@ fn probed_stream_fps(
 /// what capture actually asks for (#223).
 ///
 /// Note: when running unprivileged, `/var/lib/irlume/capture-qualifications`
-/// is root-only (`0700`), so a composite USB 2.0 RGB camera that offers `NV12`
-/// and already holds a stored `ConcurrentQualified` `YUYV` record reports
-/// `NV12` unless probed as root (`sudo irlume doctor`), which observes the
-/// exact store-preserved choice `irlumed` uses.
+/// is root-only (`0700`), so
+/// `QualificationStore::has_concurrent_qualification_for_rgb_fourcc` hits
+/// `EACCES` and fails safe by preserving `YUYV`. On an unqualified composite
+/// USB 2.0 RGB camera that offers `NV12`, an unprivileged probe therefore
+/// reports `YUYV` even when `irlumed` (running as root) selects `NV12`; probe
+/// as root (`sudo irlume doctor`) to observe the exact store-aware choice
+/// `irlumed` uses.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<StreamSpec> {
     verify_pinned(device)?;
@@ -11689,6 +11692,32 @@ pub fn usb_streaming_diagnostics(device: &str) -> Option<UsbStreamingDiagnostics
     usb_streaming_diagnostics_from_context(&context)
 }
 
+/// Passively summarize shipped `/usr/share/irlume/cameras.d` profiles and how
+/// any matching schema v2 `[capture].preferred_rgb_format` applies to
+/// `rgb_device`, without opening `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
+#[must_use]
+pub fn camera_profiles_summary(rgb_device: Option<&str>) -> profiles::CameraProfilesSummary {
+    let selected_rgb = rgb_device.and_then(|device| {
+        let (identity, connection) =
+            uvc_descriptor::identity_and_connection_for_budget_hint(device).ok()?;
+        let context = uvc_descriptor::FdCameraContext {
+            identity,
+            connection,
+        };
+        Some(profiles::SelectedRgbIdentity {
+            vid: context.identity.vid,
+            pid: context.identity.pid,
+            speed_millimbps: context.connection.speed_millimbps,
+            brio_concurrent_quirk: brio_rgb_concurrent_endpoint(&context),
+        })
+    });
+    profiles::summarize_profiles_dir(
+        std::path::Path::new(profiles::DEFAULT_PROFILES_DIR),
+        selected_rgb,
+        profiles::profile_rgb_format_enabled(),
+    )
+}
+
 /// Result of evaluating USB 2.0 High-Speed periodic isochronous bandwidth for a
 /// composite RGB+IR camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11943,6 +11972,7 @@ fn negotiate_rgb_stream_via(
         .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
         .unwrap_or_default();
     let usb2_nv12_env = std::env::var("IRLUME_USB2_BANDWIDTH_NV12").ok();
+    let profile_rgb_format_enabled = profiles::profile_rgb_format_enabled();
     rgb_candidate_walk_with_bandwidth(
         device,
         &offered,
@@ -11956,6 +11986,7 @@ fn negotiate_rgb_stream_via(
             })
         },
         usb2_nv12_env.as_deref(),
+        profile_rgb_format_enabled,
         apply,
     )
 }
@@ -11979,6 +12010,7 @@ fn rgb_candidate_walk(
         profiles,
         || false,
         None,
+        true,
         apply,
     )
 }
@@ -11995,6 +12027,7 @@ fn rgb_candidate_walk_with_bandwidth(
     profiles: &[profiles::CameraProfile],
     preserve_stored_yuyv: impl FnOnce() -> bool,
     usb2_nv12_env: Option<&str>,
+    profile_rgb_format_enabled: bool,
     mut apply: impl FnMut(&Format) -> std::io::Result<Format>,
 ) -> irlume_common::Result<RgbNegotiation> {
     if let Some(fourcc) = forced_format {
@@ -12013,7 +12046,19 @@ fn rgb_candidate_walk_with_bandwidth(
     }
 
     let standard = choose_rgb_format(offered);
-    let profile_pref = profile_preferred_rgb_format(profiles, context);
+    let raw_profile_pref = profile_preferred_rgb_format(profiles, context);
+    let profile_pref = if profile_rgb_format_enabled {
+        raw_profile_pref
+    } else {
+        if let Some(suppressed) = raw_profile_pref {
+            irlume_common::dlog!(
+                "{device}: suppressing profile-preferred RGB format {} ({}=0)",
+                fourcc_str(&suppressed),
+                profiles::PROFILE_RGB_FORMAT_ENV,
+            );
+        }
+        None
+    };
     let (preferred, pref_source) = if let Some(pref) = profile_pref {
         (Some(pref), "profile-preferred")
     } else if context.is_some_and(|ctx| {
@@ -29343,6 +29388,7 @@ mod tests {
             &[],
             || false,
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29357,6 +29403,7 @@ mod tests {
             &[],
             || true,
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29375,6 +29422,7 @@ mod tests {
                 false
             },
             Some("0"),
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29399,6 +29447,7 @@ mod tests {
                 false
             },
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29494,6 +29543,7 @@ mod tests {
             &[],
             || false,
             None,
+            true,
             |fmt| {
                 calls.push(fmt.fourcc.repr);
                 if fmt.fourcc.repr == *b"NV12" {
@@ -29516,6 +29566,7 @@ mod tests {
             &[],
             || false,
             None,
+            true,
             |fmt| {
                 calls.push(fmt.fourcc.repr);
                 if fmt.fourcc.repr == *b"NV12" {
@@ -29538,6 +29589,7 @@ mod tests {
             &[],
             || false,
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29569,6 +29621,81 @@ mod tests {
             &mjpg_profile,
             || false,
             None,
+            true,
+            |fmt| Ok(*fmt),
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"MJPG");
+
+        // 10a. Rollback valve IRLUME_PROFILE_RGB_FORMAT=0 skips schema v2
+        //      preferred_rgb_format and falls through cleanly to USB 2.0 NV12,
+        //      then to compiled DECODABLE_RGB order when NV12 is disabled or
+        //      unavailable, without affecting explicit --rgb-format overrides.
+        let neg = rgb_candidate_walk_with_bandwidth(
+            "/dev/video0",
+            &offered,
+            None,
+            Some(&ctx_usb2),
+            &mjpg_profile,
+            || false,
+            None,
+            false,
+            |fmt| Ok(*fmt),
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"NV12");
+
+        let neg = rgb_candidate_walk_with_bandwidth(
+            "/dev/video0",
+            &offered,
+            None,
+            Some(&ctx_usb2),
+            &mjpg_profile,
+            || false,
+            Some("0"),
+            false,
+            |fmt| Ok(*fmt),
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+
+        let neg = rgb_candidate_walk_with_bandwidth(
+            "/dev/video0",
+            &[*b"YUYV", *b"MJPG"],
+            None,
+            Some(&ctx_usb2),
+            &mjpg_profile,
+            || false,
+            None,
+            false,
+            |fmt| Ok(*fmt),
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"YUYV");
+
+        let neg = rgb_candidate_walk_with_bandwidth(
+            "/dev/video0",
+            &[*b"MJPG"],
+            None,
+            Some(&ctx_usb2),
+            &mjpg_profile,
+            || false,
+            None,
+            false,
+            |fmt| Ok(*fmt),
+        )
+        .unwrap();
+        assert_eq!(neg.chosen, *b"MJPG");
+
+        let neg = rgb_candidate_walk_with_bandwidth(
+            "/dev/video0",
+            &offered,
+            Some(*b"MJPG"),
+            Some(&ctx_usb2),
+            &mjpg_profile,
+            || false,
+            Some("0"),
+            false,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29588,6 +29715,7 @@ mod tests {
             &yuyv_profile,
             || false,
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -29912,6 +30040,7 @@ mod tests {
             &[],
             || false,
             None,
+            true,
             |fmt| Ok(*fmt),
         )
         .unwrap();
@@ -31818,6 +31947,21 @@ mod tests {
                     assert!(
                         !line.contains(token),
                         "the sysfs reader {signature:?} must not open or stream ({token}): {line}"
+                    );
+                }
+            }
+        }
+        let profiles_src = include_str!("profiles.rs");
+        for (src, signature) in [
+            (lib, "\npub fn camera_profiles_summary("),
+            (lib, "\npub fn usb_streaming_diagnostics("),
+            (profiles_src, "\npub fn summarize_profiles_dir("),
+        ] {
+            for line in source_code_lines(source_body(src, signature)) {
+                for token in STREAMING.iter().chain(&OPENS) {
+                    assert!(
+                        !line.contains(token),
+                        "the passive reader {signature:?} must not open or stream ({token}): {line}"
                     );
                 }
             }

@@ -202,7 +202,9 @@ device measurements:
    still passes ADR-0007 context-bound capture qualification,
    `RuntimePairContract` validation, and delivered-rate floors. Per-camera
    `cameras.d/` entries remain gated on recorded `--concurrent --compare-formats`
-   and RGB PAD stability evidence per section 4 above.
+   and RGB PAD stability evidence per section 4 above. See the 2026-12-25
+   amendment below for the `IRLUME_PROFILE_RGB_FORMAT=0` rollback valve and
+   passive `irlume doctor` profile reporting.
 
 ## Amendment 2026-12-17: Opt-in IR MJPG lab capture gate (IR Phase A / IR Phase B)
 
@@ -233,3 +235,26 @@ amendment):
    - Authorizing credential release or default enablement for `MJPG` IR
      requires recorded hardware PAD stability evidence and a measurable
      exposure and clipping ceiling under ADR-0031 §4.
+
+## Amendment 2026-12-25: Profile RGB format rollback valve and doctor reporting
+
+Amends the 2026-12-16 Phase 2 preference wiring to add an operator rollback
+switch and passive diagnostic reporting without shipping any `cameras.d/*.toml`
+files (section 4 hardware PAD and latency gates remain unchanged):
+
+1. **Operator rollback valve (`IRLUME_PROFILE_RGB_FORMAT=0`):** Setting
+   `IRLUME_PROFILE_RGB_FORMAT=0` skips schema v2
+   `[capture].preferred_rgb_format` (logging via `dlog!` when an active profile
+   preference is suppressed) and falls through cleanly to automatic USB 2.0
+   `NV12` bandwidth selection and the compiled `[YUYV, NV12, MJPG]` order,
+   leaving explicit `--rgb-format` overrides and Logitech BRIO quirk
+   preservation unaffected.
+2. **Passive `irlume doctor` reporting (`camera-profiles`) and `ContextChanged`
+   guidance:** `irlume doctor` and `irlume doctor --json` passively summarize
+   loaded v1/v2 `cameras.d/` counts, ignored files and reasons (keeping valid
+   future `schema_version > 2` files at `info` per ADR-0023 §1 while warning on
+   malformed/rejected files or directory read errors), and the selected RGB
+   camera's format-preference source without opening `/dev/video*`. When
+   `capture-mode` observes `unqualified_context_changed` (such as a negotiated
+   fourcc change between `YUYV` and `MJPG`), `doctor` reports `info` and
+   directs the operator to `sudo irlume camera-tune`.

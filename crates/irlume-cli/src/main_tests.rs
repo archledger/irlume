@@ -2191,6 +2191,290 @@ fn usb_streaming_diagnostics_line_and_check_format_usb2_and_usb3() {
 }
 
 #[test]
+fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() {
+    use crate::doctor_report::State;
+    use irlume_camera::profiles::{
+        BusSpeedScope, CameraProfilesSummary, IgnoredProfileSummary, PreferredRgbFormat,
+        SelectedRgbProfilePreference,
+    };
+
+    // Clean empty directory: Info, 0 loaded.
+    let empty = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: None,
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&empty);
+    assert_eq!(state, State::Info);
+    assert_eq!(detail, "0 loaded");
+    assert!(!detail.contains('\u{2014}'));
+
+    // Active schema v2 profile preference.
+    let active = CameraProfilesSummary {
+        v1_count: 1,
+        v2_count: 2,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: Some(SelectedRgbProfilePreference::Active {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+            scope: BusSpeedScope::Usb2,
+        }),
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&active);
+    assert_eq!(state, State::Info);
+    assert!(detail.contains("3 loaded (1 v1, 2 v2)"), "{detail}");
+    assert!(
+        detail.contains("RGB format source: profile 04f2:b6bf prefers MJPG (bus: usb2)"),
+        "{detail}"
+    );
+    let line = crate::doctor::format_camera_profiles_line(state, &detail);
+    assert!(line.starts_with("[doctor] camera profiles: "), "{line}");
+    assert!(!line.contains('\u{2014}'));
+
+    // Suppressed by IRLUME_PROFILE_RGB_FORMAT=0.
+    let suppressed = CameraProfilesSummary {
+        profile_rgb_format_enabled: false,
+        selected_rgb: Some(SelectedRgbProfilePreference::SuppressedByEnv {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&suppressed);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("suppressed by IRLUME_PROFILE_RGB_FORMAT=0"),
+        "{detail}"
+    );
+
+    // Bus-speed mismatch (whole Mbps, fractional Mbps, unknown speed) and BRIO quirk preservation.
+    let mismatch = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::BusSpeedMismatch {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+            scope: BusSpeedScope::Usb2,
+            speed_millimbps: 5_000_000,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&mismatch);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("scope usb2 does not match 5000 Mbps link"),
+        "{detail}"
+    );
+
+    let mismatch_frac = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::BusSpeedMismatch {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+            scope: BusSpeedScope::Usb3,
+            speed_millimbps: 1_500,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&mismatch_frac);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("scope usb3 does not match 1.5 Mbps link"),
+        "{detail}"
+    );
+
+    let mismatch_unknown = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::BusSpeedMismatch {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+            scope: BusSpeedScope::Usb2,
+            speed_millimbps: 0,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&mismatch_unknown);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("scope usb2 does not match unknown link speed"),
+        "{detail}"
+    );
+
+    // NoRgbFormatPreference, NoMatchingProfile (enabled and env-disabled), and None env-disabled.
+    let no_pref = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
+            vid: "0001".into(),
+            pid: "0001".into(),
+            schema_version: 1,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&no_pref);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("profile 0001:0001 v1 declares no preferred_rgb_format"),
+        "{detail}"
+    );
+
+    let no_match_on = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::NoMatchingProfile),
+        profile_rgb_format_enabled: true,
+        ..empty.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&no_match_on);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("RGB format source: default (no matching profile)"),
+        "{detail}"
+    );
+
+    let no_match_off = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::NoMatchingProfile),
+        profile_rgb_format_enabled: false,
+        ..empty.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&no_match_off);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("no matching profile; IRLUME_PROFILE_RGB_FORMAT=0"),
+        "{detail}"
+    );
+
+    let none_off = CameraProfilesSummary {
+        selected_rgb: None,
+        profile_rgb_format_enabled: false,
+        ..empty.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&none_off);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("IRLUME_PROFILE_RGB_FORMAT=0 (schema v2 preferred_rgb_format disabled)"),
+        "{detail}"
+    );
+
+    // Truncation (> MAX_SHOWN) prioritizes malformed files ahead of future-schema entries.
+    let prioritized = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        ignored: vec![
+            IgnoredProfileSummary {
+                file_name: "0001-0001.toml".into(),
+                reason: "unsupported schema_version 3".into(),
+                future_schema: true,
+            },
+            IgnoredProfileSummary {
+                file_name: "0002-0002.toml".into(),
+                reason: "unsupported schema_version 3".into(),
+                future_schema: true,
+            },
+            IgnoredProfileSummary {
+                file_name: "0003-0003.toml".into(),
+                reason: "unsupported schema_version 3".into(),
+                future_schema: true,
+            },
+            IgnoredProfileSummary {
+                file_name: "0004-0004.toml".into(),
+                reason: "unsupported schema_version 3".into(),
+                future_schema: true,
+            },
+            IgnoredProfileSummary {
+                file_name: "zzzz-bad.toml".into(),
+                reason: "group- or world-writable".into(),
+                future_schema: false,
+            },
+        ],
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: None,
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&prioritized);
+    assert_eq!(state, State::Warn);
+    assert!(
+        detail.contains("5 ignored (zzzz-bad.toml: group- or world-writable"),
+        "malformed file must appear first ahead of future-schema entries: {detail}"
+    );
+    assert!(detail.contains("+1 more)"), "{detail}");
+    assert!(
+        !detail.contains("0004-0004.toml"),
+        "fourth future-schema file should be the truncated entry: {detail}"
+    );
+
+    let brio = CameraProfilesSummary {
+        selected_rgb: Some(SelectedRgbProfilePreference::BrioQuirkPreserved {
+            vid: "046d".into(),
+            pid: "085e".into(),
+            format: PreferredRgbFormat::Mjpg,
+        }),
+        ..active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&brio);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("Logitech BRIO 800x600 YUYV quirk preserved"),
+        "{detail}"
+    );
+
+    // Future schema_version ignored stays Info (ADR-0023 §1).
+    let future_only = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        ignored: vec![IgnoredProfileSummary {
+            file_name: "1234-5678.toml".into(),
+            reason: "unsupported schema_version 3 (loader supports 1 or 2)".into(),
+            future_schema: true,
+        }],
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: None,
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&future_only);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("1 ignored (1234-5678.toml: unsupported schema_version 3"),
+        "{detail}"
+    );
+
+    // Malformed ignored file warns and records `camera-profiles` check.
+    let malformed = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        ignored: vec![IgnoredProfileSummary {
+            file_name: "bad.toml".into(),
+            reason: "filename bad.toml is not <vid>-<pid>.toml\nextra".into(),
+            future_schema: false,
+        }],
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: None,
+    };
+    let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Collect);
+    crate::doctor::record_camera_profiles_check(&mut report, &malformed);
+    let checks = report.into_checks();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].id, "camera-profiles");
+    assert_eq!(checks[0].state, State::Warn);
+    let check_detail = checks[0].detail.as_deref().unwrap_or_default();
+    assert!(check_detail.contains("bad.toml:"), "{check_detail}");
+    assert!(!check_detail.contains('\n'), "single-line sanitized detail");
+
+    // Structural load error warns.
+    let load_err = CameraProfilesSummary {
+        load_error: Some("reading profiles: permission denied".into()),
+        ..empty
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&load_err);
+    assert_eq!(state, State::Warn);
+    assert!(detail.contains("could not read"), "{detail}");
+    assert!(detail.contains("permission denied"), "{detail}");
+}
+
+#[test]
 fn negotiated_stream_line_labels_human_output_without_changing_json_detail() {
     let shown = "640x480@30.00fps YUYV";
     let floor = "640x480@7.5fps";
@@ -2455,6 +2739,15 @@ fn capture_mode_report_names_the_mode_and_never_warns() {
     assert!(line.contains("daemon generation"), "{line}");
     assert!(line.contains("both streams"), "{line}");
     assert!(line.contains("camera-tune"), "{line}");
+
+    let (state, line) = capture_mode_report_line(&CaptureModeReport::ContextChanged(
+        "stored authority does not match the live context".into(),
+    ));
+    assert!(matches!(state, State::Info));
+    assert!(line.contains("stream format"), "{line}");
+    assert!(line.contains("safe sequential default"), "{line}");
+    assert!(line.contains("sudo irlume camera-tune"), "{line}");
+    assert!(!line.contains('\u{2014}'));
 }
 
 #[test]
@@ -2488,6 +2781,26 @@ fn daemon_capture_mode_states_map_without_collapsing_no_ir_or_inconclusive() {
             None,
         ),
         CaptureModeReport::Unmeasured
+    ));
+    assert!(matches!(
+        capture_mode_report_from_status(
+            "sequential",
+            "default",
+            "unqualified_context_changed",
+            Some("stored authority does not match the live context".into()),
+            None,
+        ),
+        CaptureModeReport::ContextChanged(reason) if reason.contains("does not match")
+    ));
+    assert!(matches!(
+        capture_mode_report_from_status(
+            "sequential",
+            "default",
+            "unreadable",
+            Some("permission denied".into()),
+            None,
+        ),
+        CaptureModeReport::Unreadable(reason) if reason == "permission denied"
     ));
 }
 

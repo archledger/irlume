@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add ergonomic ADR-0032 split-pair discovery, guided authorization, and TUI
+  visibility: add passive `split_pair_candidate_hint()` in `irlume-camera`
+  census output (`irlume camera census` and `irlume doctor` human output)
+  when separate internal UVC RGB and IR cameras are present regardless of
+  matching USB vendor IDs without changing Contract 1 JSON or exposing
+  privileged paths/serials, add interactive `sudo irlume split setup` over
+  the existing `SplitMutationGuard` / `AddSplitAuthorization` RPC with
+  explicit administrator confirmation and zero silent guard refresh (keeping
+  `irlume split add` intact for scripted use), and surface read-only
+  daemon-reported `split_trust` status on the TUI `Cameras` view (#1030).
+
 - Add a read-only `rgb_controls` V4L2 snapshot module (`probe_rgb_controls`,
   `format_rgb_control_snapshot`) logged once under `IRLUME_LOG=debug` before
   RGB session tuning (zero V4L2 ioctls and zero allocations when debug tracing

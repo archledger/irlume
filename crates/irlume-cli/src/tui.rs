@@ -604,6 +604,10 @@ struct HealthInfo {
     /// the field. Authoritative: the on-disk profile can exist while the daemon
     /// runs unconfined (a failed apparmor_parser load).
     apparmor: Option<String>,
+    /// Daemon-latched experimental split camera pair state (ADR-0032 amendment
+    /// 2026-10-13): `Some(true)` = enabled, `Some(false)` = disabled, `None` =
+    /// older daemon. Share-safe read-only status for the Cameras view.
+    split_trust: Option<bool>,
 }
 
 /// Template-encryption + recovery status (`RecoveryStatus`).

@@ -2378,3 +2378,156 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
     wait_enroll_done(&mut app);
     wait_live_done(&mut app);
 }
+
+#[test]
+fn cameras_view_renders_read_only_split_trust_states_without_privileged_leakage() {
+    let _guard = dead_socket();
+    let cases = [
+        (
+            Some(Some(true)),
+            "⚠ experimental (sudo irlume split status)",
+        ),
+        (Some(Some(false)), "○ disabled (sudo irlume split setup)"),
+        (Some(None), "◐ unsupported (older daemon)"),
+        (None, "◐ unobserved (see Diagnostics)"),
+    ];
+    let monochrome = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+
+    for (state, expected) in cases {
+        let mut app = live_test_app();
+        app.screen = SC_CAMERAS;
+        app.advanced = true;
+        app.recompute_visible();
+        match state {
+            Some(split_trust) => {
+                if let Some(health) = app.health.as_mut() {
+                    health.split_trust = split_trust;
+                }
+            }
+            None => {
+                app.health = None;
+            }
+        }
+        // Single-line, non-clipped rendering across minimum (80x24), narrow
+        // sidebar-adjacent (90x24), and wide (120x35) terminals.
+        for (width, height) in [(80, 24), (90, 24), (120, 35)] {
+            let text = draw_text_at(&app, width, height);
+            let split_line = text
+                .lines()
+                .find(|line| line.contains("split pairs"))
+                .unwrap_or_else(|| {
+                    panic!("missing split pairs row for {state:?} at {width}x{height}:\n{text}")
+                });
+            assert!(
+                split_line.contains(expected),
+                "split pairs row wrapped or clipped for {state:?} at {width}x{height}:\n{split_line}\nfull:\n{text}"
+            );
+            assert!(
+                !split_line.contains('…'),
+                "split pairs row must not clip at {width}x{height}: {split_line}"
+            );
+            assert!(!text.contains("split1;"), "{text}");
+            assert!(!text.contains("0000:00:"), "{text}");
+        }
+        // Verify semantic color degrades cleanly under NO_COLOR while keeping
+        // the glyph/text label self-sufficient.
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| app.draw_cameras(f, f.area())).unwrap();
+        let rendered_text = rendered(&term);
+        let y = rendered_text
+            .lines()
+            .position(|line| line.contains("split pairs"))
+            .unwrap() as u16;
+        if state == Some(Some(true)) {
+            let x = rendered_text
+                .lines()
+                .nth(y as usize)
+                .unwrap()
+                .chars()
+                .position(|c| c == '⚠')
+                .unwrap() as u16;
+            let expected_fg = if monochrome { Color::Reset } else { th().warn };
+            assert_eq!(term.backend().buffer()[(x, y)].fg, expected_fg);
+        }
+        // Cameras view remains strictly read-only for split pairs: no new split mutation key.
+        assert!(
+            !app.screen_actions()
+                .iter()
+                .any(|(_, label)| label.to_ascii_lowercase().contains("split")),
+            "Cameras view must not add split mutation actions: {:?}",
+            app.screen_actions()
+        );
+    }
+}
+
+#[test]
+fn light_state_gather_preserves_daemon_split_trust_from_health() {
+    let _guard = dead_socket();
+    for (case_idx, split_trust) in [Some(true), Some(false), None].into_iter().enumerate() {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-split-trust-{}-{case_idx}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut line = String::new();
+                let _ =
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line);
+                let req: Request = match serde_json::from_str(&line) {
+                    Ok(req) => req,
+                    Err(_) => continue,
+                };
+                let mut json = match req {
+                    Request::Ping => serde_json::to_string(&Response::Pong).unwrap(),
+                    Request::Health => {
+                        let reply = Response::Health {
+                            tier: "secure".into(),
+                            rgb_dev: Some("/dev/video0".into()),
+                            ir_dev: Some("/dev/video2".into()),
+                            mesh: true,
+                            adapter: false,
+                            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+                            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            apparmor: None,
+                            split_trust,
+                            model_cache: None,
+                            capture_blocked: None,
+                        };
+                        let mut val = serde_json::to_value(&reply).unwrap();
+                        // For the older-daemon case (None), omit split_trust
+                        // from the wire JSON altogether to prove serde default.
+                        if split_trust.is_none() {
+                            if let Some(obj) = val.get_mut("Health").and_then(|v| v.as_object_mut())
+                            {
+                                obj.remove("split_trust");
+                            }
+                        }
+                        serde_json::to_string(&val).unwrap()
+                    }
+                    _ => serde_json::to_string(&Response::Error("unsupported".into())).unwrap(),
+                };
+                json.push('\n');
+                let _ = std::io::Write::write_all(&mut stream, json.as_bytes());
+            }
+        });
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let gathered = LightState::gather("alice", None);
+        stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&path);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+        let health = gathered.health.expect("health reply must land");
+        assert_eq!(health.split_trust, split_trust, "case {case_idx}");
+    }
+}

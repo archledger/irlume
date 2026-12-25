@@ -175,6 +175,9 @@ fn push_uvc_descriptor_evidence(
     }
 }
 
+const EVIDENCE_UVC_ON_USB: &str = "driver uvcvideo on USB";
+const EVIDENCE_INTERNAL: &str = "internal";
+
 /// Classify one answering node from gathered facts. Pure, and the part worth
 /// testing: the table's every row is a rule here.
 pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
@@ -194,6 +197,7 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
     };
     let mut evidence = vec![
         match (facts.driver.as_str(), facts.on_usb) {
+            ("uvcvideo", true) => EVIDENCE_UVC_ON_USB.to_string(),
             (driver, true) => format!("driver {driver} on USB"),
             (driver, false) => format!("driver {driver}, not USB"),
         },
@@ -203,7 +207,7 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
                 if r {
                     "external".to_string()
                 } else {
-                    "internal".to_string()
+                    EVIDENCE_INTERNAL.to_string()
                 }
             },
         ),
@@ -1068,6 +1072,42 @@ pub fn render_line(entry: &CensusEntry) -> String {
         line.push_str(&entry.evidence.join(" | "));
     }
     line
+}
+
+/// Advisory human-output hint when a census contains both an unpaired internal
+/// UVC RGB camera and an unpaired internal UVC IR sensor on separate USB
+/// devices (ADR-0032). Does not require matching USB vendor IDs, so
+/// cross-vendor pairs (such as SunplusIT RGB + Realtek IR) are detected too.
+///
+/// Returns `None` when cameras are already paired on one device, when either
+/// role is absent, when an RGB candidate cannot be decoded, or when either
+/// side is external, non-UVC, or has unknown removability.
+///
+/// This text is advisory only: split pairs are never paired or activated
+/// automatically, and no device paths, serials, or controller/topology facts
+/// are exposed (ADR-0030 §4, ADR-0032 §6).
+#[must_use]
+pub fn split_pair_candidate_hint(entries: &[CensusEntry]) -> Option<&'static str> {
+    let is_internal_usb_uvc = |entry: &CensusEntry| {
+        entry.evidence.iter().any(|e| e == EVIDENCE_UVC_ON_USB)
+            && entry.evidence.iter().any(|e| e == EVIDENCE_INTERNAL)
+    };
+    let has_unpaired_internal_rgb = entries.iter().any(|entry| {
+        matches!(entry.class, CensusClass::UvcRgb { paired: false })
+            && matches!(entry.verdict, CensusVerdict::Supported(_))
+            && is_internal_usb_uvc(entry)
+    });
+    let has_unpaired_internal_ir = entries.iter().any(|entry| {
+        matches!(
+            entry.class,
+            CensusClass::UvcIr { paired: false } | CensusClass::Y8Ir
+        ) && is_internal_usb_uvc(entry)
+    });
+    (has_unpaired_internal_rgb && has_unpaired_internal_ir).then_some(
+        "Separate internal RGB and IR USB cameras detected; split pairs are not paired \
+         automatically. An administrator can inspect candidates with `sudo irlume split list` \
+         or authorize a pair with `sudo irlume split setup`.",
+    )
 }
 
 fn render_class(class: &CensusClass) -> String {
@@ -3054,5 +3094,292 @@ mod tests {
             }
         );
         assert_no_dev_path_in_entry_text(&entries[3]);
+    }
+
+    #[test]
+    fn split_pair_hint_detects_cross_vendor_and_same_vendor_unpaired_internal_pairs() {
+        let rgb_sunplus = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("5986:2113".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let ir_realtek = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("0bda:5538".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"GREY"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let ir_same_vendor = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("5986:1141".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let ir_y8 = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("0bda:5538".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"Y8  "]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+
+        for pair in [
+            vec![rgb_sunplus.clone(), ir_realtek],
+            vec![rgb_sunplus.clone(), ir_same_vendor],
+            vec![rgb_sunplus, ir_y8],
+        ] {
+            let hint = split_pair_candidate_hint(&pair)
+                .expect("unpaired internal RGB + IR must produce advisory split hint");
+            assert!(hint.contains("sudo irlume split list"), "{hint}");
+            assert!(hint.contains("sudo irlume split setup"), "{hint}");
+            assert!(
+                hint.contains("not paired automatically"),
+                "hint must clarify zero automatic pairing: {hint}"
+            );
+            // ADR-0030 §4 / ADR-0032 §6: advisory text must never leak device paths or topology.
+            assert!(!hint.contains("/dev/"), "{hint}");
+            assert!(!hint.contains("5986"), "{hint}");
+            assert!(!hint.contains("0bda"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn split_pair_hint_is_absent_for_composite_single_external_or_undecodable_cameras() {
+        let paired_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("046d:085e".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: Some(false),
+            paired: true,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let paired_ir = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("046d:085e".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"GREY"]),
+            privacy: Some(false),
+            paired: true,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        assert_eq!(
+            split_pair_candidate_hint(&[paired_rgb.clone(), paired_ir.clone()]),
+            None
+        );
+
+        let unpaired_internal_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("5986:2113".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let unpaired_internal_ir = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("0bda:5538".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"GREY"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let external_ir = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video2".into(),
+            role: Role::Ir,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("0bda:5538".into()),
+            removable: Some(true),
+            fourccs: Some(vec![*b"GREY"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let unknown_removable_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("5986:2113".into()),
+            removable: None,
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let undecodable_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "uvcvideo".into(),
+            on_usb: true,
+            usb_id: Some("5986:2113".into()),
+            removable: Some(false),
+            fourccs: Some(vec![*b"RGB3"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+
+        assert_eq!(
+            split_pair_candidate_hint(std::slice::from_ref(&unpaired_internal_rgb)),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(std::slice::from_ref(&unpaired_internal_ir)),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(&[unpaired_internal_rgb.clone(), external_ir]),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(&[unknown_removable_rgb, unpaired_internal_ir.clone()]),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(&[undecodable_rgb, unpaired_internal_ir.clone()]),
+            None
+        );
+
+        // Non-USB platform driver (amd_isp_capture) and software dummy
+        // (v4l2loopback) must not satisfy the RGB side.
+        let amd_isp_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video0".into(),
+            role: Role::Rgb,
+            driver: "amd_isp_capture".into(),
+            on_usb: false,
+            usb_id: None,
+            removable: Some(false),
+            fourccs: Some(vec![*b"NV12"]),
+            privacy: Some(false),
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        let loopback_rgb = node_entry_from_facts(&NodeFacts {
+            node: "/dev/video8".into(),
+            role: Role::Rgb,
+            driver: "v4l2loopback".into(),
+            on_usb: false,
+            usb_id: None,
+            removable: Some(false),
+            fourccs: Some(vec![*b"YUYV"]),
+            privacy: None,
+            paired: false,
+            luma_ir_check: None,
+            mjpg_ir_check: None,
+            ir_format_guids: None,
+            non_ir_overlapping_fourccs: None,
+            uvc_descriptor: None,
+        });
+        assert_eq!(
+            split_pair_candidate_hint(&[amd_isp_rgb, unpaired_internal_ir.clone()]),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(&[loopback_rgb, unpaired_internal_ir.clone()]),
+            None
+        );
+
+        // Mixed composite pair plus only one extra standalone role must not
+        // hint a split pair.
+        assert_eq!(
+            split_pair_candidate_hint(&[
+                paired_rgb.clone(),
+                paired_ir.clone(),
+                unpaired_internal_ir,
+            ]),
+            None
+        );
+        assert_eq!(
+            split_pair_candidate_hint(&[paired_rgb, paired_ir, unpaired_internal_rgb]),
+            None
+        );
     }
 }

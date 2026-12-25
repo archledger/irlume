@@ -196,6 +196,7 @@ Ordinary-only entry points and split-capable authentication emit distinct refusa
 |---|---|---|
 | `irlume split list` | for full facts | List saved authorizations and role-classified candidate sides (including when empty). Root listings include canonical `key` for `select`/`remove`; non-root listings omit keys and raw paths/identities. |
 | `irlume split status` | yes | Report store state, record count, generation, and selection resolution (digest failures still name their generation). |
+| `irlume split setup` | yes | Guided interactive authorization over the live `SplitMutationGuard` RPC: displays standalone RGB + IR candidate pairs and the exact guard, requires explicit terminal confirmation, and submits one authorization request without silently refreshing stale guards (refuses non-TTY, zero candidates, and already-configured pairs). |
 | `irlume split add --guard JSON --rgb JSON --ir JSON` | yes | Add or replace an authorization using exact displayed publication and per-side guards. |
 | `irlume split remove 'PAIRKEY'` | yes | Remove an authorization even when its cameras are disconnected. |
 | `irlume split select 'PAIRKEY' --guard JSON` | yes | Select an authorized pair after verifying displayed incarnations and facts. |
@@ -204,7 +205,7 @@ Ordinary-only entry points and split-capable authentication emit distinct refusa
 | `irlume split experimental on --yes` | yes | Save `split_camera_pairs=experimental` (applies after `systemctl restart irlumed`). |
 | `irlume split experimental off` | yes | Save `split_camera_pairs=off` (applies after daemon restart). |
 
-Start with `sudo irlume split list` (1 MiB bounded reply envelope covering the 64 KiB generation store). Copy the exact `guard` values from `candidates` into `--guard`, and each side's `facts.Root` object into `--rgb` / `--ir`:
+For interactive authorization, run `sudo irlume split setup` in a terminal to review live standalone RGB and IR candidates and confirm the exact guard before submitting one authorization request. For scripted or manual authorization, start with `sudo irlume split list` (1 MiB bounded reply envelope covering the 64 KiB generation store). Copy the exact `guard` values from `candidates` into `--guard`, and each side's `facts.Root` object into `--rgb` / `--ir`:
 
 ```json
 {"supervisor_id":"<displayed supervisor>","revision":7,"rgb":{"instance_id":"<displayed RGB instance>","generation":1,"endpoint":"/dev/video0"},"ir":{"instance_id":"<displayed IR instance>","generation":2,"endpoint":"/dev/video1"}}
@@ -273,9 +274,10 @@ SETUP & STATUS
   trace explain FILE.jsonl [--output FILE.txt]
   trace analyze FILE.jsonl [--output FILE.txt]
   deps                  verify runtime dependencies (onnxruntime, models, TPM)
-  split <list|status|add|remove|select>
-                        split camera authorizations; split --help gives JSON
-                        guard/side syntax. Status and changes require root.
+  split <list|status|setup|add|remove|select>
+                        split camera authorizations (`setup` is guided and
+                        interactive; `split --help` gives JSON guard/side
+                        syntax). Status and changes require root.
 
 ENROLLMENT & AUTH
   enroll [--name N] [--scans K] [--reset] [--add-camera]

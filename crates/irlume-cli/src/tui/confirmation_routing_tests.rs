@@ -597,6 +597,7 @@ fn health_supplies_capabilities_while_the_daemon_is_up() {
         ir_pad: Some(irlume_common::PadModelStatus::Loaded),
         version: "test".into(),
         apparmor: None,
+        split_trust: Some(false),
     };
     let caps = App::caps_from_health(&secure);
     assert!(
@@ -742,6 +743,7 @@ fn wedged_daemon_poll_short_circuits_after_ping() {
         ir_pad: None,
         version: "test".into(),
         apparmor: None,
+        split_trust: Some(false),
     });
     let start = std::time::Instant::now();
     app.refresh_light();

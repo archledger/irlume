@@ -737,6 +737,7 @@ fn run_checks_trusts_daemon_health_over_local_probes() {
         ir_pad: Some(irlume_common::PadModelStatus::Loaded),
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
+        split_trust: Some(false),
     });
     app.run_checks();
     let find = |label: &str| {
@@ -806,6 +807,7 @@ fn run_checks_flags_version_skew_and_corrupt_enrollment() {
         ir_pad: None,
         version: "0.0.1-old".into(),
         apparmor: None,
+        split_trust: None,
     });
     let mut snapshot = live_test_snapshot();
     snapshot.cameras.candidates[0].endpoint_paths =
@@ -865,6 +867,7 @@ fn run_checks_reports_only_the_pad_paths_a_missing_model_disables() {
         ir_pad: Some(irlume_common::PadModelStatus::Loaded),
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
+        split_trust: Some(false),
     });
 
     app.run_checks();
@@ -898,6 +901,7 @@ fn run_checks_treats_legacy_pad_health_as_unknown() {
         ir_pad: None,
         version: "0.11.3-legacy".into(),
         apparmor: None,
+        split_trust: None,
     });
 
     app.run_checks();

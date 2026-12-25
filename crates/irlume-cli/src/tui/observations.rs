@@ -326,9 +326,7 @@ impl LightState {
                 ir_pad,
                 version,
                 apparmor,
-                // The experimental split opt-in is status's and doctor's to
-                // report (ADR-0032, amendment 2026-10-13).
-                split_trust: _,
+                split_trust,
                 model_cache: _,
                 capture_blocked,
             }) => {
@@ -343,6 +341,7 @@ impl LightState {
                     ir_pad,
                     version,
                     apparmor,
+                    split_trust,
                 })
             }
             _ => None, // older daemon / daemon down → Repair falls back to local probes

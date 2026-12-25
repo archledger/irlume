@@ -173,6 +173,17 @@ install -Dm0644 %{SOURCE5} %{buildroot}%{_datadir}/%{name}/models/blaze_face_sho
 install -Dm0644 %{SOURCE7} %{buildroot}%{_datadir}/%{name}/models/face_landmarks_detector.tflite
 install -Dm0644 %{SOURCE8} %{buildroot}%{_datadir}/%{name}/models/liveness_vit.onnx
 install -Dm0644 %{SOURCE9} %{buildroot}%{_datadir}/%{name}/models/flir.onnx
+# Shipped per-camera profiles (ADR-0023): 0755 directory plus any regular
+# cameras.d/*.toml files at 0644 (never README.md).
+install -d -m0755 %{buildroot}%{_datadir}/%{name}/cameras.d
+for profile in cameras.d/*.toml; do
+    [ -e "$profile" ] || [ -L "$profile" ] || continue
+    if [ -L "$profile" ] || [ ! -f "$profile" ]; then
+        echo "refusing non-regular cameras.d profile: $profile" >&2
+        exit 1
+    fi
+    install -m0644 "$profile" %{buildroot}%{_datadir}/%{name}/cameras.d/
+done
 install -Dm0644 packaging/systemd/irlumed.service %{buildroot}%{_unitdir}/irlumed.service
 install -Dm0644 packaging/systemd/irlumed.socket %{buildroot}%{_unitdir}/irlumed.socket
 # Self-heal wiring watcher: re-applies irlume's greeter PAM lines if a distro
@@ -333,6 +344,9 @@ restorecon /run/irlume.sock 2>/dev/null || :
 # package"; also leaves them behind on erase otherwise).
 %dir %{_datadir}/%{name}
 %dir %{_datadir}/%{name}/models
+# Own cameras.d and any shipped *.toml profiles placed there by %%install
+# (handles both the initially empty directory and populated builds).
+%{_datadir}/%{name}/cameras.d
 %dir %{_datadir}/%{name}/onnxruntime
 %dir %{_datadir}/%{name}/onnxruntime/lib
 %dir %{_datadir}/%{name}/tflite

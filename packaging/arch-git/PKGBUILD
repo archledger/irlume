@@ -191,6 +191,18 @@ package_irlume-git() {
         "$pkgdir/usr/share/irlume/models/liveness_vit.onnx"
     install -Dm0644 models/flir.onnx \
         "$pkgdir/usr/share/irlume/models/flir.onnx"
+    # Shipped per-camera profiles (ADR-0023): 0755 directory plus any regular
+    # cameras.d/*.toml files at 0644 (never README.md).
+    install -d -m0755 "$pkgdir/usr/share/irlume/cameras.d"
+    local profile
+    for profile in cameras.d/*.toml; do
+        [[ -e "$profile" || -L "$profile" ]] || continue
+        if [[ -L "$profile" || ! -f "$profile" ]]; then
+            printf '==> ERROR: non-regular cameras.d profile: %s\n' "$profile" >&2
+            return 1
+        fi
+        install -m0644 "$profile" "$pkgdir/usr/share/irlume/cameras.d/"
+    done
     install -Dm0755 "$srcdir/libtensorflowlite_c-v2.19.0-linux-x64/lib/libtensorflowlite_c.so" \
         "$pkgdir/usr/share/irlume/tflite/libtensorflowlite_c.so"
     install -Dm0644 "$srcdir/libtensorflowlite_c-v2.19.0-linux-x64/LICENSE.tensorflow" \

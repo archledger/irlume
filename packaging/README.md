@@ -14,6 +14,7 @@ own recipe. Everything the daemon does at *runtime* stays capability-detected.
 | application icon | `/usr/share/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg` |
 | `pam_irlume.so` | Fedora `/usr/lib64/security/` · Debian `/usr/lib/x86_64-linux-gnu/security/` · Arch `/usr/lib/security/` |
 | models (bundled) | `/usr/share/irlume/models/*.onnx` |
+| camera profiles (ADR-0023) | `/usr/share/irlume/cameras.d/` (`0755` dir, `*.toml` `0644`) |
 | systemd units | `/usr/lib/systemd/system/irlumed.service` + `irlume-reconcile.path`/`.service` (self-heal watcher; all families incl. PPA enable the `.path`) |
 | LSM policy | Fedora SELinux module · Debian `apparmor/usr.bin.irlumed` (path-adjusted) · Arch none |
 

@@ -103,6 +103,14 @@ contents:
     dst: /usr/share/irlume/models/liveness_vit.onnx
   - src: ../../models/flir.onnx
     dst: /usr/share/irlume/models/flir.onnx
+  # Shipped per-camera profiles (ADR-0023): 0755 directory plus any 0644
+  # cameras.d/*.toml profiles staged by build-deb.sh (never README.md).
+  - src: ../../.deb-staging/cameras.d
+    dst: /usr/share/irlume/cameras.d
+    type: tree
+    file_info:
+      owner: root
+      group: root
   # Bundled onnxruntime (>=1.24) staged by build-deb.sh
   - src: ../../.deb-staging/onnxruntime/lib/
     dst: /opt/irlume/onnxruntime/lib/

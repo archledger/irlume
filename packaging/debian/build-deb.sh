@@ -127,6 +127,24 @@ echo "$TFLITE_SHA256  $STAGE/tflite.tgz" | sha256sum -c - \
 mkdir -p "$STAGE/tflite"
 tar -xzf "$STAGE/tflite.tgz" -C "$STAGE/tflite" --strip-components=1
 fi
+# Stage shipped per-camera profiles (ADR-0023): 0755 directory plus any
+# regular cameras.d/*.toml files at 0644 (never README.md).
+install -d -m 0755 "$STAGE/cameras.d"
+for profile in "$REPO"/cameras.d/*.toml; do
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    if [[ -L "$profile" || ! -f "$profile" ]]; then
+        echo "refusing: non-regular cameras.d profile: $profile" >&2
+        exit 1
+    fi
+    install -p -m 0644 "$profile" "$STAGE/cameras.d/"
+done
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    touch -h -d "@${SOURCE_DATE_EPOCH}" "$STAGE/cameras.d"
+    for staged in "$STAGE"/cameras.d/*.toml; do
+        [[ -e "$staged" ]] || continue
+        touch -h -d "@${SOURCE_DATE_EPOCH}" "$staged"
+    done
+fi
 bash "$REPO/scripts/check-ort-runtime.sh" "$STAGE/onnxruntime"
 # The bundled runtime must respect the package's own declared floor: the
 # first published build (made on a current Fedora) needed GLIBC_2.43 and
@@ -158,9 +176,9 @@ EOF
         -e '/^contents:$/r capable-base-contents.yaml' \
         -e 's@src: ../../target/release/irlumed$@src: ../../.deb-staging/irlumed@' \
         nfpm.yaml > "$STAGE/nfpm-capable.yaml"
-    nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$partial"
+    (umask 022; nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$partial")
 else
-    nfpm package --packager deb --target "$partial"
+    (umask 022; nfpm package --packager deb --target "$partial")
 fi
 ln -- "$partial" "$target"
 echo "built $target"

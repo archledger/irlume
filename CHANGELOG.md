@@ -128,6 +128,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Allow `irlumed` read-only access to `/usr/share/irlume/cameras.d/` and
+  `/usr/share/irlume/cameras.d/*.toml` in both AppArmor profiles
+  (`packaging/apparmor/usr.bin.irlumed` and `usr.local.bin.irlumed`), fixing
+  the enforcing-mode `EACCES` split-brain where unconfined `irlume doctor`
+  read shipped profiles while confined `irlumed` failed; add `cameras.d/`
+  documentation, cross-distro packaging wiring (Debian, PPA, Fedora, Arch,
+  Arch nightly, Nix, and `scripts/install-host.sh`), packaging parity checks,
+  and CI `cameras.d/*.toml` contract validation (ADR-0023, ADR-0045).
+
 - Add human-readable KDE System Settings titles for the `camera-profiles`,
   `rgb-usb-streaming`, and `capture-blocked` doctor checks in
   `kcm/src/ui/labels.js`, with KCM test assertions and an automated CI parity

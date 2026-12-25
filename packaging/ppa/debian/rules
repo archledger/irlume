@@ -82,6 +82,16 @@ override_dh_auto_install:
 		debian/irlume/usr/share/irlume/models/liveness_vit.onnx
 	install -D -m0644 models/flir.onnx \
 		debian/irlume/usr/share/irlume/models/flir.onnx
+	# Shipped per-camera profiles (ADR-0023): 0755 directory plus any regular
+	# cameras.d/*.toml files at 0644 (never README.md).
+	install -d -m0755 debian/irlume/usr/share/irlume/cameras.d
+	for profile in cameras.d/*.toml; do \
+		[ -e "$$profile" ] || [ -L "$$profile" ] || continue; \
+		if [ -L "$$profile" ] || [ ! -f "$$profile" ]; then \
+			echo "refusing non-regular cameras.d profile: $$profile" >&2; exit 1; \
+		fi; \
+		install -m0644 "$$profile" debian/irlume/usr/share/irlume/cameras.d/ || exit 1; \
+	done
 # The machine-API JSON Schema. Fedora, Arch, Debian-nfpm and Nix all ship it and
 # the integration docs point consumers at this exact path, so a PPA install that
 # omitted it made those docs wrong for every Ubuntu user.

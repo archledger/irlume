@@ -3733,8 +3733,9 @@ fn retained_probe_burst_enabled() -> bool {
 }
 
 /// Rollback valve, house style: `IRLUME_DRAIN_RETENTION=0` disables
-/// inter-vote drain-frame retention during paired processing while leaving
-/// ADR-0021 rate amortization and startup probe-frame retention intact.
+/// inter-vote drain-frame retention during paired processing and RGB tail
+/// retention during IR Face-AE ROI settle (`drain_pair_for_roi_settle`) while
+/// leaving ADR-0021 rate amortization and startup probe-frame retention intact.
 fn drain_retention_runtime_enabled() -> bool {
     // Deliberately not cached so runtime/test toggles take effect immediately.
     !matches!(std::env::var("IRLUME_DRAIN_RETENTION"), Ok(v) if v.trim() == "0")
@@ -3776,8 +3777,10 @@ enum ProbeRetention {
     },
 }
 
-/// Bounded raw-payload ring populated only while paired processing drains
-/// live streams between bursts (ADR-0021 inter-vote drain retention).
+/// Bounded raw-payload ring populated while paired processing drains live
+/// streams between bursts (`process_pair_while_draining`) and for RGB tail
+/// retention during IR Face-AE ROI settle (`drain_pair_for_roi_settle`)
+/// (ADR-0021 inter-vote drain retention; ADR-0048 §7).
 ///
 /// Kept separate from [`ProbeRetention`] so ordinary `TrackedStream::next`
 /// calls wipe stale rings without interfering with drain-time retention, and
@@ -3958,9 +3961,11 @@ struct TrackedStream<S> {
     /// Bounded raw-payload ring populated during paired post-flush rate fill
     /// when explicitly opted in by paired auth/enroll/verify-test sessions.
     probe_retention: ProbeRetention,
-    /// Bounded raw-payload ring populated only during inter-vote paired drain
-    /// (`process_pair_while_draining`), cleared on ordinary `next()`, recovery,
-    /// errors, privacy refusal, corruption, or `clear_retained_probe_frames()`.
+    /// Bounded raw-payload ring populated during inter-vote paired drain
+    /// (`process_pair_while_draining`) and RGB tail retention during IR Face-AE
+    /// ROI settle (`drain_pair_for_roi_settle`), cleared on ordinary `next()`,
+    /// recovery, errors, privacy refusal, corruption, or
+    /// `clear_retained_probe_frames()`.
     drain_retention: DrainRetention,
     /// ADR-0021 amortization identity for this stream, when the session was
     /// created with one.
@@ -4969,10 +4974,17 @@ impl<S: ValidatedStream> TrackedStream<S> {
 
     /// Pop the next retained probe frame only after rechecking cancellation
     /// and the live dequeue boundary (including `V4L2_CID_PRIVACY` on IR
-    /// streams). Clears all remaining retained frames on refusal.
+    /// streams). Before a burst commits its first frame (`!burst_started`),
+    /// leading drain frames that crossed `MAX_RETAINED_FRAME_AGE` after
+    /// `take_retained_probe_frames` are front-trimmed cleanly (returning
+    /// `Ok(None)` if all expired so the burst falls back to fresh dequeues).
+    /// Once `burst_started` is true, expiry refuses with `TimedOut` so
+    /// non-contiguous runs cannot be spliced mid-burst. Clears all remaining
+    /// retained frames on refusal.
     fn pop_retained_probe_frame(
         &mut self,
         retained: &mut std::collections::VecDeque<RetainedFrame>,
+        burst_started: bool,
     ) -> std::io::Result<Option<RetainedFrame>> {
         if retained.is_empty() {
             return Ok(None);
@@ -4986,6 +4998,14 @@ impl<S: ValidatedStream> TrackedStream<S> {
             retained.clear();
             self.clear_retained_probe_frames();
             return Err(error);
+        }
+        if !burst_started {
+            while retained.front().is_some_and(|frame| {
+                frame.from_drain && frame.observed_at.elapsed() > MAX_RETAINED_FRAME_AGE
+            }) {
+                retained.pop_front();
+            }
+            return Ok(retained.pop_front());
         }
         // Dropping a contributor after the burst starts would splice two noncontiguous runs.
         if retained.front().is_some_and(|frame| {
@@ -11024,9 +11044,9 @@ impl<'a> RgbSession<'a> {
         drain_pair_frame(&mut self.stream, &self.cam.device)
     }
 
-    /// Consume one validated RGB frame while paired processing runs, retaining
-    /// the freshest bounded post-AE-warmup tail for the next burst (ADR-0021
-    /// inter-vote drain retention).
+    /// Consume one validated RGB frame while paired processing or IR Face-AE
+    /// ROI settle runs, retaining the freshest bounded post-AE-warmup tail for
+    /// the next burst (ADR-0021 inter-vote drain retention; ADR-0048 §7).
     pub(crate) fn discard_frame_retaining(&mut self) -> irlume_common::Result<()> {
         if let Err(error) = self.warm_up() {
             self.stream.clear_retained_probe_frames();
@@ -11179,7 +11199,7 @@ fn capture_rgb_burst_from_stream_oriented<S: ValidatedStream>(
     for _ in 0..count {
         check_endpoint()?;
         let retained_frame = stream
-            .pop_retained_probe_frame(&mut retained)
+            .pop_retained_probe_frame(&mut retained, !frames.is_empty())
             .map_err(|error| map_io(device, error))?;
         let (buf, facts, sequence, timestamp, taken, rate_evidence) =
             if let Some(frame) = retained_frame.as_ref() {
@@ -14043,7 +14063,7 @@ impl IrSession<'_> {
                 .map_err(|error| Error::Hardware(error.to_string()))?;
             stream.control.check()?;
             let retained_frame = stream
-                .pop_retained_probe_frame(&mut retained)
+                .pop_retained_probe_frame(&mut retained, !frames.is_empty())
                 .map_err(|error| map_io(device, error))?;
             let (buf, bmeta, sequence, timestamp, frame_taken, rate_evidence) =
                 if let Some(frame) = retained_frame.as_ref() {
@@ -15482,7 +15502,9 @@ pub struct RoiSettleSummary {
     pub ir_frames: u32,
     /// Camera-flagged `Lit` IR frames observed when `UVCM` metadata is active.
     pub lit_frames: u32,
-    /// Paired RGB frames discarded non-stalling to keep the RGB ring drained.
+    /// Paired RGB frames drained non-stalling to keep the RGB ring serviced
+    /// (retaining the freshest validated post-warmup tail up to `RGB_BURST`
+    /// when drain retention is enabled).
     pub rgb_frames: u32,
 }
 
@@ -15823,13 +15845,40 @@ fn drain_pair_for_roi_settle_with(
         summary.rgb_frames = summary
             .rgb_frames
             .saturating_add(drain_rgb_ready(deadline)?);
+        check_control()?;
     }
     Ok(summary)
+}
+
+fn finish_roi_settle<S, T>(
+    state: &mut S,
+    run: impl FnOnce(&mut S) -> irlume_common::Result<T>,
+    mut clear_both: impl FnMut(&mut S),
+) -> irlume_common::Result<T> {
+    clear_both(state);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(state)));
+    if !matches!(result, Ok(Ok(_))) {
+        clear_both(state);
+    }
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Drain both paired RGB and IR streams non-stalling after an inter-burst IR
 /// Face-AE ROI write so firmware auto-exposure settles before the next burst
 /// (ADR-0048 §7).
+///
+/// Clears pre-existing retained frames on both streams at entry, then retains
+/// the freshest validated post-AE-warmup RGB tail via `DrainRetention` (bounded
+/// to `RGB_BURST`, front-trimmed by `MAX_RETAINED_FRAME_AGE`, disabled by
+/// `IRLUME_DRAIN_RETENTION=0`) because ADR-0048 §2 requires a single-streaming
+/// IR VideoControl function so the IR ROI write does not perturb the
+/// independent RGB stream. IR frames stay strictly non-retaining so the
+/// post-settle burst always captures fresh post-convergence IR frames. On any
+/// error, cancellation, privacy refusal, or unwind, retained frames on both
+/// streams are cleared before returning.
 ///
 /// On `Grey8` streams with a known sensor face bbox and clipping ceiling,
 /// inspects raw face ROI saturation and mean luma in place and exits early once
@@ -15845,76 +15894,86 @@ fn drain_pair_for_roi_settle_with(
 ///
 /// Propagates cancellation (`Preempted` / `DeadlineExpired`), privacy refusal
 /// (after running IR privacy teardown), and RGB/IR transport or continuity
-/// errors (revoking the faulted role's cached rate evidence per `#1033`).
+/// errors (revoking the faulted role's cached rate evidence per `#1033`), after
+/// clearing retained frames on both streams.
 pub fn drain_pair_for_roi_settle(
     rgb: &mut RgbSession<'_>,
     ir: &mut IrSession<'_>,
     deadline: std::time::Instant,
 ) -> irlume_common::Result<RoiSettleSummary> {
-    if let Some(log) = ir.meta.as_mut() {
-        log.begin_burst();
-    }
     let sensor_bbox = ir.pending_roi_settle_sensor_bbox.take();
     let has_meta = ir.meta.is_some();
     let rgb_control = rgb.stream.control.clone();
     let ir_control = ir.stream.control.clone();
     let is_cancellation =
         |error: &Error| matches!(error, Error::Preempted(_) | Error::DeadlineExpired);
-    drain_pair_for_roi_settle_with(
-        has_meta,
-        deadline,
-        std::time::Instant::now,
-        || {
-            rgb_control.check()?;
-            ir_control.check()
-        },
-        |step_deadline| {
-            let mut count = 0u32;
-            while count < ROI_SETTLE_MAX_RGB_STEP && std::time::Instant::now() < step_deadline {
-                let ready = match rgb.median_drain_ready() {
-                    Ok(ready) => ready,
-                    Err(error) => {
-                        if !is_cancellation(&error) {
-                            rgb.invalidate_rate_evidence();
+    let mut pair = (rgb, ir);
+    finish_roi_settle(
+        &mut pair,
+        |(rgb, ir)| {
+            if let Some(log) = ir.meta.as_mut() {
+                log.begin_burst();
+            }
+            drain_pair_for_roi_settle_with(
+                has_meta,
+                deadline,
+                std::time::Instant::now,
+                || paired_processing::merge_checks(rgb_control.check(), ir_control.check()),
+                |step_deadline| {
+                    let mut count = 0u32;
+                    while count < ROI_SETTLE_MAX_RGB_STEP
+                        && std::time::Instant::now() < step_deadline
+                    {
+                        let ready = match rgb.median_drain_ready() {
+                            Ok(ready) => ready,
+                            Err(error) => {
+                                if !is_cancellation(&error) {
+                                    rgb.invalidate_rate_evidence();
+                                }
+                                return Err(error);
+                            }
+                        };
+                        if !ready {
+                            break;
                         }
-                        return Err(error);
+                        if let Err(error) = rgb.discard_frame_retaining() {
+                            if !is_cancellation(&error) {
+                                rgb.invalidate_rate_evidence();
+                            }
+                            return Err(error);
+                        }
+                        count += 1;
                     }
-                };
-                if !ready {
-                    break;
-                }
-                if let Err(error) = rgb.discard_frame() {
-                    if !is_cancellation(&error) {
-                        rgb.invalidate_rate_evidence();
+                    Ok(count)
+                },
+                |step_deadline| {
+                    let ready = match ir.wait_ready_until(step_deadline) {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            if !is_cancellation(&error) {
+                                ir.invalidate_rate_evidence();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if !ready {
+                        return Ok(RoiSettleIrStep::DeadlineExpired);
                     }
-                    return Err(error);
-                }
-                count += 1;
-            }
-            Ok(count)
+                    match ir.discard_frame_for_roi_settle(sensor_bbox) {
+                        Ok((illum, stats)) => Ok(RoiSettleIrStep::Dequeued(illum, stats)),
+                        Err(error) => {
+                            if !is_cancellation(&error) {
+                                ir.invalidate_rate_evidence();
+                            }
+                            Err(error)
+                        }
+                    }
+                },
+            )
         },
-        |step_deadline| {
-            let ready = match ir.wait_ready_until(step_deadline) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    if !is_cancellation(&error) {
-                        ir.invalidate_rate_evidence();
-                    }
-                    return Err(error);
-                }
-            };
-            if !ready {
-                return Ok(RoiSettleIrStep::DeadlineExpired);
-            }
-            match ir.discard_frame_for_roi_settle(sensor_bbox) {
-                Ok((illum, stats)) => Ok(RoiSettleIrStep::Dequeued(illum, stats)),
-                Err(error) => {
-                    if !is_cancellation(&error) {
-                        ir.invalidate_rate_evidence();
-                    }
-                    Err(error)
-                }
-            }
+        |(rgb, ir)| {
+            rgb.clear_retained_probe_frames();
+            ir.clear_retained_probe_frames();
         },
     )
 }
@@ -22651,7 +22710,7 @@ mod tests {
             .split_once("\n        }\n")
             .expect("the burst loop ends at column 8");
         let retained_pop = burst
-            .find("pop_retained_probe_frame(&mut retained)")
+            .find("pop_retained_probe_frame(&mut retained, !frames.is_empty())")
             .expect("the burst checks retained frames inside its body");
         let dequeued = burst
             .find("stream.next()")
@@ -33976,10 +34035,45 @@ mod tests {
             recover_clear < recover_check,
             "IrSession::recover must clear pending_roi_settle_sensor_bbox at entry before fallible steps"
         );
+        let finish_fn = source_body(lib, "\nfn finish_roi_settle<");
+        let finish_entry_clear = finish_fn
+            .find("clear_both(state);")
+            .expect("finish_roi_settle entry clear");
+        let finish_catch = finish_fn
+            .find("std::panic::catch_unwind(")
+            .expect("finish_roi_settle catch_unwind");
+        assert!(
+            finish_entry_clear < finish_catch
+                && finish_fn[finish_catch..].contains("clear_both(state);"),
+            "finish_roi_settle must clear retained frames on entry and on any error or unwind"
+        );
         let settle_fn = source_body(lib, "\npub fn drain_pair_for_roi_settle(");
         assert!(
             settle_fn.contains("ir.pending_roi_settle_sensor_bbox.take()"),
             "drain_pair_for_roi_settle must consume pending_roi_settle_sensor_bbox via take()"
+        );
+        let finish_pos = settle_fn
+            .find("finish_roi_settle(")
+            .expect("finish_roi_settle guard");
+        assert!(
+            settle_fn.contains("paired_processing::merge_checks(rgb_control.check(), ir_control.check())"),
+            "drain_pair_for_roi_settle must merge RGB and IR control checks with Preempted precedence"
+        );
+        assert!(
+            settle_fn.contains("rgb.discard_frame_retaining()")
+                && !settle_fn.contains("rgb.discard_frame()"),
+            "drain_pair_for_roi_settle must retain RGB tail via discard_frame_retaining"
+        );
+        assert!(
+            settle_fn.contains("ir.discard_frame_for_roi_settle(sensor_bbox)")
+                && !settle_fn.contains("ir.discard_frame_retaining()"),
+            "drain_pair_for_roi_settle must keep IR strictly non-retaining"
+        );
+        let cleanup_tail = &settle_fn[finish_pos..];
+        assert!(
+            cleanup_tail.contains("rgb.clear_retained_probe_frames();")
+                && cleanup_tail.contains("ir.clear_retained_probe_frames();"),
+            "drain_pair_for_roi_settle must clear both streams on entry, error, cancellation, privacy refusal, or unwind"
         );
         let discard_body = source_body(
             &lib[ir_impl_idx..],

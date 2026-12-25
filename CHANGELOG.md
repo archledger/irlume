@@ -11,7 +11,7 @@ All notable changes to irlume are documented here. This project adheres to
   messages for `V4L2_CID_BACKLIGHT_COMPENSATION` tuning in RGB sessions,
   leaving the control completely untouched with zero V4L2 ioctls when
   disabled and logging skipped, applied, already-at-target, write-failed,
-  unconfirmed-undo, and restored transitions when debug tracing is enabled
+  unconfirmed-undo, and restore-write transitions when debug tracing is enabled
   (#1672).
 
 - Expand passive, read-only MIPI/ISP camera census detection across Intel,

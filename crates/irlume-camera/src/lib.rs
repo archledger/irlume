@@ -1225,7 +1225,7 @@ impl Drop for BlcRestore<'_> {
                 );
             } else {
                 irlume_common::dlog!(
-                    "{}: backlight compensation restored {} -> {put_back}",
+                    "{}: backlight compensation restore write accepted ({} -> {put_back})",
                     camera_text(&self.cam.device),
                     self.target
                 );
@@ -1355,7 +1355,7 @@ fn apply_blc_with(
             );
         } else {
             irlume_common::dlog!(
-                "{}: backlight compensation write to {target} unconfirmed; undone to {displaced}",
+                "{}: backlight compensation write to {target} unconfirmed; immediate undo write to {displaced} accepted",
                 camera_text(endpoint)
             );
         }

@@ -180,10 +180,10 @@ irlume status</code></pre>
 
           <h2 id="keyring-locked">Face matched, but keyring or KWallet stayed locked</h2>
           <p>
-            If <code class="inline-code">irlume logs</code> shows <code class="inline-code">face matched ... but TPM unseal FAILED</code>, a BIOS, firmware, or Secure Boot change shifted your TPM PCRs. Inspect and re-bind:
+            If <code class="inline-code">irlume logs</code> shows <code class="inline-code">face matched ... but TPM unseal FAILED</code>, a BIOS, firmware, or Secure Boot change shifted your TPM PCRs. Inspect PCR drift with <code class="inline-code">irlume diag</code>. For password-backed and KDE wallet-key arms, re-bind with <code class="inline-code">sudo irlume reseal</code>. For a GNOME keyring token arm, <code class="inline-code">sudo irlume reseal</code> exits without re-binding; sign in once with your typed password at the wired login screen so the token re-binds itself from its password wrap:
           </p>
           <pre class="cmd-pre"><code>irlume diag
-sudo irlume reseal</code></pre>
+sudo irlume reseal   # password-backed and KDE wallet-key arms only</code></pre>
           <p>
             If TPM unseal succeeded (<code class="inline-code">UnsealPassword: OK</code>), verify the desktop delivery path directly:
           </p>

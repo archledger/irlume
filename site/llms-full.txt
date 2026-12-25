@@ -158,7 +158,7 @@ irlume logs -f        # live daemon, PAM, and keyring events
 
 Key remedies:
 - Camera light stuck or capture blocked: disconnect camera, confirm no sign-in is active, run `sudo systemctl restart irlumed`, check `irlume status` before reconnecting.
-- Face matched but keyring stayed locked: run `irlume diag` and `sudo irlume reseal` after BIOS/Secure Boot updates; inspect GNOME token helper via `journalctl -b -t irlume-gkr-unlock` and KDE KWallet via Secret Service `Locked` property.
+- Face matched but keyring stayed locked: run `irlume diag` after BIOS/Secure Boot updates, then `sudo irlume reseal` for password-backed or KDE wallet-key arms (for a GNOME keyring token arm, `sudo irlume reseal` exits without re-binding; sign in once with your typed password at the wired login screen); inspect GNOME token helper via `journalctl -b -t irlume-gkr-unlock` and KDE KWallet via Secret Service `Locked` property.
 - Cooldown or 50-failure lockout ("Too many recent face attempts"): run `irlume retry status` and `irlume retry reset` (or `sudo irlume retry reset --user <account>` under AppArmor/LDAP).
 - Stale `fprintd` fingerprint claim after suspend/resume: `sudo systemctl restart fprintd` (or `irlume fingerprint reset` after dual-boot Windows enrollment).
 - Share-safe bug report: `irlume support-report` (mode `0600`, read-only, camera-free) and `sudo irlume trace --duration 60s --output ./irlume-trace.jsonl` followed by `sudo irlume trace summary ./irlume-trace.jsonl`.

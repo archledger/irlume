@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add a read-only `rgb_controls` V4L2 snapshot module (`probe_rgb_controls`,
+  `format_rgb_control_snapshot`) logged once under `IRLUME_LOG=debug` before
+  RGB session tuning (zero V4L2 ioctls and zero allocations when debug tracing
+  is off), and extend `camera_text`-sanitized `dlog!` transition tracing to
+  all remaining RGB and IR V4L2 control guards and restores using accurate
+  write-accepted semantics (#1672).
+
 - Add an `IRLUME_RGB_BLC=0` rollback valve and `IRLUME_LOG=debug` trace
   messages for `V4L2_CID_BACKLIGHT_COMPENSATION` tuning in RGB sessions,
   leaving the control completely untouched with zero V4L2 ioctls when

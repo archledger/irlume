@@ -16,6 +16,16 @@ All notable changes to irlume are documented here. This project adheres to
   may hide the `IrFaceRoiSettle` label), while omitting both cleanly for
   schema 7 and older subscribers (ADR-0008, ADR-0048 §8).
 
+### Changed
+
+- Exit the ADR-0048 Face-AE ROI settle drain (`drain_pair_for_roi_settle`)
+  early on `Grey8` streams once raw face ROI clipping drops to `<= 5%` and luma
+  stabilizes across two consecutive lit observations after the minimum
+  pipeline-lag floor (`4` `Lit` frames with `UVCM`, or `3` 3-frame windows
+  without `UVCM`), failing closed to the existing `12` `Lit` / `24` IR /
+  `1,200 ms` ceilings on non-`Grey8` formats, persistent clipping, or inverted
+  strobe metadata (ADR-0048 §7).
+
 ### Fixed
 
 - Pin both offline Debian builds (`--offline` and `--litert-capable`) to the

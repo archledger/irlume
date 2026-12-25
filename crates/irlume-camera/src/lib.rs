@@ -5712,17 +5712,18 @@ fn capture_and_drain<S, R>(
 
 // Discard pixels, but preserve every transport refusal, including a gap that
 // would otherwise occur after the cached capture's provenance was assembled.
-fn drain_pair_frame_timestamp<S: ValidatedStream>(
+fn drain_pair_frame_timestamp_and_observe<S: ValidatedStream, T>(
     stream: &mut TrackedStream<S>,
     device: &str,
-) -> irlume_common::Result<i64> {
-    let (timestamp_us, continuity_ok) = {
-        let (_, bmeta, sequence, timestamp, _) =
+    observe: impl FnOnce(&[u8]) -> T,
+) -> irlume_common::Result<(i64, T)> {
+    let (timestamp_us, continuity_ok, observed) = {
+        let (buf, bmeta, sequence, timestamp, _) =
             stream.next().map_err(|error| map_delivery(device, error))?;
-        (
-            bmeta.timestamp_micros(),
-            sequence.gap() == 0 && !sequence.discontinuity() && !timestamp.discontinuity(),
-        )
+        let continuity_ok =
+            sequence.gap() == 0 && !sequence.discontinuity() && !timestamp.discontinuity();
+        let observed = observe(buf);
+        (bmeta.timestamp_micros(), continuity_ok, observed)
     };
     if !continuity_ok {
         stream.admission = None;
@@ -5730,7 +5731,14 @@ fn drain_pair_frame_timestamp<S: ValidatedStream>(
             "{device}: continuity failed while draining paired capture"
         )));
     }
-    Ok(timestamp_us)
+    Ok((timestamp_us, observed))
+}
+
+fn drain_pair_frame_timestamp<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    device: &str,
+) -> irlume_common::Result<i64> {
+    drain_pair_frame_timestamp_and_observe(stream, device, |_| ()).map(|(ts, ())| ts)
 }
 
 fn drain_pair_frame<S: ValidatedStream>(
@@ -13352,6 +13360,7 @@ impl IrCamera {
             cam: self,
             stream,
             epoch_sound_baseline: 0,
+            pending_roi_settle_sensor_bbox: None,
             dec: IrDecoder::new(self.pix, self.quantization),
             content: self
                 .format_evidence
@@ -13573,6 +13582,11 @@ pub struct IrSession<'a> {
     /// (`0` initially, updated on [`Self::recover`]), so BRIO IR reopen warmup
     /// counts frames observed in the active epoch only.
     epoch_sound_baseline: u64,
+    /// Single-use raw sensor normalized bbox `[x0, y0, x1, y1]` recorded when
+    /// [`Self::apply_face_roi`] returns [`ir_roi::RoiApplyOutcome::Applied`]
+    /// and consumed by the immediately following [`drain_pair_for_roi_settle`]
+    /// for closed-loop early settle exit on `Grey8` streams (ADR-0048 §7).
+    pending_roi_settle_sensor_bbox: Option<[f32; 4]>,
     dec: IrDecoder,
     /// ADR-0031 §4's footroom and chroma latch, built once from the camera's
     /// fd evidence and `None` without it. Every frame the stream delivers to
@@ -13662,9 +13676,12 @@ impl IrSession<'_> {
             .sensor_mount
             .effective_rotation()
             .unrotate_norm_bbox_to_sensor(norm_bbox);
-        self._roi.apply_face_roi(sensor_bbox, || {
+        let outcome = self._roi.apply_face_roi(sensor_bbox, || {
             privacy_permits_ir_capture(privacy_state(dev)).is_ok()
-        })
+        });
+        self.pending_roi_settle_sensor_bbox =
+            (outcome == ir_roi::RoiApplyOutcome::Applied).then_some(sensor_bbox);
+        outcome
     }
 
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
@@ -13712,8 +13729,37 @@ impl IrSession<'_> {
     fn discard_frame_with_illumination(
         &mut self,
     ) -> irlume_common::Result<Option<ir_metadata::Illumination>> {
-        let result = drain_pair_frame_timestamp(&mut self.stream, &self.cam.device);
-        let stamp = result.as_ref().copied().ok();
+        self.discard_frame_for_roi_settle(None)
+            .map(|(illum, _)| illum)
+    }
+
+    fn discard_frame_for_roi_settle(
+        &mut self,
+        sensor_bbox: Option<[f32; 4]>,
+    ) -> irlume_common::Result<(
+        Option<ir_metadata::Illumination>,
+        Option<RoiSettleFrameStats>,
+    )> {
+        let white_level = if self.dec.pix == IrPixel::Grey8 {
+            self.dec.white_level()
+        } else {
+            None
+        };
+        let (w, h) = (self.cam.width, self.cam.height);
+        let stride = if self.cam.negotiated.stride == 0 {
+            w as usize
+        } else {
+            self.cam.negotiated.stride as usize
+        };
+        let result = drain_pair_frame_timestamp_and_observe(
+            &mut self.stream,
+            &self.cam.device,
+            |buf| match (sensor_bbox, white_level) {
+                (Some(bbox), Some(white)) => sample_grey8_roi_luma(buf, w, h, stride, bbox, white),
+                _ => None,
+            },
+        );
+        let observed = result.as_ref().copied().ok();
         let privacy_refused = self.stream.privacy_refused();
         let result = finish_ir_drain(
             result.map(|_| ()),
@@ -13728,7 +13774,12 @@ impl IrSession<'_> {
             return Err(self.stop_after_privacy_refusal(refusal));
         }
         result?;
-        Ok(stamp.and_then(|s| self.meta.as_ref().and_then(|log| log.illumination_at(s))))
+        let (stamp, stats) = match observed {
+            Some((stamp, stats)) => (Some(stamp), stats),
+            None => (None, None),
+        };
+        let illum = stamp.and_then(|s| self.meta.as_ref().and_then(|log| log.illumination_at(s)));
+        Ok((illum, stats))
     }
 
     /// Consume one validated IR frame while paired processing runs, retaining
@@ -13811,6 +13862,7 @@ impl IrSession<'_> {
         }
         self._metadata_opt_in = None;
         self._zoom_restore = None;
+        self.pending_roi_settle_sensor_bbox = None;
         self._roi.restore_after_privacy_refusal();
         self._mode = ir_emitter::StreamMode::inert();
         self.lit = false;
@@ -14507,6 +14559,7 @@ impl IrSession<'_> {
     /// grace window returned dark IR frames.
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
     pub fn recover(&mut self) -> irlume_common::Result<()> {
+        self.pending_roi_settle_sensor_bbox = None;
         self.stream.control.check()?;
         self.cam
             .lease
@@ -15393,10 +15446,264 @@ const ROI_SETTLE_METADATA_PROBE_WINDOW: u32 = 4;
 const ROI_SETTLE_FALLBACK_IR_FRAMES: u32 = 24;
 const ROI_SETTLE_MAX_IR_FRAMES: u32 = 28;
 const ROI_SETTLE_MAX_RGB_STEP: u32 = 4;
+/// Closed-loop ROI settle early-exit bounds (ADR-0048 §7 amendment).
+/// Strictly half of `irlume_liveness::IR_SATURATED_FRAC_MAX` (0.10) so
+/// post-settle burst noise cannot push clipping back over the liveness gate.
+const ROI_SETTLE_EARLY_SAT_MAX: f32 = 0.05;
+/// Minimum face ROI mean luma (8-bit scale) required to treat a sample as a
+/// live illuminated frame rather than a dark strobe phase, eye-safety blank,
+/// or AE overshoot-to-black.
+const ROI_SETTLE_MIN_LIT_MEAN: f64 = 25.0;
+/// Maximum upward luma drift between two consecutive settled samples.
+const ROI_SETTLE_MAX_UPWARD_DELTA: f64 = 1.5;
+/// Maximum downward luma drop between two consecutive settled samples.
+const ROI_SETTLE_MAX_DOWNWARD_DELTA: f64 = 3.0;
+/// Minimum camera-flagged `Lit` frames in UVCM mode before early exit may fire,
+/// draining V4L2 ring buffers queued pre-write and UVC control pipeline lag.
+const ROI_SETTLE_MIN_EARLY_LIT_FRAMES: u32 = 4;
+/// Non-UVCM frame window width: 3 consecutive frames contain at least one lit
+/// phase for steady, 50%, and 33% strobes; adjacent windows cover >= 25% duty.
+const ROI_SETTLE_NON_META_WINDOW: u32 = 3;
+/// Minimum completed 3-frame windows in non-UVCM mode before early exit may
+/// fire (window 1 flushes pre-ROI lag; windows 2 and 3 confirm stability).
+const ROI_SETTLE_MIN_EARLY_WINDOWS: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoiSettleFrameStats {
+    mean_luma: f64,
+    saturated_frac: f32,
+}
+
+/// Measure raw 8-bit mean luma and clipped pixel fraction (`p >= white`) over
+/// `sensor_bbox` directly in a `Grey8` V4L2 buffer without copying or allocating.
+fn sample_grey8_roi_luma(
+    buf: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    sensor_bbox: [f32; 4],
+    white: u8,
+) -> Option<RoiSettleFrameStats> {
+    if width == 0 || height == 0 || stride < width as usize {
+        return None;
+    }
+    if !sensor_bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = sensor_bbox[0].clamp(0.0, 1.0);
+    let y0 = sensor_bbox[1].clamp(0.0, 1.0);
+    let x1 = sensor_bbox[2].clamp(0.0, 1.0);
+    let y1 = sensor_bbox[3].clamp(0.0, 1.0);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let px0 = ((x0 * width as f32).floor().max(0.0) as usize).min(w);
+    let py0 = ((y0 * height as f32).floor().max(0.0) as usize).min(h);
+    let px1 = ((x1 * width as f32).ceil().max(0.0) as usize).min(w);
+    let py1 = ((y1 * height as f32).ceil().max(0.0) as usize).min(h);
+    if px0 >= px1 || py0 >= py1 {
+        return None;
+    }
+    let required = (py1 - 1).checked_mul(stride)?.checked_add(px1)?;
+    if buf.len() < required {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    let mut clipped: u64 = 0;
+    let mut count: u64 = 0;
+    for y in py0..py1 {
+        let start = y * stride + px0;
+        let row = &buf[start..start + (px1 - px0)];
+        for &p in row {
+            sum += u64::from(p);
+            if p >= white {
+                clipped += 1;
+            }
+        }
+        count += row.len() as u64;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(RoiSettleFrameStats {
+        mean_luma: sum as f64 / count as f64,
+        saturated_frac: (clipped as f64 / count as f64) as f32,
+    })
+}
+
+/// Fail-closed convergence state machine for ADR-0048 ROI settle draining.
+///
+/// Always falls back to the full fixed-frame ceiling (`12` Lit / `24` IR /
+/// `28` hard cap / deadline) when stats are unavailable, clipping stays above
+/// `0.05`, luma is still changing rapidly or below the live floor, or firmware
+/// UVCM strobe flags appear inverted.
+struct RoiSettleTracker {
+    enabled: bool,
+    /// Strictly adjacent last classified UVCM frame `(illumination, mean_luma)`,
+    /// cleared on unclassified (`None`) frames so stale pre-drop `Dark` frames
+    /// never falsely trip the inversion guard across dropped metadata.
+    last_classified: Option<(ir_metadata::Illumination, f64)>,
+    last_lit_sample: Option<RoiSettleFrameStats>,
+    last_lit_settled: bool,
+    non_meta_windows_seen: u32,
+    non_meta_window_count: u32,
+    non_meta_window_brightest: Option<RoiSettleFrameStats>,
+    last_window_sample: Option<RoiSettleFrameStats>,
+    last_window_settled: bool,
+}
+
+impl RoiSettleTracker {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            last_classified: None,
+            last_lit_sample: None,
+            last_lit_settled: false,
+            non_meta_windows_seen: 0,
+            non_meta_window_count: 0,
+            non_meta_window_brightest: None,
+            last_window_sample: None,
+            last_window_settled: false,
+        }
+    }
+
+    fn is_clean_lit(sample: RoiSettleFrameStats) -> bool {
+        sample.mean_luma.is_finite()
+            && sample.saturated_frac.is_finite()
+            && sample.saturated_frac <= ROI_SETTLE_EARLY_SAT_MAX
+            && sample.mean_luma >= ROI_SETTLE_MIN_LIT_MEAN
+    }
+
+    fn is_stable_transition(prev: RoiSettleFrameStats, curr: RoiSettleFrameStats) -> bool {
+        let delta = curr.mean_luma - prev.mean_luma;
+        (-ROI_SETTLE_MAX_DOWNWARD_DELTA..=ROI_SETTLE_MAX_UPWARD_DELTA).contains(&delta)
+    }
+
+    fn on_mode_fallback_to_non_meta(&mut self) {
+        self.last_classified = None;
+        self.last_lit_sample = None;
+        self.last_lit_settled = false;
+        self.non_meta_windows_seen = 0;
+        self.non_meta_window_count = 0;
+        self.non_meta_window_brightest = None;
+        self.last_window_sample = None;
+        self.last_window_settled = false;
+    }
+
+    fn observe(
+        &mut self,
+        use_lit_mode: bool,
+        lit_frames: u32,
+        illum: Option<ir_metadata::Illumination>,
+        stats: Option<RoiSettleFrameStats>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(stats) = stats else {
+            self.last_classified = None;
+            self.last_lit_settled = false;
+            self.last_window_settled = false;
+            return false;
+        };
+        if !stats.mean_luma.is_finite() || !stats.saturated_frac.is_finite() {
+            self.last_classified = None;
+            self.last_lit_settled = false;
+            self.last_window_settled = false;
+            return false;
+        }
+        if use_lit_mode {
+            match illum {
+                Some(ir_metadata::Illumination::Dark) => {
+                    if let Some((ir_metadata::Illumination::Lit, prev_lit_mean)) =
+                        self.last_classified
+                    {
+                        if stats.mean_luma - prev_lit_mean >= ir_metadata::INVERSION_MIN_DELTA {
+                            self.enabled = false;
+                            return false;
+                        }
+                    }
+                    // A clipping Dark frame (e.g., external IR spike or low-delta
+                    // inverted firmware under bright ambient) must break any clean
+                    // streak so we fail closed rather than exiting prematurely.
+                    if stats.saturated_frac > ROI_SETTLE_EARLY_SAT_MAX {
+                        self.last_lit_settled = false;
+                    }
+                    self.last_classified = Some((ir_metadata::Illumination::Dark, stats.mean_luma));
+                    false
+                }
+                Some(ir_metadata::Illumination::Lit) => {
+                    if let Some((ir_metadata::Illumination::Dark, prev_dark_mean)) =
+                        self.last_classified
+                    {
+                        if prev_dark_mean - stats.mean_luma >= ir_metadata::INVERSION_MIN_DELTA {
+                            self.enabled = false;
+                            return false;
+                        }
+                    }
+                    let curr_clean = Self::is_clean_lit(stats);
+                    let converged = lit_frames >= ROI_SETTLE_MIN_EARLY_LIT_FRAMES
+                        && curr_clean
+                        && self.last_lit_settled
+                        && self
+                            .last_lit_sample
+                            .is_some_and(|prev| Self::is_stable_transition(prev, stats));
+                    self.last_classified = Some((ir_metadata::Illumination::Lit, stats.mean_luma));
+                    self.last_lit_sample = Some(stats);
+                    self.last_lit_settled = curr_clean;
+                    converged
+                }
+                None => {
+                    self.last_classified = None;
+                    // A lagging unclassified frame that is still clipping must break
+                    // any in-flight clean streak rather than being skipped over.
+                    if stats.saturated_frac > ROI_SETTLE_EARLY_SAT_MAX {
+                        self.last_lit_settled = false;
+                    }
+                    false
+                }
+            }
+        } else {
+            self.non_meta_window_count += 1;
+            let take = match self.non_meta_window_brightest {
+                None => true,
+                Some(best) => {
+                    stats.mean_luma > best.mean_luma
+                        || (stats.mean_luma == best.mean_luma
+                            && stats.saturated_frac > best.saturated_frac)
+                }
+            };
+            if take {
+                self.non_meta_window_brightest = Some(stats);
+            }
+            if self.non_meta_window_count < ROI_SETTLE_NON_META_WINDOW {
+                return false;
+            }
+            self.non_meta_window_count = 0;
+            self.non_meta_windows_seen += 1;
+            let window_sample = self.non_meta_window_brightest.take().unwrap_or(stats);
+            let curr_clean = Self::is_clean_lit(window_sample);
+            let converged = self.non_meta_windows_seen >= ROI_SETTLE_MIN_EARLY_WINDOWS
+                && curr_clean
+                && self.last_window_settled
+                && self
+                    .last_window_sample
+                    .is_some_and(|prev| Self::is_stable_transition(prev, window_sample));
+            self.last_window_sample = Some(window_sample);
+            self.last_window_settled = curr_clean;
+            converged
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum RoiSettleIrStep {
-    Dequeued(Option<ir_metadata::Illumination>),
+    Dequeued(
+        Option<ir_metadata::Illumination>,
+        Option<RoiSettleFrameStats>,
+    ),
     DeadlineExpired,
 }
 
@@ -15410,6 +15717,7 @@ fn drain_pair_for_roi_settle_with(
 ) -> irlume_common::Result<RoiSettleSummary> {
     let mut summary = RoiSettleSummary::default();
     let mut use_lit_mode = has_meta;
+    let mut tracker = RoiSettleTracker::new(true);
 
     loop {
         check_control()?;
@@ -15423,8 +15731,8 @@ fn drain_pair_for_roi_settle_with(
         if now() >= deadline {
             break;
         }
-        let illum = match discard_ir(deadline)? {
-            RoiSettleIrStep::Dequeued(illum) => illum,
+        let (illum, stats) = match discard_ir(deadline)? {
+            RoiSettleIrStep::Dequeued(illum, stats) => (illum, stats),
             RoiSettleIrStep::DeadlineExpired => break,
         };
         summary.ir_frames += 1;
@@ -15436,6 +15744,15 @@ fn drain_pair_for_roi_settle_with(
             && summary.lit_frames == 0
         {
             use_lit_mode = false;
+            tracker.on_mode_fallback_to_non_meta();
+        }
+        if tracker.observe(use_lit_mode, summary.lit_frames, illum, stats) {
+            irlume_common::dlog!(
+                "ir-roi: settle converged early after {} IR / {} lit frames",
+                summary.ir_frames,
+                summary.lit_frames
+            );
+            break;
         }
         if (use_lit_mode && summary.lit_frames >= ROI_SETTLE_LIT_TARGET)
             || (!use_lit_mode && summary.ir_frames >= ROI_SETTLE_FALLBACK_IR_FRAMES)
@@ -15456,11 +15773,15 @@ fn drain_pair_for_roi_settle_with(
 /// Face-AE ROI write so firmware auto-exposure settles before the next burst
 /// (ADR-0048 §7).
 ///
-/// Stops after `12` camera-flagged `Lit` frames when `UVCM` metadata is active,
-/// or after `24` total IR frames when metadata is absent or produces no `Lit`
-/// flag within the first 4 frames. Hard-bounded by `deadline` (including
-/// deadline-bounded IR readiness waits so stalled IR never enters the 5-second
-/// dequeue timeout) and `28` IR frames.
+/// On `Grey8` streams with a known sensor face bbox and clipping ceiling,
+/// inspects raw face ROI saturation and mean luma in place and exits early once
+/// clipping clears (`<= 0.05`) and luma stabilizes across two consecutive lit
+/// observations (after at least `4` `Lit` frames with `UVCM` metadata, or `3`
+/// completed 3-frame windows without it), automatically disarming if firmware
+/// strobe flags look inverted. Otherwise falls back to `12` `Lit` frames (with
+/// `UVCM`) or `24` total IR frames (without `UVCM`). Hard-bounded by `deadline`
+/// (including deadline-bounded IR readiness waits so stalled IR never enters
+/// the 5-second dequeue timeout) and `28` IR frames.
 ///
 /// # Errors
 ///
@@ -15475,6 +15796,7 @@ pub fn drain_pair_for_roi_settle(
     if let Some(log) = ir.meta.as_mut() {
         log.begin_burst();
     }
+    let sensor_bbox = ir.pending_roi_settle_sensor_bbox.take();
     let has_meta = ir.meta.is_some();
     let rgb_control = rgb.stream.control.clone();
     let ir_control = ir.stream.control.clone();
@@ -15526,8 +15848,8 @@ pub fn drain_pair_for_roi_settle(
             if !ready {
                 return Ok(RoiSettleIrStep::DeadlineExpired);
             }
-            match ir.discard_frame_with_illumination() {
-                Ok(illum) => Ok(RoiSettleIrStep::Dequeued(illum)),
+            match ir.discard_frame_for_roi_settle(sensor_bbox) {
+                Ok((illum, stats)) => Ok(RoiSettleIrStep::Dequeued(illum, stats)),
                 Err(error) => {
                     if !is_cancellation(&error) {
                         ir.invalidate_rate_evidence();
@@ -33475,6 +33797,42 @@ mod tests {
                 && wait_body.contains("stop_after_privacy_refusal("),
             "IrSession::wait_ready_until must run stop_after_privacy_refusal on privacy refusal"
         );
+
+        // Single-use closed-loop ROI settle sensor bbox lifecycle and Grey8 guard.
+        let apply_body = source_body(&lib[ir_impl_idx..], "\n    pub fn apply_face_roi(&mut self");
+        assert!(
+            apply_body.contains("self.pending_roi_settle_sensor_bbox =")
+                && apply_body.contains("outcome == ir_roi::RoiApplyOutcome::Applied"),
+            "IrSession::apply_face_roi must store sensor_bbox only on Applied and clear otherwise"
+        );
+        assert!(
+            ir_privacy.contains("self.pending_roi_settle_sensor_bbox = None;"),
+            "IrSession::stop_after_privacy_refusal must clear pending_roi_settle_sensor_bbox"
+        );
+        let recover_clear = ir_recover
+            .find("self.pending_roi_settle_sensor_bbox = None;")
+            .expect("recover clear pending_roi_settle_sensor_bbox");
+        let recover_check = ir_recover
+            .find("self.stream.control.check()?;")
+            .expect("recover control check");
+        assert!(
+            recover_clear < recover_check,
+            "IrSession::recover must clear pending_roi_settle_sensor_bbox at entry before fallible steps"
+        );
+        let settle_fn = source_body(lib, "\npub fn drain_pair_for_roi_settle(");
+        assert!(
+            settle_fn.contains("ir.pending_roi_settle_sensor_bbox.take()"),
+            "drain_pair_for_roi_settle must consume pending_roi_settle_sensor_bbox via take()"
+        );
+        let discard_body = source_body(
+            &lib[ir_impl_idx..],
+            "\n    fn discard_frame_for_roi_settle(",
+        );
+        assert!(
+            discard_body.contains("self.dec.pix == IrPixel::Grey8")
+                && discard_body.contains("self.dec.white_level()"),
+            "discard_frame_for_roi_settle must gate ROI luma sampling on Grey8 and white_level()"
+        );
     }
 
     #[test]
@@ -33716,11 +34074,14 @@ mod tests {
             |_| Ok(1),
             |_| {
                 idx += 1;
-                Ok(RoiSettleIrStep::Dequeued(Some(if idx % 2 == 1 {
-                    ir_metadata::Illumination::Lit
-                } else {
-                    ir_metadata::Illumination::Dark
-                })))
+                Ok(RoiSettleIrStep::Dequeued(
+                    Some(if idx % 2 == 1 {
+                        ir_metadata::Illumination::Lit
+                    } else {
+                        ir_metadata::Illumination::Dark
+                    }),
+                    None,
+                ))
             },
         )
         .unwrap();
@@ -33741,7 +34102,7 @@ mod tests {
             || start,
             || Ok(()),
             |_| Ok(0),
-            |_| Ok(RoiSettleIrStep::Dequeued(None)),
+            |_| Ok(RoiSettleIrStep::Dequeued(None, None)),
         )
         .unwrap();
         assert_eq!(s1.ir_frames, 24);
@@ -33757,11 +34118,14 @@ mod tests {
             |_| Ok(0),
             |_| {
                 idx += 1;
-                Ok(RoiSettleIrStep::Dequeued(if idx <= 4 {
-                    None
-                } else {
-                    Some(ir_metadata::Illumination::Dark)
-                }))
+                Ok(RoiSettleIrStep::Dequeued(
+                    if idx <= 4 {
+                        None
+                    } else {
+                        Some(ir_metadata::Illumination::Dark)
+                    },
+                    None,
+                ))
             },
         )
         .unwrap();
@@ -33784,11 +34148,14 @@ mod tests {
             |_| Ok(0),
             |_| {
                 idx += 1;
-                Ok(RoiSettleIrStep::Dequeued(Some(if idx == 1 {
-                    ir_metadata::Illumination::Lit
-                } else {
-                    ir_metadata::Illumination::Dark
-                })))
+                Ok(RoiSettleIrStep::Dequeued(
+                    Some(if idx == 1 {
+                        ir_metadata::Illumination::Lit
+                    } else {
+                        ir_metadata::Illumination::Dark
+                    }),
+                    None,
+                ))
             },
         )
         .unwrap();
@@ -33810,7 +34177,7 @@ mod tests {
             },
             |_| {
                 clock.set(clock.get() + std::time::Duration::from_millis(100));
-                Ok(RoiSettleIrStep::Dequeued(None))
+                Ok(RoiSettleIrStep::Dequeued(None, None))
             },
         )
         .unwrap();
@@ -33835,7 +34202,7 @@ mod tests {
             },
             |_| {
                 ir_called.set(true);
-                Ok(RoiSettleIrStep::Dequeued(None))
+                Ok(RoiSettleIrStep::Dequeued(None, None))
             },
         )
         .unwrap();
@@ -33878,7 +34245,7 @@ mod tests {
             || start,
             || Err(Error::Preempted("cancelled".into())),
             |_| Ok(0),
-            |_| Ok(RoiSettleIrStep::Dequeued(None)),
+            |_| Ok(RoiSettleIrStep::Dequeued(None, None)),
         );
         assert!(matches!(cancel, Err(Error::Preempted(_))));
 
@@ -33898,9 +34265,470 @@ mod tests {
             || start,
             || Ok(()),
             |_| Err(Error::Hardware("rgb continuity failed".into())),
-            |_| Ok(RoiSettleIrStep::Dequeued(None)),
+            |_| Ok(RoiSettleIrStep::Dequeued(None, None)),
         );
         assert!(matches!(rgb_io, Err(Error::Hardware(_))));
+    }
+
+    #[test]
+    fn sample_grey8_roi_luma_handles_white_levels_stride_and_invalid_inputs() {
+        // 4x4 image with padded stride 6; center 2x2 ROI has values [200, 235, 240, 255].
+        let mut buf = vec![10u8; 4 * 6];
+        buf[6 + 1] = 200;
+        buf[6 + 2] = 235;
+        buf[2 * 6 + 1] = 240;
+        buf[2 * 6 + 2] = 255;
+
+        let full = sample_grey8_roi_luma(&buf, 4, 4, 6, [0.25, 0.25, 0.75, 0.75], 255).unwrap();
+        assert!((full.mean_luma - 232.5).abs() < 1e-6);
+        assert!((full.saturated_frac - 0.25).abs() < 1e-6);
+
+        let limited = sample_grey8_roi_luma(&buf, 4, 4, 6, [0.25, 0.25, 0.75, 0.75], 235).unwrap();
+        assert!((limited.mean_luma - 232.5).abs() < 1e-6);
+        assert!((limited.saturated_frac - 0.75).abs() < 1e-6);
+
+        // Short buffer, invalid stride, zero dims, NaN/Inf, out-of-range, or inverted bbox return None.
+        assert!(
+            sample_grey8_roi_luma(&buf[..10], 4, 4, 6, [0.25, 0.25, 0.75, 0.75], 255).is_none()
+        );
+        assert!(sample_grey8_roi_luma(&buf, 4, 4, 3, [0.25, 0.25, 0.75, 0.75], 255).is_none());
+        assert!(sample_grey8_roi_luma(&buf, 0, 4, 6, [0.25, 0.25, 0.75, 0.75], 255).is_none());
+        assert!(sample_grey8_roi_luma(&buf, 4, 0, 6, [0.25, 0.25, 0.75, 0.75], 255).is_none());
+        assert!(sample_grey8_roi_luma(&buf, 4, 4, 6, [f32::NAN, 0.0, 1.0, 1.0], 255).is_none());
+        assert!(
+            sample_grey8_roi_luma(&buf, 4, 4, 6, [0.0, f32::INFINITY, 1.0, 1.0], 255).is_none()
+        );
+        assert!(sample_grey8_roi_luma(&buf, 4, 4, 6, [0.75, 0.25, 0.25, 0.75], 255).is_none());
+        assert!(sample_grey8_roi_luma(&buf, 4, 4, 6, [1.2, 0.0, 1.5, 1.0], 255).is_none());
+
+        // Slightly out-of-range coordinates clamp cleanly to [0.0, 1.0].
+        let clamped = sample_grey8_roi_luma(&buf, 4, 4, 6, [-0.1, 0.0, 1.1, 1.0], 255).unwrap();
+        assert!((clamped.saturated_frac - (1.0 / 16.0)).abs() < 1e-6);
+
+        // Rotated-sensor round-trip (Deg90 & Deg270): mark a bright patch in the upright
+        // top-left quadrant, unrotate to sensor coordinates, and verify raw-buffer sampling
+        // reads that exact patch.
+        for rotation in [
+            sensor_mount::SensorRotation::Deg90,
+            sensor_mount::SensorRotation::Deg270,
+        ] {
+            let (raw_w, raw_h) = (4u32, 2u32);
+            let upright_bbox = [0.0f32, 0.0, 0.5, 0.5];
+            let sensor_bbox = rotation.unrotate_norm_bbox_to_sensor(upright_bbox);
+            let mut raw = vec![10u8; (raw_w * raw_h) as usize];
+            let px0 = (sensor_bbox[0] * raw_w as f32).floor() as usize;
+            let py0 = (sensor_bbox[1] * raw_h as f32).floor() as usize;
+            let px1 = (sensor_bbox[2] * raw_w as f32).ceil() as usize;
+            let py1 = (sensor_bbox[3] * raw_h as f32).ceil() as usize;
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    raw[y * raw_w as usize + x] = 255;
+                }
+            }
+            let rot_stats =
+                sample_grey8_roi_luma(&raw, raw_w, raw_h, raw_w as usize, sensor_bbox, 255)
+                    .unwrap();
+            assert!((rot_stats.mean_luma - 255.0).abs() < 1e-6, "{rotation:?}");
+            assert!(
+                (rot_stats.saturated_frac - 1.0).abs() < 1e-6,
+                "{rotation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn roi_settle_uvcm_converges_early_and_enforces_lag_slope_and_inversion_guards() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+        let stats = |mean_luma, saturated_frac| {
+            Some(RoiSettleFrameStats {
+                mean_luma,
+                saturated_frac,
+            })
+        };
+
+        // 1. Typical fast convergence on 50% UVCM strobe:
+        // Lit1 clipped (220, 0.25), Lit2 dropping (190, 0.12), Lit3 clean (155, 0.03),
+        // Lit4 clean & stable (153.5, 0.02, delta -1.5) -> exits at 4 Lit / 7 IR frames.
+        let lit_seq = [
+            (220.0, 0.25f32),
+            (190.0, 0.12),
+            (155.0, 0.03),
+            (153.5, 0.02),
+            (153.0, 0.02),
+        ];
+        let mut idx = 0usize;
+        let fast = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(1),
+            |_| {
+                let i = idx;
+                idx += 1;
+                if i % 2 == 0 {
+                    let (m, s) = lit_seq[(i / 2).min(lit_seq.len() - 1)];
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(m, s),
+                    ))
+                } else {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Dark),
+                        stats(20.0, 0.0),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fast.lit_frames, 4);
+        assert_eq!(fast.ir_frames, 7);
+        assert_eq!(fast.rgb_frames, 8);
+
+        // 2. Minimum pipeline-lag floor: even if Lit1..Lit4 are already flat & clean,
+        // never exits before Lit4.
+        let mut idx = 0usize;
+        let floor = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(
+                    Some(ir_metadata::Illumination::Lit),
+                    stats(150.0, 0.01),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(floor.lit_frames, ROI_SETTLE_MIN_EARLY_LIT_FRAMES);
+        assert_eq!(floor.ir_frames, ROI_SETTLE_MIN_EARLY_LIT_FRAMES);
+
+        // 3. Steep downward ramp (-10/frame) and upward rebound (+4/frame) must NOT exit early
+        // until two consecutive clean Lit frames settle within [-3.0, +1.5].
+        let ramp = [
+            (210.0, 0.04f32),
+            (195.0, 0.04),
+            (180.0, 0.03),
+            (170.0, 0.02), // delta -10 -> too steep
+            (174.0, 0.02), // delta +4  -> rebounding upward
+            (172.0, 0.02), // delta -2  -> settled at Lit #6
+        ];
+        let mut idx = 0usize;
+        let ramped = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (m, s) = ramp[idx.min(ramp.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(
+                    Some(ir_metadata::Illumination::Lit),
+                    stats(m, s),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(ramped.lit_frames, 6);
+
+        // 4. Persistent clipping (> 0.05) or eye-safety blanking (< 25.0) falls back to full 12 Lit.
+        for (m, s) in [(180.0, 0.08f32), (10.0, 0.0)] {
+            let full = drain_pair_for_roi_settle_with(
+                true,
+                deadline,
+                || start,
+                || Ok(()),
+                |_| Ok(0),
+                |_| {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(m, s),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(full.lit_frames, 12, "mean={m}, sat={s}");
+        }
+
+        // 5. Lagging unclassified (None) frame with clipping resets the clean streak.
+        let lag_seq = [
+            (Some(ir_metadata::Illumination::Lit), 155.0, 0.02f32), // Lit1
+            (Some(ir_metadata::Illumination::Lit), 154.0, 0.02),    // Lit2
+            (Some(ir_metadata::Illumination::Lit), 153.5, 0.02),    // Lit3 clean anchor
+            (None, 230.0, 0.18), // lagging clipped frame -> resets!
+            (Some(ir_metadata::Illumination::Lit), 153.0, 0.02), // Lit4 -> new anchor, cannot exit
+            (Some(ir_metadata::Illumination::Lit), 152.5, 0.02), // Lit5 -> confirms and exits
+        ];
+        let mut idx = 0usize;
+        let lagged = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (illum, m, s) = lag_seq[idx.min(lag_seq.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(illum, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(lagged.lit_frames, 5);
+        assert_eq!(lagged.ir_frames, 6);
+
+        // 6. Inverted UVCM firmware metadata (Dark brighter than Lit by >= 20) disarms early exit
+        // in both Lit-first and Dark-first phases.
+        let mut idx = 0usize;
+        let inverted_lit_first = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx;
+                idx += 1;
+                if i % 2 == 0 {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(35.0, 0.0),
+                    ))
+                } else {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Dark),
+                        stats(210.0, 0.20),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(inverted_lit_first.lit_frames, 12);
+        assert_eq!(inverted_lit_first.ir_frames, 23);
+
+        let mut idx = 0usize;
+        let inverted_dark_first = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx;
+                idx += 1;
+                if i % 2 == 0 {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Dark),
+                        stats(210.0, 0.20),
+                    ))
+                } else {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(35.0, 0.0),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(inverted_dark_first.lit_frames, 12);
+        assert_eq!(inverted_dark_first.ir_frames, 24);
+
+        // 7. Clipped Dark frame with < 20.0 luma delta over Lit must still break the clean streak
+        // so low-delta inverted firmware or an external IR spike cannot exit early.
+        let mut idx = 0usize;
+        let clipped_dark = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx;
+                idx += 1;
+                if i % 2 == 0 {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(150.0, 0.02),
+                    ))
+                } else {
+                    // Delta is only +10 (< 20 inversion floor), yet clipping is 0.12 (> 0.05).
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Dark),
+                        stats(160.0, 0.12),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(clipped_dark.lit_frames, 12);
+        assert_eq!(clipped_dark.ir_frames, 23);
+
+        // 8. Non-inverted high-ambient drop (early Dark=160 > later Lit=135), even with a lagged
+        // unclassified Dark frame (None) in between, must NOT falsely trip inversion because
+        // inversion checks strictly adjacent classified frames.
+        let high_amb = [
+            (Some(ir_metadata::Illumination::Lit), 240.0, 0.30f32),
+            (Some(ir_metadata::Illumination::Dark), 160.0, 0.0),
+            (Some(ir_metadata::Illumination::Lit), 190.0, 0.12),
+            (None, 110.0, 0.0), // lagged Dark packet clears stale Dark(160)
+            (Some(ir_metadata::Illumination::Lit), 136.0, 0.03),
+            (Some(ir_metadata::Illumination::Dark), 80.0, 0.0),
+            (Some(ir_metadata::Illumination::Lit), 135.0, 0.02),
+        ];
+        let mut idx = 0usize;
+        let high_amb_res = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (illum, m, s) = high_amb[idx.min(high_amb.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(illum, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(high_amb_res.lit_frames, 4);
+        assert_eq!(high_amb_res.ir_frames, 7);
+    }
+
+    #[test]
+    fn roi_settle_non_uvcm_windows_handle_strobe_duty_cycles_fallback_and_tiebreak() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+        let stats = |mean_luma, saturated_frac| {
+            Some(RoiSettleFrameStats {
+                mean_luma,
+                saturated_frac,
+            })
+        };
+
+        // 1. 50% strobe without UVCM: dark frames (15, 0.0) never fool the 3-frame window.
+        // W1 (f1..3) clipped max=220, W2 (f4..6) clean max=155, W3 (f7..9) clean max=154 -> exit at 9.
+        let strobe50 = [
+            (220.0, 0.25f32),
+            (15.0, 0.0),
+            (205.0, 0.18),
+            (15.0, 0.0),
+            (155.0, 0.03),
+            (15.0, 0.0),
+            (154.0, 0.02),
+            (15.0, 0.0),
+            (153.5, 0.02),
+        ];
+        let mut idx = 0usize;
+        let s50 = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (m, s) = strobe50[idx.min(strobe50.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(s50.ir_frames, 9);
+        assert_eq!(s50.lit_frames, 0);
+
+        // 2. 33% strobe (1-on-2-off) without UVCM still converges at 9 frames.
+        let strobe33 = [
+            (220.0, 0.22f32),
+            (15.0, 0.0),
+            (15.0, 0.0),
+            (152.0, 0.02),
+            (15.0, 0.0),
+            (15.0, 0.0),
+            (151.0, 0.02),
+            (15.0, 0.0),
+            (15.0, 0.0),
+        ];
+        let mut idx = 0usize;
+        let s33 = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (m, s) = strobe33[idx.min(strobe33.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(s33.ir_frames, 9);
+
+        // 3. 25% strobe (1-on-3-off) still clipped on every Lit frame: Dark-only window never
+        // causes a false early exit -> runs full 24 frames.
+        let mut idx = 0usize;
+        let s25_clipped = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx;
+                idx += 1;
+                let (m, s) = if i % 4 == 0 {
+                    (225.0, 0.25)
+                } else {
+                    (35.0, 0.0)
+                };
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(s25_clipped.ir_frames, 24);
+
+        // 4. Tie-break on equal mean picks worst-case clipping (fail closed).
+        let mut idx = 0usize;
+        let tie = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx % 3;
+                idx += 1;
+                let (m, s) = if i == 0 { (160.0, 0.01) } else { (160.0, 0.09) };
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(tie.ir_frames, 24);
+
+        // 5. Metadata fallback after 4 unflagged frames resets window state and converges at 12
+        // frames (frames 4..6 = W1, 7..9 = W2, 10..12 = W3).
+        let mut idx = 0usize;
+        let fallback = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                idx += 1;
+                let (m, s) = if idx <= 4 {
+                    (220.0, 0.25)
+                } else {
+                    (155.0, 0.02)
+                };
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback.ir_frames, 12);
+        assert_eq!(fallback.lit_frames, 0);
     }
 
     #[test]

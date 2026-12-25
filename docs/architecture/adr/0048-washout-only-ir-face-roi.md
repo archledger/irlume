@@ -233,6 +233,20 @@ ambient subtraction and ADR-0031 §4 YUYV alternation):
   `remaining_deadline < settle_cap + costliest_sample`. Cancellation, deadline
   expiry, privacy refusal (running `stop_after_privacy_refusal`), and transport
   errors propagate immediately.
+  - **Amended 2026-12-24 (Closed-loop early settle exit):** On `Grey8` streams
+    with a known clipping ceiling (`255` full-range / `235` limited-range) and
+    the single-use sensor-coordinate face bbox recorded by `apply_face_roi`,
+    `drain_pair_for_roi_settle` inspects raw face ROI luma and clipped pixel
+    fraction in place (zero allocation) and exits early once clipping clears to
+    `<= 0.05` (half of `IR_SATURATED_FRAC_MAX`), mean luma stays `>= 25.0`, and
+    two consecutive lit observations stabilize within `[-3.0, +1.5]` luma units
+    after a minimum pipeline-lag floor (`>= 4` `Lit` frames with `UVCM`
+    metadata, or `>= 3` completed 3-frame brightest-of-window samples without
+    `UVCM`, resetting on 4-frame metadata fallback). Adjacent `Dark`/`Lit`
+    inversion (`>= 20.0` luma) disarms early exit permanently for that settle;
+    unclassified lagging clipped frames break the clean streak; non-`Grey8`
+    formats and non-converging cameras fall back unchanged to the `12` `Lit` /
+    `24` IR / `28` frame / `1_200 ms` ceilings.
 - **Integration points:**
   - Managed concurrent authentication and `Request::VerifyTest` (ADR-0046) in
     `crates/irlume-auth/src/managed_pad.rs`.
@@ -285,9 +299,10 @@ omitted counts `Applied (settle incomplete)`).
   `flock(LOCK_EX | LOCK_NB)` contention skip, `Prepared -> Applied` crash
   reclaim, post-reboot stale unlink, `MAX_RESTORE_ATTEMPTS = 3` cap, and
   quiescence/lease restore gates.
-- `crates/irlume-camera/src/lib.rs`: `IrSession` drop-order and
-  `stop_after_privacy_refusal` structural tests plus `drain_pair_for_roi_settle`
-  metadata/fallback/ceiling/error-propagation unit tests.
+- `crates/irlume-camera/src/lib.rs`: `IrSession` drop-order,
+  `pending_roi_settle_sensor_bbox` lifecycle, and `stop_after_privacy_refusal`
+  structural tests plus `sample_grey8_roi_luma` and `drain_pair_for_roi_settle`
+  metadata/fallback/closed-loop-convergence/ceiling/error-propagation unit tests.
 - `crates/irlume-auth`: INV-1..INV-8 policy tests (rejecting `SpoofNoIrFace`,
   `SecureDark`, `ExposureUnmeasurable`, stale pairs, PAD failures, multi-face,
   and out-of-range `face_frac`; accepting clipped `Uncertain` including

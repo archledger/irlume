@@ -183,8 +183,14 @@ sudo irlume login enable --apply  # writes backed-up PAM rules</code></pre>
           </ul>
 
           <h2 id="rollback">Disabling or uninstalling cleanly</h2>
-          <pre class="cmd-pre"><code>sudo irlume login disable --apply
-sudo pacman -Rns irlume</code></pre>
+          <p>
+            Disable PAM wiring only, or use <code class="inline-code">irlume uninstall</code> for full removal so the GNOME keyring token guard stays enforced (do not bypass a refusal with raw <code class="inline-code">pacman -Rns</code> while <code class="inline-code">pam_irlume.so</code> is still wired; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/user/DISABLE.md" target="_blank" rel="noopener noreferrer">DISABLE.md</a>):
+          </p>
+          <pre class="cmd-pre"><code># Disable PAM wiring only (keeps enrollment and package)
+sudo irlume login disable --apply
+
+# Full removal (unwires PAM, stops daemon, removes package; preserves token guard)
+sudo irlume uninstall              # add --keep-data to retain /etc/irlume and enrollments</code></pre>
 
           <div class="related-guides">
             <div class="related-guides-title">Related guides</div>

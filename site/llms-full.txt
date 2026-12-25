@@ -100,9 +100,10 @@ irlume tui
 
 Clean rollback (Fedora, Ubuntu, Debian, Arch):
 ```sh
-sudo irlume login disable --apply
+sudo irlume login disable --apply  # disable PAM wiring only
+sudo irlume uninstall              # full removal; preserves GNOME keyring token guard
 ```
-On NixOS, remove `services.irlume.pam.services` and rebuild.
+Never bypass a GNOME keyring token refusal with raw `dnf`, `apt`, or `pacman` removal while PAM still references `pam_irlume.so`. On NixOS, remove `services.irlume.pam.services` and rebuild.
 
 ## Desktop environments, login managers, and app prompts
 

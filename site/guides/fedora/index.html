@@ -190,10 +190,13 @@ irlume keyring status</code></pre>
 
           <h2 id="rollback">Disabling or removing cleanly</h2>
           <p>
-            Restore original Fedora PAM files at any time without losing password login:
+            To disable face authentication while keeping the package installed, run <code class="inline-code">login disable</code>. To remove the package completely, use <code class="inline-code">irlume uninstall</code> so the GNOME keyring token guard stays enforced (never bypass a token refusal with raw <code class="inline-code">dnf remove</code> while PAM still references <code class="inline-code">pam_irlume.so</code>; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/user/DISABLE.md" target="_blank" rel="noopener noreferrer">DISABLE.md</a>):
           </p>
-          <pre class="cmd-pre"><code>sudo irlume login disable --apply
-sudo dnf remove irlume irlume-kcm</code></pre>
+          <pre class="cmd-pre"><code># Disable PAM wiring only (keeps enrollment and package)
+sudo irlume login disable --apply
+
+# Full removal (unwires PAM, stops daemon, removes packages; preserves token guard)
+sudo irlume uninstall              # add --keep-data to retain /etc/irlume and enrollments</code></pre>
 
           <div class="related-guides">
             <div class="related-guides-title">Related guides</div>

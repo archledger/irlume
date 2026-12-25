@@ -1898,4 +1898,197 @@ mod tests {
             8 * 8
         );
     }
+
+    /// Canonical ISO/IEC 10918-1 Table K.3 (DC luminance) codes for categories
+    /// 0..=11, matching `ANNEX_K_DHT_SEGMENT`.
+    const ANNEX_K_DC_LUMA: [(u32, u8); 12] = [
+        (0b00, 2),
+        (0b010, 3),
+        (0b011, 3),
+        (0b100, 3),
+        (0b101, 3),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b1_1110, 5),
+        (0b11_1110, 6),
+        (0b111_1110, 7),
+        (0b1111_1110, 8),
+        (0b1_1111_1110, 9),
+    ];
+
+    /// Canonical ISO/IEC 10918-1 Table K.4 (DC chrominance) codes for
+    /// categories 0..=11, matching `ANNEX_K_DHT_SEGMENT`.
+    const ANNEX_K_DC_CHROMA: [(u32, u8); 12] = [
+        (0b00, 2),
+        (0b01, 2),
+        (0b10, 2),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b1_1110, 5),
+        (0b11_1110, 6),
+        (0b111_1110, 7),
+        (0b1111_1110, 8),
+        (0b1_1111_1110, 9),
+        (0b11_1111_1110, 10),
+        (0b111_1111_1110, 11),
+    ];
+
+    fn push_dc_diff(bits: &mut BitWriter<'_>, table: &[(u32, u8); 12], diff: i32) {
+        if diff == 0 {
+            let (code, len) = table[0];
+            bits.push(code, len);
+            return;
+        }
+        let mag = diff.unsigned_abs();
+        let cat = usize::try_from(32 - mag.leading_zeros()).expect("DC category fits usize");
+        let (code, len) = table[cat];
+        bits.push(code, len);
+        let cat_u8 = u8::try_from(cat).expect("DC category <= 11");
+        let extra = if diff > 0 {
+            mag
+        } else {
+            ((1u32 << cat_u8) - 1) - mag
+        };
+        bits.push(extra, cat_u8);
+    }
+
+    /// Encode a single uniform-color baseline YCbCr JPEG MCU with arbitrary
+    /// full-range BT.601 `(y, cb, cr)` values and all-ones quantization table.
+    /// When `y_h_samp == 1`, builds an 8x8 4:4:4 MCU; when `y_h_samp == 2`,
+    /// builds a 16x8 4:2:2 MCU (matching YUYV chroma subsampling).
+    fn build_uniform_ycbcr_patch_jpeg(
+        y: u8,
+        cb: u8,
+        cr: u8,
+        y_h_samp: u8,
+        include_dht: bool,
+    ) -> Vec<u8> {
+        assert!(matches!(y_h_samp, 1 | 2));
+        let width: u16 = u16::from(y_h_samp) * 8;
+        let height: u16 = 8;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        // DQT table 0 = all 1s so DC coefficient is exact 8 * (sample - 128).
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0, 8-bit, 3 components (Y with y_h_samp x 1, Cb/Cr with 1x1).
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[3, 1, (y_h_samp << 4) | 1, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        if include_dht {
+            out.extend_from_slice(&ANNEX_K_DHT_SEGMENT);
+        }
+        // SOS: 3 interleaved components using Annex K tables.
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00,
+        ]);
+
+        let dc_y = 8 * (i32::from(y) - 128);
+        let dc_cb = 8 * (i32::from(cb) - 128);
+        let dc_cr = 8 * (i32::from(cr) - 128);
+        let mut bits = BitWriter::new(&mut out);
+        // First Y block carries dc_y; any second Y block in a 4:2:2 MCU has diff 0.
+        push_dc_diff(&mut bits, &ANNEX_K_DC_LUMA, dc_y);
+        bits.push(0b1010, 4); // AC luma EOB
+        for _ in 1..y_h_samp {
+            push_dc_diff(&mut bits, &ANNEX_K_DC_LUMA, 0);
+            bits.push(0b1010, 4);
+        }
+        push_dc_diff(&mut bits, &ANNEX_K_DC_CHROMA, dc_cb);
+        bits.push(0b00, 2); // AC chroma EOB
+        push_dc_diff(&mut bits, &ANNEX_K_DC_CHROMA, dc_cr);
+        bits.push(0b00, 2); // AC chroma EOB
+        bits.flush_ones();
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn yuyv_and_mjpg_decoders_agree_in_rgb_channel_order_and_full_range_bt601_color() {
+        // Offline software decoder parity check between `crate::yuyv_to_rgb`
+        // and `mjpg::mjpg_to_rgb` across representative full-range BT.601 color
+        // patches. This verifies software RGB channel ordering (no R/B swap)
+        // and color-space consistency within bounded DCT/rounding tolerance;
+        // it is NOT hardware PAD or latency qualification (ADR-0045 §4).
+        const MAX_CHANNEL_DIFF: u8 = 4;
+        let patches: [(&str, u8, u8, u8); 5] = [
+            ("neutral grey", 128, 128, 128),
+            ("skin-like tone", 158, 106, 155),
+            ("saturated red", 87, 96, 223),
+            ("saturated green", 137, 73, 52),
+            ("saturated blue", 63, 216, 104),
+        ];
+
+        for (y_h_samp, include_dht) in [(1u8, true), (2u8, false)] {
+            let width = u32::from(y_h_samp) * 8;
+            let height = 8u32;
+            let pair_count = (width as usize * height as usize) / 2;
+
+            for (label, y, cb, cr) in patches {
+                let mut yuyv = Vec::with_capacity(pair_count * 4);
+                for _ in 0..pair_count {
+                    yuyv.extend_from_slice(&[y, cb, y, cr]);
+                }
+                let yuyv_rgb = crate::yuyv_to_rgb(&yuyv, width, height);
+                let jpeg = build_uniform_ycbcr_patch_jpeg(y, cb, cr, y_h_samp, include_dht);
+                let mjpg_rgb = mjpg_to_rgb(&jpeg, width, height)
+                    .unwrap_or_else(|err| panic!("{label} ({y_h_samp}x1) failed: {err}"));
+                assert_eq!(yuyv_rgb.len(), mjpg_rgb.len(), "{label}");
+
+                for (px_idx, (a, b)) in yuyv_rgb
+                    .chunks_exact(3)
+                    .zip(mjpg_rgb.chunks_exact(3))
+                    .enumerate()
+                {
+                    for ch in 0..3 {
+                        let diff = a[ch].abs_diff(b[ch]);
+                        assert!(
+                            diff <= MAX_CHANNEL_DIFF,
+                            "{label} ({y_h_samp}x1, dht={include_dht}) px {px_idx} ch {ch}: \
+                             yuyv={a:?} vs mjpg={b:?} (diff {diff} > {MAX_CHANNEL_DIFF})"
+                        );
+                    }
+                }
+
+                // Explicit RGB channel-order checks (rules out a matching R/B swap).
+                let px = &mjpg_rgb[..3];
+                match label {
+                    "neutral grey" => {
+                        assert!(
+                            px[0].abs_diff(128) <= 2
+                                && px[1].abs_diff(128) <= 2
+                                && px[2].abs_diff(128) <= 2,
+                            "{px:?}"
+                        );
+                    }
+                    "skin-like tone" => {
+                        assert!(
+                            px[0] > px[1] && px[1] > px[2] && px[0].saturating_sub(px[2]) >= 60,
+                            "skin tone must stay R > G > B, got {px:?}"
+                        );
+                    }
+                    "saturated red" => {
+                        assert!(
+                            px[0] > 200 && px[1] < 50 && px[2] < 50,
+                            "red must peak in R channel, got {px:?}"
+                        );
+                    }
+                    "saturated green" => {
+                        assert!(
+                            px[1] > 195 && px[0] < 50 && px[2] < 55,
+                            "green must peak in G channel, got {px:?}"
+                        );
+                    }
+                    "saturated blue" => {
+                        assert!(
+                            px[2] > 200 && px[0] < 50 && px[1] < 65,
+                            "blue must peak in B channel, got {px:?}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
 }

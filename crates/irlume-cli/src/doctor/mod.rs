@@ -22,6 +22,9 @@ pub(crate) enum CaptureModeReport {
     NoIrPair,
     /// A controlled attempt ran but could not publish authority.
     Inconclusive(String),
+    /// Stored capture qualification does not match the live camera, negotiated
+    /// stream format/geometry (for example `YUYV` vs `MJPG`), or USB connection.
+    ContextChanged(String),
     /// `IRLUME_SEQUENTIAL_CAPTURE` is set in THIS process's environment and
     /// decides alone, whatever is stored.
     Overridden(bool),
@@ -105,6 +108,14 @@ pub(crate) fn capture_mode_report_line(
                  conditions to measure again"
             ),
         ),
+        CaptureModeReport::ContextChanged(reason) => (
+            State::Info,
+            format!(
+                "stored capture qualification no longer matches the live camera, stream format, \
+                 or USB connection ({reason}); using the safe sequential default. Run \
+                 `sudo irlume camera-tune` to re-qualify this camera pair"
+            ),
+        ),
         CaptureModeReport::RuntimeDegraded(reason) => (
             State::Info,
             format!(
@@ -140,7 +151,10 @@ pub(crate) fn capture_mode_report_from_status(
         (_, "inconclusive", _) => CaptureModeReport::Inconclusive(
             qualification_reason.unwrap_or_else(|| "unspecified".into()),
         ),
-        (_, "unqualified_context_changed" | "unreadable", _) => CaptureModeReport::Unreadable(
+        (_, "unqualified_context_changed", _) => CaptureModeReport::ContextChanged(
+            qualification_reason.unwrap_or_else(|| "context changed".into()),
+        ),
+        (_, "unreadable", _) => CaptureModeReport::Unreadable(
             qualification_reason.unwrap_or_else(|| qualification_state.into()),
         ),
         _ => CaptureModeReport::Unreadable("invalid daemon response".into()),
@@ -602,6 +616,181 @@ pub(crate) fn selected_rgb_usb_streaming_check(
         State::Info,
         "no selected RGB USB streaming descriptor",
     );
+}
+
+pub(crate) fn format_camera_profiles_summary(
+    summary: &irlume_camera::profiles::CameraProfilesSummary,
+) -> (crate::doctor_report::State, String) {
+    use crate::doctor_report::State;
+    use irlume_camera::profiles::SelectedRgbProfilePreference;
+
+    if let Some(error) = &summary.load_error {
+        return (
+            State::Warn,
+            format!(
+                "could not read {}: {}",
+                irlume_camera::profiles::DEFAULT_PROFILES_DIR,
+                irlume_common::single_line(error, 160),
+            ),
+        );
+    }
+
+    let state = if summary.malformed_ignored_count() > 0 {
+        State::Warn
+    } else {
+        State::Info
+    };
+
+    let mut parts = Vec::new();
+    if summary.total_loaded() == 0 {
+        parts.push("0 loaded".to_string());
+    } else {
+        parts.push(format!(
+            "{} loaded ({} v1, {} v2)",
+            summary.total_loaded(),
+            summary.v1_count,
+            summary.v2_count,
+        ));
+    }
+
+    if !summary.ignored.is_empty() {
+        const MAX_SHOWN: usize = 4;
+        // Surface malformed/rejected profiles ahead of future-schema entries so
+        // truncation never hides the file(s) responsible for a `Warn` state.
+        let shown: Vec<String> = summary
+            .ignored
+            .iter()
+            .filter(|item| !item.future_schema)
+            .chain(summary.ignored.iter().filter(|item| item.future_schema))
+            .take(MAX_SHOWN)
+            .map(|item| {
+                format!(
+                    "{}: {}",
+                    irlume_common::single_line(&item.file_name, 64),
+                    irlume_common::single_line(&item.reason, 120),
+                )
+            })
+            .collect();
+        let mut ignored_part = format!("{} ignored ({}", summary.ignored.len(), shown.join(", "));
+        if summary.ignored.len() > MAX_SHOWN {
+            ignored_part.push_str(&format!(", +{} more", summary.ignored.len() - MAX_SHOWN));
+        }
+        ignored_part.push(')');
+        parts.push(ignored_part);
+    }
+
+    match &summary.selected_rgb {
+        Some(SelectedRgbProfilePreference::Active {
+            vid,
+            pid,
+            format,
+            scope,
+        }) => parts.push(format!(
+            "RGB format source: profile {vid}:{pid} prefers {} (bus: {})",
+            format.as_str(),
+            scope.as_str(),
+        )),
+        Some(SelectedRgbProfilePreference::SuppressedByEnv { vid, pid, format }) => {
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} preference {} suppressed by \
+                 {}=0 (using standard/USB 2.0 order)",
+                format.as_str(),
+                irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+            ));
+        }
+        Some(SelectedRgbProfilePreference::BrioQuirkPreserved { vid, pid, format }) => {
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} preference {} bypassed \
+                 (Logitech BRIO 800x600 YUYV quirk preserved)",
+                format.as_str(),
+            ));
+        }
+        Some(SelectedRgbProfilePreference::BusSpeedMismatch {
+            vid,
+            pid,
+            format,
+            scope,
+            speed_millimbps,
+        }) => {
+            let link = if *speed_millimbps == 0 {
+                "unknown link speed".to_string()
+            } else if *speed_millimbps % 1000 == 0 {
+                format!("{} Mbps link", speed_millimbps / 1000)
+            } else {
+                let whole = speed_millimbps / 1000;
+                let frac = format!("{:03}", speed_millimbps % 1000);
+                let frac = frac.trim_end_matches('0');
+                format!("{whole}.{frac} Mbps link")
+            };
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} preference {} inactive \
+                 (scope {} does not match {link}; using standard/USB 2.0 order)",
+                format.as_str(),
+                scope.as_str(),
+            ));
+        }
+        Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
+            vid,
+            pid,
+            schema_version,
+        }) => parts.push(format!(
+            "RGB format source: default (profile {vid}:{pid} v{schema_version} declares no \
+             preferred_rgb_format)"
+        )),
+        Some(SelectedRgbProfilePreference::NoMatchingProfile) => {
+            if summary.profile_rgb_format_enabled {
+                parts.push("RGB format source: default (no matching profile)".to_string());
+            } else {
+                parts.push(format!(
+                    "RGB format source: default (no matching profile; {}=0)",
+                    irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+                ));
+            }
+        }
+        None => {
+            if !summary.profile_rgb_format_enabled {
+                parts.push(format!(
+                    "{}=0 (schema v2 preferred_rgb_format disabled)",
+                    irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+                ));
+            }
+        }
+    }
+
+    (state, parts.join("; "))
+}
+
+pub(crate) fn format_camera_profiles_line(
+    state: crate::doctor_report::State,
+    detail: &str,
+) -> String {
+    if state == crate::doctor_report::State::Warn {
+        format!("[doctor] \u{26a0} camera profiles: {detail}")
+    } else {
+        format!("[doctor] camera profiles: {detail}")
+    }
+}
+
+pub(crate) fn record_camera_profiles_check(
+    report: &mut crate::doctor_report::Report,
+    summary: &irlume_camera::profiles::CameraProfilesSummary,
+) {
+    let (state, detail) = format_camera_profiles_summary(summary);
+    dout!(report, "{}", format_camera_profiles_line(state, &detail));
+    report.check_detail("camera-profiles", state, detail);
+}
+
+/// Passive summary of shipped `/usr/share/irlume/cameras.d` profiles and any
+/// matching schema v2 RGB format preference for the selected RGB node. Always
+/// emits `camera-profiles` without opening `/dev/video*` (ADR-0023 §8,
+/// ADR-0045 Phase 2).
+pub(crate) fn selected_camera_profiles_check(
+    report: &mut crate::doctor_report::Report,
+    pair: Option<&(String, String)>,
+) {
+    let rgb_node = pair.map(|(rgb, _)| rgb.as_str());
+    let summary = irlume_camera::camera_profiles_summary(rgb_node);
+    record_camera_profiles_check(report, &summary);
 }
 
 /// One pass over the machine. Prints the human report or stays silent and
@@ -1278,6 +1467,7 @@ pub(crate) fn doctor_run(
         // and negotiating a stream format needs the node open. Foreground and
         // occasional, not a refresh loop, so it is not the #187 shape.
         let selected_pair = irlume_camera::select_pair();
+        selected_camera_profiles_check(report, selected_pair.as_ref());
         selected_rgb_usb_streaming_check(report, selected_pair.as_ref());
         selected_stream_minimum_checks(report, selected_pair);
     }

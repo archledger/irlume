@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add the `IRLUME_PROFILE_RGB_FORMAT=0` rollback valve for ADR-0023 schema v2
+  `[capture].preferred_rgb_format` (falling through cleanly to automatic USB 2.0
+  `NV12` selection and the compiled `[YUYV, NV12, MJPG]` order while leaving
+  explicit `--rgb-format` overrides unaffected), passive `camera-profiles`
+  reporting in `irlume doctor` and `irlume doctor --json` (loaded v1/v2 counts,
+  ignored-file reasons, and RGB format preference source), actionable
+  `sudo irlume camera-tune` re-qualification guidance for `ContextChanged`
+  capture-mode reports, and an offline `yuyv_to_rgb` vs `mjpg_to_rgb` RGB
+  channel-order and full-range BT.601 parity unit test (ADR-0023 §8, ADR-0045
+  Phase 2).
+
 - Add trace schema 8 ADR-0048 Face-AE ROI observability (`ir_face_roi`
   share-safe outcome event with optional settle frame counts and
   `ir_face_roi_settle` stage timing around `drain_pair_for_roi_settle`):

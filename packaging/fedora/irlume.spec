@@ -1,5 +1,6 @@
 %global tflite_ver v2.19.0
 %global ort_ver 1.32.0
+%global repo_url https://github.com/archledger/irlume
 
 Name:           irlume
 Version:        0.20.0
@@ -7,19 +8,19 @@ Release:        1%{?dist}
 Summary:        Face authentication for Linux
 
 License:        GPL-3.0-or-later
-URL:            https://github.com/archledger/irlume
+URL:            https://irlume.org/
 # Packit fills VCS source from the signed tag.
-Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+Source0:        %{repo_url}/archive/v%{version}/%{name}-%{version}.tar.gz
 # Model weights: release assets on the version-independent models-v2 release,
 # kept OUT of Git LFS so builds do not consume the account's LFS bandwidth
 # quota. Packit/Copr fetch remote sources (net-on); verified by sha256 in %prep.
-Source2:        %{url}/releases/download/models-v2/glintr100.onnx
-Source3:        %{url}/releases/download/models-v2/face_detection_yunet_2023mar.onnx
-Source4:        %{url}/releases/download/models-v2/face_landmark.onnx
-Source5:        %{url}/releases/download/models-v2/blaze_face_short_range.onnx
-Source7:        %{url}/releases/download/models-v2/face_landmarks_detector.tflite
-Source8:        %{url}/releases/download/models-v2/liveness_vit.onnx
-Source9:        %{url}/releases/download/models-v2/flir.onnx
+Source2:        %{repo_url}/releases/download/models-v2/glintr100.onnx
+Source3:        %{repo_url}/releases/download/models-v2/face_detection_yunet_2023mar.onnx
+Source4:        %{repo_url}/releases/download/models-v2/face_landmark.onnx
+Source5:        %{repo_url}/releases/download/models-v2/blaze_face_short_range.onnx
+Source7:        %{repo_url}/releases/download/models-v2/face_landmarks_detector.tflite
+Source8:        %{repo_url}/releases/download/models-v2/liveness_vit.onnx
+Source9:        %{repo_url}/releases/download/models-v2/flir.onnx
 # Bundled onnxruntime runtime (MIT, with Eigen under MPL-2.0 compiled in).
 # irlume needs the api-24 ABI (>=1.24); Fedora's own onnxruntime is below
 # that in every release we build for (verified 2026-07-16: f43 1.20.1,
@@ -35,7 +36,7 @@ Source1:        https://github.com/archledger/irlume-ci-assets/releases/download
 # and publishes it on the tflite-runtime-* release; the daemon dlopens it from
 # %%{_datadir}/%%{name}/tflite (the first path its resolver probes), so no env
 # drop-in is needed. Update the digest together with tflite_ver.
-Source6:        %{url}/releases/download/tflite-runtime-%{tflite_ver}/libtensorflowlite_c-%{tflite_ver}-linux-x64.tar.gz
+Source6:        %{repo_url}/releases/download/tflite-runtime-%{tflite_ver}/libtensorflowlite_c-%{tflite_ver}-linux-x64.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rust

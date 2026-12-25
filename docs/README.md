@@ -1,6 +1,6 @@
 # irlume documentation
 
-Use this index to find quickstart steps, task guides, troubleshooting, technical references, security evidence, and maintainer notes.
+Use this index to find quickstart steps, task guides, troubleshooting, technical references, security evidence, and maintainer notes. For web-hosted quick guides and comparisons, see [irlume.org](https://irlume.org/) ([comparison](https://irlume.org/compare/), [hardware matrix](https://irlume.org/hardware/), [IR spoof study](https://irlume.org/research/ir-photo-spoofing/), and [TPM keyring guide](https://irlume.org/guides/tpm-keyring/)).
 
 ## Start by role
 

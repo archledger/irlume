@@ -234,7 +234,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Windows Hello-style IR face login for Linux";
-    homepage = "https://github.com/archledger/irlume";
+    homepage = "https://irlume.org/";
     license = lib.licenses.gpl3Only;
     platforms = lib.platforms.linux;
     mainProgram = "irlume";

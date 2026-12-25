@@ -1209,7 +1209,7 @@ impl Drop for BlcRestore<'_> {
             {
                 irlume_common::dlog!(
                     "{}: skipped backlight-compensation restore after lease invalidation",
-                    self.cam.device
+                    camera_text(&self.cam.device)
                 );
                 return;
             }
@@ -1220,12 +1220,25 @@ impl Drop for BlcRestore<'_> {
             if restored.is_err() {
                 irlume_common::dlog!(
                     "{}: backlight compensation left at {}; restoring {put_back} failed",
-                    self.cam.device,
+                    camera_text(&self.cam.device),
+                    self.target
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: backlight compensation restore write accepted ({} -> {put_back})",
+                    camera_text(&self.cam.device),
                     self.target
                 );
             }
         }
     }
+}
+
+/// Rollback valve: `IRLUME_RGB_BLC=0` leaves `V4L2_CID_BACKLIGHT_COMPENSATION`
+/// untouched during RGB sessions (useful when a camera's backlight
+/// compensation degrades RGB exposure or PAD scores).
+fn rgb_blc_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_BLC"), Ok(v) if v.trim() == "0")
 }
 
 /// Apply the backlight-compensation tuning and arm its restore, or leave the
@@ -1240,7 +1253,8 @@ impl Drop for BlcRestore<'_> {
 /// best-effort: the one thing known then is that irlume just changed the
 /// control.
 fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
-    apply_blc_with(
+    apply_blc_gated(
+        rgb_blc_enabled(),
         &cam.lease,
         &cam.device,
         cam.dev.handle().fd(),
@@ -1261,6 +1275,25 @@ fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
     })
 }
 
+fn apply_blc_gated(
+    enabled: bool,
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    write: impl FnMut(i64) -> std::io::Result<()>,
+) -> Option<(i64, i64)> {
+    if !enabled {
+        irlume_common::dlog!(
+            "{}: backlight compensation skipped (IRLUME_RGB_BLC=0)",
+            camera_text(endpoint)
+        );
+        return None;
+    }
+    apply_blc_with(lease, endpoint, fd, read, query, write)
+}
+
 // Keep policy and both admissions real in tests; only control transport is
 // replaced. The original fd is supplied by the same owner used for its ioctls.
 fn apply_blc_with(
@@ -1276,17 +1309,56 @@ fn apply_blc_with(
     // Optional tuning must not substitute a different value (or guess when
     // the exact control's advertised capability cannot be read).
     let target = blc_capability_target(&query().ok()?)?;
-    let displaced = blc_write_decision(target, read())?;
+    let current = read();
+    let already_at_target = matches!(
+        &current,
+        Ok(ctrl) if matches!(ctrl.value, v4l::control::Value::Integer(now) if now == target)
+    );
+    let Some(displaced) = blc_write_decision(target, current) else {
+        if already_at_target {
+            irlume_common::dlog!(
+                "{}: backlight compensation already at {target}; left untouched",
+                camera_text(endpoint)
+            );
+        }
+        return None;
+    };
     lease.require_endpoint(endpoint).ok()?;
-    write(target).ok()?;
+    if let Err(err) = write(target) {
+        irlume_common::dlog!(
+            "{}: backlight compensation write {displaced} -> {target} failed: {err}",
+            camera_text(endpoint)
+        );
+        return None;
+    }
     let confirm = read();
     if blc_restore_decision(target, displaced, confirm).is_some() {
+        irlume_common::dlog!(
+            "{}: backlight compensation applied {displaced} -> {target}",
+            camera_text(endpoint)
+        );
         Some((target, displaced))
     } else {
         // No image producer has started. Undo only this owned write on the
         // original surviving fd; peer loss still forbids all new capture.
-        lease.require_restore_fd(endpoint, fd).ok()?;
-        let _ = write(displaced);
+        if lease.require_restore_fd(endpoint, fd).is_err() {
+            irlume_common::dlog!(
+                "{}: backlight compensation write to {target} unconfirmed; skipped immediate undo after lease invalidation",
+                camera_text(endpoint)
+            );
+            return None;
+        }
+        if let Err(err) = write(displaced) {
+            irlume_common::dlog!(
+                "{}: backlight compensation write to {target} unconfirmed; immediate undo to {displaced} failed: {err}",
+                camera_text(endpoint)
+            );
+        } else {
+            irlume_common::dlog!(
+                "{}: backlight compensation write to {target} unconfirmed; immediate undo write to {displaced} accepted",
+                camera_text(endpoint)
+            );
+        }
         None
     }
 }
@@ -35522,6 +35594,31 @@ mod tests {
         query.maximum = 2;
         query.step = 3;
         assert_eq!(blc_capability_target(&query), None);
+    }
+
+    #[test]
+    fn rgb_blc_env_switch_honors_zero_rollback() {
+        {
+            let _lock = crate::testenv::env_lock();
+            let _unset = EnvGuard::unset("IRLUME_RGB_BLC");
+            assert!(rgb_blc_enabled());
+            let _off = EnvGuard::set("IRLUME_RGB_BLC", "0");
+            assert!(!rgb_blc_enabled());
+            let _off_ws = EnvGuard::set("IRLUME_RGB_BLC", " 0 ");
+            assert!(!rgb_blc_enabled());
+            let _on = EnvGuard::set("IRLUME_RGB_BLC", "1");
+            assert!(rgb_blc_enabled());
+        }
+
+        let lib = include_str!("lib.rs");
+        let apply_fn = source_body(lib, "\nfn apply_blc(");
+        let apply_compact: String = source_code_lines(apply_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            apply_compact.contains("apply_blc_gated(rgb_blc_enabled(),"),
+            "apply_blc must gate V4L2 access through apply_blc_gated(rgb_blc_enabled(), ...)"
+        );
     }
 
     #[test]

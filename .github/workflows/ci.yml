@@ -128,6 +128,11 @@ jobs:
           python3 -B scripts/ci/sync-docs.py --check
           python3 -B scripts/ci/test-sync-docs.py
 
+      - name: KCM machine-API parity
+        run: |
+          python3 -B scripts/ci/check-kcm-parity.py
+          python3 -B scripts/ci/test-check-kcm-parity.py
+
       - name: PR changes carry matching docs
         if: github.event_name == 'pull_request'
         run: python3 -B scripts/ci/sync-docs.py --pr-event "$GITHUB_EVENT_PATH"

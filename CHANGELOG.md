@@ -19,7 +19,9 @@ All notable changes to irlume are documented here. This project adheres to
   brightness and clipping statistics, ambient subtraction, and flat-cross
   shadow snapshots operate on active `340x340` image pixels, with explicit
   `IrMetadataCrop` provenance checked fail-closed by `Frame` construction and
-  `split_capture::frame_contract_fault`.
+  `split_capture::frame_contract_fault` and inverted back to raw `340x374`
+  sensor coordinates when fitting or applying persisted `IrToRgbRegistration`
+  matrices across upgrades and `IRLUME_IR_REALTEK_CROP=0` rollbacks.
 
 - Add ergonomic ADR-0032 split-pair discovery, guided authorization, and TUI
   visibility: add passive `split_pair_candidate_hint()` in `irlume-camera`

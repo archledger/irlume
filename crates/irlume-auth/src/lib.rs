@@ -30,6 +30,7 @@ pub mod ir_only_evaluation;
 #[cfg(feature = "ir-only-evaluation")]
 pub mod ir_request_evaluation;
 
+use irlume_camera::realtek_ir_crop::IrMetadataCrop;
 use irlume_camera::sensor_mount::SensorRotation;
 use irlume_liveness::{LivenessGate, Signals, Verdict};
 use irlume_vision::{align, Adapter, Detection, Landmarks5, EMBED_DIM};
@@ -693,17 +694,29 @@ struct CapturedScan {
     capture_binding: Option<irlume_core::storage::CameraBinding>,
 }
 
-// Stored registrations predate mount correction. Fit and apply them in sensor coordinates.
+// Stored registrations predate mount correction and trailing IR metadata
+// cropping. Fit and apply them in raw uncropped, unrotated sensor coordinates.
 #[derive(Clone, Copy, Default)]
-struct PairRotations {
+struct PairSensorTransforms {
     rgb: SensorRotation,
     ir: SensorRotation,
+    ir_crop: IrMetadataCrop,
 }
 
-impl PairRotations {
+impl PairSensorTransforms {
+    fn ir_point_to_sensor(self, x: f32, y: f32) -> (f32, f32) {
+        let (sx, sy) = self.ir.unrotate_norm_point_to_sensor(x, y);
+        self.ir_crop.uncrop_norm_point_to_raw_sensor(sx, sy)
+    }
+
+    fn rgb_point_to_sensor(self, x: f32, y: f32) -> (f32, f32) {
+        self.rgb.unrotate_norm_point_to_sensor(x, y)
+    }
+
     fn sensor_boxes(self, ir: [f32; 4], rgb: [f32; 4]) -> ([f32; 4], [f32; 4]) {
         (
-            self.ir.unrotate_norm_bbox_to_sensor(ir),
+            self.ir_crop
+                .uncrop_norm_bbox_to_raw_sensor(self.ir.unrotate_norm_bbox_to_sensor(ir)),
             self.rgb.unrotate_norm_bbox_to_sensor(rgb),
         )
     }
@@ -714,7 +727,7 @@ fn normalized_paired_landmarks(
     rgb_dims: (u32, u32),
     ir_top: Option<&Detection>,
     ir_dims: (u32, u32),
-    rotations: PairRotations,
+    transforms: PairSensorTransforms,
 ) -> Option<PairedNormLandmarks> {
     let rgb = rgb_top?;
     let ir = ir_top?;
@@ -733,12 +746,8 @@ fn normalized_paired_landmarks(
         if !(ix.is_finite() && iy.is_finite() && rx.is_finite() && ry.is_finite()) {
             return None;
         }
-        ir_norm[i] = rotations
-            .ir
-            .unrotate_norm_point_to_sensor(ix / iwf, iy / ihf);
-        rgb_norm[i] = rotations
-            .rgb
-            .unrotate_norm_point_to_sensor(rx / rwf, ry / rhf);
+        ir_norm[i] = transforms.ir_point_to_sensor(ix / iwf, iy / ihf);
+        rgb_norm[i] = transforms.rgb_point_to_sensor(rx / rwf, ry / rhf);
     }
     let norm_bbox = |b: [f32; 4], wf: f32, hf: f32| -> Option<[f32; 4]> {
         let nb = [b[0] / wf, b[1] / hf, b[2] / wf, b[3] / hf];
@@ -756,7 +765,7 @@ fn normalized_paired_landmarks(
     };
     let bboxes = norm_bbox(ir.bbox, iwf, ihf)
         .zip(norm_bbox(rgb.bbox, rwf, rhf))
-        .map(|(ir, rgb)| rotations.sensor_boxes(ir, rgb));
+        .map(|(ir, rgb)| transforms.sensor_boxes(ir, rgb));
     Some(PairedNormLandmarks {
         ir_landmarks: ir_norm,
         rgb_landmarks: rgb_norm,
@@ -852,7 +861,7 @@ fn calibrated_geometry_for_pair(
     rgb_dims: (u32, u32),
     ir_top: Option<&Detection>,
     ir_dims: (u32, u32),
-    rotations: PairRotations,
+    transforms: PairSensorTransforms,
 ) -> Option<irlume_liveness::CrossSpectrumGeometry> {
     let reg = registration.filter(|r| r.is_valid())?;
     let rgb = rgb_top?;
@@ -864,7 +873,7 @@ fn calibrated_geometry_for_pair(
     }
     let (rwf, rhf) = (rw as f32, rh as f32);
     let (iwf, ihf) = (iw as f32, ih as f32);
-    let (ir_bbox, rgb_bbox) = rotations.sensor_boxes(
+    let (ir_bbox, rgb_bbox) = transforms.sensor_boxes(
         [
             ir.bbox[0] / iwf,
             ir.bbox[1] / ihf,
@@ -8803,9 +8812,10 @@ impl Engine {
             rgb_specular_frac: 0.0,
         };
         let liveness_started = std::time::Instant::now();
-        let rotations = PairRotations {
+        let sensor_transforms = PairSensorTransforms {
             rgb: rgb.sensor_rotation(),
             ir: ir.sensor_rotation(),
+            ir_crop: ir.ir_metadata_crop(),
         };
         let calibrated_geometry = calibrated_geometry_for_pair(
             ir_to_rgb_registration.as_ref(),
@@ -8813,7 +8823,7 @@ impl Engine {
             (rgb.width, rgb.height),
             ir_top.as_ref(),
             (ir.width, ir.height),
-            rotations,
+            sensor_transforms,
         );
         let stale_pair = stale_pair_reason.is_some();
         let (verdict, cues, reason) = match stale_pair_reason {
@@ -9164,7 +9174,7 @@ impl Engine {
                 (rgb.width, rgb.height),
                 ir_top.as_ref(),
                 (ir.width, ir.height),
-                rotations,
+                sensor_transforms,
             ),
             high_backlighting,
         };
@@ -24550,9 +24560,10 @@ mod engine_tests {
         };
         let rgb = Some(&rgb_270);
         let ir = Some(&ir_90);
-        let rotations = PairRotations {
+        let rotations = PairSensorTransforms {
             rgb: SensorRotation::Deg270,
             ir: SensorRotation::Deg90,
+            ir_crop: IrMetadataCrop::None,
         };
         let geom =
             calibrated_geometry_for_pair(Some(&reg), rgb, (80, 160), ir, (80, 160), rotations)
@@ -24586,9 +24597,10 @@ mod engine_tests {
             (160, 80),
             Some(&ir_180),
             (160, 80),
-            PairRotations {
+            PairSensorTransforms {
                 rgb: SensorRotation::Deg0,
                 ir: SensorRotation::Deg180,
+                ir_crop: IrMetadataCrop::None,
             },
         )
         .unwrap();
@@ -24608,6 +24620,223 @@ mod engine_tests {
         let fitted = fit_registration_from_scans(&scans).unwrap();
         for (actual, expected) in fitted.matrix.into_iter().zip(reg.matrix) {
             assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn registration_preserves_raw_sensor_coordinates_across_realtek_ir_crop_and_rotations() {
+        use irlume_camera::realtek_ir_crop::{
+            RealtekCropPid, CROPPED_HEIGHT, CROPPED_WIDTH, RAW_HEIGHT, RAW_WIDTH,
+        };
+
+        let crop =
+            IrMetadataCrop::Realtek340x374To340x340(RealtekCropPid::new(0x5690).expect("pid"));
+
+        // Pre-crop enrollment on a 340x374 Realtek IR sensor paired with 640x480 RGB.
+        // Choose two face positions strictly inside active rows 0..340.
+        let make_scan_pair = |raw_ir_bbox: [f32; 4], raw_ir_lm: Landmarks5| {
+            // Known 2D similarity mapping raw normalized IR (x/340, y/374) -> RGB (x/640, y/480).
+            let affine = [1.05f32, 0.0, 0.05, 0.0, 1.05, -0.02];
+            let project_pt = |(ix, iy): (f32, f32)| -> (f32, f32) {
+                let u = ix / RAW_WIDTH as f32;
+                let v = iy / RAW_HEIGHT as f32;
+                (
+                    (affine[0] * u + affine[1] * v + affine[2]) * 640.0,
+                    (affine[3] * u + affine[4] * v + affine[5]) * 480.0,
+                )
+            };
+            let (rx0, ry0) = project_pt((raw_ir_bbox[0], raw_ir_bbox[1]));
+            let (rx1, ry1) = project_pt((raw_ir_bbox[2], raw_ir_bbox[3]));
+            let rgb = Detection {
+                bbox: [rx0, ry0, rx1, ry1],
+                landmarks: raw_ir_lm.map(project_pt),
+                score: 0.96,
+            };
+            let raw_ir = Detection {
+                bbox: raw_ir_bbox,
+                landmarks: raw_ir_lm,
+                score: 0.95,
+            };
+            (affine, rgb, raw_ir)
+        };
+
+        let (expected_affine, rgb_a, raw_ir_a) = make_scan_pair(
+            [68.0, 44.0, 238.0, 248.0],
+            [
+                (112.0, 102.0),
+                (194.0, 102.0),
+                (153.0, 146.0),
+                (122.0, 198.0),
+                (184.0, 198.0),
+            ],
+        );
+        let (_, rgb_b, raw_ir_b) = make_scan_pair(
+            [102.0, 78.0, 272.0, 282.0],
+            [
+                (146.0, 136.0),
+                (228.0, 136.0),
+                (187.0, 180.0),
+                (156.0, 232.0),
+                (218.0, 232.0),
+            ],
+        );
+
+        let wrap_scan = |obs: PairedNormLandmarks| CapturedScan {
+            rgb: vec![],
+            ir: None,
+            center_edge_ratio: 1.0,
+            brightness: 100.0,
+            pitch: 0.45,
+            ambient_share: None,
+            yaw: None,
+            rgb_brightness: None,
+            paired_landmarks: Some(obs),
+            capture_binding: None,
+        };
+
+        // Fit persisted registration as an existing pre-upgrade 340x374 enrollment.
+        let legacy_obs_a = normalized_paired_landmarks(
+            Some(&rgb_a),
+            (640, 480),
+            Some(&raw_ir_a),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy scan A");
+        let legacy_obs_b = normalized_paired_landmarks(
+            Some(&rgb_b),
+            (640, 480),
+            Some(&raw_ir_b),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy scan B");
+        let legacy_reg =
+            fit_registration_from_scans(&[wrap_scan(legacy_obs_a), wrap_scan(legacy_obs_b)])
+                .expect("legacy registration fits");
+        for (actual, expected) in legacy_reg.matrix.into_iter().zip(expected_affine) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        // Helper to rotate pixel coordinates on a 340x340 cropped IR frame CCW.
+        let rotate_cropped_det = |rot: SensorRotation, det: &Detection| -> Detection {
+            let s = CROPPED_WIDTH as f32;
+            let map_pt = |(x, y): (f32, f32)| -> (f32, f32) {
+                match rot {
+                    SensorRotation::Deg0 => (x, y),
+                    SensorRotation::Deg90 => (y, s - x),
+                    SensorRotation::Deg180 => (s - x, s - y),
+                    SensorRotation::Deg270 => (s - y, x),
+                }
+            };
+            let [x0, y0, x1, y1] = det.bbox;
+            let corners = [
+                map_pt((x0, y0)),
+                map_pt((x1, y0)),
+                map_pt((x0, y1)),
+                map_pt((x1, y1)),
+            ];
+            let bx0 = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let by0 = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+            let bx1 = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let by1 = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            Detection {
+                bbox: [bx0, by0, bx1, by1],
+                landmarks: det.landmarks.map(map_pt),
+                score: det.score,
+            }
+        };
+
+        let legacy_geom = calibrated_geometry_for_pair(
+            Some(&legacy_reg),
+            Some(&rgb_a),
+            (640, 480),
+            Some(&raw_ir_a),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy calibrated geometry");
+
+        // Sanity check: applying the legacy registration to cropped 340x340
+        // without uncropping introduces a ~10% vertical scaling error.
+        let unfixed_geom = calibrated_geometry_for_pair(
+            Some(&legacy_reg),
+            Some(&rgb_a),
+            (640, 480),
+            Some(&raw_ir_a),
+            (CROPPED_WIDTH, CROPPED_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("unfixed calibrated geometry");
+        assert!((unfixed_geom.ir_bbox[3] - legacy_geom.ir_bbox[3]).abs() > 0.06);
+
+        // After upgrading to cropped 340x340 IR frames, BOTH applying the legacy
+        // registration AND fitting a fresh cropped registration must reproduce the
+        // exact raw-sensor coordinates across all four sensor rotations.
+        for rot in [
+            SensorRotation::Deg0,
+            SensorRotation::Deg90,
+            SensorRotation::Deg180,
+            SensorRotation::Deg270,
+        ] {
+            let cropped_ir_a = rotate_cropped_det(rot, &raw_ir_a);
+            let cropped_ir_b = rotate_cropped_det(rot, &raw_ir_b);
+            let transforms = PairSensorTransforms {
+                rgb: SensorRotation::Deg0,
+                ir: rot,
+                ir_crop: crop,
+            };
+
+            let upgraded_geom = calibrated_geometry_for_pair(
+                Some(&legacy_reg),
+                Some(&rgb_a),
+                (640, 480),
+                Some(&cropped_ir_a),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("upgraded calibrated geometry");
+            for i in 0..4 {
+                assert!(
+                    (upgraded_geom.ir_bbox[i] - legacy_geom.ir_bbox[i]).abs() < 1e-6,
+                    "rot={rot:?} ir_bbox[{i}]: {} vs {}",
+                    upgraded_geom.ir_bbox[i],
+                    legacy_geom.ir_bbox[i]
+                );
+            }
+            assert_eq!(upgraded_geom.rgb_bbox, legacy_geom.rgb_bbox);
+
+            let cropped_obs_a = normalized_paired_landmarks(
+                Some(&rgb_a),
+                (640, 480),
+                Some(&cropped_ir_a),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("cropped scan A");
+            let cropped_obs_b = normalized_paired_landmarks(
+                Some(&rgb_b),
+                (640, 480),
+                Some(&cropped_ir_b),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("cropped scan B");
+            let cropped_reg =
+                fit_registration_from_scans(&[wrap_scan(cropped_obs_a), wrap_scan(cropped_obs_b)])
+                    .expect("cropped registration fits");
+            for (actual, expected) in cropped_reg.matrix.into_iter().zip(legacy_reg.matrix) {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "rot={rot:?} matrix: {actual} vs {expected}"
+                );
+            }
         }
     }
 
@@ -24640,7 +24869,7 @@ mod engine_tests {
             (640, 480),
             Some(&ir),
             (340, 340),
-            PairRotations::default(),
+            PairSensorTransforms::default(),
         )
         .expect("valid calibrated geometry");
         assert_eq!(geom.rgb_bbox, [0.25, 0.25, 0.75, 0.75]);
@@ -24653,7 +24882,7 @@ mod engine_tests {
             (640, 480),
             Some(&ir),
             (340, 340),
-            PairRotations::default()
+            PairSensorTransforms::default()
         )
         .is_none());
         assert!(calibrated_geometry_for_pair(
@@ -24662,7 +24891,7 @@ mod engine_tests {
             (640, 480),
             Some(&ir),
             (340, 340),
-            PairRotations::default(),
+            PairSensorTransforms::default(),
         )
         .is_none());
         assert!(calibrated_geometry_for_pair(
@@ -24671,7 +24900,7 @@ mod engine_tests {
             (0, 480),
             Some(&ir),
             (340, 340),
-            PairRotations::default(),
+            PairSensorTransforms::default(),
         )
         .is_none());
     }
@@ -26017,7 +26246,7 @@ mod engine_tests {
                 (390.0, 320.0),
             ],
         };
-        let rotations = PairRotations::default();
+        let rotations = PairSensorTransforms::default();
         let obs = normalized_paired_landmarks(
             Some(&rgb_det),
             (640, 480),

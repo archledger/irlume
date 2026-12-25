@@ -165,6 +165,41 @@ impl IrMetadataCrop {
         }
     }
 
+    /// Map a pre-rotation cropped normalized point `(x, y)` back into raw
+    /// uncropped sensor normalized coordinates (`0.0..=1.0`).
+    ///
+    /// When [`Self::None`], returns `(x, y)` unchanged. When
+    /// [`Self::Realtek340x374To340x340`], rescales `y` by `340 / 374` because
+    /// rows `0..340` sit verbatim at the top of the raw `340x374` sensor frame.
+    #[must_use]
+    pub const fn uncrop_norm_point_to_raw_sensor(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Self::None => (x, y),
+            Self::Realtek340x374To340x340(_) => (
+                x,
+                ((y as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
+            ),
+        }
+    }
+
+    /// Map a pre-rotation cropped normalized `[x0, y0, x1, y1]` box back into
+    /// raw uncropped sensor normalized coordinates so persisted
+    /// `IrToRgbRegistration` matrices stay valid across upgrades and
+    /// `IRLUME_IR_REALTEK_CROP=0` rollbacks.
+    #[must_use]
+    pub const fn uncrop_norm_bbox_to_raw_sensor(self, norm_bbox: [f32; 4]) -> [f32; 4] {
+        let [x0, y0, x1, y1] = norm_bbox;
+        match self {
+            Self::None => norm_bbox,
+            Self::Realtek340x374To340x340(_) => [
+                x0,
+                ((y0 as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
+                x1,
+                ((y1 as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
+            ],
+        }
+    }
+
     /// Apply this crop to a freshly decoded 8-bit luma frame before rotation.
     ///
     /// When `Self::None`, returns `data` untouched. When active, verifies the
@@ -665,5 +700,85 @@ mod tests {
         assert!(RealtekCropDecision::NotApplicable
             .log_line("/dev/video2")
             .is_none());
+    }
+
+    #[test]
+    fn uncrop_norm_helpers_preserve_raw_340x374_sensor_coordinates_across_rotations() {
+        let pid = RealtekCropPid::new(0x5690).expect("allowlisted PID");
+        let crop = IrMetadataCrop::Realtek340x374To340x340(pid);
+
+        // IrMetadataCrop::None is an exact identity on points and boxes.
+        assert_eq!(
+            IrMetadataCrop::None.uncrop_norm_point_to_raw_sensor(0.25, 0.5),
+            (0.25, 0.5)
+        );
+        assert_eq!(
+            IrMetadataCrop::None.uncrop_norm_bbox_to_raw_sensor([0.1, 0.2, 0.8, 0.9]),
+            [0.1, 0.2, 0.8, 0.9]
+        );
+
+        // A raw-sensor point (x=102, y=170) and box [68, 34, 272, 306] in 340x374
+        // live at identical pixel coordinates in pre-rotation cropped 340x340.
+        let (rx, ry) = (102.0f32, 170.0f32);
+        let raw_pt = (rx / RAW_WIDTH as f32, ry / RAW_HEIGHT as f32);
+        let raw_box = [
+            68.0f32 / RAW_WIDTH as f32,
+            34.0f32 / RAW_HEIGHT as f32,
+            272.0f32 / RAW_WIDTH as f32,
+            306.0f32 / RAW_HEIGHT as f32,
+        ];
+        let crop_pt = (rx / CROPPED_WIDTH as f32, ry / CROPPED_HEIGHT as f32);
+        let crop_box = [
+            68.0f32 / CROPPED_WIDTH as f32,
+            34.0f32 / CROPPED_HEIGHT as f32,
+            272.0f32 / CROPPED_WIDTH as f32,
+            306.0f32 / CROPPED_HEIGHT as f32,
+        ];
+
+        // Forward CCW rotation on normalized cropped coordinates, followed by
+        // unrotate then uncrop, recovers raw 340x374 normalized sensor coords
+        // across all four V4L2_CID_CAMERA_SENSOR_ROTATION orientations.
+        let rotate_pt = |rot: SensorRotation, (x, y): (f32, f32)| -> (f32, f32) {
+            match rot {
+                SensorRotation::Deg0 => (x, y),
+                SensorRotation::Deg90 => (y, 1.0 - x),
+                SensorRotation::Deg180 => (1.0 - x, 1.0 - y),
+                SensorRotation::Deg270 => (1.0 - y, x),
+            }
+        };
+        let rotate_box = |rot: SensorRotation, [x0, y0, x1, y1]: [f32; 4]| -> [f32; 4] {
+            match rot {
+                SensorRotation::Deg0 => [x0, y0, x1, y1],
+                SensorRotation::Deg90 => [y0, 1.0 - x1, y1, 1.0 - x0],
+                SensorRotation::Deg180 => [1.0 - x1, 1.0 - y1, 1.0 - x0, 1.0 - y0],
+                SensorRotation::Deg270 => [1.0 - y1, x0, 1.0 - y0, x1],
+            }
+        };
+
+        for rot in [
+            SensorRotation::Deg0,
+            SensorRotation::Deg90,
+            SensorRotation::Deg180,
+            SensorRotation::Deg270,
+        ] {
+            let (ux, uy) = rotate_pt(rot, crop_pt);
+            let (sx, sy) = rot.unrotate_norm_point_to_sensor(ux, uy);
+            let (got_x, got_y) = crop.uncrop_norm_point_to_raw_sensor(sx, sy);
+            assert!((got_x - raw_pt.0).abs() < 1e-6, "rot={rot:?} x");
+            assert!((got_y - raw_pt.1).abs() < 1e-6, "rot={rot:?} y");
+
+            let ub = rotate_box(rot, crop_box);
+            let sb = rot.unrotate_norm_bbox_to_sensor(ub);
+            let got_b = crop.uncrop_norm_bbox_to_raw_sensor(sb);
+            for i in 0..4 {
+                assert!((got_b[i] - raw_box[i]).abs() < 1e-6, "rot={rot:?} box[{i}]");
+            }
+        }
+
+        // Non-finite coordinates propagate cleanly rather than silently clamping.
+        let (_, nan_y) = crop.uncrop_norm_point_to_raw_sensor(0.5, f32::NAN);
+        assert!(nan_y.is_nan());
+        let inf_box = crop.uncrop_norm_bbox_to_raw_sensor([0.1, f32::INFINITY, 0.5, 0.8]);
+        assert!(inf_box[1].is_infinite());
     }
 }

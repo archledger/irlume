@@ -68,6 +68,7 @@ pub mod ir_emitter;
 pub mod ir_metadata;
 pub mod ir_roi;
 mod ir_target;
+pub mod realtek_ir_crop;
 pub mod rgb_controls;
 pub mod sensor_mount;
 pub mod smbios_shutter;
@@ -334,6 +335,7 @@ pub struct Frame {
     /// separate streams that can drift apart without it.
     pub captured: CaptureWindow,
     sensor_rotation: sensor_mount::SensorRotation,
+    ir_metadata_crop: realtek_ir_crop::IrMetadataCrop,
     provenance: frame_provenance::RuntimeFrameProvenance,
 }
 
@@ -364,6 +366,26 @@ impl Frame {
         provenance: frame_provenance::RuntimeFrameProvenance,
         sensor_rotation: sensor_mount::SensorRotation,
     ) -> irlume_common::Result<Self> {
+        Self::from_provenance_transformed(
+            width,
+            height,
+            spectrum,
+            data,
+            provenance,
+            sensor_rotation,
+            realtek_ir_crop::IrMetadataCrop::None,
+        )
+    }
+
+    fn from_provenance_transformed(
+        width: u32,
+        height: u32,
+        spectrum: Spectrum,
+        data: Vec<u8>,
+        provenance: frame_provenance::RuntimeFrameProvenance,
+        sensor_rotation: sensor_mount::SensorRotation,
+        ir_metadata_crop: realtek_ir_crop::IrMetadataCrop,
+    ) -> irlume_common::Result<Self> {
         let expected_role = match spectrum {
             Spectrum::Rgb => contracts::StreamRole::Rgb,
             Spectrum::Ir => contracts::StreamRole::Ir,
@@ -373,11 +395,25 @@ impl Frame {
                 "frame spectrum disagrees with runtime provenance role".into(),
             ));
         }
-        let expected_dims = sensor_rotation
-            .oriented_dims(provenance.format().width(), provenance.format().height());
-        if expected_dims != (width, height) {
+        let expected_dims = ir_metadata_crop
+            .cropped_dims_for(spectrum, provenance.format())
+            .map(|(w, h)| sensor_rotation.oriented_dims(w, h));
+        if expected_dims != Some((width, height)) {
             return Err(Error::Hardware(
                 "frame geometry disagrees with validated runtime format".into(),
+            ));
+        }
+        let channels = match spectrum {
+            Spectrum::Rgb => 3_u64,
+            Spectrum::Ir => 1_u64,
+        };
+        let expected_len = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(channels))
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        if expected_len != Some(data.len()) {
+            return Err(Error::Hardware(
+                "frame data length disagrees with frame geometry and spectrum".into(),
             ));
         }
         let captured = provenance.capture_window();
@@ -388,6 +424,7 @@ impl Frame {
             data,
             captured,
             sensor_rotation,
+            ir_metadata_crop,
             provenance,
         })
     }
@@ -397,6 +434,13 @@ impl Frame {
     #[must_use]
     pub const fn sensor_rotation(&self) -> sensor_mount::SensorRotation {
         self.sensor_rotation
+    }
+
+    /// Explicit trailing metadata-row crop already applied to `self.data`
+    /// before [`Self::sensor_rotation`] orientation.
+    #[must_use]
+    pub const fn ir_metadata_crop(&self) -> realtek_ir_crop::IrMetadataCrop {
+        self.ir_metadata_crop
     }
 
     /// Trusted runtime evidence transactionally attached to this frame.
@@ -13597,17 +13641,23 @@ fn median_frame(mut frames: Vec<Frame>) -> irlume_common::Result<Frame> {
     if frames.len() <= 1 {
         return Ok(frames.pop().expect("median_frame: empty burst"));
     }
-    let (w, h, spectrum, rotation) = (
+    let (w, h, spectrum, rotation, crop) = (
         frames[0].width,
         frames[0].height,
         frames[0].spectrum,
         frames[0].sensor_rotation,
+        frames[0].ir_metadata_crop,
     );
     if frames.iter().any(|f| {
-        f.width != w || f.height != h || f.spectrum != spectrum || f.sensor_rotation != rotation
+        f.width != w
+            || f.height != h
+            || f.spectrum != spectrum
+            || f.sensor_rotation != rotation
+            || f.ir_metadata_crop != crop
     }) {
         return Err(Error::Hardware(
-            "RGB median burst frames disagreed on geometry, spectrum, or sensor rotation".into(),
+            "RGB median burst frames disagreed on geometry, spectrum, sensor rotation, or crop"
+                .into(),
         ));
     }
     let len = frames.iter().map(|f| f.data.len()).min().unwrap_or(0);
@@ -13651,7 +13701,7 @@ fn median_frame(mut frames: Vec<Frame>) -> irlume_common::Result<Frame> {
         contributors,
         frame_provenance::ContributorSelection::ReducedOverAll,
     )?;
-    Frame::from_provenance_oriented(w, h, spectrum, out, provenance, rotation)
+    Frame::from_provenance_transformed(w, h, spectrum, out, provenance, rotation, crop)
 }
 
 const IR_W: u32 = 640;
@@ -13846,6 +13896,10 @@ pub struct IrCamera {
     profile_parallel: Option<bool>,
     /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
     sensor_mount: sensor_mount::SensorMount,
+    /// Authorized Realtek `340x374 -> 340x340` trailing metadata-row crop
+    /// resolved once at open from `fd_context`, negotiated format, and
+    /// `IRLUME_IR_REALTEK_CROP`.
+    ir_metadata_crop: realtek_ir_crop::IrMetadataCrop,
     /// Fd-bound Logitech BRIO (`046d:085e`) IR reopen-cooldown identity
     /// resolved once at open from `fd_context` (zero extra syscalls at arming).
     brio_ir_reopen_key: Option<brio_ir_reopen::BrioIrReopenKey>,
@@ -13939,6 +13993,12 @@ impl IrCamera {
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
         let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
+        let ir_metadata_crop = realtek_ir_crop::resolve_and_log(
+            fd_context.as_ref(),
+            device,
+            &fmt,
+            realtek_ir_crop_enabled(),
+        );
         drop(usb_open_guard);
         let clock_frequency_hz = fd_context.as_ref().map_or(0, usb_clock_frequency_hz);
         let brio_ir_reopen_key = fd_context
@@ -13964,6 +14024,7 @@ impl IrCamera {
             clock_frequency_hz,
             profile_parallel,
             sensor_mount,
+            ir_metadata_crop,
             brio_ir_reopen_key,
         })
     }
@@ -13972,6 +14033,12 @@ impl IrCamera {
     #[must_use]
     pub const fn sensor_mount(&self) -> sensor_mount::SensorMount {
         self.sensor_mount
+    }
+
+    /// Authorized trailing metadata-row crop resolved at open.
+    #[must_use]
+    pub const fn ir_metadata_crop(&self) -> realtek_ir_crop::IrMetadataCrop {
+        self.ir_metadata_crop
     }
 
     /// The stream this open camera negotiated. See [`negotiated_stream`].
@@ -14567,6 +14634,23 @@ fn begin_ir_burst_metadata(meta: &mut Option<ir_metadata::IlluminationLog>, has_
 }
 
 const IR_FACEAUTH_REARM_ENV: &str = "IRLUME_IR_FACEAUTH_REARM";
+pub(crate) const IR_REALTEK_CROP_ENV: &str = "IRLUME_IR_REALTEK_CROP";
+
+pub(crate) fn realtek_ir_crop_enabled() -> bool {
+    !matches!(std::env::var(IR_REALTEK_CROP_ENV), Ok(v) if v.trim() == "0")
+}
+
+fn resolve_realtek_ir_crop_for_fd(
+    dev: &Device,
+    device: &str,
+    fmt: &Format,
+) -> realtek_ir_crop::IrMetadataCrop {
+    if !realtek_ir_crop::format_matches_raw_geometry(fmt) {
+        return realtek_ir_crop::IrMetadataCrop::None;
+    }
+    let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+    realtek_ir_crop::resolve_and_log(fd_context.as_ref(), device, fmt, realtek_ir_crop_enabled())
+}
 
 fn faceauth_first_frame_rearm_enabled() -> bool {
     std::env::var(IR_FACEAUTH_REARM_ENV)
@@ -14844,17 +14928,24 @@ impl IrSession<'_> {
         } else {
             None
         };
-        let (w, h) = (self.cam.width, self.cam.height);
+        let format =
+            frame_provenance::ValidatedFormatIdentity::from_stable_format(&self.cam.negotiated);
+        let active_dims = self
+            .cam
+            .ir_metadata_crop
+            .cropped_dims_for(Spectrum::Ir, &format);
         let stride = if self.cam.negotiated.stride == 0 {
-            w as usize
+            self.cam.width as usize
         } else {
             self.cam.negotiated.stride as usize
         };
         let result = drain_pair_frame_timestamp_and_observe(
             &mut self.stream,
             &self.cam.device,
-            |buf| match (sensor_bbox, white_level) {
-                (Some(bbox), Some(white)) => sample_grey8_roi_luma(buf, w, h, stride, bbox, white),
+            |buf| match (active_dims, sensor_bbox, white_level) {
+                (Some((w, h)), Some(bbox), Some(white)) => {
+                    sample_grey8_roi_luma(buf, w, h, stride, bbox, white)
+                }
                 _ => None,
             },
         );
@@ -14978,6 +15069,7 @@ impl IrSession<'_> {
             .require_endpoint(device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let (w, h) = (self.cam.width, self.cam.height);
+        let metadata_crop = self.cam.ir_metadata_crop;
         let card = &self.cam.card;
         let lit = self.lit;
         // The emitter condition of an attested YUYV burst (ADR-0031 §4,
@@ -14995,6 +15087,14 @@ impl IrSession<'_> {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let format =
             frame_provenance::ValidatedFormatIdentity::from_stable_format(&self.cam.negotiated);
+        let (active_w, active_h) = metadata_crop
+            .cropped_dims_for(Spectrum::Ir, &format)
+            .ok_or_else(|| {
+                Error::Hardware(format!(
+                    "{}: IR metadata crop disagrees with negotiated format {w}x{h}",
+                    camera_text(device)
+                ))
+            })?;
         // The state is NOT impossible, which is why this is an error and not
         // the expect it used to be: only `recover()`'s teardown can leave the
         // slot None (its reopen can lose a format race with another
@@ -15047,13 +15147,13 @@ impl IrSession<'_> {
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(IR_BURST);
         let retain_raw_snapshot = irlume_common::dbglog::on();
         let raw_pixel = RawIrPixelFormat::from(dec.pix);
-        let raw_min_row = flat_cross::min_row_bytes(raw_pixel, w).unwrap_or(0);
+        let raw_min_row = flat_cross::min_row_bytes(raw_pixel, active_w).unwrap_or(0);
         let raw_stride = if self.cam.negotiated.stride == 0 {
             raw_min_row
         } else {
             self.cam.negotiated.stride as usize
         };
-        let raw_min_bytes = flat_cross::min_plane_bytes(raw_pixel, w, h, raw_stride);
+        let raw_min_bytes = flat_cross::min_plane_bytes(raw_pixel, active_w, active_h, raw_stride);
         // Live V4L2 frames enforce tight row packing via `PayloadLayout::new`;
         // checking `raw_stride > raw_min_row` defends against future padded-stride
         // paths without copying non-MJPG buffers unless `dbglog` is active and
@@ -15065,7 +15165,7 @@ impl IrSession<'_> {
                 RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => true,
                 RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => raw_stride > raw_min_row,
             };
-        let raw_plane_cap = raw_stride.saturating_mul(h as usize);
+        let raw_plane_cap = raw_stride.saturating_mul(active_h as usize);
         let mut raw_burst: Vec<Vec<u8>> = if needs_raw_burst {
             Vec::with_capacity(IR_BURST)
         } else {
@@ -15156,6 +15256,8 @@ impl IrSession<'_> {
             }
             let raw_copy = needs_raw_burst.then(|| buf[..raw_plane_cap.min(buf.len())].to_vec());
             let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
+            let data =
+                metadata_crop.crop_decoded_luma(data, w, h, dec.pix, format.fourcc(), device)?;
             if let Some(raw_bytes) = raw_copy {
                 raw_burst.push(raw_bytes);
             }
@@ -15406,8 +15508,8 @@ impl IrSession<'_> {
         let raw_frame_snapshot = flat_cross::select_raw_burst_snapshot(
             retain_raw_snapshot,
             raw_pixel,
-            w,
-            h,
+            active_w,
+            active_h,
             raw_stride,
             needs_raw_burst,
             raw_burst,
@@ -15456,8 +15558,12 @@ impl IrSession<'_> {
                 // Subtract only when there is a real strobe gap (a genuine off-frame,
                 // never a steady emitter) AND enough ambient IR to be worth removing.
                 if lit_mean - amb_mean > STROBE_MIN_GAP && amb_mean >= LOW_AMBIENT_SKIP {
-                    let (sub, _shift) =
-                        ir_probe::subtract_aligned(&frames[best_i], &frames[ai], w, h);
+                    let (sub, _shift) = ir_probe::subtract_aligned(
+                        &frames[best_i],
+                        &frames[ai],
+                        active_w,
+                        active_h,
+                    );
                     let sub_mean = ir_probe::mean(&sub);
                     // Revert when subtraction collapses the signal: if the emitter
                     // barely cleared a bright pedestal, the result is noise and the
@@ -15588,9 +15694,13 @@ impl IrSession<'_> {
         }
         let grey = best.ok_or_else(|| Error::Hardware("no IR frames captured".into()))?;
         let rotation = self.cam.sensor_mount.effective_rotation();
-        let (out_w, out_h, grey) = rotation.rotate_pixels(grey, w, h, 1).ok_or_else(|| {
-            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
-        })?;
+        let (out_w, out_h, grey) = rotation
+            .rotate_pixels(grey, active_w, active_h, 1)
+            .ok_or_else(|| {
+                Error::Hardware(format!(
+                    "{device}: IR frame length disagrees with {active_w}x{active_h}"
+                ))
+            })?;
         let contributors = dequeue_evidence
             .into_iter()
             .zip(provenance_flags.iter().copied())
@@ -15619,13 +15729,14 @@ impl IrSession<'_> {
         );
         let provenance = checked_aggregate_provenance(contributors, selection)?;
         Ok((
-            Frame::from_provenance_oriented(
+            Frame::from_provenance_transformed(
                 out_w,
                 out_h,
                 Spectrum::Ir,
                 grey,
                 provenance,
                 rotation,
+                metadata_crop,
             )?,
             IrCaptureStats {
                 saturation_frame,
@@ -15651,7 +15762,7 @@ impl IrSession<'_> {
                 illumination_metadata_inverted: metadata_inverted,
                 raw_frame_snapshot,
             }
-            .orient_decoded_frames(rotation, w, h, device)?,
+            .orient_decoded_frames(rotation, active_w, active_h, device)?,
         ))
     }
 
@@ -17418,11 +17529,20 @@ pub mod ir_probe {
         super::require_ir_privacy_released(device, &dev, "before IR negotiation")?;
         let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
         let mut dec = super::IrDecoder::new(pix, fmt.quantization);
-        let (w, h) = (fmt.width, fmt.height);
+        let (raw_w, raw_h) = (fmt.width, fmt.height);
         let binding = permit
             .frame_binding(device, super::contracts::StreamRole::Ir)
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let format = super::frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
+        let metadata_crop = super::resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+        let (w, h) = metadata_crop
+            .cropped_dims_for(Spectrum::Ir, &format)
+            .ok_or_else(|| {
+                super::Error::Hardware(format!(
+                    "{}: IR metadata crop disagrees with negotiated format {raw_w}x{raw_h}",
+                    super::camera_text(device)
+                ))
+            })?;
         let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
         let rotation = super::sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
         // DECLARED before the stream, ASSIGNED after it opens. Locals drop in
@@ -17491,9 +17611,17 @@ pub mod ir_probe {
                     super::contracts::IlluminationProvenance::Unknown,
                     rate_evidence,
                 )?;
-                let data = dec.decode(payload, w, h).map_err(|error| {
+                let data = dec.decode(payload, raw_w, raw_h).map_err(|error| {
                     super::Error::Hardware(format!("{device}: MJPEG decode failed: {error}"))
                 })?;
+                let data = metadata_crop.crop_decoded_luma(
+                    data,
+                    raw_w,
+                    raw_h,
+                    pix,
+                    format.fourcc(),
+                    device,
+                )?;
                 let (out_w, out_h, data) =
                     rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
                         super::Error::Hardware(format!(
@@ -17501,13 +17629,14 @@ pub mod ir_probe {
                         ))
                     })?;
                 Ok((
-                    Frame::from_provenance_oriented(
+                    Frame::from_provenance_transformed(
                         out_w,
                         out_h,
                         Spectrum::Ir,
                         data,
                         provenance,
                         rotation,
+                        metadata_crop,
                     )?,
                     t0.elapsed().as_secs_f64() * 1000.0,
                 ))
@@ -17866,11 +17995,20 @@ pub fn capture_ir_streaming<B>(
     require_ir_privacy_released(device, &dev, "before IR negotiation")?;
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
     let mut dec = IrDecoder::new(pix, fmt.quantization);
-    let (w, h) = (fmt.width, fmt.height);
+    let (raw_w, raw_h) = (fmt.width, fmt.height);
     let binding = permit
         .frame_binding(device, contracts::StreamRole::Ir)
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
+    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+    let (w, h) = metadata_crop
+        .cropped_dims_for(Spectrum::Ir, &format)
+        .ok_or_else(|| {
+            Error::Hardware(format!(
+                "{}: IR metadata crop disagrees with negotiated format {raw_w}x{raw_h}",
+                camera_text(device)
+            ))
+        })?;
     let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
     let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
     // Declare before image allocation for setup-error cleanup. Before the
@@ -17969,7 +18107,9 @@ pub fn capture_ir_streaming<B>(
             }
             None => None,
         };
-        let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
+        let data = finish_mjpg_decode(device, dec.decode(buf, raw_w, raw_h), &stream.control)?;
+        let data =
+            metadata_crop.crop_decoded_luma(data, raw_w, raw_h, pix, format.fourcc(), device)?;
         let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
         if ir_frame_disposition(mean) == IrFrameDisposition::SkipBlown {
             continue;
@@ -17987,13 +18127,14 @@ pub fn capture_ir_streaming<B>(
         let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
             Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
         })?;
-        let frame = Frame::from_provenance_oriented(
+        let frame = Frame::from_provenance_transformed(
             out_w,
             out_h,
             Spectrum::Ir,
             data,
             provenance,
             rotation,
+            metadata_crop,
         )?;
         if let std::ops::ControlFlow::Break(b) = on_frame(IrStreamFrame { frame, mean }) {
             return Ok(Some(b));
@@ -18036,11 +18177,20 @@ pub fn capture_ir_sequence(
     require_ir_privacy_released(device, &dev, "before IR negotiation")?;
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
     let mut dec = IrDecoder::new(pix, fmt.quantization);
-    let (w, h) = (fmt.width, fmt.height);
+    let (raw_w, raw_h) = (fmt.width, fmt.height);
     let binding = permit
         .frame_binding(device, contracts::StreamRole::Ir)
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
+    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+    let (w, h) = metadata_crop
+        .cropped_dims_for(Spectrum::Ir, &format)
+        .ok_or_else(|| {
+            Error::Hardware(format!(
+                "{}: IR metadata crop disagrees with negotiated format {raw_w}x{raw_h}",
+                camera_text(device)
+            ))
+        })?;
     let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
     let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
     // Declare before image allocation for setup-error cleanup. Before the
@@ -18136,7 +18286,15 @@ pub fn capture_ir_sequence(
             if let Some(log) = meta.as_mut() {
                 log.drain();
             }
-            let data = finish_mjpg_decode(device, dec.decode(buf, w, h), &stream.control)?;
+            let data = finish_mjpg_decode(device, dec.decode(buf, raw_w, raw_h), &stream.control)?;
+            let data = metadata_crop.crop_decoded_luma(
+                data,
+                raw_w,
+                raw_h,
+                pix,
+                format.fourcc(),
+                device,
+            )?;
             let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
             if mean > best_mean {
                 best_mean = mean;
@@ -18191,13 +18349,14 @@ pub fn capture_ir_sequence(
         let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
             Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
         })?;
-        frames.push(Frame::from_provenance_oriented(
+        frames.push(Frame::from_provenance_transformed(
             out_w,
             out_h,
             Spectrum::Ir,
             data,
             provenance,
             rotation,
+            metadata_crop,
         )?);
     }
     // A short return is a CAPTURE fault, not a quiet fact about the scene: the
@@ -20813,6 +20972,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // signal that stops the process.
     let _abort_orderly = ir_emitter::AbortOnSignal::install();
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
+    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
     let mut dec = IrDecoder::new(pix, fmt.quantization);
     let (w, h) = (fmt.width, fmt.height);
     let stream = SafeStream::open(
@@ -20905,6 +21065,17 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
                     return None;
                 }
             };
+            let data =
+                match metadata_crop.crop_decoded_luma(data, w, h, pix, fmt.fourcc.repr, device) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        irlume_common::dlog!(
+                            "[ir-setup] {}: IR metadata crop failed: {err}",
+                            camera_text(device)
+                        );
+                        return None;
+                    }
+                };
             let m = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
             means.push(m as f32);
         }
@@ -25216,7 +25387,7 @@ mod tests {
                     1,
                     1,
                     Spectrum::Rgb,
-                    vec![80],
+                    vec![80, 80, 80],
                     frame_provenance::RuntimeFrameProvenance::Single(single),
                 )
                 .expect("frame")
@@ -27001,10 +27172,10 @@ mod tests {
             contracts::CameraInstanceId::new("22222222222222222222222222222222")
                 .expect("test camera identity"),
             contracts::CameraGeneration::INITIAL,
-            contracts::StreamRole::Rgb,
+            contracts::StreamRole::Ir,
         );
         let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(
-            &v4l::Format::new(data.len() as u32, 1, v4l::FourCC::new(b"RGB3")),
+            &v4l::Format::new(data.len() as u32, 1, v4l::FourCC::new(b"GREY")),
         );
         let provenance = checked_single_provenance(
             binding,
@@ -27015,7 +27186,7 @@ mod tests {
             at,
             contracts::IlluminationProvenance::Unknown,
             frame_provenance::DeliveredRateEvidence::new(
-                contracts::StreamRole::Rgb,
+                contracts::StreamRole::Ir,
                 (15, 2),
                 (15, 2),
                 (15, 2),
@@ -27033,7 +27204,7 @@ mod tests {
         Frame::from_provenance(
             data.len() as u32,
             1,
-            Spectrum::Rgb,
+            Spectrum::Ir,
             data.to_vec(),
             provenance,
         )
@@ -27179,15 +27350,16 @@ mod tests {
         }
         let raw = if discontinuous { 3 } else { 1 };
         let micros = i64::from(raw) * 1_000;
-        let data = vec![80_u8; 4];
+        let channels = if spectrum == Spectrum::Rgb { 3 } else { 1 };
+        let data = vec![80_u8; 4 * channels];
         let metadata = v4l::buffer::Metadata {
-            bytesused: data.len() as u32,
+            bytesused: 4,
             sequence: raw,
             timestamp: v4l::timestamp::Timestamp::new(0, micros),
             flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
             ..Default::default()
         };
-        let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&metadata, data.len()).unwrap();
+        let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&metadata, 4).unwrap();
         let sequence = sequence_tracker.observe(raw).unwrap();
         let timestamp = timestamp_tracker
             .observe(
@@ -43196,6 +43368,484 @@ mod tests {
                 .map(|f| f.sequence.raw())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn realtek_ir_metadata_crop_frame_provenance_and_contract_invariants() {
+        let make_provenance = |role: contracts::StreamRole,
+                               raw_w: u32,
+                               raw_h: u32,
+                               fourcc: [u8; 4],
+                               stride: u32,
+                               image_size: u32| {
+            let mut seq_tracker = frame_provenance::SequenceTracker::new();
+            let mut ts_tracker = frame_provenance::TimestampTracker::new();
+            let seq_obs = seq_tracker.observe(1).unwrap();
+            let ts_obs = ts_tracker
+                .observe(
+                    100_000,
+                    frame_provenance::TimestampClock::Monotonic,
+                    frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .unwrap();
+            let meta = v4l::buffer::Metadata {
+                bytesused: image_size,
+                sequence: 1,
+                timestamp: v4l::timestamp::Timestamp::new(0, 100_000),
+                flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                ..Default::default()
+            };
+            let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&meta, image_size as usize)
+                .unwrap();
+            let binding = frame_provenance::FrameBinding::new(
+                contracts::CameraInstanceId::new("b".repeat(32)).unwrap(),
+                contracts::CameraGeneration::new(1).unwrap(),
+                role,
+            );
+            let mut stable = v4l::Format::new(raw_w, raw_h, v4l::FourCC::new(&fourcc));
+            stable.stride = stride;
+            stable.size = image_size;
+            let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&stable);
+            checked_single_provenance(
+                binding,
+                format,
+                facts,
+                seq_obs,
+                ts_obs,
+                std::time::Instant::now(),
+                if role == contracts::StreamRole::Ir {
+                    contracts::IlluminationProvenance::ActiveIr
+                } else {
+                    contracts::IlluminationProvenance::Unknown
+                },
+                frame_provenance::DeliveredRateEvidence::new(
+                    role,
+                    (1, 30),
+                    (1, 30),
+                    (10, 1),
+                    98,
+                    30,
+                    1_000_000,
+                    (30, 1),
+                    33_333,
+                    true,
+                    &seq_obs,
+                    &ts_obs,
+                ),
+            )
+            .unwrap()
+        };
+
+        let pid = realtek_ir_crop::RealtekCropPid::new(0x5690).expect("allowlisted Realtek PID");
+        let crop = realtek_ir_crop::IrMetadataCrop::Realtek340x374To340x340(pid);
+
+        // Authorized 340x374 -> 340x340 crop passes Frame construction and
+        // split_capture::frame_contract_fault for every grey8 fourcc and all
+        // four sensor rotations while preserving raw 340x374 provenance.format().
+        for fourcc in [*b"GREY", *b"Y8  ", *b"Y800"] {
+            for rot in [
+                sensor_mount::SensorRotation::Deg0,
+                sensor_mount::SensorRotation::Deg90,
+                sensor_mount::SensorRotation::Deg180,
+                sensor_mount::SensorRotation::Deg270,
+            ] {
+                let provenance =
+                    make_provenance(contracts::StreamRole::Ir, 340, 374, fourcc, 340, 340 * 374);
+                let mut raw = vec![0x42u8; 340 * 374];
+                for byte in &mut raw[340 * 340..] {
+                    *byte = 0xEE;
+                }
+                let cropped = crop
+                    .crop_decoded_luma(raw, 340, 374, IrPixel::Grey8, fourcc, "/dev/video2")
+                    .expect("authorized crop succeeds");
+                let snapshot = flat_cross::select_raw_burst_snapshot(
+                    true,
+                    RawIrPixelFormat::Grey8,
+                    340,
+                    340,
+                    340,
+                    false,
+                    Vec::new(),
+                    std::slice::from_ref(&cropped),
+                    0,
+                )
+                .expect("cropped raw snapshot");
+                assert_eq!((snapshot.width, snapshot.height), (340, 340));
+                assert_eq!(snapshot.payload.len(), 340 * 340);
+                assert!(!snapshot.payload.contains(&0xEE));
+
+                let (out_w, out_h, oriented) = rot
+                    .rotate_pixels(cropped.clone(), 340, 340, 1)
+                    .expect("rotation of cropped 340x340 succeeds");
+                let frame = Frame::from_provenance_transformed(
+                    out_w,
+                    out_h,
+                    Spectrum::Ir,
+                    oriented,
+                    provenance,
+                    rot,
+                    crop,
+                )
+                .expect("authorized cropped IR frame passes provenance check");
+                assert_eq!((frame.width, frame.height), (340, 340));
+                assert_eq!(frame.data.len(), 115_600);
+                assert!(!frame.data.contains(&0xEE));
+                assert_eq!(frame.ir_metadata_crop(), crop);
+                assert_eq!(
+                    (
+                        frame.provenance().format().width(),
+                        frame.provenance().format().height()
+                    ),
+                    (340, 374),
+                    "raw negotiated 340x374 format stays verbatim in provenance"
+                );
+                assert_eq!(
+                    split_capture::frame_contract_fault(
+                        &frame,
+                        frame.provenance().binding(),
+                        Spectrum::Ir,
+                    ),
+                    None,
+                    "authorized cropped frame must pass split_capture contract ({rot:?})"
+                );
+
+                let stats = IrCaptureStats {
+                    saturation_frame: Some(cropped.clone()),
+                    ambient_partner_frame: Some(cropped.clone()),
+                    ambient_bracket_partner: Some(AmbientBracketPartner {
+                        frame: cropped,
+                        alpha: 0.5,
+                        span_us: 66_666,
+                    }),
+                    lit_mean: 66.0,
+                    ambient_mean: 10.0,
+                    ambient_observed: true,
+                    burst_frames: 10,
+                    camera_classified_frames: 10,
+                    camera_lit_frames: 5,
+                    white_level: Some(255),
+                    lit_saturated_frac: Some(0.0),
+                    ambient_saturated_frac: Some(0.0),
+                    persistent_saturated_frac: Some(0.0),
+                    capture_stats: None,
+                    illumination_metadata_inverted: false,
+                    raw_frame_snapshot: Some(snapshot),
+                }
+                .orient_decoded_frames(rot, 340, 340, "/dev/video2")
+                .expect("orient_decoded_frames rotates all 340x340 buffers cleanly");
+                assert_eq!(
+                    stats.saturation_frame.as_deref().map(<[u8]>::len),
+                    Some(115_600)
+                );
+                assert_eq!(
+                    stats.ambient_partner_frame.as_deref().map(<[u8]>::len),
+                    Some(115_600)
+                );
+                assert_eq!(
+                    stats
+                        .ambient_bracket_partner
+                        .as_ref()
+                        .map(|b| b.frame.len()),
+                    Some(115_600)
+                );
+            }
+        }
+
+        // Fail-closed: unauthorized 340x340 frame on a 340x374 stream (crop == None)
+        // is rejected by BOTH Frame construction and split_capture::frame_contract_fault.
+        let uncropped_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"GREY",
+            340,
+            340 * 374,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            uncropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            realtek_ir_crop::IrMetadataCrop::None,
+        )
+        .is_err());
+
+        // Tampering an uncropped 340x374 frame down to 340x340 fails contract geometry.
+        let mut tampered_uncropped = Frame::from_provenance_transformed(
+            340,
+            374,
+            Spectrum::Ir,
+            vec![0x42; 340 * 374],
+            uncropped_prov,
+            sensor_mount::SensorRotation::Deg0,
+            realtek_ir_crop::IrMetadataCrop::None,
+        )
+        .expect("uncropped 340x374 frame is valid");
+        tampered_uncropped.height = 340;
+        tampered_uncropped.data.truncate(340 * 340);
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &tampered_uncropped,
+                tampered_uncropped.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("geometry".into()),
+            "uncropped stream must still fail closed on mismatched 340x340 geometry"
+        );
+
+        // Tampering an authorized cropped frame's width or byte length fails closed.
+        let cropped_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"GREY",
+            340,
+            340 * 374,
+        );
+        let mut bad_width = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            cropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .expect("valid cropped frame");
+        bad_width.width = 320;
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &bad_width,
+                bad_width.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("geometry".into())
+        );
+
+        let mut bad_len = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            cropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .expect("valid cropped frame");
+        bad_len.data.push(0xEE);
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &bad_len,
+                bad_len.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("data length".into())
+        );
+
+        // Claiming cropped metadata while leaving uncropped 340x374 dims fails closed.
+        assert!(Frame::from_provenance_transformed(
+            340,
+            374,
+            Spectrum::Ir,
+            vec![0x42; 340 * 374],
+            cropped_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        // Claiming Realtek crop on non-340x374, non-grey8, or RGB formats fails closed.
+        let wrong_size_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            640,
+            400,
+            *b"GREY",
+            640,
+            640 * 400,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            wrong_size_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        let wrong_fourcc_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"YUYV",
+            340 * 2,
+            340 * 374 * 2,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            wrong_fourcc_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        let rgb_prov = make_provenance(
+            contracts::StreamRole::Rgb,
+            340,
+            374,
+            *b"GREY",
+            340,
+            340 * 374,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Rgb,
+            vec![0x42; 340 * 340 * 3],
+            rgb_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        // Defense-in-depth: Frame::from_provenance_transformed rejects
+        // mismatched byte lengths directly (both uncropped and cropped, IR and RGB).
+        let ir_len_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"GREY",
+            340,
+            340 * 374,
+        );
+        for bad_len in [0, 340 * 340 - 1, 340 * 340 + 1, 340 * 374] {
+            assert!(
+                Frame::from_provenance_transformed(
+                    340,
+                    340,
+                    Spectrum::Ir,
+                    vec![0x42; bad_len],
+                    ir_len_prov.clone(),
+                    sensor_mount::SensorRotation::Deg0,
+                    crop,
+                )
+                .is_err(),
+                "cropped IR frame with mismatched len {bad_len} must be rejected at construction"
+            );
+        }
+        assert!(
+            Frame::from_provenance_transformed(
+                340,
+                374,
+                Spectrum::Ir,
+                vec![0x42; 340 * 340],
+                ir_len_prov,
+                sensor_mount::SensorRotation::Deg0,
+                realtek_ir_crop::IrMetadataCrop::None,
+            )
+            .is_err(),
+            "uncropped IR frame with truncated data must be rejected at construction"
+        );
+        let rgb_len_prov = make_provenance(contracts::StreamRole::Rgb, 4, 2, *b"YUYV", 8, 16);
+        assert!(
+            Frame::from_provenance_transformed(
+                4,
+                2,
+                Spectrum::Rgb,
+                vec![0x42; 8],
+                rgb_len_prov,
+                sensor_mount::SensorRotation::Deg0,
+                realtek_ir_crop::IrMetadataCrop::None,
+            )
+            .is_err(),
+            "RGB frame with 1-byte/pixel data instead of 3-byte RGB8 must be rejected at construction"
+        );
+    }
+
+    #[test]
+    fn setup_ir_emitter_applies_realtek_crop_before_burst_mean_measurement() {
+        // Behavioral: bright trailing metadata rows (340..374 = 255) must not
+        // inflate the setup burst mean of a dark active image (0..340 = 20).
+        let mut raw = vec![20u8; realtek_ir_crop::RAW_BYTES];
+        for byte in &mut raw[realtek_ir_crop::CROPPED_BYTES..] {
+            *byte = 255;
+        }
+        let pid = realtek_ir_crop::RealtekCropPid::new(0x5696).expect("allowlisted PID");
+        let active_crop = realtek_ir_crop::IrMetadataCrop::Realtek340x374To340x340(pid);
+        let mut dec = IrDecoder::new(IrPixel::Grey8, Quantization::FullRange);
+
+        let decoded_active = dec
+            .decode(
+                &raw,
+                realtek_ir_crop::RAW_WIDTH,
+                realtek_ir_crop::RAW_HEIGHT,
+            )
+            .expect("decode GREY8");
+        let cropped = active_crop
+            .crop_decoded_luma(
+                decoded_active,
+                realtek_ir_crop::RAW_WIDTH,
+                realtek_ir_crop::RAW_HEIGHT,
+                IrPixel::Grey8,
+                *b"GREY",
+                "/dev/video2",
+            )
+            .expect("crop active 340x340");
+        let cropped_mean = cropped.iter().map(|&p| p as f64).sum::<f64>() / cropped.len() as f64;
+        assert!(
+            (cropped_mean - 20.0).abs() < 1e-9,
+            "cropped setup mean must equal active 340x340 mean 20.0, got {cropped_mean}"
+        );
+
+        let decoded_raw = dec
+            .decode(
+                &raw,
+                realtek_ir_crop::RAW_WIDTH,
+                realtek_ir_crop::RAW_HEIGHT,
+            )
+            .expect("decode GREY8");
+        let uncropped = realtek_ir_crop::IrMetadataCrop::None
+            .crop_decoded_luma(
+                decoded_raw,
+                realtek_ir_crop::RAW_WIDTH,
+                realtek_ir_crop::RAW_HEIGHT,
+                IrPixel::Grey8,
+                *b"GREY",
+                "/dev/video2",
+            )
+            .expect("uncropped pass-through");
+        let uncropped_mean =
+            uncropped.iter().map(|&p| p as f64).sum::<f64>() / uncropped.len() as f64;
+        let expected_uncropped = (20.0 * 340.0 + 255.0 * 34.0) / 374.0;
+        assert!(
+            (uncropped_mean - expected_uncropped).abs() < 1e-9,
+            "uncropped mean should include trailing rows ({expected_uncropped}), got {uncropped_mean}"
+        );
+
+        // Source-shape: setup_ir_emitter resolves the fd-bound Realtek crop
+        // right after format negotiation and applies it between dec.decode and
+        // burst mean computation.
+        let lib = include_str!("lib.rs");
+        let setup_body = source_body(lib, "\npub fn setup_ir_emitter(");
+        let mut cursor = 0;
+        for step in [
+            "negotiate_ir_format_and_interval(device, &dev, &permit)?;",
+            "let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);",
+            "dec.decode(buf, w, h)",
+            "metadata_crop.crop_decoded_luma(",
+            "let m = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;",
+        ] {
+            let at = setup_body[cursor..]
+                .find(step)
+                .unwrap_or_else(|| panic!("setup_ir_emitter missing or out-of-order step: {step}"));
+            cursor += at + step.len();
+        }
     }
 }
 

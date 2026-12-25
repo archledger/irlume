@@ -7,6 +7,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add Realtek `340x374` to `340x340` native 8-bit greyscale IR trailing
+  metadata-row stripping for fd-verified
+  `0bda:{5690,5691,5694,5696,58c7,58c8,58f3}` cameras
+  (`IRLUME_IR_REALTEK_CROP=0` rollback valve): matching the `340x374` to
+  `340x340` `L8` rewrite on `RsDMFTIR64.dll`'s `YUY2 -> L8` pin bridge while
+  restricting runtime stripping conservatively to native `GREY`/`Y8`/`Y800`
+  streams, truncates the 34 trailing firmware metadata rows (`127,160` to
+  `115,600` bytes) before `V4L2_CID_CAMERA_SENSOR_ROTATION` orientation so
+  decoded IR frames, `irlume ir-setup` emitter-setup measurements, burst
+  brightness and clipping statistics, ambient subtraction, and flat-cross
+  shadow snapshots operate on active `340x340` image pixels, with explicit
+  `IrMetadataCrop` provenance checked fail-closed by `Frame` construction and
+  `split_capture::frame_contract_fault`.
+
 - Add ergonomic ADR-0032 split-pair discovery, guided authorization, and TUI
   visibility: add passive `split_pair_candidate_hint()` in `irlume-camera`
   census output (`irlume camera census` and `irlume doctor` human output)

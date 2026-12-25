@@ -493,15 +493,15 @@ pub(crate) fn frame_contract_fault(
         .and_then(|pixels| pixels.checked_mul(channels))
         .and_then(|bytes| usize::try_from(bytes).ok());
     let window = provenance.capture_window();
+    let expected_dims = frame
+        .ir_metadata_crop()
+        .cropped_dims_for(spectrum, provenance.format())
+        .map(|(w, h)| frame.sensor_rotation().oriented_dims(w, h));
     if provenance.binding() != binding {
         Some("binding".into())
     } else if frame.spectrum != spectrum {
         Some("spectrum".into())
-    } else if (frame.width, frame.height)
-        != frame
-            .sensor_rotation()
-            .oriented_dims(provenance.format().width(), provenance.format().height())
-    {
+    } else if expected_dims != Some((frame.width, frame.height)) {
         Some("geometry".into())
     } else if length != Some(frame.data.len()) {
         Some("data length".into())

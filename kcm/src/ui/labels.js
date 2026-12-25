@@ -152,6 +152,7 @@ var checkTitles = {
     "emitter-undo-pending": "IR emitter changes left by an interrupted setup",
     "emitter-stream-pending": "IR emitter stream records",
     "capture-mode": "Capture schedule for this camera pair",
+    "capture-blocked": "Camera stream shutdown",
     "signed-pcr-policy": "Signed PCR policy (Tier 1)",
     "pcrlock": "systemd-pcrlock policy (Tier 2)",
     // Titles name what is checked, never the outcome: the same title sits
@@ -160,6 +161,8 @@ var checkTitles = {
     "ir-node-access": "IR camera node permissions",
     "ir-stream-hello-minimum": "IR stream against the Windows Hello minimum",
     "rgb-stream-hello-minimum": "RGB stream against the Windows Hello minimum",
+    "rgb-usb-streaming": "RGB USB streaming descriptor",
+    "camera-profiles": "Camera profiles",
     "models": "Face models",
     "model-cache": "Pre-packed ONNX model cache",
     "stage-detection-model": "Face detection model",

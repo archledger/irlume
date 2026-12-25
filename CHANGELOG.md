@@ -128,6 +128,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Add human-readable KDE System Settings titles for the `camera-profiles`,
+  `rgb-usb-streaming`, and `capture-blocked` doctor checks in
+  `kcm/src/ui/labels.js`, with KCM test assertions and an automated CI parity
+  gate against `docs/reference/MACHINE-API.md` and
+  `schemas/machine-api-v1.schema.json`.
+
 - Pin both offline Debian builds (`--offline` and `--litert-capable`) to the
   signed `0.20.0` Debian donor so they reuse ONNX Runtime 1.32.0 and all seven
   `models-v2` weights without manual `liveness_vit.onnx` pre-seeding.

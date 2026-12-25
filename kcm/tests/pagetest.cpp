@@ -949,6 +949,10 @@ int main(int argc, char **argv)
             "        ListElement { checkId: \"tpm\"; checkState: \"PASS \"; shown: \"ok\" }\n"
             "        ListElement { checkId: \"platform\"; checkState: \"info\"; shown: \"Fedora-family\" }\n"
             "    }\n"
+            "    readonly property string titleCameraProfiles: L.checkTitle(\"camera-profiles\")\n"
+            "    readonly property string titleRgbUsbStreaming: L.checkTitle(\"rgb-usb-streaming\")\n"
+            "    readonly property string titleCaptureBlocked: L.checkTitle(\"capture-blocked\")\n"
+            "    readonly property string titleUnknownFuture: L.checkTitle(\"future-unknown-check\")\n"
             "    readonly property string mipiIspAmd: L.censusClass({\"class\": \"mipi_isp\", platform: \"AMD ISP4\"})\n"
             "    readonly property string mipiIspQcom: L.censusClass({\"class\": \"mipi_isp\", platform: \"Qualcomm CAMSS\"})\n"
             "    readonly property string mipiIspFallback: L.censusClass({\"class\": \"mipi_isp\"})\n"
@@ -990,6 +994,14 @@ int main(int argc, char **argv)
         std::unique_ptr<QObject> probe(comp.create());
         check(probe != nullptr, QStringLiteral("labels.js test harness loads: %1").arg(comp.errorString()));
         if (probe != nullptr) {
+            check(probe->property("titleCameraProfiles").toString() == QLatin1String("Camera profiles"),
+                  QStringLiteral("checkTitle formats camera-profiles"));
+            check(probe->property("titleRgbUsbStreaming").toString() == QLatin1String("RGB USB streaming descriptor"),
+                  QStringLiteral("checkTitle formats rgb-usb-streaming"));
+            check(probe->property("titleCaptureBlocked").toString() == QLatin1String("Camera stream shutdown"),
+                  QStringLiteral("checkTitle formats capture-blocked"));
+            check(probe->property("titleUnknownFuture").toString() == QLatin1String("future-unknown-check"),
+                  QStringLiteral("checkTitle falls back to the raw id for unknown future checks"));
             check(probe->property("mipiIspAmd").toString() == QLatin1String("AMD ISP4 MIPI camera pipeline"),
                   QStringLiteral("censusClass formats AMD ISP4 mipi_isp platform"));
             check(probe->property("mipiIspQcom").toString() == QLatin1String("Qualcomm CAMSS MIPI camera pipeline"),

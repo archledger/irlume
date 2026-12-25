@@ -1440,7 +1440,7 @@
           ]
         },
         "class": {
-          "description": "The census class: one of uvc_rgb, uvc_ir, y8_ir, metadata_only, dummy_node, unreadable_node, mc_centric, mipi_ipu, mipi_vendor_bridge, usb_camera_without_driver.",
+          "description": "The census class: one of uvc_rgb, uvc_ir, y8_ir, metadata_only, dummy_node, unreadable_node, mc_centric, mipi_ipu, mipi_isp, mipi_vendor_bridge, usb_camera_without_driver.",
           "type": "string",
           "enum": [
             "uvc_rgb",
@@ -1451,6 +1451,7 @@
             "unreadable_node",
             "mc_centric",
             "mipi_ipu",
+            "mipi_isp",
             "mipi_vendor_bridge",
             "usb_camera_without_driver"
           ]
@@ -1476,6 +1477,9 @@
           "type": "boolean"
         },
         "generation": {
+          "type": "string"
+        },
+        "platform": {
           "type": "string"
         },
         "usb_id": {

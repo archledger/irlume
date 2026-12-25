@@ -606,6 +606,111 @@ class ContractTests(unittest.TestCase):
                 doc["data"]["profiles"][0]["coverage"] = bad_cov
                 self.assertTrue(validate(doc))
 
+    def test_census_mipi_isp_ipu8_and_vendor_bridge_strict_schema(self):
+        validate_strict, note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate_strict, note)
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_open, open_note)
+
+        doc = copy.deepcopy(fixture("camera-census.json"))
+        doc["data"]["entries"] = [
+            {
+                "node": "/dev/video0",
+                "class": "mipi_isp",
+                "platform": "AMD ISP4",
+                "verdict": "unsupported",
+                "note": (
+                    "AMD ISP4 platform capture is not a pinned USB UVC camera, and mainline "
+                    "Linux amd_isp4_capture exposes RGB only without discrete IR sensor or IR "
+                    "strobe support. Use a supported USB IR camera for face authentication"
+                ),
+                "privacy_engaged": False,
+                "evidence": [
+                    "driver amd_isp_capture, not USB",
+                    "internal",
+                    "formats NV12/YUYV",
+                    "not the uvcvideo-on-USB case irlume is built for",
+                ],
+            },
+            {
+                "node": None,
+                "class": "mipi_isp",
+                "platform": "AMD ISP4.0",
+                "verdict": "unsupported",
+                "note": (
+                    "irlume does not support capture through this AMD ISP4 MIPI pipeline: "
+                    "mainline Linux amd_isp4_capture exposes RGB only without discrete IR "
+                    "sensor or IR strobe support. Use a supported USB IR camera for face "
+                    "authentication"
+                ),
+                "privacy_engaged": None,
+                "evidence": [
+                    "ACPI HID AMDI0201 (AMD ISP4.0)",
+                    "ACPI discrete IR sensor HID present (not exposed by amd_isp4_capture): HIMX1092",
+                ],
+            },
+            {
+                "node": None,
+                "class": "mipi_isp",
+                "platform": "Qualcomm Spectra (X1E80100)",
+                "verdict": "unsupported",
+                "note": (
+                    "irlume does not support capture through this Qualcomm Spectra MIPI "
+                    "pipeline (qcom-camss). Use a supported USB IR camera for face authentication"
+                ),
+                "privacy_engaged": None,
+                "evidence": ["DeviceTree compatible qcom,x1e80100-camss"],
+            },
+            {
+                "node": None,
+                "class": "mipi_ipu",
+                "generation": "IPU8",
+                "verdict": "unsupported",
+                "note": (
+                    "irlume does not support capture through this Intel MIPI pipeline. "
+                    "Use a supported USB IR camera for IR authentication"
+                ),
+                "privacy_engaged": None,
+                "evidence": ["Intel IPU8 pipeline detected (PCI driver or module present)"],
+            },
+            {
+                "node": None,
+                "class": "mipi_vendor_bridge",
+                "usb_id": "8086:0b63",
+                "verdict": "unsupported",
+                "note": (
+                    "MIPI sensor behind a verified vendor bridge: uvcvideo binds nothing, so "
+                    "irlume cannot use it. An external USB IR camera is the supported path on "
+                    "this machine"
+                ),
+                "privacy_engaged": None,
+                "evidence": ["verified bridge USB 8086:0b63 (the #574 table)"],
+            },
+        ]
+        self.assertEqual(validate_strict(doc), [])
+        self.assertEqual(CONFORMANCE.forbidden_paths(doc, "camera-census"), [])
+
+        # Unknown additive field is allowed in the published schema and rejected under --strict.
+        additive = copy.deepcopy(doc)
+        additive["data"]["entries"][0]["future_field"] = "ok"
+        self.assertEqual(validate_open(additive), [])
+        self.assertTrue(validate_strict(additive))
+
+        # Malformed platform type or unknown class is rejected.
+        for bad_patch in (
+            {"platform": None},
+            {"platform": 4},
+            {"class": "mipi_unknown"},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                bad = copy.deepcopy(doc)
+                bad["data"]["entries"][0].update(bad_patch)
+                self.assertTrue(validate_strict(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

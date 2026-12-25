@@ -7,6 +7,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Expand passive, read-only MIPI/ISP camera census detection across Intel,
+  AMD, Qualcomm, and USBIO/LJCA platforms: add the four remaining verified
+  USBIO/LJCA MIPI camera control bridges (`2ac1:20c1`, `2ac1:20c9`,
+  `2ac1:20cb`, `8086:0b63`) with deterministic sysfs enumeration, add Intel
+  IPU6 Tiger Lake-H (`0x9a39`) and IPU8 Nova Lake (`0xd719`, `intel-ipu8` /
+  `intel_ipu8`) with case-insensitive PCI ID matching, add passive
+  `amd_isp_present()` (`AMDI0201`/`AMDI1591` with `_STA` present-bit checks,
+  `amd_isp_capture`/`amd_isp4_capture`/`amd_isp4`, and unexposed discrete IR
+  sensor HIDs `HIMX1092`/`OVTI9234`/`OVTI01AC`) and `qcom_camss_present()`
+  (`qcom-camss`/`qcom_camss` and `qcom,x1e80100-camss`/`qcom,x1p42100-camss`/
+  `qcom,sc8280xp-camss`), add additive `CensusClass::MipiIsp { platform }`
+  (`"class": "mipi_isp"`, optional `"platform"` in
+  `schemas/machine-api-v1.schema.json` and `docs/reference/MACHINE-API.md`),
+  and classify non-USB `amd_isp_capture` capture nodes as unsupported
+  `mipi_isp` instead of the UVC RGB convenience tier.
+
 - Add safe hardware interoperability upgrades for vendor IR emitters and
   privacy shutters: descriptor-checked fallback in `irlume ir-setup` and
   `ir_emitter.conf` persistence for the isolated SunplusIT IR LED

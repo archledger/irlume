@@ -1933,3 +1933,254 @@ fn auth_test_streams_tier_omits_refusal_on_grant_and_falls_back_on_old_daemon() 
     assert!(terminal2["data"].get("refusal").is_none());
     assert!(terminal2["data"].get("tier").is_none());
 }
+
+#[test]
+fn camera_diagnostics_json_surfaces_additive_startup_and_warmup_and_survives_older_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir =
+        std::env::temp_dir().join(format!("irlume-diag-timing-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    // Case 1: newer daemon returns --concurrent --compare-formats with startup/warmup fields.
+    let sock1 = runtime_dir.join("new.sock");
+    let listener1 = UnixListener::bind(&sock1).unwrap();
+    let server1 = std::thread::spawn(move || {
+        let (mut conn, _) = listener1.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let opts = &req["CameraDiagnosticsWithOptions"];
+        assert_eq!(opts["concurrent"], true);
+        assert_eq!(opts["compare_formats"], true);
+        let reply = serde_json::json!({
+            "CameraDiagnostics": {
+                "rgb": {
+                    "known": true,
+                    "state": "fail",
+                    "evidence": {
+                        "role": "rgb",
+                        "requested_num": 1, "requested_den": 30,
+                        "accepted_num": 1, "accepted_den": 30,
+                        "floor_num": 15, "floor_den": 2,
+                        "tolerance_percent": 98,
+                        "window_count": 30, "window_span_us": 4_020_000,
+                        "delivered_num": 7455, "delivered_den": 1000,
+                        "meets_floor": false,
+                        "sequence_gap": 0, "cumulative_drops": 0,
+                        "clock": "monotonic", "source": "end_of_frame",
+                        "latest_timestamp_us": 5_000_000, "stream_epoch": 1,
+                        "fourcc": "YUYV", "width": 640, "height": 480,
+                        "startup_ms": 185, "ae_warmup_frames": 6, "ae_warmup_ms": 802
+                    }
+                },
+                "ir": {
+                    "known": true,
+                    "state": "measured",
+                    "evidence": {
+                        "role": "ir",
+                        "requested_num": 1, "requested_den": 15,
+                        "accepted_num": 1, "accepted_den": 15,
+                        "floor_num": 15, "floor_den": 1,
+                        "tolerance_percent": 98,
+                        "window_count": 30, "window_span_us": 2_000_000,
+                        "delivered_num": 15, "delivered_den": 1,
+                        "meets_floor": true,
+                        "sequence_gap": 0, "cumulative_drops": 0,
+                        "clock": "monotonic", "source": "end_of_frame",
+                        "latest_timestamp_us": 5_010_000, "stream_epoch": 1,
+                        "fourcc": "GREY", "width": 640, "height": 360,
+                        "startup_ms": 118, "ae_warmup_frames": 4, "ae_warmup_ms": 267
+                    }
+                },
+                "skew_us": 10_000,
+                "capture_strategy": "concurrent",
+                "illumination": null,
+                "comparisons": [
+                    {
+                        "rgb_format": "YUYV",
+                        "rgb": {
+                            "known": true,
+                            "state": "fail",
+                            "evidence": {
+                                "role": "rgb",
+                                "requested_num": 1, "requested_den": 30,
+                                "accepted_num": 1, "accepted_den": 30,
+                                "floor_num": 15, "floor_den": 2,
+                                "tolerance_percent": 98,
+                                "window_count": 30, "window_span_us": 4_020_000,
+                                "delivered_num": 7455, "delivered_den": 1000,
+                                "meets_floor": false,
+                                "sequence_gap": 0, "cumulative_drops": 0,
+                                "clock": "monotonic", "source": "end_of_frame",
+                                "latest_timestamp_us": 5_000_000, "stream_epoch": 1,
+                                "fourcc": "YUYV", "width": 640, "height": 480,
+                                "startup_ms": 185, "ae_warmup_frames": 6, "ae_warmup_ms": 802
+                            }
+                        },
+                        "ir": {
+                            "known": true,
+                            "state": "measured",
+                            "evidence": {
+                                "role": "ir",
+                                "requested_num": 1, "requested_den": 15,
+                                "accepted_num": 1, "accepted_den": 15,
+                                "floor_num": 15, "floor_den": 1,
+                                "tolerance_percent": 98,
+                                "window_count": 30, "window_span_us": 2_000_000,
+                                "delivered_num": 15, "delivered_den": 1,
+                                "meets_floor": true,
+                                "sequence_gap": 0, "cumulative_drops": 0,
+                                "clock": "monotonic", "source": "end_of_frame",
+                                "latest_timestamp_us": 5_010_000, "stream_epoch": 1,
+                                "fourcc": "GREY", "width": 640, "height": 360,
+                                "startup_ms": 118, "ae_warmup_frames": 4, "ae_warmup_ms": 267
+                            }
+                        },
+                        "skew_us": 10_000,
+                        "capture_strategy": "concurrent",
+                        "illumination": null
+                    },
+                    {
+                        "rgb_format": "MJPG",
+                        "rgb": {
+                            "known": true,
+                            "state": "measured",
+                            "evidence": {
+                                "role": "rgb",
+                                "requested_num": 1, "requested_den": 30,
+                                "accepted_num": 1, "accepted_den": 30,
+                                "floor_num": 15, "floor_den": 2,
+                                "tolerance_percent": 98,
+                                "window_count": 30, "window_span_us": 1_000_000,
+                                "delivered_num": 30, "delivered_den": 1,
+                                "meets_floor": true,
+                                "sequence_gap": 0, "cumulative_drops": 0,
+                                "clock": "monotonic", "source": "end_of_frame",
+                                "latest_timestamp_us": 7_000_000, "stream_epoch": 1,
+                                "fourcc": "MJPG", "width": 640, "height": 480,
+                                "startup_ms": 132, "ae_warmup_frames": 6, "ae_warmup_ms": 201
+                            }
+                        },
+                        "ir": {
+                            "known": true,
+                            "state": "measured",
+                            "evidence": {
+                                "role": "ir",
+                                "requested_num": 1, "requested_den": 15,
+                                "accepted_num": 1, "accepted_den": 15,
+                                "floor_num": 15, "floor_den": 1,
+                                "tolerance_percent": 98,
+                                "window_count": 30, "window_span_us": 2_000_000,
+                                "delivered_num": 15, "delivered_den": 1,
+                                "meets_floor": true,
+                                "sequence_gap": 0, "cumulative_drops": 0,
+                                "clock": "monotonic", "source": "end_of_frame",
+                                "latest_timestamp_us": 7_008_000, "stream_epoch": 1,
+                                "fourcc": "GREY", "width": 640, "height": 360,
+                                "startup_ms": 115, "ae_warmup_frames": 4, "ae_warmup_ms": 265
+                            }
+                        },
+                        "skew_us": 8_000,
+                        "capture_strategy": "concurrent",
+                        "illumination": null
+                    }
+                ]
+            }
+        });
+        writeln!(conn, "{reply}").unwrap();
+    });
+    let out1 = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args([
+            "camera",
+            "diagnostics",
+            "--concurrent",
+            "--compare-formats",
+            "--json",
+        ])
+        .env("IRLUME_SOCKET", &sock1)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server1.join().unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let doc1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(doc1["command"], "camera.diagnostics");
+    assert_eq!(doc1["ok"], true);
+    assert_eq!(doc1["data"]["rgb"]["evidence"]["startup_ms"], 185);
+    assert_eq!(doc1["data"]["rgb"]["evidence"]["ae_warmup_frames"], 6);
+    assert_eq!(doc1["data"]["rgb"]["evidence"]["ae_warmup_ms"], 802);
+    assert_eq!(
+        doc1["data"]["comparisons"][1]["rgb"]["evidence"]["startup_ms"],
+        132
+    );
+    assert_eq!(
+        doc1["data"]["comparisons"][1]["rgb"]["evidence"]["ae_warmup_ms"],
+        201
+    );
+    assert_eq!(
+        doc1["data"]["comparisons"][1]["ir"]["evidence"]["ae_warmup_frames"],
+        4
+    );
+
+    // Case 2: older daemon omits startup_ms / ae_warmup_frames / ae_warmup_ms;
+    // CLI deserializes cleanly and omits those optional keys in --json output.
+    let sock2 = runtime_dir.join("legacy.sock");
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    let server2 = std::thread::spawn(move || {
+        let (mut conn, _) = listener2.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "\"CameraDiagnostics\"");
+        let reply = serde_json::json!({
+            "CameraDiagnostics": {
+                "rgb": {
+                    "known": true,
+                    "state": "measured",
+                    "evidence": {
+                        "role": "rgb",
+                        "requested_num": 1, "requested_den": 30,
+                        "accepted_num": 1, "accepted_den": 30,
+                        "floor_num": 15, "floor_den": 2,
+                        "tolerance_percent": 98,
+                        "window_count": 30, "window_span_us": 1_000_000,
+                        "delivered_num": 30, "delivered_den": 1,
+                        "meets_floor": true,
+                        "sequence_gap": 0, "cumulative_drops": 0,
+                        "clock": "monotonic", "source": "end_of_frame",
+                        "latest_timestamp_us": 4_000_000, "stream_epoch": 1
+                    }
+                },
+                "ir": { "known": false, "state": "missing" },
+                "skew_us": null,
+                "capture_strategy": "burst",
+                "illumination": null
+            }
+        });
+        writeln!(conn, "{reply}").unwrap();
+    });
+    let out2 = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &sock2)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let doc2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let ev2 = &doc2["data"]["rgb"]["evidence"];
+    assert!(ev2.get("startup_ms").is_none(), "{ev2}");
+    assert!(ev2.get("ae_warmup_frames").is_none(), "{ev2}");
+    assert!(ev2.get("ae_warmup_ms").is_none(), "{ev2}");
+}

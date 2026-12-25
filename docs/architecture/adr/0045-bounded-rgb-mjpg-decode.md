@@ -258,3 +258,25 @@ files (section 4 hardware PAD and latency gates remain unchanged):
    `capture-mode` observes `unqualified_context_changed` (such as a negotiated
    fourcc change between `YUYV` and `MJPG`), `doctor` reports `info` and
    directs the operator to `sudo irlume camera-tune`.
+
+## Amendment 2026-12-25: Phase 2 diagnostics latency and RGB format PAD comparison tooling
+
+Adds the section 4 evidence-collection instruments needed before any per-camera
+`cameras.d/*.toml` profile may promote `MJPG` RGB:
+
+1. **Per-role startup and warmup telemetry in `irlume camera diagnostics`:**
+   `CameraStreamRateEvidence` gains strictly additive optional fields
+   (`startup_ms`, `ae_warmup_frames`, `ae_warmup_ms`), surfaced in human output
+   (including `--compare-formats` summary lines), `--json`, and
+   `schemas/machine-api-v1.schema.json`. Values are measured directly from
+   stream open/setup through the first sound frame and from RGB AE warmup or IR
+   startup flush prior to steady-state rate measurement, and omitted when
+   unmeasured or on older daemons.
+2. **Paired `YUYV`-vs-`MJPG` RGB PAD and cosine helper:**
+   `crates/irlume-auth/examples/rgb_format_pad_compare.rs` captures alternating
+   `YUYV` and `MJPG` bursts through `irlume_camera::RgbCamera::open_with_format`,
+   evaluates YuNet detection, `PadVit` (`liveness_vit.onnx`), and ArcFace
+   (`glintr100.onnx`) embeddings, and prints a share-safe aggregate report of
+   latency, `p_spoof` drift, and cross-format cosine similarity without emitting
+   raw frames, raw embeddings, user names, or device paths. Section 4 hardware
+   evidence gates remain unchanged and no `cameras.d/*.toml` files ship here.

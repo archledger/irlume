@@ -3666,6 +3666,9 @@ fn rate_evidence_to_common(
         width: None,
         height: None,
         parked_startup_buffers: None,
+        startup_ms: None,
+        ae_warmup_frames: None,
+        ae_warmup_ms: None,
     }
 }
 
@@ -3932,6 +3935,106 @@ enum DequeuePhase {
     PostFlushRetaining,
 }
 
+/// Wall-clock startup and AE-warmup / startup-flush measurements captured on
+/// the active [`TrackedStream`] epoch. Every field starts `None` and is
+/// populated only from real stream transitions, never synthesized from steady-
+/// state rate windows.
+#[derive(Clone, Copy, Debug, Default)]
+struct StreamStartupMetrics {
+    /// Instant the active stream epoch first entered `start_streaming` or a
+    /// dequeue call (`STREAMON` anchor).
+    stream_start_at: Option<std::time::Instant>,
+    /// Instant the active stream epoch delivered its first sound frame.
+    first_sound_frame_at: Option<std::time::Instant>,
+    /// Total `observations` recorded when the first sound frame arrived.
+    first_sound_observations: Option<u64>,
+    /// RGB AE-warmup target (`ae_warmup_baseline + 1 + ae_warmup`), when configured.
+    ae_warmup_target_sound_obs: Option<u64>,
+    /// Post-first-frame count consumed during RGB AE warmup or IR startup flush.
+    ae_warmup_frames: Option<u32>,
+    /// Wall-clock duration spent in RGB AE warmup or IR startup flush after the
+    /// first sound frame.
+    ae_warmup_duration: Option<std::time::Duration>,
+}
+
+impl StreamStartupMetrics {
+    fn reset_for_recovery(&mut self) {
+        *self = Self::default();
+    }
+
+    fn note_stream_start(&mut self) {
+        self.stream_start_at
+            .get_or_insert_with(std::time::Instant::now);
+    }
+
+    fn set_ae_warmup_target(&mut self, target_sound_obs: u64) {
+        self.ae_warmup_target_sound_obs = Some(target_sound_obs);
+        self.ae_warmup_frames = None;
+        self.ae_warmup_duration = None;
+    }
+
+    fn clear_ae_warmup(&mut self) {
+        self.ae_warmup_target_sound_obs = None;
+        self.ae_warmup_frames = None;
+        self.ae_warmup_duration = None;
+    }
+
+    fn note_sound_frame(
+        &mut self,
+        total_observations: u64,
+        sound_observations: u64,
+        was_awaiting_first: bool,
+    ) {
+        let hit_ae_target = self.ae_warmup_duration.is_none()
+            && self
+                .ae_warmup_target_sound_obs
+                .is_some_and(|target| sound_observations >= target);
+        if !was_awaiting_first && !hit_ae_target {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if was_awaiting_first {
+            self.first_sound_frame_at = Some(now);
+            self.first_sound_observations = Some(total_observations);
+        }
+        if hit_ae_target {
+            if let (Some(first_at), Some(first_obs)) =
+                (self.first_sound_frame_at, self.first_sound_observations)
+            {
+                self.ae_warmup_duration = Some(now.saturating_duration_since(first_at));
+                self.ae_warmup_frames = Some(
+                    u32::try_from(total_observations.saturating_sub(first_obs)).unwrap_or(u32::MAX),
+                );
+            }
+        }
+    }
+
+    fn note_startup_flush_completed(&mut self, total_observations: u64) {
+        if self.ae_warmup_duration.is_some() {
+            return;
+        }
+        if let (Some(first_at), Some(first_obs)) =
+            (self.first_sound_frame_at, self.first_sound_observations)
+        {
+            let now = std::time::Instant::now();
+            self.ae_warmup_duration = Some(now.saturating_duration_since(first_at));
+            self.ae_warmup_frames = Some(
+                u32::try_from(total_observations.saturating_sub(first_obs)).unwrap_or(u32::MAX),
+            );
+        }
+    }
+
+    fn first_sound_frame_elapsed(&self) -> Option<std::time::Duration> {
+        let start = self.stream_start_at?;
+        let end = self.first_sound_frame_at?;
+        Some(end.saturating_duration_since(start))
+    }
+
+    fn ae_warmup_elapsed(&self) -> Option<(u32, std::time::Duration)> {
+        Some((self.ae_warmup_frames?, self.ae_warmup_duration?))
+    }
+}
+
 struct TrackedStream<S> {
     stream: Option<S>,
     control: CaptureControl,
@@ -3993,6 +4096,8 @@ struct TrackedStream<S> {
     /// The first window the startup recheck replaced in this session, from
     /// that fill until a caller takes it to report it.
     startup_window_refused: Option<RefusedStartupWindow>,
+    /// Measured startup and AE-warmup / startup-flush timings for this epoch.
+    startup_metrics: StreamStartupMetrics,
 }
 
 impl<S> TrackedStream<S> {
@@ -4027,7 +4132,27 @@ impl<S> TrackedStream<S> {
             primed_parked_startup_buffers: 0,
             rate_evidence: None,
             startup_window_refused: None,
+            startup_metrics: StreamStartupMetrics::default(),
         }
+    }
+
+    fn set_ae_warmup_target(&mut self, target_sound_obs: u64) {
+        if self.startup_metrics.ae_warmup_target_sound_obs == Some(target_sound_obs) {
+            return;
+        }
+        if self.sound_observations >= target_sound_obs {
+            self.startup_metrics.clear_ae_warmup();
+            return;
+        }
+        self.startup_metrics.set_ae_warmup_target(target_sound_obs);
+    }
+
+    fn first_sound_frame_elapsed(&self) -> Option<std::time::Duration> {
+        self.startup_metrics.first_sound_frame_elapsed()
+    }
+
+    fn ae_warmup_elapsed(&self) -> Option<(u32, std::time::Duration)> {
+        self.startup_metrics.ae_warmup_elapsed()
     }
 
     /// Take the window the startup recheck replaced, if this session had one.
@@ -4425,6 +4550,7 @@ impl<S> TrackedStream<S> {
         self.awaiting_first_frame = true;
         self.first_frame_deadline = None;
         self.first_frame_progress_reported = false;
+        self.startup_metrics.reset_for_recovery();
         self.recovery_epoch_pending = true;
         self.retention_epoch = self.retention_epoch.wrapping_add(1);
         self.drain_retention.reset_for_epoch(self.retention_epoch);
@@ -4731,6 +4857,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 return Err(error);
             }
         };
+        self.startup_metrics.note_stream_start();
         let started = self
             .stream
             .as_mut()
@@ -4805,6 +4932,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             probe_retention,
             drain_retention,
             amort_key,
+            startup_metrics,
             ..
         } = self;
         drain_retention.clear();
@@ -4813,6 +4941,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 frames.clear();
             }
         };
+        startup_metrics.note_stream_start();
         let dequeued = stream
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
@@ -4890,9 +5019,15 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 return Err(error);
             }
             *sound_observations += 1;
+            let was_awaiting_first = *awaiting_first_frame;
             *awaiting_first_frame = false;
             *first_frame_deadline = None;
             *first_frame_progress_reported = false;
+            startup_metrics.note_sound_frame(
+                *observations,
+                *sound_observations,
+                was_awaiting_first,
+            );
             if retain && *parked == 0 {
                 if let ProbeRetention::Enabled {
                     capacity,
@@ -5093,6 +5228,8 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 for _ in 0..flush {
                     self.next_discarded()?;
                 }
+                self.startup_metrics
+                    .note_startup_flush_completed(self.observations);
                 if !probe_eligible
                     && primed_parked == 0
                     && self.rate_config.role() == contracts::StreamRole::Ir
@@ -5401,8 +5538,10 @@ impl<S: ValidatedStream> TrackedStream<S> {
             retention_epoch,
             drain_retention,
             amort_key,
+            startup_metrics,
             ..
         } = self;
+        startup_metrics.note_stream_start();
         let dequeued = match stream.as_mut() {
             Some(stream) => stream.next_validated_with_timeout(poll_deadline),
             None => {
@@ -5495,9 +5634,11 @@ impl<S: ValidatedStream> TrackedStream<S> {
             return Err(DeliveryError::Io(std::io::Error::other(error)));
         }
         *sound_observations += 1;
+        let was_awaiting_first = *awaiting_first_frame;
         *awaiting_first_frame = false;
         *first_frame_deadline = None;
         *first_frame_progress_reported = false;
+        startup_metrics.note_sound_frame(*observations, *sound_observations, was_awaiting_first);
 
         let policy = rate_config.policy();
         let meets_floor = rate_window.meets_floor(
@@ -6035,15 +6176,17 @@ fn establish_concurrent_rate_with_hooks<A: ValidatedStream + Send, B: ValidatedS
     on_primary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
     on_secondary_dequeue: &mut (dyn FnMut(DequeuePhase) + Send),
 ) -> std::io::Result<()> {
-    let mut primary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+    let mut primary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| -> Option<u64> {
         if let Some(phase) = phase {
             on_primary_dequeue(phase);
         }
+        None
     };
-    let mut secondary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+    let mut secondary_obs = |phase: Option<DequeuePhase>, _sound_obs: u64| -> Option<u64> {
         if let Some(phase) = phase {
             on_secondary_dequeue(phase);
         }
+        None
     };
     establish_concurrent_rate_with_obs_hooks(
         primary,
@@ -6172,8 +6315,8 @@ fn establish_concurrent_rate_with_obs_hooks<
     primary: &mut TrackedStream<A>,
     secondary: &mut TrackedStream<B>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
-    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
+    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
 ) -> std::io::Result<()> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
@@ -6248,8 +6391,8 @@ fn establish_concurrent_rate_with_obs_hooks<
         // Signal the Pass 1 -> Pass 2 boundary (`None`) so callers clear any
         // Pass 1 metadata retained alongside discarded Pass 1 frames even when
         // a clean peer stream owes zero additional Pass 2 startup flushes.
-        on_primary_dequeue(None, primary.sound_observations);
-        on_secondary_dequeue(None, secondary.sound_observations);
+        let _ = on_primary_dequeue(None, primary.sound_observations);
+        let _ = on_secondary_dequeue(None, secondary.sound_observations);
         let (fresh, fresh_primary_parked, fresh_secondary_parked) = establish_paired_rate_pass(
             primary,
             secondary,
@@ -6308,8 +6451,8 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     allow_retention: bool,
     primary_startup_flush: Option<usize>,
     secondary_startup_flush: Option<usize>,
-    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
-    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) + Send),
+    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
 ) -> (std::io::Result<()>, u32, u32) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
@@ -6548,10 +6691,11 @@ fn drain_until_both_ready_with_hook<S: ValidatedStream>(
     allow_retention: bool,
     on_dequeue: &mut dyn FnMut(DequeuePhase),
 ) -> std::io::Result<PairedRateCompletion> {
-    let mut obs_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+    let mut obs_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| -> Option<u64> {
         if let Some(phase) = phase {
             on_dequeue(phase);
         }
+        None
     };
     drain_until_both_ready_with_obs_hook(
         stream,
@@ -6611,7 +6755,7 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
     allow_retention: bool,
     startup_flush_override: Option<usize>,
-    on_dequeue: &mut dyn FnMut(Option<DequeuePhase>, u64),
+    on_dequeue: &mut dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64>,
 ) -> std::io::Result<PairedRateCompletion> {
     use std::sync::atomic::Ordering;
     let start_observations = stream.observations;
@@ -6648,7 +6792,8 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
     // [`rate_gate::startup_flush`]); its delivery pattern would poison the
     // window. Pass 2 passes only the remaining uncompleted flush count for a
     // clean peer stream that did not park or restart during Pass 1.
-    for _ in 0..startup_flush_frames {
+    let mut remaining_flush = startup_flush_frames;
+    for idx in 0..startup_flush_frames {
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
@@ -6658,10 +6803,26 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(Some(DequeuePhase::StartupFlush), stream.sound_observations);
+        if let Some(new_target) =
+            on_dequeue(Some(DequeuePhase::StartupFlush), stream.sound_observations)
+        {
+            stream.set_ae_warmup_target(new_target);
+        }
+        remaining_flush = startup_flush_frames - (idx + 1);
         if pair_parked_now() && observed_sound_in_pass(stream) {
             break;
         }
+    }
+    if startup_flush_frames > 0
+        && remaining_flush == 0
+        && *parked_startup == 0
+        && (!pair_parked_now()
+            || (stream.observations == stream.sound_observations
+                && !stream.drain_retention.tainted_by_corruption))
+    {
+        stream
+            .startup_metrics
+            .note_startup_flush_completed(stream.observations);
     }
     let mut cold_flush_probe = (reuse != rate_amortization::Reuse::Recent
         && stream.rate_config.role() == contracts::StreamRole::Ir
@@ -6715,10 +6876,12 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(
+            if let Some(new_target) = on_dequeue(
                 Some(DequeuePhase::PostFlushRetaining),
                 stream.sound_observations,
-            );
+            ) {
+                stream.set_ae_warmup_target(new_target);
+            }
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -6753,10 +6916,12 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            on_dequeue(
+            if let Some(new_target) = on_dequeue(
                 Some(DequeuePhase::PostFlushRetaining),
                 stream.sound_observations,
-            );
+            ) {
+                stream.set_ae_warmup_target(new_target);
+            }
             if pair_parked_now() {
                 stream.clear_retained_probe_frames();
                 if observed_sound_in_pass(stream) {
@@ -6848,10 +7013,24 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        on_dequeue(
+        if let Some(new_target) = on_dequeue(
             Some(DequeuePhase::PostFlushRetaining),
             stream.sound_observations,
-        );
+        ) {
+            stream.set_ae_warmup_target(new_target);
+        }
+        if *parked_startup == 0 && remaining_flush > 0 {
+            remaining_flush -= 1;
+            if remaining_flush == 0
+                && (!pair_parked_now()
+                    || (stream.observations == stream.sound_observations
+                        && !stream.drain_retention.tainted_by_corruption))
+            {
+                stream
+                    .startup_metrics
+                    .note_startup_flush_completed(stream.observations);
+            }
+        }
         if let Some(ok) = try_finish_cold_flush_probe(
             stream,
             &mut cold_flush_probe,
@@ -9085,20 +9264,58 @@ pub(crate) fn uvc_rgb_capture_formats(
         .map(|formats| formats.into_iter().map(|desc| desc.fourcc.repr).collect())
 }
 
-/// Attach negotiated pixel format, geometry, and optional parked-startup count
-/// onto rate evidence for both `Ok` and `Err(Error::DeliveredRate(_))`.
+/// Measured per-role startup and AE-warmup / startup-flush timings attached to
+/// [`irlume_common::CameraStreamRateEvidence`] by diagnostic captures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DiagnosticTimingMetrics {
+    startup_ms: Option<u64>,
+    ae_warmup_frames: Option<u32>,
+    ae_warmup_ms: Option<u64>,
+}
+
+fn duration_ms_u64(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl DiagnosticTimingMetrics {
+    fn from_stream_metrics<S>(
+        open_and_setup: std::time::Duration,
+        stream: &TrackedStream<S>,
+    ) -> Self {
+        let startup_ms = stream
+            .first_sound_frame_elapsed()
+            .map(|first_frame| duration_ms_u64(open_and_setup.saturating_add(first_frame)));
+        let (ae_warmup_frames, ae_warmup_ms) = match stream.ae_warmup_elapsed() {
+            Some((frames, duration)) => (Some(frames), Some(duration_ms_u64(duration))),
+            None => (None, None),
+        };
+        Self {
+            startup_ms,
+            ae_warmup_frames,
+            ae_warmup_ms,
+        }
+    }
+}
+
+/// Attach negotiated pixel format, geometry, optional parked-startup count, and
+/// measured startup/warmup timings onto rate evidence for both `Ok` and
+/// `Err(Error::DeliveredRate(_))`.
 fn enrich_rate_evidence(
     result: irlume_common::Result<irlume_common::CameraStreamRateEvidence>,
     fourcc: &str,
     width: u32,
     height: u32,
     parked: u32,
+    timing: DiagnosticTimingMetrics,
 ) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
     let apply = |ev: &mut irlume_common::CameraStreamRateEvidence| {
         ev.fourcc = Some(fourcc.to_owned());
         ev.width = Some(width);
         ev.height = Some(height);
         ev.parked_startup_buffers = (parked > 0).then_some(parked);
+        ev.startup_ms = timing.startup_ms;
+        ev.ae_warmup_frames = timing.ae_warmup_frames;
+        ev.ae_warmup_ms = timing.ae_warmup_ms;
     };
     match result {
         Ok(mut ev) => {
@@ -9146,11 +9363,15 @@ fn diagnose_rgb_rate_with_options(
     control: &CaptureControl,
 ) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
     control.check()?;
+    let open_started = std::time::Instant::now();
     let camera = RgbCamera::open_with_format(device, forced_format)?;
+    let open_dur = open_started.elapsed();
     let fourcc = fourcc_str(&camera.chosen);
     let width = camera.width;
     let height = camera.height;
+    let session_started = std::time::Instant::now();
     let mut session = camera.session_unamortized_with_control(control)?;
+    let session_dur = session_started.elapsed();
     session.disable_rate_amortization();
     let raw = session.burst(1).and_then(|frames| {
         let frame = frames
@@ -9158,7 +9379,8 @@ fn diagnose_rgb_rate_with_options(
             .ok_or_else(|| Error::Hardware("diagnostic captured no frame".into()))?;
         Ok(rate_evidence_to_common(&frame.provenance().rate_evidence()))
     });
-    enrich_rate_evidence(raw, &fourcc, width, height, 0)
+    let timing = session.diagnostic_timing_metrics(open_dur.saturating_add(session_dur));
+    enrich_rate_evidence(raw, &fourcc, width, height, 0, timing)
 }
 
 /// One bounded, gated, unamortized diagnostic capture on an IR node.
@@ -9167,20 +9389,24 @@ fn diagnose_ir_rate_with_options(
     control: &CaptureControl,
 ) -> irlume_common::Result<(irlume_common::CameraStreamRateEvidence, IrCaptureStats)> {
     control.check()?;
+    let open_started = std::time::Instant::now();
     let camera = IrCamera::open(device)?;
+    let open_dur = open_started.elapsed();
     let fourcc = camera.fourcc.clone();
     let width = camera.width;
     let height = camera.height;
     let mut session = camera.session_unamortized_with_control(control)?;
     session.disable_rate_amortization();
-    match session.capture_with_stats() {
+    let raw = session.capture_with_stats();
+    let timing = session.diagnostic_timing_metrics(open_dur);
+    match raw {
         Ok((frame, stats)) => {
             let evidence = rate_evidence_to_common(&frame.provenance().rate_evidence());
-            let enriched = enrich_rate_evidence(Ok(evidence), &fourcc, width, height, 0)?;
+            let enriched = enrich_rate_evidence(Ok(evidence), &fourcc, width, height, 0, timing)?;
             Ok((enriched, stats))
         }
         Err(err) => {
-            let enriched_err = enrich_rate_evidence(Err(err), &fourcc, width, height, 0)
+            let enriched_err = enrich_rate_evidence(Err(err), &fourcc, width, height, 0, timing)
                 .expect_err("enriching Err always returns Err");
             Err(enriched_err)
         }
@@ -9348,6 +9574,7 @@ fn diagnose_concurrent_pair(
         }
     };
     control.check()?;
+    let rgb_open_started = std::time::Instant::now();
     let open_rgb = lease
         .require_endpoint(rgb)
         .map_err(|error| Error::Hardware(error.to_string()))
@@ -9366,7 +9593,9 @@ fn diagnose_concurrent_pair(
             return Ok(unknown_report(None));
         }
     };
+    let rgb_open_dur = rgb_open_started.elapsed();
     control.check()?;
+    let ir_open_started = std::time::Instant::now();
     let open_ir = lease
         .require_endpoint(ir)
         .map_err(|error| Error::Hardware(error.to_string()))
@@ -9386,6 +9615,7 @@ fn diagnose_concurrent_pair(
             return Ok(unknown_report(None));
         }
     };
+    let ir_open_dur = ir_open_started.elapsed();
     control.check()?;
     let rgb_fourcc = fourcc_str(&rgb_cam.chosen);
     let rgb_width = rgb_cam.width;
@@ -9395,6 +9625,7 @@ fn diagnose_concurrent_pair(
     let ir_height = ir_cam.height;
 
     let presence = ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(ir));
+    let rgb_session_started = std::time::Instant::now();
     let mut rs =
         match propagate_diagnostic_error(rgb_cam.session_unamortized_with_control(control), false)?
         {
@@ -9404,6 +9635,7 @@ fn diagnose_concurrent_pair(
                 return Ok(unknown_report(Some(illumination_state(presence, None))));
             }
         };
+    let rgb_session_dur = rgb_session_started.elapsed();
     let mut is = match propagate_diagnostic_error(
         ir_cam.session_for_pair_unamortized_with_control(control),
         false,
@@ -9447,6 +9679,8 @@ fn diagnose_concurrent_pair(
     );
     let rgb_parked = rs.parked_startup_buffers();
     let ir_parked = is.parked_startup_buffers();
+    let rgb_timing = rs.diagnostic_timing_metrics(rgb_open_dur.saturating_add(rgb_session_dur));
+    let ir_timing = is.diagnostic_timing_metrics(ir_open_dur);
     drop(rs);
     drop(is);
     drop(rgb_cam);
@@ -9457,15 +9691,35 @@ fn diagnose_concurrent_pair(
     let rgb_raw = propagate_diagnostic_error(rgb_raw, false)?;
     let ir_raw = propagate_diagnostic_error(ir_raw, false)?;
 
-    let rgb_enriched =
-        enrich_rate_evidence(rgb_raw, &rgb_fourcc, rgb_width, rgb_height, rgb_parked);
+    let rgb_enriched = enrich_rate_evidence(
+        rgb_raw,
+        &rgb_fourcc,
+        rgb_width,
+        rgb_height,
+        rgb_parked,
+        rgb_timing,
+    );
     let (ir_enriched, ir_stats) = match ir_raw {
         Ok((ev, stats)) => (
-            enrich_rate_evidence(Ok(ev), &ir_fourcc, ir_width, ir_height, ir_parked),
+            enrich_rate_evidence(
+                Ok(ev),
+                &ir_fourcc,
+                ir_width,
+                ir_height,
+                ir_parked,
+                ir_timing,
+            ),
             Some(stats),
         ),
         Err(err) => (
-            enrich_rate_evidence(Err(err), &ir_fourcc, ir_width, ir_height, ir_parked),
+            enrich_rate_evidence(
+                Err(err),
+                &ir_fourcc,
+                ir_width,
+                ir_height,
+                ir_parked,
+                ir_timing,
+            ),
             None,
         ),
     };
@@ -10384,6 +10638,7 @@ impl RgbCamera {
                 ),
             );
         }
+        tracked.set_ae_warmup_target(1u64.saturating_add(self.ae_warmup as u64));
         Ok(RgbSession {
             cam: self,
             stream: tracked.with_control(control),
@@ -10790,6 +11045,28 @@ impl<'a> RgbSession<'a> {
         self.stream.parked_startup_buffers()
     }
 
+    /// Wall-clock duration from the first stream start or dequeue attempt in
+    /// the active epoch to the first valid (sound) frame, or `None` before a
+    /// sound frame has arrived.
+    #[must_use]
+    pub fn first_sound_frame_elapsed(&self) -> Option<std::time::Duration> {
+        self.stream.first_sound_frame_elapsed()
+    }
+
+    /// Frames consumed and wall-clock duration spent in RGB AE warmup after the
+    /// first sound frame in the active epoch, or `None` until warmup completes.
+    #[must_use]
+    pub fn ae_warmup_elapsed(&self) -> Option<(u32, std::time::Duration)> {
+        self.stream.ae_warmup_elapsed()
+    }
+
+    fn diagnostic_timing_metrics(
+        &self,
+        open_and_setup: std::time::Duration,
+    ) -> DiagnosticTimingMetrics {
+        DiagnosticTimingMetrics::from_stream_metrics(open_and_setup, &self.stream)
+    }
+
     /// Rebuild this session's stream on the SAME open device after a
     /// mid-stream fault.
     ///
@@ -10857,12 +11134,22 @@ impl<'a> RgbSession<'a> {
         }
         self._roi_restore.on_recover(self.stream.producer());
         self.ae_warmup_baseline = self.stream.sound_observations;
+        self.stream.set_ae_warmup_target(
+            self.ae_warmup_baseline
+                .saturating_add(1)
+                .saturating_add(self.cam.ae_warmup as u64),
+        );
         self.warmed = false;
         Ok(())
     }
 
     fn apply_post_roi_reset_warmup(&mut self, reset_sound_observations: u64) {
         self.ae_warmup_baseline = reset_sound_observations;
+        self.stream.set_ae_warmup_target(
+            self.ae_warmup_baseline
+                .saturating_add(1)
+                .saturating_add(self.cam.ae_warmup as u64),
+        );
         self.warmed = false;
         let new_min = self
             .ae_warmup_baseline
@@ -13258,6 +13545,7 @@ impl IrCamera {
         metadata: ir_metadata::MetadataSelection<'_>,
         amortize_rate: bool,
     ) -> irlume_common::Result<IrSession<'a>> {
+        let session_started = std::time::Instant::now();
         let _setup_timing = control.stage(Stage::SessionSetup);
         control.check()?;
         self.lease
@@ -13420,12 +13708,14 @@ impl IrCamera {
             None
         };
         let emitter_ms = emitter_started.elapsed().as_millis();
+        let setup_duration = session_started.elapsed();
         // Install the producer-first owner before any operation can STREAMON.
         // Every warm-up/fill error now follows the same cleanup as success.
         let mut session = IrSession {
             cam: self,
             stream,
             epoch_sound_baseline: 0,
+            setup_duration,
             pending_roi_settle_sensor_bbox: None,
             dec: IrDecoder::new(self.pix, self.quantization),
             content: self
@@ -13648,6 +13938,9 @@ pub struct IrSession<'a> {
     /// (`0` initially, updated on [`Self::recover`]), so BRIO IR reopen warmup
     /// counts frames observed in the active epoch only.
     epoch_sound_baseline: u64,
+    /// Wall-clock duration spent arming this session before stream `STREAMON`
+    /// (buffer allocation, metadata queue open, and emitter enable).
+    setup_duration: std::time::Duration,
     /// Single-use raw sensor normalized bbox `[x0, y0, x1, y1]` recorded when
     /// [`Self::apply_face_roi`] returns [`ir_roi::RoiApplyOutcome::Applied`]
     /// and consumed by the immediately following [`drain_pair_for_roi_settle`]
@@ -13752,6 +14045,13 @@ impl IrSession<'_> {
 
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
         self.stream.parked_startup_buffers()
+    }
+
+    fn diagnostic_timing_metrics(&self, open_dur: std::time::Duration) -> DiagnosticTimingMetrics {
+        DiagnosticTimingMetrics::from_stream_metrics(
+            open_dur.saturating_add(self.setup_duration),
+            &self.stream,
+        )
     }
 
     // Match capture_pair_with's tail service: discard pixels while retaining
@@ -14649,6 +14949,7 @@ impl IrSession<'_> {
         })?;
         self._mode = ir_emitter::StreamMode::inert();
         self.stream.control.check()?;
+        let recover_setup_started = std::time::Instant::now();
         let stream = SafeStream::open(
             V4l2CameraState::with_ir_interval(
                 &self.cam.device,
@@ -14759,6 +15060,7 @@ impl IrSession<'_> {
         self.dec = IrDecoder::new(self.cam.pix, self.cam.quantization);
         self.lit = lit;
         self.epoch_sound_baseline = self.stream.sound_observations;
+        self.setup_duration = recover_setup_started.elapsed();
         self.stream.control.check()
     }
 
@@ -15031,7 +15333,7 @@ trait PairRateTarget {
     }
     fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
         let (rgb, ir, ir_meta, ir_uvch) = self.streams_and_meta();
-        let mut noop = |_phase: DequeuePhase, _sound_obs: u64| {};
+        let mut noop = |_phase: DequeuePhase, _sound_obs: u64| -> Option<u64> { None };
         run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, ir_uvch, &mut noop)
     }
 }
@@ -15041,7 +15343,7 @@ fn run_concurrent_pair_rate_with_rgb_hook<A, B>(
     ir: &mut TrackedStream<B>,
     ir_meta: &mut Option<ir_metadata::IlluminationLog>,
     ir_uvch: &mut Option<ir_metadata::UvchTelemetryLog>,
-    rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) -> Option<u64> + Send),
 ) -> std::io::Result<()>
 where
     A: ValidatedStream + Send,
@@ -15052,17 +15354,15 @@ where
     }
     let ir_retaining = ir.probe_retention_enabled();
     let mut ir_meta_ref = ir_meta.as_mut();
-    let mut rgb_pass_hook = |phase: Option<DequeuePhase>, sound_obs: u64| {
-        if let Some(phase) = phase {
-            rgb_hook(phase, sound_obs);
-        }
+    let mut rgb_pass_hook = |phase: Option<DequeuePhase>, sound_obs: u64| -> Option<u64> {
+        phase.and_then(|phase| rgb_hook(phase, sound_obs))
     };
-    let mut ir_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| {
+    let mut ir_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| -> Option<u64> {
         if let Some(log) = ir_uvch.as_mut() {
             log.drain();
         }
         if !ir_retaining {
-            return;
+            return None;
         }
         if let Some(log) = ir_meta_ref.as_mut() {
             match phase {
@@ -15072,6 +15372,7 @@ where
                 }
             }
         }
+        None
     };
     establish_concurrent_rate_with_obs_hooks(
         rgb,
@@ -15150,14 +15451,17 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
 
     fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
         let mut reset_sound_obs: Option<u64> = None;
+        let rgb_ae_warmup = self.rgb.cam.ae_warmup as u64;
         let rgb_stream = &mut self.rgb.stream;
         let rgb_roi = &mut self.rgb._roi_restore;
         let ir_stream = &mut self.ir.stream;
         let ir_meta = &mut self.ir.meta;
-        let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| {
+        let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| -> Option<u64> {
             if rgb_roi.reset_stale_once().invalidates_warmup() {
                 reset_sound_obs = Some(sound_obs);
+                return Some(sound_obs.saturating_add(1).saturating_add(rgb_ae_warmup));
             }
+            None
         };
         let result = run_concurrent_pair_rate_with_rgb_hook(
             rgb_stream,
@@ -27111,6 +27415,9 @@ mod tests {
             width: None,
             height: None,
             parked_startup_buffers: None,
+            startup_ms: None,
+            ae_warmup_frames: None,
+            ae_warmup_ms: None,
         }
     }
 
@@ -27321,11 +27628,39 @@ mod tests {
     #[test]
     fn enrich_rate_evidence_populates_ok_and_delivered_rate_and_omits_zero_parked() {
         let base = rate_diagnostic_evidence("rgb", true);
-        let ok = enrich_rate_evidence(Ok(base.clone()), "MJPG", 640, 480, 0).unwrap();
+        let ok = enrich_rate_evidence(
+            Ok(base.clone()),
+            "MJPG",
+            640,
+            480,
+            0,
+            DiagnosticTimingMetrics {
+                startup_ms: Some(125),
+                ae_warmup_frames: Some(6),
+                ae_warmup_ms: Some(198),
+            },
+        )
+        .unwrap();
         assert_eq!(ok.fourcc.as_deref(), Some("MJPG"));
         assert_eq!(ok.width, Some(640));
         assert_eq!(ok.height, Some(480));
         assert_eq!(ok.parked_startup_buffers, None);
+        assert_eq!(ok.startup_ms, Some(125));
+        assert_eq!(ok.ae_warmup_frames, Some(6));
+        assert_eq!(ok.ae_warmup_ms, Some(198));
+
+        let unmeasured = enrich_rate_evidence(
+            Ok(base),
+            "YUYV",
+            640,
+            480,
+            0,
+            DiagnosticTimingMetrics::default(),
+        )
+        .unwrap();
+        assert_eq!(unmeasured.startup_ms, None);
+        assert_eq!(unmeasured.ae_warmup_frames, None);
+        assert_eq!(unmeasured.ae_warmup_ms, None);
 
         let shortfall = rate_diagnostic_evidence("ir", false);
         let err = enrich_rate_evidence(
@@ -27334,6 +27669,11 @@ mod tests {
             640,
             360,
             2,
+            DiagnosticTimingMetrics {
+                startup_ms: Some(95),
+                ae_warmup_frames: Some(4),
+                ae_warmup_ms: Some(267),
+            },
         )
         .unwrap_err();
         match err {
@@ -27342,9 +27682,704 @@ mod tests {
                 assert_eq!(ev.width, Some(640));
                 assert_eq!(ev.height, Some(360));
                 assert_eq!(ev.parked_startup_buffers, Some(2));
+                assert_eq!(ev.startup_ms, Some(95));
+                assert_eq!(ev.ae_warmup_frames, Some(4));
+                assert_eq!(ev.ae_warmup_ms, Some(267));
             }
             other => panic!("expected Error::DeliveredRate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_startup_metrics_measures_rgb_and_ir_without_rate_window_conflation() {
+        struct TimedFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+            delays_ms: Vec<u64>,
+            fail_immediately: bool,
+        }
+        impl TimedFixture {
+            fn new(delays_ms: Vec<u64>) -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    delays_ms,
+                    fail_immediately: false,
+                }
+            }
+        }
+        impl ValidatedStream for TimedFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                if self.fail_immediately {
+                    return Err(ValidatedDequeueError::Io(std::io::Error::other(
+                        "synthetic immediate open/start error",
+                    )));
+                }
+                let seq = self.next_seq;
+                if let Some(&delay_ms) = self.delays_ms.get(seq as usize) {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                }
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence: seq,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let rate_cfg = |role| rate_gate::StreamRateConfig::new(role, interval_30, interval_30);
+
+        // 1. Unmeasured / failing stream must keep every timing field None.
+        let mut failing = TrackedStream::new(
+            TimedFixture {
+                fail_immediately: true,
+                ..TimedFixture::new(Vec::new())
+            },
+            rate_cfg(contracts::StreamRole::Rgb),
+        );
+        failing.set_ae_warmup_target(1 + AE_WARMUP as u64);
+        assert!(failing.next_discarded().is_err());
+        let failing_metrics = DiagnosticTimingMetrics::from_stream_metrics(
+            std::time::Duration::from_millis(25),
+            &failing,
+        );
+        assert_eq!(failing_metrics, DiagnosticTimingMetrics::default());
+
+        // 2. Sequential RGB: frame 0 sleeps 15 ms, AE warmup frames 1..=6 sleep 4 ms each,
+        // and frame 7 (steady-state rate window) sleeps 120 ms; startup_ms and ae_warmup_ms
+        // must freeze at frame 0 and frame 6 and never absorb frame 7's 120 ms stall.
+        let mut rgb_delays = vec![15, 4, 4, 4, 4, 4, 4, 120];
+        rgb_delays.resize(40, 0);
+        let mut rgb = TrackedStream::new(
+            TimedFixture::new(rgb_delays),
+            rate_cfg(contracts::StreamRole::Rgb),
+        );
+        rgb.set_ae_warmup_target(1 + AE_WARMUP as u64);
+        let rgb_total_started = std::time::Instant::now();
+        warm_up_stream("/dev/test-rgb", &mut rgb, &no_progress()).expect("rgb first frame");
+        assert!(rgb.first_sound_frame_elapsed().is_some());
+        assert_eq!(rgb.ae_warmup_elapsed(), None);
+        warm_up_ae_discards(&mut rgb, AE_WARMUP, 0, "/dev/test-rgb", || Ok(()))
+            .expect("rgb ae warmup");
+        let (rgb_warmup_frames_before_fill, rgb_warmup_dur_before_fill) =
+            rgb.ae_warmup_elapsed().expect("rgb warmup measured");
+        assert_eq!(rgb_warmup_frames_before_fill, AE_WARMUP as u32);
+        rgb.fill_rate_evidence().expect("rgb full rate fill");
+        let rgb_total_ms = duration_ms_u64(rgb_total_started.elapsed());
+        let rgb_metrics = DiagnosticTimingMetrics::from_stream_metrics(
+            std::time::Duration::from_millis(20),
+            &rgb,
+        );
+        assert!(
+            rgb_metrics.startup_ms.unwrap() >= 35,
+            "RGB startup_ms must include open+setup+first-frame: {rgb_metrics:?}"
+        );
+        assert_eq!(rgb_metrics.ae_warmup_frames, Some(AE_WARMUP as u32));
+        assert_eq!(
+            rgb_metrics.ae_warmup_ms,
+            Some(duration_ms_u64(rgb_warmup_dur_before_fill)),
+            "steady-state rate fill must not alter recorded AE warmup duration"
+        );
+        assert!(
+            rgb_metrics.ae_warmup_ms.unwrap() >= 20,
+            "RGB ae_warmup_ms must measure actual AE warmup frames: {rgb_metrics:?}"
+        );
+        assert!(
+            rgb_metrics.startup_ms.unwrap().saturating_sub(20)
+                + rgb_metrics.ae_warmup_ms.unwrap()
+                + 80
+                <= rgb_total_ms,
+            "startup_ms + ae_warmup_ms must exclude the 120 ms steady-state stall: \
+             metrics={rgb_metrics:?}, total={rgb_total_ms}ms"
+        );
+
+        // 3. Sequential IR: warm_up_stream gets frame 0, fill_rate_evidence flushes 5 frames
+        // before resetting rate_window, and frame 6 (inside rate window) sleeps 120 ms.
+        let mut ir_delays = vec![12, 4, 4, 4, 4, 4, 120];
+        ir_delays.resize(45, 0);
+        let mut ir = TrackedStream::new(
+            TimedFixture::new(ir_delays),
+            rate_cfg(contracts::StreamRole::Ir),
+        );
+        let ir_total_started = std::time::Instant::now();
+        warm_up_stream("/dev/test-ir", &mut ir, &no_progress()).expect("ir first frame");
+        assert_eq!(ir.ae_warmup_elapsed(), None);
+        ir.fill_rate_evidence().expect("ir full rate fill");
+        let ir_total_ms = duration_ms_u64(ir_total_started.elapsed());
+        let ir_metrics =
+            DiagnosticTimingMetrics::from_stream_metrics(std::time::Duration::from_millis(10), &ir);
+        assert!(
+            ir_metrics.startup_ms.unwrap() >= 20,
+            "IR startup_ms must include open+setup+first-frame: {ir_metrics:?}"
+        );
+        assert_eq!(
+            ir_metrics.ae_warmup_frames,
+            Some(rate_gate::startup_flush(contracts::StreamRole::Ir) as u32)
+        );
+        assert!(
+            ir_metrics.ae_warmup_ms.unwrap() >= 15,
+            "IR ae_warmup_ms must measure actual startup flush: {ir_metrics:?}"
+        );
+        assert!(
+            ir_metrics.startup_ms.unwrap().saturating_sub(10)
+                + ir_metrics.ae_warmup_ms.unwrap()
+                + 80
+                <= ir_total_ms,
+            "IR startup_ms + ae_warmup_ms must exclude the 120 ms rate-window stall: \
+             metrics={ir_metrics:?}, total={ir_total_ms}ms"
+        );
+
+        // 4. Concurrent pair rate establishment: both RGB (AE_WARMUP = 6) and IR
+        // (startup_flush - 1 = 4 post-first-frame flush frames) record genuine metrics.
+        let mut conc_rgb = TrackedStream::new(
+            TimedFixture::new(vec![5; 7]),
+            rate_cfg(contracts::StreamRole::Rgb),
+        );
+        conc_rgb.set_ae_warmup_target(1 + AE_WARMUP as u64);
+        let mut conc_ir = TrackedStream::new(
+            TimedFixture::new(vec![5; 5]),
+            rate_cfg(contracts::StreamRole::Ir),
+        );
+        let mut noop_rgb = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+        let mut noop_ir = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+        establish_concurrent_rate_with_obs_hooks(
+            &mut conc_rgb,
+            &mut conc_ir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut noop_rgb,
+            &mut noop_ir,
+        )
+        .expect("concurrent pair rate fill");
+        let conc_rgb_metrics = DiagnosticTimingMetrics::from_stream_metrics(
+            std::time::Duration::from_millis(5),
+            &conc_rgb,
+        );
+        let conc_ir_metrics = DiagnosticTimingMetrics::from_stream_metrics(
+            std::time::Duration::from_millis(5),
+            &conc_ir,
+        );
+        assert!(conc_rgb_metrics.startup_ms.is_some());
+        assert_eq!(conc_rgb_metrics.ae_warmup_frames, Some(AE_WARMUP as u32));
+        assert!(conc_rgb_metrics.ae_warmup_ms.unwrap() >= 20);
+        assert!(conc_ir_metrics.startup_ms.is_some());
+        assert_eq!(
+            conc_ir_metrics.ae_warmup_frames,
+            Some((rate_gate::startup_flush(contracts::StreamRole::Ir) - 1) as u32)
+        );
+        assert!(conc_ir_metrics.ae_warmup_ms.unwrap() >= 15);
+    }
+
+    #[test]
+    fn concurrent_stale_roi_reset_updates_ae_warmup_live_and_guards_past_targets() {
+        struct DelayedFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+            delays_ms: Vec<u64>,
+        }
+        impl DelayedFixture {
+            fn new(delays_ms: Vec<u64>) -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    delays_ms,
+                }
+            }
+        }
+        impl ValidatedStream for DelayedFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                let seq = self.next_seq;
+                if let Some(&delay_ms) = self.delays_ms.get(seq as usize) {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                }
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence: seq,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let rate_cfg = |role| rate_gate::StreamRateConfig::new(role, interval_30, interval_30);
+
+        // Frame 0 (sound_obs=1): 5 ms, frames 1..=7 (sound_obs=2..=8): 4 ms each,
+        // frame 8 (sound_obs=9, steady-state rate window): 120 ms stall.
+        let mut rgb_delays = vec![5, 4, 4, 4, 4, 4, 4, 4, 120];
+        rgb_delays.resize(40, 0);
+        let mut rgb = TrackedStream::new(
+            DelayedFixture::new(rgb_delays),
+            rate_cfg(contracts::StreamRole::Rgb),
+        );
+        rgb.set_ae_warmup_target(1 + AE_WARMUP as u64);
+        let mut ir = TrackedStream::new(
+            DelayedFixture::new(vec![0; 45]),
+            rate_cfg(contracts::StreamRole::Ir),
+        );
+
+        let mut reset_sound_obs: Option<u64> = None;
+        let mut rgb_hook = |phase: Option<DequeuePhase>, sound_obs: u64| -> Option<u64> {
+            if phase.is_some() && reset_sound_obs.is_none() && sound_obs == 1 {
+                reset_sound_obs = Some(sound_obs);
+                return Some(sound_obs.saturating_add(1).saturating_add(AE_WARMUP as u64));
+            }
+            None
+        };
+        let mut ir_hook = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+
+        let total_started = std::time::Instant::now();
+        establish_concurrent_rate_with_obs_hooks(
+            &mut rgb,
+            &mut ir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut rgb_hook,
+            &mut ir_hook,
+        )
+        .expect("concurrent fill with live ROI reset");
+        let total_ms = duration_ms_u64(total_started.elapsed());
+        assert_eq!(reset_sound_obs, Some(1));
+
+        let first_dur = rgb
+            .first_sound_frame_elapsed()
+            .expect("rgb first sound frame");
+        let (frames_live, warmup_dur_live) = rgb
+            .ae_warmup_elapsed()
+            .expect("live post-ROI-reset warmup recorded during fill");
+        // 1 pre-reset sound frame + 6 post-reset AE warmup frames = 7 post-first frames.
+        assert_eq!(frames_live, (AE_WARMUP + 1) as u32);
+        assert!(
+            duration_ms_u64(first_dur) + duration_ms_u64(warmup_dur_live) + 80 <= total_ms,
+            "live post-ROI-reset ae_warmup must exclude frame 8's 120 ms steady-state stall: \
+             first={}ms warmup={}ms total={}ms",
+            duration_ms_u64(first_dur),
+            duration_ms_u64(warmup_dur_live),
+            total_ms
+        );
+
+        // Post-fill apply_post_roi_reset_warmup(1) re-passes the same target (8):
+        // must preserve the already-recorded live measurement rather than clearing it.
+        rgb.set_ae_warmup_target(1 + 1 + AE_WARMUP as u64);
+        assert_eq!(
+            rgb.ae_warmup_elapsed(),
+            Some((frames_live, warmup_dur_live))
+        );
+
+        // Defensive guard: a different already-passed target (<= sound_observations)
+        // must clear ae_warmup_* to None and never fire on a later steady-state frame.
+        rgb.set_ae_warmup_target(5);
+        assert_eq!(rgb.ae_warmup_elapsed(), None);
+        rgb.next_discarded().expect("post-guard dequeue");
+        assert_eq!(rgb.ae_warmup_elapsed(), None);
+    }
+
+    #[test]
+    fn concurrent_pass1_rgb_park_preserves_clean_ir_peer_ae_warmup_across_pass2_zero_flush() {
+        use std::sync::mpsc;
+
+        struct SyncedParkFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+            park_once: bool,
+            park_signal: Option<mpsc::Sender<()>>,
+            wait_before_seq: Option<(u32, mpsc::Receiver<()>)>,
+            signal_after_seq: Option<(u32, mpsc::Sender<()>)>,
+            delays_ms: Vec<u64>,
+        }
+        impl ValidatedStream for SyncedParkFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                if self.park_once {
+                    self.park_once = false;
+                    return Err(ValidatedDequeueError::Io(
+                        mmap_capture::parked_error_for_test(),
+                    ));
+                }
+                // Signal AFTER the prior parked return has been observed by
+                // `next_paired_startup_discard` and `pair_parked` has been stored true.
+                if let Some(tx) = self.park_signal.take() {
+                    let _ = tx.send(());
+                }
+                let seq = self.next_seq;
+                if let Some((target_seq, _)) = &self.wait_before_seq {
+                    if seq == *target_seq {
+                        let (_, rx) = self.wait_before_seq.take().unwrap();
+                        rx.recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("peer synchronization signal");
+                    }
+                }
+                if let Some(&delay_ms) = self.delays_ms.get(seq as usize) {
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                }
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                if let Some((target_seq, _)) = &self.signal_after_seq {
+                    if seq == *target_seq {
+                        let (_, tx) = self.signal_after_seq.take().unwrap();
+                        let _ = tx.send(());
+                    }
+                }
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence: seq,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let rate_cfg = |role| rate_gate::StreamRateConfig::new(role, interval_30, interval_30);
+        let expected_ir_warmup_frames =
+            (rate_gate::startup_flush(contracts::StreamRole::Ir) - 1) as u32;
+
+        // Subcase A: RGB parks in Pass 1 right before IR's final flush frame (idx == 4),
+        // so IR finishes all 5 flush frames in Pass 1 and enters Pass 2 with startup_flush == 0.
+        {
+            let (rgb_parked_tx, rgb_parked_rx) = mpsc::channel();
+            let (ir_flushed_tx, ir_flushed_rx) = mpsc::channel();
+            let mut rgb = TrackedStream::new(
+                SyncedParkFixture {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    park_once: true,
+                    park_signal: Some(rgb_parked_tx),
+                    wait_before_seq: Some((0, ir_flushed_rx)),
+                    signal_after_seq: None,
+                    delays_ms: Vec::new(),
+                },
+                rate_cfg(contracts::StreamRole::Rgb),
+            );
+            rgb.set_ae_warmup_target(1 + AE_WARMUP as u64);
+            let mut ir = TrackedStream::new(
+                SyncedParkFixture {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    park_once: false,
+                    park_signal: None,
+                    wait_before_seq: Some((4, rgb_parked_rx)),
+                    signal_after_seq: Some((4, ir_flushed_tx)),
+                    delays_ms: vec![4, 4, 4, 4, 4],
+                },
+                rate_cfg(contracts::StreamRole::Ir),
+            );
+            let mut in_pass2 = false;
+            let mut ir_pass2_startup_flushes = 0usize;
+            let mut rgb_hook = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+            let mut ir_hook = |phase: Option<DequeuePhase>, _: u64| -> Option<u64> {
+                match phase {
+                    None => in_pass2 = true,
+                    Some(DequeuePhase::StartupFlush) if in_pass2 => ir_pass2_startup_flushes += 1,
+                    _ => {}
+                }
+                None
+            };
+            establish_concurrent_rate_with_obs_hooks(
+                &mut rgb,
+                &mut ir,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &mut rgb_hook,
+                &mut ir_hook,
+            )
+            .expect("subcase A pass 1 park + pass 2 recovery");
+            assert!(in_pass2, "Pass 2 must have executed after RGB park");
+            assert_eq!(
+                ir_pass2_startup_flushes, 0,
+                "clean IR owes 0 Pass 2 flushes"
+            );
+            assert_eq!(rgb.parked_startup_buffers(), 1);
+            assert_eq!(ir.parked_startup_buffers(), 0);
+            assert!(ir.first_sound_frame_elapsed().is_some());
+            let (frames, dur) = ir
+                .ae_warmup_elapsed()
+                .expect("clean IR peer must retain ae_warmup_* when finishing on idx == 4");
+            assert_eq!(frames, expected_ir_warmup_frames);
+            assert!(duration_ms_u64(dur) >= 12);
+        }
+
+        // Subcase B: RGB parks while IR is on idx == 1 (early break with remaining_flush == 3),
+        // then IR drains >= 5 clean frames in Pass 1 trailing drain (with a 120 ms stall on frame 5,
+        // AFTER remaining_flush hits 0 on frame 4) and enters Pass 2 with startup_flush == 0.
+        {
+            let (rgb_parked_tx, rgb_parked_rx) = mpsc::channel();
+            let (ir_drained_tx, ir_drained_rx) = mpsc::channel();
+            let mut rgb = TrackedStream::new(
+                SyncedParkFixture {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    park_once: true,
+                    park_signal: Some(rgb_parked_tx),
+                    wait_before_seq: Some((0, ir_drained_rx)),
+                    signal_after_seq: None,
+                    delays_ms: Vec::new(),
+                },
+                rate_cfg(contracts::StreamRole::Rgb),
+            );
+            rgb.set_ae_warmup_target(1 + AE_WARMUP as u64);
+            let mut ir = TrackedStream::new(
+                SyncedParkFixture {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                    park_once: false,
+                    park_signal: None,
+                    wait_before_seq: Some((1, rgb_parked_rx)),
+                    signal_after_seq: Some((6, ir_drained_tx)),
+                    delays_ms: vec![4, 4, 4, 4, 4, 120],
+                },
+                rate_cfg(contracts::StreamRole::Ir),
+            );
+            let mut in_pass2 = false;
+            let mut ir_pass2_startup_flushes = 0usize;
+            let mut rgb_hook = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+            let mut ir_hook = |phase: Option<DequeuePhase>, _: u64| -> Option<u64> {
+                match phase {
+                    None => in_pass2 = true,
+                    Some(DequeuePhase::StartupFlush) if in_pass2 => ir_pass2_startup_flushes += 1,
+                    _ => {}
+                }
+                None
+            };
+            let total_started = std::time::Instant::now();
+            establish_concurrent_rate_with_obs_hooks(
+                &mut rgb,
+                &mut ir,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &mut rgb_hook,
+                &mut ir_hook,
+            )
+            .expect("subcase B pass 1 early break + trailing drain + pass 2");
+            let total_ms = duration_ms_u64(total_started.elapsed());
+            assert!(in_pass2, "Pass 2 must have executed after RGB park");
+            assert_eq!(
+                ir_pass2_startup_flushes, 0,
+                "clean IR owes 0 Pass 2 flushes"
+            );
+            let first_dur = ir.first_sound_frame_elapsed().expect("IR first frame");
+            let (frames, warmup_dur) = ir
+                .ae_warmup_elapsed()
+                .expect("clean IR peer must record ae_warmup_* during Pass 1 trailing drain");
+            assert_eq!(frames, expected_ir_warmup_frames);
+            assert!(
+                duration_ms_u64(first_dur) + duration_ms_u64(warmup_dur) + 80 <= total_ms,
+                "IR ae_warmup_ms must freeze when remaining_flush hits 0 (frame 4), \
+                 excluding frame 5's 120 ms trailing stall: first={}ms warmup={}ms total={}ms",
+                duration_ms_u64(first_dur),
+                duration_ms_u64(warmup_dur),
+                total_ms
+            );
+        }
+    }
+
+    #[test]
+    fn install_recovered_clears_prior_epoch_timings_and_avoids_observation_contamination() {
+        struct CleanFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+        }
+        impl CleanFixture {
+            fn new() -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                }
+            }
+        }
+        impl ValidatedStream for CleanFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence: seq,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let cfg =
+            rate_gate::StreamRateConfig::new(contracts::StreamRole::Rgb, interval_30, interval_30);
+        let mut stream = TrackedStream::new(CleanFixture::new(), cfg);
+        stream.set_ae_warmup_target(1 + AE_WARMUP as u64);
+
+        for _ in 0..10 {
+            stream.next_discarded().expect("epoch 1 dequeue");
+        }
+        assert!(stream.first_sound_frame_elapsed().is_some());
+        assert_eq!(stream.ae_warmup_elapsed().unwrap().0, AE_WARMUP as u32);
+        assert_eq!(stream.observations, 10);
+
+        let _ = stream.take();
+        stream
+            .install_recovered(&mut Some(CleanFixture::new()))
+            .expect("install recovered stream");
+        assert_eq!(
+            stream.first_sound_frame_elapsed(),
+            None,
+            "install_recovered must clear prior epoch startup duration"
+        );
+        assert_eq!(
+            stream.ae_warmup_elapsed(),
+            None,
+            "install_recovered must clear prior epoch ae_warmup metrics"
+        );
+
+        let recovered_baseline = stream.sound_observations;
+        stream.set_ae_warmup_target(
+            recovered_baseline
+                .saturating_add(1)
+                .saturating_add(AE_WARMUP as u64),
+        );
+        stream.next_discarded().expect("epoch 2 first frame");
+        assert!(stream.first_sound_frame_elapsed().is_some());
+        assert_eq!(stream.ae_warmup_elapsed(), None);
+
+        for _ in 0..AE_WARMUP {
+            stream.next_discarded().expect("epoch 2 warmup frame");
+        }
+        assert_eq!(
+            stream.ae_warmup_elapsed().unwrap().0,
+            AE_WARMUP as u32,
+            "post-recovery ae_warmup_frames must exclude pre-recovery observations"
+        );
+    }
+
+    #[test]
+    fn stream_startup_metrics_handles_zero_and_brio_ae_warmup_targets() {
+        struct CleanFixture {
+            next_seq: u32,
+            next_ts_us: i64,
+            payload: [u8; 1],
+        }
+        impl CleanFixture {
+            fn new() -> Self {
+                Self {
+                    next_seq: 0,
+                    next_ts_us: 1_000_000,
+                    payload: [0x80],
+                }
+            }
+        }
+        impl ValidatedStream for CleanFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let micros = self.next_ts_us;
+                self.next_ts_us += 33_333;
+                let metadata = v4l::buffer::Metadata {
+                    bytesused: 1,
+                    sequence: seq,
+                    flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                    timestamp: v4l::timestamp::Timestamp::new(
+                        micros / 1_000_000,
+                        micros % 1_000_000,
+                    ),
+                    ..v4l::buffer::Metadata::default()
+                };
+                let layout =
+                    frame_provenance::PayloadLayout::new(*b"GREY", 1, 1, 1).expect("layout");
+                validate_dequeued(&self.payload, &metadata, layout)
+            }
+        }
+
+        let interval_30 = frame_interval::FrameInterval::new(1, 30).expect("1/30 interval");
+        let cfg =
+            rate_gate::StreamRateConfig::new(contracts::StreamRole::Rgb, interval_30, interval_30);
+
+        // ae_warmup == 0 (target == 1): completes on frame 1 with 0 frames and 0 ms.
+        let mut zero_warmup = TrackedStream::new(CleanFixture::new(), cfg);
+        zero_warmup.set_ae_warmup_target(1);
+        zero_warmup.next_discarded().expect("frame 1");
+        assert!(zero_warmup.first_sound_frame_elapsed().is_some());
+        let (zero_frames, zero_dur) = zero_warmup
+            .ae_warmup_elapsed()
+            .expect("zero-warmup target completes on first sound frame");
+        assert_eq!(zero_frames, 0);
+        assert_eq!(duration_ms_u64(zero_dur), 0);
+
+        // BRIO_RGB_AE_WARMUP (14, target == 15): remains None through frame 14 and completes at frame 15.
+        let mut brio = TrackedStream::new(CleanFixture::new(), cfg);
+        brio.set_ae_warmup_target(1 + BRIO_RGB_AE_WARMUP as u64);
+        for _ in 0..BRIO_RGB_AE_WARMUP {
+            brio.next_discarded().expect("pre-target frame");
+            assert_eq!(brio.ae_warmup_elapsed(), None);
+        }
+        brio.next_discarded()
+            .expect("frame 15 completes BRIO warmup");
+        assert_eq!(
+            brio.ae_warmup_elapsed().unwrap().0,
+            BRIO_RGB_AE_WARMUP as u32
+        );
     }
 
     #[test]
@@ -27871,6 +28906,9 @@ mod tests {
             width: None,
             height: None,
             parked_startup_buffers: None,
+            startup_ms: None,
+            ae_warmup_frames: None,
+            ae_warmup_ms: None,
         }))
     }
 

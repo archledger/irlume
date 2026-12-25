@@ -1970,6 +1970,21 @@
           "type": "integer",
           "minimum": 0,
           "description": "Faulty startup V4L2 buffers parked during paired concurrent rate establishment; omitted when zero or on sequential bursts."
+        },
+        "startup_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock milliseconds from stream open and session setup through the first valid stream frame; omitted when not measured or by older daemons."
+        },
+        "ae_warmup_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames consumed during AE warmup or startup flush after the first valid frame and before steady-state measurement; omitted when not measured or by older daemons."
+        },
+        "ae_warmup_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock milliseconds spent in AE warmup or startup flush after the first valid frame; omitted when not measured or by older daemons."
         }
       }
     },

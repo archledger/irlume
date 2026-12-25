@@ -5209,6 +5209,9 @@ mod capture_mode_switch_tests {
                 width: None,
                 height: None,
                 parked_startup_buffers: None,
+                startup_ms: None,
+                ae_warmup_frames: None,
+                ae_warmup_ms: None,
             })
         };
         // One side failed: that side's ORIGINAL error object is returned

@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use irlume_common::{
     CameraCaptureStats, CameraDiagnosticsOptions, CameraDiagnosticsReport, CameraIlluminationNode,
-    CameraIlluminationState, CameraRoleDiagnostic, DiagnosticRgbFormat, Request, Response,
+    CameraIlluminationState, CameraRoleDiagnostic, CameraStreamRateEvidence, DiagnosticRgbFormat,
+    Request, Response,
 };
 
 const USAGE: &str = "usage: irlume camera diagnostics [--concurrent] [--rgb-format <auto|yuyv|nv12|mjpg>] [--compare-formats] [--json]";
@@ -131,6 +132,24 @@ fn format_fps(num: u64, den: u64) -> String {
     }
 }
 
+fn format_timing_parts(ev: &CameraStreamRateEvidence) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(startup_ms) = ev.startup_ms {
+        parts.push(format!("startup {startup_ms} ms"));
+    }
+    match (ev.ae_warmup_frames, ev.ae_warmup_ms) {
+        (Some(frames), Some(ms)) => parts.push(format!("warmup {frames}f / {ms} ms")),
+        (Some(frames), None) => parts.push(format!("warmup {frames}f")),
+        (None, Some(ms)) => parts.push(format!("warmup {ms} ms")),
+        (None, None) => {}
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 fn format_role_line(label: &str, role: &CameraRoleDiagnostic) -> String {
     let prefix = if label == "IR" { "IR:  " } else { "RGB: " };
     let Some(ev) = &role.evidence else {
@@ -154,6 +173,9 @@ fn format_role_line(label: &str, role: &CameraRoleDiagnostic) -> String {
         let _ = write!(line, ", parked {parked}");
     }
     line.push(')');
+    if let Some(timing) = format_timing_parts(ev) {
+        let _ = write!(line, " | {timing}");
+    }
     line
 }
 
@@ -223,11 +245,13 @@ fn format_capture_stats_line(stats: &CameraCaptureStats) -> Option<String> {
 
 fn format_summary_role(role: &CameraRoleDiagnostic) -> String {
     match &role.evidence {
-        Some(ev) => format!(
-            "{} ({})",
-            role.state,
-            format_fps(ev.delivered_num, ev.delivered_den)
-        ),
+        Some(ev) => {
+            let fps = format_fps(ev.delivered_num, ev.delivered_den);
+            match format_timing_parts(ev) {
+                Some(timing) => format!("{} ({fps}, {timing})", role.state),
+                None => format!("{} ({fps})", role.state),
+            }
+        }
         None => role.state.clone(),
     }
 }
@@ -387,6 +411,9 @@ mod tests {
             width: size.map(|(w, _)| w),
             height: size.map(|(_, h)| h),
             parked_startup_buffers: parked,
+            startup_ms: None,
+            ae_warmup_frames: None,
+            ae_warmup_ms: None,
         }
     }
 
@@ -895,6 +922,129 @@ mod tests {
             !plain.contains("[!] Illumination metadata inverted"),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn render_human_surfaces_startup_and_warmup_timing_in_role_and_compare_summary_lines() {
+        let mut yuyv_ev = sample_evidence(
+            "rgb",
+            Some("YUYV"),
+            Some((640, 480)),
+            (7455, 1000),
+            false,
+            None,
+        );
+        yuyv_ev.startup_ms = Some(185);
+        yuyv_ev.ae_warmup_frames = Some(6);
+        yuyv_ev.ae_warmup_ms = Some(802);
+
+        let mut mjpg_ev =
+            sample_evidence("rgb", Some("MJPG"), Some((640, 480)), (30, 1), true, None);
+        mjpg_ev.startup_ms = Some(132);
+        mjpg_ev.ae_warmup_frames = Some(6);
+        mjpg_ev.ae_warmup_ms = Some(201);
+
+        let mut ir_ev =
+            sample_evidence("ir", Some("GREY"), Some((640, 360)), (15, 1), true, Some(1));
+        ir_ev.startup_ms = Some(118);
+        ir_ev.ae_warmup_frames = Some(4);
+        ir_ev.ae_warmup_ms = Some(267);
+
+        let pass_yuyv = CameraFormatDiagnostic {
+            rgb_format: "YUYV".into(),
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "fail".into(),
+                evidence: Some(yuyv_ev),
+            },
+            ir: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(ir_ev.clone()),
+            },
+            skew_us: Some(14_200),
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+        };
+        let pass_mjpg = CameraFormatDiagnostic {
+            rgb_format: "MJPG".into(),
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(mjpg_ev),
+            },
+            ir: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(ir_ev),
+            },
+            skew_us: Some(9_500),
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+        };
+        let report = CameraDiagnosticsReport {
+            rgb: pass_yuyv.rgb.clone(),
+            ir: pass_yuyv.ir.clone(),
+            skew_us: pass_yuyv.skew_us,
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+            comparisons: vec![pass_yuyv, pass_mjpg],
+        };
+        let rendered = render_human(&report);
+        assert!(
+            rendered.contains(") | startup 185 ms, warmup 6f / 802 ms"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(") | startup 132 ms, warmup 6f / 201 ms"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(", parked 1) | startup 118 ms, warmup 4f / 267 ms"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "YUYV: RGB fail (7.46 fps, startup 185 ms, warmup 6f / 802 ms) | IR measured (15.00 fps, startup 118 ms, warmup 4f / 267 ms)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "MJPG: RGB measured (30.00 fps, startup 132 ms, warmup 6f / 201 ms) | IR measured (15.00 fps, startup 118 ms, warmup 4f / 267 ms)"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("/dev/video"));
+        assert!(!rendered.contains('\u{2014}'));
+
+        // Older daemon omitting startup/warmup leaves lines clean without timing clauses.
+        let legacy = CameraDiagnosticsReport {
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(sample_evidence(
+                    "rgb",
+                    Some("YUYV"),
+                    Some((640, 480)),
+                    (30, 1),
+                    true,
+                    None,
+                )),
+            },
+            ir: CameraRoleDiagnostic {
+                known: false,
+                state: "missing".into(),
+                evidence: None,
+            },
+            skew_us: None,
+            capture_strategy: "burst".into(),
+            illumination: None,
+            comparisons: Vec::new(),
+        };
+        let legacy_rendered = render_human(&legacy);
+        assert!(!legacy_rendered.contains("startup"), "{legacy_rendered}");
+        assert!(!legacy_rendered.contains("warmup"), "{legacy_rendered}");
     }
 
     #[test]

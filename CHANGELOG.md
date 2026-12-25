@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add additive `startup_ms`, `ae_warmup_frames`, and `ae_warmup_ms` timing
+  fields to `CameraStreamRateEvidence` (`irlume camera diagnostics` human output,
+  `--compare-formats` summaries, `--json`, `schemas/machine-api-v1.schema.json`,
+  and `docs/reference/MACHINE-API.md`) measured directly from stream open/setup
+  through first sound frame and pre-window RGB AE warmup or IR startup flush
+  without conflating steady-state rate-window duration, plus the
+  `crates/irlume-auth/examples/rgb_format_pad_compare.rs` fleet qualification
+  helper comparing paired `YUYV` and `MJPG` startup/warmup latency, `PadVit`
+  `p_spoof` drift, and cross-format ArcFace cosine similarity in a share-safe
+  summary (ADR-0045 §4, Phase 2).
+
 - Add the `IRLUME_PROFILE_RGB_FORMAT=0` rollback valve for ADR-0023 schema v2
   `[capture].preferred_rgb_format` (falling through cleanly to automatic USB 2.0
   `NV12` selection and the compiled `[YUYV, NV12, MJPG]` order while leaving

@@ -257,7 +257,7 @@ fn ir_rate_renewal_preserves_startup_flush_settled_flag() {
         let mut rgb = fill(Rgb, Some(old), false);
         rate_amortization::test_support::force_completion_with_flush(key(Ir), Some(old), settled);
         let mut ir = stream_with_deltas(Ir, &[33_333; 130]).with_rate_amortization(NODE);
-        let mut noop = |_: Option<DequeuePhase>, _: u64| {};
+        let mut noop = |_: Option<DequeuePhase>, _: u64| None;
         let completion = drain_until_both_ready_with_obs_hook(
             &mut ir,
             &AtomicUsize::new(1),

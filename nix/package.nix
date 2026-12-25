@@ -142,6 +142,14 @@ rustPlatform.buildRustPackage {
       --replace-fail \
         '"/usr/libexec/irlume/irlume-gkr-unlock"' \
         "\"$out/libexec/irlume/irlume-gkr-unlock\""
+
+    # Shipped per-camera profiles live in $out/share/irlume/cameras.d rather
+    # than FHS /usr/share/irlume/cameras.d so both irlumed and irlume doctor
+    # read the store path on NixOS (ADR-0023).
+    substituteInPlace crates/irlume-camera/src/profiles.rs \
+      --replace-fail \
+        '"/usr/share/irlume/cameras.d"' \
+        "\"$out/share/irlume/cameras.d\""
   '';
 
   # The suite needs a camera, a TPM, and PAM; none exist in the sandbox.
@@ -194,6 +202,18 @@ rustPlatform.buildRustPackage {
     install -d "$out/share/irlume/models"
     install -m0644 ${models}/*.onnx "$out/share/irlume/models/"
     install -m0644 ${models}/*.tflite "$out/share/irlume/models/"
+
+    # Shipped per-camera profiles (ADR-0023): 0755 directory plus any regular
+    # cameras.d/*.toml files at 0644 (never README.md).
+    install -d -m0755 "$out/share/irlume/cameras.d"
+    for profile in cameras.d/*.toml; do
+      [ -e "$profile" ] || [ -L "$profile" ] || continue
+      if [ -L "$profile" ] || [ ! -f "$profile" ]; then
+        echo "refusing non-regular cameras.d profile: $profile" >&2
+        exit 1
+      fi
+      install -m0644 "$profile" "$out/share/irlume/cameras.d/"
+    done
 
     # The machine-API contract travels with the engine that implements it, so a
     # consumer validating our JSON never has to guess which schema this build

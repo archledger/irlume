@@ -780,6 +780,10 @@ APPARMOR_RUNTIME_RULES=(
   "/usr/share/irlume/backend-activation-v1.json r,"
   "/usr/share/irlume/litert-v1/ r,"
   "/usr/share/irlume/litert-v1/{payload-abi,blaze_face_short_range_float32.tflite,face_detection_yunet_2023mar_float32.tflite,face_landmarks_detector.tflite,flir_float32.tflite,glintr100_float32.tflite,liveness_vit_float32.tflite} r,"
+  # Shipped per-camera profiles (ADR-0023): read-only directory scan and flat
+  # *.toml reads; without these irlumed hits EACCES under enforce mode.
+  "/usr/share/irlume/cameras.d/ r,"
+  "/usr/share/irlume/cameras.d/*.toml r,"
   "/run/ r,"
   "/run/irlume-backend-status-v1.sock rw,"
   "/run/irlume-backend-status-v1.sock.[0-9]* rw,"
@@ -1017,6 +1021,410 @@ for marker in "${PRIVATE_STATE_MKDIR_MARKERS[@]}"; do
     fail=1
   fi
 done
+
+echo
+echo "== cameras.d profile directory and *.toml wiring in every lane (ADR-0023) =="
+python3 - <<'PY' || fail=1
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import yaml
+
+ROOT = Path.cwd()
+HOST_PATH = os.environ.get("PATH", "/usr/bin:/bin")
+errors = []
+
+
+def ok(label, detail):
+    print(f"  ok    {label:<34} {detail}")
+
+
+def miss(label, detail):
+    print(f"  MISS  {label:<34} {detail}")
+    errors.append(f"{label}: {detail}")
+
+
+readme = ROOT / "cameras.d/README.md"
+if readme.is_file() and not readme.is_symlink():
+    ok("cameras.d/README.md", "present")
+else:
+    miss("cameras.d/README.md", "missing or symlink")
+
+# Enforce least-privilege AppArmor rules: only read-only dir + *.toml and no
+# overly broad /usr/share/irlume/** or /usr/share/irlume/* wildcard grants.
+expected_aa = {
+    "/usr/share/irlume/cameras.d/ r,",
+    "/usr/share/irlume/cameras.d/*.toml r,",
+}
+for rel in (
+    "packaging/apparmor/usr.bin.irlumed",
+    "packaging/apparmor/usr.local.bin.irlumed",
+):
+    active_lines = [
+        line.split("#", 1)[0].strip()
+        for line in (ROOT / rel).read_text(encoding="utf-8").splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    broad = [
+        line for line in active_lines
+        if (tok := line.split(None, 1)[0]) in (
+            "/usr/share/irlume/**",
+            "/usr/share/irlume/*",
+            "/usr/share/irlume/**/",
+            "/usr/share/irlume/*/",
+        )
+        or tok.startswith("/usr/share/irlume/**/")
+        or tok.startswith("/usr/share/irlume/*/")
+    ]
+    cameras_rules = [line for line in active_lines if "cameras.d" in line]
+    if set(cameras_rules) == expected_aa and len(cameras_rules) == 2 and not broad:
+        ok("AppArmor cameras.d read-only", rel)
+    else:
+        miss("AppArmor cameras.d read-only", f"{rel}: cameras={cameras_rules!r} broad={broad!r}")
+
+# Debian nFPM manifest structure check.
+nfpm = yaml.safe_load((ROOT / "packaging/debian/nfpm.yaml").read_text(encoding="utf-8"))
+cameras_entries = [
+    entry for entry in nfpm.get("contents", [])
+    if entry.get("dst") == "/usr/share/irlume/cameras.d"
+]
+if (
+    len(cameras_entries) == 1
+    and cameras_entries[0].get("src") == "../../.deb-staging/cameras.d"
+    and cameras_entries[0].get("type") == "tree"
+    and cameras_entries[0].get("file_info") == {"owner": "root", "group": "root"}
+):
+    ok("cameras.d tree entry", "packaging/debian/nfpm.yaml")
+else:
+    miss("cameras.d tree entry", f"packaging/debian/nfpm.yaml: {cameras_entries!r}")
+
+# Fedora %files ownership (must own cameras.d without failing on 0 *.toml files).
+spec_text = (ROOT / "packaging/fedora/irlume.spec").read_text(encoding="utf-8")
+spec_files = [
+    line.split("#", 1)[0].strip()
+    for line in spec_text.split("\n%files\n", 1)[1].split("\n%files ", 1)[0].splitlines()
+]
+if "%{_datadir}/%{name}/cameras.d" in spec_files and not any(
+    "cameras.d/*" in line for line in spec_files
+):
+    ok("cameras.d %files ownership", "packaging/fedora/irlume.spec")
+else:
+    miss("cameras.d %files ownership", "packaging/fedora/irlume.spec")
+
+# Nix preBuild path substitution for DEFAULT_PROFILES_DIR (comments stripped,
+# requiring --replace-fail on the exact string replacement).
+nix_text = (ROOT / "nix/package.nix").read_text(encoding="utf-8")
+nix_uncommented = "\n".join(line.split("#", 1)[0] for line in nix_text.splitlines())
+nix_joined = re.sub(r"\\\n", " ", nix_uncommented)
+nix_norm = " ".join(nix_joined.split())
+expected_nix_sub = (
+    "substituteInPlace crates/irlume-camera/src/profiles.rs "
+    "--replace-fail '\"/usr/share/irlume/cameras.d\"' "
+    '"\\"$out/share/irlume/cameras.d\\""'
+)
+if expected_nix_sub in nix_norm:
+    ok("cameras.d store path substitution", "nix/package.nix")
+else:
+    miss("cameras.d store path substitution", "nix/package.nix")
+
+
+def extract_block(rel):
+    lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
+    if rel == "scripts/install-host.sh":
+        marker = None
+        for idx, line in enumerate(lines):
+            if "# Shipped per-camera profiles (ADR-0023):" in line:
+                marker = idx
+                break
+        if marker is None:
+            return None
+        start = marker + 1
+        while start < len(lines) and lines[start].lstrip().startswith("#"):
+            start += 1
+        block = []
+        for line in lines[start:]:
+            if not line.strip():
+                break
+            block.append(line)
+        snippet = "\n".join(block)
+        required = (
+            "refusing non-regular",
+            "refusing symlink",
+            "chmod 0755",
+            "chown root:root",
+            "rm -f",
+            "install -m0644",
+        )
+        if not all(token in snippet for token in required):
+            return None
+        return snippet
+    if rel == "packaging/debian/build-deb.sh":
+        start = None
+        for idx, line in enumerate(lines):
+            if "install -d -m 0755" in line and "$STAGE/cameras.d" in line and not line.lstrip().startswith("#"):
+                start = idx
+                break
+        if start is None:
+            return None
+        block = []
+        for line in lines[start:]:
+            if "check-ort-runtime.sh" in line:
+                break
+            block.append(line)
+        snippet = "\n".join(block).strip()
+        if "install -p -m 0644" not in snippet or "SOURCE_DATE_EPOCH" not in snippet:
+            return None
+        return snippet
+    start = None
+    for idx, line in enumerate(lines):
+        if "install -d -m" in line and "cameras.d" in line and not line.lstrip().startswith("#"):
+            start = idx
+            break
+    if start is None:
+        return None
+    block = []
+    for line in lines[start:]:
+        block.append(line)
+        if re.match(r"^\s*done\s*$", line):
+            return "\n".join(block)
+    return None
+
+
+def stage_snippet(rel, snippet, src_root, dest_dir, extra_env=None):
+    env = {"PATH": HOST_PATH}
+    if extra_env:
+        env.update(extra_env)
+    if rel == "packaging/ppa/debian/rules":
+        raw_lines = snippet.splitlines()
+        if not raw_lines or not all(line.startswith("\t") for line in raw_lines):
+            return subprocess.CompletedProcess(
+                [], 1, "", "PPA rules cameras.d recipe lines must start with a tab"
+            )
+        if "$" in re.sub(r"\$\$", "", snippet):
+            return subprocess.CompletedProcess(
+                [], 1, "", "PPA rules cameras.d recipe contains unescaped $"
+            )
+        logical = []
+        buf = []
+        for line in raw_lines:
+            stripped = line[1:]
+            if stripped.endswith("\\"):
+                buf.append(stripped[:-1])
+            else:
+                buf.append(stripped)
+                logical.append(" ".join(part.strip() for part in buf))
+                buf = []
+        if buf:
+            return subprocess.CompletedProcess(
+                [], 1, "", "PPA rules cameras.d recipe has dangling continuation"
+            )
+        res = subprocess.CompletedProcess([], 0, "", "")
+        for recipe_line in logical:
+            cmd = recipe_line.replace("$$", "$").replace(
+                "debian/irlume/usr/share/irlume/cameras.d", str(dest_dir)
+            )
+            res = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                cwd=src_root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                return res
+        return res
+    if rel == "packaging/fedora/irlume.spec":
+        cmd = snippet.replace("%{buildroot}%{_datadir}/%{name}/cameras.d", str(dest_dir))
+        return subprocess.run(
+            ["/bin/sh", "-eu", "-c", cmd],
+            cwd=src_root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    if rel in ("packaging/arch/PKGBUILD", "packaging/arch-git/PKGBUILD"):
+        wrapped = f"run_stage() {{\n{snippet}\n}}\nrun_stage\n"
+        pkgdir = dest_dir.parents[3]
+        env["pkgdir"] = str(pkgdir)
+        return subprocess.run(
+            ["bash", "-eu", "-c", wrapped],
+            cwd=src_root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    if rel == "packaging/debian/build-deb.sh":
+        stage = dest_dir.parent
+        env["REPO"] = str(src_root)
+        env["STAGE"] = str(stage)
+        return subprocess.run(
+            ["bash", "-eu", "-c", snippet],
+            cwd=src_root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    if rel == "nix/package.nix":
+        out = dest_dir.parents[2]
+        env["out"] = str(out)
+        return subprocess.run(
+            ["bash", "-eu", "-c", snippet],
+            cwd=src_root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    if rel == "scripts/install-host.sh":
+        cmd = snippet.replace("/usr/share/irlume", str(dest_dir.parent))
+        env["REPO"] = str(src_root)
+        return subprocess.run(
+            ["bash", "-eu", "-c", cmd],
+            cwd=src_root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    raise AssertionError(f"unhandled lane {rel}")
+
+
+STAGE_LANES = (
+    ("packaging/fedora/irlume.spec", "usr/share/irlume/cameras.d"),
+    ("packaging/arch/PKGBUILD", "usr/share/irlume/cameras.d"),
+    ("packaging/arch-git/PKGBUILD", "usr/share/irlume/cameras.d"),
+    ("packaging/debian/build-deb.sh", "cameras.d"),
+    ("packaging/ppa/debian/rules", "usr/share/irlume/cameras.d"),
+    ("nix/package.nix", "share/irlume/cameras.d"),
+    ("scripts/install-host.sh", "usr/share/irlume/cameras.d"),
+)
+
+for rel, dest_rel in STAGE_LANES:
+    snippet = extract_block(rel)
+    if snippet is None:
+        miss("cameras.d install block", rel)
+        continue
+    with tempfile.TemporaryDirectory(prefix="irlume-cameras-d-parity-") as tmp:
+        tmp_path = Path(tmp)
+        # 1. Empty cameras.d (README.md only): must create 0755 dir and copy nothing.
+        src_empty = tmp_path / "src-empty"
+        (src_empty / "cameras.d").mkdir(parents=True)
+        (src_empty / "cameras.d/README.md").write_text("docs\n", encoding="utf-8")
+        dest_empty = tmp_path / "out-empty" / dest_rel
+        res_empty = stage_snippet(rel, snippet, src_empty, dest_empty)
+        if (
+            res_empty.returncode != 0
+            or not dest_empty.is_dir()
+            or dest_empty.is_symlink()
+            or stat.S_IMODE(dest_empty.stat().st_mode) != 0o755
+            or list(dest_empty.iterdir()) != []
+        ):
+            miss("cameras.d empty staging", f"{rel}: rc={res_empty.returncode} err={res_empty.stderr!r}")
+            continue
+
+        # 2. Populated cameras.d (README.md + *.toml): installs only *.toml at 0644.
+        src_pop = tmp_path / "src-pop"
+        (src_pop / "cameras.d").mkdir(parents=True)
+        (src_pop / "cameras.d/README.md").write_text("docs\n", encoding="utf-8")
+        sample = b"schema_version = 1\n"
+        (src_pop / "cameras.d/04f2-b6bf.toml").write_bytes(sample)
+        dest_pop = tmp_path / "out-pop" / dest_rel
+        extra_env = {"SOURCE_DATE_EPOCH": "1700000000"} if rel == "packaging/debian/build-deb.sh" else None
+        res_pop = stage_snippet(rel, snippet, src_pop, dest_pop, extra_env=extra_env)
+        installed = dest_pop / "04f2-b6bf.toml"
+        if (
+            res_pop.returncode != 0
+            or not installed.is_file()
+            or installed.is_symlink()
+            or installed.read_bytes() != sample
+            or stat.S_IMODE(installed.stat().st_mode) != 0o644
+            or (dest_pop / "README.md").exists()
+        ):
+            miss("cameras.d populated staging", f"{rel}: rc={res_pop.returncode} err={res_pop.stderr!r}")
+            continue
+        if rel == "packaging/debian/build-deb.sh":
+            if int(dest_pop.stat().st_mtime) != 1700000000 or int(installed.stat().st_mtime) != 1700000000:
+                miss("cameras.d reproducible mtime", rel)
+                continue
+
+        # 3. Live symlink, dangling symlink, and directory named *.toml must be refused.
+        refusal_failed = False
+        for case_name, setup_fn in (
+            ("live-symlink", lambda p: p.symlink_to("/etc/passwd")),
+            ("dangling-symlink", lambda p: p.symlink_to("nonexistent-target.toml")),
+            ("dir-as-toml", lambda p: p.mkdir()),
+        ):
+            src_bad = tmp_path / f"src-{case_name}"
+            (src_bad / "cameras.d").mkdir(parents=True)
+            setup_fn(src_bad / "cameras.d/04f2-b6bf.toml")
+            dest_bad = tmp_path / f"out-{case_name}" / dest_rel
+            res_bad = stage_snippet(rel, snippet, src_bad, dest_bad)
+            bad_target = dest_bad / "04f2-b6bf.toml"
+            if res_bad.returncode == 0 or bad_target.exists() or bad_target.is_symlink():
+                miss(f"cameras.d {case_name} refusal", f"{rel}: rc={res_bad.returncode}")
+                refusal_failed = True
+                break
+        if refusal_failed:
+            continue
+
+        # 4. Live-host hardening for scripts/install-host.sh: stale cleanup,
+        # pre-validation atomicity, mode tightening, and destination symlink refusal.
+        if rel == "scripts/install-host.sh":
+            # Stale regular + dangling symlink removed; loose 0777 dir tightened to 0755.
+            dest_stale = tmp_path / "out-stale" / dest_rel
+            dest_stale.mkdir(parents=True)
+            os.chmod(dest_stale, 0o777)
+            (dest_stale / "old-0001.toml").write_bytes(b"stale\n")
+            (dest_stale / "old-link.toml").symlink_to("nonexistent-stale.toml")
+            res_stale = stage_snippet(rel, snippet, src_pop, dest_stale)
+            if (
+                res_stale.returncode != 0
+                or stat.S_IMODE(dest_stale.stat().st_mode) != 0o755
+                or (dest_stale / "old-0001.toml").exists()
+                or (dest_stale / "old-link.toml").is_symlink()
+                or not (dest_stale / "04f2-b6bf.toml").is_file()
+            ):
+                miss("cameras.d stale cleanup", f"{rel}: rc={res_stale.returncode} err={res_stale.stderr!r}")
+                continue
+
+            # Bad source must fail before touching existing destination profiles.
+            dest_atomic = tmp_path / "out-atomic" / dest_rel
+            dest_atomic.mkdir(parents=True)
+            (dest_atomic / "keep-0001.toml").write_bytes(b"keep\n")
+            src_bad_atom = tmp_path / "src-bad-atomic"
+            (src_bad_atom / "cameras.d").mkdir(parents=True)
+            (src_bad_atom / "cameras.d/04f2-b6bf.toml").symlink_to("nonexistent-target.toml")
+            res_atom = stage_snippet(rel, snippet, src_bad_atom, dest_atomic)
+            if res_atom.returncode == 0 or (dest_atomic / "keep-0001.toml").read_bytes() != b"keep\n":
+                miss("cameras.d pre-validation", f"{rel}: rc={res_atom.returncode}")
+                continue
+
+            # Refuse destination symlinks (/usr/share/irlume and cameras.d),
+            # non-directory cameras.d, and unexpected *.toml subdirectory inside cameras.d.
+            dest_guard_failed = False
+            for guard_name, make_dest in (
+                ("parent-symlink", lambda d: (d.parent.parent.mkdir(parents=True), d.parent.symlink_to(tmp_path))),
+                ("dir-symlink", lambda d: (d.parent.mkdir(parents=True), d.symlink_to(tmp_path))),
+                ("file-as-dir", lambda d: (d.parent.mkdir(parents=True), d.write_bytes(b"not a dir"))),
+                ("unexpected-subdir", lambda d: (d.mkdir(parents=True), (d / "sub.toml").mkdir())),
+            ):
+                dest_g = tmp_path / f"out-{guard_name}" / dest_rel
+                make_dest(dest_g)
+                res_g = stage_snippet(rel, snippet, src_pop, dest_g)
+                if res_g.returncode == 0:
+                    miss(f"cameras.d {guard_name} refusal", rel)
+                    dest_guard_failed = True
+                    break
+            if dest_guard_failed:
+                continue
+
+        ok("cameras.d staging & refusal", rel)
+
+if errors:
+    sys.exit(1)
+PY
 
 if [ "$fail" -ne 0 ]; then
   echo "packaging parity: FAILED"

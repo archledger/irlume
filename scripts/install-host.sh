@@ -76,6 +76,45 @@ if [[ ! -e /etc/pam.d/irlume-retry-reset ]]; then
     install -Dm0644 "$REPO/packaging/pam/irlume-retry-reset" /etc/pam.d/irlume-retry-reset
 fi
 
+# Shipped per-camera profiles (ADR-0023): 0755 directory plus any regular
+# cameras.d/*.toml files at 0644 (never README.md).
+for profile in "$REPO"/cameras.d/*.toml; do
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    if [[ -L "$profile" || ! -f "$profile" ]]; then
+        echo "refusing non-regular cameras.d profile: $profile" >&2
+        exit 1
+    fi
+done
+if [[ -L /usr/share/irlume || ( -e /usr/share/irlume && ! -d /usr/share/irlume ) ]]; then
+    echo "refusing symlink or non-directory at /usr/share/irlume" >&2
+    exit 1
+fi
+if [[ -L /usr/share/irlume/cameras.d || ( -e /usr/share/irlume/cameras.d && ! -d /usr/share/irlume/cameras.d ) ]]; then
+    echo "refusing symlink or non-directory at /usr/share/irlume/cameras.d" >&2
+    exit 1
+fi
+install -d -m0755 /usr/share/irlume/cameras.d
+chmod 0755 /usr/share/irlume/cameras.d
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+    chown root:root /usr/share/irlume/cameras.d
+fi
+for existing in /usr/share/irlume/cameras.d/*.toml; do
+    [[ -e "$existing" || -L "$existing" ]] || continue
+    if [[ ! -L "$existing" && -d "$existing" ]]; then
+        echo "refusing unexpected directory in /usr/share/irlume/cameras.d: $existing" >&2
+        exit 1
+    fi
+    rm -f "$existing"
+done
+for profile in "$REPO"/cameras.d/*.toml; do
+    [[ -e "$profile" || -L "$profile" ]] || continue
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        install -m0644 -o root -g root "$profile" /usr/share/irlume/cameras.d/
+    else
+        install -m0644 "$profile" /usr/share/irlume/cameras.d/
+    fi
+done
+
 cat > /etc/systemd/system/irlumed.service <<EOF
 [Unit]
 Description=irlume face authentication daemon

@@ -136,6 +136,12 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   /home/*/irlume/models/*.onnx r,
   /home/*/irlume/models/*.tflite r,
 
+  # Shipped per-camera profiles (ADR-0023): startup read-only directory scan
+  # and flat *.toml reads. Without these rules, irlumed hits EACCES under
+  # enforce mode while unconfined irlume doctor still reads the directory.
+  /usr/share/irlume/cameras.d/ r,
+  /usr/share/irlume/cameras.d/*.toml r,
+
   # Cameras: capture nodes + the sysfs identity walk of the anti-injection
   # camera pinning (canonicalized device path, USB ids, privacy switch).
   # The /dev/ directory read is the discovery walk (discover_nodes lists

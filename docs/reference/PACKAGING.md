@@ -37,13 +37,14 @@ Every FHS package ships these components together (upgrade daemon, CLI, PAM modu
 - **udev and polkit:** `72-irlume-ir-nodes.rules` (sorts between `70-uaccess.rules` and `73-seat-late.rules` to keep `NO_RECORDS_YUYV_IR` IR nodes root-only), plus polkit actions for enrollment and recovery authorization.
 - **MAC policies:** AppArmor profile `packaging/apparmor/usr.bin.irlumed` (Debian/Ubuntu, Arch; reloaded on upgrade); Fedora ships the `irlume-selinux` subpackage.
 - **Desktop entry:** `io.github.archledger.Irlume.desktop` and SVG icon under `/usr/share/applications/` and `/usr/share/icons/hicolor/scalable/apps/`.
+- **Camera profiles (ADR-0023):** `/usr/share/irlume/cameras.d/` (`0755`) plus any shipped `cameras.d/*.toml` files (`0644`; `cameras.d/README.md` stays in source only). On NixOS, `nix/package.nix` installs them to `$out/share/irlume/cameras.d/` and binds the compiled default path to the store directory.
 
 Packages must **never** wire `pam_irlume.so` into `/etc/pam.d/*` automatically during installation; PAM wiring is opt-in via `sudo irlume login enable --apply` (or `nixosModules.irlume` on NixOS; see [NIXOS.md](../user/NIXOS.md)).
 
 ## Verification commands for packagers
 
 ```sh
-# 1. Verify cross-lane declaration parity (helpers, units, tmpfiles, udev, AppArmor, pamlume pin, hardware matrix)
+# 1. Verify cross-lane declaration parity (helpers, units, tmpfiles, udev, AppArmor, cameras.d, pamlume pin, hardware matrix)
 bash scripts/check-packaging-parity.sh
 
 # 2. Verify a downloaded release asset set (GPG signature, SHA256SUMS, package layout, no /home builder paths)

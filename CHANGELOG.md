@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add RGB PAD (`liveness_vit`) false-spoof and dim-room / front-lit camera
+  tuning troubleshooting guidance to `docs/user/DEBUGGING.md` (covering
+  `pad-vit: p_spoof` and `attempt:` debug logging, idle V4L2 control checks,
+  `IRLUME_RGB_BLC=0`, `IRLUME_RGB_FIXED_FRAMERATE=0`, `IRLUME_MODEL_CACHE=0`,
+  and the ADR-0013 / ADR-0019 fail-closed meaning of `IRLUME_PAD_VIT=0`) and
+  clarify the `IRLUME_RGB_BLC` and `IRLUME_RGB_FIXED_FRAMERATE` entries in
+  `docs/reference/CONFIGURATION.md` (#1672).
+
 - Register `ir_face_roi_proactive` (`IRLUME_IR_FACE_ROI_PROACTIVE`, default `1`,
   live apply) in the typed `/etc/irlume/settings.conf` registry (21 keys total),
   route `irlume-auth` proactive Round-1 Face-AE ROI gating through the shared

@@ -77,6 +77,26 @@ sudo journalctl -b --grep='apparmor="DENIED".*(CheckAuthorization|CancelCheckAut
 
 If you see a denial naming `label="irlumed"` and a unique bus destination such as `name=":1.8"`, you are hitting the v0.15.0 AppArmor bug ([#1207](https://github.com/archledger/irlume/issues/1207)). Upgrade to a build with the fix rather than disabling AppArmor or widening D-Bus rules. As an interim administrator workaround, `sudo irlume enroll --user USER` and `sudo irlume recovery setup --user USER` bypass the per-request polkit dialog (only run when intending to change enrollment or recovery state).
 
+### Genuine face flagged as a spoof by RGB PAD (liveness_vit)
+
+Enable temporary debug logging (`IRLUME_LOG=debug`), reproduce the refusal, and turn debug logging off immediately afterward (see [Persistent debug logging](../reference/TRACING.md#persistent-debug-logging-irlume-logs-debug)):
+
+```sh
+sudo irlume logs debug on
+irlume logs -f
+sudo irlume logs debug off
+```
+
+Look for `pad-vit: p_spoof` (or `pad-vit(rgb-only): p_spoof`), `pad-vit: 5-frame median >= 0.55; downgrading Live to Spoof`, `backlight compensation` lines on the RGB node, and the `attempt:` line (`rgb_bright`, `ir_bright`, `face_frac`, `score`). Then inspect the RGB camera's idle controls with `v4l2-ctl -d /dev/videoX --list-ctrls` (using the RGB node from `irlume status` or `irlume camera census`).
+
+To test camera or cache overrides, add `Environment=` lines under `[Service]` in a systemd drop-in (`sudo systemctl edit irlumed`), then run `sudo systemctl restart irlumed`:
+
+- **`IRLUME_RGB_BLC=0`:** Some UVC webcams (such as SunplusIT controllers with `backlight_compensation` `0..=2`, `default=1`) interpret values above default as a direct upward auto-exposure target shift. If a front-lit or desk-lamp face is over-exposed or hits borderline `p_spoof >= 0.55`, test `IRLUME_RGB_BLC=0` to keep `V4L2_CID_BACKLIGHT_COMPENSATION` untouched at its current (factory) value. While `IRLUME_RGB_BLC=0` is set, you can also compare `v4l2-ctl -d /dev/videoX -c backlight_compensation=0` to test whether the factory default itself over-exposes the face.
+- **`IRLUME_RGB_FIXED_FRAMERATE=0`:** In dim indoor rooms, locking a fixed frame rate (typically 30 fps via `V4L2_CID_EXPOSURE_AUTO_PRIORITY=0`) can force shorter exposure times and higher sensor gain or grain, which shifts ViT `p_spoof` scores upward. Test `IRLUME_RGB_FIXED_FRAMERATE=0` when dim-room frames are grainy.
+- **`IRLUME_MODEL_CACHE=0`:** For A/B diagnosis of the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` (`model_cache=0` in `/etc/irlume/settings.conf`), bypassing cached files to load weights in memory without changing model weights (ignored under LiteRT).
+
+Do not set `IRLUME_PAD_VIT=0` (`pad_vit=0`) as a face-unlock workaround. Under [ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md) and [ADR-0019](../architecture/adr/0019-fail-closed-pad-availability.md#decision), `IRLUME_PAD_VIT=0` is a password-only diagnostic kill switch: disabling a required PAD model never waives it and drops affected Secure-tier (lit RGB+IR) and RGB-only routes to password-only by design. For full variable and journal details, see [Configuration reference](../reference/CONFIGURATION.md#daemon-environment-variables) and [Logs and pipeline tracing](../reference/TRACING.md).
+
 ## Cameras: check the kernel first
 
 Most camera misbehavior has a kernel-level explanation in `uvcvideo`'s per-USB-ID quirk table ([`drivers/media/usb/uvc/uvc_driver.c`](https://elixir.bootlin.com/linux/latest/source/drivers/media/usb/uvc/uvc_driver.c)). Check it before deeper capture debugging:

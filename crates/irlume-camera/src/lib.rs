@@ -11737,9 +11737,10 @@ fn profile_preferred_rgb_format(
     .preferred_rgb_format
 }
 
-/// Detects an Intel IPU6/IPU7 MIPI camera complex and returns which generation
-/// ("IPU6" or "IPU7"), or None. These are common on 2020+ Intel laptops (Tiger
-/// Lake onward; IPU7 on Lunar Lake / Panther Lake / Arrow Lake). They expose no
+/// Detects an Intel IPU3/IPU6/IPU7/IPU8 MIPI camera complex and returns which
+/// generation (`"IPU3"`, `"IPU6"`, `"IPU7"`, or `"IPU8"`), or `None`. These are
+/// common on 2020+ Intel laptops (Tiger Lake onward; IPU7 on Lunar Lake /
+/// Panther Lake / Arrow Lake; IPU8 on Nova Lake). They expose no
 /// directly-openable V4L2 capture node: the in-kernel ISYS nodes emit raw Bayer
 /// plus metadata, not YUYV/GREY, so `discover_nodes` finds nothing usable and a
 /// user just sees "no camera". Worse for irlume specifically, the IR / Windows
@@ -11749,20 +11750,25 @@ fn profile_preferred_rgb_format(
 ///
 /// Detection is root-free and identical for the out-of-tree dkms driver and the
 /// mainline in-kernel one (both register the same PCI-driver and module names):
-/// a bound PCI device under the driver, or the module loaded, or (hardware
-/// present but driver/firmware missing) a known IPU PCI device ID.
+/// exact known IPU PCI device IDs are checked first so newer hardware bound to
+/// a unified driver is not shadowed by an older driver name, falling back to a
+/// bound PCI device under the driver or the loaded module.
 pub fn intel_ipu_present() -> Option<&'static str> {
+    if let Some(generation) = ipu_pci_generation() {
+        return Some(generation);
+    }
     let sys = hostfs::sys_root();
-    for (gen, drv, module) in [
+    for (generation, drv, module) in [
+        ("IPU8", "bus/pci/drivers/intel-ipu8", "module/intel_ipu8"),
         ("IPU7", "bus/pci/drivers/intel-ipu7", "module/intel_ipu7"),
         ("IPU6", "bus/pci/drivers/intel-ipu6", "module/intel_ipu6"),
         ("IPU3", "bus/pci/drivers/ipu3-cio2", "module/ipu3_cio2"),
     ] {
         if driver_has_bound_device(&sys.join(drv)) || sys.join(module).exists() {
-            return Some(gen);
+            return Some(generation);
         }
     }
-    ipu_pci_generation()
+    None
 }
 
 /// True if a `/sys/bus/pci/drivers/<name>` directory has at least one bound PCI
@@ -11776,59 +11782,387 @@ fn driver_has_bound_device(driver_dir: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Scan PCI devices for a known IPU6/IPU7 device ID (vendor 0x8086), catching
-/// the "hardware present but no driver bound" case, the one where the user has
-/// both no camera and no working stack. IDs from the mainline ipu6/ipu7 drivers.
+/// Scan PCI devices for a known IPU3/IPU6/IPU7/IPU8 device ID (vendor 0x8086),
+/// catching the "hardware present but no driver bound" case, the one where the
+/// user has both no camera and no working stack. IDs from the mainline
+/// ipu3/ipu6/ipu7/ipu8 drivers and signed Intel ISP INFs.
 fn ipu_pci_generation() -> Option<&'static str> {
     let rd = std::fs::read_dir(hostfs::pci_devices_root()).ok()?;
-    for entry in rd.flatten() {
-        let dir = entry.path();
+    let mut dirs: Vec<std::path::PathBuf> = rd.flatten().map(|entry| entry.path()).collect();
+    dirs.sort();
+    for dir in dirs {
         let vendor = std::fs::read_to_string(dir.join("vendor")).unwrap_or_default();
-        if vendor.trim() != "0x8086" {
+        if !vendor.trim().eq_ignore_ascii_case("0x8086") {
             continue;
         }
         let device = std::fs::read_to_string(dir.join("device")).unwrap_or_default();
-        if let Some(gen) = ipu_generation_for_id(device.trim()) {
-            return Some(gen);
+        if let Some(generation) = ipu_generation_for_id(device.trim()) {
+            return Some(generation);
         }
     }
     None
 }
 
 /// Map an Intel PCI device ID (as sysfs prints it, e.g. `0x7d19`) to the IPU
-/// generation, or None. IDs from the mainline ipu6/ipu7 drivers.
+/// generation, or `None`. Matching is ASCII case-insensitive.
 fn ipu_generation_for_id(device_id: &str) -> Option<&'static str> {
     // IPU3 is the single-ID CIO2 (8086:9d32, mainline ipu3-cio2.c's
     // CIO2_PCI_ID); the camera-facing generations before the ipu6 naming.
     const IPU3: &[&str] = &["0x9d32"];
-    const IPU6: &[&str] = &["0x9a19", "0x4e19", "0x465d", "0x462e", "0xa75d", "0x7d19"];
+    // Tiger Lake (0x9a19, 0x9a39 TGL-H from iaisp64.inf 60.22000.5.15512),
+    // Jasper Lake (0x4e19), Alder Lake (0x465d, 0x462e), Raptor Lake (0xa75d),
+    // Meteor Lake (0x7d19).
+    const IPU6: &[&str] = &[
+        "0x9a19", "0x9a39", "0x4e19", "0x465d", "0x462e", "0xa75d", "0x7d19",
+    ];
+    // Lunar Lake (0x645d) and Panther Lake (0xb05d).
     const IPU7: &[&str] = &["0x645d", "0xb05d"];
-    if IPU7.contains(&device_id) {
+    // Nova Lake (upstream Linux PCI_DEVICE_ID_INTEL_IPU8).
+    const IPU8: &[&str] = &["0xd719"];
+    let matches_any = |ids: &[&str]| ids.iter().any(|id| id.eq_ignore_ascii_case(device_id));
+    if matches_any(IPU8) {
+        Some("IPU8")
+    } else if matches_any(IPU7) {
         Some("IPU7")
-    } else if IPU6.contains(&device_id) {
+    } else if matches_any(IPU6) {
         Some("IPU6")
-    } else if IPU3.contains(&device_id) {
+    } else if matches_any(IPU3) {
         Some("IPU3")
     } else {
         None
     }
 }
 
-/// USB vendor:product pairs of VERIFIED MIPI camera bridges: modules whose
-/// sensor reaches the host over MIPI CSI-2 and whose only USB presence is a
-/// vendor-specific interface carrying an I2C tunnel, so uvcvideo binds
-/// nothing and every UVC-based tool reports "no camera".
+/// Control entries under `/sys/bus/platform/drivers/<name>` that are driver
+/// management files rather than bound platform devices.
+const PLATFORM_DRIVER_CONTROL_FILES: &[&str] =
+    &["bind", "unbind", "uevent", "module", "new_id", "remove_id"];
+
+/// Return sorted names of bound platform devices under a
+/// `/sys/bus/platform/drivers/<name>` directory, requiring each entry to be a
+/// symlink to a device directory while excluding driver control entries
+/// (`bind`, `unbind`, `uevent`, `module`, `new_id`, `remove_id`).
+fn platform_driver_bound_devices(driver_dir: &std::path::Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(driver_dir) else {
+        return Vec::new();
+    };
+    let mut devices: Vec<String> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if PLATFORM_DRIVER_CONTROL_FILES.contains(&name.as_str()) {
+                return None;
+            }
+            let path = entry.path();
+            let is_symlink = path
+                .symlink_metadata()
+                .ok()
+                .is_some_and(|meta| meta.file_type().is_symlink());
+            (is_symlink && path.is_dir()).then_some(name)
+        })
+        .collect();
+    devices.sort();
+    devices
+}
+
+/// Parse an ACPI sysfs `status` (`_STA`) integer value (unsigned decimal as
+/// Linux `device_sysfs.c` prints it, or `0x`-prefixed hexadecimal).
+fn parse_acpi_status(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+/// Whether an ACPI sysfs device directory is present according to its optional
+/// `status` (`_STA`) file. Per ACPI 6.x section 6.3.7, an absent `_STA`
+/// (`ErrorKind::NotFound`) defaults to present. When `status` exists, it must
+/// read and parse as an integer with bit 0 (`0x01`, device present) set;
+/// unreadable, empty, or malformed `status` files fail closed (`false`).
+fn acpi_device_is_present(device_dir: &std::path::Path) -> bool {
+    match std::fs::read_to_string(device_dir.join("status")) {
+        Ok(raw) => parse_acpi_status(&raw).is_some_and(|sta| (sta & 0x01) != 0),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Passive sysfs and ACPI detection evidence for an AMD ISP4 MIPI camera
+/// pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmdIspDetection {
+    /// Detected AMD ISP generation label (`"AMD ISP4.1"`, `"AMD ISP4.0"`, or
+    /// `"AMD ISP4"` when only the kernel driver or module is visible).
+    pub generation: &'static str,
+    /// Deterministic, share-safe evidence strings (bound driver devices, loaded
+    /// modules, present ACPI HIDs, and any present discrete IR sensor ACPI
+    /// HIDs).
+    pub evidence: Vec<String>,
+}
+
+/// Passively detect an AMD ISP4 MIPI camera pipeline from sysfs and ACPI
+/// without root privileges or opening any device node.
 ///
-/// Keyed on the exact pair, never the vendor alone. 06cb is Synaptics and also
-/// covers their fingerprint readers (06cb:00f9 ships on fleet thinkpads) with
-/// the same vendor-class, uvc-less shape; a vendor-only rule would call a
+/// Checks `bus/platform/drivers/amd_isp_capture` for bound platform devices,
+/// `module/amd_isp4_capture`, `module/amd_isp4`, and present
+/// `bus/acpi/devices/*` entries whose `hid` matches `AMDI0201` (`"AMD ISP4.0"`)
+/// or `AMDI1591` (`"AMD ISP4.1"`). When AMD ISP4 is detected, also includes any
+/// present discrete IR sensor ACPI HIDs (`HIMX1092`, `OVTI9234`, `OVTI01AC`) in
+/// [`AmdIspDetection::evidence`]. Sensor HIDs alone never trigger AMD ISP4
+/// detection because Intel IPU platforms also expose those HIDs.
+#[must_use]
+pub fn amd_isp_present() -> Option<AmdIspDetection> {
+    const ISP_HIDS: &[(&str, &str)] = &[("AMDI0201", "AMD ISP4.0"), ("AMDI1591", "AMD ISP4.1")];
+    const DISCRETE_IR_SENSOR_HIDS: &[&str] = &["HIMX1092", "OVTI9234", "OVTI01AC"];
+
+    let sys = hostfs::sys_root();
+    let mut evidence = Vec::new();
+
+    let bound = platform_driver_bound_devices(&sys.join("bus/platform/drivers/amd_isp_capture"));
+    if !bound.is_empty() {
+        evidence.push(format!(
+            "platform driver amd_isp_capture bound ({})",
+            bound.join(", ")
+        ));
+    }
+    if sys.join("module/amd_isp4_capture").exists() {
+        evidence.push("kernel module amd_isp4_capture loaded".to_string());
+    }
+    if sys.join("module/amd_isp4").exists() {
+        evidence.push("kernel module amd_isp4 loaded".to_string());
+    }
+
+    let mut matched_isp_hids: std::collections::BTreeSet<(&'static str, &'static str)> =
+        std::collections::BTreeSet::new();
+    let mut ir_sensor_hids: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
+
+    let acpi_root = hostfs::acpi_devices_root();
+    if let Ok(rd) = std::fs::read_dir(&acpi_root) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let dir = acpi_root.join(&name);
+            let Ok(hid_raw) = std::fs::read_to_string(dir.join("hid")) else {
+                continue;
+            };
+            let hid = hid_raw.trim();
+            if let Some(&(canonical_hid, generation)) = ISP_HIDS
+                .iter()
+                .find(|(known, _)| known.eq_ignore_ascii_case(hid))
+            {
+                if acpi_device_is_present(&dir) {
+                    matched_isp_hids.insert((canonical_hid, generation));
+                }
+                continue;
+            }
+            if let Some(&canonical_sensor) = DISCRETE_IR_SENSOR_HIDS
+                .iter()
+                .find(|known| known.eq_ignore_ascii_case(hid))
+            {
+                if acpi_device_is_present(&dir) {
+                    ir_sensor_hids.insert(canonical_sensor);
+                }
+            }
+        }
+    }
+
+    let mut has_isp4_0 = false;
+    let mut has_isp4_1 = false;
+    for (hid, generation) in &matched_isp_hids {
+        if *hid == "AMDI0201" {
+            has_isp4_0 = true;
+        } else if *hid == "AMDI1591" {
+            has_isp4_1 = true;
+        }
+        evidence.push(format!("ACPI HID {hid} ({generation})"));
+    }
+
+    // Discrete IR sensor HIDs alone never trigger AMD ISP4 detection because
+    // Intel IPU platforms also expose HIMX1092, OVTI9234, and OVTI01AC.
+    if evidence.is_empty() {
+        return None;
+    }
+
+    if !ir_sensor_hids.is_empty() {
+        let sensors: Vec<&str> = ir_sensor_hids.into_iter().collect();
+        let noun = if sensors.len() == 1 { "HID" } else { "HIDs" };
+        evidence.push(format!(
+            "ACPI discrete IR sensor {noun} present (not exposed by amd_isp4_capture): {}",
+            sensors.join(", ")
+        ));
+    }
+
+    let generation = if has_isp4_1 {
+        "AMD ISP4.1"
+    } else if has_isp4_0 {
+        "AMD ISP4.0"
+    } else {
+        "AMD ISP4"
+    };
+
+    Some(AmdIspDetection {
+        generation,
+        evidence,
+    })
+}
+
+/// Passive sysfs and DeviceTree detection evidence for a Qualcomm Spectra
+/// (`qcom-camss`) MIPI camera subsystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QcomCamssDetection {
+    /// Detected Qualcomm Spectra platform label (`"Qualcomm Spectra (X1E80100)"`,
+    /// `"Qualcomm Spectra (X1P42100)"`, `"Qualcomm Spectra (SC8280XP)"`, or
+    /// `"Qualcomm Spectra"` when only the kernel driver or module is visible).
+    pub platform: &'static str,
+    /// Deterministic, share-safe evidence strings (bound driver devices, loaded
+    /// module, and matched DeviceTree or modalias compatible tokens).
+    pub evidence: Vec<String>,
+}
+
+const QCOM_CAMSS_COMPATIBLES: &[(&str, &str)] = &[
+    ("qcom,x1e80100-camss", "Qualcomm Spectra (X1E80100)"),
+    ("qcom,x1p42100-camss", "Qualcomm Spectra (X1P42100)"),
+    ("qcom,sc8280xp-camss", "Qualcomm Spectra (SC8280XP)"),
+];
+
+/// Extract matched Qualcomm Spectra CAMSS DeviceTree compatible strings from a
+/// raw `of_node/compatible` byte blob (NUL-separated entries).
+fn qcom_compatibles_from_of_node(raw: &[u8]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let token = text.trim();
+        if let Some(&(compat, _)) = QCOM_CAMSS_COMPATIBLES
+            .iter()
+            .find(|(known, _)| *known == token)
+        {
+            found.push(compat);
+        }
+    }
+    found
+}
+
+/// Extract matched Qualcomm Spectra CAMSS DeviceTree compatible strings from a
+/// sysfs `of:` `modalias` string (such as `of:NcamssT<NULL>Cqcom,x1e80100-camss`).
+fn qcom_compatibles_from_modalias(raw: &str) -> Vec<&'static str> {
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    let Some(rest) = trimmed.strip_prefix("of:") else {
+        return Vec::new();
+    };
+    rest.split('C')
+        .skip(1)
+        .filter_map(|token| {
+            let token = token.trim();
+            QCOM_CAMSS_COMPATIBLES
+                .iter()
+                .find(|(known, _)| *known == token)
+                .map(|(compat, _)| *compat)
+        })
+        .collect()
+}
+
+/// Passively detect a Qualcomm Spectra (`qcom-camss`) MIPI camera subsystem
+/// from sysfs and DeviceTree without root privileges or opening any device
+/// node.
+///
+/// Checks `bus/platform/drivers/qcom-camss` for bound platform devices,
+/// `module/qcom_camss`, and `bus/platform/devices/*` (`of_node/compatible` and
+/// `modalias`) for `qcom,x1e80100-camss`, `qcom,x1p42100-camss`, and
+/// `qcom,sc8280xp-camss`.
+#[must_use]
+pub fn qcom_camss_present() -> Option<QcomCamssDetection> {
+    let sys = hostfs::sys_root();
+    let mut evidence = Vec::new();
+
+    let bound = platform_driver_bound_devices(&sys.join("bus/platform/drivers/qcom-camss"));
+    if !bound.is_empty() {
+        evidence.push(format!(
+            "platform driver qcom-camss bound ({})",
+            bound.join(", ")
+        ));
+    }
+    if sys.join("module/qcom_camss").exists() {
+        evidence.push("kernel module qcom_camss loaded".to_string());
+    }
+
+    let mut matched_compatibles: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
+    let platform_root = hostfs::platform_devices_root();
+    if let Ok(rd) = std::fs::read_dir(&platform_root) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let dir = platform_root.join(&name);
+            if let Ok(raw) = std::fs::read(dir.join("of_node/compatible")) {
+                matched_compatibles.extend(qcom_compatibles_from_of_node(&raw));
+            }
+            if let Ok(modalias) = std::fs::read_to_string(dir.join("modalias")) {
+                matched_compatibles.extend(qcom_compatibles_from_modalias(&modalias));
+            }
+        }
+    }
+
+    for compat in &matched_compatibles {
+        evidence.push(format!("DeviceTree compatible {compat}"));
+    }
+
+    if evidence.is_empty() {
+        return None;
+    }
+
+    let platform = QCOM_CAMSS_COMPATIBLES
+        .iter()
+        .find(|(compat, _)| matched_compatibles.contains(compat))
+        .map_or("Qualcomm Spectra", |(_, label)| *label);
+
+    Some(QcomCamssDetection { platform, evidence })
+}
+
+/// USB vendor:product pairs of VERIFIED MIPI camera control bridges: modules
+/// whose sensor reaches the host over MIPI CSI-2 and whose only USB presence is
+/// a vendor-specific interface carrying an I2C/GPIO/SPI control tunnel
+/// (`usbio` / `usb-ljca`), so `uvcvideo` binds nothing and every UVC-based tool
+/// reports "no camera".
+///
+/// Keyed on the exact pair, never the vendor alone. `06cb` is Synaptics and
+/// also covers their fingerprint readers (`06cb:00f9` ships on fleet thinkpads)
+/// with the same vendor-class, UVC-less shape; a vendor-only rule would call a
 /// fingerprint reader a camera bridge.
 ///
-/// Entries need on-device evidence: the SVP7500 "CVS" bridge 06cb:0701 is
-/// author-verified on a Dell XPS 16 (jibsta210/svp7500-camera-fix-pack), with
-/// third-party reports on Dell Pro 14 machines naming a second bridge whose
-/// USB identity is not public yet; it joins this table when someone prints it.
-const MIPI_BRIDGE_IDS: &[(&str, &str)] = &[("06cb", "0701")];
+/// All five entries match both the signed Intel USBIO/LJCA bridge INF
+/// (`usbbridge.inf` 90.0.10050.14) and mainline Linux 7.3.9 (`modinfo usbio`
+/// and `modinfo usb-ljca`):
+/// - `06cb:0701`: Synaptics Sabre / SVP7500 (`usbio`)
+/// - `2ac1:20c1`: Lattice CrossLink-NX40 (`usbio`)
+/// - `2ac1:20c9`: Lattice CrossLink-NX33 (`usbio`)
+/// - `2ac1:20cb`: Lattice CrossLink-NX33U (`usbio`)
+/// - `8086:0b63`: Intel LJCA / Microchip SAM D21 (`usb-ljca`)
+///
+/// Intentionally excluded:
+/// - `36ef:0620`: Egis EV620 is an Intel ISH I2C human-presence detection (HPD)
+///   sensor, not a USB MIPI camera bridge.
+/// - `04d8:0037`: Microchip LJCA DFU recovery bootloader interface, not an
+///   active MIPI camera control bridge.
+const MIPI_BRIDGE_IDS: &[(&str, &str)] = &[
+    ("06cb", "0701"), // Synaptics Sabre / SVP7500 (usbio)
+    ("2ac1", "20c1"), // Lattice CrossLink-NX40 (usbio)
+    ("2ac1", "20c9"), // Lattice CrossLink-NX33 (usbio)
+    ("2ac1", "20cb"), // Lattice CrossLink-NX33U (usbio)
+    ("8086", "0b63"), // Intel LJCA / Microchip SAM D21 (usb-ljca)
+];
 
 /// Whether `(id_vendor, id_product, interfaces)` is one of the verified MIPI
 /// camera bridges. `interfaces` is `(bInterfaceClass, bound driver name)` per
@@ -11841,10 +12175,9 @@ fn is_vendor_mipi_bridge(
     id_product: &str,
     interfaces: &[(u8, Option<&str>)],
 ) -> bool {
-    if !MIPI_BRIDGE_IDS
-        .iter()
-        .any(|(vid, pid)| *vid == id_vendor && *pid == id_product)
-    {
+    if !MIPI_BRIDGE_IDS.iter().any(|(vid, pid)| {
+        vid.eq_ignore_ascii_case(id_vendor) && pid.eq_ignore_ascii_case(id_product)
+    }) {
         return false;
     }
     interfaces.iter().any(|(class, _)| *class == 0xff)
@@ -11870,10 +12203,12 @@ fn bridge_in(devices_root: &std::path::Path) -> Option<String> {
     // /sys/bus/usb/devices, named `{device}:{config}.{iface}` (device 5-1.1,
     // interface 5-1.1:1.0). Collect the whole listing once so each device can
     // find its own interfaces by prefix.
-    let names: Vec<String> = devices
+    let mut names: Vec<String> = devices
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    // Deterministic across machines: read_dir order is filesystem order.
+    names.sort();
     for name in &names {
         // Devices are `bus-port` / `bus-port.port` (root hubs are `usbN` and
         // never match a bridge pair anyway); interfaces carry the ':' and are
@@ -31590,9 +31925,19 @@ mod tests {
 
     #[test]
     fn ipu_generation_maps_ids_and_rejects_others() {
+        assert_eq!(ipu_generation_for_id("0x9a39"), Some("IPU6")); // Tiger Lake-H
         assert_eq!(ipu_generation_for_id("0x7d19"), Some("IPU6")); // Meteor Lake
         assert_eq!(ipu_generation_for_id("0x645d"), Some("IPU7")); // Lunar Lake
         assert_eq!(ipu_generation_for_id("0xb05d"), Some("IPU7")); // Panther Lake
+        assert_eq!(ipu_generation_for_id("0xd719"), Some("IPU8")); // Nova Lake
+        assert_eq!(ipu_generation_for_id("0x9A39"), Some("IPU6"));
+        assert_eq!(ipu_generation_for_id("0X9A39"), Some("IPU6"));
+        assert_eq!(ipu_generation_for_id("0xD719"), Some("IPU8"));
+        assert_eq!(ipu_generation_for_id("0XD719"), Some("IPU8"));
+        assert_eq!(ipu_generation_for_id("0x9D32"), Some("IPU3"));
+        assert_eq!(ipu_generation_for_id("0x7D19"), Some("IPU6"));
+        assert_eq!(ipu_generation_for_id("0x645D"), Some("IPU7"));
+        assert_eq!(ipu_generation_for_id("0xB05D"), Some("IPU7"));
         assert_eq!(ipu_generation_for_id("0x1234"), None);
         assert_eq!(ipu_generation_for_id(""), None);
     }
@@ -31603,6 +31948,75 @@ mod tests {
     #[test]
     fn ipu3_cio2_pci_id_maps_to_ipu3() {
         assert_eq!(ipu_generation_for_id("0x9d32"), Some("IPU3"));
+    }
+
+    #[test]
+    fn intel_ipu_present_detects_ipu8_driver_module_and_pci_ids_via_hostfs() {
+        {
+            let _fixture = hostfs::test::empty_fixture();
+            assert_eq!(intel_ipu_present(), None);
+        }
+        // Bound PCI device under intel-ipu8 driver.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                std::fs::create_dir_all(sys.join("bus/pci/drivers/intel-ipu8/0000:00:05.0"))
+                    .unwrap();
+            });
+            assert_eq!(intel_ipu_present(), Some("IPU8"));
+        }
+        // Driver directory with only control files does not match.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let drv = sys.join("bus/pci/drivers/intel-ipu8");
+                std::fs::create_dir_all(&drv).unwrap();
+                for ctrl in ["bind", "unbind", "uevent", "module", "new_id", "remove_id"] {
+                    std::fs::write(drv.join(ctrl), b"").unwrap();
+                }
+            });
+            assert_eq!(intel_ipu_present(), None);
+        }
+        // Loaded module intel_ipu8 takes precedence ahead of intel_ipu7.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                std::fs::create_dir_all(sys.join("module/intel_ipu8")).unwrap();
+                std::fs::create_dir_all(sys.join("module/intel_ipu7")).unwrap();
+            });
+            assert_eq!(intel_ipu_present(), Some("IPU8"));
+        }
+        // Unbound PCI device 8086:d719 (Nova Lake) with uppercase hex.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/pci/devices/0000:00:05.0");
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+                std::fs::write(dev.join("device"), "0xD719\n").unwrap();
+            });
+            assert_eq!(intel_ipu_present(), Some("IPU8"));
+        }
+        // Unbound PCI device 8086:9a39 (Tiger Lake-H) with uppercase hex.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/pci/devices/0000:00:05.0");
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+                std::fs::write(dev.join("device"), "0x9A39\n").unwrap();
+            });
+            assert_eq!(intel_ipu_present(), Some("IPU6"));
+        }
+        // Exact PCI ID (Nova Lake 8086:d719) takes precedence over a unified
+        // intel-ipu7 driver/module so IPU8 is never shadowed as IPU7.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/pci/devices/0000:00:05.0");
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+                std::fs::write(dev.join("device"), "0xd719\n").unwrap();
+                std::fs::create_dir_all(sys.join("bus/pci/drivers/intel-ipu7/0000:00:05.0"))
+                    .unwrap();
+                std::fs::create_dir_all(sys.join("module/intel_ipu7")).unwrap();
+            });
+            assert_eq!(intel_ipu_present(), Some("IPU8"));
+        }
     }
 
     /// The sysfs walk itself, over a fixture tree with the three devices that
@@ -31671,12 +32085,11 @@ mod tests {
     }
 
     /// The vendor-bridge decision. Keyed on the exact USB vendor:product pair,
-    /// never the vendor alone: 06cb is also Synaptics FINGERPRINT readers
-    /// (06cb:00f9 ships on a fleet thinkpad) with the same vendor-class,
-    /// uvc-less interface shape. The only verified camera bridge is the SVP7500
-    /// "CVS" bridge 06cb:0701 (fix-pack author-verified on a Dell XPS 16;
-    /// third-party reports on Dell Pro 14 machines name a different bridge
-    /// whose USB identity is not yet public, so it is deliberately absent).
+    /// never the vendor alone: `06cb` is also Synaptics fingerprint readers
+    /// (`06cb:00f9` ships on fleet ThinkPads) with the same vendor-class,
+    /// UVC-less interface shape. `MIPI_BRIDGE_IDS` holds the five verified
+    /// USBIO/LJCA MIPI camera control bridges (`06cb:0701`, `2ac1:20c1`,
+    /// `2ac1:20c9`, `2ac1:20cb`, `8086:0b63`).
     #[test]
     fn vendor_mipi_bridge_decision() {
         // The SVP7500 shape: vendor-class interface, nothing bound.
@@ -31703,6 +32116,440 @@ mod tests {
         // The bridge pair but no vendor-class interface at all: the shape is
         // the evidence, the pair alone is not.
         assert!(!is_vendor_mipi_bridge("06cb", "0701", &[(0x0e, None)]));
+    }
+
+    #[test]
+    fn all_five_verified_mipi_bridges_match_and_excluded_ids_are_rejected() {
+        for (vid, pid, driver) in [
+            ("06cb", "0701", "usbio"),
+            ("2ac1", "20c1", "usbio"),
+            ("2ac1", "20c9", "usbio"),
+            ("2ac1", "20cb", "usbio"),
+            ("8086", "0b63", "usb-ljca"),
+        ] {
+            assert!(
+                is_vendor_mipi_bridge(vid, pid, &[(0xff, None)]),
+                "{vid}:{pid} unbound vendor-class interface must match"
+            );
+            assert!(
+                is_vendor_mipi_bridge(vid, pid, &[(0xff, Some(driver))]),
+                "{vid}:{pid} bound to {driver} must match"
+            );
+            assert!(
+                !is_vendor_mipi_bridge(vid, pid, &[(0x0e, Some("uvcvideo")), (0xff, None)]),
+                "{vid}:{pid} with uvcvideo bound must be rejected"
+            );
+            assert!(
+                !is_vendor_mipi_bridge(vid, pid, &[(0x0e, None)]),
+                "{vid}:{pid} without a 0xff interface must be rejected"
+            );
+        }
+        // Intentionally excluded:
+        // - 36ef:0620 (Egis EV620 ISH I2C HPD sensor, not a USB camera bridge)
+        // - 04d8:0037 (Microchip LJCA DFU recovery bootloader)
+        for (vid, pid) in [("36ef", "0620"), ("04d8", "0037")] {
+            assert!(
+                !is_vendor_mipi_bridge(vid, pid, &[(0xff, None)]),
+                "excluded device {vid}:{pid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_walk_is_deterministic_and_matches_all_five_usbio_ljca_bridges() {
+        let write_usb_device =
+            |usb_root: &std::path::Path, name: &str, vid: &str, pid: &str, driver: Option<&str>| {
+                let dev = usb_root.join(name);
+                let iface = usb_root.join(format!("{name}:1.0"));
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::create_dir_all(&iface).unwrap();
+                std::fs::write(dev.join("idVendor"), format!("{vid}\n")).unwrap();
+                std::fs::write(dev.join("idProduct"), format!("{pid}\n")).unwrap();
+                std::fs::write(iface.join("bInterfaceClass"), "ff\n").unwrap();
+                if let Some(drv) = driver {
+                    let drv_dir = usb_root.join("drivers").join(drv);
+                    std::fs::create_dir_all(&drv_dir).unwrap();
+                    std::os::unix::fs::symlink(&drv_dir, iface.join("driver")).unwrap();
+                }
+            };
+
+        for (vid, pid, driver) in [
+            ("06cb", "0701", Some("usbio")),
+            ("2ac1", "20c1", Some("usbio")),
+            ("2ac1", "20c9", None),
+            ("2ac1", "20cb", Some("usbio")),
+            ("8086", "0b63", Some("usb-ljca")),
+        ] {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("bus/usb/devices");
+                // Excluded devices alongside the verified bridge must never win.
+                write_usb_device(&usb, "1-1", "36ef", "0620", None);
+                write_usb_device(&usb, "1-2", "04d8", "0037", None);
+                write_usb_device(&usb, "2-3", vid, pid, driver);
+            });
+            assert_eq!(
+                vendor_mipi_bridge_present().as_deref(),
+                Some(format!("{vid}:{pid}").as_str())
+            );
+        }
+
+        // Deterministic sort order: 2-1 sorts before 5-1.1 regardless of creation order.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("bus/usb/devices");
+                write_usb_device(&usb, "5-1.1", "06cb", "0701", Some("usbio"));
+                write_usb_device(&usb, "2-1", "8086", "0b63", Some("usb-ljca"));
+            });
+            assert_eq!(vendor_mipi_bridge_present().as_deref(), Some("8086:0b63"));
+        }
+
+        // Uppercase hex VID/PID/bInterfaceClass in sysfs normalizes to lowercase.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("bus/usb/devices");
+                let dev = usb.join("2-2");
+                let iface = usb.join("2-2:1.0");
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::create_dir_all(&iface).unwrap();
+                std::fs::write(dev.join("idVendor"), "2AC1\n").unwrap();
+                std::fs::write(dev.join("idProduct"), "20C9\n").unwrap();
+                std::fs::write(iface.join("bInterfaceClass"), "FF\n").unwrap();
+            });
+            assert_eq!(vendor_mipi_bridge_present().as_deref(), Some("2ac1:20c9"));
+        }
+
+        // Bridge ID with uvcvideo bound on a sibling interface is rejected.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let usb = sys.join("bus/usb/devices");
+                write_usb_device(&usb, "2-1", "8086", "0b63", None);
+                let uvc_if = usb.join("2-1:1.1");
+                let uvc_drv = usb.join("drivers/uvcvideo");
+                std::fs::create_dir_all(&uvc_if).unwrap();
+                std::fs::create_dir_all(&uvc_drv).unwrap();
+                std::fs::write(uvc_if.join("bInterfaceClass"), "0e\n").unwrap();
+                std::os::unix::fs::symlink(&uvc_drv, uvc_if.join("driver")).unwrap();
+            });
+            assert_eq!(vendor_mipi_bridge_present(), None);
+        }
+    }
+
+    #[test]
+    fn amd_isp_present_detects_driver_modules_acpi_and_ir_sensor_evidence() {
+        {
+            let _fixture = hostfs::test::empty_fixture();
+            assert_eq!(amd_isp_present(), None);
+        }
+        // Driver directory with only control files, a `module` symlink, and an
+        // arbitrary regular attribute file (`coredump`) must not trigger detection.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let drv = sys.join("bus/platform/drivers/amd_isp_capture");
+                let mod_target = sys.join("module/other_module");
+                std::fs::create_dir_all(&drv).unwrap();
+                std::fs::create_dir_all(&mod_target).unwrap();
+                for ctrl in [
+                    "bind",
+                    "unbind",
+                    "uevent",
+                    "new_id",
+                    "remove_id",
+                    "coredump",
+                ] {
+                    std::fs::write(drv.join(ctrl), b"").unwrap();
+                }
+                std::os::unix::fs::symlink(&mod_target, drv.join("module")).unwrap();
+            });
+            assert_eq!(amd_isp_present(), None);
+        }
+        // Bound platform device symlink and modules alone report "AMD ISP4".
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let drv = sys.join("bus/platform/drivers/amd_isp_capture");
+                let dev_target = sys.join("devices/platform/amd_isp_capture");
+                std::fs::create_dir_all(&drv).unwrap();
+                std::fs::create_dir_all(&dev_target).unwrap();
+                std::fs::write(drv.join("bind"), b"").unwrap();
+                std::os::unix::fs::symlink(&dev_target, drv.join("amd_isp_capture")).unwrap();
+                std::fs::create_dir_all(sys.join("module/amd_isp4_capture")).unwrap();
+                std::fs::create_dir_all(sys.join("module/amd_isp4")).unwrap();
+            });
+            let detected = amd_isp_present().expect("bound driver and modules must detect");
+            assert_eq!(detected.generation, "AMD ISP4");
+            assert_eq!(
+                detected.evidence,
+                vec![
+                    "platform driver amd_isp_capture bound (amd_isp_capture)".to_string(),
+                    "kernel module amd_isp4_capture loaded".to_string(),
+                    "kernel module amd_isp4 loaded".to_string(),
+                ]
+            );
+        }
+        // Disabled/absent, empty, or malformed ACPI _STA must fail closed.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                for (name, hid, status) in [
+                    ("AMDI0201:00", "AMDI0201", "0\n"),
+                    ("AMDI1591:00", "AMDI1591", "0x0e\n"),
+                    ("AMDI0201:01", "AMDI0201", ""),
+                    ("AMDI1591:01", "AMDI1591", "not-a-number\n"),
+                ] {
+                    let stub = sys.join("bus/acpi/devices").join(name);
+                    std::fs::create_dir_all(&stub).unwrap();
+                    std::fs::write(stub.join("hid"), format!("{hid}\n")).unwrap();
+                    std::fs::write(stub.join("status"), status).unwrap();
+                }
+                // Non-NotFound I/O error reading `status` (EISDIR) also fails closed.
+                let unreadable = sys.join("bus/acpi/devices/AMDI0201:02");
+                std::fs::create_dir_all(unreadable.join("status")).unwrap();
+                std::fs::write(unreadable.join("hid"), "AMDI0201\n").unwrap();
+            });
+            assert_eq!(amd_isp_present(), None);
+        }
+        // Hex-formatted present _STA ("0x0f" / "0X0F") detects cleanly.
+        for (hid, status, expected_gen) in [
+            ("AMDI0201", "0x0f\n", "AMD ISP4.0"),
+            ("AMDI1591", "0X0F\n", "AMD ISP4.1"),
+        ] {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let isp = sys.join("bus/acpi/devices").join(format!("{hid}:00"));
+                std::fs::create_dir_all(&isp).unwrap();
+                std::fs::write(isp.join("hid"), format!("{hid}\n")).unwrap();
+                std::fs::write(isp.join("status"), status).unwrap();
+            });
+            let detected = amd_isp_present().expect("hex present _STA must detect");
+            assert_eq!(detected.generation, expected_gen);
+        }
+        // Simultaneous AMDI0201 and AMDI1591 selects "AMD ISP4.1" precedence while
+        // retaining both HIDs in deterministic evidence order.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                for hid in ["AMDI0201", "AMDI1591"] {
+                    let isp = sys.join("bus/acpi/devices").join(format!("{hid}:00"));
+                    std::fs::create_dir_all(&isp).unwrap();
+                    std::fs::write(isp.join("hid"), format!("{hid}\n")).unwrap();
+                    std::fs::write(isp.join("status"), "15\n").unwrap();
+                }
+            });
+            let detected = amd_isp_present().expect("both HIDs must detect");
+            assert_eq!(detected.generation, "AMD ISP4.1");
+            assert_eq!(
+                detected.evidence,
+                vec![
+                    "ACPI HID AMDI0201 (AMD ISP4.0)".to_string(),
+                    "ACPI HID AMDI1591 (AMD ISP4.1)".to_string(),
+                ]
+            );
+        }
+        // Discrete IR sensor HIDs alone must NEVER trigger AMD ISP4 detection
+        // (Intel IPU platforms use the same sensor HIDs).
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                for (name, hid) in [
+                    ("HIMX1092:00", "HIMX1092"),
+                    ("OVTI9234:00", "OVTI9234"),
+                    ("OVTI01AC:00", "OVTI01AC"),
+                ] {
+                    let dir = sys.join("bus/acpi/devices").join(name);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("hid"), format!("{hid}\n")).unwrap();
+                    std::fs::write(dir.join("status"), "15\n").unwrap();
+                }
+            });
+            assert_eq!(amd_isp_present(), None);
+        }
+        // Present AMDI0201 (AMD ISP4.0) with present + duplicate + disabled IR sensor HIDs.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let acpi = sys.join("bus/acpi/devices");
+                let isp = acpi.join("AMDI0201:00");
+                std::fs::create_dir_all(&isp).unwrap();
+                std::fs::write(isp.join("hid"), "AMDI0201\n").unwrap();
+                std::fs::write(isp.join("status"), "15\n").unwrap();
+
+                for (name, hid, status) in [
+                    ("OVTI9234:00", "OVTI9234", Some("15\n")),
+                    ("HIMX1092:00", "HIMX1092", None),
+                    ("HIMX1092:01", "HIMX1092", Some("15\n")),
+                    ("OVTI01AC:00", "OVTI01AC", Some("0\n")),
+                ] {
+                    let dir = acpi.join(name);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("hid"), format!("{hid}\n")).unwrap();
+                    if let Some(sta) = status {
+                        std::fs::write(dir.join("status"), sta).unwrap();
+                    }
+                }
+            });
+            let detected = amd_isp_present().expect("AMDI0201 must detect AMD ISP4.0");
+            assert_eq!(detected.generation, "AMD ISP4.0");
+            assert_eq!(
+                detected.evidence,
+                vec![
+                    "ACPI HID AMDI0201 (AMD ISP4.0)".to_string(),
+                    "ACPI discrete IR sensor HIDs present (not exposed by amd_isp4_capture): HIMX1092, OVTI9234".to_string(),
+                ]
+            );
+        }
+        // Present AMDI1591 (AMD ISP4.1) with missing status file counts as present.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let isp = sys.join("bus/acpi/devices/AMDI1591:00");
+                std::fs::create_dir_all(&isp).unwrap();
+                std::fs::write(isp.join("hid"), "AMDI1591\n").unwrap();
+            });
+            let detected = amd_isp_present().expect("AMDI1591 must detect AMD ISP4.1");
+            assert_eq!(detected.generation, "AMD ISP4.1");
+            assert_eq!(
+                detected.evidence,
+                vec!["ACPI HID AMDI1591 (AMD ISP4.1)".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn qcom_camss_present_detects_driver_module_of_node_and_modalias() {
+        {
+            let _fixture = hostfs::test::empty_fixture();
+            assert_eq!(qcom_camss_present(), None);
+        }
+        // Driver directory with only control files, a `module` symlink, and an
+        // arbitrary regular attribute file (`coredump`) must not trigger detection.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let drv = sys.join("bus/platform/drivers/qcom-camss");
+                let mod_target = sys.join("module/other_module");
+                std::fs::create_dir_all(&drv).unwrap();
+                std::fs::create_dir_all(&mod_target).unwrap();
+                for ctrl in [
+                    "bind",
+                    "unbind",
+                    "uevent",
+                    "new_id",
+                    "remove_id",
+                    "coredump",
+                ] {
+                    std::fs::write(drv.join(ctrl), b"").unwrap();
+                }
+                std::os::unix::fs::symlink(&mod_target, drv.join("module")).unwrap();
+            });
+            assert_eq!(qcom_camss_present(), None);
+        }
+        // Bound driver symlink + module without DT compatible falls back to generic Qualcomm Spectra.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let drv = sys.join("bus/platform/drivers/qcom-camss");
+                let dev_target = sys.join("devices/platform/soc@0/acb6000.camss");
+                std::fs::create_dir_all(&drv).unwrap();
+                std::fs::create_dir_all(&dev_target).unwrap();
+                std::os::unix::fs::symlink(&dev_target, drv.join("acb6000.camss")).unwrap();
+                std::fs::create_dir_all(sys.join("module/qcom_camss")).unwrap();
+            });
+            let detected = qcom_camss_present().expect("bound driver/module must detect");
+            assert_eq!(detected.platform, "Qualcomm Spectra");
+            assert_eq!(
+                detected.evidence,
+                vec![
+                    "platform driver qcom-camss bound (acb6000.camss)".to_string(),
+                    "kernel module qcom_camss loaded".to_string(),
+                ]
+            );
+        }
+        // NUL-separated of_node/compatible + matching modalias deduplicates cleanly.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/platform/devices/acb6000.camss");
+                std::fs::create_dir_all(dev.join("of_node")).unwrap();
+                std::fs::write(
+                    dev.join("of_node/compatible"),
+                    b"vendor,custom\0qcom,x1e80100-camss\0",
+                )
+                .unwrap();
+                std::fs::write(
+                    dev.join("modalias"),
+                    "of:NcamssT<NULL>Cqcom,x1e80100-camss\n",
+                )
+                .unwrap();
+            });
+            let detected = qcom_camss_present().expect("x1e80100 compatible must detect");
+            assert_eq!(detected.platform, "Qualcomm Spectra (X1E80100)");
+            assert_eq!(
+                detected.evidence,
+                vec!["DeviceTree compatible qcom,x1e80100-camss".to_string()]
+            );
+        }
+        // Invalid UTF-8 bytes preceding a valid NUL-separated compatible still parse cleanly.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/platform/devices/acb6000.camss");
+                std::fs::create_dir_all(dev.join("of_node")).unwrap();
+                std::fs::write(
+                    dev.join("of_node/compatible"),
+                    b"\xff\xfe\0qcom,x1e80100-camss\0",
+                )
+                .unwrap();
+            });
+            let detected = qcom_camss_present()
+                .expect("valid compatible after invalid UTF-8 entry must detect");
+            assert_eq!(detected.platform, "Qualcomm Spectra (X1E80100)");
+            assert_eq!(
+                detected.evidence,
+                vec!["DeviceTree compatible qcom,x1e80100-camss".to_string()]
+            );
+        }
+        // modalias-only detection for X1P42100 and SC8280XP.
+        for (modalias, expected_platform, expected_compat) in [
+            (
+                "of:NcamssT(null)Cqcom,x1p42100-camss\n",
+                "Qualcomm Spectra (X1P42100)",
+                "qcom,x1p42100-camss",
+            ),
+            (
+                "of:NcamssT<NULL>Cother,devCqcom,sc8280xp-camss\n",
+                "Qualcomm Spectra (SC8280XP)",
+                "qcom,sc8280xp-camss",
+            ),
+        ] {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/platform/devices/acb6000.camss");
+                std::fs::create_dir_all(&dev).unwrap();
+                std::fs::write(dev.join("modalias"), modalias).unwrap();
+            });
+            let detected = qcom_camss_present().expect("modalias must detect");
+            assert_eq!(detected.platform, expected_platform);
+            assert_eq!(
+                detected.evidence,
+                vec![format!("DeviceTree compatible {expected_compat}")]
+            );
+        }
+        // Lookalike, truncated, malformed `of:` without `C`, and non-`of:` modaliases
+        // must not false-positive.
+        for (of_compat, modalias) in [
+            (
+                Some(&b"qcom,x1e80100-camss-bogus\0"[..]),
+                Some("of:NcamssT<NULL>Cqcom,x1e80100-camss-bogus\n"),
+            ),
+            (Some(&b"qcom,x1e80100-cam"[..]), None),
+            (None, Some("of:qcom,x1e80100-camss\n")),
+            (None, Some("platform:qcom,x1e80100-camss\n")),
+        ] {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dev = sys.join("bus/platform/devices/acb6000.camss");
+                std::fs::create_dir_all(&dev).unwrap();
+                if let Some(compat) = of_compat {
+                    std::fs::create_dir_all(dev.join("of_node")).unwrap();
+                    std::fs::write(dev.join("of_node/compatible"), compat).unwrap();
+                }
+                if let Some(m) = modalias {
+                    std::fs::write(dev.join("modalias"), m).unwrap();
+                }
+            });
+            assert_eq!(
+                qcom_camss_present(),
+                None,
+                "invalid compatible/modalias ({of_compat:?}, {modalias:?}) must not match"
+            );
+        }
     }
 
     #[test]

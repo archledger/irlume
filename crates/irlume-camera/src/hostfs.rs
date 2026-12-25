@@ -151,6 +151,16 @@ pub(crate) fn pci_devices_root() -> PathBuf {
     sys_root().join("bus/pci/devices")
 }
 
+/// `/sys/bus/acpi/devices`, the ACPI device listing.
+pub(crate) fn acpi_devices_root() -> PathBuf {
+    sys_root().join("bus/acpi/devices")
+}
+
+/// `/sys/bus/platform/devices`, the platform device listing.
+pub(crate) fn platform_devices_root() -> PathBuf {
+    sys_root().join("bus/platform/devices")
+}
+
 /// `/sys/dev/char`, where a character device's major:minor resolves back to
 /// its sysfs node.
 pub(crate) fn sys_dev_char_root() -> PathBuf {
@@ -411,6 +421,8 @@ mod tests {
             refusal_of(video_class_root),
             refusal_of(usb_devices_root),
             refusal_of(pci_devices_root),
+            refusal_of(acpi_devices_root),
+            refusal_of(platform_devices_root),
             refusal_of(sys_dev_char_root),
             refusal_of(|| {
                 let _ = crate::video_node_paths();

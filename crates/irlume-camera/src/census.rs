@@ -68,8 +68,12 @@ pub enum CensusClass {
     UnreadableNode,
     /// A node whose format list is not camera evidence (`V4L2_CAP_IO_MC`).
     McCentric,
-    /// Machine-level: an Intel IPU3/IPU6/IPU7 MIPI pipeline is present.
+    /// Machine-level: an Intel IPU3/IPU6/IPU7/IPU8 MIPI pipeline is present.
     MipiIpu { generation: &'static str },
+    /// A non-Intel MIPI ISP camera pipeline (such as AMD ISP4 or Qualcomm
+    /// Spectra), either as a machine-level row (`node: None`) or a per-node
+    /// platform capture row (such as `amd_isp_capture`).
+    MipiIsp { platform: &'static str },
     /// Machine-level: a verified vendor MIPI camera bridge (#574 table).
     MipiVendorBridge { usb_id: String },
     /// Machine-level: a USB device or interface with camera class code
@@ -216,17 +220,24 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
         evidence.retain(|e| !e.starts_with("formats "));
     }
 
+    // Mainline Linux 7.3+ amd_isp4_capture exposes NV12/YUYV capture nodes
+    // without V4L2_CAP_IO_MC; keep them out of the UVC RGB convenience tier
+    // while leaving metadata-only (Role::Other) nodes as MetadataOnly.
+    let is_amd_isp_capture =
+        !facts.on_usb && facts.driver == "amd_isp_capture" && facts.role != Role::Other;
+
     // A YUYV-only node's role rests on its USB descriptor (ADR-0031 §1), so
     // the row prints what the descriptor said: the attestation, or the
     // clause that kept the node RGB. The rule covers no other format list,
     // so no other row carries the line even when its facts hold an answer,
-    // and a dummy node has no descriptor, so its row stays driver and
-    // placement facts.
+    // and a dummy or platform ISP node has no USB descriptor, so its row
+    // carries no USB descriptor claim.
     let luma_ir =
         matches!(&facts.fourccs, Some(list) if crate::offers_only_luma_ir_container(list));
     let descriptor_answer = facts.luma_ir_check.as_ref().filter(|check| {
         luma_ir
                 && !DUMMY_DRIVERS.contains(&facts.driver.as_str())
+                && !is_amd_isp_capture
                 // The role came from an earlier scan. A second descriptor
                 // read can disagree across a reconfiguration; do not print
                 // that new answer as evidence for the old role.
@@ -252,6 +263,7 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
     let mjpg_descriptor_answer = facts.mjpg_ir_check.as_ref().filter(|check| {
         mjpg_ir
             && !DUMMY_DRIVERS.contains(&facts.driver.as_str())
+            && !is_amd_isp_capture
             && match facts.role {
                 Role::Ir => check.is_ok(),
                 Role::Rgb => check.is_err(),
@@ -276,7 +288,7 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
         });
     }
 
-    if !DUMMY_DRIVERS.contains(&facts.driver.as_str()) {
+    if !DUMMY_DRIVERS.contains(&facts.driver.as_str()) && !is_amd_isp_capture {
         if let Some(guids) = facts.ir_format_guids.as_deref() {
             if !guids.is_empty() {
                 if facts.role == Role::Ir {
@@ -367,6 +379,17 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
                 "created by software; it can never be the machine's face camera",
             ),
         )
+    } else if is_amd_isp_capture {
+        (
+            CensusClass::MipiIsp {
+                platform: "AMD ISP4",
+            },
+            CensusVerdict::Unsupported(
+                "AMD ISP4 platform capture is not a pinned USB UVC camera, and mainline Linux \
+                 amd_isp4_capture exposes RGB only without discrete IR sensor or IR strobe \
+                 support. Use a supported USB IR camera for face authentication",
+            ),
+        )
     } else {
         match facts.role {
             Role::Other => (
@@ -436,12 +459,15 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
             ),
         }
     };
-    if !matches!(class, CensusClass::DummyNode | CensusClass::MetadataOnly) {
+    if !matches!(
+        class,
+        CensusClass::DummyNode | CensusClass::MetadataOnly | CensusClass::MipiIsp { .. }
+    ) {
         if let Some(uvc) = facts.uvc_descriptor.as_ref() {
             push_uvc_descriptor_evidence(&mut evidence, uvc);
         }
     }
-    if let Role::Ir = facts.role {
+    if matches!(facts.role, Role::Ir) && !matches!(class, CensusClass::MipiIsp { .. }) {
         evidence.push(if facts.paired {
             "paired: this sensor completes a face-auth pair".to_string()
         } else {
@@ -657,6 +683,12 @@ fn machine_entries() -> Vec<CensusEntry> {
     if let Some(generation) = crate::intel_ipu_present() {
         out.push(mipi_ipu_entry(generation));
     }
+    if let Some(amd) = crate::amd_isp_present() {
+        out.push(amd_isp_entry(amd));
+    }
+    if let Some(qcom) = crate::qcom_camss_present() {
+        out.push(qcom_camss_entry(qcom));
+    }
     if let Some(usb_id) = crate::vendor_mipi_bridge_present() {
         out.push(vendor_bridge_entry(&usb_id));
     }
@@ -849,6 +881,37 @@ fn mipi_ipu_entry(generation: &'static str) -> CensusEntry {
     }
 }
 
+fn amd_isp_entry(detected: crate::AmdIspDetection) -> CensusEntry {
+    CensusEntry {
+        node: None,
+        class: CensusClass::MipiIsp {
+            platform: detected.generation,
+        },
+        verdict: CensusVerdict::Unsupported(
+            "irlume does not support capture through this AMD ISP4 MIPI pipeline: mainline \
+             Linux amd_isp4_capture exposes RGB only without discrete IR sensor or IR strobe \
+             support. Use a supported USB IR camera for face authentication",
+        ),
+        privacy_engaged: None,
+        evidence: detected.evidence,
+    }
+}
+
+fn qcom_camss_entry(detected: crate::QcomCamssDetection) -> CensusEntry {
+    CensusEntry {
+        node: None,
+        class: CensusClass::MipiIsp {
+            platform: detected.platform,
+        },
+        verdict: CensusVerdict::Unsupported(
+            "irlume does not support capture through this Qualcomm Spectra MIPI pipeline \
+             (qcom-camss). Use a supported USB IR camera for face authentication",
+        ),
+        privacy_engaged: None,
+        evidence: detected.evidence,
+    }
+}
+
 fn vendor_bridge_entry(usb_id: &str) -> CensusEntry {
     CensusEntry {
         node: None,
@@ -1023,6 +1086,7 @@ fn render_class(class: &CensusClass) -> String {
         CensusClass::UnreadableNode => "unreadable node".into(),
         CensusClass::McCentric => "media-controller node (format list not camera evidence)".into(),
         CensusClass::MipiIpu { generation } => format!("Intel {generation} MIPI camera pipeline"),
+        CensusClass::MipiIsp { platform } => format!("{platform} MIPI camera pipeline"),
         CensusClass::MipiVendorBridge { usb_id } => {
             format!("vendor MIPI camera bridge (USB {usb_id})")
         }
@@ -2789,5 +2853,206 @@ mod tests {
             .evidence
             .iter()
             .any(|e| e.contains("by USB descriptor")));
+    }
+
+    #[test]
+    fn amd_isp_capture_node_is_mipi_isp_unsupported_not_uvc_rgb_convenience() {
+        // Mainline Linux 7.3+ amd_isp4_capture exposes NV12/YUYV without
+        // V4L2_CAP_IO_MC. It must classify as MipiIsp / Unsupported, never
+        // UvcRgb / Supported("RGB-only convenience tier").
+        let mut capture = facts("/dev/video0", Role::Rgb, &[b"NV12", b"YUYV"]);
+        capture.driver = "amd_isp_capture".into();
+        capture.on_usb = false;
+        capture.usb_id = None;
+        capture.paired = false;
+        let entry = node_entry_from_facts(&capture);
+        assert_eq!(entry.node.as_deref(), Some("/dev/video0"));
+        assert_eq!(
+            entry.class,
+            CensusClass::MipiIsp {
+                platform: "AMD ISP4"
+            }
+        );
+        let CensusVerdict::Unsupported(note) = entry.verdict else {
+            panic!("expected Unsupported verdict, got {:?}", entry.verdict);
+        };
+        assert!(
+            note.contains("AMD ISP4")
+                && note.contains("amd_isp4_capture")
+                && note.contains("RGB only")
+                && note.contains("supported USB IR camera"),
+            "{note}"
+        );
+        assert_no_dev_path_in_entry_text(&entry);
+        let rendered = render_line(&entry);
+        assert!(
+            rendered.starts_with("/dev/video0: AMD ISP4 MIPI camera pipeline, "),
+            "{rendered}"
+        );
+        let serialized = serde_json::to_value(&entry).unwrap();
+        assert_eq!(serialized["class"], "mipi_isp");
+        assert_eq!(serialized["platform"], "AMD ISP4");
+        assert_eq!(serialized["verdict"], "unsupported");
+
+        // YUYV-only amd_isp_capture must not attach misleading USB descriptor refusal evidence.
+        let mut yuyv_only = capture.clone();
+        yuyv_only.fourccs = Some(vec![*b"YUYV"]);
+        yuyv_only.luma_ir_check = Some(Err(IrFunctionRefusal::Unreadable));
+        let yuyv_entry = node_entry_from_facts(&yuyv_only);
+        assert_eq!(
+            yuyv_entry.class,
+            CensusClass::MipiIsp {
+                platform: "AMD ISP4"
+            }
+        );
+        assert!(!yuyv_entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("by USB descriptor")));
+
+        // Synthetic on_usb = true with driver = "amd_isp_capture" must NOT classify as MipiIsp.
+        let mut usb_synthetic = capture.clone();
+        usb_synthetic.on_usb = true;
+        let usb_entry = node_entry_from_facts(&usb_synthetic);
+        assert_eq!(usb_entry.class, CensusClass::UvcRgb { paired: false });
+
+        // Role::Ir on non-USB amd_isp_capture classifies as MipiIsp (Unsupported)
+        // and suppresses UVC "paired: ..." evidence.
+        let mut ir_role = capture.clone();
+        ir_role.role = Role::Ir;
+        ir_role.fourccs = Some(vec![*b"GREY"]);
+        let ir_entry = node_entry_from_facts(&ir_role);
+        assert_eq!(
+            ir_entry.class,
+            CensusClass::MipiIsp {
+                platform: "AMD ISP4"
+            }
+        );
+        assert!(matches!(ir_entry.verdict, CensusVerdict::Unsupported(_)));
+        assert!(!ir_entry.evidence.iter().any(|e| e.starts_with("paired:")));
+        assert_no_dev_path_in_entry_text(&ir_entry);
+
+        // Metadata-only node (Role::Other) stays MetadataOnly.
+        let mut meta = capture;
+        meta.role = Role::Other;
+        meta.fourccs = Some(Vec::new());
+        let meta_entry = node_entry_from_facts(&meta);
+        assert_eq!(meta_entry.class, CensusClass::MetadataOnly);
+        assert!(matches!(
+            meta_entry.verdict,
+            CensusVerdict::Informational(_)
+        ));
+
+        // NodeScan carrying mc_centric (V4L2_CAP_IO_MC) for amd_isp_capture stays McCentric.
+        let _fixture = crate::hostfs::test::empty_fixture();
+        let mc_scan = crate::NodeScan {
+            mc_centric: vec![(
+                "/dev/video0".to_string(),
+                crate::McCentric {
+                    driver: "amd_isp_capture".to_string(),
+                    io_mc: true,
+                    mplane_only: false,
+                },
+            )],
+            ..crate::NodeScan::default()
+        };
+        let mc_entries = census_from(&mc_scan);
+        assert_eq!(mc_entries.len(), 1);
+        assert_eq!(mc_entries[0].node.as_deref(), Some("/dev/video0"));
+        assert_eq!(mc_entries[0].class, CensusClass::McCentric);
+        assert!(matches!(
+            mc_entries[0].verdict,
+            CensusVerdict::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn machine_level_census_emits_mipi_isp_ipu8_and_verified_bridge_rows_via_hostfs() {
+        let _fixture = crate::hostfs::test::fixture_with(|_, sys| {
+            // Intel IPU8 (Nova Lake) PCI ID.
+            let pci = sys.join("bus/pci/devices/0000:00:05.0");
+            std::fs::create_dir_all(&pci).unwrap();
+            std::fs::write(pci.join("vendor"), "0x8086\n").unwrap();
+            std::fs::write(pci.join("device"), "0xd719\n").unwrap();
+
+            // AMD ISP4.0 ACPI HID + present discrete IR sensor HID.
+            let acpi = sys.join("bus/acpi/devices");
+            let amd = acpi.join("AMDI0201:00");
+            std::fs::create_dir_all(&amd).unwrap();
+            std::fs::write(amd.join("hid"), "AMDI0201\n").unwrap();
+            std::fs::write(amd.join("status"), "15\n").unwrap();
+            let ir = acpi.join("HIMX1092:00");
+            std::fs::create_dir_all(&ir).unwrap();
+            std::fs::write(ir.join("hid"), "HIMX1092\n").unwrap();
+            std::fs::write(ir.join("status"), "15\n").unwrap();
+
+            // Qualcomm Spectra X1E80100 DeviceTree compatible.
+            let qcom = sys.join("bus/platform/devices/acb6000.camss/of_node");
+            std::fs::create_dir_all(&qcom).unwrap();
+            std::fs::write(qcom.join("compatible"), b"qcom,x1e80100-camss\0").unwrap();
+
+            // Verified Intel LJCA USB bridge (8086:0b63).
+            let usb = sys.join("bus/usb/devices");
+            std::fs::create_dir_all(usb.join("2-1")).unwrap();
+            std::fs::create_dir_all(usb.join("2-1:1.0")).unwrap();
+            std::fs::write(usb.join("2-1/idVendor"), "8086\n").unwrap();
+            std::fs::write(usb.join("2-1/idProduct"), "0b63\n").unwrap();
+            std::fs::write(usb.join("2-1:1.0/bInterfaceClass"), "ff\n").unwrap();
+        });
+
+        let entries = census_from(&crate::NodeScan::default());
+        assert_eq!(entries.len(), 4, "{entries:?}");
+
+        assert_eq!(entries[0].node, None);
+        assert_eq!(
+            entries[0].class,
+            CensusClass::MipiIpu { generation: "IPU8" }
+        );
+        assert!(render_line(&entries[0]).starts_with("Intel IPU8 MIPI camera pipeline, "));
+        assert_no_dev_path_in_entry_text(&entries[0]);
+
+        assert_eq!(entries[1].node, None);
+        assert_eq!(
+            entries[1].class,
+            CensusClass::MipiIsp {
+                platform: "AMD ISP4.0"
+            }
+        );
+        assert!(matches!(
+            entries[1].verdict,
+            CensusVerdict::Unsupported(note) if note.contains("supported USB IR camera")
+        ));
+        assert!(entries[1].evidence.iter().any(|e| e.contains("AMDI0201")));
+        assert!(entries[1].evidence.iter().any(|e| e.contains("HIMX1092")));
+        assert!(render_line(&entries[1]).starts_with("AMD ISP4.0 MIPI camera pipeline, "));
+        assert_no_dev_path_in_entry_text(&entries[1]);
+
+        assert_eq!(entries[2].node, None);
+        assert_eq!(
+            entries[2].class,
+            CensusClass::MipiIsp {
+                platform: "Qualcomm Spectra (X1E80100)"
+            }
+        );
+        assert!(matches!(
+            entries[2].verdict,
+            CensusVerdict::Unsupported(note) if note.contains("supported USB IR camera")
+        ));
+        assert!(entries[2]
+            .evidence
+            .iter()
+            .any(|e| e.contains("qcom,x1e80100-camss")));
+        assert!(render_line(&entries[2])
+            .starts_with("Qualcomm Spectra (X1E80100) MIPI camera pipeline, "));
+        assert_no_dev_path_in_entry_text(&entries[2]);
+
+        assert_eq!(entries[3].node, None);
+        assert_eq!(
+            entries[3].class,
+            CensusClass::MipiVendorBridge {
+                usb_id: "8086:0b63".into()
+            }
+        );
+        assert_no_dev_path_in_entry_text(&entries[3]);
     }
 }

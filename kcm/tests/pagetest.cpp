@@ -949,6 +949,12 @@ int main(int argc, char **argv)
             "        ListElement { checkId: \"tpm\"; checkState: \"PASS \"; shown: \"ok\" }\n"
             "        ListElement { checkId: \"platform\"; checkState: \"info\"; shown: \"Fedora-family\" }\n"
             "    }\n"
+            "    readonly property string mipiIspAmd: L.censusClass({\"class\": \"mipi_isp\", platform: \"AMD ISP4\"})\n"
+            "    readonly property string mipiIspQcom: L.censusClass({\"class\": \"mipi_isp\", platform: \"Qualcomm CAMSS\"})\n"
+            "    readonly property string mipiIspFallback: L.censusClass({\"class\": \"mipi_isp\"})\n"
+            "    readonly property string mipiIspBlankFallback: L.censusClass({\"class\": \"mipi_isp\", platform: \"   \"})\n"
+            "    readonly property string mipiIspMachineTitle: L.censusTitle({node: null, \"class\": \"mipi_isp\", platform: \"AMD ISP4\"})\n"
+            "    readonly property string mipiIspNodeTitle: L.censusTitle({node: \"/dev/video0\", \"class\": \"mipi_isp\", platform: \"AMD ISP4\"})\n"
             "    readonly property string usbDirect: L.censusUsbId({usb_id: \"1234:ABCD\"})\n"
             "    readonly property string usbPrefixed: L.censusUsbId({usb_id: \"usb 1234:abcd\"})\n"
             "    readonly property string usbWhitespaceFallback: L.censusUsbId({usb_id: \"   \", evidence: [\"driver uvcvideo on USB\", \"USB 3277:0059\", \"internal\"]})\n"
@@ -984,6 +990,18 @@ int main(int argc, char **argv)
         std::unique_ptr<QObject> probe(comp.create());
         check(probe != nullptr, QStringLiteral("labels.js test harness loads: %1").arg(comp.errorString()));
         if (probe != nullptr) {
+            check(probe->property("mipiIspAmd").toString() == QLatin1String("AMD ISP4 MIPI camera pipeline"),
+                  QStringLiteral("censusClass formats AMD ISP4 mipi_isp platform"));
+            check(probe->property("mipiIspQcom").toString() == QLatin1String("Qualcomm CAMSS MIPI camera pipeline"),
+                  QStringLiteral("censusClass formats Qualcomm CAMSS mipi_isp platform"));
+            check(probe->property("mipiIspFallback").toString() == QLatin1String("MIPI camera pipeline"),
+                  QStringLiteral("censusClass falls back cleanly when mipi_isp platform is absent"));
+            check(probe->property("mipiIspBlankFallback").toString() == QLatin1String("MIPI camera pipeline"),
+                  QStringLiteral("censusClass trims blank mipi_isp platform and falls back cleanly"));
+            check(probe->property("mipiIspMachineTitle").toString() == QLatin1String("AMD ISP4 MIPI camera pipeline"),
+                  QStringLiteral("censusTitle renders machine-level mipi_isp row using platform"));
+            check(probe->property("mipiIspNodeTitle").toString() == QLatin1String("/dev/video0: AMD ISP4 MIPI camera pipeline"),
+                  QStringLiteral("censusTitle renders node-level mipi_isp row with node prefix"));
             check(probe->property("usbDirect").toString() == QLatin1String("USB 1234:abcd"),
                   QStringLiteral("censusUsbId normalizes bare usb_id"));
             check(probe->property("usbPrefixed").toString() == QLatin1String("USB 1234:abcd"),

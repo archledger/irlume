@@ -148,7 +148,7 @@ pub(super) fn finish_processing<T>(
     }
 }
 
-fn merge_checks(first: Result<()>, second: Result<()>) -> Result<()> {
+pub(super) fn merge_checks(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
         (Err(first), Err(second)) => Err(prefer_control_error(first, second)),
         (Err(error), _) | (_, Err(error)) => Err(error),

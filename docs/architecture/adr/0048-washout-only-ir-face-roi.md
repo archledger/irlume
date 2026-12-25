@@ -232,7 +232,10 @@ ambient subtraction and ADR-0031 §4 YUYV alternation):
   entering the 5-second dequeue timeout) and `28` IR frames. Skip ROI when
   `remaining_deadline < settle_cap + costliest_sample`. Cancellation, deadline
   expiry, privacy refusal (running `stop_after_privacy_refusal`), and transport
-  errors propagate immediately. (Amended 2026-12-24; see `Amendment 2026-12-24`
+  errors propagate immediately. (Amended 2026-12-24 and 2026-12-25; see
+  [Amendment 2026-12-24](#amendment-2026-12-24-closed-loop-early-settle-exit)
+  and
+  [Amendment 2026-12-25](#amendment-2026-12-25-rgb-tail-retention-during-roi-settle)
   below.)
 - **Integration points:**
   - Managed concurrent authentication and `Request::VerifyTest` (ADR-0046) in
@@ -286,10 +289,12 @@ omitted counts `Applied (settle incomplete)`).
   `flock(LOCK_EX | LOCK_NB)` contention skip, `Prepared -> Applied` crash
   reclaim, post-reboot stale unlink, `MAX_RESTORE_ATTEMPTS = 3` cap, and
   quiescence/lease restore gates.
-- `crates/irlume-camera/src/lib.rs`: `IrSession` drop-order,
-  `pending_roi_settle_sensor_bbox` lifecycle, and `stop_after_privacy_refusal`
-  structural tests plus `sample_grey8_roi_luma` and `drain_pair_for_roi_settle`
-  metadata/fallback/closed-loop-convergence/ceiling/error-propagation unit tests.
+- `crates/irlume-camera/src/lib.rs` and `crates/irlume-camera/src/drain_retention_tests.rs`:
+  `IrSession` drop-order, `pending_roi_settle_sensor_bbox` lifecycle,
+  `stop_after_privacy_refusal`, and `drain_pair_for_roi_settle` RGB-only tail
+  retention structural tests plus `sample_grey8_roi_luma` and
+  `drain_pair_for_roi_settle` metadata/fallback/closed-loop-convergence/
+  ceiling/RGB-retention/age-trimming/skew/error-clearing unit tests.
 - `crates/irlume-auth`: INV-1..INV-8 policy tests (rejecting `SpoofNoIrFace`,
   `SecureDark`, `ExposureUnmeasurable`, stale pairs, PAD failures, multi-face,
   and out-of-range `face_frac`; accepting clipped `Uncertain` including
@@ -326,3 +331,41 @@ fail-closed fallback bound:
   window even when a higher-mean clean frame is selected; absent/non-finite
   stats reset active streak/window state; and non-`Grey8` formats or
   non-converging streams fall back unchanged to the §7 fixed ceilings.
+
+## Amendment 2026-12-25: RGB tail retention during ROI settle
+
+Amends §7 (`drain_pair_for_roi_settle`). Because §2
+(`has_single_streaming_interface()`) restricts ROI writes to single-stream IR
+VideoControl functions that cannot perturb the independent RGB stream,
+discarding RGB frames non-retaining during settle forces Sample 2 to pay a full
+cold `RGB_BURST = 5` wait (`~671 ms` at `7.45 fps` on `04f2:b6bf`) even when
+fresh post-ROI RGB frames were just validated during settle:
+
+1. **Defensive entry clear and RGB-only tail retention:**
+   `drain_pair_for_roi_settle` clears retained frames on both `RgbSession` and
+   `IrSession` at entry via `finish_roi_settle` (in addition to callers'
+   pre-settle clears) and drains ready RGB frames through
+   `RgbSession::discard_frame_retaining()` instead of `discard_frame()`.
+   Retention reuses the ADR-0021 `DrainRetention` ring (bounded to
+   `RGB_BURST = 5`, front-trimmed by `MAX_RETAINED_FRAME_AGE = 500 ms`,
+   rollback valve `IRLUME_DRAIN_RETENTION=0`) while
+   `RoiSettleSummary.rgb_frames` continues counting every drained RGB frame.
+2. **IR remains strictly non-retaining:** IR frames during settle continue
+   through `IrSession::discard_frame_for_roi_settle` (`TrackedStream::next()`),
+   so Sample 2 always captures a fresh post-convergence IR burst.
+3. **Fail-closed cleanup and control precedence:** Any cancellation, deadline
+   expiry, IR privacy refusal, RGB/IR transport or continuity error, or panic
+   unwind inside `drain_pair_for_roi_settle` clears retained frames on both
+   streams before returning or unwinding. RGB and IR control checks merge via
+   `paired_processing::merge_checks` (`Preempted` takes precedence over
+   `DeadlineExpired`).
+4. **Iteration-0 freshness trimming and cross-spectrum skew:** Before a burst
+   commits its first contributor (`burst_started == false`),
+   `TrackedStream::pop_retained_probe_frame` front-trims any leading drain frame
+   that crossed `MAX_RETAINED_FRAME_AGE` (`500 ms`) after
+   `take_retained_probe_frames` (falling back cleanly to fresh dequeues if all
+   expired), while preserving the fail-closed `TimedOut` refusal once
+   `burst_started == true` so non-contiguous runs cannot be spliced mid-burst.
+   With `MAX_RETAINED_FRAME_AGE = 500 ms`, retained RGB frames (including
+   4-retained + 1-fresh bursts on `7.45 fps` cameras) remain well within
+   `MAX_CROSS_SPECTRUM_SKEW` (`3 s`) against Sample 2's fresh IR burst.

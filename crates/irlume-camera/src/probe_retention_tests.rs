@@ -628,7 +628,7 @@ fn ir_burst_reuses_retained_raw_yuyv_frames_through_latch_and_correlates_all_ten
     let mut contributors = Vec::with_capacity(IR_BURST);
     for _ in 0..IR_BURST {
         let retained_frame = ir
-            .pop_retained_probe_frame(&mut retained)
+            .pop_retained_probe_frame(&mut retained, !sequences.is_empty())
             .expect("retained boundary check passes");
         let (buf, bmeta, sequence, timestamp, frame_taken, rate_evidence) =
             if let Some(frame) = retained_frame.as_ref() {
@@ -734,10 +734,12 @@ fn ir_burst_reuses_retained_raw_yuyv_frames_through_latch_and_correlates_all_ten
     assert_eq!(bad_retained.len(), 5);
     let mut bad_latch =
         yuyv_exposure::YuyvContentLatch::new(yuyv_exposure::tests_support::limited_2x1());
+    let mut burst_started = false;
     while let Some(frame) = ir_bad
-        .pop_retained_probe_frame(&mut bad_retained)
+        .pop_retained_probe_frame(&mut bad_retained, burst_started)
         .expect("boundary check")
     {
+        burst_started = true;
         let _ = bad_latch.observe(frame.payload.as_slice());
     }
     assert!(
@@ -1231,7 +1233,7 @@ fn retained_ir_frames_recheck_live_privacy_boundary_before_delivery() {
         let mut retained = tracked.take_retained_probe_frames(std::time::Instant::now());
         assert_eq!(retained.len(), IR_BURST);
         let result: std::io::Result<()> = (|| {
-            let popped = tracked.pop_retained_probe_frame(&mut retained)?;
+            let popped = tracked.pop_retained_probe_frame(&mut retained, false)?;
             assert!(popped.is_some());
             tracked.check_dequeue_boundary()?;
             Ok(())

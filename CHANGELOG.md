@@ -29,6 +29,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Retain the freshest validated post-AE-warmup RGB tail during the ADR-0048
+  Face-AE ROI settle drain (`drain_pair_for_roi_settle`) via
+  `RgbSession::discard_frame_retaining()` (bounded to `RGB_BURST = 5`,
+  front-trimmed by `MAX_RETAINED_FRAME_AGE = 500 ms` including before a burst's
+  first contributor is committed in `pop_retained_probe_frame`, controlled by
+  `IRLUME_DRAIN_RETENTION=0`), avoiding a cold post-settle RGB burst wait on
+  slow concurrent RGB streams (`#1399`, `04f2:b6bf`) while keeping IR strictly
+  non-retaining so Sample 2 captures a fresh post-settle IR burst and clearing
+  both rings on entry and on any error, cancellation, privacy refusal, or
+  unwind (ADR-0048 §7, amendment 2026-12-25).
+
 - Exit the ADR-0048 Face-AE ROI settle drain (`drain_pair_for_roi_settle`)
   early on `Grey8` streams once raw face ROI clipping drops to `<= 5%` and luma
   stabilizes across two consecutive lit observations after the minimum

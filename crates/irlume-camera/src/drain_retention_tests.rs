@@ -194,16 +194,52 @@ fn drain_retention_refuses_expired_frames_after_the_burst_has_started() {
     let _lock = crate::testenv::env_lock();
     let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
     let device = "/dev/video-drain-delay";
-    let mut rgb = establish_full_window_raw_stream(contracts::StreamRole::Rgb, device, 60, 33_333);
+    let mut rgb = establish_full_window_raw_stream(contracts::StreamRole::Rgb, device, 80, 33_333);
     for _ in 0..RGB_BURST {
         drain_pair_frame_retaining(&mut rgb, device, true).unwrap();
     }
-    let mut batch = rgb.take_retained_probe_frames(std::time::Instant::now());
-    assert!(rgb.pop_retained_probe_frame(&mut batch).unwrap().is_some());
-    batch[0].observed_at =
+    let expired_at =
         std::time::Instant::now() - MAX_RETAINED_FRAME_AGE - std::time::Duration::from_millis(1);
-    assert!(rgb.pop_retained_probe_frame(&mut batch).is_err());
-    assert!(batch.is_empty());
+
+    // 1) Before any contributor is committed (`burst_started == false`), leading
+    //    frames that crossed `MAX_RETAINED_FRAME_AGE` after `take_retained_probe_frames`
+    //    front-trim cleanly so the burst starts from the remaining fresh tail.
+    let mut partial = rgb.take_retained_probe_frames(std::time::Instant::now());
+    let expected_first_fresh_seq = partial[2].sequence.raw();
+    partial[0].observed_at = expired_at;
+    partial[1].observed_at = expired_at;
+    let first = rgb
+        .pop_retained_probe_frame(&mut partial, false)
+        .expect("iteration-0 expiry must front-trim instead of erroring")
+        .expect("fresh tail remains after front-trimming 2 expired frames");
+    assert_eq!(first.sequence.raw(), expected_first_fresh_seq);
+    assert_eq!(partial.len(), RGB_BURST - 3);
+
+    // 2) Once the burst has started (`burst_started == true`), an expired next
+    //    drain frame fails closed with TimedOut and clears the remaining batch
+    //    so non-contiguous runs cannot be spliced mid-burst.
+    partial[0].observed_at = expired_at;
+    let Err(err) = rgb.pop_retained_probe_frame(&mut partial, true) else {
+        panic!("mid-burst expiry must fail closed");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(partial.is_empty());
+
+    // 3) If every retained frame crosses `MAX_RETAINED_FRAME_AGE` before
+    //    iteration 0, `pop_retained_probe_frame(..., false)` returns `Ok(None)`
+    //    so capture falls back cleanly to fresh dequeues without failing.
+    for _ in 0..3 {
+        drain_pair_frame_retaining(&mut rgb, device, true).unwrap();
+    }
+    let mut all_expired = rgb.take_retained_probe_frames(std::time::Instant::now());
+    for frame in &mut all_expired {
+        frame.observed_at = expired_at;
+    }
+    assert!(rgb
+        .pop_retained_probe_frame(&mut all_expired, false)
+        .expect("all-expired iteration-0 falls back cleanly")
+        .is_none());
+    assert!(all_expired.is_empty());
 }
 
 #[test]
@@ -933,4 +969,390 @@ fn paired_processing_revoke_on_drain_fault_preserves_revocation_under_peer_cance
     assert!(body.contains("revoke_on_drain_fault("));
     assert!(body.contains("rgb.invalidate_rate_evidence()"));
     assert!(body.contains("ir.invalidate_rate_evidence()"));
+}
+
+#[test]
+fn roi_settle_retains_rgb_tail_only_and_respects_cap_age_rollback_and_skew() {
+    let _lock = crate::testenv::env_lock();
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
+
+    let rgb_dev = "/dev/video-roi-settle-rgb-retain";
+    let ir_dev = "/dev/video-roi-settle-ir-nonretain";
+    let mut rgb = establish_full_window_raw_stream(contracts::StreamRole::Rgb, rgb_dev, 100, 33_333);
+    let mut ir = establish_full_window_raw_stream(contracts::StreamRole::Ir, ir_dev, 100, 66_667);
+
+    // Seed pre-ROI retained frames on both streams to verify entry clear wipes
+    // all pre-ROI frames before settle begins.
+    drain_pair_frame_retaining(&mut rgb, rgb_dev, true).unwrap();
+    drain_pair_frame_retaining(&mut ir, ir_dev, true).unwrap();
+    let pre_roi_rgb_seq = rgb.drain_retention.frames[0].sequence.raw();
+    assert_eq!(rgb.drain_retention.frames.len(), 1);
+    assert_eq!(ir.drain_retention.frames.len(), 1);
+
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(2);
+    let stats = |mean_luma, saturated_frac| {
+        Some(RoiSettleFrameStats {
+            mean_luma,
+            saturated_frac,
+        })
+    };
+    let lit_seq = [
+        (220.0, 0.25f32),
+        (190.0, 0.12),
+        (155.0, 0.03),
+        (153.5, 0.02),
+    ];
+    let mut ir_idx = 0usize;
+    let mut drained_rgb_seqs = Vec::new();
+    let mut pair = (&mut rgb, &mut ir);
+    let summary = finish_roi_settle(
+        &mut pair,
+        |(rgb, ir)| {
+            // `finish_roi_settle` clears both rings at entry before `run` starts.
+            assert!(rgb.drain_retention.frames.is_empty());
+            assert!(ir.drain_retention.frames.is_empty());
+            drain_pair_for_roi_settle_with(
+                true,
+                deadline,
+                || start,
+                || Ok(()),
+                |_| {
+                    drain_pair_frame_retaining(rgb, rgb_dev, true)?;
+                    drained_rgb_seqs.push(rgb.drain_retention.frames.back().unwrap().sequence.raw());
+                    Ok(1)
+                },
+                |_| {
+                    drain_pair_frame_timestamp_and_observe(ir, ir_dev, |_| ())?;
+                    let i = ir_idx;
+                    ir_idx += 1;
+                    if i % 2 == 0 {
+                        let (m, s) = lit_seq[(i / 2).min(lit_seq.len() - 1)];
+                        Ok(RoiSettleIrStep::Dequeued(
+                            Some(ir_metadata::Illumination::Lit),
+                            stats(m, s),
+                        ))
+                    } else {
+                        Ok(RoiSettleIrStep::Dequeued(
+                            Some(ir_metadata::Illumination::Dark),
+                            stats(20.0, 0.0),
+                        ))
+                    }
+                },
+            )
+        },
+        |(rgb, ir)| {
+            rgb.clear_retained_probe_frames();
+            ir.clear_retained_probe_frames();
+        },
+    )
+    .expect("ROI settle should converge cleanly");
+
+    // 7 IR steps + 1 post-loop RGB step = 8 total drained RGB frames; ring caps to 5 newest.
+    assert_eq!(summary.lit_frames, 4);
+    assert_eq!(summary.ir_frames, 7);
+    assert_eq!(summary.rgb_frames, 8);
+    assert_eq!(drained_rgb_seqs.len(), 8);
+    assert!(
+        ir.drain_retention.frames.is_empty()
+            && ir
+                .take_retained_probe_frames(std::time::Instant::now())
+                .is_empty(),
+        "IR retention must remain strictly empty after ROI settle"
+    );
+    assert_eq!(rgb.drain_retention.frames.len(), RGB_BURST);
+    let retained_seqs: Vec<u32> = rgb
+        .drain_retention
+        .frames
+        .iter()
+        .map(|f| f.sequence.raw())
+        .collect();
+    assert_eq!(
+        retained_seqs,
+        drained_rgb_seqs[drained_rgb_seqs.len() - RGB_BURST..],
+        "RGB drain_retention must hold only the freshest contiguous RGB_BURST tail"
+    );
+    assert!(!retained_seqs.contains(&pre_roi_rgb_seq));
+
+    // Sample 2 RGB burst consumes all 5 retained frames with zero extra dequeues.
+    let obs_before = rgb.observations;
+    let burst = capture_rgb_burst_from_stream(
+        &mut rgb,
+        RGB_BURST,
+        true,
+        rgb_dev,
+        *b"YUYV",
+        2,
+        1,
+        test_frame_binding(contracts::StreamRole::Rgb),
+        test_yuyv_2x1_format(),
+        || Ok(()),
+    )
+    .expect("post-settle RGB burst");
+    assert_eq!(burst.len(), RGB_BURST);
+    assert_eq!(rgb.observations, obs_before);
+
+    // Slow concurrent RGB (04f2:b6bf ~7.45 fps = 134_228 us/frame): 5 retained frames span
+    // 536 ms (> MAX_RETAINED_FRAME_AGE = 500 ms), so the leading stale frame front-trims cleanly
+    // leaving 4 fresh frames; Sample 2's end-to-end `capture_rgb_burst_from_stream` dequeues
+    // exactly 1 fresh frame, passes `median_frame` aggregate provenance continuity, and overlaps
+    // a fresh post-settle IR burst (keeping skew well below the 3 s concurrent limit).
+    let slow_dev = "/dev/video-roi-settle-slow-rgb";
+    let mut slow_rgb = establish_full_window_raw_stream(
+        contracts::StreamRole::Rgb,
+        slow_dev,
+        80,
+        134_228,
+    );
+    for _ in 0..RGB_BURST {
+        drain_pair_frame_retaining(&mut slow_rgb, slow_dev, true).unwrap();
+    }
+    let settle_end = std::time::Instant::now();
+    let frame_step = std::time::Duration::from_millis(134);
+    let newest_at = settle_end - std::time::Duration::from_millis(20);
+    for (idx, frame) in slow_rgb.drain_retention.frames.iter_mut().enumerate() {
+        let back_steps = u32::try_from(RGB_BURST - 1 - idx).unwrap();
+        frame.observed_at = newest_at - frame_step * back_steps;
+    }
+    let slow_obs_before = slow_rgb.observations;
+    let slow_burst = capture_rgb_burst_from_stream(
+        &mut slow_rgb,
+        RGB_BURST,
+        true,
+        slow_dev,
+        *b"YUYV",
+        2,
+        1,
+        test_frame_binding(contracts::StreamRole::Rgb),
+        test_yuyv_2x1_format(),
+        || Ok(()),
+    )
+    .expect("7.45 fps 4-retained + 1-fresh RGB burst must succeed");
+    assert_eq!(slow_burst.len(), RGB_BURST);
+    assert_eq!(
+        slow_rgb.observations,
+        slow_obs_before + 1,
+        "7.45 fps 5-frame ring must front-trim the 556 ms oldest frame and dequeue exactly 1 fresh frame"
+    );
+    let slow_median = median_frame(slow_burst)
+        .expect("4-retained + 1-fresh burst must satisfy AggregateFrameProvenance continuity");
+    assert!(slow_median.provenance().is_continuous());
+    let rgb_with_one_fresh = CaptureWindow {
+        start: slow_median.captured.start,
+        end: settle_end + std::time::Duration::from_millis(114),
+    };
+    let fresh_ir = CaptureWindow {
+        start: settle_end + std::time::Duration::from_millis(67),
+        end: settle_end + std::time::Duration::from_millis(400),
+    };
+    assert_eq!(
+        rgb_with_one_fresh.gap_to(fresh_ir),
+        std::time::Duration::ZERO,
+        "4 retained + 1 fresh 7.45 fps RGB frames overlap the fresh post-settle IR burst"
+    );
+    // Even if all 5 retained frames fit in 500 ms at the exact age limit and IR takes 200 ms
+    // for its first frame, skew stays bounded to 700 ms (<< 3_000 ms concurrent limit).
+    let max_age_rgb = CaptureWindow {
+        start: settle_end - MAX_RETAINED_FRAME_AGE,
+        end: settle_end - MAX_RETAINED_FRAME_AGE,
+    };
+    let worst_ir = CaptureWindow {
+        start: settle_end + std::time::Duration::from_millis(200),
+        end: settle_end + std::time::Duration::from_millis(600),
+    };
+    assert_eq!(
+        max_age_rgb.gap_to(worst_ir),
+        MAX_RETAINED_FRAME_AGE + std::time::Duration::from_millis(200)
+    );
+    assert!(max_age_rgb.gap_to(worst_ir) < std::time::Duration::from_secs(3));
+
+    // Rollback valve `IRLUME_DRAIN_RETENTION=0` suppresses RGB retention during settle while
+    // keeping `summary.rgb_frames` exact.
+    let _drain_off = crate::testenv::EnvGuard::set("IRLUME_DRAIN_RETENTION", "0");
+    let off_dev = "/dev/video-roi-settle-rgb-off";
+    let mut off_rgb =
+        establish_full_window_raw_stream(contracts::StreamRole::Rgb, off_dev, 80, 33_333);
+    let mut off_ir =
+        establish_full_window_raw_stream(contracts::StreamRole::Ir, ir_dev, 80, 66_667);
+    let mut off_pair = (&mut off_rgb, &mut off_ir);
+    let off_summary = finish_roi_settle(
+        &mut off_pair,
+        |(rgb, ir)| {
+            drain_pair_for_roi_settle_with(
+                false,
+                deadline,
+                || start,
+                || Ok(()),
+                |_| {
+                    drain_pair_frame_retaining(rgb, off_dev, true)?;
+                    Ok(1)
+                },
+                |_| {
+                    drain_pair_frame_timestamp_and_observe(ir, ir_dev, |_| ())?;
+                    Ok(RoiSettleIrStep::Dequeued(None, stats(150.0, 0.01)))
+                },
+            )
+        },
+        |(rgb, ir)| {
+            rgb.clear_retained_probe_frames();
+            ir.clear_retained_probe_frames();
+        },
+    )
+    .expect("settle succeeds with IRLUME_DRAIN_RETENTION=0");
+    assert_eq!(off_summary.ir_frames, 9);
+    assert_eq!(off_summary.rgb_frames, 10);
+    assert!(off_rgb.drain_retention.frames.is_empty());
+    assert!(off_ir.drain_retention.frames.is_empty());
+}
+
+#[test]
+fn roi_settle_clears_rgb_retention_on_cancel_deadline_privacy_transport_and_unwind() {
+    let _lock = crate::testenv::env_lock();
+    let _drain = crate::testenv::EnvGuard::unset("IRLUME_DRAIN_RETENTION");
+
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(2);
+    let rgb_dev = "/dev/video-roi-settle-err-rgb";
+    let ir_dev = "/dev/video-roi-settle-err-ir";
+
+    // Helper: retain 3 RGB frames, then fail via `ir_or_control_fault`.
+    enum FaultCase {
+        CancelMidLoop,
+        CancelAfterFinalRgb,
+        DeadlineMidLoop,
+        IrPrivacyRefusal,
+        IrTransportError,
+        RgbSequenceGap,
+        PanicUnwind,
+    }
+
+    for case in [
+        FaultCase::CancelMidLoop,
+        FaultCase::CancelAfterFinalRgb,
+        FaultCase::DeadlineMidLoop,
+        FaultCase::IrPrivacyRefusal,
+        FaultCase::IrTransportError,
+        FaultCase::RgbSequenceGap,
+        FaultCase::PanicUnwind,
+    ] {
+        let mut rgb = match case {
+            FaultCase::RgbSequenceGap => {
+                let mut fixture =
+                    RawPayloadContinuityFixture::new(*b"YUYV", 2, 1, 4, 60, 33_333, |seq| {
+                        vec![(seq % 200) as u8, 128, (seq % 200) as u8, 128]
+                    });
+                // Introduce a sequence skip on the 4th drained frame after the 31-frame rate fill.
+                if let Some((_, meta)) = fixture.frames.get_mut(34) {
+                    meta.sequence += 1;
+                }
+                let mut s = TrackedStream::new(fixture, role_config(contracts::StreamRole::Rgb));
+                s.fill_rate_evidence().unwrap();
+                s
+            }
+            _ => establish_full_window_raw_stream(contracts::StreamRole::Rgb, rgb_dev, 80, 33_333),
+        };
+        let mut ir =
+            establish_full_window_raw_stream(contracts::StreamRole::Ir, ir_dev, 80, 66_667);
+
+        let rgb_steps = std::cell::Cell::new(0u32);
+        let ir_steps = std::cell::Cell::new(0u32);
+        let post_loop_rgb_ran = std::cell::Cell::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut pair = (&mut rgb, &mut ir);
+            finish_roi_settle(
+                &mut pair,
+                |(rgb, ir)| {
+                    drain_pair_for_roi_settle_with(
+                        true,
+                        deadline,
+                        || start,
+                        || {
+                            match case {
+                                FaultCase::CancelMidLoop if rgb_steps.get() >= 3 => {
+                                    return Err(Error::Preempted("cancelled mid-settle".into()));
+                                }
+                                FaultCase::DeadlineMidLoop if rgb_steps.get() >= 3 => {
+                                    return Err(Error::DeadlineExpired);
+                                }
+                                FaultCase::CancelAfterFinalRgb if post_loop_rgb_ran.get() => {
+                                    return Err(Error::Preempted(
+                                        "cancelled after final rgb drain".into(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        },
+                        |_| {
+                            if ir_steps.get() >= 4 {
+                                post_loop_rgb_ran.set(true);
+                            }
+                            drain_pair_frame_retaining(rgb, rgb_dev, true)?;
+                            rgb_steps.set(rgb_steps.get() + 1);
+                            Ok(1)
+                        },
+                        |_| {
+                            ir_steps.set(ir_steps.get() + 1);
+                            match case {
+                                FaultCase::IrPrivacyRefusal if rgb_steps.get() >= 3 => {
+                                    return Err(Error::PrivacyShutter(
+                                        "ir privacy shutter engaged".into(),
+                                    ));
+                                }
+                                FaultCase::IrTransportError if rgb_steps.get() >= 3 => {
+                                    return Err(Error::Hardware("ir transport fault".into()));
+                                }
+                                FaultCase::PanicUnwind if rgb_steps.get() >= 3 => {
+                                    panic!("simulated unwind mid-settle");
+                                }
+                                _ => {}
+                            }
+                            drain_pair_frame_timestamp_and_observe(ir, ir_dev, |_| ())?;
+                            Ok(RoiSettleIrStep::Dequeued(
+                                Some(ir_metadata::Illumination::Lit),
+                                Some(RoiSettleFrameStats {
+                                    mean_luma: 150.0,
+                                    saturated_frac: 0.01,
+                                }),
+                            ))
+                        },
+                    )
+                },
+                |(rgb, ir)| {
+                    rgb.clear_retained_probe_frames();
+                    ir.clear_retained_probe_frames();
+                },
+            )
+        }));
+
+        match case {
+            FaultCase::CancelMidLoop | FaultCase::CancelAfterFinalRgb => {
+                assert!(matches!(outcome, Ok(Err(Error::Preempted(_)))));
+            }
+            FaultCase::DeadlineMidLoop => {
+                assert!(matches!(outcome, Ok(Err(Error::DeadlineExpired))));
+            }
+            FaultCase::IrPrivacyRefusal => {
+                assert!(matches!(outcome, Ok(Err(Error::PrivacyShutter(_)))));
+            }
+            FaultCase::IrTransportError | FaultCase::RgbSequenceGap => {
+                assert!(matches!(outcome, Ok(Err(Error::Hardware(_)))));
+            }
+            FaultCase::PanicUnwind => {
+                assert!(outcome.is_err());
+            }
+        }
+        assert!(
+            rgb_steps.get() >= 3,
+            "fault must trigger only after RGB retained frames were populated"
+        );
+        assert!(
+            rgb.drain_retention.frames.is_empty(),
+            "failed or aborted ROI settle must leave RGB drain_retention empty"
+        );
+        assert!(
+            ir.drain_retention.frames.is_empty(),
+            "failed or aborted ROI settle must leave IR drain_retention empty"
+        );
+    }
 }

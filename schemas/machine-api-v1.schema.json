@@ -1851,6 +1851,88 @@
         },
         "evidence": {
           "$ref": "#/$defs/cameraStreamRateEvidence"
+        },
+        "rgb_controls": {
+          "type": "array",
+          "description": "Read-only pre-tuning snapshot of the seven tuned RGB V4L2 controls probed before session control writes; omitted for IR, when RGB could not be opened or probed, or by older daemons.",
+          "items": {
+            "$ref": "#/$defs/rgbControlDiagnostic"
+          }
+        }
+      }
+    },
+    "rgbControlDiagnostic": {
+      "type": "object",
+      "description": "Share-safe read-only pre-tuning snapshot of one tuned RGB V4L2 control.",
+      "required": [
+        "key",
+        "kind",
+        "current",
+        "default",
+        "minimum",
+        "maximum",
+        "step"
+      ],
+      "properties": {
+        "key": {
+          "enum": [
+            "blc",
+            "ae",
+            "ae_prio",
+            "plf",
+            "awb",
+            "af",
+            "zoom"
+          ],
+          "description": "Short symbolic V4L2 RGB control key."
+        },
+        "kind": {
+          "enum": [
+            "integer",
+            "boolean",
+            "menu",
+            "other"
+          ],
+          "description": "Symbolic V4L2 control type reported by VIDIOC_QUERY_EXT_CTRL."
+        },
+        "current": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Pre-tuning control value (0 or 1 for booleans), or null when unreadable."
+        },
+        "default": {
+          "type": "integer",
+          "description": "Driver-advertised default value."
+        },
+        "minimum": {
+          "type": "integer",
+          "description": "Inclusive lower bound."
+        },
+        "maximum": {
+          "type": "integer",
+          "description": "Inclusive upper bound."
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Control step size."
+        },
+        "flags": {
+          "type": "array",
+          "description": "Write-blocking or diagnostic V4L2 control flags; omitted when empty.",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "disabled",
+              "grabbed",
+              "ro",
+              "inactive",
+              "wo",
+              "payload"
+            ]
+          }
         }
       }
     },

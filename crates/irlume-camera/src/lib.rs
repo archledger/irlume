@@ -9700,21 +9700,37 @@ fn same_domain_skew_us(
 }
 
 /// Run one bounded, gated, unamortized diagnostic capture on an RGB node and
-/// return the enriched delivered-rate evidence.
+/// return the enriched delivered-rate result together with pre-tuning RGB
+/// control diagnostics probed read-only before session control writes.
 fn diagnose_rgb_rate_with_options(
     device: &str,
     forced_format: Option<[u8; 4]>,
     control: &CaptureControl,
-) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
-    control.check()?;
+) -> (
+    irlume_common::Result<irlume_common::CameraStreamRateEvidence>,
+    Option<Vec<irlume_common::RgbControlDiagnostic>>,
+) {
+    if let Err(err) = control.check() {
+        return (Err(err), None);
+    }
     let open_started = std::time::Instant::now();
-    let camera = RgbCamera::open_with_format(device, forced_format)?;
+    let camera = match RgbCamera::open_with_format(device, forced_format) {
+        Ok(camera) => camera,
+        Err(err) => return (Err(err), None),
+    };
     let open_dur = open_started.elapsed();
+    if let Err(err) = control.check() {
+        return (Err(err), None);
+    }
+    let rgb_controls = rgb_controls::probe_rgb_control_diagnostics(&camera);
     let fourcc = fourcc_str(&camera.chosen);
     let width = camera.width;
     let height = camera.height;
     let session_started = std::time::Instant::now();
-    let mut session = camera.session_unamortized_with_control(control)?;
+    let mut session = match camera.session_unamortized_with_control(control) {
+        Ok(session) => session,
+        Err(err) => return (Err(err), rgb_controls),
+    };
     let session_dur = session_started.elapsed();
     session.disable_rate_amortization();
     let raw = session.burst(1).and_then(|frames| {
@@ -9724,7 +9740,8 @@ fn diagnose_rgb_rate_with_options(
         Ok(rate_evidence_to_common(&frame.provenance().rate_evidence()))
     });
     let timing = session.diagnostic_timing_metrics(open_dur.saturating_add(session_dur));
-    enrich_rate_evidence(raw, &fourcc, width, height, 0, timing)
+    let evidence = enrich_rate_evidence(raw, &fourcc, width, height, 0, timing);
+    (evidence, rgb_controls)
 }
 
 /// One bounded, gated, unamortized diagnostic capture on an IR node.
@@ -9771,16 +9788,19 @@ fn role_diagnostic(
             }
             .into(),
             evidence: Some(evidence),
+            rgb_controls: None,
         },
         Err(Error::DeliveredRate(evidence)) => irlume_common::CameraRoleDiagnostic {
             known,
             state: "fail".into(),
             evidence: Some(*evidence),
+            rgb_controls: None,
         },
         Err(_) => irlume_common::CameraRoleDiagnostic {
             known,
             state: "unknown".into(),
             evidence: None,
+            rgb_controls: None,
         },
     }
 }
@@ -9829,11 +9849,10 @@ fn diagnose_sequential_pair(
     control: &CaptureControl,
 ) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
     control.check()?;
-    let rgb_res = propagate_diagnostic_error(
-        diagnose_rgb_rate_with_options(rgb, forced_format, control),
-        propagate_policy,
-    )?;
-    let rgb_diag = role_diagnostic(true, rgb_res);
+    let (rgb_raw, rgb_controls) = diagnose_rgb_rate_with_options(rgb, forced_format, control);
+    let rgb_res = propagate_diagnostic_error(rgb_raw, propagate_policy)?;
+    let mut rgb_diag = role_diagnostic(true, rgb_res);
+    rgb_diag.rgb_controls = rgb_controls;
     control.check()?;
     let (ir_diag, illumination) = match ir {
         Some(node) => {
@@ -9852,6 +9871,7 @@ fn diagnose_sequential_pair(
                 known: false,
                 state: "missing".into(),
                 evidence: None,
+                rgb_controls: None,
             },
             None,
         ),
@@ -9880,21 +9900,26 @@ fn diagnose_concurrent_pair(
         known: true,
         state: "unknown".into(),
         evidence: None,
+        rgb_controls: None,
     };
-    let unknown_report = |illumination| irlume_common::CameraDiagnosticsReport {
-        rgb: unknown_role(),
-        ir: unknown_role(),
-        skew_us: None,
-        capture_strategy: "concurrent".into(),
-        illumination,
-        comparisons: Vec::new(),
+    let unknown_report = |illumination, rgb_controls| {
+        let mut rgb = unknown_role();
+        rgb.rgb_controls = rgb_controls;
+        irlume_common::CameraDiagnosticsReport {
+            rgb,
+            ir: unknown_role(),
+            skew_us: None,
+            capture_strategy: "concurrent".into(),
+            illumination,
+            comparisons: Vec::new(),
+        }
     };
     let (lease, owned_operation) = match lease::active_permit(rgb) {
         Ok(Some(active)) => match active.require_endpoint(ir) {
             Ok(()) => (active, None),
             Err(_) => {
                 control.check()?;
-                return Ok(unknown_report(None));
+                return Ok(unknown_report(None, None));
             }
         },
         Ok(None) => {
@@ -9906,7 +9931,7 @@ fn diagnose_concurrent_pair(
                 Ok(operation) => operation,
                 Err(_) => {
                     control.check()?;
-                    return Ok(unknown_report(None));
+                    return Ok(unknown_report(None, None));
                 }
             };
             let lease = operation.lease().clone();
@@ -9914,7 +9939,7 @@ fn diagnose_concurrent_pair(
         }
         Err(_) => {
             control.check()?;
-            return Ok(unknown_report(None));
+            return Ok(unknown_report(None, None));
         }
     };
     control.check()?;
@@ -9934,11 +9959,12 @@ fn diagnose_concurrent_pair(
         Err(_) => {
             drop(owned_operation);
             control.check()?;
-            return Ok(unknown_report(None));
+            return Ok(unknown_report(None, None));
         }
     };
     let rgb_open_dur = rgb_open_started.elapsed();
     control.check()?;
+    let rgb_controls = rgb_controls::probe_rgb_control_diagnostics(&rgb_cam);
     let ir_open_started = std::time::Instant::now();
     let open_ir = lease
         .require_endpoint(ir)
@@ -9956,7 +9982,7 @@ fn diagnose_concurrent_pair(
             drop(rgb_cam);
             drop(owned_operation);
             control.check()?;
-            return Ok(unknown_report(None));
+            return Ok(unknown_report(None, rgb_controls));
         }
     };
     let ir_open_dur = ir_open_started.elapsed();
@@ -9976,7 +10002,10 @@ fn diagnose_concurrent_pair(
             Ok(session) => session,
             Err(_) => {
                 control.check()?;
-                return Ok(unknown_report(Some(illumination_state(presence, None))));
+                return Ok(unknown_report(
+                    Some(illumination_state(presence, None)),
+                    rgb_controls,
+                ));
             }
         };
     let rgb_session_dur = rgb_session_started.elapsed();
@@ -9988,7 +10017,10 @@ fn diagnose_concurrent_pair(
         Err(_) => {
             drop(rs);
             control.check()?;
-            return Ok(unknown_report(Some(illumination_state(presence, None))));
+            return Ok(unknown_report(
+                Some(illumination_state(presence, None)),
+                rgb_controls,
+            ));
         }
     };
     rs.disable_rate_amortization();
@@ -10000,7 +10032,10 @@ fn diagnose_concurrent_pair(
         irlume_common::dlog!("concurrent diagnostics pair rate establishment failed: {err}");
         let _ = propagate_diagnostic_error::<()>(Err(err), false)?;
         control.check()?;
-        return Ok(unknown_report(Some(illumination_state(presence, None))));
+        return Ok(unknown_report(
+            Some(illumination_state(presence, None)),
+            rgb_controls,
+        ));
     }
 
     let (rgb_raw, ir_raw) = capture_pair_with(
@@ -10067,7 +10102,8 @@ fn diagnose_concurrent_pair(
             None,
         ),
     };
-    let rgb_diag = role_diagnostic(true, rgb_enriched);
+    let mut rgb_diag = role_diagnostic(true, rgb_enriched);
+    rgb_diag.rgb_controls = rgb_controls;
     let ir_diag = role_diagnostic(true, ir_enriched);
     let skew_us = same_domain_skew_us(&rgb_diag, &ir_diag);
     Ok(irlume_common::CameraDiagnosticsReport {
@@ -10313,6 +10349,7 @@ pub fn split_camera_rate_diagnostics_with_options(
             known: true,
             state: "unknown".into(),
             evidence: None,
+            rgb_controls: None,
         })
     };
     let operation = match lease::acquire_split_camera_operation(
@@ -10363,6 +10400,7 @@ pub fn split_camera_rate_diagnostics(pair: &SplitPair) -> irlume_common::CameraD
             known: true,
             state: "unknown".into(),
             evidence: None,
+            rgb_controls: None,
         })
     })
 }
@@ -10402,6 +10440,7 @@ pub fn camera_rate_diagnostics_in_split_operation_with_options(
             known: true,
             state: "unknown".into(),
             evidence: None,
+            rgb_controls: None,
         })
     };
     if !operation.lease().is_split_pair()
@@ -10457,6 +10496,7 @@ pub fn camera_rate_diagnostics_in_split_operation(
             known: true,
             state: "unknown".into(),
             evidence: None,
+            rgb_controls: None,
         })
     })
 }
@@ -36606,6 +36646,84 @@ mod tests {
                 "log_rgb_control_snapshot must run BEFORE {apply_call}"
             );
         }
+
+        let probe_diag_fn = source_body(
+            rgb_controls,
+            "\npub(crate) fn probe_rgb_control_diagnostics(",
+        );
+        let probe_diag_compact: String = source_code_lines(probe_diag_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let lease_pos = probe_diag_compact
+            .find("cam.lease.require_endpoint(&cam.device)")
+            .expect("probe_rgb_control_diagnostics must verify lease endpoint first");
+        let diag_probe_pos = probe_diag_compact
+            .find("probe_rgb_controls(&cam.dev)")
+            .expect("probe_rgb_control_diagnostics must call probe_rgb_controls(&cam.dev)");
+        assert!(
+            lease_pos < diag_probe_pos,
+            "lease check must precede probe_rgb_controls in probe_rgb_control_diagnostics"
+        );
+
+        let seq_fn = source_body(lib, "\nfn diagnose_rgb_rate_with_options(");
+        let seq_compact: String = source_code_lines(seq_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let seq_open_dur = seq_compact
+            .find("letopen_dur=open_started.elapsed();")
+            .expect("diagnose_rgb_rate_with_options must capture open_dur");
+        let seq_post_open_check = seq_compact[seq_open_dur..]
+            .find("control.check()")
+            .map(|offset| seq_open_dur + offset)
+            .expect("diagnose_rgb_rate_with_options must recheck control.check() after open_dur");
+        let seq_probe = seq_compact
+            .find("rgb_controls::probe_rgb_control_diagnostics(&camera)")
+            .expect("diagnose_rgb_rate_with_options must probe rgb_controls");
+        let seq_session_started = seq_compact
+            .find("letsession_started=std::time::Instant::now();")
+            .expect("diagnose_rgb_rate_with_options must start session_started timer");
+        let seq_session = seq_compact
+            .find("camera.session_unamortized_with_control(control)")
+            .expect("diagnose_rgb_rate_with_options must start unamortized session");
+        assert!(
+            seq_open_dur < seq_post_open_check
+                && seq_post_open_check < seq_probe
+                && seq_probe < seq_session_started
+                && seq_session_started < seq_session,
+            "sequential diagnostics must check control after open_dur and probe rgb_controls before session_started and session_unamortized_with_control"
+        );
+
+        let conc_fn = source_body(lib, "\nfn diagnose_concurrent_pair(");
+        let conc_compact: String = source_code_lines(conc_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let conc_open_dur = conc_compact
+            .find("letrgb_open_dur=rgb_open_started.elapsed();")
+            .expect("diagnose_concurrent_pair must capture rgb_open_dur");
+        let conc_post_open_check = conc_compact[conc_open_dur..]
+            .find("control.check()?")
+            .map(|offset| conc_open_dur + offset)
+            .expect("diagnose_concurrent_pair must recheck control.check()? after rgb_open_dur");
+        let conc_probe = conc_compact
+            .find("rgb_controls::probe_rgb_control_diagnostics(&rgb_cam)")
+            .expect("diagnose_concurrent_pair must probe rgb_controls");
+        let conc_ir_open_started = conc_compact
+            .find("letir_open_started=std::time::Instant::now();")
+            .expect("diagnose_concurrent_pair must start ir_open_started timer");
+        let conc_session_started = conc_compact
+            .find("letrgb_session_started=std::time::Instant::now();")
+            .expect("diagnose_concurrent_pair must start rgb_session_started timer");
+        let conc_session = conc_compact
+            .find("rgb_cam.session_unamortized_with_control(control)")
+            .expect("diagnose_concurrent_pair must start unamortized RGB session");
+        assert!(
+            conc_open_dur < conc_post_open_check
+                && conc_post_open_check < conc_probe
+                && conc_probe < conc_ir_open_started
+                && conc_probe < conc_session_started
+                && conc_session_started < conc_session,
+            "concurrent diagnostics must check control after rgb_open_dur and probe rgb_controls before ir_open_started, rgb_session_started, and session_unamortized_with_control"
+        );
     }
 
     #[test]

@@ -369,8 +369,62 @@ class ContractTests(unittest.TestCase):
         with_capture_stats["illumination"]["metadata_inverted"] = True
         self.assertEqual(validate(envelope(with_capture_stats)), [])
 
-        # 4c. Published (non-strict) schema must keep both cameraIlluminationState
-        # and cameraCaptureStats open to additive contract-1 fields.
+        # 4b2. Additive pre-tuning rgb_controls on RGB role (populated and empty).
+        sample_rgb_controls = [
+            {
+                "key": "blc",
+                "kind": "integer",
+                "current": 1,
+                "default": 1,
+                "minimum": 0,
+                "maximum": 2,
+                "step": 1,
+            },
+            {
+                "key": "ae",
+                "kind": "menu",
+                "current": 3,
+                "default": 3,
+                "minimum": 0,
+                "maximum": 3,
+                "step": 1,
+            },
+            {
+                "key": "ae_prio",
+                "kind": "boolean",
+                "current": 1,
+                "default": 0,
+                "minimum": 0,
+                "maximum": 1,
+                "step": 1,
+            },
+            {
+                "key": "af",
+                "kind": "boolean",
+                "current": None,
+                "default": 1,
+                "minimum": 0,
+                "maximum": 1,
+                "step": 1,
+                "flags": ["disabled", "grabbed"],
+            },
+        ]
+        with_rgb_controls = copy.deepcopy(single)
+        with_rgb_controls["rgb"]["rgb_controls"] = sample_rgb_controls
+        self.assertEqual(validate(envelope(with_rgb_controls)), [])
+
+        with_empty_rgb_controls = copy.deepcopy(single)
+        with_empty_rgb_controls["rgb"]["rgb_controls"] = []
+        self.assertEqual(validate(envelope(with_empty_rgb_controls)), [])
+
+        compare_with_controls = copy.deepcopy(compare)
+        compare_with_controls["rgb"]["rgb_controls"] = sample_rgb_controls
+        compare_with_controls["comparisons"][0]["rgb"]["rgb_controls"] = sample_rgb_controls
+        compare_with_controls["comparisons"][1]["rgb"]["rgb_controls"] = sample_rgb_controls
+        self.assertEqual(validate(envelope(compare_with_controls)), [])
+
+        # 4c. Published (non-strict) schema must keep cameraIlluminationState,
+        # cameraCaptureStats, and rgbControlDiagnostic open to additive contract-1 fields.
         validate_open, open_note = CONFORMANCE.load_validator(
             ROOT / "schemas/machine-api-v1.schema.json", strict=False
         )
@@ -378,11 +432,79 @@ class ContractTests(unittest.TestCase):
         open_additive = copy.deepcopy(with_capture_stats)
         open_additive["illumination"]["unknown_flag"] = True
         open_additive["illumination"]["capture_stats"]["future_metric"] = 1
+        open_additive["rgb"]["rgb_controls"] = [
+            {**sample_rgb_controls[0], "future_meta": "ok"}
+        ]
         self.assertEqual(validate_open(envelope(open_additive)), [])
 
         # 5. Strict schema must reject extra/privacy-leaking fields and malformed types.
         invalid_cases = [
             {**rgb_only, "device": "/dev/video0"},
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "device": "/dev/video0"}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "name": "Backlight Compensation"}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "key": "brightness"}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "kind": "string"}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "step": -1}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "flags": ["bogus"]}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [{**sample_rgb_controls[0], "flags": ["ro", "ro"]}],
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    **single["rgb"],
+                    "rgb_controls": [
+                        {
+                            "key": "blc",
+                            "kind": "integer",
+                            "current": 1,
+                            "minimum": 0,
+                            "maximum": 2,
+                            "step": 1,
+                        }
+                    ],
+                },
+            },
             {
                 **single,
                 "rgb": {

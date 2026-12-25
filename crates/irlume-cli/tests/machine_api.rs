@@ -2183,4 +2183,212 @@ fn camera_diagnostics_json_surfaces_additive_startup_and_warmup_and_survives_old
     assert!(ev2.get("startup_ms").is_none(), "{ev2}");
     assert!(ev2.get("ae_warmup_frames").is_none(), "{ev2}");
     assert!(ev2.get("ae_warmup_ms").is_none(), "{ev2}");
+    assert!(doc2["data"]["rgb"].get("rgb_controls").is_none());
+    assert!(doc2["data"]["ir"].get("rgb_controls").is_none());
+}
+
+#[test]
+fn camera_diagnostics_json_and_human_surface_additive_rgb_controls_and_survive_older_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir =
+        std::env::temp_dir().join(format!("irlume-diag-rgb-ctrls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let sock = runtime_dir.join("rgb-ctrls.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "\"CameraDiagnostics\"");
+            let reply = serde_json::json!({
+                "CameraDiagnostics": {
+                    "rgb": {
+                        "known": true,
+                        "state": "measured",
+                        "evidence": {
+                            "role": "rgb",
+                            "requested_num": 1, "requested_den": 30,
+                            "accepted_num": 1, "accepted_den": 30,
+                            "floor_num": 15, "floor_den": 2,
+                            "tolerance_percent": 98,
+                            "window_count": 30, "window_span_us": 1_000_000,
+                            "delivered_num": 30, "delivered_den": 1,
+                            "meets_floor": true,
+                            "sequence_gap": 0, "cumulative_drops": 0,
+                            "clock": "monotonic", "source": "end_of_frame",
+                            "latest_timestamp_us": 4_000_000, "stream_epoch": 1,
+                            "fourcc": "YUYV", "width": 640, "height": 480
+                        },
+                        "rgb_controls": [
+                            {
+                                "key": "blc",
+                                "kind": "integer",
+                                "current": 1,
+                                "default": 1,
+                                "minimum": 0,
+                                "maximum": 2,
+                                "step": 1
+                            },
+                            {
+                                "key": "ae_prio",
+                                "kind": "boolean",
+                                "current": 1,
+                                "default": 0,
+                                "minimum": 0,
+                                "maximum": 1,
+                                "step": 1
+                            },
+                            {
+                                "key": "af",
+                                "kind": "boolean",
+                                "current": null,
+                                "default": 1,
+                                "minimum": 0,
+                                "maximum": 1,
+                                "step": 1,
+                                "flags": ["disabled", "grabbed"]
+                            }
+                        ]
+                    },
+                    "ir": { "known": false, "state": "missing" },
+                    "skew_us": null,
+                    "capture_strategy": "burst",
+                    "illumination": null
+                }
+            });
+            writeln!(conn, "{reply}").unwrap();
+        }
+    });
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &sock)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let ctrls = doc["data"]["rgb"]["rgb_controls"].as_array().unwrap();
+    assert_eq!(ctrls.len(), 3);
+    assert_eq!(ctrls[0]["key"], "blc");
+    assert_eq!(ctrls[0]["kind"], "integer");
+    assert_eq!(ctrls[0]["current"], 1);
+    assert!(ctrls[0].get("flags").is_none());
+    assert_eq!(ctrls[2]["key"], "af");
+    assert!(ctrls[2]["current"].is_null());
+    assert_eq!(
+        ctrls[2]["flags"],
+        serde_json::json!(["disabled", "grabbed"])
+    );
+    assert!(doc["data"]["ir"].get("rgb_controls").is_none());
+
+    let human_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics"])
+        .env("IRLUME_SOCKET", &sock)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        human_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human.contains(
+            "  RGB controls (pre-tune): blc=1(def=1,0..=2) ae_prio=1(def=0,0..=1) af=?(def=1,0..=1,flags=disabled|grabbed)\n"
+        ),
+        "{human}"
+    );
+    assert!(!human.contains("/dev/video"));
+    assert!(!human.contains('\u{2014}'));
+
+    // Older daemon omitting rgb_controls: both --json and human mode succeed
+    // cleanly without emitting rgb_controls or the pre-tune human line.
+    let legacy_sock = runtime_dir.join("legacy-rgb-ctrls.sock");
+    let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
+    let legacy_server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = legacy_listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "\"CameraDiagnostics\"");
+            let reply = serde_json::json!({
+                "CameraDiagnostics": {
+                    "rgb": {
+                        "known": true,
+                        "state": "measured",
+                        "evidence": {
+                            "role": "rgb",
+                            "requested_num": 1, "requested_den": 30,
+                            "accepted_num": 1, "accepted_den": 30,
+                            "floor_num": 15, "floor_den": 2,
+                            "tolerance_percent": 98,
+                            "window_count": 30, "window_span_us": 1_000_000,
+                            "delivered_num": 30, "delivered_den": 1,
+                            "meets_floor": true,
+                            "sequence_gap": 0, "cumulative_drops": 0,
+                            "clock": "monotonic", "source": "end_of_frame",
+                            "latest_timestamp_us": 4_000_000, "stream_epoch": 1
+                        }
+                    },
+                    "ir": { "known": false, "state": "missing" },
+                    "skew_us": null,
+                    "capture_strategy": "burst",
+                    "illumination": null
+                }
+            });
+            writeln!(conn, "{reply}").unwrap();
+        }
+    });
+
+    let legacy_json_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &legacy_sock)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    assert!(
+        legacy_json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&legacy_json_out.stderr)
+    );
+    let legacy_doc: Value = serde_json::from_slice(&legacy_json_out.stdout).unwrap();
+    assert!(legacy_doc["data"]["rgb"].get("rgb_controls").is_none());
+    assert!(legacy_doc["data"]["ir"].get("rgb_controls").is_none());
+
+    let legacy_human_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics"])
+        .env("IRLUME_SOCKET", &legacy_sock)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    legacy_server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    assert!(
+        legacy_human_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&legacy_human_out.stderr)
+    );
+    let legacy_human = String::from_utf8_lossy(&legacy_human_out.stdout);
+    assert!(
+        legacy_human.contains("RGB: measured | 30.00 fps delivered"),
+        "{legacy_human}"
+    );
+    assert!(
+        !legacy_human.contains("RGB controls (pre-tune):"),
+        "{legacy_human}"
+    );
+    assert!(!legacy_human.contains("/dev/video"));
+    assert!(!legacy_human.contains('\u{2014}'));
 }

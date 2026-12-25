@@ -181,7 +181,7 @@
                   <td>C++ <code class="inline-code">pam_howdy.so</code> calling Python 3 subprocess + OpenCV + dlib</td>
                   <td>Rust daemon (<code class="inline-code">gazed</code>) over D-Bus + thin <code class="inline-code">pam-gaze</code></td>
                   <td>Rust daemon (<code class="inline-code">visaged</code>) over D-Bus + thin <code class="inline-code">pam_visage</code></td>
-                  <td>C++17 daemon + PAM/Polkit + Tauri GUI</td>
+                  <td>C++17 PAM module (<code class="inline-code">libbiopass_pam.so</code>) running per-request <code class="inline-code">biopass-helper</code> + Polkit + Tauri GUI</td>
                   <td>Python + isolated verification service (GDM/GNOME)</td>
                   <td>Static Rust musl binary (~20 MB) invoked via <code class="inline-code">pam_exec.so</code> (no daemon or D-Bus)</td>
                 </tr>
@@ -193,7 +193,7 @@
                   <td>ONNX Runtime (SCRFD, ArcFace; optional OpenVINO)</td>
                   <td>ONNX Runtime (YOLO-Face, EdgeFace)</td>
                   <td>Bundled Python recognition runtime (IR only)</td>
-                  <td>ONNX Runtime (InsightFace <code class="inline-code">w600k_mbf</code> + Ultra-Light detector)</td>
+                  <td>tract ONNX inference (InsightFace <code class="inline-code">w600k_mbf</code> + Ultra-Light detector)</td>
                 </tr>
                 <tr>
                   <td class="td-strong">Anti-spoofing (PAD)</td>
@@ -222,7 +222,7 @@
                   <td>TPM 2.0 template encryption + optional GNOME Keyring / <code class="inline-code">oo7</code> / KWallet unlock</td>
                   <td>No TPM template sealing or keyring unlock</td>
                   <td>TPM-sealed GNOME Keyring, KWallet, and <code class="inline-code">oo7</code> unlock</td>
-                  <td>Optional TPM template sealing; no login keyring unlock</td>
+                  <td>Optional TPM template sealing; experimental TPM-sealed login keyring unlock (upstream <code class="inline-code">main</code>, Dec 2026)</td>
                   <td>No (root-owned template store)</td>
                 </tr>
                 <tr>
@@ -247,7 +247,7 @@
                 </tr>
                 <tr>
                   <td class="td-strong">Packaging &amp; arch</td>
-                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~324 to 336 MiB offline weights)</td>
+                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~324 to 336 MiB packages bundling offline weights)</td>
                   <td>Ubuntu PPA, Debian <code class="inline-code">.deb</code>, Arch AUR, Fedora Copr, openSUSE; includes ARM64</td>
                   <td>APT, RPM/Copr, OSTree, openSUSE, Arch AUR, Nix, Flatpak (daemon requires AVX2)</td>
                   <td>Debian/Ubuntu <code class="inline-code">.deb</code>, RPM, AUR, Nix</td>
@@ -285,7 +285,7 @@
             <li><strong>Native GTK4/Tauri GUI or GNOME Shell extensions:</strong> <strong>Gaze</strong> ships <code class="inline-code">gaze-gui</code> and dedicated extensions for GNOME Shell, Hyprlock, Cinnamon, and KDE, as well as openSUSE Tumbleweed RPMs. <strong>Biopass</strong> ships a Tauri desktop app with parallel or sequential multi-modal face and fingerprint setup. irlume uses a mouse-and-keyboard TUI plus a read-only KDE Plasma 6 KCM (which opens <code class="inline-code">irlume tui</code> for changes).</li>
             <li><strong>Zero-layering immutable distros:</strong> <strong>authFace</strong> drops a ~20 MB static binary into <code class="inline-code">/usr/local</code> with no <code class="inline-code">rpm-ostree</code> package layering (trading away PAD models and TPM keyring unlock). On Fedora Silverblue, irlume currently uses a layered package install.</li>
             <li><strong>KeePassXC 2.8+ gesture unlock:</strong> <strong>Winky</strong> offers built-in peace-sign confirmation for <code class="inline-code">sudo</code> and KeePassXC on Ubuntu 24.04 / Zorin GNOME. irlume qualifies Bitwarden polkit unlock, not KeePassXC or 1Password.</li>
-            <li><strong>ARM64 hardware and smaller package footprints:</strong> irlume currently targets x86-64 Linux and bundles ~324 to 336 MiB of offline quantized PAD and recognition weights. <strong>Howdy v3.0.2</strong> and <strong>Biopass</strong> ship ARM64 packages.</li>
+            <li><strong>ARM64 hardware and smaller package footprints:</strong> irlume currently targets x86-64 Linux and ships ~324 to 336 MiB packages that bundle offline quantized PAD and recognition weights. <strong>Howdy v3.0.2</strong> and <strong>Biopass</strong> ship ARM64 packages.</li>
             <li><strong>Third-party audit status:</strong> irlume is pre-1.0, solo-maintained, and self-tested against ISO/IEC 30107-3 rather than lab-certified or externally audited.</li>
           </ul>
 

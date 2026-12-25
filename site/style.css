@@ -1330,11 +1330,14 @@ tbody tr:last-child td { border-bottom: none; }
 
 /* Subpages (Read mode: comparison, hardware, research, guides, 404) */
 .nav-links a[aria-current="page"],
-.mobile-drawer a[aria-current="page"] {
+.nav-links a.nav-section-active,
+.mobile-drawer a[aria-current="page"],
+.mobile-drawer a.nav-section-active {
   color: var(--fg);
   font-weight: 700;
 }
-.nav-links a[aria-current="page"] {
+.nav-links a[aria-current="page"],
+.nav-links a.nav-section-active {
   text-decoration: underline;
   text-decoration-color: var(--ir);
   text-decoration-thickness: 2px;

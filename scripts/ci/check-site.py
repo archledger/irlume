@@ -516,9 +516,22 @@ def _check_geo_and_indexnow(
     if f"{CANONICAL_PREFIX}llms-full.txt" not in llms_text:
         errors.append(f"site/llms.txt missing link to {CANONICAL_PREFIX}llms-full.txt")
 
+    expected_llms_release = f"Current release: {tag} "
+    if expected_llms_release not in llms_text:
+        errors.append(
+            f"site/llms.txt missing expected release declaration ({expected_llms_release.strip()})"
+        )
+
     for url in sorted(indexable_canonicals):
         if url not in llms_text:
             errors.append(f"site/llms.txt missing canonical page URL: {url}")
+
+    for heading in (
+        f"# irlume: Complete Technical Reference ({tag})",
+        f"## Installation by Linux distribution ({tag})",
+    ):
+        if heading not in llms_full_text:
+            errors.append(f"site/llms-full.txt missing expected versioned heading ({heading})")
 
     expected_deb_install = f"sudo apt install ./irlume_{version}_amd64.deb"
     expected_script = f"archledger/irlume/{tag}/scripts/install.sh"

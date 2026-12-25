@@ -140,7 +140,7 @@ Guide: https://irlume.org/guides/howdy-migration/
 - Gaze (Rust daemon + D-Bus, GPL-3.0-or-later): strong GTK4 GUI (`gaze-gui`), dedicated GNOME Shell / Cinnamon / KDE / Hyprlock extensions, MiniFASNet-V2 liveness, TPM template encryption and keyring unlock, and openSUSE RPMs; `gazed` requires AVX2.
 - Visage (v0.5.1, Rust daemon + D-Bus, MIT): persistent ONNX daemon with built-in IR emitter quirks and `visage-enroll` TUI; README openly notes passive liveness failed first hardware spoof test and no TPM keyring unlock.
 - Biopass (v2.x, C++17 + Tauri GUI, MIT): unified face and fingerprint suite with GUI, AI anti-spoofing, TPM keyring unlock, and ARM64 packages; relies on `linux-enable-ir-emitter` for IR emitters.
-- Winky (Python + GTK, MIT): Ubuntu 24.04 / Zorin GNOME+GDM only, face + peace-sign gesture for `sudo` and KeePassXC 2.8+, optional TPM template sealing; no liveness model and no keyring unlock.
+- Winky (Python + GTK, MIT): Ubuntu 24.04 / Zorin GNOME+GDM only, face + peace-sign gesture for `sudo` and KeePassXC 2.8+, optional TPM template sealing, and experimental TPM-sealed login keyring unlock (upstream `main`, Dec 2026); no liveness model.
 - authFace (Rust static musl binary, ~20 MB, no daemon/D-Bus via `pam_exec.so`): purpose-built for immutable distros (Silverblue, Bazzite, Bluefin) with optional GTK4 GUI; IR-only with no PAD models or TPM keyring unlock.
 - Honest trade-offs for irlume today: x86-64 only (no ARM64 packages yet), larger ~324 to 336 MiB packages because quantized ViT RGB + AuraFace + FLIR ONNX weights ship offline, TUI + read-only KDE KCM instead of a native GTK4 GUI, and pre-1.0 solo-maintained status awaiting an external third-party audit.
 

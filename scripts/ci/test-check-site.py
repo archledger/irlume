@@ -460,6 +460,55 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("og:site_name" in e for e in errs), errs)
             self.assertTrue(any("guides/fedora/index.html meta description too long" in e for e in errs), errs)
 
+    def test_llms_full_stale_headings_with_current_install_commands_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+            stale = "0.0.0-stale"
+            self.assertNotEqual(ver, stale)
+
+            # Mutate only the two versioned headings in llms-full.txt while keeping
+            # the current install.sh tag and .deb command intact.
+            llms_full = repo / "site/llms-full.txt"
+            llms_full.write_text(
+                llms_full.read_text(encoding="utf-8")
+                .replace(
+                    f"# irlume: Complete Technical Reference (v{ver})",
+                    f"# irlume: Complete Technical Reference (v{stale})",
+                )
+                .replace(
+                    f"## Installation by Linux distribution (v{ver})",
+                    f"## Installation by Linux distribution (v{stale})",
+                ),
+                encoding="utf-8",
+            )
+            # Also mutate only the release declaration in llms.txt while keeping
+            # the current tag present elsewhere in the file.
+            llms_txt = repo / "site/llms.txt"
+            llms_txt.write_text(
+                llms_txt.read_text(encoding="utf-8").replace(
+                    f"Current release: v{ver} ",
+                    f"Current release: v{stale} ",
+                )
+                + f"\n# unrelated mention v{ver}\n",
+                encoding="utf-8",
+            )
+
+            errs = check_site.check_site(repo)
+            self.assertTrue(
+                any("llms.txt missing expected release declaration" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("Complete Technical Reference" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("Installation by Linux distribution" in e for e in errs),
+                errs,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

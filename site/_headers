@@ -22,6 +22,12 @@
 /theme-init.js
   Cache-Control: public, max-age=0, must-revalidate
 
+/search-index.js
+  Cache-Control: public, max-age=0, must-revalidate
+
+/search.js
+  Cache-Control: public, max-age=0, must-revalidate
+
 /favicon.svg
   Cache-Control: public, max-age=604800
 
@@ -32,4 +38,12 @@
   Cache-Control: public, max-age=0, must-revalidate
 
 /llms-full.txt
+  Cache-Control: public, max-age=0, must-revalidate
+
+/feed.xml
+  Content-Type: application/atom+xml; charset=utf-8
+  Cache-Control: public, max-age=0, must-revalidate
+
+/.well-known/security.txt
+  Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=0, must-revalidate

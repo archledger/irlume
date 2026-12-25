@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Safe UVC MS-XU infrared emitter control on Linux without bricking cameras | irlume</title>
+  <meta name="description" content="How irlume drives Windows Hello 850 nm IR emitters on Linux via UVC MS-XU selector 0x06, a compile-time DFU/SPI-flash denylist (#159), and journaled undo.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/research/uvc-ir-emitters/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Safe UVC MS-XU infrared emitter control on Linux without bricking cameras | irlume">
+  <meta property="og:description" content="Why blind UVC extension-unit probing damaged a laptop camera (#159) and how irlume replaced it with descriptor-built MS-XU payloads, DFU denylists, and crash-safe undo journals.">
+  <meta property="og:url" content="https://irlume.org/research/uvc-ir-emitters/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Safe UVC MS-XU infrared emitter control on Linux without bricking cameras | irlume">
+  <meta name="twitter:description" content="Descriptor-validated MS-XU IR emitter control, #159 DFU/SPI-flash denylist, and journaled state recovery on Linux.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Safe UVC MS-XU infrared emitter control on Linux without bricking cameras",
+        "description": "Technical design of irlume's built-in Linux IR emitter control over Microsoft's UVC Camera Control Extension Unit (MS-XU selector 0x06), the #159 hardware-safety denylist, and journaled undo recovery.",
+        "url": "https://irlume.org/research/uvc-ir-emitters/",
+        "datePublished": "2026-12-25",
+        "dateModified": "2026-12-25",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        },
+        "about": [
+          "UVC Extension Units",
+          "MS-XU IR emitter",
+          "Linux webcam firmware safety",
+          "Windows Hello IR cameras"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Research", "item": "https://irlume.org/research/" },
+          { "@type": "ListItem", "position": 3, "name": "Safe UVC IR emitters", "item": "https://irlume.org/research/uvc-ir-emitters/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../docs/">Docs</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../security/">Security</a>
+        <a href="../../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../docs/">Docs</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../security/">Security</a>
+      <a href="../../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <a href="../">Research</a>
+          <span aria-hidden="true">/</span>
+          <span>Safe UVC IR emitters</span>
+        </nav>
+        <h1 class="page-title">Safe UVC MS-XU infrared emitter control on Linux without bricking cameras</h1>
+        <p class="page-lead">
+          On Linux, opening a Windows Hello IR camera under <code class="inline-code">uvcvideo</code> often produces pitch-black frames until the 850 nm emitter is enabled via USB Video Class Extension Units (XUs). Because vendor XUs sit right beside SPI-flash and EEPROM write controls, getting emitter control wrong can brick hardware.
+        </p>
+        <div class="page-meta">
+          <span>Sources: CONFIGURATION.md, HARDWARE.md, #159</span>
+          <span>Built-in MS-XU + compile-time safety denylist</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <div class="callout callout-warn">
+            <div class="callout-title">Why irlume stopped brute-force emitter probing (#159)</div>
+            <p>
+              Before v0.7.1, automatic brute-force probing of unknown UVC extension units permanently damaged a reporter's laptop camera (<a class="inline-link" href="https://github.com/archledger/irlume/issues/159" target="_blank" rel="noopener noreferrer">issue #159</a>). Many USB webcam controllers expose undocumented vendor XUs for raw ASIC register writes, MCU RAM, SPI flash updates, or EEPROM flashing. Writing guessed byte patterns to an unknown XU selector is unsafe.
+            </p>
+          </div>
+
+          <h2 id="ms-xu">How Windows Hello cameras control IR emitters</h2>
+          <p>
+            Modern Windows Hello cameras implement Microsoft's documented Camera Control Extension Unit (<strong>MS-XU</strong>), selector <code class="inline-code">0x06</code> (<code class="inline-code">MSXU_CONTROL_FACE_AUTHENTICATION</code>). Enabling mode <strong>D1 (alternative-frame illumination)</strong> instructs the camera ISP to alternate lit 850 nm frames and ambient dark frames and tag illumination metadata (<code class="inline-code">UVCM</code> / <code class="inline-code">MetadataId_FrameIllumination</code>).
+          </p>
+          <p>
+            Because Windows powers camera modules down into D3cold and never caches extension-unit state across power transitions, irlume re-applies the validated emitter control at capture start and restores the saved bytes when the stream closes. No separate external scripts (such as <code class="inline-code">linux-enable-ir-emitter</code>) are needed.
+          </p>
+
+          <h2 id="safety-layers">Five safety layers in <code class="inline-code">irlume ir-setup</code> and <code class="inline-code">irlumed</code></h2>
+          <ol>
+            <li><strong>Explicit invocation only:</strong> <code class="inline-code">irlume ir-setup</code> never runs automatically. Inspect descriptors passively first with <code class="inline-code">sudo irlume ir-setup --dry-run</code> (writes nothing).</li>
+            <li><strong>Documented MS-XU first, narrow vendor allowlist second:</strong> Targets Microsoft's Camera Control XU first. Only when MS-XU is absent or unusable does <code class="inline-code">ir-setup</code> check two isolated, explicitly allowlisted vendor IR LED controls: SunplusIT (<code class="inline-code">{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}</code> selector <code class="inline-code">0x02</code>) and Realtek ISP Extended (<code class="inline-code">{26B8105A-0713-4870-979D-DA79444BB68E}</code> selector <code class="inline-code">0x0E</code>), strictly gated by exact GUID, unique <code class="inline-code">bUnitID</code>, <code class="inline-code">bmControls</code> bit, <code class="inline-code">GET_LEN</code>, and <code class="inline-code">GET_INFO</code>.</li>
+            <li><strong>Payloads built from the camera's own reports:</strong> MS-XU and Realtek payloads derive directly from <code class="inline-code">GET_DEF</code> and <code class="inline-code">GET_MAX</code> (or the vendor-documented fixed byte <code class="inline-code">0x65</code> for SunplusIT selector <code class="inline-code">0x02</code>). <code class="inline-code">/var/lib/irlume/ir_emitter.conf</code> records only which control succeeded, never raw payload bytes.</li>
+            <li><strong>Compile-time <code class="inline-code">#159</code> safety denylist (<code class="inline-code">xu_safety</code>):</strong> Enforced across automatic enable, discovery, recovery, manual <code class="inline-code">IRLUME_IR_EMITTER</code> overrides, and raw <code class="inline-code">xu_set</code> writes. Blocks USB DFU bootloader IDs (SunplusIT <code class="inline-code">1bcf:0b12</code>, <code class="inline-code">1bcf:0b1d..0b26</code> except <code class="inline-code">0b1f</code>; HP <code class="inline-code">03f0:714b</code>, <code class="inline-code">03f0:0761</code>), Realtek and Sonix raw vendor command XUs, SunplusIT SPI-flash/DFU/ASIC selectors, AIT/SigmaStar flash selectors, and Logitech BRIO raw EEPROM and device-reset selectors.</li>
+            <li><strong>Journaled undo &amp; optical lift proof:</strong> Before any write, irlume writes the original <code class="inline-code">GET_CUR</code> bytes into <code class="inline-code">/var/lib/irlume/ir-emitter-journal/</code> and clears the record only after verifying original bytes read back. A control is accepted only if frames visibly brighten on apply and dim again on restore; any driver error or dropped frame stops immediately. After a crash or power cut, the next capture restores the saved bytes and <code class="inline-code">irlume doctor</code> flags pending undo records.</li>
+          </ol>
+
+          <h2 id="known-controls">Hardware-evidenced built-in <code class="inline-code">known_control</code> entries</h2>
+          <p>
+            Every built-in entry in <code class="inline-code">crates/irlume-camera/src/ir_emitter.rs</code> requires recorded on-device proof of write, read-back, alternating illumination, and restoration (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/HARDWARE.md" target="_blank" rel="noopener noreferrer">HARDWARE.md</a>):
+          </p>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>USB ID</th>
+                  <th>Hardware module</th>
+                  <th>MS-XU unit &amp; selector</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">3277:0059</td>
+                  <td>ASUS Zenbook S 14 (Shinetech FHD + IR)</td>
+                  <td class="mono">unit 14, selector 0x06</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">3443:c803</td>
+                  <td>NexiGo HelloCam N930W</td>
+                  <td class="mono">unit 4, selector 0x06</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">3443:930d</td>
+                  <td>NexiGo HelloCam N930W 60fps (bcdDevice 0.06)</td>
+                  <td class="mono">unit 4, selector 0x06</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">5986:1141</td>
+                  <td>ThinkPad T480 Bison Integrated IR Camera</td>
+                  <td class="mono">unit 8, selector 0x06</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="inspect">Inspecting an unlisted camera safely</h2>
+          <pre class="cmd-pre"><code># 1. Read-only classification (opens no camera streams):
+irlume camera census
+
+# 2. List UVC extension units without writing any bytes:
+sudo irlume ir-setup --dry-run
+
+# 3. Optional verbose audit log if running ir-setup:
+sudo IRLUME_LOG_EMITTER_WRITES=1 irlume ir-setup</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../">All research studies</a>
+              <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
+              <a class="related-guide-link" href="../../troubleshooting/#kernel-quirks">uvcvideo quirks</a>
+              <a class="related-guide-link" href="../../guides/howdy-migration/">Migrating from Howdy</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#ms-xu">How MS-XU controls IR LEDs</a></li>
+            <li><a href="#safety-layers">Five hardware safety layers</a></li>
+            <li><a href="#known-controls">Built-in known_control table</a></li>
+            <li><a href="#inspect">Safe inspection commands</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../docs/">Docs</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../security/">Security</a>
+        <a href="../../privacy/">Privacy</a>
+        <a href="../../troubleshooting/">Troubleshooting</a>
+        <a href="../../faq/">FAQ</a>
+        <a href="../">Research</a>
+        <a href="../../releases/">Releases</a>
+        <a href="../../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

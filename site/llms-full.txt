@@ -145,3 +145,44 @@ Guide: https://irlume.org/guides/howdy-migration/
 - Honest trade-offs for irlume today: x86-64 only (no ARM64 packages yet), larger ~324 to 336 MiB packages because quantized ViT RGB + AuraFace + FLIR ONNX weights ship offline, TUI + read-only KDE KCM instead of a native GTK4 GUI, and pre-1.0 solo-maintained status awaiting an external third-party audit.
 
 Full matrix: https://irlume.org/compare/
+
+## Troubleshooting and common fixes
+
+30-second read-only health check:
+```sh
+irlume status         # daemon, enrollment, encryption, recovery
+irlume login status   # wired PAM services and face trigger mode
+irlume doctor         # platform, TPM, Secure Boot, cameras, models
+irlume logs -f        # live daemon, PAM, and keyring events
+```
+
+Key remedies:
+- Camera light stuck or capture blocked: disconnect camera, confirm no sign-in is active, run `sudo systemctl restart irlumed`, check `irlume status` before reconnecting.
+- Face matched but keyring stayed locked: run `irlume diag` and `sudo irlume reseal` after BIOS/Secure Boot updates; inspect GNOME token helper via `journalctl -b -t irlume-gkr-unlock` and KDE KWallet via Secret Service `Locked` property.
+- Cooldown or 50-failure lockout ("Too many recent face attempts"): run `irlume retry status` and `irlume retry reset` (or `sudo irlume retry reset --user <account>` under AppArmor/LDAP).
+- Stale `fprintd` fingerprint claim after suspend/resume: `sudo systemctl restart fprintd` (or `irlume fingerprint reset` after dual-boot Windows enrollment).
+- Share-safe bug report: `irlume support-report` (mode `0600`, read-only, camera-free) and `sudo irlume trace --duration 60s --output ./irlume-trace.jsonl` followed by `sudo irlume trace summary ./irlume-trace.jsonl`.
+
+Full playbook: https://irlume.org/troubleshooting/
+FAQ: https://irlume.org/faq/
+CLI & config reference: https://irlume.org/reference/
+
+## Security audit, verification, privacy, and research
+
+- Component risk tiers (`AUDIT-GUIDE.md`): Critical-tier `irlume-pam` is 1,913 production LOC with 5 `unsafe` expressions; `irlume-daemon` is 18,865 LOC with 36 `unsafe`; `irlume-auth` and `irlume-liveness` have 0 library `unsafe` expressions. Pre-1.0, solo-maintained, awaiting independent third-party human security audit.
+- Release verification (`VERIFY.md`): GPG release key `F350 5339 8E3C 80FE 2089 1B82 C10B 8492 BD7F 30C6`, `python3 scripts/verify-release-assets.py <dir>`, and `gh attestation verify <pkg> --repo archledger/irlume --signer-workflow archledger/irlume/.github/workflows/slsa-provenance.yml` (or offline with `--bundle multiple.intoto.jsonl`).
+- Vulnerability disclosure (RFC 9116 `/.well-known/security.txt`): GitHub Private Vulnerability Reporting (`https://github.com/archledger/irlume/security/advisories/new`) or `archledger236@gmail.com` (48h ack, 7d assessment, 30d Critical/High fix target, 90d coordinated disclosure, GitHub CNA CVE IDs).
+- Telemetry-free ONNX Runtime (`ADR-0044`): `ORT_DISABLE_TELEMETRY=1` at start of `main` plus bundled ONNX Runtime 1.32.0 built with `--no_telemetry` and gated by `scripts/check-ort-runtime.sh` against 22 forbidden socket functions.
+- Safe UVC MS-XU IR emitters (`#159`): descriptor-checked MS-XU selector `0x06`, compile-time DFU/SPI-flash/EEPROM safety denylist (`xu_safety`), and journaled crash-recoverable undo in `/var/lib/irlume/ir-emitter-journal/`.
+- TPM 2.0 sealing & FDE (`ADR-0025`, `ADR-0026`, `SECURITY_AT_REST.md`): cross-machine disk theft fails with `tpm: integrity check failed`; TPM binds the boot chain (pair with passphrase/PIN FDE for offline rootfs protection); raw `/dev/tpm0` with `/dev/tpmrm0` fallback cut Tier 1 AMD fTPM unseal latency from 1,470 ms to 82 ms.
+
+Pages:
+- Documentation & zero-telemetry search: https://irlume.org/docs/
+- Security & 30-minute audit: https://irlume.org/security/
+- Privacy & zero telemetry: https://irlume.org/privacy/
+- Releases & Atom feed: https://irlume.org/releases/ and https://irlume.org/feed.xml
+- Research hub: https://irlume.org/research/
+  - https://irlume.org/research/ir-photo-spoofing/
+  - https://irlume.org/research/telemetry-free-onnxruntime/
+  - https://irlume.org/research/uvc-ir-emitters/
+  - https://irlume.org/research/tpm-sealing-and-fde/

@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CLI commands, configuration files &amp; environment variables | irlume</title>
+  <meta name="description" content="Complete irlume reference: CLI subcommands, TUI shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* daemon environment overrides, and polkit actions.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/reference/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="CLI commands, configuration files &amp; environment variables | irlume">
+  <meta property="og:description" content="All irlume CLI subcommands, TUI keybindings, root configuration files, IRLUME_* systemd overrides, PAD routing rules, and polkit actions.">
+  <meta property="og:url" content="https://irlume.org/reference/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="CLI commands, configuration files &amp; environment variables | irlume">
+  <meta name="twitter:description" content="Complete irlume CLI subcommands, /etc/irlume/settings.conf keys, IRLUME_* systemd overrides, and PAD routing reference.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <noscript><link rel="stylesheet" href="../noscript.css"></noscript>
+  <script src="../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "CLI commands, configuration files, and environment variables",
+        "description": "Reference for irlume CLI subcommands, TUI keyboard shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* systemd drop-in overrides, PAD route rules, and polkit actions.",
+        "url": "https://irlume.org/reference/",
+        "datePublished": "2026-12-25",
+        "dateModified": "2026-12-25",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Docs", "item": "https://irlume.org/docs/" },
+          { "@type": "ListItem", "position": 3, "name": "CLI & config reference", "item": "https://irlume.org/reference/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../#install">Install</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../#install">Install</a>
+      <a href="../docs/">Docs</a>
+      <a href="../compare/">Compare</a>
+      <a href="../hardware/">Hardware</a>
+      <a href="../security/">Security</a>
+      <a href="../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <a href="../docs/">Docs</a>
+          <span aria-hidden="true">/</span>
+          <span>CLI &amp; config reference</span>
+        </nav>
+        <h1 class="page-title">CLI commands, configuration files &amp; environment variables</h1>
+        <p class="page-lead">
+          Normal setups manage everything through <code class="inline-code">irlume tui</code> without touching files by hand. Use this reference for headless scripting, systemd drop-in overrides, and diagnostic tooling.
+        </p>
+        <div class="page-meta">
+          <span>Sources: docs/reference/COMMANDS.md &amp; CONFIGURATION.md</span>
+          <span>Version: v0.20.0</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body-wide">
+          <h2 id="conventions">Global conventions &amp; TUI shortcuts</h2>
+          <ul>
+            <li><strong>Account scope:</strong> Commands act on <code class="inline-code">$USER</code> by default; root can pass <code class="inline-code">--user U</code>.</li>
+            <li><strong>Active local seat:</strong> Camera commands (<code class="inline-code">enroll</code>, <code class="inline-code">profiles add-scan</code>, <code class="inline-code">identify</code>, <code class="inline-code">auth test</code>, <code class="inline-code">camera diagnostics</code>) run as a normal user only from the active local logind seat (SSH or inactive sessions must use <code class="inline-code">sudo</code>).</li>
+            <li><strong>Machine API:</strong> Commands marked <code class="inline-code">--json</code> emit versioned Contract 1 JSON (<code class="inline-code">--contract 1</code>; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/MACHINE-API.md" target="_blank" rel="noopener noreferrer">MACHINE-API.md</a>).</li>
+            <li><strong>TUI shortcuts (<code class="inline-code">irlume tui</code>):</strong> <strong>F2</strong> command palette, <strong>F3</strong> switch sections, <strong>F4</strong> live observations, <strong>F6</strong> page actions, <strong>Shift+L</strong> session history.</li>
+          </ul>
+
+          <h2 id="commands">CLI commands</h2>
+          <h3>Setup, status, enrollment &amp; profiles</h3>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Command</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">irlume tui [--page P] [--new]</td>
+                  <td>Guided Simple Mode and Advanced Mode dashboard (<code class="inline-code">overview</code>, <code class="inline-code">diagnostics</code>, <code class="inline-code">cameras</code>, <code class="inline-code">faces</code>, <code class="inline-code">wallet</code>, <code class="inline-code">recovery</code>, <code class="inline-code">fingerprint</code>, <code class="inline-code">login</code>, <code class="inline-code">settings</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume setup</td>
+                  <td>Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume status [--json]</td>
+                  <td>Health dashboard covering daemon, enrollment, encryption, keyring, preferences, and cameras</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume doctor [--check] [--json]</td>
+                  <td>Full platform audit (TPM endorsement/PCRs, Secure Boot, cameras, models, polkit, keyring, sealed-storage posture). <code class="inline-code">--check</code> exits <code class="inline-code">1</code> on warnings or <code class="inline-code">2</code> on failures</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume detect</td>
+                  <td>Script probe: exit <code class="inline-code">0</code> ready, <code class="inline-code">10</code> partial, <code class="inline-code">20</code> absent</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume enroll [--reset | --add-camera]</td>
+                  <td>Capture a face profile (<code class="inline-code">--reset</code> replaces profiles after capture; <code class="inline-code">--add-camera</code> adds a docked/secondary camera group)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume enroll --improve [--refresh]</td>
+                  <td>Show pose and lighting coverage buckets and add scans (default 5); <code class="inline-code">--refresh</code> replaces oldest eligible scans on a full primary profile while keeping the 10-scan baseline</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume profiles [list | add-scan | rename | delete]</td>
+                  <td>Inspect or update enrolled profiles, remove a secondary camera group (<code class="inline-code">remove-camera --group ID</code>), or wipe both backend stores (<code class="inline-code">delete --all</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume identify</td>
+                  <td>Live recognition test (15 s capture budget; all users as root, otherwise scoped to current user)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Keyring, TPM, recovery &amp; retries</h3>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Command</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">irlume keyring &lt;arm | status | forget&gt;</td>
+                  <td>TPM-seal login password, KDE wallet key, or GNOME keyring token (GNOME token disarm is unavailable; <code class="inline-code">forget</code> refuses tokens even with <code class="inline-code">--force</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume reseal</td>
+                  <td>Re-bind password or KWallet seal to current PCRs after BIOS/firmware/Secure Boot updates</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume recovery &lt;status | setup | restore | forget&gt;</td>
+                  <td>Manage the 12+ character offline recovery passphrase wrapping the TPM template key</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume retry &lt;status | reset&gt; [--user U]</td>
+                  <td>Inspect or reset the face-attempt failure counter and cooldown (never alters OS <code class="inline-code">pam_faillock</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume diag</td>
+                  <td>Separate keyring-secret and template-key TPM seal and PCR-drift diagnostics (use <code class="inline-code">sudo</code> for full detail)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>System integration, cameras &amp; diagnostics</h3>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Command</th>
+                  <th>Sudo</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">irlume login &lt;status | enable | disable | reconcile&gt;</td>
+                  <td>yes</td>
+                  <td>Dry-run by default without <code class="inline-code">--apply</code>; add <code class="inline-code">--with-sudo</code> or <code class="inline-code">--with-polkit</code>. Refuses imperative edits on NixOS</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume auth consent &lt;status | required | hands-free --yes&gt;</td>
+                  <td>for change</td>
+                  <td>Require hidden <code class="inline-code">yes</code> on <code class="inline-code">sudo</code>/polkit (default) or waive it machine-wide</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume auth sensor &lt;status | preflight | dual | ir-only --yes&gt;</td>
+                  <td>for change</td>
+                  <td>Inspect or set dual RGB+IR (default) vs experimental IR-only sensor policy</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume fingerprint &lt;status | add | verify | reset | enable | disable&gt;</td>
+                  <td>for wiring</td>
+                  <td><code class="inline-code">fprintd</code> companion (<code class="inline-code">enable</code> allows face or fingerprint; <code class="inline-code">--fingerprint-only</code> stands face down)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume bitwarden &lt;status | setup&gt; [--apply]</td>
+                  <td>for setup</td>
+                  <td>Install Bitwarden's biometric-unlock polkit action (Flatpak, native, ostree)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume selinux &lt;status | load&gt;</td>
+                  <td>for load</td>
+                  <td>Inspect or load Fedora's SELinux policy module for login greeters</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume camera census [--json]</td>
+                  <td>no</td>
+                  <td>Passively classify every camera-like node (UVC RGB/IR, metadata, ghost-IR, MIPI/IPU) without opening streams</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume camera diagnostics [--concurrent] [--compare-formats]</td>
+                  <td>no</td>
+                  <td>Measure delivered frame rates, skew, negotiated formats, and MS-XU illumination without altering saved qualifications</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume camera-tune [--emit-record F | --verify-record F]</td>
+                  <td>yes</td>
+                  <td>Qualify concurrent vs sequential capture schedule and clear generation-scoped runtime degradation</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume ir-setup [--dry-run]</td>
+                  <td>yes</td>
+                  <td>Inspect (<code class="inline-code">--dry-run</code>) or safely probe descriptor-validated IR emitter controls with journaled undo</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume split &lt;list | status | add | remove | select | experimental&gt;</td>
+                  <td>yes</td>
+                  <td>Authorize and opt into split RGB+IR camera pairs on separate USB devices (e.g. ThinkPad T480)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume support-report [--since 10m] [--json]</td>
+                  <td>for <code class="inline-code">--probe</code></td>
+                  <td>Write a mode-<code class="inline-code">0600</code> read-only camera-free diagnostic report for bug filings</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume trace [record | summary | explain | analyze]</td>
+                  <td>record</td>
+                  <td>Record bounded non-persistent diagnostic streams (<code class="inline-code">summary</code> is structurally share-safe)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume update [--check]</td>
+                  <td>for install</td>
+                  <td>Update through detected channel (Copr/PPA direct; AUR/.deb/source prints verified steps)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume uninstall [--keep-data] [--yes]</td>
+                  <td>yes</td>
+                  <td>Lockout-safe full removal: unwires PAM first, preserves GNOME token guard, evicts eligible TPM handles, removes package</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="config-files">Configuration files &amp; <code class="inline-code">/etc/irlume/settings.conf</code></h2>
+          <p>
+            Configuration files are root-owned <code class="inline-code">key=value</code> files (supporting <code class="inline-code">#</code> comments). Secrets never live here; sealed biometric and keyring envelopes reside under <code class="inline-code">/var/lib/irlume</code>.
+          </p>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>File / key</th>
+                  <th>Default</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">/etc/irlume/settings.conf</td>
+                  <td>managed</td>
+                  <td>Machine-wide policies (<code class="inline-code">face_sensor_policy</code>, <code class="inline-code">privileged_face_consent</code>, <code class="inline-code">split_camera_pairs</code>, <code class="inline-code">forbid_external_cameras</code>, <code class="inline-code">enforce_biopolicy</code>, <code class="inline-code">model_cache</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">/etc/irlume/cameras.conf</td>
+                  <td>auto</td>
+                  <td>Pinned RGB+IR device nodes and USB <code class="inline-code">vid:pid[:serial]</code> identities plus split-pair selection keys</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">/etc/irlume/method</td>
+                  <td>auto</td>
+                  <td>Active authentication method: <code class="inline-code">auto</code>, <code class="inline-code">face</code>, <code class="inline-code">fingerprint</code>, or <code class="inline-code">both</code></td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">/var/lib/irlume/ir_emitter.conf</td>
+                  <td>built-in</td>
+                  <td>Selected UVC extension-unit control (stores control ID only, never raw payload bytes)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">forbid_external_cameras=1</td>
+                  <td>off</td>
+                  <td>Restrict face authentication strictly to cameras reporting <code class="inline-code">removable: fixed</code></td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">privileged_face_consent=0</td>
+                  <td>on (<code class="inline-code">1</code>)</td>
+                  <td>Waive hidden literal <code class="inline-code">yes</code> on <code class="inline-code">sudo</code>, <code class="inline-code">su</code>, <code class="inline-code">doas</code>, and polkit</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">split_camera_pairs=experimental</td>
+                  <td>off</td>
+                  <td>Opt into administrator-authorized split USB RGB+IR pairs (read at <code class="inline-code">irlumed</code> startup)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">model_cache=0</td>
+                  <td>on</td>
+                  <td>Disable host-local prepacked ONNX cache under <code class="inline-code">/var/cache/irlume/onnx/</code> (ADR-0047)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="env-vars">Key daemon environment variables (<code class="inline-code">sudo systemctl edit irlumed</code>)</h2>
+          <p>
+            Set these as <code class="inline-code">Environment=</code> lines in a systemd drop-in for <code class="inline-code">irlumed.service</code>, then run <code class="inline-code">sudo systemctl restart irlumed</code>:
+          </p>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Variable</th>
+                  <th>Default</th>
+                  <th>Effect</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">IRLUME_MODELS_STRICT=1</td>
+                  <td>warn</td>
+                  <td>Refuse startup if any core model checksum mismatches <code class="inline-code">models/SHA256SUMS</code>; rejected PAD models make affected face routes password-only</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_TCTI</td>
+                  <td><code class="inline-code">/dev/tpm0</code> &rarr; <code class="inline-code">/dev/tpmrm0</code></td>
+                  <td>Pin one TPM transport with no fallback (e.g. <code class="inline-code">device:/dev/tpmrm0</code>; fails closed if unreachable)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_PCRS</td>
+                  <td><code class="inline-code">7</code></td>
+                  <td>Comma-separated PCR list for literal Tier 3 TPM seals when <code class="inline-code">systemd-pcrlock</code> is unused</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_SRK_HANDLE</td>
+                  <td><code class="inline-code">0x81010002</code></td>
+                  <td>Persistent TPM SRK hex handle (<code class="inline-code">0x81000000</code> to <code class="inline-code">0x817fffff</code>) if the default collides</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_GRACE_MS</td>
+                  <td><code class="inline-code">15000</code> / <code class="inline-code">10000</code></td>
+                  <td>Authentication admission window in ms (<code class="inline-code">0</code> to <code class="inline-code">60000</code>; default 15 s login/lock, 10 s privileged)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_FIRST_FRAME_TIMEOUT_MS</td>
+                  <td><code class="inline-code">5000</code></td>
+                  <td>First-frame startup watchdog budget for auth captures (<code class="inline-code">0</code> disables watchdog)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_IGNORE_LID_STATE=1</td>
+                  <td>off</td>
+                  <td>Escape hatch for faulty ACPI lid switches; keeps built-in cameras selectable even if lid reports closed</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_RGB_DEVICE / IRLUME_IR_DEVICE</td>
+                  <td>auto</td>
+                  <td>Explicit camera-pair nodes (both must be set together)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_IR_EMITTER</td>
+                  <td>conf / table</td>
+                  <td>Set <code class="inline-code">off</code> or vendor-documented <code class="inline-code">unit:selector:b,b,...</code> (descriptor- and denylist-checked; never guess bytes)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_RGB_MOIRE_MAX</td>
+                  <td><code class="inline-code">28</code></td>
+                  <td>Per-camera ceiling for screen-replay moire cue on RGB-only convenience checks</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_MODEL_CACHE=0</td>
+                  <td>on</td>
+                  <td>Disable prepacked ONNX cache under <code class="inline-code">/var/cache/irlume/onnx/</code> and load models in memory</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_OVERLAP_TPM_UNSEAL=0</td>
+                  <td>on</td>
+                  <td>Finish TPM enrollment unseal serially before opening camera streams</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_IR_FACE_ROI=0</td>
+                  <td>on</td>
+                  <td>Disable reactive washout-only native-IR UVC 1.50 Face-AE ROI on Linux 6.15+ (ADR-0048)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_PARALLEL_STREAM_START=0</td>
+                  <td>on / BRIO IR-first</td>
+                  <td>Force RGB-first <code class="inline-code">VIDIOC_STREAMON</code> startup order for order-sensitive USB cameras</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="pad-polkit">PAD route requirements &amp; polkit actions</h2>
+          <p>
+            PAD models are deny-only and fail closed (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0019-fail-closed-pad-availability.md" target="_blank" rel="noopener noreferrer">ADR-0019</a>): disabling a required model via <code class="inline-code">IRLUME_PAD_VIT=0</code> or <code class="inline-code">IRLUME_PAD_IR=0</code> never waives it; affected routes fall back to password.
+          </p>
+          <ul>
+            <li><strong>Paired RGB+IR with visible RGB face:</strong> requires both ViT RGB and FLIR IR PAD.</li>
+            <li><strong>RGB-only convenience (dedicated lock screens only):</strong> requires ViT RGB PAD.</li>
+            <li><strong>Automatic dark-room or experimental IR-only auth:</strong> requires FLIR IR PAD.</li>
+            <li><strong>Polkit authorization:</strong> Non-root enrollment, profile deletion, and model forgetting prompt <code class="inline-code">org.irlume.enroll</code>; recovery passphrase setup/forget prompts <code class="inline-code">org.irlume.recovery-manage</code> (passphrases never pass through polkit).</li>
+          </ul>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../troubleshooting/">Troubleshooting</a>
+              <a class="related-guide-link" href="../docs/">Documentation search</a>
+              <a class="related-guide-link" href="../security/">Security &amp; audit</a>
+              <a class="related-guide-link" href="../hardware/">Validated cameras</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Need every obscure tuning knob or parser synopsis?</strong>
+              <p>Read the complete auto-checked COMMANDS.md and CONFIGURATION.md directly in GitHub.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/docs/reference/COMMANDS.md" target="_blank" rel="noopener noreferrer" class="btn-primary">COMMANDS.md</a>
+              <a href="https://github.com/archledger/irlume/blob/main/docs/reference/CONFIGURATION.md" target="_blank" rel="noopener noreferrer" class="btn-secondary">CONFIGURATION.md</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#conventions">Conventions &amp; TUI keys</a></li>
+            <li><a href="#commands">CLI commands</a></li>
+            <li><a href="#config-files">Config files &amp; settings.conf</a></li>
+            <li><a href="#env-vars">Daemon env variables</a></li>
+            <li><a href="#pad-polkit">PAD routes &amp; polkit</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../privacy/">Privacy</a>
+        <a href="../troubleshooting/">Troubleshooting</a>
+        <a href="../faq/">FAQ</a>
+        <a href="../research/">Research</a>
+        <a href="../releases/">Releases</a>
+        <a href="../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

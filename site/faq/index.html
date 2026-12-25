@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Frequently asked questions about irlume | irlume</title>
+  <meta name="description" content="Answers on irlume: Windows Hello comparison, Howdy differences, adaptive learning, IR vs RGB webcams, glasses, password changes, Wayland, and unlock speed.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/faq/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Frequently asked questions about irlume | irlume">
+  <meta property="og:description" content="Direct answers on Linux face authentication with irlume: Windows Hello parity, Howdy differences, RGB-only rules, AI-assisted engineering, and keyring sync.">
+  <meta property="og:url" content="https://irlume.org/faq/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Frequently asked questions about irlume | irlume">
+  <meta name="twitter:description" content="Answers on Windows Hello for Linux, Howdy differences, RGB webcams, adaptive learning, Wayland desktops, password changes, and unlock speed.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <noscript><link rel="stylesheet" href="../noscript.css"></noscript>
+  <script src="../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Is irlume Windows Hello for Linux?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes, that is the goal. irlume unlocks your login screen, lock screen, sudo, and desktop keyring or wallet using the same infrared Windows Hello camera built into many laptops, with an open Rust stack, default-on anti-spoofing models, and AES-256-GCM templates sealed under a TPM 2.0 key on TPM hosts."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How is irlume different from Howdy?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Howdy positions itself as a convenience feature without presentation-attack detection models in the path. irlume ships default-on anti-spoofing models (ViT RGB and FLIR IR) backed by an ISO/IEC 30107-3 self-test, encrypts templates with AES-256-GCM under a TPM-sealed key on TPM hosts, pins cameras by physical bus, controls IR emitters natively, and restricts RGB-only webcams to screen unlock."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does irlume learn my face over time?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No, by design (ADR-0017). Silently adapting templates from accepted logins lets near-miss impostor probes drift templates toward an attacker and invalidates measured thresholds. Add scans explicitly in irlume tui or with irlume profiles add-scan when your appearance changes."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Do I need an IR camera?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No, though an IR camera unlocks the full feature set: cold login, lock screen, sudo, polkit prompts, TPM keyring unlock, and dark-room use. A standard RGB webcam works only on the convenience tier (supported lock screens in lit rooms). Fingerprint readers work as a companion factor on either tier."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is irlume AI-generated?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "irlume is AI-assisted, human-directed, and openly disclosed. A human maintainer sets architecture and security boundaries, reviews every change, signs releases, and validates behavior on real hardware. Evaluation relies on mechanical gates (clippy -D warnings, 6,000+ tests, fuzzing, CodeQL, ASan, real-TPM CI) and a small Critical-tier audit surface (irlume-pam under 2,000 production LOC with 5 unsafe expressions). irlume is pre-1.0 and has not yet undergone an independent third-party human security audit."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "On Linux Mint or Cinnamon, why does typing at the lock screen ask for my fingerprint first?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "That comes from Debian and Ubuntu's stock common-auth ordering when pam_fprintd is enabled before password, and Cinnamon runs one PAM conversation for every factor. Typed input waits behind the fingerprint prompt for about 10 seconds until it times out. Face unlock on Cinnamon stays on empty Enter so typing never starts the camera."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I verify irlume's security and benchmark claims myself?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. docs/security/VERIFY.md maps every claim to runnable commands: inspect encrypted templates on disk, check live camera anti-spoof scores, run ISO/IEC 30107-3 presentation-attack self-tests against your own photos or screens, reproduce LFW false-accept rates, verify GPG and SLSA release attestations, and run cargo test --workspace."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Glasses, beards, outdoors: when should I re-enroll?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "One enrollment usually lasts. A face can own only one profile, so add extra scans to your existing profile using irlume profiles add-scan or irlume enroll --improve rather than creating a second profile when wearing glasses, changing facial hair, or unlocking in bright sunlight."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does irlume work on Ubuntu, Fedora, Arch, GNOME, KDE, and Wayland?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. irlume authenticates through Linux PAM and adapts to the login manager: validated live on Fedora KDE Wayland, Ubuntu GNOME, and Arch Linux, supporting Plasma Login Manager, KDE lock screen, GDM, SDDM, LightDM (X11), greetd (tuigreet), ly, and COSMIC."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "I changed my login password and now my keyring or KWallet will not open. What should I do?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "For password-sealed KWallet or classic GNOME Keyring setups, update the wallet password in KWallet Manager or Seahorse to match your new login password, then run irlume keyring arm to re-seal it. GNOME token arms are keyed to a random token instead, so typing your new password once at a wired login screen refreshes the backup automatically."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How fast is face authentication, and when does it ask for confirmation?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "On an integrated IR camera with CPU inference, typical unlock takes about 1 to 2.5 seconds, dominated by camera startup and auto-exposure. Privileged prompts (sudo, su, doas, polkit) ask for hidden literal yes by default before opening the camera; opt out machine-wide with sudo irlume auth consent hands-free --yes."
+            }
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Docs", "item": "https://irlume.org/docs/" },
+          { "@type": "ListItem", "position": 3, "name": "FAQ", "item": "https://irlume.org/faq/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../#install">Install</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../#install">Install</a>
+      <a href="../docs/">Docs</a>
+      <a href="../compare/">Compare</a>
+      <a href="../hardware/">Hardware</a>
+      <a href="../security/">Security</a>
+      <a href="../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <a href="../docs/">Docs</a>
+          <span aria-hidden="true">/</span>
+          <span>FAQ</span>
+        </nav>
+        <h1 class="page-title">Frequently asked questions</h1>
+        <p class="page-lead">
+          Plain answers on Windows Hello parity, how irlume differs from Howdy, IR vs RGB webcam limits, AI-assisted engineering, keyring password sync, and unlock speed. For measured security boundaries, read <a class="inline-link" href="../security/">Security</a> and <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/LIMITATIONS.md" target="_blank" rel="noopener noreferrer">LIMITATIONS.md</a>.
+        </p>
+        <div class="page-meta">
+          <span>Source: docs/user/FAQ.md</span>
+          <span>11 common questions</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <section id="windows-hello" class="faq-entry">
+            <h2>Is this "Windows Hello for Linux"?</h2>
+            <p>
+              Yes, that is the goal. irlume unlocks your login screen, lock screen, <code class="inline-code">sudo</code>, and desktop keyring or wallet using the same 850 nm infrared (Windows Hello) camera built into many laptops.
+            </p>
+            <p>
+              Where Windows Hello is closed-source, irlume ships an open Rust stack with default-on anti-spoofing models and AES-256-GCM templates sealed under a TPM 2.0 key on TPM hosts (without a TPM, templates stay root-only <code class="inline-code">0600</code> plaintext; pre-v0.14 secondary multi-camera stores upgrade on their next authorized write). Note that Linux has no VBS/hypervisor enclave isolation, so live root remains the trust boundary (see <a class="inline-link" href="../research/tpm-sealing-and-fde/">TPM sealing and FDE</a>).
+            </p>
+          </section>
+
+          <section id="howdy" class="faq-entry">
+            <h2>How is irlume different from Howdy?</h2>
+            <p>
+              Howdy positions itself honestly as a convenience feature and notes in its README that a printed photo can fool it. irlume takes the opposite default:
+            </p>
+            <ul>
+              <li>Shipped anti-spoofing (PAD) models run by default for the active route (ViT RGB and FLIR IR for paired RGB+IR, ViT RGB for RGB-only screen unlock, FLIR IR for automatic dark or experimental IR-only routes), backed by a reproducible <a class="inline-link" href="../research/ir-photo-spoofing/">ISO/IEC 30107-3 self-test</a>.</li>
+              <li>Templates are AES-256-GCM encrypted under a TPM-sealed key on TPM hosts, cameras are physical-bus pinned, IR emitters are controlled natively without external scripts, and RGB-only webcams stay locked strictly to screen unlock.</li>
+            </ul>
+            <p>
+              See the full <a class="inline-link" href="../compare/">7-tool comparison</a> or <a class="inline-link" href="../guides/howdy-migration/">Howdy migration guide</a>.
+            </p>
+          </section>
+
+          <section id="adaptive-learning" class="faq-entry">
+            <h2>Does it learn my face over time?</h2>
+            <p>
+              No, by design (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0017-no-adaptive-enrollment.md" target="_blank" rel="noopener noreferrer">ADR-0017</a>). Templates update only when you explicitly enroll or add scans. Silently adapting templates from accepted logins lets near-miss impostor probes drift your template toward an attacker and invalidates measured thresholds. If your appearance changes, run <code class="inline-code">irlume enroll --improve</code> or <code class="inline-code">irlume profiles add-scan</code> (or press <code class="inline-code">a</code> in <code class="inline-code">irlume tui</code>).
+            </p>
+          </section>
+
+          <section id="ir-camera" class="faq-entry">
+            <h2>Do I need an IR camera?</h2>
+            <p>No, though an IR camera unlocks the full feature set:</p>
+            <ul>
+              <li><strong>IR (Windows Hello) camera:</strong> Full Secure tier (cold login, lock screen, <code class="inline-code">sudo</code>, Polkit app prompts, TPM keyring unlock, pitch-dark operation).</li>
+              <li><strong>Standard RGB webcam:</strong> Convenience tier (dedicated lock screens such as KDE, Cinnamon, and Swaylock in lit rooms; never cold login, GDM screen unlock, COSMIC lock, <code class="inline-code">sudo</code>, or Polkit).</li>
+              <li><strong>Fingerprint reader:</strong> Works as a companion factor via <code class="inline-code">fprintd</code> on either tier.</li>
+            </ul>
+          </section>
+
+          <section id="ai-assisted" class="faq-entry">
+            <h2>Is this AI-generated?</h2>
+            <p>
+              AI-assisted, human-directed, and openly disclosed. A human maintainer sets architecture and security boundaries, reviews every change, signs releases, and validates behavior on real Fedora, Arch, and Ubuntu hardware with IR cameras, TPM 2.0, and fingerprint readers.
+            </p>
+            <p>
+              You do not need to trust the AI or the author to evaluate safety: <code class="inline-code">irlume-pam</code> is under 2,000 production lines of Rust with 5 <code class="inline-code">unsafe</code> expressions, <code class="inline-code">irlume-auth</code> and <code class="inline-code">irlume-liveness</code> have 0 library <code class="inline-code">unsafe</code> expressions, and PRs run <code class="inline-code">clippy -D warnings</code>, over 6,000 automated tests, fuzzing, CodeQL, AddressSanitizer, and real-TPM CI. irlume is pre-1.0, solo-maintained, and has not yet undergone an independent third-party human security audit. Start with the <a class="inline-link" href="../security/">30-minute audit guide</a>.
+            </p>
+          </section>
+
+          <section id="cinnamon-fingerprint" class="faq-entry">
+            <h2>On Linux Mint/Cinnamon, why does typing at the lock screen ask for my fingerprint first?</h2>
+            <p>
+              That comes from Debian and Ubuntu's stock <code class="inline-code">common-auth</code> ordering, not irlume. Enabling <code class="inline-code">pam_fprintd</code> places fingerprint ahead of password in <code class="inline-code">common-auth</code>, and Cinnamon's lock screen runs one PAM conversation for every factor. Typed input waits behind the fingerprint prompt for about 10 seconds until the reader times out, then immediately accepts your password. Face unlock on Cinnamon stays on empty <strong>Enter</strong> so typing never activates the camera.
+            </p>
+          </section>
+
+          <section id="verify" class="faq-entry">
+            <h2>Can I verify these claims myself?</h2>
+            <p>
+              Yes. Every claim maps to a runnable check in <a class="inline-link" href="../security/#verify">Security verification</a> and <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">VERIFY.md</a>: inspect encrypted templates on disk, print your camera's anti-spoof scores, run ISO/IEC 30107-3 self-tests against your own photos or phone screens, reproduce LFW false-accept rates, check GPG + SLSA signatures, and run <code class="inline-code">cargo test --workspace</code>.
+            </p>
+          </section>
+
+          <section id="glasses-beards" class="faq-entry">
+            <h2>Glasses, beards, outdoors: when should I re-enroll?</h2>
+            <p>
+              One enrollment usually lasts. A face can own only one profile, so add extra <strong>scans</strong> to your existing profile instead of creating a second one:
+            </p>
+            <ul>
+              <li><strong>Glasses or facial hair changes:</strong> Run <code class="inline-code">irlume enroll --improve</code> or <code class="inline-code">irlume profiles add-scan</code> (or press <code class="inline-code">a</code> on <strong>Faces</strong> in <code class="inline-code">irlume tui</code>) while wearing them.</li>
+              <li><strong>Bright sunlight:</strong> Strong ambient infrared can wash out the 850 nm emitter; add scans captured in that lighting if needed.</li>
+            </ul>
+          </section>
+
+          <section id="distros-wayland" class="faq-entry">
+            <h2>Does it work on Ubuntu, Fedora, Arch, GNOME, KDE, and Wayland?</h2>
+            <p>
+              Yes. irlume authenticates through PAM and matches the detected login manager. Live hardware validation covers Fedora KDE Wayland (IR greeter, lock screen, <code class="inline-code">sudo</code>, TPM keyring), Ubuntu GNOME (RGB lock screen, fingerprint, password-only login and <code class="inline-code">sudo</code>), and Arch Linux (IR dual grants on Logitech BRIO and NexiGo N930W). Supported login managers include Plasma Login Manager (<code class="inline-code">plasmalogin</code>), KDE lock screen, GDM, SDDM, LightDM (X11), <code class="inline-code">greetd</code> (<code class="inline-code">tuigreet</code>), <code class="inline-code">ly</code>, and COSMIC. See the <a class="inline-link" href="../guides/desktops/">Desktops &amp; lockers guide</a>.
+            </p>
+          </section>
+
+          <section id="changed-password" class="faq-entry">
+            <h2>I changed my login password and now my keyring/wallet will not open</h2>
+            <p>
+              Changing your Linux password (<code class="inline-code">passwd</code>) updates <code class="inline-code">/etc/shadow</code>, not your KWallet or GNOME Keyring encryption key. For password-sealed setups, bring all three back in sync:
+            </p>
+            <ol>
+              <li>Your Linux login password is already updated.</li>
+              <li>Update your wallet password to match in <strong>KWallet Manager &rarr; Change Password</strong> (KDE) or <strong>Seahorse &rarr; Login &rarr; Change Password</strong> (GNOME).</li>
+              <li>Re-seal the new password in irlume with <code class="inline-code">irlume keyring arm</code>.</li>
+            </ol>
+            <p>
+              <strong>GNOME token arms work differently:</strong> Your keyring is keyed to a random token rather than your password, so steps 2 and 3 are unnecessary. The next time you type your new password at a wired login screen, irlume updates the password-wrapped backup automatically. Complete one typed-password login before firmware or Secure Boot updates.
+            </p>
+          </section>
+
+          <section id="speed-confirmation" class="faq-entry">
+            <h2>How fast is face authentication, and when does it ask for confirmation?</h2>
+            <p>
+              On an integrated IR camera (ASUS Zenbook reference hardware, CPU inference), a typical face login takes about <strong>1 to 2.5 seconds</strong>. Most of that time is camera startup and auto-exposure rather than neural network inference; concurrent RGB+IR capture cuts capture time by roughly a third.
+            </p>
+            <p>
+              Privileged prompts (<code class="inline-code">sudo</code>, <code class="inline-code">su</code>, <code class="inline-code">doas</code>, polkit) ask for hidden literal <code class="inline-code">yes</code> by default before opening the camera; pressing Enter or typing anything else skips straight to password or fingerprint. Login and lock screens do not ask for <code class="inline-code">yes</code> (except COSMIC, which ignores empty Enter). To opt out machine-wide on configured privileged prompts, run <code class="inline-code">sudo irlume auth consent hands-free --yes</code>; restore anytime with <code class="inline-code">sudo irlume auth consent required</code>.
+            </p>
+          </section>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../troubleshooting/">Troubleshooting</a>
+              <a class="related-guide-link" href="../compare/">Compare 7 tools</a>
+              <a class="related-guide-link" href="../security/">Security &amp; audit</a>
+              <a class="related-guide-link" href="../guides/tpm-keyring/">TPM keyring guide</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#windows-hello">Windows Hello parity</a></li>
+            <li><a href="#howdy">Difference from Howdy</a></li>
+            <li><a href="#adaptive-learning">Adaptive learning</a></li>
+            <li><a href="#ir-camera">IR vs RGB webcam</a></li>
+            <li><a href="#ai-assisted">AI-assisted posture</a></li>
+            <li><a href="#cinnamon-fingerprint">Mint/Cinnamon fingerprint</a></li>
+            <li><a href="#verify">Self-verification</a></li>
+            <li><a href="#glasses-beards">Glasses &amp; sunlight</a></li>
+            <li><a href="#distros-wayland">Distros &amp; Wayland</a></li>
+            <li><a href="#changed-password">Changed login password</a></li>
+            <li><a href="#speed-confirmation">Speed &amp; confirmation</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../privacy/">Privacy</a>
+        <a href="../troubleshooting/">Troubleshooting</a>
+        <a href="./">FAQ</a>
+        <a href="../research/">Research</a>
+        <a href="../releases/">Releases</a>
+        <a href="../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

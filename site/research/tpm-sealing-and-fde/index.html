@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume</title>
+  <meta name="description" content="Cross-machine TPM 2.0 disk-theft test, why TPM sealing still requires full-disk encryption, and how raw /dev/tpm0 cut unseal latency from 1,470 ms to 82 ms.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/research/tpm-sealing-and-fde/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume">
+  <meta property="og:description" content="How irlume encrypts face embeddings under TPM 2.0, what a TPM PCR seal does and does not cover without FDE, and why ADR-0025 + ADR-0026 sped up unsealing by 17.9x.">
+  <meta property="og:url" content="https://irlume.org/research/tpm-sealing-and-fde/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume">
+  <meta name="twitter:description" content="Real hardware TPM 2.0 disk-theft test, PCR 4 vs full-disk encryption boundaries, and cutting unseal latency from 1,470 ms to 82 ms.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "TPM 2.0 biometric template sealing, raw /dev/tpm0 latency, and the FDE boundary",
+        "description": "Hardware-measured analysis of irlume's four-layer at-rest biometric protection, cross-machine TPM disk-theft testing, why TPM sealing requires passphrase/PIN full-disk encryption, and how ADR-0025 and ADR-0026 reduced TPM unseal latency from 1,470 ms to 82 ms.",
+        "url": "https://irlume.org/research/tpm-sealing-and-fde/",
+        "datePublished": "2026-12-25",
+        "dateModified": "2026-12-25",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        },
+        "about": [
+          "TPM 2.0",
+          "systemd-pcrlock",
+          "Linux full-disk encryption",
+          "Biometric template encryption"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Research", "item": "https://irlume.org/research/" },
+          { "@type": "ListItem", "position": 3, "name": "TPM sealing and FDE", "item": "https://irlume.org/research/tpm-sealing-and-fde/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../docs/">Docs</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../security/">Security</a>
+        <a href="../../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../docs/">Docs</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../security/">Security</a>
+      <a href="../../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <a href="../">Research</a>
+          <span aria-hidden="true">/</span>
+          <span>TPM sealing and FDE</span>
+        </nav>
+        <h1 class="page-title">TPM 2.0 biometric template sealing, raw /dev/tpm0 latency, and the FDE boundary</h1>
+        <p class="page-lead">
+          Sealing face templates and keyring secrets to a hardware TPM 2.0 stops stolen disk images cold, but it does not replace full-disk encryption, and talking through Linux's kernel TPM resource manager can quietly add 1.5 seconds to every unlock.
+        </p>
+        <div class="page-meta">
+          <span>Sources: SECURITY_AT_REST.md, ADR-0025, ADR-0026</span>
+          <span>Measured on AMD fTPM &amp; Intel PTT</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <div class="stat-strip">
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ir tabular">1,470 ms</div>
+              <div class="stat-cell-label">Tier 1 unseal via <code class="inline-code">/dev/tpmrm0</code> on AMD fTPM</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ok tabular">82 ms</div>
+              <div class="stat-cell-label">Same unseal via raw <code class="inline-code">/dev/tpm0</code> (17.9x faster)</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val is-ok tabular">142 &rarr; 65 ms</div>
+              <div class="stat-cell-label">Literal PCR unseal on Intel PTT (<code class="inline-code">tpmrm0</code> vs <code class="inline-code">tpm0</code>)</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-cell-val">4 layers</div>
+              <div class="stat-cell-label">0600 root, AES-256-GCM, TPM SRK/PCR, SO_PEERCRED</div>
+            </div>
+          </div>
+
+          <h2 id="disk-theft">Cross-machine disk-theft test</h2>
+          <p>
+            On TPM 2.0 hosts, irlume encrypts primary and migrated secondary face embedding stores with AES-256-GCM (fresh 96-bit nonce per write) under a random 32-byte key wrapped by the TPM Storage Root Key (SRK). The plaintext key stays memlocked in daemon RAM only for the active request and wipes via <code class="inline-code">zeroize</code> on drop.
+          </p>
+          <p>
+            To verify offline disk theft directly (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/SECURITY_AT_REST.md" target="_blank" rel="noopener noreferrer">SECURITY_AT_REST.md</a>), we copied both the encrypted enrollment and the sealed TPM key envelope off a Fedora TPM laptop onto a second Arch Linux machine with its own hardware TPM and forced <code class="inline-code">irlumed</code> to load them. The result was <code class="inline-code">tpm: integrity check failed</code>: the second machine's TPM cannot unwrap keys bound to the original SRK.
+          </p>
+
+          <h2 id="fde-boundary">Why TPM sealing alone does NOT protect an unencrypted root filesystem</h2>
+          <p>
+            A TPM PCR seal measures the <strong>boot chain</strong>, not the contents of an unencrypted root filesystem. Without disk encryption or root verification, two physical-access attack paths remain on the original machine:
+          </p>
+          <ol>
+            <li><strong>Offline modification of an unencrypted system:</strong> An attacker with physical access can mount an unencrypted root disk, add a root service, and boot the unchanged firmware and kernel. Every PCR matches, so the TPM unseals the template key and any armed keyring secret.</li>
+            <li><strong>Booting another OS signed with the same keys:</strong> Any policy omitting boot-loader code (PCR 4) lets another OS signed by the same Secure Boot CA reproduce the policy and unseal secrets directly. That includes literal PCR 7 (Tier 3) and a <code class="inline-code">systemd-pcrlock</code> policy (Tier 2) provisioned without locking PCR 4 via <code class="inline-code">lock-pe</code> / <code class="inline-code">lock-uki</code>.</li>
+          </ol>
+          <div class="callout callout-ir">
+            <div class="callout-title">What actually closes offline physical tampering</div>
+            <p>
+              Use <strong>full-disk encryption unlocked by a passphrase or PIN</strong> (not TPM-only or key-file unlock), or an integrity-verified root (<code class="inline-code">dm-verity</code>) bound by <code class="inline-code">systemd-pcrlock</code> with PCR 4 plus passphrase/PIN FDE over writable <code class="inline-code">/var/lib/irlume</code>. Provision <code class="inline-code">systemd-pcrlock</code> <em>in addition to</em> FDE, not instead of it. Run <code class="inline-code">irlume doctor</code> to inspect your host's <code class="inline-code">sealed-storage</code> posture.
+            </p>
+          </div>
+
+          <h2 id="latency">Why TPM unsealing took 1,470 ms (and dropped to 82 ms)</h2>
+          <p>
+            Trace profiling on an AMD firmware TPM (<code class="inline-code">0x414D4400</code>) uncovered two separate bottlenecks:
+          </p>
+          <ol>
+            <li><strong>Redundant unseals on secondary cameras (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0025-one-unseal-per-request.md" target="_blank" rel="noopener noreferrer">ADR-0025</a>):</strong> Authenticating on a secondary camera originally unsealed the same account template key 4 times (~6 seconds total on a 15-second window). Adding a request-scoped lazy resolver holding a single memlocked <code class="inline-code">Zeroizing&lt;Vec&lt;u8&gt;&gt;</code> borrowed as <code class="inline-code">&amp;[u8]</code> cut secondary-camera auth by ~4.5 seconds without caching keys across requests.</li>
+            <li><strong>Resource-manager slot thrashing (<a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0026-raw-tpm-device-transport.md" target="_blank" rel="noopener noreferrer">ADR-0026</a>):</strong> The TPM chip itself was fast; Linux's kernel resource manager (<code class="inline-code">/dev/tpmrm0</code>) was executing <code class="inline-code">ContextSave</code> and <code class="inline-code">ContextLoad</code> after every single command in a 14-command ESAPI conversation (~20 round trips at 40 to 90 ms each).</li>
+          </ol>
+
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Transport</th>
+                  <th>AMD fTPM (Tier 1)</th>
+                  <th>AMD fTPM (Tier 3 PCR 7)</th>
+                  <th>Intel PTT (Tier 3 PCR 7)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">/dev/tpmrm0 (resource manager)</td>
+                  <td class="tabular"><strong>1,470 ms</strong></td>
+                  <td class="tabular">644 ms</td>
+                  <td class="tabular">142 ms</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">/dev/tpm0 (raw device)</td>
+                  <td class="tabular"><strong>82 ms</strong></td>
+                  <td class="tabular">72 ms</td>
+                  <td class="tabular">65 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>
+            <code class="inline-code">irlumed</code> now opens <code class="inline-code">device:/dev/tpm0</code> first, falls back per call to <code class="inline-code">/dev/tpmrm0</code> on <code class="inline-code">EBUSY</code> or non-root callers, caps concurrency to at most one transient object and one session at a time, and writes a tmpfs pre-conversation handle snapshot (<code class="inline-code">/run/lock/irlume/tpm-raw-conversation</code>) so a mid-conversation crash flushes only irlume's leaked handles without touching foreign raw clients. In v0.19.0+, <code class="inline-code">IRLUME_OVERLAP_TPM_UNSEAL</code> overlaps that ~70 ms unseal with camera stream startup as well.
+          </p>
+
+          <h2 id="ess-comparison">Honest comparison with Windows Enhanced Sign-in Security (ESS)</h2>
+          <p>
+            Windows ESS isolates the biometric matching engine inside a VBS hypervisor enclave backed by OEM SDEV ACPI firmware tables. Linux has no equivalent enclave path today: <code class="inline-code">irlumed</code> runs as a normal root daemon holding decrypted embeddings transiently during matching, so <strong>live root on the original machine remains the trust boundary</strong> (matching other Linux credential stores). Where irlume matches Windows Hello is zero stored photos, AES-256-GCM at-rest encryption, hardware TPM key custody bound to firmware-measured state, and cross-machine disk-theft resistance.
+          </p>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../">All research studies</a>
+              <a class="related-guide-link" href="../../guides/tpm-keyring/">TPM keyring setup guide</a>
+              <a class="related-guide-link" href="../../security/">Security &amp; 30-min audit</a>
+              <a class="related-guide-link" href="../../privacy/">Privacy architecture</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#disk-theft">Cross-machine disk-theft test</a></li>
+            <li><a href="#fde-boundary">TPM vs FDE boundary</a></li>
+            <li><a href="#latency">1,470 ms to 82 ms unseal</a></li>
+            <li><a href="#ess-comparison">vs Windows Hello ESS</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../docs/">Docs</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../security/">Security</a>
+        <a href="../../privacy/">Privacy</a>
+        <a href="../../troubleshooting/">Troubleshooting</a>
+        <a href="../../faq/">FAQ</a>
+        <a href="../">Research</a>
+        <a href="../../releases/">Releases</a>
+        <a href="../../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

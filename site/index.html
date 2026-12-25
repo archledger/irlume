@@ -11,6 +11,7 @@
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="canonical" href="https://irlume.org/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="website">
   <meta property="og:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
@@ -41,7 +42,12 @@
         "url": "https://irlume.org/",
         "name": "irlume",
         "inLanguage": "en",
-        "publisher": { "@id": "https://irlume.org/#org" }
+        "publisher": { "@id": "https://irlume.org/#org" },
+        "potentialAction": {
+          "@type": "SearchAction",
+          "target": "https://irlume.org/docs/?q={search_term_string}",
+          "query-input": "required name=search_term_string"
+        }
       },
       {
         "@type": "Organization",
@@ -155,11 +161,11 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#install">Install</a>
+        <a href="docs/">Docs</a>
         <a href="compare/">Compare</a>
         <a href="hardware/">Hardware</a>
-        <a href="research/ir-photo-spoofing/">Spoof research</a>
-        <a href="#guides">Guides</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+        <a href="security/">Security</a>
+        <a href="releases/">Releases</a>
       </nav>
 
       <div class="header-actions">
@@ -178,11 +184,11 @@
 
     <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
       <a href="#install">Install</a>
+      <a href="docs/">Docs</a>
       <a href="compare/">Compare</a>
       <a href="hardware/">Hardware</a>
-      <a href="research/ir-photo-spoofing/">Spoof research</a>
-      <a href="#guides">Guides</a>
-      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="security/">Security</a>
+      <a href="releases/">Releases</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
   </header>
@@ -210,7 +216,7 @@
 
           <p class="hero-audit-row">
             <span>Reviewing security first?</span>
-            <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit irlume in 30 minutes &rarr;</a>
+            <a class="text-link" href="security/">Audit irlume in 30 minutes &rarr;</a>
           </p>
         </div>
 
@@ -315,7 +321,7 @@
             <h2 class="sec-title">How it works locally</h2>
             <p class="sec-sub">Every frame stays inside an isolated Rust daemon and is discarded right after verification.</p>
           </div>
-          <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/security/THREAT_MODEL.md" target="_blank" rel="noopener noreferrer">Read threat model &rarr;</a>
+          <a class="text-link" href="security/#threat-model">Read threat model &rarr;</a>
         </div>
 
         <div class="pipeline">
@@ -560,7 +566,7 @@ irlume tui</code></pre>
             <div class="metric-kicker">Release verification</div>
             <div class="metric-val">GPG + SLSA</div>
             <p class="metric-sub">SBOM, OpenVEX, telemetry-free ORT</p>
-            <a class="metric-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">Verify a release &rarr;</a>
+            <a class="metric-link" href="security/#verify">Verify a release &rarr;</a>
           </div>
         </div>
 
@@ -745,7 +751,7 @@ irlume tui</code></pre>
             <h2 class="sec-title">Technical guides and measured evidence</h2>
             <p class="sec-sub">Direct pages for comparing Linux face authentication stacks, checking camera hardware, reproducing spoof tests, and setting up TPM keyring unlock.</p>
           </div>
-          <a class="text-link" href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">All repository docs &rarr;</a>
+          <a class="text-link" href="docs/">Search all docs &amp; guides &rarr;</a>
         </div>
 
         <div class="guides-grid">
@@ -822,6 +828,51 @@ irlume tui</code></pre>
             </li>
           </ul>
         </div>
+
+        <div class="guide-dir-block">
+          <div class="guide-dir-head">
+            <h3 class="guide-dir-title">Operations, security, reference, and research</h3>
+            <p class="guide-dir-sub">Troubleshooting, CLI commands, audit docs, privacy, and hardware studies.</p>
+          </div>
+          <ul class="guide-directory">
+            <li>
+              <a href="troubleshooting/">
+                <span class="guide-dir-name">Troubleshooting playbook</span>
+                <span class="guide-dir-meta">30-second health check, camera quirks, keyring locks, retry resets, fprintd</span>
+              </a>
+            </li>
+            <li>
+              <a href="reference/">
+                <span class="guide-dir-name">CLI &amp; configuration reference</span>
+                <span class="guide-dir-meta">All subcommands, settings.conf, cameras.conf, and IRLUME_* env overrides</span>
+              </a>
+            </li>
+            <li>
+              <a href="security/">
+                <span class="guide-dir-name">Security &amp; 30-minute audit</span>
+                <span class="guide-dir-meta">Crate risk tiers, unsafe counts, GPG + SLSA verification, disclosure</span>
+              </a>
+            </li>
+            <li>
+              <a href="privacy/">
+                <span class="guide-dir-name">Privacy &amp; zero telemetry</span>
+                <span class="guide-dir-meta">Zero photos on disk, ADR-0044 ORT build, share-safe traces, strict CSP</span>
+              </a>
+            </li>
+            <li>
+              <a href="faq/">
+                <span class="guide-dir-name">Frequently asked questions</span>
+                <span class="guide-dir-meta">Windows Hello parity, RGB limits, glasses, password sync, unlock speed</span>
+              </a>
+            </li>
+            <li>
+              <a href="research/">
+                <span class="guide-dir-name">Engineering research (4 studies)</span>
+                <span class="guide-dir-meta">IR spoofing, telemetry-free ORT, safe MS-XU emitters, /dev/tpm0 latency</span>
+              </a>
+            </li>
+          </ul>
+        </div>
       </div>
     </section>
   </main>
@@ -842,14 +893,17 @@ irlume tui</code></pre>
         </p>
       </div>
       <div class="footer-links">
+        <a href="docs/">Docs</a>
         <a href="compare/">Compare</a>
         <a href="hardware/">Hardware</a>
-        <a href="research/ir-photo-spoofing/">Spoof research</a>
-        <a href="guides/tpm-keyring/">TPM keyring</a>
+        <a href="security/">Security</a>
+        <a href="privacy/">Privacy</a>
+        <a href="troubleshooting/">Troubleshooting</a>
+        <a href="faq/">FAQ</a>
+        <a href="research/">Research</a>
+        <a href="releases/">Releases</a>
+        <a href="feed.xml">Atom feed</a>
         <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit in 30 min</a>
-        <a href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">Verify</a>
         <a href="https://github.com/archledger/irlume/discussions" target="_blank" rel="noopener noreferrer">Discussions</a>
         <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
       </div>

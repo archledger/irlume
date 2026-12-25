@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Troubleshooting Linux face unlock, cameras, PAM &amp; keyrings | irlume</title>
+  <meta name="description" content="Diagnose irlume face unlock on Linux: 30-second health check, locked keyrings, retry cooldowns, AppArmor polkit denials, uvcvideo quirks, and fprintd.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/troubleshooting/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Troubleshooting Linux face unlock, cameras, PAM &amp; keyrings | irlume">
+  <meta property="og:description" content="Step-by-step irlume troubleshooting: 30-second health check, capture-blocked recovery, TPM PCR resealing, retry resets, uvcvideo quirks, and share-safe bug reports.">
+  <meta property="og:url" content="https://irlume.org/troubleshooting/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Troubleshooting Linux face unlock, cameras, PAM &amp; keyrings | irlume">
+  <meta name="twitter:description" content="30-second health check and symptom-first fixes for Linux face authentication, uvcvideo camera quirks, TPM keyrings, and fprintd.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <noscript><link rel="stylesheet" href="../noscript.css"></noscript>
+  <script src="../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Troubleshooting Linux face unlock, cameras, PAM, and keyrings",
+        "description": "Symptom-first diagnostic guide for irlume covering the 30-second health check, blocked capture recovery, PAM trigger modes, TPM keyring unseal, retry lockouts, AppArmor polkit denials, uvcvideo quirks, fprintd, and share-safe bug reports.",
+        "url": "https://irlume.org/troubleshooting/",
+        "datePublished": "2026-12-25",
+        "dateModified": "2026-12-25",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Docs", "item": "https://irlume.org/docs/" },
+          { "@type": "ListItem", "position": 3, "name": "Troubleshooting", "item": "https://irlume.org/troubleshooting/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../#install">Install</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../#install">Install</a>
+      <a href="../docs/">Docs</a>
+      <a href="../compare/">Compare</a>
+      <a href="../hardware/">Hardware</a>
+      <a href="../security/">Security</a>
+      <a href="../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <a href="../docs/">Docs</a>
+          <span aria-hidden="true">/</span>
+          <span>Troubleshooting</span>
+        </nav>
+        <h1 class="page-title">Troubleshooting Linux face unlock, cameras, PAM &amp; keyrings</h1>
+        <p class="page-lead">
+          Start with the 30-second health check below, then jump directly to the symptom matching your machine. Diagnostic logs and traces record status lines and numbers only, never camera frames, embeddings, or passwords.
+        </p>
+        <div class="page-meta">
+          <span>Source: docs/user/DEBUGGING.md</span>
+          <span>Password login always stays available</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="health-check">30-second health check</h2>
+          <p>
+            Run these four read-only commands first to separate PAM wiring, daemon state, hardware readiness, and live events:
+          </p>
+          <pre class="cmd-pre"><code>irlume status         # daemon, enrollment, encryption, recovery
+irlume login status   # wired PAM services and face trigger mode
+irlume doctor         # platform, TPM, Secure Boot, cameras, models
+irlume logs -f        # watch live daemon, PAM, and keyring events</code></pre>
+          <p>
+            When face authentication falls back to your password, check two independent hops:
+          </p>
+          <ol>
+            <li><strong>PAM to daemon:</strong> The process loading <code class="inline-code">pam_irlume.so</code> must reach <code class="inline-code">/run/irlume.sock</code> inside its own mount namespace, SELinux domain, or AppArmor confinement.</li>
+            <li><strong>Daemon to camera:</strong> <code class="inline-code">irlumed</code> (never the greeter) opens <code class="inline-code">/dev/video*</code> inside the daemon's own device and security context.</li>
+          </ol>
+          <div class="callout">
+            <div class="callout-title">Note on irlume doctor vs greeter reachability</div>
+            <p>
+              <code class="inline-code">irlume doctor</code> probes camera nodes from your CLI session while asking <code class="inline-code">irlumed</code> about capture qualification. Passing <code class="inline-code">doctor</code> confirms hardware and daemon health, not that an isolated greeter can reach <code class="inline-code">/run/irlume.sock</code>.
+            </p>
+          </div>
+
+          <h2 id="capture-blocked">Camera light stays on or capture reports blocked</h2>
+          <p>
+            Disconnect the camera if possible, keep your session open, and use your password. When <code class="inline-code">irlume status</code> reports an unconfirmed stream stop, <code class="inline-code">irlumed</code> intentionally blocks further capture to preserve buffers the kernel driver may still reference. Reconnecting or re-selecting the camera will not clear that fault.
+          </p>
+          <pre class="cmd-pre"><code># After disconnecting the camera and confirming no sign-in is active:
+sudo systemctl restart irlumed
+irlume status</code></pre>
+          <p>
+            Confirm <code class="inline-code">irlume status</code> is clear before reconnecting. Avoid repeated tuning attempts or forced shutdowns while a USB video driver is stuck.
+          </p>
+
+          <h2 id="no-trigger">Face login never triggers at login or lock screen</h2>
+          <ul>
+            <li><strong>Check trigger mode:</strong> Run <code class="inline-code">irlume login status</code>. On-demand frontends (GNOME 46+, SDDM, KDE Plasma, LightDM, greetd) wait for an empty <strong>Enter</strong> before opening the camera; COSMIC expects literal <code class="inline-code">yes</code>. Typing your password intentionally skips face unlock.</li>
+            <li><strong>Check RGB-only boundaries:</strong> Standard webcams without an IR sensor work only on supported lock screens (KDE, Cinnamon, Swaylock) in lit rooms, never cold login, GDM screen unlock, COSMIC lock, <code class="inline-code">sudo</code>, or Polkit.</li>
+            <li><strong>Check XFCE:</strong> <code class="inline-code">xfce4-screensaver</code> is unsupported because it auto-submits PAM prompts without waiting for user input.</li>
+            <li><strong>Check camera connection logs:</strong> If <code class="inline-code">irlume logs</code> reports <code class="inline-code">NoEnrolledCameraConnected</code>, inspect whether a USB camera replugged or lost role classification in <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/TRACING.md" target="_blank" rel="noopener noreferrer">TRACING.md</a>.</li>
+          </ul>
+
+          <h2 id="keyring-locked">Face matched, but keyring or KWallet stayed locked</h2>
+          <p>
+            If <code class="inline-code">irlume logs</code> shows <code class="inline-code">face matched ... but TPM unseal FAILED</code>, a BIOS, firmware, or Secure Boot change shifted your TPM PCRs. Inspect and re-bind:
+          </p>
+          <pre class="cmd-pre"><code>irlume diag
+sudo irlume reseal</code></pre>
+          <p>
+            If TPM unseal succeeded (<code class="inline-code">UnsealPassword: OK</code>), verify the desktop delivery path directly:
+          </p>
+          <ul>
+            <li><strong>GNOME keyring token delivery:</strong> <code class="inline-code">irlume logs</code> filters out helper lines that do not contain <code class="inline-code">irlume</code>. Check helper output with <code class="inline-code">journalctl -b -t irlume-gkr-unlock</code> (expect <code class="inline-code">credential delivered N ms after the session line</code>).</li>
+            <li><strong>KDE KWallet check:</strong> Do not use <code class="inline-code">busctl call org.kde.kwalletd6 ... isOpen</code> (it activates an empty legacy daemon). Check the Secret Service collection instead:</li>
+          </ul>
+          <pre class="cmd-pre"><code>busctl --user get-property org.freedesktop.secrets \
+  /org/freedesktop/secrets/collection/kdewallet \
+  org.freedesktop.Secret.Collection Locked
+# b false means unlocked</code></pre>
+          <p>
+            For password-change re-sync, Fedora 45 <code class="inline-code">oo7</code> migration boundaries, and TPM PCR tiers, see the <a class="inline-link" href="../guides/tpm-keyring/">TPM 2.0 keyring guide</a>.
+          </p>
+
+          <h2 id="retry-limit">"Too many recent face attempts" cooldown or lockout</h2>
+          <p>
+            By default, irlume applies a 30-second cooldown after 5 qualifying misses (tunable via <code class="inline-code">IRLUME_RATE_LIMIT</code> from 1 to 5 and <code class="inline-code">IRLUME_RATE_COOLDOWN_SECS</code> from 30 to 86400) and locks face attempts after 50 consecutive failures until cleared. Your normal password login remains unaffected.
+          </p>
+          <pre class="cmd-pre"><code>irlume retry status
+irlume retry reset                         # verifies local password and clears counters
+sudo irlume retry reset --user &lt;account&gt;   # administrator override (required under AppArmor/LDAP)</code></pre>
+          <p>
+            If logs print <code class="inline-code">face retry state is busy</code>, that indicates brief lock contention rather than file corruption; use your password or retry shortly.
+          </p>
+
+          <h2 id="polkit-apparmor">Enrollment or recovery shows "operation requires OS authorization" with no dialog</h2>
+          <ol>
+            <li>Confirm polkit and a desktop authentication agent are running (in a bare terminal or TTY, launch <code class="inline-code">pkttyagent</code>).</li>
+            <li>On AppArmor distributions (Ubuntu, Debian, Mint, Arch with AppArmor), check for D-Bus denials:</li>
+          </ol>
+          <pre class="cmd-pre"><code>sudo journalctl -b --grep='apparmor="DENIED".*(CheckAuthorization|CancelCheckAuthorization)'</code></pre>
+          <p>
+            A denial naming <code class="inline-code">label="irlumed"</code> against a unique bus destination such as <code class="inline-code">name=":1.8"</code> matches the v0.15.0 AppArmor bug (<a class="inline-link" href="https://github.com/archledger/irlume/issues/1207" target="_blank" rel="noopener noreferrer">#1207</a>). Upgrade to a fixed release instead of disabling AppArmor. As an interim administrator workaround, <code class="inline-code">sudo irlume enroll --user USER</code> and <code class="inline-code">sudo irlume recovery setup --user USER</code> bypass the per-request polkit prompt.
+          </p>
+
+          <h2 id="kernel-quirks">Cameras: check Linux uvcvideo quirks, formats, and shutters</h2>
+          <p>
+            Many USB camera issues stem from Linux <code class="inline-code">uvcvideo</code> per-USB-ID quirks (<code class="inline-code">drivers/media/usb/uvc/uvc_driver.c</code>). Find your USB <code class="inline-code">vid:pid</code> with <code class="inline-code">irlume camera census</code> and check the table below before deep capture debugging:
+          </p>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Kernel quirk</th>
+                  <th>Typical symptom</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono td-strong">PROBE_MINMAX</td>
+                  <td>Format or frame-rate negotiation errors contradicting advertised modes</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">FIX_BANDWIDTH</td>
+                  <td>Dual-camera USB bandwidth miscount: second stream fails while first works</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">FORCE_Y8</td>
+                  <td>Packed 8-bit grey inside YUYV exposed as GREY at double width</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">NO_RESET_RESUME</td>
+                  <td>Camera stops responding after suspend/resume until replugged</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">RESTRICT_FRAME_RATE</td>
+                  <td>Delivered frame rate drops below advertised modes, failing qualification</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">RESTORE_CTRLS_ON_INIT</td>
+                  <td>Controls reset on every device open, affecting IR emitter state</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">INVALID_DEVICE_SOF</td>
+                  <td>Bogus USB start-of-frame counters causing pairing-skew errors</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">MJPEG_NO_EOF</td>
+                  <td>Capture errors isolated to MJPEG streams</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            <strong>After a major kernel upgrade:</strong> Upstream <code class="inline-code">uvcvideo</code> timestamping and metadata changes can shift pairing skew. Re-run <code class="inline-code">sudo irlume camera-tune</code> and inspect live concurrent RGB pixel formats without altering saved qualifications:
+          </p>
+          <pre class="cmd-pre"><code>irlume camera diagnostics --concurrent --compare-formats
+# Or test one format (yuyv, nv12, mjpg, auto) or emit Contract 1 JSON (--json):
+irlume camera diagnostics --concurrent --rgb-format mjpg --json</code></pre>
+          <p>
+            <strong>Electronic or darkness-triggered firmware privacy shutters:</strong> Laptops without a physical lens slider (such as ASUS Zenbook S 14 <code class="inline-code">UX5406SA</code>, USB <code class="inline-code">3277:0059</code>) can report <code class="inline-code">privacy_engaged: false</code> while idle and assert <code class="inline-code">V4L2_CID_PRIVACY=1</code> plus blank frames mid-stream. If live auth refuses with a privacy-shutter error while census looks open, check the laptop camera key (such as <code class="inline-code">F10</code> / <code class="inline-code">Fn+F10</code>) and ambient lighting.
+          </p>
+
+          <h2 id="fingerprint">Fingerprint reader stopped responding after suspend</h2>
+          <p>
+            After suspend/resume, <code class="inline-code">fprintd</code> can hold a stale device claim so <code class="inline-code">pam_fprintd</code> fails silently. <code class="inline-code">irlume doctor</code> flags stale claims and <code class="inline-code">irlume fingerprint status</code> shows the listing error:
+          </p>
+          <pre class="cmd-pre"><code>sudo systemctl restart fprintd
+# If fingers list normally after dual-boot Windows enrollment or OS reinstall but never verify:
+irlume fingerprint reset</code></pre>
+          <p>
+            Two additional pitfalls <code class="inline-code">irlume doctor</code> detects: Fedora's default <code class="inline-code">pam_faillock</code> beside <code class="inline-code">pam_fprintd</code> (rapid touch misreads can trip lockout; clear with <code class="inline-code">faillock --user &lt;you&gt; --reset</code>) and <code class="inline-code">pam_fprintd</code> in <code class="inline-code">sudo</code> stalling remote SSH sessions for up to 30 seconds.
+          </p>
+
+          <h2 id="bug-report">Filing a share-safe bug or hardware report</h2>
+          <p>
+            Generate a read-only, mode-<code class="inline-code">0600</code> support report (never opens a camera by default) and review it before attaching to a GitHub issue:
+          </p>
+          <pre class="cmd-pre"><code>irlume support-report
+# Machine-readable JSON variant (remove any existing report.json first so umask 077 applies):
+(umask 077; irlume support-report --json --since=10m &gt; report.json)</code></pre>
+          <p>
+            Only pass <code class="inline-code">--probe</code> (root-only) when asked to include one bounded live camera check. If a maintainer requests a pipeline trace, record it as root and paste only the structurally share-safe summary (never attach the raw <code class="inline-code">.jsonl</code> file or <code class="inline-code">trace explain</code> output):
+          </p>
+          <pre class="cmd-pre"><code>sudo irlume trace --duration 60s --output ./irlume-trace.jsonl
+sudo irlume trace summary ./irlume-trace.jsonl</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../reference/">CLI &amp; config reference</a>
+              <a class="related-guide-link" href="../hardware/">Validated cameras</a>
+              <a class="related-guide-link" href="../guides/tpm-keyring/">TPM keyring guide</a>
+              <a class="related-guide-link" href="../faq/">FAQ</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Need deep trace schemas or journal catalogs?</strong>
+              <p>Full journal tags, Schema 4 through 8 trace fields, and pamtester commands live in TRACING.md.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/docs/reference/TRACING.md" target="_blank" rel="noopener noreferrer" class="btn-primary">Read TRACING.md</a>
+              <a href="https://github.com/archledger/irlume/issues/new/choose" target="_blank" rel="noopener noreferrer" class="btn-secondary">Open hardware report</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#health-check">30-second health check</a></li>
+            <li><a href="#capture-blocked">Capture blocked / LED stuck</a></li>
+            <li><a href="#no-trigger">Face login never triggers</a></li>
+            <li><a href="#keyring-locked">Keyring stayed locked</a></li>
+            <li><a href="#retry-limit">Retry cooldown &amp; reset</a></li>
+            <li><a href="#polkit-apparmor">Polkit &amp; AppArmor denials</a></li>
+            <li><a href="#kernel-quirks">uvcvideo quirks &amp; shutters</a></li>
+            <li><a href="#fingerprint">fprintd after suspend</a></li>
+            <li><a href="#bug-report">Share-safe bug reports</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../privacy/">Privacy</a>
+        <a href="./">Troubleshooting</a>
+        <a href="../faq/">FAQ</a>
+        <a href="../research/">Research</a>
+        <a href="../releases/">Releases</a>
+        <a href="../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

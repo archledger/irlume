@@ -7,7 +7,7 @@ This quickstart takes you from a fresh package install to working face login. In
 
 ## Prerequisites
 
-- irlume installed (see [README install commands](../../README.md#install)).
+- irlume installed (see [README install commands](../../README.md#install) or the web quickstart at [irlume.org](https://irlume.org/#install)).
 - An IR-capable camera for face login (or an RGB-only camera for lock-screen unlock only). Run `irlume doctor` to check your cameras, TPM 2.0, and platform support.
 
 Choose either setup path below (both configure the same settings):

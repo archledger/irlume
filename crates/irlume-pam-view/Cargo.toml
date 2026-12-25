@@ -3,6 +3,8 @@ name = "irlume-pam-view"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [lib]
 name = "pam_irlume_view"

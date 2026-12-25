@@ -29,6 +29,8 @@ For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), 
 
 ## Installed files and system integration
 
+Every package recipe sets its public homepage (`URL` / `Homepage` / `url` / `meta.homepage`) to `https://irlume.org/` while keeping source tarballs, model downloads, and VCS fields pinned to `https://github.com/archledger/irlume`.
+
 Every FHS package ships these components together (upgrade daemon, CLI, PAM module, and helpers in lockstep, then restart `irlumed`):
 
 - **Binaries:** `/usr/bin/irlume`, `/usr/bin/irlumed`, and private helpers under `/usr/libexec/irlume/` (`irlume-gkr-unlock`, `irlume-kwallet-init`) and `/usr/libexec/irlume-password-verify`.

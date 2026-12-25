@@ -3,6 +3,8 @@ name = "irlume-auth"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # The shared authentication orchestration: capture RGB+IR -> detect -> align ->
 # embed + liveness gate -> match. Used by both the CLI and the irlumed daemon so

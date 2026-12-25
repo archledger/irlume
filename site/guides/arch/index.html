@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face unlock on Arch Linux (AUR, KDE, Hyprland, PAM) | irlume</title>
+  <meta name="description" content="Install Windows Hello-style face authentication on Arch Linux from AUR (irlume and irlume-kcm) with GPG tag verification, RGB+IR PAD, and TPM keyring unlock.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/guides/arch/">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Face unlock on Arch Linux (AUR, KDE, Hyprland, PAM)">
+  <meta property="og:description" content="Arch Linux setup for irlume via AUR: onnxruntime-cpu selection, GPG release-tag verification, Plasma 6 KCM, Hyprland/Swaylock PAM wiring, and AppArmor.">
+  <meta property="og:url" content="https://irlume.org/guides/arch/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Face unlock on Arch Linux with irlume">
+  <meta name="twitter:description" content="Arch AUR installation, onnxruntime-cpu, GPG verification, KDE KCM, and PAM wiring for irlume.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "HowTo",
+        "name": "Set up Windows Hello-style face authentication on Arch Linux with irlume",
+        "description": "Install irlume from AUR on Arch Linux, import the release GPG key, select onnxruntime-cpu, and configure PAM and TPM keyring unlock.",
+        "url": "https://irlume.org/guides/arch/",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Import the release signing key",
+            "text": "Run gpg --recv-keys F35053398E3C80FE20891B82C10B8492BD7F30C6 so makepkg verifies the signed Git tag."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Install irlume from AUR",
+            "text": "Run yay -S irlume (or paru -S irlume), pick onnxruntime-cpu when prompted for virtual onnxruntime, and optionally add irlume-kcm for KDE Plasma 6."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Verify hardware and wire PAM",
+            "text": "Run irlume doctor and irlume tui to enroll your face and wire SDDM, Plasma, GDM, LightDM, greetd, Swaylock, or Hyprlock."
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Arch Linux setup guide", "item": "https://irlume.org/guides/arch/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides" aria-current="page">Guides</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+      <a href="../../#guides" aria-current="page">Guides</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Arch Linux setup guide</span>
+        </nav>
+        <h1 class="page-title">Face unlock on Arch Linux</h1>
+        <p class="page-lead">
+          Arch Linux ships native <code class="inline-code">onnxruntime</code> packages and builds irlume directly from GPG-verified release tags via the AUR (or prebuilt signed <code class="inline-code">.pkg.tar.zst</code> packages on GitHub Releases). Password login stays active at every step.
+        </p>
+        <div class="page-meta">
+          <span>Channel: AUR (irlume / irlume-kcm)</span>
+          <span>Release: v0.20.0</span>
+          <span>Source: packaging/arch/PKGBUILD</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="aur">Install from AUR or prebuilt release packages</h2>
+          <p>
+            The <code class="inline-code">irlume</code> AUR PKGBUILD checks the release Git tag signature with <code class="inline-code">validpgpkeys</code> before compiling. Import the release signing key first, then build with <code class="inline-code">yay</code>, <code class="inline-code">paru</code>, or <code class="inline-code">makepkg</code>:
+          </p>
+          <pre class="cmd-pre"><code>gpg --recv-keys F35053398E3C80FE20891B82C10B8492BD7F30C6
+yay -S irlume
+
+# Optional on KDE Plasma 6: read-only System Settings module
+yay -S irlume-kcm</code></pre>
+          <p>
+            When pacman prompts to satisfy the virtual <code class="inline-code">onnxruntime</code> dependency, choose <code class="inline-code">onnxruntime-cpu</code> (irlume runs CPU inference only). Prefer not to compile locally? Download the prebuilt <code class="inline-code">irlume-0.20.0-1-x86_64.pkg.tar.zst</code> from GitHub <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">Releases</a>, verify <code class="inline-code">SHA256SUMS.asc</code>, and install with <code class="inline-code">sudo pacman -U ./irlume-0.20.0-1-x86_64.pkg.tar.zst</code>.
+          </p>
+          <ul>
+            <li><strong>Nightly channel:</strong> <code class="inline-code">irlume-git</code> and <code class="inline-code">irlume-kcm-git</code> track <code class="inline-code">main</code> for testing fixes before a release (unreleased; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/user/PLATFORMS.md" target="_blank" rel="noopener noreferrer">PLATFORMS.md</a>).</li>
+            <li><strong>Arch derivatives:</strong> EndeavourOS, CachyOS, and Manjaro use the same AUR packages (community-tested; EndeavourOS KVM qualification runs in release validation).</li>
+          </ul>
+
+          <h2 id="setup">Check hardware, enroll, and wire PAM</h2>
+          <p>
+            Installing the package enables <code class="inline-code">irlumed</code> and <code class="inline-code">irlume-reconcile.path</code>, and never touches <code class="inline-code">/etc/pam.d</code>. Inspect your camera and TPM first, then launch the guided TUI:
+          </p>
+          <pre class="cmd-pre"><code>irlume doctor
+irlume tui</code></pre>
+          <p>
+            Prefer CLI commands over the TUI? Enroll and preview the PAM plan before writing:
+          </p>
+          <pre class="cmd-pre"><code>irlume enroll
+sudo irlume login enable          # dry run; writes nothing
+sudo irlume login enable --apply  # writes backed-up PAM rules</code></pre>
+
+          <h2 id="desktops">Display managers, Wayland lockers, and AppArmor</h2>
+          <ul>
+            <li><strong>Greeters and lockers:</strong> Supports Plasma Login Manager (<code class="inline-code">plasmalogin</code>), KDE lock screen, SDDM, GDM, LightDM, <code class="inline-code">greetd</code> (<code class="inline-code">tuigreet</code>), <code class="inline-code">ly</code>, Swaylock, and Hyprlock. See the <a class="inline-link" href="../desktops/">desktops guide</a> for exact trigger modes.</li>
+            <li><strong>Backups and pacman upgrades:</strong> Arch PAM edits create <code class="inline-code">.pre-irlume</code> backups, and <code class="inline-code">irlume-reconcile.path</code> watches for package upgrades that overwrite PAM stacks.</li>
+            <li><strong>AppArmor:</strong> On Arch hosts running AppArmor enforcing, irlume ships a confined profile for <code class="inline-code">/usr/bin/irlumed</code> covering camera, TPM, and prepacked ONNX cache paths.</li>
+            <li><strong>Fingerprint companion:</strong> Install <code class="inline-code">fprintd</code> to use fingerprint alongside face login or as a standalone factor with TPM keyring unlock.</li>
+          </ul>
+
+          <h2 id="rollback">Disabling or uninstalling cleanly</h2>
+          <pre class="cmd-pre"><code>sudo irlume login disable --apply
+sudo pacman -Rns irlume</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../desktops/">Desktops &amp; Bitwarden</a>
+              <a class="related-guide-link" href="../tpm-keyring/">TPM keyring unlock</a>
+              <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
+              <a class="related-guide-link" href="../howdy-migration/">Migrate from Howdy</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Verify every package before installing</strong>
+              <p>Release checksums, GPG signatures, SLSA provenance, and CycloneDX SBOMs are documented in <code class="inline-code">docs/security/VERIFY.md</code>.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer" class="btn-primary">Open VERIFY.md</a>
+              <a href="../../compare/" class="btn-secondary">Compare Linux tools</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#aur">Install from AUR</a></li>
+            <li><a href="#setup">Enroll &amp; wire PAM</a></li>
+            <li><a href="#desktops">Lockers &amp; AppArmor</a></li>
+            <li><a href="#rollback">Disable &amp; remove</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides">Guides</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

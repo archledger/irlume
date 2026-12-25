@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face unlock on Ubuntu and Debian (PPA &amp; signed .deb) | irlume</title>
+  <meta name="description" content="Install Windows Hello-style face login on Ubuntu 22.04, 24.04, 26.04, Debian 12+, Linux Mint, and Pop!_OS with irlume: RGB+IR PAD and TPM keyring unlock.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/guides/ubuntu/">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Face unlock on Ubuntu and Debian (PPA &amp; signed .deb)">
+  <meta property="og:description" content="Ubuntu 26.04 PPA and GPG-verified universal .deb install for Debian 12+, Ubuntu 22.04/24.04, Linux Mint, and Pop!_OS with GDM, Cinnamon, and TPM keyring unlock.">
+  <meta property="og:url" content="https://irlume.org/guides/ubuntu/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Face unlock on Ubuntu and Debian with irlume">
+  <meta name="twitter:description" content="Ubuntu 26.04 PPA and GPG-verified .deb setup for Debian 12+, Ubuntu 22.04/24.04, Linux Mint, and Pop!_OS.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "HowTo",
+        "name": "Set up Windows Hello-style face authentication on Ubuntu and Debian with irlume",
+        "description": "Install irlume from the Ubuntu 26.04 Launchpad PPA or GPG-verified universal .deb on Debian 12+ and Ubuntu 22.04/24.04, then enroll and wire PAM.",
+        "url": "https://irlume.org/guides/ubuntu/",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Install the PPA or verified universal .deb",
+            "text": "Use ppa:archledger/irlume on Ubuntu 26.04, or download irlume_0.20.0_amd64.deb from GitHub Releases, verify SHA256SUMS.asc, and run sudo apt install ./irlume_0.20.0_amd64.deb."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Run hardware checks",
+            "text": "Run irlume doctor to inspect paired RGB+IR cameras, IR emitter support, and TPM 2.0 readiness."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Enroll and enable PAM wiring",
+            "text": "Run irlume tui to capture your face profile, optionally arm GNOME Keyring or KWallet unlock, and wire login surfaces safely."
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Ubuntu and Debian setup guide", "item": "https://irlume.org/guides/ubuntu/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides" aria-current="page">Guides</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+      <a href="../../#guides" aria-current="page">Guides</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Ubuntu &amp; Debian setup guide</span>
+        </nav>
+        <h1 class="page-title">Face unlock on Ubuntu and Debian</h1>
+        <p class="page-lead">
+          Avoid Python and dlib build errors on modern Ubuntu and Debian releases. irlume ships native Rust x86-64 packages via a Launchpad PPA for Ubuntu 26.04 and a GPG-signed universal <code class="inline-code">.deb</code> for Debian 12+, Ubuntu 22.04/24.04, Linux Mint, and Pop!_OS.
+        </p>
+        <div class="page-meta">
+          <span>Channels: Ubuntu 26.04 PPA &amp; universal .deb</span>
+          <span>Release: v0.20.0</span>
+          <span>GLIBC floor: &gt;= 2.35</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="ppa">Ubuntu 26.04 (Launchpad PPA)</h2>
+          <p>
+            Ubuntu 26.04 (Resolute) and derivatives have native PPA binary packages for both <code class="inline-code">irlume</code> and the optional KDE Plasma 6 KCM (<code class="inline-code">irlume-kcm</code>):
+          </p>
+          <pre class="cmd-pre"><code>sudo add-apt-repository ppa:archledger/irlume
+sudo apt update
+sudo apt install irlume
+
+# Optional on Kubuntu / KDE Plasma 6
+sudo apt install irlume-kcm</code></pre>
+
+          <h2 id="deb">Debian 12+, Ubuntu 22.04 / 24.04, Mint, and Pop!_OS</h2>
+          <p>
+            The universal <code class="inline-code">.deb</code> bundles the telemetry-free ONNX Runtime and offline PAD models (targeting GLIBC &gt;= 2.35, no Python or pip stack). Download the package and signed checksums from <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">GitHub Releases v0.20.0</a>, verify the GPG signature, then install with <code class="inline-code">apt</code>:
+          </p>
+          <pre class="cmd-pre"><code>gpg --recv-keys F35053398E3C80FE20891B82C10B8492BD7F30C6
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install ./irlume_0.20.0_amd64.deb</code></pre>
+          <p>
+            You can also inspect and run the release-pinned installer script, which pins the same GPG fingerprint automatically:
+          </p>
+          <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh
+less install.sh && sh install.sh</code></pre>
+          <p>
+            The universal <code class="inline-code">.deb</code> does not include <code class="inline-code">irlume-kcm</code> because Debian 12 lacks KDE Frameworks 6.
+          </p>
+
+          <h2 id="desktops">GDM, Cinnamon, and pam-auth-update behavior</h2>
+          <ul>
+            <li><strong>First-run setup:</strong> Run <code class="inline-code">irlume doctor</code> and <code class="inline-code">irlume tui</code>. Package install never touches <code class="inline-code">/etc/pam.d</code>.</li>
+            <li><strong>GNOME / GDM:</strong> On GNOME 46+ (including Ubuntu 24.04/26.04), empty Enter triggers face authentication; typing a password skips the camera. RGB-only webcams never satisfy GDM login or GDM lock by design.</li>
+            <li><strong>Linux Mint / Cinnamon with fingerprint:</strong> Debian/Ubuntu stock <code class="inline-code">common-auth</code> places <code class="inline-code">pam_fprintd</code> before password, so typed input at Cinnamon's lock screen waits behind the fingerprint prompt (~10s timeout) before accepting your password. Face unlock stays on empty Enter and never triggers when typing.</li>
+            <li><strong>PAM self-heal:</strong> If <code class="inline-code">pam-auth-update</code> overwrites wired rules after an upgrade, <code class="inline-code">irlume-reconcile.path</code> restores them automatically.</li>
+          </ul>
+
+          <h2 id="rollback">Disabling or removing cleanly</h2>
+          <pre class="cmd-pre"><code>sudo irlume login disable --apply
+sudo apt remove irlume</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../howdy-migration/">Migrate from Howdy</a>
+              <a class="related-guide-link" href="../desktops/">Desktops &amp; Bitwarden</a>
+              <a class="related-guide-link" href="../tpm-keyring/">TPM keyring unlock</a>
+              <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Coming from Howdy on Ubuntu?</strong>
+              <p>Remove <code class="inline-code">pam_howdy.so</code> and external emitter units before wiring irlume.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="../howdy-migration/" class="btn-primary">Howdy migration guide</a>
+              <a href="../../compare/" class="btn-secondary">Compare Linux tools</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#ppa">Ubuntu 26.04 PPA</a></li>
+            <li><a href="#deb">Debian &amp; Ubuntu .deb</a></li>
+            <li><a href="#desktops">GDM &amp; Cinnamon notes</a></li>
+            <li><a href="#rollback">Disable &amp; remove</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides">Guides</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

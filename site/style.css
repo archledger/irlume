@@ -1227,6 +1227,107 @@ tbody tr:last-child td { border-bottom: none; }
   color: var(--ir);
 }
 
+/* Distro, desktop, and migration directory under landing #guides */
+.guide-dir-block {
+  margin-top: 2rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--border);
+}
+.guide-dir-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.guide-dir-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+.guide-dir-sub {
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+.guide-directory {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.25rem 1.5rem;
+}
+@media (min-width: 680px) {
+  .guide-directory { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 1020px) {
+  .guide-directory { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.guide-directory a {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.2rem;
+  min-height: 58px;
+  padding: 0.7rem 0.25rem;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+  transition: border-color 120ms ease;
+}
+.guide-directory a:hover {
+  border-bottom-color: var(--ir);
+}
+.guide-dir-name {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+.guide-directory a:hover .guide-dir-name {
+  color: var(--ir);
+}
+.guide-dir-meta {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Related guides strip on article pages */
+.related-guides {
+  margin-top: 2rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border);
+}
+.related-guides-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--fg);
+  margin-bottom: 0.65rem;
+}
+.related-guides-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+.related-guide-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0.4rem 0.85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.related-guide-link:hover {
+  background: var(--surface-alt);
+  border-color: var(--border-strong);
+}
+
 /* Subpages (Read mode: comparison, hardware, research, guides, 404) */
 .nav-links a[aria-current="page"],
 .mobile-drawer a[aria-current="page"] {

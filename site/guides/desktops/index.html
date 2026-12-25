@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linux desktops, login managers, and Bitwarden face unlock | irlume</title>
+  <meta name="description" content="How irlume works across KDE Plasma 6 (+ KCM), GNOME/GDM, SDDM, LightDM, greetd, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden polkit prompts.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/guides/desktops/">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Linux desktops, login managers, and Bitwarden face unlock">
+  <meta property="og:description" content="Exact trigger behavior and support boundaries for KDE Plasma 6, GNOME/GDM, Cinnamon, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden polkit in irlume.">
+  <meta property="og:url" content="https://irlume.org/guides/desktops/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Linux desktops, login managers, and Bitwarden with irlume">
+  <meta name="twitter:description" content="How irlume integrates with KDE Plasma 6, GNOME/GDM, SDDM, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Linux desktops, login managers, and Bitwarden face unlock with irlume",
+        "description": "Exact PAM trigger behavior, KDE Plasma 6 KCM details, GNOME/GDM and COSMIC rules, Bitwarden polkit setup, and XFCE screensaver limits for irlume.",
+        "url": "https://irlume.org/guides/desktops/",
+        "datePublished": "2026-12-25",
+        "dateModified": "2026-12-25",
+        "author": {
+          "@type": "Organization",
+          "name": "irlume contributors",
+          "url": "https://irlume.org/"
+        },
+        "about": [
+          "KDE Plasma 6 face unlock",
+          "GNOME GDM face authentication",
+          "Bitwarden Linux polkit unlock",
+          "Wayland lock screen face unlock"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Desktops and login managers", "item": "https://irlume.org/guides/desktops/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides" aria-current="page">Guides</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+      <a href="../../#guides" aria-current="page">Guides</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Desktops &amp; login managers</span>
+        </nav>
+        <h1 class="page-title">Desktops, login managers, and Bitwarden</h1>
+        <p class="page-lead">
+          irlume authenticates through standard Linux PAM rather than desktop-specific hacks. Most modern greeters and lock screens scan on demand when you press Enter on an empty password box, while typing your password skips the camera.
+        </p>
+        <div class="page-meta">
+          <span>Sources: DESKTOP-AUTH.md, KCM.md, APP-INTEGRATION.md</span>
+          <span>Wayland &amp; X11</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="matrix">Login managers and lock screens</h2>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Surface</th>
+                  <th>Face trigger</th>
+                  <th>Status and boundary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="td-strong">Plasma Login Manager (<code class="inline-code">plasmalogin</code>) &amp; KDE lock (<code class="inline-code">kde</code>)</td>
+                  <td>Empty Enter</td>
+                  <td>Daily-driven on physical hardware with IR login, lock screen, and KWallet TPM unlock.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">GNOME / GDM (<code class="inline-code">gdm-password</code>)</td>
+                  <td>Empty Enter (GNOME 46+); face-first earlier</td>
+                  <td>Paired IR camera unlocks login and lock screen; RGB-only GDM always falls back to password by design.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">SDDM, LightDM, <code class="inline-code">greetd</code> (<code class="inline-code">tuigreet</code>)</td>
+                  <td>Empty Enter</td>
+                  <td>Wired and exercised in automated login-manager matrix tests.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Cinnamon, Swaylock, Hyprlock</td>
+                  <td>Empty Enter</td>
+                  <td>IR unlocks login/lock; RGB-only webcams are permitted on dedicated live-session lockers in lit rooms.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">COSMIC (<code class="inline-code">cosmic-greeter</code>)</td>
+                  <td>Hidden <code class="inline-code">yes</code></td>
+                  <td>Empty Enter is ignored by cosmic-greeter; explicit <code class="inline-code">yes</code> and fallback verified on Fedora 44 / COSMIC 1.8.0 (live grants unqualified).</td>
+                </tr>
+                <tr>
+                  <td class="td-strong"><code class="inline-code">ly</code> (TUI greeter)</td>
+                  <td>Face-first</td>
+                  <td>Detected and password fallback verified; live face grants not driven.</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">XFCE screensaver (<code class="inline-code">xfce4-screensaver</code>)</td>
+                  <td>Unsupported</td>
+                  <td>Refused by design because it auto-answers PAM prompts at lock-open. LightDM, <code class="inline-code">sudo</code>, and Polkit still work on XFCE.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2 id="kcm">KDE Plasma 6 System Settings module (irlume-kcm)</h2>
+          <p>
+            Install the optional <code class="inline-code">irlume-kcm</code> package (available on Fedora Copr, Arch AUR, and Ubuntu 26.04 PPA) for an <strong>irlume</strong> page under <strong>System Settings &rarr; Personalization</strong>, or open it directly with <code class="inline-code">kcmshell6 kcm_irlume</code>.
+          </p>
+          <p>
+            The KCM is intentionally read-only and backed by <code class="inline-code">irlume --json</code>: it displays daemon health, diagnostics, paired camera census, and wired PAM surfaces, and launches single-instance <code class="inline-code">irlume tui</code> in your terminal when you choose to enroll, arm wallet unlock, or change PAM wiring.
+          </p>
+
+          <h2 id="sudo-polkit">sudo and Bitwarden Polkit quick unlock</h2>
+          <p>
+            Privileged prompts (<code class="inline-code">sudo</code>, <code class="inline-code">su</code>, <code class="inline-code">doas</code>, and <code class="inline-code">polkit-1</code>) require a paired IR camera and ask for hidden literal <code class="inline-code">yes</code> before opening the camera so background scripts or sudden popups cannot silently trigger face auth. Machine owners who prefer hands-free privileged scans can opt in via <code class="inline-code">sudo irlume auth consent hands-free --yes</code> and revert anytime with <code class="inline-code">sudo irlume auth consent required</code>.
+          </p>
+          <p>
+            To unlock Bitwarden with system authentication (verified on Bitwarden Flatpak 2026.6.1+; Snap connects polkit automatically; native packages and Flatpak use the bundled policy helper):
+          </p>
+          <pre class="cmd-pre"><code>sudo irlume login enable --with-polkit --apply
+sudo irlume bitwarden setup --apply</code></pre>
+          <p>
+            Then turn on <strong>File &rarr; Settings &rarr; Security &rarr; Unlock with system authentication</strong> inside Bitwarden. Initial vault unlock after sign-in still requires your master password; KeePassXC and 1Password are not qualified.
+          </p>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../tpm-keyring/">TPM keyring unlock</a>
+              <a class="related-guide-link" href="../fedora/">Fedora guide</a>
+              <a class="related-guide-link" href="../arch/">Arch Linux guide</a>
+              <a class="related-guide-link" href="../ubuntu/">Ubuntu &amp; Debian guide</a>
+              <a class="related-guide-link" href="../nixos/">NixOS guide</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Inspect exact desktop PAM behavior</strong>
+              <p>Read <code class="inline-code">docs/user/DESKTOP-AUTH.md</code> and <code class="inline-code">docs/user/APP-INTEGRATION.md</code> in the repository.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/docs/user/DESKTOP-AUTH.md" target="_blank" rel="noopener noreferrer" class="btn-primary">Open DESKTOP-AUTH.md</a>
+              <a href="../../hardware/" class="btn-secondary">Check validated cameras</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#matrix">Login &amp; lock matrix</a></li>
+            <li><a href="#kcm">KDE Plasma 6 KCM</a></li>
+            <li><a href="#sudo-polkit">sudo &amp; Bitwarden</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides">Guides</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

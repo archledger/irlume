@@ -1,0 +1,37 @@
+# irlume
+
+> Windows Hello-style local face and fingerprint authentication for Linux, written in Rust (GPL-3.0-or-later). Built with default-on dual-spectrum RGB and IR anti-spoofing, TPM 2.0 sealed templates and automatic GNOME Keyring / KDE KWallet unlock, built-in UVC MS-XU IR emitter control, and always-available password fallback.
+
+Current release: v0.20.0 (x86-64 Linux, systemd, PAM).
+Canonical site: https://irlume.org/
+Source code: https://github.com/archledger/irlume
+AlternativeTo: https://alternativeto.net/software/irlume/about/
+
+## Core pages
+
+- [Home and quickstart](https://irlume.org/): Overview, hardware tier matrix, local architecture, distro install commands, and FAQ.
+- [Linux face authentication comparison](https://irlume.org/compare/): Factual technical matrix comparing irlume, Howdy, Gaze, Visage, Biopass, Winky, and authFace, plus honest trade-offs.
+- [Validated Linux IR cameras and emitters](https://irlume.org/hardware/): Measured laptops and USB Windows Hello cameras, built-in MS-XU emitter table, and read-only checks for unlisted hardware.
+- [IR photo-spoofing study](https://irlume.org/research/ir-photo-spoofing/): ISO/IEC 30107-3 self-test data explaining why 69 of 70 glossy prints bypassed IR-only unlock and why ViT RGB plus FLIR IR PAD runs by default.
+
+## Setup and migration guides
+
+- [Fedora setup guide](https://irlume.org/guides/fedora/): Copr install, SELinux policy, KDE Plasma 6 KCM, GDM, Fedora 45 oo7 note, and Silverblue status.
+- [Arch Linux setup guide](https://irlume.org/guides/arch/): AUR packages (irlume, irlume-kcm, irlume-git), onnxruntime-cpu selection, GPG tag verification, and PAM self-heal.
+- [Ubuntu and Debian setup guide](https://irlume.org/guides/ubuntu/): Ubuntu 26.04 PPA, verified universal .deb for Debian 12+ and Ubuntu 22.04/24.04/Mint/Pop!_OS, and GDM/Cinnamon notes.
+- [NixOS setup guide](https://irlume.org/guides/nixos/): Declarative flake module (nixosModules.irlume), PAM service profiles, greetd keyring wrapper, and login-password keyring rules.
+- [Desktops, login managers, and Bitwarden](https://irlume.org/guides/desktops/): Plasma Login Manager, KDE lock screen + KCM, GDM, SDDM, LightDM, greetd, COSMIC, Swaylock, Hyprlock, Bitwarden polkit, and XFCE limits.
+- [TPM 2.0 keyring and KWallet unlock](https://irlume.org/guides/tpm-keyring/): Automatic GNOME Keyring, Fedora 45 oo7, and KDE KWallet unlock after face or fingerprint login, plus BIOS resealing.
+- [Migrating from Howdy and linux-enable-ir-emitter](https://irlume.org/guides/howdy-migration/): Removing pam_howdy.so and external emitter scripts cleanly and switching to built-in MS-XU emitter control and default-on PAD.
+
+## Complete reference
+
+- [Full plain-text reference](https://irlume.org/llms-full.txt): Single-file technical reference with install commands, architecture, measured PAD data, hardware IDs, and comparison facts.
+
+## Repository documentation
+
+- [Documentation index](https://github.com/archledger/irlume/blob/main/docs/README.md): Complete user guides, references, security docs, and ADRs.
+- [Audit guide (30 minutes)](https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md): Critical-path code tour, unsafe inventory, and verification gates.
+- [Verification guide](https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md): Commands to reproduce signatures, SLSA provenance, encryption, and spoof tests locally.
+- [Threat model](https://github.com/archledger/irlume/blob/main/docs/security/THREAT_MODEL.md): Attacker assumptions and trust boundaries.
+- [Honest limitations](https://github.com/archledger/irlume/blob/main/docs/reference/LIMITATIONS.md): Unsupported configurations, camera limits, and pre-1.0 boundaries.

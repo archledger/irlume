@@ -48,16 +48,32 @@ SHARED_DEMO_GIF = Path("docs/assets/irlume-demo.gif")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 OG_CARD_REL = "assets/og-card.png"
 OG_CARD_DIMENSIONS = (1200, 630)
+INDEXNOW_KEY = "35b19b2c02cd08fe44ce829af0ef3545"
+INDEXNOW_KEY_FILE = f"{INDEXNOW_KEY}.txt"
+MAX_META_DESCRIPTION_LEN = 165
+REQUIRED_SAME_AS = (
+    "https://github.com/archledger/irlume",
+    "https://alternativeto.net/software/irlume/about/",
+)
 REQUIRED_SITE_FILES = (
     "_headers",
     "robots.txt",
     "sitemap.xml",
+    "llms.txt",
+    "llms-full.txt",
+    INDEXNOW_KEY_FILE,
     "index.html",
     "404.html",
     "compare/index.html",
     "hardware/index.html",
     "research/ir-photo-spoofing/index.html",
     "guides/tpm-keyring/index.html",
+    "guides/fedora/index.html",
+    "guides/arch/index.html",
+    "guides/ubuntu/index.html",
+    "guides/nixos/index.html",
+    "guides/desktops/index.html",
+    "guides/howdy-migration/index.html",
     "style.css",
     "noscript.css",
     "theme-init.js",
@@ -154,6 +170,7 @@ class _SiteHtmlAuditor(HTMLParser):
         self.csp_values: list[str] = []
         self.canonical_hrefs: list[str] = []
         self.robots_values: list[str] = []
+        self.meta_descriptions: list[str] = []
         self.og_meta: dict[str, list[str]] = {}
         self.twitter_meta: dict[str, list[str]] = {}
         self.local_files: set[str] = set()
@@ -233,7 +250,9 @@ class _SiteHtmlAuditor(HTMLParser):
             meta_content = attr_map.get("content", "").strip()
             if meta_name == "robots":
                 self.robots_values.append(meta_content.lower())
-            if meta_prop in ("og:image", "og:image:type", "og:image:width", "og:image:height"):
+            if meta_name == "description":
+                self.meta_descriptions.append(meta_content)
+            if meta_prop in ("og:site_name", "og:image", "og:image:type", "og:image:width", "og:image:height"):
                 self.og_meta.setdefault(meta_prop, []).append(meta_content)
             if meta_name == "twitter:image":
                 self.twitter_meta.setdefault(meta_name, []).append(meta_content)
@@ -473,6 +492,50 @@ def _check_robots_and_sitemap(site: Path, indexable_canonicals: set[str]) -> lis
     return errors
 
 
+def _check_geo_and_indexnow(
+    site: Path,
+    root: Path,
+    version: str,
+    indexable_canonicals: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    tag = f"v{version}"
+
+    llms_text = (site / "llms.txt").read_text(encoding="utf-8")
+    llms_full_text = (site / "llms-full.txt").read_text(encoding="utf-8")
+
+    for name, text in (("site/llms.txt", llms_text), ("site/llms-full.txt", llms_full_text)):
+        if tag not in text:
+            errors.append(f"{name} missing current version ({tag})")
+        if "github.com/archledger/irlume/wiki" in text:
+            errors.append(f"{name} links to turned-off GitHub Wiki")
+        for rel_doc in sorted(set(REPO_BLOB_RE.findall(text))):
+            if not (root / rel_doc).exists():
+                errors.append(f"{name} links to missing repo path: {rel_doc}")
+
+    if f"{CANONICAL_PREFIX}llms-full.txt" not in llms_text:
+        errors.append(f"site/llms.txt missing link to {CANONICAL_PREFIX}llms-full.txt")
+
+    for url in sorted(indexable_canonicals):
+        if url not in llms_text:
+            errors.append(f"site/llms.txt missing canonical page URL: {url}")
+
+    expected_deb_install = f"sudo apt install ./irlume_{version}_amd64.deb"
+    expected_script = f"archledger/irlume/{tag}/scripts/install.sh"
+    if expected_deb_install not in llms_full_text:
+        errors.append(f"site/llms-full.txt missing expected .deb install command ({expected_deb_install})")
+    if expected_script not in llms_full_text:
+        errors.append(f"site/llms-full.txt missing expected install.sh URL ({expected_script})")
+
+    key_content = (site / INDEXNOW_KEY_FILE).read_text(encoding="utf-8").strip()
+    if key_content != INDEXNOW_KEY or not re.fullmatch(r"[0-9a-f]{32}", INDEXNOW_KEY):
+        errors.append(
+            f"site/{INDEXNOW_KEY_FILE} must contain its exact 32-char lowercase hex key "
+            f"(expected {INDEXNOW_KEY!r}, got {key_content!r})"
+        )
+    return errors
+
+
 def _check_local_target_exists(
     site: Path,
     root: Path,
@@ -546,6 +609,16 @@ def check_site(root: Path = ROOT) -> list[str]:
         if expected_script not in text:
             errors.append(f"{label} missing expected install.sh URL ({expected_script})")
 
+    ubuntu_html = (site / "guides/ubuntu/index.html").read_text(encoding="utf-8")
+    if expected_deb_install not in ubuntu_html:
+        errors.append(f"site/guides/ubuntu/index.html missing expected .deb install command ({expected_deb_install})")
+    if expected_script not in ubuntu_html:
+        errors.append(f"site/guides/ubuntu/index.html missing expected install.sh URL ({expected_script})")
+    arch_html = (site / "guides/arch/index.html").read_text(encoding="utf-8")
+    expected_arch_pkg = f"irlume-{version}-1-x86_64.pkg.tar.zst"
+    if expected_arch_pkg not in arch_html:
+        errors.append(f"site/guides/arch/index.html missing expected Arch release package ({expected_arch_pkg})")
+
     # 2. Fleet hardware evidence parity (landing HTML, /hardware/ HTML, and JS search table)
     camera_ids = expected_camera_ids(root)
     errors.extend(_check_camera_table("site/index.html", index_html, camera_ids))
@@ -607,6 +680,18 @@ def check_site(root: Path = ROOT) -> list[str]:
                     f"{page_label} missing canonical URL {expected_canonical} "
                     f"(got {auditor.canonical_hrefs!r})"
                 )
+            if len(auditor.meta_descriptions) != 1 or not auditor.meta_descriptions[0]:
+                errors.append(f"{page_label} must declare one non-empty meta description")
+            elif len(auditor.meta_descriptions[0]) > MAX_META_DESCRIPTION_LEN:
+                errors.append(
+                    f"{page_label} meta description too long ({len(auditor.meta_descriptions[0])} > "
+                    f"{MAX_META_DESCRIPTION_LEN} chars)"
+                )
+            if auditor.og_meta.get("og:site_name") != ["irlume"]:
+                errors.append(
+                    f"{page_label} must declare og:site_name='irlume' "
+                    f"(got {auditor.og_meta.get('og:site_name')!r})"
+                )
             og_images = auditor.og_meta.get("og:image", [])
             twitter_images = auditor.twitter_meta.get("twitter:image", [])
             if len(og_images) != 1 or not og_images[0].startswith(CANONICAL_PREFIX):
@@ -659,16 +744,25 @@ def check_site(root: Path = ROOT) -> list[str]:
 
         if page_rel.as_posix() == "index.html":
             software_versions: list[str] = []
+            same_as_urls: set[str] = set()
             for doc in auditor.jsonld_docs:
                 nodes = doc.get("@graph", [doc])
                 for node in nodes:
                     if isinstance(node, dict) and node.get("@type") == "SoftwareApplication":
                         software_versions.append(str(node.get("softwareVersion", "")))
+                        raw_same_as = node.get("sameAs", [])
+                        if isinstance(raw_same_as, list):
+                            same_as_urls.update(str(item) for item in raw_same_as)
             if software_versions != [version]:
                 errors.append(
                     f"site/index.html JSON-LD SoftwareApplication softwareVersion must match Cargo.toml "
                     f"({version!r}, got {software_versions!r})"
                 )
+            for req_url in REQUIRED_SAME_AS:
+                if req_url not in same_as_urls:
+                    errors.append(
+                        f"site/index.html JSON-LD SoftwareApplication sameAs missing {req_url}"
+                    )
 
     # 4. JS asset references, repo doc links, and style mutation guard
     js_assets = sorted(set(LOCAL_ASSET_RE.findall(app_js)))
@@ -693,10 +787,11 @@ def check_site(root: Path = ROOT) -> list[str]:
         if CSS_EXTERNAL_RE.search(css_text):
             errors.append(f"{css_name} contains an external @import or url()")
 
-    # 6. Binary assets, Cloudflare Pages _headers, robots.txt, and sitemap.xml parity
+    # 6. Binary assets, Cloudflare Pages _headers, robots.txt, sitemap.xml, GEO, and IndexNow parity
     errors.extend(_check_binary_assets(site))
     errors.extend(_check_headers_file(site))
     errors.extend(_check_robots_and_sitemap(site, indexable_canonicals))
+    errors.extend(_check_geo_and_indexnow(site, root, version, indexable_canonicals))
 
     # 7. Writing hygiene: zero Unicode em dashes across all text files under site/
     text_exts = {".html", ".js", ".css", ".txt", ".xml"}

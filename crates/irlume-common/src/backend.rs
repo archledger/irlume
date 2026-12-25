@@ -2748,6 +2748,39 @@ mod tests {
         child: Option<std::process::Child>,
     }
 
+    const CHILD_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Close `stdin` and wait up to `grace` for `child` to exit cleanly before
+    /// falling back to `SIGKILL`.
+    ///
+    /// Under `-C instrument-coverage`, a helper child exits via
+    /// `std::process::exit(0)` on stdin EOF and flushes its LLVM `.profraw`
+    /// file from `atexit`; an immediate `SIGKILL` after closing stdin kills it
+    /// mid-flush and leaves a truncated profile that breaks `llvm-profdata`.
+    fn finish_child(
+        stdin: Option<std::process::ChildStdin>,
+        mut child: std::process::Child,
+        grace: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        drop(stdin);
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                        continue;
+                    }
+                }
+                Err(_) => {}
+            }
+            let _ = child.kill();
+            return child.wait().ok();
+        }
+    }
+
     impl Child {
         fn start(mode: &str) -> Self {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2791,15 +2824,19 @@ mod tests {
                 }
             }
         }
+
+        /// Close the request stream and wait for the child to exit cleanly.
+        fn finish(mut self) -> std::process::ExitStatus {
+            let child = self.child.take().expect("package lock child still owned");
+            finish_child(self.stdin.take(), child, CHILD_EXIT_GRACE)
+                .expect("reap package lock child")
+        }
     }
 
     impl Drop for Child {
         fn drop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                // Closing the request stream ends the child; it is reaped here.
-                drop(self.stdin.take());
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(child) = self.child.take() {
+                let _ = finish_child(self.stdin.take(), child, CHILD_EXIT_GRACE);
             }
         }
     }
@@ -2973,6 +3010,71 @@ mod tests {
                     if source.kind() == io::ErrorKind::PermissionDenied
             ));
         }
+
+        // Both helper children must finish exiting cleanly on EOF rather than
+        // being killed while flushing coverage or other exit hooks.
+        let status = attempter.0.finish();
+        assert!(
+            status.success(),
+            "attempter child should exit cleanly after EOF, got {status}"
+        );
+        let status = holder.0.finish();
+        assert!(
+            status.success(),
+            "holder child should exit cleanly after EOF, got {status}"
+        );
+    }
+
+    /// Dropping [`Child`] waits for post-EOF shutdown work (such as `atexit`
+    /// coverage profile flushing) to finish before reaping, while
+    /// [`finish_child`] still force-kills a child that ignores EOF once its
+    /// grace window expires.
+    #[test]
+    fn finish_child_waits_for_post_eof_exit_and_kills_hung_children() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let fixture = Fixture::new();
+        let marker = fixture.path.join("post-eof-complete");
+        let mut exiting = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'ready\\n'; cat >/dev/null; sleep 0.05; printf 'done' > \"$1\"",
+                "sh",
+            ])
+            .arg(&marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = Child {
+            stdin: exiting.stdin.take(),
+            stdout: std::io::BufReader::new(exiting.stdout.take().unwrap()),
+            child: Some(exiting),
+        };
+        let mut ready = String::new();
+        assert!(child.stdout.read_line(&mut ready).unwrap() > 0);
+        assert_eq!(ready.trim_end(), "ready");
+        drop(child);
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            b"done",
+            "dropping Child must let post-EOF shutdown work finish before reaping"
+        );
+
+        let mut hung = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = hung.stdin.take();
+        let status = finish_child(stdin, hung, std::time::Duration::from_millis(50))
+            .expect("reap hung child");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "hung child must be force-killed once grace expires, got {status}"
+        );
     }
 
     /// `relative` below the private tree as a database directory the

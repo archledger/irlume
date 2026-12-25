@@ -120,7 +120,7 @@ Guide: https://irlume.org/guides/desktops/
 
 - Arms a TPM-sealed secret so a live face (or `fprintd` fingerprint) login opens KDE KWallet, classic GNOME Keyring, or Fedora 45 `oo7` without a second password popup.
 - Arm as your normal desktop user (never with `sudo`): `irlume keyring arm` (or in `irlume tui`).
-- Check status: `irlume keyring status`. After BIOS/Secure Boot updates: `sudo irlume reseal`.
+- Check status: `irlume keyring status`. After BIOS/Secure Boot updates: inspect PCR drift with `irlume diag`, then re-bind password-backed and KDE wallet-key arms with `sudo irlume reseal`; for a GNOME keyring token arm, `sudo irlume reseal` exits without re-binding, so sign in once with your typed password at the wired login screen.
 - Caveats: GNOME token arms cannot be disarmed yet; Fedora 43/44 GNOME token holders should postpone upgrading to Fedora 45 (`oo7`) until a migration path exists. NixOS currently supports login-password keyring unlock only. Pair TPM `pcrlock` (PCR 4) with full-disk encryption.
 
 Guide: https://irlume.org/guides/tpm-keyring/

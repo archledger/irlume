@@ -10,6 +10,7 @@ use irlume_common::diagnostics::{
     CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION, MAX_HISTORY_MS,
     MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION, V3_TRACE_SCHEMA_VERSION,
     V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION, V6_TRACE_SCHEMA_VERSION,
+    V7_TRACE_SCHEMA_VERSION,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -336,6 +337,7 @@ impl DiagnosticState {
                 | V4_TRACE_SCHEMA_VERSION
                 | V5_TRACE_SCHEMA_VERSION
                 | V6_TRACE_SCHEMA_VERSION
+                | V7_TRACE_SCHEMA_VERSION
                 | CURRENT_TRACE_SCHEMA_VERSION
         ) {
             return Err(TraceSubscribeError::UnsupportedSchema);
@@ -1766,7 +1768,7 @@ mod tests {
     #[test]
     fn trace_negotiation_defaults_to_legacy_and_rejects_unknown_versions_without_ownership() {
         let state = DiagnosticState::default();
-        for unsupported in [0, 8, u32::MAX] {
+        for unsupported in [0, CURRENT_TRACE_SCHEMA_VERSION + 1, u32::MAX] {
             assert!(matches!(
                 state.subscribe_trace(0, 60_000, Some(unsupported)),
                 Err(TraceSubscribeError::UnsupportedSchema)
@@ -1781,6 +1783,7 @@ mod tests {
             (Some(5), 5),
             (Some(6), 6),
             (Some(7), 7),
+            (Some(8), 8),
         ] {
             let subscription = state.subscribe_trace(0, 60_000, requested).unwrap();
             let mut records: Vec<_> = subscription.receiver.try_iter().collect();
@@ -2244,13 +2247,13 @@ mod tests {
     }
 
     #[test]
-    fn trace_subscriber_honors_schemas_6_and_7_projects_parked_and_refuses_8() {
+    fn trace_subscriber_honors_schemas_6_and_7_projects_parked_and_refuses_unknown() {
         use irlume_common::diagnostics::{
             CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
         };
         let state = DiagnosticState::default();
         assert!(matches!(
-            state.subscribe_trace(0, 60_000, Some(8)),
+            state.subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION + 1)),
             Err(TraceSubscribeError::UnsupportedSchema)
         ));
         let parked_event = TraceEventKind::RateEvidence {
@@ -2265,7 +2268,7 @@ mod tests {
 
         // Schema 7 preserves parked_startup_buffers.
         let sub7 = state
-            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .subscribe_trace(0, 60_000, Some(V7_TRACE_SCHEMA_VERSION))
             .unwrap();
         let op7 = state.begin(OperationClass::Authentication);
         op7.emit_trace(parked_event.clone());
@@ -2343,5 +2346,83 @@ mod tests {
         assert_eq!(records5.len(), 2);
         assert_eq!(records5[0].sequence, 0);
         assert_eq!(records5[1].sequence, 1);
+    }
+
+    #[test]
+    fn schema_8_ir_face_roi_and_settle_stage_deliver_to_v8_and_omit_for_v7() {
+        use irlume_common::diagnostics::{IrFaceRoiTraceOutcome, TraceStage};
+        let roi_event = TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            settle_ir_frames: Some(24),
+            settle_lit_frames: Some(12),
+            settle_rgb_frames: Some(9),
+        };
+        let settle_event = TraceEventKind::StageTiming {
+            stage: TraceStage::IrFaceRoiSettle,
+            elapsed_us: 1_200_000,
+        };
+
+        // Schema 8 receives both IrFaceRoiSettle and IrFaceRoi.
+        let state8 = DiagnosticState::default();
+        let sub8 = state8
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op8 = state8.begin(OperationClass::Authentication);
+        op8.emit_trace(settle_event.clone());
+        op8.emit_trace(roi_event.clone());
+        let mut records8: Vec<_> = sub8.receiver.try_iter().collect();
+        records8.extend(sub8.finish(CategoricalOutcome::Completed));
+        assert!(records8
+            .iter()
+            .all(|r| r.trace_schema == CURRENT_TRACE_SCHEMA_VERSION));
+        assert_eq!(records8[1].event, settle_event);
+        assert_eq!(records8[2].event, roi_event);
+
+        // Schema 7 omits both before backpressure: zero drops, sequence contiguous.
+        let state7 = DiagnosticState::default();
+        let sub7 = state7
+            .subscribe_trace_with_capacity(0, 60_000, Some(V7_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op7 = state7.begin(OperationClass::Authentication);
+        op7.emit_trace(settle_event.clone());
+        op7.emit_trace(roi_event.clone());
+        let mut records7: Vec<_> = sub7.receiver.try_iter().collect();
+        records7.extend(sub7.finish(CategoricalOutcome::Completed));
+        assert!(records7
+            .iter()
+            .all(|r| r.trace_schema == V7_TRACE_SCHEMA_VERSION));
+        assert!(
+            !records7
+                .iter()
+                .any(|r| matches!(r.event, TraceEventKind::EventsDropped { .. })),
+            "schema 7 must omit schema-8 ROI events before backpressure: {records7:?}"
+        );
+        assert_eq!(records7.len(), 2);
+        assert_eq!(records7[0].sequence, 0);
+        assert_eq!(records7[1].sequence, 1);
+
+        // Omitted schema-8 events must not flush or inflate an existing pending drop on schema 7.
+        let state7_drop = DiagnosticState::default();
+        let sub7_drop = state7_drop
+            .subscribe_trace_with_capacity(0, 60_000, Some(V7_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op7_drop = state7_drop.begin(OperationClass::Authentication);
+        op7_drop.emit(selected()); // 1 real event lost while TraceStarted fills the queue
+        let mut records7_drop: Vec<_> = sub7_drop.receiver.try_iter().collect();
+        for _ in 0..10 {
+            op7_drop.emit_trace(settle_event.clone());
+            op7_drop.emit_trace(roi_event.clone());
+        }
+        assert!(
+            sub7_drop.receiver.try_iter().next().is_none(),
+            "omitted schema-8 records must not flush pending_dropped on schema 7"
+        );
+        records7_drop.extend(sub7_drop.finish(CategoricalOutcome::Completed));
+        assert!(
+            records7_drop
+                .iter()
+                .any(|r| matches!(r.event, TraceEventKind::EventsDropped { count: 1 })),
+            "pending drop count must remain 1, never inflated by omitted schema-8 events: {records7_drop:?}"
+        );
     }
 }

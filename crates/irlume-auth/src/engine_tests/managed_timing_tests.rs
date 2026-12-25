@@ -375,3 +375,166 @@ fn both_pair_fills_report_each_streams_rate_evidence_after_the_fill() {
     );
     assert_rate_evidence_report(reported);
 }
+
+#[test]
+fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
+    use irlume_camera::ir_roi::RoiApplyOutcome;
+    use irlume_camera::RoiSettleSummary;
+    use irlume_common::diagnostics::{IrFaceRoiTraceOutcome, V7_TRACE_SCHEMA_VERSION};
+
+    // Applied with completed settle emits IrFaceRoiSettle stage first, then IrFaceRoi with frame counts.
+    let sink = TimingSink::default();
+    let ok = crate::trace_ir_face_roi_settle(&sink, || {
+        Ok(RoiSettleSummary {
+            ir_frames: 24,
+            lit_frames: 12,
+            rgb_frames: 9,
+        })
+    })
+    .unwrap();
+    assert_eq!(ok.ir_frames, 24);
+    let events = sink.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(
+        events[0],
+        TraceEventKind::StageTiming {
+            stage: TraceStage::IrFaceRoiSettle,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[1],
+        TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            settle_ir_frames: Some(24),
+            settle_lit_frames: Some(12),
+            settle_rgb_frames: Some(9),
+        }
+    );
+    for event in &events {
+        assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+        assert!(!event.supports_schema(V7_TRACE_SCHEMA_VERSION));
+    }
+
+    // Applied with settle errors propagates each error unchanged and still emits
+    // IrFaceRoiSettle followed by Applied with None counts.
+    let err_cases: [fn() -> irlume_common::Error; 3] = [
+        || irlume_common::Error::Preempted("cancelled".into()),
+        || irlume_common::Error::DeadlineExpired,
+        || irlume_common::Error::Hardware("v4l2 dequeue failed".into()),
+    ];
+    for make_err in err_cases {
+        let sink = TimingSink::default();
+        let expected_err = make_err();
+        let err = crate::trace_ir_face_roi_settle(&sink, || Err(make_err())).unwrap_err();
+        assert_eq!(err.to_string(), expected_err.to_string());
+        let events = sink.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            events[0],
+            TraceEventKind::StageTiming {
+                stage: TraceStage::IrFaceRoiSettle,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            }
+        );
+    }
+
+    // Panic unwind inside drain still emits IrFaceRoiSettle before Applied(None).
+    let sink = TimingSink::default();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crate::trace_ir_face_roi_settle(
+            &sink,
+            || -> irlume_common::Result<RoiSettleSummary> { panic!("simulated settle panic") },
+        );
+    }));
+    assert!(unwound.is_err());
+    let events = sink.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(
+        events[0],
+        TraceEventKind::StageTiming {
+            stage: TraceStage::IrFaceRoiSettle,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[1],
+        TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            settle_ir_frames: None,
+            settle_lit_frames: None,
+            settle_rgb_frames: None,
+        }
+    );
+
+    // Every non-Applied outcome maps cleanly and strips any Some(summary) to None.
+    let dummy_summary = RoiSettleSummary {
+        ir_frames: 10,
+        lit_frames: 5,
+        rgb_frames: 4,
+    };
+    for (given, expected) in [
+        (RoiApplyOutcome::Disabled, IrFaceRoiTraceOutcome::Disabled),
+        (
+            RoiApplyOutcome::Unsupported,
+            IrFaceRoiTraceOutcome::Unsupported,
+        ),
+        (RoiApplyOutcome::Rejected, IrFaceRoiTraceOutcome::Rejected),
+        (RoiApplyOutcome::Contended, IrFaceRoiTraceOutcome::Contended),
+        (
+            RoiApplyOutcome::CircuitBroken("eio"),
+            IrFaceRoiTraceOutcome::CircuitBroken,
+        ),
+    ] {
+        for settle_arg in [None, Some(dummy_summary)] {
+            let sink = TimingSink::default();
+            crate::emit_ir_face_roi(&sink, given, settle_arg);
+            assert_eq!(
+                sink.events(),
+                vec![TraceEventKind::IrFaceRoi {
+                    outcome: expected,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                }]
+            );
+        }
+    }
+
+    // Both concurrent ROI integration sites wrap settle in trace_ir_face_roi_settle
+    // and report non-Applied outcomes via emit_ir_face_roi.
+    let lib = include_str!("../lib.rs");
+    let fresh = lib
+        .split("\n    fn assess_with_fresh_pair_finish<T>(")
+        .nth(1)
+        .expect("fresh pair assessment");
+    let fresh_roi = fresh
+        .split_once("let outcome = ir.apply_face_roi(")
+        .expect("fresh apply_face_roi")
+        .1
+        .split_once("if !roi_applied {")
+        .expect("fresh roi_applied branch")
+        .0;
+    assert!(fresh_roi.contains("trace_ir_face_roi_settle(diagnostics,"));
+    assert!(fresh_roi.contains("emit_ir_face_roi(diagnostics, outcome, None)"));
+
+    let managed = include_str!("../managed_pad.rs");
+    let managed_roi = managed
+        .split_once("let outcome = ir.apply_face_roi(washout.norm_bbox);")
+        .expect("managed apply_face_roi")
+        .1
+        .split_once("Ok(outcome)")
+        .expect("managed Ok(outcome)")
+        .0;
+    assert!(managed_roi.contains("trace_ir_face_roi_settle(diagnostics,"));
+    assert!(managed_roi.contains("emit_ir_face_roi(diagnostics, outcome, None)"));
+}

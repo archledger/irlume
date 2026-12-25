@@ -5,6 +5,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add trace schema 8 ADR-0048 Face-AE ROI observability (`ir_face_roi`
+  share-safe outcome event with optional settle frame counts and
+  `ir_face_roi_settle` stage timing around `drain_pair_for_roi_settle`):
+  `irlume trace summary` renders `ir-face-roi:` and `IrFaceRoiSettle`, while
+  `irlume trace analyze` ignores `ir_face_roi` outcome events and includes
+  `IrFaceRoiSettle` in `stage_union_us` (a containing or merged timing block
+  may hide the `IrFaceRoiSettle` label), while omitting both cleanly for
+  schema 7 and older subscribers (ADR-0008, ADR-0048 §8).
+
 ### Fixed
 
 - Pin both offline Debian builds (`--offline` and `--litert-capable`) to the

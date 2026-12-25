@@ -204,6 +204,14 @@ established (ADR-0021): closed enum values, counts and durations, no score
 and no frame. Subscribers of schema 5 and older omit it before queue,
 sequence and drop accounting, as for every earlier addition.
 
+**Amended 2026-12-24:** current daemons and readers support schemas 1 through
+8. Schema 7 added optional `parked_startup_buffers` on `rate_evidence` (stripped
+for schema-6 subscribers). Schema 8 adds the `ir_face_roi_settle` stage timing
+and the share-safe `ir_face_roi` event for washout-triggered ADR-0048 Face-AE
+ROI attempts (closed outcome enum plus optional settle frame counts, zero face
+coordinates, brightness readings, or scores). Subscribers of schema 7 and older
+omit both before queue, sequence, and drop accounting.
+
 Exact match and liveness measurements are permitted only in the root-owned
 trace because they can provide iterative feedback to an attacker. The trace
 header warns about that oracle. Frames, crops, landmarks, embeddings,

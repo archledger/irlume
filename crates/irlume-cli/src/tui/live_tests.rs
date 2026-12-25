@@ -26,6 +26,7 @@ fn live_test_health() -> HealthInfo {
         ir_pad: Some(irlume_common::PadModelStatus::Loaded),
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
+        split_trust: Some(false),
     }
 }
 

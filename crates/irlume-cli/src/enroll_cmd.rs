@@ -1673,8 +1673,12 @@ pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
     if let Some(why) = &scan.listing_error {
         eprintln!("[camera-census] ⚠ {why}; whether this machine has camera nodes is unknown");
     }
-    for entry in irlume_camera::census::census_from(&scan) {
-        println!("{}", irlume_camera::census::render_line(&entry));
+    let entries = irlume_camera::census::census_from(&scan);
+    for entry in &entries {
+        println!("{}", irlume_camera::census::render_line(entry));
+    }
+    if let Some(hint) = irlume_camera::census::split_pair_candidate_hint(&entries) {
+        println!("{hint}");
     }
     println!("{}", sensor_policy::PAIRED_SUPPORT_NOTE);
     std::process::ExitCode::SUCCESS

@@ -44,7 +44,7 @@ fn split_help_documents_json_without_contacting_a_daemon() {
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout)
         .unwrap()
-        .contains("split <list|status|add|remove|select>"));
+        .contains("split <list|status|setup|add|remove|select>"));
 }
 
 fn is_root() -> bool {
@@ -2908,6 +2908,39 @@ fn split_json_flags_preserve_serials_and_older_daemon_never_triggers_fallback() 
         assert_eq!(rgb.identity, "5986:2113:comma,equals=quote\"serial");
         assert_eq!(ir.ports, [5]);
     }
+}
+
+#[test]
+fn split_setup_rejects_flags_and_non_root_or_non_tty_without_contacting_daemon() {
+    let sb = Sandbox::new("split-setup-gates");
+    let log = serve(&sock(&sb), |_| {
+        panic!("split setup flag/root/TTY rejections must never contact the daemon")
+    });
+
+    for args in [
+        &["split", "setup", "--yes"][..],
+        &["split", "setup", "--json"][..],
+        &["split", "setup", "--contract=1"][..],
+        &["split", "setup", "extra"][..],
+    ] {
+        let (status, _, err) = run(&mut sb.cmd(args));
+        assert_eq!(status, 2, "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+    }
+
+    // Bare `irlume split setup` under piped stdio must fail before contacting
+    // the daemon: non-root refuses for privilege, root refuses for non-TTY.
+    let (status, _, err) = run(&mut sb.cmd(&["split", "setup"]));
+    assert_ne!(status, 0);
+    if is_root() {
+        assert!(err.contains("interactive terminal"), "{err}");
+    } else {
+        assert!(err.contains("requires root"), "{err}");
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "no daemon request may be sent on flag, root, or non-TTY refusal"
+    );
 }
 
 #[test]

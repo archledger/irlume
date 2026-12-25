@@ -314,6 +314,13 @@ pub enum SplitCandidateRole {
     Ir,
 }
 
+/// Validate a bounded 32-hex non-zero publication supervisor or instance id
+/// (ADR-0029 / ADR-0032).
+#[must_use]
+pub fn valid_supervisor_id(id: &str) -> bool {
+    crate::live_camera::valid_id(id)
+}
+
 impl SplitSideGuard {
     /// Validate a bounded per-side guard before accepting it from the wire.
     ///
@@ -413,6 +420,10 @@ mod tests {
 
     #[test]
     fn guards_validate_and_bound() {
+        assert!(valid_supervisor_id(SUPER));
+        assert!(!valid_supervisor_id(&"0".repeat(32)));
+        assert!(!valid_supervisor_id(""));
+        assert!(!valid_supervisor_id("0123456789ABCDEF0123456789ABCDEF"));
         assert_eq!(guard().validate(), Ok(()));
         let mut bad = guard();
         bad.supervisor_id = "0".repeat(32);

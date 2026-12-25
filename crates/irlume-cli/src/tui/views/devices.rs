@@ -478,6 +478,24 @@ impl App {
             Span::styled("  capture history  ", Style::new().dim()),
             capture,
         ]));
+        // Read-only split-pair trust summary from daemon Health (ADR-0032
+        // amendment 2026-10-13). Never exposes privileged device paths,
+        // serials, or USB topology and adds no mutation controls.
+        let split_pairs = match self.health.as_ref().map(|h| h.split_trust) {
+            None => Span::styled("◐ unobserved (see Diagnostics)", Style::new().dim()),
+            Some(Some(true)) => Span::styled(
+                "⚠ experimental (sudo irlume split status)",
+                Style::new().fg(th().warn),
+            ),
+            Some(Some(false)) => {
+                Span::styled("○ disabled (sudo irlume split setup)", Style::new().dim())
+            }
+            Some(None) => Span::styled("◐ unsupported (older daemon)", Style::new().dim()),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  split pairs      ", Style::new().dim()),
+            split_pairs,
+        ]));
         lines.push(Line::raw(""));
         lines.push(section("IR emitter (850nm)"));
         lines.push(Line::from(Span::styled(

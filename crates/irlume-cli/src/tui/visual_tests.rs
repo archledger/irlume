@@ -48,6 +48,7 @@ fn visual_fixture(screen: usize) -> App {
         ir_pad: Some(irlume_common::PadModelStatus::Loaded),
         version: "synthetic fixture".into(),
         apparmor: None,
+        split_trust: Some(false),
     });
     app.fp_present = true;
     app.fp = FpInfo {

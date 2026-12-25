@@ -1414,8 +1414,12 @@ pub(crate) fn doctor_run(
     // answer to "broken, unusable class, or configuration", and it comes
     // from the same single scan the capability check above read, so doctor
     // classifies each node exactly once.
-    for entry in irlume_camera::census::census_from(&scan) {
-        dout!(report, "  {}", irlume_camera::census::render_line(&entry));
+    let census_entries = irlume_camera::census::census_from(&scan);
+    for entry in &census_entries {
+        dout!(report, "  {}", irlume_camera::census::render_line(entry));
+    }
+    if let Some(hint) = irlume_camera::census::split_pair_candidate_hint(&census_entries) {
+        dout!(report, "[doctor] {hint}");
     }
     dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
     dout!(

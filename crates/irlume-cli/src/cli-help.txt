@@ -22,9 +22,10 @@ SETUP & STATUS
   trace explain FILE.jsonl [--output FILE.txt]
   trace analyze FILE.jsonl [--output FILE.txt]
   deps                  verify runtime dependencies (onnxruntime, models, TPM)
-  split <list|status|add|remove|select>
-                        split camera authorizations; split --help gives JSON
-                        guard/side syntax. Status and changes require root.
+  split <list|status|setup|add|remove|select>
+                        split camera authorizations (`setup` is guided and
+                        interactive; `split --help` gives JSON guard/side
+                        syntax). Status and changes require root.
 
 ENROLLMENT & AUTH
   enroll [--name N] [--scans K] [--reset] [--add-camera]

@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 
 use irlume_common::diagnostics::{
     CameraRoleLabel, CaptureSchedule, CaptureScheduleSource, CategoricalOutcome,
-    EmitterTraceOutcome, ExactFraction, ExactStreamContract, OperationClass, QualificationReason,
-    QualificationState, RateEvidenceDecision, RuntimeViolationLabel, ShareSafeEventKind,
-    TraceEventKind, TraceRecord, TraceRefusalReason, TraceStage, V5_TRACE_SCHEMA_VERSION,
+    EmitterTraceOutcome, ExactFraction, ExactStreamContract, IrFaceRoiTraceOutcome, OperationClass,
+    QualificationReason, QualificationState, RateEvidenceDecision, RuntimeViolationLabel,
+    ShareSafeEventKind, TraceEventKind, TraceRecord, TraceRefusalReason, TraceStage,
+    V5_TRACE_SCHEMA_VERSION,
 };
 
 use crate::trace::{
@@ -57,6 +58,7 @@ pub(crate) fn summarize_records(records: &[TraceRecord]) -> Result<String, Strin
             | TraceEventKind::StreamContract { .. }
             | TraceEventKind::StreamEvidence { .. }
             | TraceEventKind::Emitter { .. }
+            | TraceEventKind::IrFaceRoi { .. }
             | TraceEventKind::StageTiming { .. }
             | TraceEventKind::DetectorCount { .. }
             | TraceEventKind::RateEvidence { .. }
@@ -137,6 +139,7 @@ const fn is_control_event(event: &TraceEventKind) -> bool {
         | TraceEventKind::StreamContract { .. }
         | TraceEventKind::StreamEvidence { .. }
         | TraceEventKind::Emitter { .. }
+        | TraceEventKind::IrFaceRoi { .. }
         | TraceEventKind::StageTiming { .. }
         | TraceEventKind::DetectorCount { .. }
         | TraceEventKind::RateEvidence { .. }
@@ -379,6 +382,13 @@ impl RoleStreamTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IrFaceRoiSummaryEntry {
+    outcome: IrFaceRoiTraceOutcome,
+    settle_frames: Option<(u32, u32, u32)>,
+    count: u64,
+}
+
 #[derive(Default)]
 struct OperationAccumulator {
     schedules: Vec<String>,
@@ -392,6 +402,7 @@ struct OperationAccumulator {
     intervals: Vec<StageInterval>,
     stages: Vec<StageStats>,
     emitters: Vec<(EmitterTraceOutcome, u64)>,
+    ir_face_roi: Vec<IrFaceRoiSummaryEntry>,
     rgb_detections: Option<CountStats>,
     ir_detections: Option<CountStats>,
     refusals: Vec<(TraceRefusalReason, u64)>,
@@ -520,6 +531,28 @@ impl OperationAccumulator {
                     }
                 }
                 self.emitters.push((*outcome, 1));
+            }
+            TraceEventKind::IrFaceRoi {
+                outcome,
+                settle_ir_frames,
+                settle_lit_frames,
+                settle_rgb_frames,
+            } => {
+                let settle_frames = settle_ir_frames
+                    .zip(*settle_lit_frames)
+                    .zip(*settle_rgb_frames)
+                    .map(|((ir, lit), rgb)| (ir, lit, rgb));
+                if let Some(last) = self.ir_face_roi.last_mut() {
+                    if last.outcome == *outcome && last.settle_frames == settle_frames {
+                        last.count = last.count.saturating_add(1);
+                        return;
+                    }
+                }
+                self.ir_face_roi.push(IrFaceRoiSummaryEntry {
+                    outcome: *outcome,
+                    settle_frames,
+                    count: 1,
+                });
             }
             TraceEventKind::DetectorCount { role, count } => {
                 let slot = match role {
@@ -794,6 +827,30 @@ fn render_operation(
             })
             .collect();
         writeln!(output, "  emitter: {}", items.join(", ")).unwrap();
+    }
+
+    if !acc.ir_face_roi.is_empty() {
+        let items: Vec<String> = acc
+            .ir_face_roi
+            .iter()
+            .map(|entry| {
+                let base = match entry.settle_frames {
+                    Some((ir, lit, rgb)) => {
+                        format!("{:?} ({lit}/{ir} lit/ir, {rgb} rgb settled)", entry.outcome)
+                    }
+                    None if entry.outcome == IrFaceRoiTraceOutcome::Applied => {
+                        "Applied (settle incomplete)".to_owned()
+                    }
+                    None => format!("{:?}", entry.outcome),
+                };
+                if entry.count == 1 {
+                    base
+                } else {
+                    format!("{base} x{}", entry.count)
+                }
+            })
+            .collect();
+        writeln!(output, "  ir-face-roi: {}", items.join(", ")).unwrap();
     }
 
     let mut detection_items = Vec::new();
@@ -2450,6 +2507,32 @@ mod tests {
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
                 4,
+                17_000,
+                mixed_id,
+                OperationClass::Enrollment,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IrFaceRoiSettle,
+                    elapsed_us: 1_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                18_000,
+                mixed_id,
+                OperationClass::Enrollment,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    settle_ir_frames: Some(10),
+                    settle_lit_frames: Some(6),
+                    settle_rgb_frames: Some(4),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
                 20_000,
                 mixed_id,
                 OperationClass::Enrollment,
@@ -2463,7 +2546,7 @@ mod tests {
             // Group 2: same class, but records continue after OperationFinished.
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
-                5,
+                7,
                 30_000,
                 post_finish_id,
                 OperationClass::Authentication,
@@ -2476,7 +2559,7 @@ mod tests {
             ),
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
-                6,
+                8,
                 35_000,
                 post_finish_id,
                 OperationClass::Authentication,
@@ -2485,10 +2568,24 @@ mod tests {
                 },
                 false,
             ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                9,
+                36_000,
+                post_finish_id,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Rejected,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
             // Group 3: ordinary clean operation must still render completely.
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
-                7,
+                10,
                 40_000,
                 normal_id,
                 OperationClass::Authentication,
@@ -2500,7 +2597,7 @@ mod tests {
             ),
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
-                8,
+                11,
                 45_000,
                 normal_id,
                 OperationClass::Authentication,
@@ -2513,7 +2610,7 @@ mod tests {
             ),
             rec(
                 CURRENT_TRACE_SCHEMA_VERSION,
-                9,
+                12,
                 50_000,
                 ctrl_id,
                 OperationClass::Status,
@@ -2554,6 +2651,7 @@ mod tests {
                 "contracts:",
                 "stages:",
                 "emitter:",
+                "ir-face-roi:",
                 "refusals:",
                 "streams:",
                 "ir-washout:",
@@ -2817,7 +2915,7 @@ mod tests {
 
     #[test]
     fn summary_renders_parked_startup_buffers_only_when_nonzero() {
-        use irlume_common::diagnostics::V6_TRACE_SCHEMA_VERSION;
+        use irlume_common::diagnostics::{V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION};
 
         let ctrl = [0x00; 16];
         let op = [0x44; 16];
@@ -2825,7 +2923,7 @@ mod tests {
 
         let schema7 = vec![
             rec(
-                CURRENT_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
                 0,
                 0,
                 ctrl,
@@ -2837,7 +2935,7 @@ mod tests {
                 false,
             ),
             rec(
-                CURRENT_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
                 1,
                 100_000,
                 op,
@@ -2854,7 +2952,7 @@ mod tests {
                 false,
             ),
             rec(
-                CURRENT_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
                 2,
                 110_000,
                 op,
@@ -2871,7 +2969,7 @@ mod tests {
                 false,
             ),
             rec(
-                CURRENT_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
                 3,
                 120_000,
                 op,
@@ -2884,7 +2982,7 @@ mod tests {
                 false,
             ),
             rec(
-                CURRENT_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
                 4,
                 130_000,
                 ctrl,
@@ -2896,6 +2994,12 @@ mod tests {
             ),
         ];
         let out7 = summarize_records(&schema7).unwrap();
+        assert!(
+            out7.contains(&format!(
+                "Irlume share-safe trace summary (schema {V7_TRACE_SCHEMA_VERSION})\n"
+            )),
+            "{out7}"
+        );
         assert!(
             out7.contains("rgb: full_window (30 deltas, offset 410.0 ms, window 1.980 s)\n"),
             "{out7}"
@@ -2959,5 +3063,164 @@ mod tests {
             "{out6}"
         );
         assert!(!out6.contains("parked"), "{out6}");
+    }
+
+    #[test]
+    fn summary_renders_ir_face_roi_and_settle_stage_in_schema_8() {
+        let ctrl = [0x00; 16];
+        let op = [0x55; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                1_250_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IrFaceRoiSettle,
+                    elapsed_us: 1_201_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                1_250_500,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    settle_ir_frames: Some(24),
+                    settle_lit_frames: Some(12),
+                    settle_rgb_frames: Some(9),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                1_500_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Rejected,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                1_600_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Rejected,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                1_650_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                1_700_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                1_710_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            out.contains(&format!(
+                "Irlume share-safe trace summary (schema {CURRENT_TRACE_SCHEMA_VERSION})\n"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("IrFaceRoiSettle 1.201 s"), "{out}");
+        assert!(
+            out.contains(
+                "  ir-face-roi: Applied (12/24 lit/ir, 9 rgb settled), Rejected x2, Applied (settle incomplete)\n"
+            ),
+            "{out}"
+        );
+
+        // Under backpressure drops (EventsDropped > 0), observed ir-face-roi outcomes
+        // remain visible while stage timings are marked incomplete.
+        let mut dropped_records = records;
+        dropped_records.insert(
+            1,
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                10_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::EventsDropped { count: 3 },
+                false,
+            ),
+        );
+        for (idx, record) in dropped_records.iter_mut().enumerate() {
+            record.sequence = idx as u64;
+        }
+        let out_dropped = summarize_records(&dropped_records).unwrap();
+        assert!(
+            out_dropped.contains("observed stages (incomplete): IrFaceRoiSettle 1.201 s"),
+            "{out_dropped}"
+        );
+        assert!(
+            out_dropped.contains(
+                "  ir-face-roi: Applied (12/24 lit/ir, 9 rgb settled), Rejected x2, Applied (settle incomplete)\n"
+            ),
+            "{out_dropped}"
+        );
     }
 }

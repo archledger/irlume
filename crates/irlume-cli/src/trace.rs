@@ -1081,8 +1081,10 @@ fn analyze(input: &Path) -> Result<String, String> {
     // The envelope projection is only defined for the schema that carries
     // the sequential capture stages; an older trace without them would
     // report a sequential envelope of zero that is indistinguishable from
-    // an operation that never used sequential capture. Schema 6 only adds
-    // the rate evidence records, which take no part in the envelope, so a
+    // an operation that never used sequential capture. Schemas 6 and 7 add
+    // rate evidence (and parked startup buffer counts), and schema 8 adds
+    // `IrFaceRoi` (ignored by the envelope) plus `IrFaceRoiSettle` (included
+    // in `stage_union_us` and excluded from `sequential_union_us`), so a
     // schema 5 trace still analyzes.
     if let Some(first) = records.first() {
         if first.trace_schema < V5_TRACE_SCHEMA_VERSION {
@@ -3464,6 +3466,9 @@ mod tests {
         )));
 
         let mut schema7_parked = records.clone();
+        for record in &mut schema7_parked {
+            record.trace_schema = irlume_common::diagnostics::V7_TRACE_SCHEMA_VERSION;
+        }
         if let TraceEventKind::RateEvidence {
             parked_startup_buffers,
             ..
@@ -3474,10 +3479,63 @@ mod tests {
         let parked7_path = dir.join("schema-7-parked.jsonl");
         write(&parked7_path, &schema7_parked);
         let rendered7_parked = explain(&parked7_path, None).unwrap();
+        assert!(rendered7_parked.starts_with(&format!(
+            "Irlume diagnostic trace schema {}\n",
+            irlume_common::diagnostics::V7_TRACE_SCHEMA_VERSION
+        )));
         assert!(
             rendered7_parked.contains("parked_startup_buffers: Some(2)"),
             "{rendered7_parked}"
         );
+
+        let mut schema8_roi = records.clone();
+        let finished_rec = schema8_roi.pop().unwrap();
+        schema8_roi.push(fixture_record(
+            7,
+            TraceEventKind::StageTiming {
+                stage: TraceStage::IrFaceRoiSettle,
+                elapsed_us: 1_200_000,
+            },
+            false,
+        ));
+        schema8_roi.push(fixture_record(
+            8,
+            TraceEventKind::IrFaceRoi {
+                outcome: irlume_common::diagnostics::IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(24),
+                settle_lit_frames: Some(12),
+                settle_rgb_frames: Some(9),
+            },
+            false,
+        ));
+        let mut finished_v8 = finished_rec;
+        finished_v8.sequence = 9;
+        schema8_roi.push(finished_v8);
+        let roi8_path = dir.join("schema-8-roi.jsonl");
+        write(&roi8_path, &schema8_roi);
+        let rendered8_roi = explain(&roi8_path, None).unwrap();
+        assert!(rendered8_roi.starts_with(&format!(
+            "Irlume diagnostic trace schema {CURRENT_TRACE_SCHEMA_VERSION}\n"
+        )));
+        assert!(
+            rendered8_roi.contains("StageTiming { stage: IrFaceRoiSettle, elapsed_us: 1200000 }"),
+            "{rendered8_roi}"
+        );
+        assert!(
+            rendered8_roi.contains(
+                "IrFaceRoi { outcome: Applied, settle_ir_frames: Some(24), settle_lit_frames: Some(12), settle_rgb_frames: Some(9) }"
+            ),
+            "{rendered8_roi}"
+        );
+        let mut schema7_roi = schema8_roi;
+        for record in &mut schema7_roi {
+            record.trace_schema = irlume_common::diagnostics::V7_TRACE_SCHEMA_VERSION;
+        }
+        let roi7_path = dir.join("schema-7-roi.jsonl");
+        write(&roi7_path, &schema7_roi);
+        assert!(explain(&roi7_path, None)
+            .unwrap_err()
+            .contains("unsupported trace schema"));
 
         let mut schema6_parked = schema7_parked;
         for record in &mut schema6_parked {
@@ -3506,13 +3564,15 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Schemas 6 and 7 only add records that are not stage timings, so the timing
-    /// envelope still analyzes a schema 5 trace and takes no notice of the
-    /// rate evidence in a schema 6 or schema 7 one.
+    /// Schemas 6 and 7 add non-timing rate evidence, and schema 8 adds `IrFaceRoi`
+    /// (ignored by the timing envelope) plus `IrFaceRoiSettle` (included in
+    /// `stage_union_us`, excluded from `sequential_union_us`, and separate from
+    /// `Finalization` containment).
     #[test]
-    fn analyze_keeps_accepting_schema_5_and_ignores_rate_evidence_in_schema_6() {
+    fn analyze_accepts_schemas_5_through_8_with_rate_evidence_and_roi_settle() {
         use irlume_common::diagnostics::{
-            CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
+            CameraRoleLabel, CaptureSchedule, CaptureScheduleSource, IrFaceRoiTraceOutcome,
+            RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION,
         };
         let write = |path: &Path, records: &mut Vec<TraceRecord>| {
             records.last_mut().unwrap().operation_id =
@@ -3528,10 +3588,21 @@ mod tests {
         for schema in [
             V5_TRACE_SCHEMA_VERSION,
             V6_TRACE_SCHEMA_VERSION,
+            V7_TRACE_SCHEMA_VERSION,
             CURRENT_TRACE_SCHEMA_VERSION,
         ] {
             // Stream arm 30 ms after its start, the pair fill 8.417 s later.
             let mut records = vec![
+                fixture_record(
+                    0,
+                    TraceEventKind::Shared {
+                        transition: ShareSafeEventKind::CaptureScheduleSelected {
+                            schedule: CaptureSchedule::Concurrent,
+                            source: CaptureScheduleSource::StoredQualification,
+                        },
+                    },
+                    false,
+                ),
                 fixture_record(
                     0,
                     TraceEventKind::StageTiming {
@@ -3549,7 +3620,7 @@ mod tests {
                     false,
                 ),
             ];
-            // Only schema 6+ may carry rate evidence; schema 7 may carry parked_startup_buffers.
+            // Only schema 6+ may carry rate evidence; schema 7+ may carry parked_startup_buffers.
             if schema >= V6_TRACE_SCHEMA_VERSION {
                 let mut ev = rate_evidence(
                     CameraRoleLabel::Rgb,
@@ -3559,7 +3630,7 @@ mod tests {
                     0,
                     670_000,
                 );
-                if schema == CURRENT_TRACE_SCHEMA_VERSION {
+                if schema >= V7_TRACE_SCHEMA_VERSION {
                     if let TraceEventKind::RateEvidence {
                         parked_startup_buffers,
                         ..
@@ -3569,6 +3640,42 @@ mod tests {
                     }
                 }
                 records.push(fixture_record(0, ev, false));
+            }
+            if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+                records.push(fixture_record(
+                    0,
+                    TraceEventKind::StageTiming {
+                        stage: TraceStage::IrFaceRoiSettle,
+                        elapsed_us: 1_200_000,
+                    },
+                    false,
+                ));
+                records.push(fixture_record(
+                    0,
+                    TraceEventKind::IrFaceRoi {
+                        outcome: IrFaceRoiTraceOutcome::Applied,
+                        settle_ir_frames: Some(24),
+                        settle_lit_frames: Some(12),
+                        settle_rgb_frames: Some(9),
+                    },
+                    false,
+                ));
+                records.push(fixture_record(
+                    0,
+                    TraceEventKind::StageTiming {
+                        stage: TraceStage::StreamOwnerRelease,
+                        elapsed_us: 10_000,
+                    },
+                    false,
+                ));
+                records.push(fixture_record(
+                    0,
+                    TraceEventKind::StageTiming {
+                        stage: TraceStage::Finalization,
+                        elapsed_us: 15_000,
+                    },
+                    false,
+                ));
             }
             records.extend([
                 fixture_record(
@@ -3590,7 +3697,18 @@ mod tests {
             ]);
             // The sequence is each record's place in the stream and the
             // monotonic time its end on the daemon's clock.
-            let ends_us = [1_030_000_u64, 9_447_000, 9_447_010, 9_447_020, 9_447_030];
+            let ends_us: &[u64] = if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+                &[
+                    1_000_000, 1_030_000, 9_447_000, 9_447_010, 10_647_000, 10_647_010, 10_657_000,
+                    10_662_000, 10_662_010, 10_662_020,
+                ]
+            } else if schema >= V6_TRACE_SCHEMA_VERSION {
+                &[
+                    1_000_000, 1_030_000, 9_447_000, 9_447_010, 9_447_020, 9_447_030,
+                ]
+            } else {
+                &[1_000_000, 1_030_000, 9_447_000, 9_447_020, 9_447_030]
+            };
             for (index, record) in records.iter_mut().enumerate() {
                 record.sequence = index as u64;
                 record.monotonic_us = ends_us[index];
@@ -3601,15 +3719,34 @@ mod tests {
             write(&path, &mut records);
             let rendered = analyze(&path).unwrap();
             assert!(
-                rendered.contains("  stage_union_us=8447000\n"),
-                "schema {schema}: {rendered}"
+                rendered.contains("  sequential_union_us=0\n"),
+                "schema {schema} concurrent stages must keep sequential_union_us=0: {rendered}"
             );
+            if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+                assert!(
+                    rendered.contains("  stage_union_us=9662000\n"),
+                    "schema {schema}: {rendered}"
+                );
+                assert!(
+                    rendered.contains("StreamArm..Finalization"),
+                    "schema {schema}: {rendered}"
+                );
+                assert!(
+                    rendered.contains("  finalization_us=15000 contains=StreamOwnerRelease\n"),
+                    "schema {schema} Finalization must not absorb IrFaceRoiSettle: {rendered}"
+                );
+                assert!(!rendered.contains("IrFaceRoi {"), "{rendered}");
+            } else {
+                assert!(
+                    rendered.contains("  stage_union_us=8447000\n"),
+                    "schema {schema}: {rendered}"
+                );
+                assert!(
+                    rendered.contains("StreamArm..RateEstablishment"),
+                    "{rendered}"
+                );
+            }
             assert!(!rendered.contains("RateEvidence"), "{rendered}");
-            // The two stages touch, so they form one block.
-            assert!(
-                rendered.contains("StreamArm..RateEstablishment"),
-                "{rendered}"
-            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

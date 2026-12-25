@@ -202,7 +202,7 @@ Keep `docs/user/*.md` short and task-focused; route technical details to their o
 | Retry budgets, cooldowns, `pam_faillock`, reset rules | [docs/reference/RETRY-ACCOUNTING.md](docs/reference/RETRY-ACCOUNTING.md) |
 | Leftover PAM/SRK manual uninstall cleanup | [docs/reference/UNINSTALL-RECOVERY.md](docs/reference/UNINSTALL-RECOVERY.md) |
 | Experimental IR-only policy & private LiteRT qualification | [docs/reference/EXPERIMENTAL-MODES.md](docs/reference/EXPERIMENTAL-MODES.md) |
-| Journal fields, bounded traces, schemas 1 to 7, `pamtester` | [docs/reference/TRACING.md](docs/reference/TRACING.md) |
+| Journal fields, bounded traces, schemas 1 to 8, `pamtester` | [docs/reference/TRACING.md](docs/reference/TRACING.md) |
 
 Regenerate with `python3 -B scripts/ci/sync-docs.py` and review the diff.
 CI runs `python3 -B scripts/ci/sync-docs.py --check` and checks paths and anchors

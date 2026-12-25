@@ -2535,6 +2535,81 @@ fn emit_rate_evidence(
     }
 }
 
+fn map_ir_face_roi_outcome(
+    outcome: irlume_camera::ir_roi::RoiApplyOutcome,
+) -> irlume_common::diagnostics::IrFaceRoiTraceOutcome {
+    use irlume_camera::ir_roi::RoiApplyOutcome;
+    use irlume_common::diagnostics::IrFaceRoiTraceOutcome;
+    match outcome {
+        RoiApplyOutcome::Applied => IrFaceRoiTraceOutcome::Applied,
+        RoiApplyOutcome::Disabled => IrFaceRoiTraceOutcome::Disabled,
+        RoiApplyOutcome::Unsupported => IrFaceRoiTraceOutcome::Unsupported,
+        RoiApplyOutcome::Rejected => IrFaceRoiTraceOutcome::Rejected,
+        RoiApplyOutcome::Contended => IrFaceRoiTraceOutcome::Contended,
+        RoiApplyOutcome::CircuitBroken(_) => IrFaceRoiTraceOutcome::CircuitBroken,
+    }
+}
+
+fn emit_ir_face_roi(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    outcome: irlume_camera::ir_roi::RoiApplyOutcome,
+    settle: Option<irlume_camera::RoiSettleSummary>,
+) {
+    let (settle_ir_frames, settle_lit_frames, settle_rgb_frames) = match (outcome, settle) {
+        (irlume_camera::ir_roi::RoiApplyOutcome::Applied, Some(summary)) => (
+            Some(summary.ir_frames),
+            Some(summary.lit_frames),
+            Some(summary.rgb_frames),
+        ),
+        _ => (None, None, None),
+    };
+    diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::IrFaceRoi {
+        outcome: map_ir_face_roi_outcome(outcome),
+        settle_ir_frames,
+        settle_lit_frames,
+        settle_rgb_frames,
+    });
+}
+
+fn trace_ir_face_roi_settle(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    drain: impl FnOnce() -> irlume_common::Result<irlume_camera::RoiSettleSummary>,
+) -> irlume_common::Result<irlume_camera::RoiSettleSummary> {
+    struct AppliedRoiGuard<'a> {
+        diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
+        summary: Option<irlume_camera::RoiSettleSummary>,
+    }
+
+    impl Drop for AppliedRoiGuard<'_> {
+        fn drop(&mut self) {
+            emit_ir_face_roi(
+                self.diagnostics,
+                irlume_camera::ir_roi::RoiApplyOutcome::Applied,
+                self.summary,
+            );
+        }
+    }
+
+    // Declare the outcome guard outside the settle timer block so normal exit,
+    // error return, and panic unwind all emit IrFaceRoiSettle before IrFaceRoi.
+    let mut roi_guard = AppliedRoiGuard {
+        diagnostics,
+        summary: None,
+    };
+    let result = {
+        let _settle_stage = TraceStageTimer::new(
+            diagnostics,
+            irlume_common::diagnostics::TraceStage::IrFaceRoiSettle,
+        );
+        drain()
+    };
+    if let Ok(summary) = &result {
+        roi_guard.summary = Some(*summary);
+    }
+    drop(roi_guard);
+    result
+}
+
 /// Measure work through early returns and unwinding without recording its data
 /// or error text. The scope chooses the exact work included in this interval.
 struct TraceStageTimer<'a> {
@@ -7411,28 +7486,26 @@ impl Engine {
                         .saturating_duration_since(std::time::Instant::now());
                     if let Some(settle_cap) = ir_washout_roi::roi_settle_cap(remaining, sample_cost)
                     {
-                        if ir.apply_face_roi(cand.norm_bbox)
-                            == irlume_camera::ir_roi::RoiApplyOutcome::Applied
-                        {
+                        let outcome = ir.apply_face_roi(cand.norm_bbox);
+                        if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
                             self.vit_scores.clear();
                             let settle_deadline = std::time::Instant::now() + settle_cap;
-                            irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
-                                .map_err(|error| {
-                                    if matches!(
-                                        error,
-                                        irlume_common::Error::Preempted(_)
-                                            | irlume_common::Error::DeadlineExpired
-                                    ) {
-                                        CapturePathError::Other(error)
-                                    } else {
-                                        setup_error(
-                                            RuntimeDegradation::ConcurrentCaptureFailure,
-                                            error,
-                                        )
-                                    }
-                                })?;
+                            trace_ir_face_roi_settle(diagnostics, || {
+                                irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
+                            })
+                            .map_err(|error| {
+                                if matches!(
+                                    error,
+                                    irlume_common::Error::Preempted(_)
+                                        | irlume_common::Error::DeadlineExpired
+                                ) {
+                                    CapturePathError::Other(error)
+                                } else {
+                                    setup_error(RuntimeDegradation::ConcurrentCaptureFailure, error)
+                                }
+                            })?;
                             if let Some(observer) = budget.observer {
                                 observer.check().map_err(CapturePathError::Other)?;
                             }
@@ -7455,6 +7528,8 @@ impl Engine {
                                 return finish(self, evidence);
                             }
                             roi_applied = true;
+                        } else {
+                            emit_ir_face_roi(diagnostics, outcome, None);
                         }
                     }
                 }

@@ -1767,15 +1767,19 @@ impl Engine {
                             *speculative_candidate = None;
                             tracked_roi.clear();
                             let settle_deadline = Instant::now() + settle_cap;
-                            irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
-                                .map_err(|error| {
-                                    transport_error(
-                                        mode,
-                                        diagnostics,
-                                        RuntimeDegradation::ConcurrentCaptureFailure,
-                                        error,
-                                    )
-                                })?;
+                            trace_ir_face_roi_settle(diagnostics, || {
+                                irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
+                            })
+                            .map_err(|error| {
+                                transport_error(
+                                    mode,
+                                    diagnostics,
+                                    RuntimeDegradation::ConcurrentCaptureFailure,
+                                    error,
+                                )
+                            })?;
+                        } else {
+                            emit_ir_face_roi(diagnostics, outcome, None);
                         }
                         Ok(outcome)
                     },

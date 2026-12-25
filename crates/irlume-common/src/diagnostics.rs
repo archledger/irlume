@@ -37,8 +37,12 @@ pub const V5_TRACE_SCHEMA_VERSION: u32 = 5;
 /// startup buffer counts. Kept addressable so an older client that negotiated
 /// it keeps working and receives projected rate evidence.
 pub const V6_TRACE_SCHEMA_VERSION: u32 = 6;
+/// The tier that added parked startup buffer counts on concurrent rate
+/// evidence without ADR-0048 Face-AE ROI outcome events or settle timings.
+/// Kept addressable so schema-7 clients keep working.
+pub const V7_TRACE_SCHEMA_VERSION: u32 = 7;
 /// Latest trace vocabulary, requested explicitly by current clients.
-pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 8;
 /// Current schema for callers constructing new records, not a subscription default.
 pub const TRACE_SCHEMA_VERSION: u32 = CURRENT_TRACE_SCHEMA_VERSION;
 pub const DEFAULT_TRACE_DURATION_MS: u64 = 60_000;
@@ -48,6 +52,8 @@ pub const MAX_TRACE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TRACE_LINE_BYTES: usize = 64 * 1024;
 const MAX_TRACE_MEASUREMENTS: usize = 32;
 const MAX_PARKED_STARTUP_BUFFERS: u32 = 64;
+const MAX_ROI_SETTLE_IR_FRAMES: u32 = 64;
+const MAX_ROI_SETTLE_RGB_FRAMES: u32 = 1_024;
 const MAX_SAFE_LABEL_BYTES: usize = 64;
 const MAX_USB_PORT_DEPTH: usize = 8;
 
@@ -821,6 +827,11 @@ diagnostic_enum!(TraceWarning {
 // still reports its own `Liveness` per sample (the gates and, on the pair
 // route, IR PAD, without the ViT it was handed), and computes whatever the
 // worker did not reach. No phase carries a score or a frame.
+// Schema 8 adds `IrFaceRoiSettle` (bounded inter-burst ADR-0048 Face-AE ROI
+// settle drain after a washout-triggered native-IR ROI write on concurrent
+// pairs, reported whether the drain succeeds or fails) alongside the
+// `IrFaceRoi` outcome event. Neither carries face coordinates, brightness, or
+// biometric scores.
 diagnostic_enum!(TraceStage {
     CameraOpen,
     StreamArm,
@@ -847,6 +858,7 @@ diagnostic_enum!(TraceStage {
     SequentialIrSample,
     SequentialIrRelease,
     GroupedEvaluation,
+    IrFaceRoiSettle,
 });
 diagnostic_enum!(TraceRefusalReason {
     RgbPadPending,
@@ -893,6 +905,16 @@ diagnostic_enum!(EmitterTraceOutcome {
     Restored,
     RestoreFailed,
     Unavailable,
+});
+// Share-safe outcome of one washout-triggered native-IR UVC 1.50 Face-AE ROI
+// attempt (ADR-0048 §8, schema 8). Never carries face coordinates or scores.
+diagnostic_enum!(IrFaceRoiTraceOutcome {
+    Applied,
+    Disabled,
+    Unsupported,
+    Rejected,
+    Contended,
+    CircuitBroken,
 });
 // Schema 6 adds `RateEvidence`, one record per stream after a pair's
 // rate establishment: whether the stream paid its full delivered-rate
@@ -991,6 +1013,21 @@ pub enum TraceEventKind {
     Emitter {
         outcome: EmitterTraceOutcome,
     },
+    /// Washout-triggered native-IR UVC 1.50 Face-AE ROI attempt outcome
+    /// (ADR-0048 §8, schema 8). Settle frame counts are populated together on
+    /// every non-error `drain_pair_for_roi_settle` return for `Applied`
+    /// (including drains bounded by the settle deadline or 28-frame ceiling)
+    /// and omitted when the settle drain exits via error, cancellation, or
+    /// unwind.
+    IrFaceRoi {
+        outcome: IrFaceRoiTraceOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ir_frames: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_lit_frames: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_rgb_frames: Option<u32>,
+    },
     StageTiming {
         stage: TraceStage,
         elapsed_us: u64,
@@ -1075,12 +1112,22 @@ impl TraceEventKind {
         } = self
         {
             // Schema 6 defines per-stream rate evidence without parked
-            // startup counts; schema 7 adds `parked_startup_buffers`.
+            // startup counts; schema 7+ adds `parked_startup_buffers`.
             return match schema {
                 V6_TRACE_SCHEMA_VERSION => parked_startup_buffers.is_none(),
-                CURRENT_TRACE_SCHEMA_VERSION => true,
+                V7_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION => true,
                 _ => false,
             };
+        }
+        if matches!(
+            self,
+            Self::IrFaceRoi { .. }
+                | Self::StageTiming {
+                    stage: TraceStage::IrFaceRoiSettle,
+                    ..
+                }
+        ) {
+            return schema == CURRENT_TRACE_SCHEMA_VERSION;
         }
         match schema {
             LEGACY_TRACE_SCHEMA_VERSION => !matches!(
@@ -1118,9 +1165,10 @@ impl TraceEventKind {
                     ..
                 }
             ),
-            V5_TRACE_SCHEMA_VERSION | V6_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION => {
-                true
-            }
+            V5_TRACE_SCHEMA_VERSION
+            | V6_TRACE_SCHEMA_VERSION
+            | V7_TRACE_SCHEMA_VERSION
+            | CURRENT_TRACE_SCHEMA_VERSION => true,
             _ => false,
         }
     }
@@ -1357,6 +1405,27 @@ fn validate_trace_event(event: &TraceEventKind) -> Result<(), TraceParseError> {
                 _ => Err(TraceParseError::InvalidEvent),
             }
         }
+        TraceEventKind::IrFaceRoi {
+            outcome,
+            settle_ir_frames,
+            settle_lit_frames,
+            settle_rgb_frames,
+        } => match (
+            *outcome,
+            *settle_ir_frames,
+            *settle_lit_frames,
+            *settle_rgb_frames,
+        ) {
+            (_, None, None, None) => Ok(()),
+            (IrFaceRoiTraceOutcome::Applied, Some(ir), Some(lit), Some(rgb))
+                if ir <= MAX_ROI_SETTLE_IR_FRAMES
+                    && lit <= ir
+                    && rgb <= MAX_ROI_SETTLE_RGB_FRAMES =>
+            {
+                Ok(())
+            }
+            _ => Err(TraceParseError::InvalidEvent),
+        },
         _ => Ok(()),
     }
 }
@@ -1839,7 +1908,7 @@ mod tests {
                 true,
             ),
         ];
-        for schema in [1, 2, 3, 4, 5, 6, 7] {
+        for schema in 1..=CURRENT_TRACE_SCHEMA_VERSION {
             for record in &mut records {
                 record.trace_schema = schema;
             }
@@ -1853,8 +1922,10 @@ mod tests {
                 Err(TraceParseError::Schema)
             ));
         }
-        for schema in [0, 8, u32::MAX] {
-            records[0].trace_schema = schema;
+        for schema in [0, CURRENT_TRACE_SCHEMA_VERSION + 1, u32::MAX] {
+            for record in &mut records {
+                record.trace_schema = schema;
+            }
             assert!(matches!(
                 parse_trace(std::io::Cursor::new(trace_jsonl(&records)), limits),
                 Err(TraceParseError::Schema)
@@ -2392,6 +2463,7 @@ mod tests {
             parked_startup_buffers: Some(2),
         };
         assert!(parked.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+        assert!(parked.supports_schema(V7_TRACE_SCHEMA_VERSION));
         assert!(!parked.supports_schema(V6_TRACE_SCHEMA_VERSION));
         assert!(!parked.supports_schema(V5_TRACE_SCHEMA_VERSION));
 
@@ -2438,11 +2510,231 @@ mod tests {
             Err(TraceParseError::Schema)
         ));
 
+        record.trace_schema = V7_TRACE_SCHEMA_VERSION;
+        let mut validator = TraceValidator::new(limits).unwrap();
+        assert!(validator
+            .push_line(&serde_json::to_vec(&record).unwrap())
+            .is_ok());
+
         record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
         let mut validator = TraceValidator::new(limits).unwrap();
         assert!(validator
             .push_line(&serde_json::to_vec(&record).unwrap())
             .is_ok());
+    }
+
+    #[test]
+    fn schema_8_ir_face_roi_and_settle_stage_respect_schema_tiers_and_bounds() {
+        let applied = TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            settle_ir_frames: Some(24),
+            settle_lit_frames: Some(12),
+            settle_rgb_frames: Some(9),
+        };
+        let unsupported = TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Unsupported,
+            settle_ir_frames: None,
+            settle_lit_frames: None,
+            settle_rgb_frames: None,
+        };
+        let settle_stage = TraceEventKind::StageTiming {
+            stage: TraceStage::IrFaceRoiSettle,
+            elapsed_us: 1_200_500,
+        };
+
+        for event in [&applied, &unsupported, &settle_stage] {
+            assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+            for older in [
+                LEGACY_TRACE_SCHEMA_VERSION,
+                V2_TRACE_SCHEMA_VERSION,
+                V3_TRACE_SCHEMA_VERSION,
+                V4_TRACE_SCHEMA_VERSION,
+                V5_TRACE_SCHEMA_VERSION,
+                V6_TRACE_SCHEMA_VERSION,
+                V7_TRACE_SCHEMA_VERSION,
+            ] {
+                assert!(!event.supports_schema(older), "schema {older}: {event:?}");
+                assert!(
+                    event.clone().for_schema(older).is_none(),
+                    "schema {older} must omit {event:?}"
+                );
+            }
+            assert!(validate_trace_event(event).is_ok());
+        }
+
+        // Applied with None settle counts (aborted settle) and boundary settle counts are valid.
+        for valid in [
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(0),
+                settle_lit_frames: Some(0),
+                settle_rgb_frames: Some(0),
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(MAX_ROI_SETTLE_IR_FRAMES),
+                settle_lit_frames: Some(MAX_ROI_SETTLE_IR_FRAMES),
+                settle_rgb_frames: Some(MAX_ROI_SETTLE_RGB_FRAMES),
+            },
+        ] {
+            assert!(
+                validate_trace_event(&valid).is_ok(),
+                "boundary IrFaceRoi event must be accepted: {valid:?}"
+            );
+        }
+
+        // Exact snake_case wire JSON round-trip, skip_serializing_if, and INV-6 key bounds.
+        for (outcome, wire_name) in [
+            (IrFaceRoiTraceOutcome::Applied, "applied"),
+            (IrFaceRoiTraceOutcome::Disabled, "disabled"),
+            (IrFaceRoiTraceOutcome::Unsupported, "unsupported"),
+            (IrFaceRoiTraceOutcome::Rejected, "rejected"),
+            (IrFaceRoiTraceOutcome::Contended, "contended"),
+            (IrFaceRoiTraceOutcome::CircuitBroken, "circuit_broken"),
+        ] {
+            let ev = TraceEventKind::IrFaceRoi {
+                outcome,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            };
+            let val = serde_json::to_value(&ev).unwrap();
+            let obj = val.as_object().unwrap();
+            assert_eq!(obj.len(), 2, "None settle fields must be omitted: {val}");
+            assert_eq!(
+                obj.get("event").and_then(|v| v.as_str()),
+                Some("ir_face_roi")
+            );
+            assert_eq!(obj.get("outcome").and_then(|v| v.as_str()), Some(wire_name));
+            let decoded: TraceEventKind = serde_json::from_value(val).unwrap();
+            assert_eq!(decoded, ev);
+        }
+        let applied_val = serde_json::to_value(&applied).unwrap();
+        let applied_obj = applied_val.as_object().unwrap();
+        let mut keys: Vec<&str> = applied_obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "event",
+                "outcome",
+                "settle_ir_frames",
+                "settle_lit_frames",
+                "settle_rgb_frames",
+            ],
+            "IrFaceRoi wire keys must stay strictly within INV-6 share-safe fields"
+        );
+        assert_eq!(
+            serde_json::from_value::<TraceEventKind>(applied_val).unwrap(),
+            applied
+        );
+        let stage_val = serde_json::to_value(&settle_stage).unwrap();
+        assert_eq!(
+            stage_val,
+            serde_json::json!({
+                "event": "stage_timing",
+                "stage": "ir_face_roi_settle",
+                "elapsed_us": 1_200_500
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TraceEventKind>(stage_val).unwrap(),
+            settle_stage
+        );
+
+        // Malformed wire JSON must be rejected at deserialization.
+        for bad_json in [
+            r#"{"event":"ir_face_roi","outcome":"unknown"}"#,
+            r#"{"event":"ir_face_roi","outcome":"applied","settle_ir_frames":-1,"settle_lit_frames":0,"settle_rgb_frames":0}"#,
+            r#"{"event":"ir_face_roi"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TraceEventKind>(bad_json).is_err(),
+                "malformed JSON must fail deserialization: {bad_json}"
+            );
+        }
+
+        // Invalid combinations must be rejected.
+        for invalid in [
+            // Non-Applied with settle counts
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Rejected,
+                settle_ir_frames: Some(1),
+                settle_lit_frames: Some(0),
+                settle_rgb_frames: Some(1),
+            },
+            // Partial settle counts (all three missing-one permutations)
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(10),
+                settle_lit_frames: None,
+                settle_rgb_frames: Some(4),
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: None,
+                settle_lit_frames: Some(1),
+                settle_rgb_frames: Some(1),
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(1),
+                settle_lit_frames: Some(1),
+                settle_rgb_frames: None,
+            },
+            // lit > ir
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(10),
+                settle_lit_frames: Some(11),
+                settle_rgb_frames: Some(4),
+            },
+            // Exceeds IR frame ceiling
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(MAX_ROI_SETTLE_IR_FRAMES + 1),
+                settle_lit_frames: Some(0),
+                settle_rgb_frames: Some(0),
+            },
+            // Exceeds RGB frame ceiling
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames: Some(1),
+                settle_lit_frames: Some(1),
+                settle_rgb_frames: Some(MAX_ROI_SETTLE_RGB_FRAMES + 1),
+            },
+        ] {
+            assert!(
+                matches!(
+                    validate_trace_event(&invalid),
+                    Err(TraceParseError::InvalidEvent)
+                ),
+                "invalid IrFaceRoi event must be rejected: {invalid:?}"
+            );
+        }
+
+        // Offline parser rejects schema-8 events in schema-7 records.
+        let limits = TraceLimits::bounded(1_000);
+        for event in [applied, settle_stage] {
+            let mut record = trace_record(0, event, false);
+            record.trace_schema = V7_TRACE_SCHEMA_VERSION;
+            let mut validator = TraceValidator::new(limits).unwrap();
+            assert!(matches!(
+                validator.push_line(&serde_json::to_vec(&record).unwrap()),
+                Err(TraceParseError::Schema)
+            ));
+            record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
+            let mut validator = TraceValidator::new(limits).unwrap();
+            assert!(validator
+                .push_line(&serde_json::to_vec(&record).unwrap())
+                .is_ok());
+        }
     }
 
     #[test]

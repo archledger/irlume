@@ -247,6 +247,20 @@ Diagnostics emit only coarse, non-PII labels (`roi_applied`, `roi_restored`,
 `roi_circuit_breaker=erange|eio|noop|unsupported|readback_mismatch|spent_record|store_unavailable|store_unreadable|store_corrupt|store_conflict|store_write_failed`). Raw or normalized face
 coordinates are never emitted outside privileged debug logs.
 
+**Amended 2026-12-24 (Trace Schema 8):** Diagnostic traces record each
+`apply_face_roi` attempt via the share-safe `ir_face_roi` event (closed outcome
+enum `applied`/`disabled`/`unsupported`/`rejected`/`contended`/`circuit_broken`,
+where `circuit_broken` reports hardware/store breaker outcomes from
+`apply_face_roi` rather than session-level optical no-op skips in
+`IrWashoutRoiSession`, plus optional settle frame counts populated on every
+non-error `drain_pair_for_roi_settle` return for `applied`, including drains
+bounded by the settle deadline or 28-frame ceiling, and omitted on error,
+cancellation, or unwind) and wall-clock `ir_face_roi_settle` stage timing
+around `drain_pair_for_roi_settle`. Neither record carries face coordinates,
+raw brightness, or biometric scores, preserving INV-6. `irlume trace summary`
+renders `ir-face-roi:` alongside `stages:` (labeling `applied` events with
+omitted counts `Applied (settle incomplete)`).
+
 ## Consequences
 
 - **Positive:** Close-range washout on Windows Hello IR cameras lacking manual

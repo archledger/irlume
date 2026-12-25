@@ -17,11 +17,11 @@ export of revision `REV`, use
 and extract with `tar -xpf` to preserve modes `0644` for regular files and
 `0755` for executables.
 
-Verify `irlume_0.19.0_amd64.deb` against the signed v0.19.0 release checksums
+Verify `irlume_0.20.0_amd64.deb` against the signed v0.20.0 release checksums
 with the release key. Keep it outside the checkout, for example at
 `/private/verified-stable.deb`. Both builds check the pinned SHA-256 before
-extraction and reuse only the Hybrid models and runtimes, including ONNX
-Runtime 1.32.0. Both compile the application from the checkout.
+extraction and reuse only the Hybrid `models-v2` weights and runtimes,
+including ONNX Runtime 1.32.0. Both compile the application from the checkout.
 
 ```sh
 bash packaging/debian/build-deb.sh --offline /private/verified-stable.deb
@@ -46,7 +46,7 @@ packaged image or payload checks. The standard base has no receipt and
 needs only to find no selector entry to use stock Hybrid.
 
 The local standard and capable builds share the public `irlume` package
-identity, version `0.19.0` and architecture `amd64`. They are private
+identity, version `0.20.0` and architecture `amd64`. They are private
 experiment artifacts, not interchangeable candidates for the same APT feed.
 Before offering the capable build outside the isolated guest, give it a
 distinct Debian package version or separately review an equivalent package
@@ -64,9 +64,10 @@ goes in `/usr/lib/irlume/litert-v1/` and models in
 `/usr/share/irlume/litert-v1/`; neither directory belongs to the base.
 The addon has no maintainer scripts, PAM modules, selector, or units.
 
-Recheck the donor whenever the online runtime version or archive digest
-changes. The archive test below checks the ONNX Runtime library digest in
-both builds along with the activation receipt and add-on contents.
+Recheck the donor whenever the online runtime version, archive digest,
+`models/SHA256SUMS`, or bundled TFLite runtime changes. The archive test below
+checks the ONNX Runtime library digest in both builds along with the activation
+receipt and add-on contents.
 
 ```sh
 python3 -B packaging/debian/test-litert-backend-package.py \

@@ -46,12 +46,9 @@ if [[ -e "$target" || -L "$target" ]]; then
 fi
 
 if [[ -n "$donor" ]]; then
-    # Only the Hybrid runtime files and models come from the signed 0.19.0
-    # release (until the first signed release carrying models-v2 updates
-    # DONOR_SHA256, offline/LiteRT builds must pre-seed models-v2
-    # models/liveness_vit.onnx before invoking --offline/--litert-capable).
-    # Keep the donor path out of the checksum manifest.
-    readonly DONOR_SHA256=c8e6f779f37a496dc8d2f6db01ad30b132916bbac84da5a30d356aa1388a7c6d
+    # Only the Hybrid runtime files and models-v2 weights come from the signed
+    # 0.20.0 release. Keep the donor path out of the checksum manifest.
+    readonly DONOR_SHA256=c48f82241b8f2e38598afe6773777b5c961c23f804f73310704319b51bfebb70
     if ! sha256sum --strict -c <(printf '%s  -\n' "$DONOR_SHA256") < "$donor"; then
         echo "refusing: expected Debian donor SHA-256 $DONOR_SHA256" >&2
         exit 1

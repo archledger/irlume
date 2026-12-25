@@ -15550,6 +15550,7 @@ struct RoiSettleTracker {
     non_meta_windows_seen: u32,
     non_meta_window_count: u32,
     non_meta_window_brightest: Option<RoiSettleFrameStats>,
+    non_meta_window_clipped: bool,
     last_window_sample: Option<RoiSettleFrameStats>,
     last_window_settled: bool,
 }
@@ -15564,6 +15565,7 @@ impl RoiSettleTracker {
             non_meta_windows_seen: 0,
             non_meta_window_count: 0,
             non_meta_window_brightest: None,
+            non_meta_window_clipped: false,
             last_window_sample: None,
             last_window_settled: false,
         }
@@ -15588,6 +15590,7 @@ impl RoiSettleTracker {
         self.non_meta_windows_seen = 0;
         self.non_meta_window_count = 0;
         self.non_meta_window_brightest = None;
+        self.non_meta_window_clipped = false;
         self.last_window_sample = None;
         self.last_window_settled = false;
     }
@@ -15605,12 +15608,18 @@ impl RoiSettleTracker {
         let Some(stats) = stats else {
             self.last_classified = None;
             self.last_lit_settled = false;
+            self.non_meta_window_count = 0;
+            self.non_meta_window_brightest = None;
+            self.non_meta_window_clipped = false;
             self.last_window_settled = false;
             return false;
         };
         if !stats.mean_luma.is_finite() || !stats.saturated_frac.is_finite() {
             self.last_classified = None;
             self.last_lit_settled = false;
+            self.non_meta_window_count = 0;
+            self.non_meta_window_brightest = None;
+            self.non_meta_window_clipped = false;
             self.last_window_settled = false;
             return false;
         }
@@ -15667,6 +15676,9 @@ impl RoiSettleTracker {
             }
         } else {
             self.non_meta_window_count += 1;
+            if stats.saturated_frac > ROI_SETTLE_EARLY_SAT_MAX {
+                self.non_meta_window_clipped = true;
+            }
             let take = match self.non_meta_window_brightest {
                 None => true,
                 Some(best) => {
@@ -15683,8 +15695,9 @@ impl RoiSettleTracker {
             }
             self.non_meta_window_count = 0;
             self.non_meta_windows_seen += 1;
+            let window_clipped = std::mem::replace(&mut self.non_meta_window_clipped, false);
             let window_sample = self.non_meta_window_brightest.take().unwrap_or(stats);
-            let curr_clean = Self::is_clean_lit(window_sample);
+            let curr_clean = !window_clipped && Self::is_clean_lit(window_sample);
             let converged = self.non_meta_windows_seen >= ROI_SETTLE_MIN_EARLY_WINDOWS
                 && curr_clean
                 && self.last_window_settled
@@ -34729,6 +34742,54 @@ mod tests {
         .unwrap();
         assert_eq!(fallback.ir_frames, 12);
         assert_eq!(fallback.lit_frames, 0);
+
+        // 6. Per-window clipping veto: a lower-mean clipped frame inside a
+        // three-frame window must still veto convergence even when another
+        // frame in that window has a higher clean mean_luma, while clean
+        // subsequent windows still converge normally.
+        let lower_mean_clipped = [(150.0, 0.0f32), (139.72, 0.12), (15.0, 0.0)];
+        let mut idx = 0usize;
+        let vetoed = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (m, s) = lower_mean_clipped[idx % lower_mean_clipped.len()];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(vetoed.ir_frames, 24);
+
+        let cleared_after_veto = [
+            (150.0, 0.0f32),
+            (139.72, 0.12),
+            (15.0, 0.0),
+            (150.0, 0.0),
+            (148.0, 0.01),
+            (15.0, 0.0),
+            (149.5, 0.0),
+            (147.5, 0.01),
+            (15.0, 0.0),
+        ];
+        let mut idx = 0usize;
+        let recovered = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let (m, s) = cleared_after_veto[idx.min(cleared_after_veto.len() - 1)];
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(None, stats(m, s)))
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.ir_frames, 9);
     }
 
     #[test]

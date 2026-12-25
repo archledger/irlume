@@ -23,6 +23,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use irlume_auth::VIT_PAD_THRESHOLD;
+use irlume_camera::capture_qualification::CameraEndpoint;
 use irlume_camera::RgbCamera;
 use irlume_vision::{align, Detector, Embedder, PadVit};
 
@@ -741,10 +742,28 @@ fn select_best_valid_detection(
         .max_by(|a, b| a.score.total_cmp(&b.score))
 }
 
+fn verify_camera_continuity<T: PartialEq>(
+    bound: &mut Option<T>,
+    observed: T,
+) -> Result<(), String> {
+    match bound {
+        None => {
+            *bound = Some(observed);
+            Ok(())
+        }
+        Some(expected) if *expected == observed => Ok(()),
+        Some(_) => Err(
+            "RGB camera identity changed between captures; aborting paired format comparison"
+                .to_owned(),
+        ),
+    }
+}
+
 fn capture_format_burst(
     device: &str,
     fourcc: [u8; 4],
     frames_per_round: usize,
+    bound_endpoint: &mut Option<CameraEndpoint>,
     det: &mut Detector,
     vit: &mut PadVit,
     embed: &mut Embedder,
@@ -758,6 +777,10 @@ fn capture_format_burst(
     })?;
     let open_dur = open_started.elapsed();
     let spec = cam.spec();
+    let (endpoint, _) = cam
+        .qualification_facts()
+        .map_err(|e| format!("verify RGB {} camera identity failed: {e}", spec.fourcc))?;
+    verify_camera_continuity(bound_endpoint, endpoint)?;
 
     let session_started = Instant::now();
     let mut session = cam
@@ -861,6 +884,7 @@ fn run(opts: &Options) -> Result<ComparisonReport, String> {
     let mut vit =
         PadVit::load_from_file(&vit_path).map_err(|e| format!("load PadVit failed: {e}"))?;
 
+    let mut bound_endpoint: Option<CameraEndpoint> = None;
     let mut rounds = Vec::with_capacity(opts.rounds);
     for round_idx in 0..opts.rounds {
         // Alternate capture order across rounds to cancel pose or lighting drift.
@@ -869,6 +893,7 @@ fn run(opts: &Options) -> Result<ComparisonReport, String> {
                 &opts.rgb,
                 *b"YUYV",
                 opts.frames_per_round,
+                &mut bound_endpoint,
                 &mut det,
                 &mut vit,
                 &mut embed,
@@ -877,6 +902,7 @@ fn run(opts: &Options) -> Result<ComparisonReport, String> {
                 &opts.rgb,
                 *b"MJPG",
                 opts.frames_per_round,
+                &mut bound_endpoint,
                 &mut det,
                 &mut vit,
                 &mut embed,
@@ -887,6 +913,7 @@ fn run(opts: &Options) -> Result<ComparisonReport, String> {
                 &opts.rgb,
                 *b"MJPG",
                 opts.frames_per_round,
+                &mut bound_endpoint,
                 &mut det,
                 &mut vit,
                 &mut embed,
@@ -895,6 +922,7 @@ fn run(opts: &Options) -> Result<ComparisonReport, String> {
                 &opts.rgb,
                 *b"YUYV",
                 opts.frames_per_round,
+                &mut bound_endpoint,
                 &mut det,
                 &mut vit,
                 &mut embed,
@@ -1298,5 +1326,46 @@ mod tests {
             select_best_valid_detection(&[degenerate_higher, nan_score, out_of_range_score])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn verify_camera_continuity_binds_first_and_rejects_identity_change() {
+        use irlume_camera::capture_qualification::{ConnectionContext, QualifiedStreamRole};
+
+        let make_endpoint = |serial: Option<&str>, usb_devpath: &str| {
+            CameraEndpoint::new(
+                "ab".repeat(32),
+                0x04f2,
+                0xb6bf,
+                serial.map(str::to_owned),
+                0,
+                usb_devpath.to_owned(),
+                QualifiedStreamRole::Rgb,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".to_owned(),
+                    480_000,
+                    "uvcvideo".to_owned(),
+                    "uvc-v4l2".to_owned(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let first = make_endpoint(Some("cam-a"), "/devices/pci0000:00/0000:00:14.0/usb1/1-2");
+        let same = make_endpoint(Some("cam-a"), "/devices/pci0000:00/0000:00:14.0/usb1/1-2");
+        let swapped = make_endpoint(Some("cam-b"), "/devices/pci0000:00/0000:00:14.0/usb1/1-3");
+
+        let mut bound: Option<CameraEndpoint> = None;
+        verify_camera_continuity(&mut bound, first.clone()).expect("first capture binds identity");
+        assert_eq!(bound.as_ref(), Some(&first));
+
+        verify_camera_continuity(&mut bound, same).expect("identical endpoint continues cleanly");
+
+        let err = verify_camera_continuity(&mut bound, swapped)
+            .expect_err("reassigned camera path must fail closed");
+        assert!(err.contains("identity changed"), "{err}");
+        assert!(!err.contains("/dev/video"), "{err}");
+        assert!(!err.contains("cam-b"), "{err}");
     }
 }

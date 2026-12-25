@@ -3039,8 +3039,10 @@ pub struct CameraStreamRateEvidence {
     /// or on sequential bursts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_startup_buffers: Option<u32>,
-    /// Wall-clock milliseconds from stream open and session setup through the
-    /// first valid stream frame (omitted when not measured or by older daemons).
+    /// Sum of this role's wall-clock milliseconds spent in device open, session
+    /// setup, and stream start through the first valid frame (excluding
+    /// interleaved peer-role open/setup in concurrent diagnostics; omitted when
+    /// not measured or by older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_ms: Option<u64>,
     /// Frames consumed during AE warmup or startup flush after the first valid

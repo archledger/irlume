@@ -268,15 +268,19 @@ Adds the section 4 evidence-collection instruments needed before any per-camera
    `CameraStreamRateEvidence` gains strictly additive optional fields
    (`startup_ms`, `ae_warmup_frames`, `ae_warmup_ms`), surfaced in human output
    (including `--compare-formats` summary lines), `--json`, and
-   `schemas/machine-api-v1.schema.json`. Values are measured directly from
-   stream open/setup through the first sound frame and from RGB AE warmup or IR
-   startup flush prior to steady-state rate measurement, and omitted when
+   `schemas/machine-api-v1.schema.json`. `startup_ms` sums this role's own
+   device open, session setup, and stream-start-to-first-sound-frame phases
+   (excluding interleaved peer-role open/setup in concurrent diagnostics), while
+   `ae_warmup_frames` and `ae_warmup_ms` measure RGB AE warmup or IR startup
+   flush before steady-state rate measurement; all three are omitted when
    unmeasured or on older daemons.
 2. **Paired `YUYV`-vs-`MJPG` RGB PAD and cosine helper:**
    `crates/irlume-auth/examples/rgb_format_pad_compare.rs` captures alternating
    `YUYV` and `MJPG` bursts through `irlume_camera::RgbCamera::open_with_format`,
-   evaluates YuNet detection, `PadVit` (`liveness_vit.onnx`), and ArcFace
-   (`glintr100.onnx`) embeddings, and prints a share-safe aggregate report of
-   latency, `p_spoof` drift, and cross-format cosine similarity without emitting
-   raw frames, raw embeddings, user names, or device paths. Section 4 hardware
-   evidence gates remain unchanged and no `cameras.d/*.toml` files ship here.
+   verifies fd-bound `CameraEndpoint` identity continuity across every capture
+   so a reassigned device path fails closed, evaluates YuNet detection,
+   `PadVit` (`liveness_vit.onnx`), and ArcFace (`glintr100.onnx`) embeddings,
+   and prints a share-safe aggregate report of latency, `p_spoof` drift, and
+   cross-format cosine similarity without emitting raw frames, raw embeddings,
+   usernames, or device paths. Section 4 hardware evidence gates remain
+   unchanged and no `cameras.d/*.toml` files ship here.

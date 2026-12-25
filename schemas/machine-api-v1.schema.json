@@ -1974,7 +1974,7 @@
         "startup_ms": {
           "type": "integer",
           "minimum": 0,
-          "description": "Wall-clock milliseconds from stream open and session setup through the first valid stream frame; omitted when not measured or by older daemons."
+          "description": "Sum of this role's wall-clock milliseconds spent in device open, session setup, and stream start through the first valid frame (excluding interleaved peer-role open/setup in concurrent diagnostics); omitted when not measured or by older daemons."
         },
         "ae_warmup_frames": {
           "type": "integer",

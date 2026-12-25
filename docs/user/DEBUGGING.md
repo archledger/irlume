@@ -84,6 +84,7 @@ Enable temporary debug logging (`IRLUME_LOG=debug`), reproduce the refusal, and 
 ```sh
 sudo irlume logs debug on
 irlume logs -f
+# reproduce the refusal, press Ctrl+C to stop following, then disable debug logging:
 sudo irlume logs debug off
 ```
 
@@ -91,7 +92,7 @@ Look for `pad-vit: p_spoof` (or `pad-vit(rgb-only): p_spoof`), `pad-vit: 5-frame
 
 To test camera or cache overrides, add `Environment=` lines under `[Service]` in a systemd drop-in (`sudo systemctl edit irlumed`), then run `sudo systemctl restart irlumed`:
 
-- **`IRLUME_RGB_BLC=0`:** Some UVC webcams (such as SunplusIT controllers with `backlight_compensation` `0..=2`, `default=1`) interpret values above default as a direct upward auto-exposure target shift. If a front-lit or desk-lamp face is over-exposed or hits borderline `p_spoof >= 0.55`, test `IRLUME_RGB_BLC=0` to keep `V4L2_CID_BACKLIGHT_COMPENSATION` untouched at its current (factory) value. While `IRLUME_RGB_BLC=0` is set, you can also compare `v4l2-ctl -d /dev/videoX -c backlight_compensation=0` to test whether the factory default itself over-exposes the face.
+- **`IRLUME_RGB_BLC=0`:** Some UVC webcams (such as SunplusIT controllers with `backlight_compensation` `0..=2`, `default=1`) interpret values above default as a direct upward auto-exposure target shift. If a front-lit or desk-lamp face is over-exposed or hits borderline `p_spoof >= 0.55`, test `IRLUME_RGB_BLC=0` to keep `V4L2_CID_BACKLIGHT_COMPENSATION` untouched at its current (factory) value. While `IRLUME_RGB_BLC=0` is set, you can also note the current value with `v4l2-ctl -d /dev/videoX --get-ctrl=backlight_compensation`, compare `v4l2-ctl -d /dev/videoX -c backlight_compensation=0` to test whether the factory default itself over-exposes the face, and restore the saved value afterward unless you choose to keep the change.
 - **`IRLUME_RGB_FIXED_FRAMERATE=0`:** In dim indoor rooms, locking a fixed frame rate (typically 30 fps via `V4L2_CID_EXPOSURE_AUTO_PRIORITY=0`) can force shorter exposure times and higher sensor gain or grain, which shifts ViT `p_spoof` scores upward. Test `IRLUME_RGB_FIXED_FRAMERATE=0` when dim-room frames are grainy.
 - **`IRLUME_MODEL_CACHE=0`:** For A/B diagnosis of the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` (`model_cache=0` in `/etc/irlume/settings.conf`), bypassing cached files to load weights in memory without changing model weights (ignored under LiteRT).
 

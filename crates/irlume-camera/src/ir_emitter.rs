@@ -15,9 +15,13 @@
 //! - [`enable`] applies a control that is already known, and for anything
 //!   applied automatically it first checks the USB descriptor says the camera
 //!   implements it.
-//! - [`discover`] finds a control by reading the descriptor, considering only
-//!   Microsoft's documented camera-control extension unit, and building the
-//!   value to write from the camera's own answers about that control.
+//! - [`discover`] finds a control by reading the descriptor, trying Microsoft's
+//!   documented camera-control extension unit first and falling back only to
+//!   two explicitly allowlisted, isolated vendor IR LED controls (SunplusIT
+//!   `{52182091-...}` selector `0x02` and Realtek ISP Extended `{26B8105A-...}`
+//!   selector `0x0E`), using device-derived `GET_DEF`/`GET_MAX` values or the
+//!   vendor-documented fixed toggle byte `0x65` (SunplusIT) rather than guessed
+//!   payloads.
 //!
 //! Precedence for [`enable`]: `IRLUME_IR_EMITTER=off` disables; an explicit
 //! `IRLUME_IR_EMITTER=unit:sel:b,b,...` supplies the bytes and may name a
@@ -522,9 +526,165 @@ fn known_control(vid: u16, pid: u16) -> Option<EmitterControl> {
     }
 }
 
+/// Documented IR emitter control classes that irlume may discover and
+/// re-apply automatically when advertised by the camera's active USB
+/// descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentedEmitterKind {
+    /// Microsoft Camera Control XU (`{0F3F95DC-...}`) selector `0x0A` (IR Torch).
+    MsIrTorch,
+    /// Microsoft Camera Control XU (`{0F3F95DC-...}`) selector `0x06` (Face Authentication).
+    MsFaceAuth,
+    /// SunplusIT isolated IR LED XU (`{52182091-...}`) selector `0x02` (1-byte control).
+    SunplusIrLed,
+    /// Realtek ISP Extended XU (`{26B8105A-...}`) selector `0x0E` (2-byte Mirametrix IR LED).
+    RealtekMirametrixIrLed,
+}
+
+impl DocumentedEmitterKind {
+    const fn expected_vendor_len(self) -> Option<usize> {
+        match self {
+            Self::MsIrTorch | Self::MsFaceAuth => None,
+            Self::SunplusIrLed => Some(crate::uvc_descriptor::SUNPLUS_IR_LED_LEN),
+            Self::RealtekMirametrixIrLed => {
+                Some(crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN)
+            }
+        }
+    }
+
+    const fn is_vendor_fallback(self) -> bool {
+        matches!(self, Self::SunplusIrLed | Self::RealtekMirametrixIrLed)
+    }
+}
+
+const fn allowlisted_vendor_emitter_kind(
+    guid: &[u8; 16],
+    selector: u8,
+) -> Option<DocumentedEmitterKind> {
+    if guid_eq_bytes(guid, &crate::uvc_descriptor::SUNPLUS_IR_LED_XU)
+        && selector == crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR
+    {
+        return Some(DocumentedEmitterKind::SunplusIrLed);
+    }
+    if guid_eq_bytes(guid, &crate::uvc_descriptor::REALTEK_ISP_EXT_XU)
+        && selector == crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR
+    {
+        return Some(DocumentedEmitterKind::RealtekMirametrixIrLed);
+    }
+    None
+}
+
+const fn guid_eq_bytes(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut i = 0;
+    while i < 16 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Resolves a `(unit, selector)` coordinate on `id`'s active VideoControl
+/// interface to one of the four documented emitter controls irlume supports
+/// automatically (Microsoft IR Torch / Face Authentication, or the two
+/// allowlisted isolated vendor IR LED controls).
+///
+/// Fails closed if `xu_safety` refuses the target, if `unit` is duplicated on
+/// the active VideoControl interface, if the unit's GUID is duplicated across
+/// distinct `bUnitID`s on that interface, or if the unit does not advertise
+/// `selector`.
+pub(crate) fn documented_emitter_kind(
+    id: &crate::uvc_descriptor::CameraIdentity,
+    unit: u8,
+    selector: u8,
+) -> Option<DocumentedEmitterKind> {
+    if crate::xu_safety::check_identity_write_allowed(id, unit, selector).is_err() {
+        return None;
+    }
+    let units = id.extension_units();
+    let mut matched: Option<&crate::uvc_descriptor::ExtensionUnit> = None;
+    for candidate in &units {
+        if candidate.unit_id == unit {
+            if matched.is_some() {
+                // Duplicate bUnitID on the same VideoControl interface:
+                // refuse rather than guess which extension unit answers.
+                return None;
+            }
+            matched = Some(candidate);
+        }
+    }
+    let u = matched?;
+    // Enforce GUID uniqueness across the active VideoControl interface: two
+    // distinct bUnitIDs sharing MS_CAMERA_CONTROL_XU, SUNPLUS_IR_LED_XU, or
+    // REALTEK_ISP_EXT_XU are ambiguous and fail closed.
+    if units
+        .iter()
+        .filter(|candidate| candidate.guid == u.guid)
+        .count()
+        != 1
+    {
+        return None;
+    }
+    if !u.advertises(selector) {
+        return None;
+    }
+    if u.is_microsoft_xu() {
+        return match selector {
+            crate::uvc_descriptor::MSXU_IR_TORCH => Some(DocumentedEmitterKind::MsIrTorch),
+            crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION => {
+                Some(DocumentedEmitterKind::MsFaceAuth)
+            }
+            _ => None,
+        };
+    }
+    allowlisted_vendor_emitter_kind(&u.guid, selector)
+}
+
+/// Resolves a `(unit, selector)` target for `apply_device_default_guarded`.
+///
+/// Production callers already gate on `control_is_documented` (which enforces
+/// `u.advertises(selector)` for both Microsoft XU and the two allowlisted
+/// vendor fallbacks). Keeping a fallback for Microsoft's own unit here lets
+/// unit tests exercise `apply_device_default` against real descriptor fixtures
+/// without relaxing `bmControls` or GUID-uniqueness enforcement.
+fn emitter_kind_for_apply(
+    id: &crate::uvc_descriptor::CameraIdentity,
+    unit: u8,
+    selector: u8,
+) -> Option<DocumentedEmitterKind> {
+    if let Some(kind) = documented_emitter_kind(id, unit, selector) {
+        return Some(kind);
+    }
+    if crate::xu_safety::check_identity_write_allowed(id, unit, selector).is_err() {
+        return None;
+    }
+    let units = id.extension_units();
+    if units
+        .iter()
+        .filter(|candidate| candidate.unit_id == unit)
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let ms = id.microsoft_xu()?;
+    if ms.unit_id != unit {
+        return None;
+    }
+    match selector {
+        crate::uvc_descriptor::MSXU_IR_TORCH => Some(DocumentedEmitterKind::MsIrTorch),
+        crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION => Some(DocumentedEmitterKind::MsFaceAuth),
+        _ => None,
+    }
+}
+
 /// Whether a control may be written to the camera behind `id` without anyone
-/// asking at this moment: it must sit on that camera's Microsoft camera-control
-/// unit and name a selector the unit advertises.
+/// asking at this moment: it must sit on either that camera's Microsoft
+/// camera-control unit (advertising `ctrl.selector`) or one of the two
+/// explicitly allowlisted, isolated vendor IR LED controls
+/// (`SUNPLUS_IR_LED_XU` selector `0x02`, or `REALTEK_ISP_EXT_XU` selector
+/// `0x0E`), and pass the `#159` safety denylist.
 ///
 /// Everything applied automatically goes through this, and the identity comes
 /// from the file descriptor that will receive the write, so the descriptor that
@@ -538,13 +698,7 @@ pub(crate) fn control_is_documented(
     id: &crate::uvc_descriptor::CameraIdentity,
     ctrl: &EmitterControl,
 ) -> bool {
-    if crate::xu_safety::check_identity_write_allowed(id, ctrl.unit, ctrl.selector).is_err() {
-        return false;
-    }
-    match id.microsoft_xu() {
-        Some(ms) => ms.unit_id == ctrl.unit && ms.advertises(ctrl.selector),
-        None => false,
-    }
+    documented_emitter_kind(id, ctrl.unit, ctrl.selector).is_some()
 }
 
 /// Persisted config path (written by `ir-setup`, read by [`enable`]).
@@ -598,10 +752,30 @@ fn load_conf(id: &crate::uvc_descriptor::CameraIdentity) -> Option<(u8, u8)> {
         return None;
     }
     let (unit, selector) = (parse_u8(unit)?, parse_u8(selector)?);
-    // Only the two controls discovery can ever record. Without this a file
-    // reading "3277:0059 14:1" would put GET_INFO, GET_LEN, GET_DEF and SET_CUR
-    // traffic onto Microsoft's Focus control on every capture, and no version of
-    // this code could have written that file.
+    // Only controls discovery can ever record: Microsoft Face Authentication
+    // (0x06) or IR Torch (0x0A) on MS-XU, or the two allowlisted isolated
+    // vendor IR LED pairs (SunplusIT {52182091} sel 0x02, Realtek {26B8105A}
+    // sel 0x0E) when the attached camera's active descriptor uniquely maps
+    // `unit` to that vendor GUID. Without this, a file reading
+    // "3277:0059 14:1" or "3277:0059 14:2" would put query and write traffic
+    // onto Microsoft's Focus or Exposure control on every capture.
+    let units = id.extension_units();
+    let matching_units: Vec<&crate::uvc_descriptor::ExtensionUnit> =
+        units.iter().filter(|u| u.unit_id == unit).collect();
+    if matching_units.len() == 1
+        && (matching_units[0].is_sunplus_ir_led_xu() || matching_units[0].is_realtek_isp_ext_xu())
+    {
+        if units
+            .iter()
+            .filter(|u| u.guid == matching_units[0].guid)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        allowlisted_vendor_emitter_kind(&matching_units[0].guid, selector)?;
+        return Some((unit, selector));
+    }
     if selector != crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
         && selector != crate::uvc_descriptor::MSXU_IR_TORCH
     {
@@ -957,6 +1131,18 @@ pub(crate) mod fake_camera {
         FailedPrecondition(String),
     }
 
+    /// Per-`(unit, selector)` control state for multi-unit discovery tests.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct ControlState {
+        pub(crate) current: Vec<u8>,
+        pub(crate) len: usize,
+        pub(crate) info: u8,
+        pub(crate) def: Vec<u8>,
+        pub(crate) max: Vec<u8>,
+        pub(crate) min: Vec<u8>,
+        pub(crate) res: Vec<u8>,
+    }
+
     // `at_first_write` is a boxed closure, so this cannot derive Debug. Nothing
     // needs it to.
     #[derive(Default)]
@@ -981,6 +1167,10 @@ pub(crate) mod fake_camera {
         pub(crate) max: Vec<u8>,
         pub(crate) min: Vec<u8>,
         pub(crate) res: Vec<u8>,
+        /// Optional per-`(unit, selector)` control table for tests exercising
+        /// precedence across multiple units or selectors. When empty, every
+        /// query uses the top-level fields above.
+        pub(crate) controls: std::collections::BTreeMap<(u8, u8), ControlState>,
         /// Fail the Nth `SET_CUR` (1-based) with this errno, and every one after
         /// it. Models a camera that stops answering, which is the state this
         /// module must send nothing further to.
@@ -1019,6 +1209,8 @@ pub(crate) mod fake_camera {
         pub(crate) at_first_write: Option<Box<dyn FnMut() -> Result<(), String>>>,
         /// Every request, in order.
         pub(crate) log: Vec<Request>,
+        /// Every `(unit, selector, query)` intercepted, in order.
+        pub(crate) targets: Vec<(u8, u8, u8)>,
     }
 
     thread_local! {
@@ -1108,16 +1300,129 @@ pub(crate) mod fake_camera {
         })
     }
 
+    /// Every `(unit, selector, query)` intercepted, in order.
+    pub(crate) fn targets() -> Vec<(u8, u8, u8)> {
+        CAMERA.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|cam| cam.targets.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Current value of a specific `(unit, selector)` when `controls` is in use.
+    pub(crate) fn current_for(unit: u8, selector: u8) -> Vec<u8> {
+        CAMERA.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|cam| cam.controls.get(&(unit, selector)))
+                .map(|ctrl| ctrl.current.clone())
+                .unwrap_or_default()
+        })
+    }
+
     /// `None` when no fake is installed, so the real ioctl runs.
     pub(crate) fn intercept(
-        _unit: u8,
-        _selector: u8,
+        unit: u8,
+        selector: u8,
         query: u8,
         data: &mut [u8],
     ) -> Option<XuResult<()>> {
         CAMERA.with(|cell| {
             let mut borrowed = cell.borrow_mut();
             let cam = borrowed.as_mut()?;
+            cam.targets.push((unit, selector, query));
+            if !cam.controls.is_empty() {
+                let key = (unit, selector);
+                if !cam.controls.contains_key(&key) {
+                    cam.log.push(match query {
+                        UVC_SET_CUR => Request::Set(data.to_vec()),
+                        _ => Request::Get {
+                            query,
+                            size: data.len(),
+                        },
+                    });
+                    return Some(Err(XuError::Unsupported));
+                }
+                return Some(match query {
+                    UVC_SET_CUR => {
+                        cam.sets_seen += 1;
+                        if cam.sets_seen == 1 {
+                            if let Some(check) = cam.at_first_write.as_mut() {
+                                if let Err(why) = check() {
+                                    cam.log.push(Request::FailedPrecondition(why));
+                                    return Some(Err(XuError::from_errno(libc::EIO)));
+                                }
+                            }
+                        }
+                        cam.log.push(Request::Set(data.to_vec()));
+                        match cam.fail_set_from {
+                            Some((from, errno)) if cam.sets_seen >= from => {
+                                Err(XuError::from_errno(errno))
+                            }
+                            _ if cam.ignore_set_at == Some(cam.sets_seen) => Ok(()),
+                            _ => {
+                                if let Some(ctrl) = cam.controls.get_mut(&key) {
+                                    ctrl.current = data.to_vec();
+                                }
+                                Ok(())
+                            }
+                        }
+                    }
+                    UVC_GET_LEN => {
+                        cam.log.push(Request::Get {
+                            query,
+                            size: data.len(),
+                        });
+                        let len = cam.controls[&key].len;
+                        data[0] = (len & 0xff) as u8;
+                        if data.len() > 1 {
+                            data[1] = ((len >> 8) & 0xff) as u8;
+                        }
+                        Ok(())
+                    }
+                    UVC_GET_INFO => {
+                        cam.log.push(Request::Get {
+                            query,
+                            size: data.len(),
+                        });
+                        data[0] = cam.controls[&key].info;
+                        Ok(())
+                    }
+                    UVC_GET_CUR => {
+                        cam.gets_seen += 1;
+                        cam.log.push(Request::Get {
+                            query,
+                            size: data.len(),
+                        });
+                        if let Some(errno) = cam.fail_get_cur {
+                            return Some(Err(XuError::from_errno(errno)));
+                        }
+                        for (slot, byte) in data.iter_mut().zip(cam.controls[&key].current.iter()) {
+                            *slot = *byte;
+                        }
+                        Ok(())
+                    }
+                    other => {
+                        cam.log.push(Request::Get {
+                            query: other,
+                            size: data.len(),
+                        });
+                        let ctrl = &cam.controls[&key];
+                        let source = match other {
+                            super::UVC_GET_DEF => &ctrl.def,
+                            super::UVC_GET_MAX => &ctrl.max,
+                            super::UVC_GET_MIN => &ctrl.min,
+                            super::UVC_GET_RES => &ctrl.res,
+                            _ => &ctrl.current,
+                        };
+                        for (slot, byte) in data.iter_mut().zip(source.iter()) {
+                            *slot = *byte;
+                        }
+                        Ok(())
+                    }
+                });
+            }
             Some(match query {
                 UVC_SET_CUR => {
                     cam.sets_seen += 1;
@@ -1990,14 +2295,17 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
             })
             .map(|bit| format!("{bit:02x}"))
             .collect();
+        let kind = if xu.is_microsoft_xu() {
+            "MICROSOFT MS_CAMERA_CONTROL_XU".to_string()
+        } else if let Some(label) = extension_unit_family_label(xu) {
+            format!("vendor ({label})")
+        } else {
+            "vendor".to_string()
+        };
         out.push_str(&format!(
             "  XU unit {} {}: {} selector(s): {}\n",
             xu.unit_id,
-            if xu.is_microsoft_xu() {
-                "MICROSOFT MS_CAMERA_CONTROL_XU"
-            } else {
-                "vendor"
-            },
+            kind,
             selectors.len(),
             selectors.join(",")
         ));
@@ -3228,6 +3536,26 @@ impl Drop for UvcMode {
     }
 }
 
+/// Outcome of a once-per-stream-epoch Realtek `640x360 @ <=15 fps` first-frame
+/// `MSXU_FACE_AUTHENTICATION` D1 re-arm attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FaceAuthRearmOutcome {
+    /// Stream mode did not apply a Face Authentication D1 control, or already
+    /// executed its once-per-epoch re-arm.
+    NotApplicable,
+    /// Re-issued the active `MSXU_FACE_AUTHENTICATION` D1 payload after the
+    /// first frame without altering the guard's original restore value.
+    Rearmed,
+    /// Another client moved the control to an unexpected value; left untouched.
+    Displaced,
+    /// Pre-write guard (privacy shutter, lease, or cancellation) refused the
+    /// write; nothing was sent.
+    Refused(String),
+    /// Non-fatal UVC/descriptor error while verifying or re-sending the
+    /// control.
+    Failed(String),
+}
+
 /// A backend that can drive and restore an IR emitter. The UVC extension-unit
 /// path is the first implementation; an LED-class (sysfs) or V4L2-control/flash
 /// emitter is another backend behind the same [`StreamMode`] guard, so the
@@ -3250,6 +3578,19 @@ trait EmitterBackend {
     /// before and after each burst (ADR-0031 §4, Amendment 2026-10-14).
     fn still_active(&self) -> bool {
         false
+    }
+    /// Whether this backend owns an active `MSXU_FACE_AUTHENTICATION` D1 write
+    /// eligible for the Realtek `640x360 @ <=15 fps` first-frame re-arm.
+    fn can_rearm_face_auth_d1(&self) -> bool {
+        false
+    }
+    /// Re-issue the active `MSXU_FACE_AUTHENTICATION` D1 payload after the
+    /// first dequeued frame without modifying the saved restore bytes.
+    fn rearm_face_auth_d1(
+        &mut self,
+        _before_forward_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> FaceAuthRearmOutcome {
+        FaceAuthRearmOutcome::NotApplicable
     }
 }
 
@@ -3308,6 +3649,85 @@ fn payload_selects_d1_for(payload: &[u8], interface: u8) -> bool {
     })
 }
 
+/// Whether a Face Authentication payload selects D1 (`ALTERNATIVE_FRAME_ILLUMINATION`)
+/// for at least one advertised streaming interface, with all reserved/padding
+/// bytes zeroed.
+pub(crate) fn payload_selects_any_d1(payload: &[u8]) -> bool {
+    let Some(&count) = payload.first() else {
+        return false;
+    };
+    let entries = usize::from(count);
+    if entries == 0 {
+        return false;
+    }
+    let Some(body_end) = entries.checked_mul(8).and_then(|n| n.checked_add(1)) else {
+        return false;
+    };
+    if payload.len() < body_end || payload[body_end..].iter().any(|&b| b != 0) {
+        return false;
+    }
+    (0..entries).any(|i| {
+        let at = 1 + i * 8;
+        payload[at + 1] == FACE_AUTH_D1 && payload[at + 2..at + 8].iter().all(|&b| b == 0)
+    })
+}
+
+impl UvcMode {
+    fn rearm_face_auth_d1_inner(
+        &mut self,
+        before_forward_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> FaceAuthRearmOutcome {
+        if !EmitterBackend::can_rearm_face_auth_d1(self) {
+            return FaceAuthRearmOutcome::NotApplicable;
+        }
+        let fd = self.fd();
+        if let Err(why) = before_forward_write() {
+            return FaceAuthRearmOutcome::Refused(why);
+        }
+        #[cfg(test)]
+        let skip_fd_identity = fake_camera::installed() && fd < 0;
+        #[cfg(not(test))]
+        let skip_fd_identity = false;
+        if !skip_fd_identity {
+            let id = match crate::uvc_descriptor::identity_from_fd(fd) {
+                Ok(id) => id,
+                Err(err) => {
+                    return FaceAuthRearmOutcome::Failed(format!(
+                        "could not read USB descriptors: {err}"
+                    ));
+                }
+            };
+            if let Err(reason) =
+                crate::xu_safety::check_identity_write_allowed(&id, self.unit, self.selector)
+            {
+                return FaceAuthRearmOutcome::Refused(reason.to_string());
+            }
+            if documented_emitter_kind(&id, self.unit, self.selector)
+                != Some(DocumentedEmitterKind::MsFaceAuth)
+            {
+                return FaceAuthRearmOutcome::NotApplicable;
+            }
+        }
+        let current = match get_cur(fd, self.unit, self.selector, self.applied.len()) {
+            Ok(bytes) => bytes,
+            Err(err) => return FaceAuthRearmOutcome::Failed(err.to_string()),
+        };
+        if current != self.applied && current != self.restore {
+            return FaceAuthRearmOutcome::Displaced;
+        }
+        // Re-check privacy shutter, lease, and cancellation immediately before
+        // SET_CUR so a transition during identity_from_fd or get_cur cannot
+        // slip a write past the boundary.
+        if let Err(why) = before_forward_write() {
+            return FaceAuthRearmOutcome::Refused(why);
+        }
+        match set_cur(fd, self.unit, self.selector, &self.applied) {
+            Ok(()) => FaceAuthRearmOutcome::Rearmed,
+            Err(err) => FaceAuthRearmOutcome::Failed(err.to_string()),
+        }
+    }
+}
+
 impl EmitterBackend for UvcMode {
     fn lit(&self) -> bool {
         UvcMode::lit(self)
@@ -3328,6 +3748,22 @@ impl EmitterBackend for UvcMode {
         if let Some(handle) = self.handle.as_mut() {
             handle.lease = Some(lease);
         }
+    }
+    fn can_rearm_face_auth_d1(&self) -> bool {
+        self.armed
+            && self.active
+            && self.selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
+            && payload_selects_any_d1(&self.applied)
+    }
+    fn rearm_face_auth_d1(
+        &mut self,
+        before_forward_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> FaceAuthRearmOutcome {
+        let lease = self.handle.as_ref().and_then(|handle| handle.lease.clone());
+        if let Some(lease) = lease {
+            return lease.run_active(|| self.rearm_face_auth_d1_inner(before_forward_write));
+        }
+        self.rearm_face_auth_d1_inner(before_forward_write)
     }
 }
 
@@ -3398,6 +3834,7 @@ pub struct StreamMode {
     backend: Box<dyn EmitterBackend + Send>,
     timing: crate::capture_timing::Recorder,
     producer: Option<crate::capture_shutdown::Producer>,
+    first_frame_rearmed: bool,
 }
 
 impl StreamMode {
@@ -3415,7 +3852,29 @@ impl StreamMode {
             backend,
             timing: crate::capture_timing::Recorder::default(),
             producer: None,
+            first_frame_rearmed: false,
         }
+    }
+
+    /// Whether this stream guard owns an active `MSXU_FACE_AUTHENTICATION` D1
+    /// write eligible for the once-per-epoch `640x360 @ <=15 fps` first-frame
+    /// re-arm workaround.
+    pub(crate) fn can_rearm_face_auth_d1(&self) -> bool {
+        !self.first_frame_rearmed && self.backend.can_rearm_face_auth_d1()
+    }
+
+    /// Re-issues the active `MSXU_FACE_AUTHENTICATION` D1 payload strictly once
+    /// for this stream guard after the first frame arrives, preserving the
+    /// original displaced bytes for `restore()` / `Drop`.
+    pub(crate) fn rearm_face_auth_d1_once(
+        &mut self,
+        before_forward_write: &mut dyn FnMut() -> Result<(), String>,
+    ) -> FaceAuthRearmOutcome {
+        if !self.can_rearm_face_auth_d1() {
+            return FaceAuthRearmOutcome::NotApplicable;
+        }
+        self.first_frame_rearmed = true;
+        self.backend.rearm_face_auth_d1(before_forward_write)
     }
 
     /// A guard over nothing: no control was applied, so `Drop` writes nothing.
@@ -3491,6 +3950,7 @@ impl Drop for StreamMode {
                     backend: std::mem::replace(&mut self.backend, Box::new(InertBackend)),
                     timing: std::mem::take(&mut self.timing),
                     producer: None,
+                    first_frame_rearmed: true,
                 };
                 // Retain the entire backend: fd, original/applied values,
                 // persistent restore record and live exclusion lock.
@@ -4978,6 +5438,97 @@ fn read_capture_default(
     }))
 }
 
+/// Builds the 2-byte Realtek Mirametrix IR LED (`{26B8105A-...}` selector
+/// `0x0E`) ON payload from the camera's own `GET_DEF` and `GET_MAX` replies.
+///
+/// Per `RsDMFTIR64.dll` (`MirametrixLEDControlHandler`, `0x18000eed4` /
+/// `0x18000f0ce`), byte 0 holds `KSCAMERA_EXTENDEDPROP_VIDEOTORCH` flags
+/// masked to `0x03` (`0x01` OFF, `0x02` ON) with `GET_MAX[0] & 0x02`
+/// advertising ON capability, and byte 1 holds the `u8` LED intensity level.
+/// When `GET_DEF[1]` is `0` while `GET_MAX[1] > 0`, falls back to `GET_MAX[1]`
+/// so a default-off control does not write zero brightness; when `GET_MAX[1]`
+/// is also `0` (binary on/off firmware without variable intensity), `[0x02, 0]`
+/// is preserved.
+pub(crate) fn realtek_mirametrix_ir_led_payload(
+    def: &[u8],
+    max: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    if def.len() != crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN
+        || max.len() != crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN
+    {
+        return Err(format!(
+            "expected {}-byte GET_DEF and GET_MAX payloads for Realtek Mirametrix IR LED, \
+             got {} and {} bytes",
+            crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN,
+            def.len(),
+            max.len()
+        ));
+    }
+    if max[0] & crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_ON == 0 {
+        return Err(format!(
+            "GET_MAX flags {:#04x} do not advertise Mirametrix IR LED ON capability (bit 1)",
+            max[0]
+        ));
+    }
+    if def[1] > max[1] {
+        return Err(format!(
+            "GET_DEF level {} exceeds GET_MAX level {}",
+            def[1], max[1]
+        ));
+    }
+    let level = if def[1] > 0 { def[1] } else { max[1] };
+    Ok(vec![
+        crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_ON,
+        level,
+    ])
+}
+
+fn intended_value_for_kind(
+    fd: c_int,
+    unit: u8,
+    selector: u8,
+    len: usize,
+    kind: DocumentedEmitterKind,
+) -> XuResult<std::result::Result<IntendedValue, String>> {
+    match kind {
+        DocumentedEmitterKind::MsIrTorch | DocumentedEmitterKind::MsFaceAuth => {
+            intended_value(fd, unit, selector, len)
+        }
+        DocumentedEmitterKind::SunplusIrLed => {
+            if len != crate::uvc_descriptor::SUNPLUS_IR_LED_LEN {
+                return Ok(Err(format!(
+                    "SunplusIT IR LED control requires GET_LEN == {}, camera reported {len}",
+                    crate::uvc_descriptor::SUNPLUS_IR_LED_LEN
+                )));
+            }
+            // SpITIRDmft64 (0x180011ca7) uses fixed 0x65 for firmware auto-ON
+            // (0x00 = OFF, 0x01..=0x64 = manual intensity) rather than GET_DEF
+            // (typically 0x00 OFF) or GET_MAX (which may cap manual intensity
+            // at 0x64).
+            Ok(Ok(IntendedValue {
+                payload: vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON],
+                is_device_default: false,
+            }))
+        }
+        DocumentedEmitterKind::RealtekMirametrixIrLed => {
+            if len != crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN {
+                return Ok(Err(format!(
+                    "Realtek Mirametrix IR LED control requires GET_LEN == {}, camera reported {len}",
+                    crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_LEN
+                )));
+            }
+            let def = get_of(fd, unit, selector, UVC_GET_DEF, len)?;
+            let max = get_of(fd, unit, selector, UVC_GET_MAX, len)?;
+            Ok(
+                realtek_mirametrix_ir_led_payload(&def, &max).map(|payload| IntendedValue {
+                    payload,
+                    is_device_default: false,
+                }),
+            )
+        }
+    }
+}
+
 fn intended_value(
     fd: c_int,
     unit: u8,
@@ -5055,11 +5606,21 @@ fn apply_device_default_guarded(
         );
         return Err(GuardedApplyError::Apply(XuError::Unsupported));
     }
-    if !info_allows_set(get_info(fd, unit, selector).map_err(GuardedApplyError::Apply)?) {
+    let Some(kind) = emitter_kind_for_apply(id, unit, selector) else {
+        return Err(GuardedApplyError::Apply(XuError::Unsupported));
+    };
+    let info = get_info(fd, unit, selector).map_err(GuardedApplyError::Apply)?;
+    if !info_allows_set(info) || (kind.is_vendor_fallback() && !info_allows_get(info)) {
         return Err(GuardedApplyError::Apply(XuError::Unsupported));
     }
     let len = get_len(fd, unit, selector).map_err(GuardedApplyError::Apply)?;
-    let Ok(intended) = intended_value(fd, unit, selector, len).map_err(GuardedApplyError::Apply)?
+    if let Some(expected_len) = kind.expected_vendor_len() {
+        if len != expected_len {
+            return Err(GuardedApplyError::Apply(XuError::Unsupported));
+        }
+    }
+    let Ok(intended) =
+        intended_value_for_kind(fd, unit, selector, len, kind).map_err(GuardedApplyError::Apply)?
     else {
         return Err(GuardedApplyError::Apply(XuError::Unsupported));
     };
@@ -5133,11 +5694,12 @@ impl std::fmt::Display for DiscoveryError {
             // when someone is willing to try numbers. The bytes go to firmware.
             Self::NoMicrosoftXu { seen } => write!(
                 f,
-                "this camera has no Microsoft camera-control extension unit (found units {seen:?}), \
-                 so irlume has no documented way to drive its emitter. If the vendor documents a \
-                 control for it, IRLUME_IR_EMITTER=unit:selector:bytes sends those bytes to the \
-                 camera's firmware; irlume checks the camera publishes that control before writing, \
-                 but the bytes themselves are yours. Do not try numbers to see what happens: that is \
+                "this camera has no Microsoft camera-control extension unit or allowlisted \
+                 vendor IR LED extension unit (found units {seen:?}), so irlume has no documented \
+                 way to drive its emitter. If the vendor documents a control for it, \
+                 IRLUME_IR_EMITTER=unit:selector:bytes sends those bytes to the camera's \
+                 firmware; irlume checks the camera publishes that control before writing, but \
+                 the bytes themselves are yours. Do not try numbers to see what happens: that is \
                  what left one reporter's camera unable to enumerate at all (#159)"
             ),
             Self::NoUsableControl { unit, tried } => write!(
@@ -5687,9 +6249,16 @@ fn recover_pending_write_locked(
                 format!("the record is schema {found} and this build implements {supported}"),
             ),
             Mismatch::Malformed(why) => RecoveryOutcome::Unresolved(format!("malformed: {why}")),
-            Mismatch::ControlNotPublished => RecoveryOutcome::Unresolved(
-                "the record names a control this camera does not publish".into(),
-            ),
+            Mismatch::ControlNotPublished => {
+                if let Err(reason) =
+                    crate::xu_safety::check_identity_write_allowed(id, record.unit, record.selector)
+                {
+                    return RecoveryOutcome::Unresolved(reason.to_string());
+                }
+                RecoveryOutcome::Unresolved(
+                    "the record names a control this camera does not publish".into(),
+                )
+            }
         };
     }
     if let Err(reason) =
@@ -6138,15 +6707,20 @@ impl RecoveryOutcome {
 /// reporter's camera (#159). The replacement never guesses:
 ///
 /// 1. The USB descriptor says which extension units exist and what each one is.
-///    Only the unit whose GUID is Microsoft's documented camera-control
-///    extension is considered; a vendor unit of unknown purpose is never
+///    Microsoft's documented camera-control extension unit always runs first;
+///    only when it is absent or yields no working control does discovery check
+///    two explicitly allowlisted, isolated vendor IR LED controls (SunplusIT
+///    `{52182091-...}` selector `0x02` and Realtek ISP Extended
+///    `{26B8105A-...}` selector `0x0E`). Unknown vendor units are never
 ///    addressed at all.
 /// 2. `bmControls` says which selectors that unit implements. Only advertised
-///    selectors are touched.
+///    selectors on uniquely identified units (unique `bUnitID` and unique GUID)
+///    are touched.
 /// 3. `GET_INFO` says whether the control accepts a write right now.
-/// 4. **`GET_DEF` supplies the bytes.** The value written is the manufacturer's
-///    own default for that control, read from the device moments earlier. irlume
-///    never composes a payload.
+/// 4. **No guessed payloads.** Microsoft XU and Realtek Mirametrix IR LED
+///    payloads are built strictly from the camera's own `GET_DEF`/`GET_MAX`
+///    replies; SunplusIT IR LED selector `0x02` uses its vendor-documented
+///    auto-ON toggle byte (`0x65`) after verifying `GET_LEN == 1`.
 /// 5. Any sign that the camera has stopped answering aborts everything
 ///    immediately. Nothing is retried and no other control is tried afterwards.
 ///
@@ -6179,11 +6753,61 @@ pub(crate) fn discover_with_measurements<
 ) -> std::result::Result<DiscoveryOutcome, DiscoveryError> {
     crate::xu_safety::check_dfu_device(id.vid, id.pid).map_err(DiscoveryError::UnsafeTarget)?;
 
-    let ms = id
-        .microsoft_xu()
-        .ok_or_else(|| DiscoveryError::NoMicrosoftXu {
-            seen: id.extension_units().iter().map(|u| u.unit_id).collect(),
-        })?;
+    let ms = id.microsoft_xu();
+    let units = id.extension_units();
+    let mut vendor_candidates: Vec<(u8, u8, DocumentedEmitterKind)> = Vec::new();
+    let mut vendor_unsafe_target: Option<crate::xu_safety::UnsafeXuTarget> = None;
+    for (guid, selector, kind) in [
+        (
+            crate::uvc_descriptor::SUNPLUS_IR_LED_XU,
+            crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+            DocumentedEmitterKind::SunplusIrLed,
+        ),
+        (
+            crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+            crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+            DocumentedEmitterKind::RealtekMirametrixIrLed,
+        ),
+    ] {
+        let matching_guid: Vec<&crate::uvc_descriptor::ExtensionUnit> =
+            units.iter().filter(|u| u.guid == guid).collect();
+        // Two distinct bUnitIDs sharing the same vendor GUID are ambiguous and
+        // fail closed instead of guessing which extension unit answers.
+        if matching_guid.len() != 1 {
+            continue;
+        }
+        let unit = matching_guid[0];
+        if !unit.advertises(selector) {
+            continue;
+        }
+        // Record any #159 safety refusal (such as duplicate bUnitID shadowing
+        // a denylisted vendor unit) without preempting a valid MS-XU control.
+        match crate::xu_safety::check_identity_write_allowed(id, unit.unit_id, selector) {
+            Ok(()) => {
+                if documented_emitter_kind(id, unit.unit_id, selector) == Some(kind)
+                    && !vendor_candidates
+                        .iter()
+                        .any(|&(u, s, _)| u == unit.unit_id && s == selector)
+                {
+                    vendor_candidates.push((unit.unit_id, selector, kind));
+                }
+            }
+            Err(reason) => {
+                if vendor_unsafe_target.is_none() {
+                    vendor_unsafe_target = Some(reason);
+                }
+            }
+        }
+    }
+
+    if ms.is_none() && vendor_candidates.is_empty() {
+        if let Some(reason) = vendor_unsafe_target {
+            return Err(DiscoveryError::UnsafeTarget(reason));
+        }
+        return Err(DiscoveryError::NoMicrosoftXu {
+            seen: units.iter().map(|u| u.unit_id).collect(),
+        });
+    }
 
     // ONE lock for the whole run: the recovery pass, every exploratory write,
     // and the record that describes them. Taking it separately for recovery and
@@ -6211,23 +6835,113 @@ pub(crate) fn discover_with_measurements<
     let mut tried = Vec::new();
     let mut saw_inconclusive = false;
 
-    for selector in [
-        crate::uvc_descriptor::MSXU_IR_TORCH,
-        crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
-    ] {
-        if !ms.advertises(selector) {
-            tried.push(format!("selector {selector:#04x} not advertised"));
-            continue;
+    // Standard Microsoft MS_CAMERA_CONTROL_XU always runs FIRST.
+    if let Some(ms_unit) = ms.as_ref() {
+        for (selector, kind) in [
+            (
+                crate::uvc_descriptor::MSXU_IR_TORCH,
+                DocumentedEmitterKind::MsIrTorch,
+            ),
+            (
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                DocumentedEmitterKind::MsFaceAuth,
+            ),
+        ] {
+            if !ms_unit.advertises(selector) {
+                tried.push(format!("selector {selector:#04x} not advertised"));
+                continue;
+            }
+            crate::xu_safety::check_identity_write_allowed(id, ms_unit.unit_id, selector)
+                .map_err(DiscoveryError::UnsafeTarget)?;
+            match try_documented_control(
+                fd,
+                id,
+                ms_unit.unit_id,
+                selector,
+                kind,
+                measure,
+                before_forward_write,
+            ) {
+                // The lock travels with the open record: the camera stays held until
+                // the configuration naming the applied control is durable, so nothing
+                // else can file a record over this one in between.
+                Ok(Attempt::Lit(control, pending)) => {
+                    return Ok(DiscoveryOutcome::Applied(Discovered {
+                        control,
+                        kind,
+                        pending,
+                        _lock: lock,
+                    }))
+                }
+                Ok(Attempt::ActiveByDeviceDefault(control)) => {
+                    return Ok(DiscoveryOutcome::ActiveByDeviceDefault(control))
+                }
+                Ok(Attempt::AlreadyApplied) => tried.push(format!(
+                    "selector {selector:#04x} is already set to the value setup would apply"
+                )),
+                Ok(Attempt::Inconclusive(why)) => {
+                    saw_inconclusive = true;
+                    tried.push(format!("selector {selector:#04x}: {why}"));
+                }
+                Ok(Attempt::NotUsable(why)) => {
+                    tried.push(format!("selector {selector:#04x}: {why}"))
+                }
+                Err(TryFailure::Measurement) => return Err(DiscoveryError::MeasurementFailed),
+                Err(TryFailure::Restore(err)) => {
+                    return Err(DiscoveryError::RestoreFailed {
+                        unit: ms_unit.unit_id,
+                        selector,
+                        err,
+                    })
+                }
+                Err(TryFailure::Journal(why)) => {
+                    return Err(DiscoveryError::JournalUnwritable(why))
+                }
+                Err(TryFailure::Guard(why)) => return Err(DiscoveryError::WriteRefused(why)),
+                Err(TryFailure::UnsafeTarget(reason)) => {
+                    return Err(DiscoveryError::UnsafeTarget(reason))
+                }
+                // Any error at all stops everything. Only selectors the descriptor
+                // advertises are reached, so a failure here is the camera
+                // contradicting its own descriptor, and the errno cannot be relied
+                // on to say how badly: uvcvideo maps "wrong state" to EACCES and
+                // "invalid unit/control/request, or a hardware error" to EIO, so a
+                // healthy refusal and a device in trouble are not cleanly separable
+                // from userspace. Continuing past one is what the old search did.
+                Err(TryFailure::Query(err)) => {
+                    return Err(DiscoveryError::Unresponsive {
+                        unit: ms_unit.unit_id,
+                        selector,
+                        err,
+                    })
+                }
+            }
         }
-        crate::xu_safety::check_identity_write_allowed(id, ms.unit_id, selector)
+    }
+
+    // Only when MS_CAMERA_CONTROL_XU is absent or produced no working control,
+    // check the two explicitly allowlisted, isolated vendor IR LED controls.
+    if vendor_candidates.is_empty() {
+        if let Some(reason) = vendor_unsafe_target {
+            return Err(DiscoveryError::UnsafeTarget(reason));
+        }
+    }
+    for (unit_id, selector, kind) in &vendor_candidates {
+        crate::xu_safety::check_identity_write_allowed(id, *unit_id, *selector)
             .map_err(DiscoveryError::UnsafeTarget)?;
-        match try_documented_control(fd, id, ms.unit_id, selector, measure, before_forward_write) {
-            // The lock travels with the open record: the camera stays held until
-            // the configuration naming the applied control is durable, so nothing
-            // else can file a record over this one in between.
+        match try_documented_control(
+            fd,
+            id,
+            *unit_id,
+            *selector,
+            *kind,
+            measure,
+            before_forward_write,
+        ) {
             Ok(Attempt::Lit(control, pending)) => {
                 return Ok(DiscoveryOutcome::Applied(Discovered {
                     control,
+                    kind: *kind,
                     pending,
                     _lock: lock,
                 }))
@@ -6236,18 +6950,20 @@ pub(crate) fn discover_with_measurements<
                 return Ok(DiscoveryOutcome::ActiveByDeviceDefault(control))
             }
             Ok(Attempt::AlreadyApplied) => tried.push(format!(
-                "selector {selector:#04x} is already set to the value setup would apply"
+                "unit {unit_id} selector {selector:#04x} is already set to the value setup would apply"
             )),
             Ok(Attempt::Inconclusive(why)) => {
                 saw_inconclusive = true;
-                tried.push(format!("selector {selector:#04x}: {why}"));
+                tried.push(format!("unit {unit_id} selector {selector:#04x}: {why}"));
             }
-            Ok(Attempt::NotUsable(why)) => tried.push(format!("selector {selector:#04x}: {why}")),
+            Ok(Attempt::NotUsable(why)) => {
+                tried.push(format!("unit {unit_id} selector {selector:#04x}: {why}"))
+            }
             Err(TryFailure::Measurement) => return Err(DiscoveryError::MeasurementFailed),
             Err(TryFailure::Restore(err)) => {
                 return Err(DiscoveryError::RestoreFailed {
-                    unit: ms.unit_id,
-                    selector,
+                    unit: *unit_id,
+                    selector: *selector,
                     err,
                 })
             }
@@ -6256,24 +6972,21 @@ pub(crate) fn discover_with_measurements<
             Err(TryFailure::UnsafeTarget(reason)) => {
                 return Err(DiscoveryError::UnsafeTarget(reason))
             }
-            // Any error at all stops everything. Only selectors the descriptor
-            // advertises are reached, so a failure here is the camera
-            // contradicting its own descriptor, and the errno cannot be relied
-            // on to say how badly: uvcvideo maps "wrong state" to EACCES and
-            // "invalid unit/control/request, or a hardware error" to EIO, so a
-            // healthy refusal and a device in trouble are not cleanly separable
-            // from userspace. Continuing past one is what the old search did.
             Err(TryFailure::Query(err)) => {
                 return Err(DiscoveryError::Unresponsive {
-                    unit: ms.unit_id,
-                    selector,
+                    unit: *unit_id,
+                    selector: *selector,
                     err,
                 })
             }
         }
     }
 
-    Err(exhausted_discovery(ms.unit_id, tried, saw_inconclusive))
+    let report_unit = ms
+        .map(|u| u.unit_id)
+        .or_else(|| vendor_candidates.first().map(|&(u, _, _)| u))
+        .unwrap_or(0);
+    Err(exhausted_discovery(report_unit, tried, saw_inconclusive))
 }
 
 fn exhausted_discovery(unit: u8, tried: Vec<String>, saw_inconclusive: bool) -> DiscoveryError {
@@ -6318,6 +7031,7 @@ pub enum DiscoveryOutcome {
 #[derive(Debug)]
 pub struct Discovered {
     control: EmitterControl,
+    kind: DocumentedEmitterKind,
     pending: ExploratoryWrite,
     /// Held until this value is dropped or committed, so no other process files
     /// a record for this camera while its record is still open.
@@ -6327,6 +7041,10 @@ pub struct Discovered {
 impl Discovered {
     pub fn control(&self) -> &EmitterControl {
         &self.control
+    }
+
+    pub(crate) fn kind(&self) -> DocumentedEmitterKind {
+        self.kind
     }
 
     /// Confirm the camera is holding what this run applied.
@@ -6449,17 +7167,33 @@ fn try_documented_control<
     id: &crate::uvc_descriptor::CameraIdentity,
     unit: u8,
     selector: u8,
+    kind: DocumentedEmitterKind,
     measure: &mut F,
     before_forward_write: &mut G,
 ) -> std::result::Result<Attempt, TryFailure> {
     crate::xu_safety::check_identity_write_allowed(id, unit, selector)
         .map_err(TryFailure::UnsafeTarget)?;
-    if !info_allows_set(get_info(fd, unit, selector)?) {
+    let info = get_info(fd, unit, selector)?;
+    if !info_allows_set(info) {
         return Ok(Attempt::NotUsable(
             "the camera reports it does not accept a write to this control right now".into(),
         ));
     }
+    if kind.is_vendor_fallback() && !info_allows_get(info) {
+        return Ok(Attempt::NotUsable(
+            "the camera reports this vendor IR LED control cannot be read back before writing"
+                .into(),
+        ));
+    }
     let len = get_len(fd, unit, selector)?;
+    if let Some(expected_len) = kind.expected_vendor_len() {
+        if len != expected_len {
+            return Ok(Attempt::NotUsable(format!(
+                "expected exact GET_LEN == {expected_len} for vendor IR LED control, camera \
+                 reported {len}"
+            )));
+        }
+    }
 
     // Nothing is written that cannot be put back. A set-only control would have
     // to be left in whatever state the attempt produced, and "we changed
@@ -6469,7 +7203,7 @@ fn try_documented_control<
 
     // The same derivation every later capture will use, so what is recorded is
     // reproducible rather than a value that only existed during setup.
-    let intended = match intended_value(fd, unit, selector, len)? {
+    let intended = match intended_value_for_kind(fd, unit, selector, len, kind)? {
         Ok(v) => v,
         Err(why) => return Ok(Attempt::NotUsable(why)),
     };
@@ -6602,7 +7336,7 @@ fn try_documented_control<
     // Those are different questions; conflating them made success depend on room
     // lighting, and the same camera here has measured 38 to 168 depending only
     // on what was in front of it.
-    let face_auth = selector == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION;
+    let face_auth = kind == DocumentedEmitterKind::MsFaceAuth;
     let contradictory_metadata = if face_auth {
         lit.d1_metadata.filter(|evidence| evidence.contradicts_d1())
     } else {
@@ -7124,36 +7858,53 @@ pub(crate) fn ir_torch_default_is_usable(
     Ok(())
 }
 
+fn extension_unit_family_label(
+    unit: &crate::uvc_descriptor::ExtensionUnit,
+) -> Option<&'static str> {
+    if unit.is_microsoft_xu() {
+        Some("Microsoft camera control")
+    } else if unit.is_sunplus_ir_led_xu() {
+        Some("SunplusIT IR LED")
+    } else if unit.is_realtek_isp_ext_xu() {
+        Some("Realtek ISP Extended")
+    } else {
+        None
+    }
+}
+
 /// What a camera's extension units are, read from its USB descriptors.
 ///
 /// This is what `ir-setup --dry-run` reports. It sends nothing to the device at
 /// all: the previous version issued `GET_LEN` to all 512 unit and selector
 /// combinations, which is traffic to controls the camera never claimed to have.
+fn describe_extension_units(units: &[crate::uvc_descriptor::ExtensionUnit]) -> Vec<String> {
+    units
+        .iter()
+        .map(|u| {
+            let kind = match extension_unit_family_label(u) {
+                Some(label) => format!(" ({label})"),
+                None => " (vendor-defined; irlume will not write to it)".to_string(),
+            };
+            let selectors: Vec<String> = (1u8..=64)
+                .filter(|s| u.advertises(*s))
+                .map(|s| format!("{s:#04x}"))
+                .collect();
+            format!(
+                "unit {}{}: advertises [{}]",
+                u.unit_id,
+                kind,
+                selectors.join(", ")
+            )
+        })
+        .collect()
+}
+
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn describe_units(device: &str) -> std::io::Result<Vec<String>> {
     let (desc, interface) = crate::uvc_descriptor::usb_context(device)?;
-    Ok(
-        crate::uvc_descriptor::extension_units_for_interface(&desc, interface)
-            .iter()
-            .map(|u| {
-                let kind = if u.is_microsoft_xu() {
-                    " (Microsoft camera control)"
-                } else {
-                    " (vendor-defined; irlume will not write to it)"
-                };
-                let selectors: Vec<String> = (1u8..=64)
-                    .filter(|s| u.advertises(*s))
-                    .map(|s| format!("{s:#04x}"))
-                    .collect();
-                format!(
-                    "unit {}{}: advertises [{}]",
-                    u.unit_id,
-                    kind,
-                    selectors.join(", ")
-                )
-            })
-            .collect(),
-    )
+    Ok(describe_extension_units(
+        &crate::uvc_descriptor::extension_units_for_interface(&desc, interface),
+    ))
 }
 
 #[cfg(test)]
@@ -8165,12 +8916,18 @@ mod tests {
         .find(|s| ms.advertises(*s))
         .expect("fixture advertises an emitter selector");
         // fd is never reached: the fake intercepts before the ioctl.
+        let kind = if selector == crate::uvc_descriptor::MSXU_IR_TORCH {
+            DocumentedEmitterKind::MsIrTorch
+        } else {
+            DocumentedEmitterKind::MsFaceAuth
+        };
         let mut measure_with_evidence = || measure().map(Into::into);
         let outcome = try_documented_control(
             -1,
             &id,
             ms.unit_id,
             selector,
+            kind,
             &mut measure_with_evidence,
             &mut guard,
         );
@@ -9307,6 +10064,7 @@ mod tests {
                 selector,
                 payload: vec![1, 3, 2],
             },
+            kind: DocumentedEmitterKind::MsFaceAuth,
             pending,
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
@@ -9365,6 +10123,7 @@ mod tests {
                 selector,
                 payload: vec![1, 3, 2],
             },
+            kind: DocumentedEmitterKind::MsFaceAuth,
             pending,
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
@@ -9569,6 +10328,7 @@ mod tests {
                 selector,
                 payload: vec![1, 3, 2],
             },
+            kind: DocumentedEmitterKind::MsFaceAuth,
             pending,
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
@@ -12970,7 +13730,10 @@ mod tests {
         let asus = identity(0x3277, 0x0059);
 
         // Unit 6 on the T480 IR camera is Realtek's non-denylisted ISP XU
-        // ({26B8105A-...}), which advertises selector 0x0E (14).
+        // ({26B8105A-...}), which advertises selectors 0x04, 0x05, 0x06, 0x0E,
+        // and 0x13. Selector 0x04 is a non-allowlisted vendor control (override
+        // only), while selector 0x0E is the explicitly allowlisted Mirametrix
+        // IR LED fallback.
         let t480_ir = identity_from_fixture(
             include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
             0,
@@ -12978,13 +13741,22 @@ mod tests {
             0x1141,
             "override-safe-vendor",
         );
-        let safe_vendor = ctrl(6, 0x0E, vec![1, 80]);
-        assert_eq!(override_is_published(&t480_ir, &safe_vendor), Ok(()));
-        // The automatic paths still refuse it, and that difference is the point:
-        // a vendor control is reachable only when a person names it.
+        let non_allowlisted_vendor = ctrl(6, 0x04, vec![1]);
+        assert_eq!(
+            override_is_published(&t480_ir, &non_allowlisted_vendor),
+            Ok(())
+        );
+        // The automatic paths still refuse non-allowlisted vendor controls:
+        // they are reachable only when a person names them via IRLUME_IR_EMITTER.
         assert!(
-            !control_is_documented(&t480_ir, &safe_vendor),
-            "a vendor unit must never be written without someone naming it"
+            !control_is_documented(&t480_ir, &non_allowlisted_vendor),
+            "a non-allowlisted vendor control must never be written without someone naming it"
+        );
+        let allowlisted_vendor = ctrl(6, 0x0E, vec![2, 80]);
+        assert_eq!(override_is_published(&t480_ir, &allowlisted_vendor), Ok(()));
+        assert!(
+            control_is_documented(&t480_ir, &allowlisted_vendor),
+            "the allowlisted Realtek Mirametrix IR LED control is documented"
         );
 
         // Unit 10 on the ASUS camera is Realtek's Vendor Command XU
@@ -16239,6 +17011,7 @@ mod tests {
                 &t480_sunplus,
                 4,
                 0x0E,
+                DocumentedEmitterKind::MsFaceAuth,
                 &mut || Some(SetupMeasurement::optical(10.0)),
                 &mut || Ok(()),
             )
@@ -16401,5 +17174,1059 @@ mod tests {
                 "{label}: zero MetadataXuIo queries or writes permitted"
             );
         }
+    }
+
+    #[test]
+    fn vendor_fallback_sunplus_ir_led_discovers_saves_reapplies_and_restores() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("vendor-fallback-sunplus");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+        let _conf = EnvGuard::set(
+            "IRLUME_IR_EMITTER_CONF",
+            fixture.root.join("ir_emitter.conf"),
+        );
+        let _override_unset = EnvGuard::unset("IRLUME_IR_EMITTER");
+
+        // Camera with NO Microsoft XU, only SunplusIT isolated IR LED XU (sel 0x02).
+        let desc = synthetic_xu_descriptor(&[(
+            5,
+            crate::uvc_descriptor::SUNPLUS_IR_LED_XU,
+            &[1 << 1], // selector 2 -> bit 1
+        )]);
+        let id = identity_from_fixture(&desc, 0, 0x1BCF, 0x28C4, "sunplus-ir-led");
+
+        let _fake = fake_camera::install(fake_camera::Camera {
+            current: vec![0x00],
+            len: crate::uvc_descriptor::SUNPLUS_IR_LED_LEN,
+            info: 0x03,
+            def: vec![0x00],
+            max: vec![0x65],
+            min: vec![0x00],
+            res: vec![0x01],
+            ..Default::default()
+        });
+
+        let mut measure = || {
+            let bright =
+                if fake_camera::current() == vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON] {
+                    95.0
+                } else {
+                    12.0
+                };
+            Some(SetupMeasurement::optical(bright))
+        };
+        let outcome = discover_with_measurements(-1, &id, &mut measure, &mut || Ok(()))
+            .expect("discovers SunplusIT IR LED");
+        let DiscoveryOutcome::Applied(discovered) = outcome else {
+            panic!("expected DiscoveryOutcome::Applied, got {outcome:?}");
+        };
+        assert_eq!(discovered.control().unit, 5);
+        assert_eq!(
+            discovered.control().selector,
+            crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR
+        );
+        assert_eq!(
+            discovered.control().payload,
+            vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON]
+        );
+        assert_eq!(
+            fake_camera::current(),
+            vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON],
+            "discovered control remains applied when setup completes"
+        );
+        discovered.finish(&id).expect("persist SunplusIT IR LED");
+
+        // Persisted ir_emitter.conf round-trips through control_is_documented and planned_action.
+        assert_eq!(
+            load_conf(&id),
+            Some((5, crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR))
+        );
+        assert_eq!(
+            planned_action(&RecoveryOutcome::NothingPending, None, &id),
+            CaptureAction::DeviceDefault {
+                unit: 5,
+                selector: crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+            }
+        );
+
+        // Reset control to OFF, then re-apply via apply_device_default and verify restore on Drop.
+        drop(_fake);
+        let _fake = fake_camera::install(fake_camera::Camera {
+            current: vec![0x00],
+            len: crate::uvc_descriptor::SUNPLUS_IR_LED_LEN,
+            info: 0x03,
+            def: vec![0x00],
+            max: vec![0x65],
+            ..Default::default()
+        });
+        let (write, sent) =
+            apply_device_default(-1, &id, 5, crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR)
+                .expect("re-applies persisted SunplusIT IR LED");
+        assert_eq!(write.outcome, Applied::Wrote);
+        assert_eq!(write.current, vec![0x00]);
+        assert_eq!(sent, vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON]);
+        assert_eq!(
+            fake_camera::current(),
+            vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON]
+        );
+        drop(UvcMode {
+            handle: None,
+            unit: 5,
+            selector: crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+            restore: write.current,
+            applied: sent,
+            armed: true,
+            active: true,
+            record: write.record,
+            _lock: write.lock,
+        });
+        assert_eq!(
+            fake_camera::current(),
+            vec![0x00],
+            "dropping StreamMode/UvcMode restores original OFF byte"
+        );
+    }
+
+    #[test]
+    fn vendor_fallback_realtek_mirametrix_discovers_validates_and_respects_ms_xu_precedence() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("vendor-fallback-realtek");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+        let _conf = EnvGuard::set(
+            "IRLUME_IR_EMITTER_CONF",
+            fixture.root.join("ir_emitter.conf"),
+        );
+        let _override_unset = EnvGuard::unset("IRLUME_IR_EMITTER");
+
+        // 1. Realtek-only camera (no Microsoft XU), unit 6 sel 0x0E.
+        let desc = synthetic_xu_descriptor(&[(
+            6,
+            crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+            &[0x00, 1 << (0x0E - 9)], // selector 0x0E -> byte 1 bit 5
+        )]);
+        let id = identity_from_fixture(&desc, 0, 0x0BDA, 0x58F4, "realtek-mirametrix");
+
+        // GET_MAX[0] lacking ON bit (0x02) must fail closed with zero SET_CUR writes.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x01, 0x14],
+                len: 2,
+                info: 0x03,
+                def: vec![0x01, 0x14],
+                max: vec![0x01, 0x64], // only OFF bit set, no ON bit
+                ..Default::default()
+            });
+            let err = discover_with_measurements(
+                -1,
+                &id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("Realtek Mirametrix without ON bit in GET_MAX must refuse");
+            assert!(
+                matches!(err, DiscoveryError::NoUsableControl { unit: 6, .. }),
+                "{err:?}"
+            );
+            assert!(
+                !fake_camera::log()
+                    .iter()
+                    .any(|r| matches!(r, fake_camera::Request::Set(_))),
+                "zero writes when GET_MAX refuses ON bit"
+            );
+        }
+
+        // Valid GET_DEF=[0x01, 0x20], GET_MAX=[0x03, 0x64] -> derives [0x02, 0x20].
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x01, 0x20],
+                len: 2,
+                info: 0x03,
+                def: vec![0x01, 0x20],
+                max: vec![0x03, 0x64],
+                ..Default::default()
+            });
+            let mut measure = || {
+                let bright = if fake_camera::current() == vec![0x02, 0x20] {
+                    100.0
+                } else {
+                    10.0
+                };
+                Some(SetupMeasurement::optical(bright))
+            };
+            let outcome = discover_with_measurements(-1, &id, &mut measure, &mut || Ok(()))
+                .expect("discovers Realtek Mirametrix IR LED");
+            let DiscoveryOutcome::Applied(discovered) = outcome else {
+                panic!("expected DiscoveryOutcome::Applied, got {outcome:?}");
+            };
+            assert_eq!(discovered.control().unit, 6);
+            assert_eq!(
+                discovered.control().selector,
+                crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR
+            );
+            assert_eq!(discovered.control().payload, vec![0x02, 0x20]);
+            discovered
+                .finish(&id)
+                .expect("persist Realtek Mirametrix IR LED");
+            assert_eq!(
+                load_conf(&id),
+                Some((6, crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR))
+            );
+        }
+
+        // 2. Camera with BOTH MS-XU (unit 8 sel 6) AND Realtek ISP Ext (unit 6 sel 0x0E)
+        //    from the real ThinkPad T480 Bison fixture (5986:1141).
+        let t480 = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+            0,
+            0x5986,
+            0x1141,
+            "t480-precedence",
+        );
+        let d0 = vec![1, 1, 1, 0, 0, 0, 0, 0, 0];
+        let d1 = vec![1, 1, 2, 0, 0, 0, 0, 0, 0];
+
+        // 2a. When MS-XU succeeds, ZERO queries touch unit 6.
+        {
+            let mut controls = std::collections::BTreeMap::new();
+            controls.insert(
+                (8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+                fake_camera::ControlState {
+                    current: d0.clone(),
+                    len: 9,
+                    info: 0x03,
+                    def: d0.clone(),
+                    max: vec![1, 1, 3, 0, 0, 0, 0, 0, 0],
+                    min: vec![0; 9],
+                    res: vec![0; 9],
+                },
+            );
+            controls.insert(
+                (6, crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR),
+                fake_camera::ControlState {
+                    current: vec![0x01, 0x20],
+                    len: 2,
+                    info: 0x03,
+                    def: vec![0x01, 0x20],
+                    max: vec![0x03, 0x64],
+                    min: vec![0, 0],
+                    res: vec![1, 1],
+                },
+            );
+            let _fake = fake_camera::install(fake_camera::Camera {
+                controls,
+                ..Default::default()
+            });
+            let mut measure = || {
+                let cur =
+                    fake_camera::current_for(8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION);
+                if cur == d1 {
+                    Some(optical_burst(&[
+                        10.0, 40.0, 11.0, 41.0, 9.0, 39.0, 10.0, 40.0,
+                    ]))
+                } else {
+                    Some(optical_burst(&[10.0; 8]))
+                }
+            };
+            let outcome = discover_with_measurements(-1, &t480, &mut measure, &mut || Ok(()))
+                .expect("MS-XU takes precedence");
+            let DiscoveryOutcome::Applied(discovered) = outcome else {
+                panic!("expected DiscoveryOutcome::Applied, got {outcome:?}");
+            };
+            assert_eq!(discovered.control().unit, 8);
+            assert_eq!(
+                discovered.control().selector,
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
+            );
+            assert!(
+                !fake_camera::targets().iter().any(|&(u, _, _)| u == 6),
+                "vendor fallback unit 6 must never be queried when MS-XU succeeds: {:?}",
+                fake_camera::targets()
+            );
+            discovered.finish(&t480).expect("commit MS-XU discovery");
+        }
+
+        // 2b. When MS-XU is NotUsable (GET_INFO refuses SET), discovery falls back to unit 6 sel 0x0E.
+        {
+            let mut controls = std::collections::BTreeMap::new();
+            controls.insert(
+                (8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+                fake_camera::ControlState {
+                    current: d0.clone(),
+                    len: 9,
+                    info: 0x01, // GET only -> NotUsable
+                    def: d0.clone(),
+                    max: vec![1, 1, 3, 0, 0, 0, 0, 0, 0],
+                    min: vec![0; 9],
+                    res: vec![0; 9],
+                },
+            );
+            controls.insert(
+                (6, crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR),
+                fake_camera::ControlState {
+                    current: vec![0x01, 0x20],
+                    len: 2,
+                    info: 0x03,
+                    def: vec![0x01, 0x20],
+                    max: vec![0x03, 0x64],
+                    min: vec![0, 0],
+                    res: vec![1, 1],
+                },
+            );
+            let _fake = fake_camera::install(fake_camera::Camera {
+                controls,
+                ..Default::default()
+            });
+            let mut measure = || {
+                let cur = fake_camera::current_for(
+                    6,
+                    crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+                );
+                let bright = if cur == vec![0x02, 0x20] { 90.0 } else { 10.0 };
+                Some(SetupMeasurement::optical(bright))
+            };
+            let outcome = discover_with_measurements(-1, &t480, &mut measure, &mut || Ok(()))
+                .expect("falls back to Realtek Mirametrix when MS-XU is NotUsable");
+            let DiscoveryOutcome::Applied(discovered) = outcome else {
+                panic!("expected DiscoveryOutcome::Applied, got {outcome:?}");
+            };
+            assert_eq!(discovered.control().unit, 6);
+            assert_eq!(
+                discovered.control().selector,
+                crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR
+            );
+            assert_eq!(discovered.control().payload, vec![0x02, 0x20]);
+            discovered
+                .finish(&t480)
+                .expect("commit Realtek Mirametrix fallback");
+        }
+    }
+
+    #[test]
+    fn vendor_fallback_enforces_exact_len_get_info_allowlist_and_xu_safety() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("vendor-fallback-fail-closed");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+        let _conf = EnvGuard::set(
+            "IRLUME_IR_EMITTER_CONF",
+            fixture.root.join("ir_emitter.conf"),
+        );
+
+        let sunplus_desc = synthetic_xu_descriptor(&[(
+            5,
+            crate::uvc_descriptor::SUNPLUS_IR_LED_XU,
+            &[0b0000_0111], // selectors 1, 2, 3
+        )]);
+        let sunplus_id = identity_from_fixture(&sunplus_desc, 0, 0x1BCF, 0x28C4, "sunplus-len");
+
+        // Wrong GET_LEN (2 instead of 1) refuses with zero SET_CUR writes.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x00, 0x00],
+                len: 2,
+                info: 0x03,
+                def: vec![0x00, 0x00],
+                ..Default::default()
+            });
+            let err = discover_with_measurements(
+                -1,
+                &sunplus_id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("SunplusIT GET_LEN != 1 must fail closed");
+            assert!(
+                matches!(err, DiscoveryError::NoUsableControl { unit: 5, .. }),
+                "{err:?}"
+            );
+            assert!(!fake_camera::log()
+                .iter()
+                .any(|r| matches!(r, fake_camera::Request::Set(_))));
+        }
+
+        // Missing GET capability (info=0x02, SET only) refuses with zero SET_CUR writes.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x00],
+                len: 1,
+                info: 0x02,
+                def: vec![0x00],
+                ..Default::default()
+            });
+            let err = discover_with_measurements(
+                -1,
+                &sunplus_id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("vendor fallback without GET capability must fail closed");
+            assert!(
+                matches!(err, DiscoveryError::NoUsableControl { unit: 5, .. }),
+                "{err:?}"
+            );
+            assert!(!fake_camera::log()
+                .iter()
+                .any(|r| matches!(r, fake_camera::Request::Set(_))));
+        }
+
+        // control_is_documented allowlist boundary: only selector 0x02 on SunplusIT IR LED XU.
+        for (sel, expected) in [(1, false), (2, true), (3, false)] {
+            let ctrl = EmitterControl {
+                unit: 5,
+                selector: sel,
+                payload: vec![0x65],
+            };
+            assert_eq!(
+                control_is_documented(&sunplus_id, &ctrl),
+                expected,
+                "SunplusIT sel {sel} documented={expected}"
+            );
+        }
+
+        // Realtek ISP Ext XU allowlist boundary: only selector 0x0E (not 0x04 or 0x0D).
+        let t480 = identity_from_fixture(
+            include_bytes!("../tests/fixtures/bison-5986-1141.descriptors"),
+            0,
+            0x5986,
+            0x1141,
+            "t480-allowlist",
+        );
+        for (unit, sel, expected) in [
+            (8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION, true),
+            (8, 0x02, false),
+            (
+                6,
+                crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+                true,
+            ),
+            (6, 0x04, false),
+            (4, 0x0A, false), // Realtek denylisted command XU
+        ] {
+            let ctrl = EmitterControl {
+                unit,
+                selector: sel,
+                payload: vec![0x02, 0x20],
+            };
+            assert_eq!(
+                control_is_documented(&t480, &ctrl),
+                expected,
+                "T480 unit {unit} sel {sel:#x} documented={expected}"
+            );
+        }
+
+        // Duplicate bUnitID shadowing denylisted Sonix XU fails closed with UnsafeTarget / zero writes.
+        let dup_desc = synthetic_xu_descriptor(&[
+            (5, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[1 << 1]),
+            (5, crate::xu_safety::SONIX_VENDOR_XU, &[1 << 1]),
+        ]);
+        let dup_id = identity_from_fixture(&dup_desc, 0, 0x1BCF, 0x28C4, "sunplus-dup");
+        assert!(!control_is_documented(
+            &dup_id,
+            &EmitterControl {
+                unit: 5,
+                selector: 2,
+                payload: vec![0x65],
+            }
+        ));
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x00],
+                len: 1,
+                info: 0x03,
+                ..Default::default()
+            });
+            let err = discover_with_measurements(
+                -1,
+                &dup_id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("duplicate bUnitID shadowing Sonix XU must refuse");
+            assert!(matches!(err, DiscoveryError::UnsafeTarget(_)), "{err:?}");
+            assert!(fake_camera::log().is_empty());
+        }
+
+        // SunplusIT DFU bootloader VID:PID refuses even if descriptor carries SUNPLUS_IR_LED_XU.
+        let dfu_id = identity_from_fixture(
+            &sunplus_desc,
+            0,
+            crate::xu_safety::SUNPLUS_USB_VID,
+            0x0B1D,
+            "sunplus-dfu",
+        );
+        assert!(!control_is_documented(
+            &dfu_id,
+            &EmitterControl {
+                unit: 5,
+                selector: 2,
+                payload: vec![0x65],
+            }
+        ));
+    }
+
+    #[test]
+    fn describe_extension_units_labels_allowlisted_vendor_ir_led_xus() {
+        let desc = synthetic_xu_descriptor(&[
+            (14, crate::uvc_descriptor::MS_CAMERA_CONTROL_XU, &[1 << 5]),
+            (5, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[1 << 1]),
+            (
+                6,
+                crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                &[0x00, 1 << (0x0E - 9)],
+            ),
+            (9, [0x11; 16], &[1 << 0]),
+        ]);
+        let id = identity_from_fixture(&desc, 0, 0x1234, 0x5678, "describe-labels");
+        let lines = describe_extension_units(&id.extension_units());
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains("unit 14") && lines[0].contains("Microsoft camera control"));
+        assert!(lines[1].contains("unit 5") && lines[1].contains("SunplusIT IR LED"));
+        assert!(lines[2].contains("unit 6") && lines[2].contains("Realtek ISP Extended"));
+        assert!(lines[3].contains("unit 9") && lines[3].contains("vendor-defined"));
+    }
+
+    #[test]
+    fn stream_mode_face_auth_first_frame_rearm_fires_once_preserves_restore_and_enforces_guards() {
+        let _lock = env_guard();
+        let d0 = vec![1, 3, 1, 0, 0, 0, 0, 0, 0];
+        let d1 = vec![1, 3, 2, 0, 0, 0, 0, 0, 0];
+
+        // 1. Active D1 where firmware dropped GET_CUR back to D0 on STREAMON:
+        //    re-arms strictly once, second call is NotApplicable, Drop restores original D0.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: d0.clone(),
+                len: 9,
+                info: 0x03,
+                def: d0.clone(),
+                max: vec![1, 3, 3, 0, 0, 0, 0, 0, 0],
+                ..Default::default()
+            });
+            let mut mode = StreamMode::new(Box::new(UvcMode {
+                handle: None,
+                unit: 14,
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                restore: d0.clone(),
+                applied: d1.clone(),
+                armed: true,
+                active: true,
+                record: None,
+                _lock: None,
+            }));
+            assert!(mode.can_rearm_face_auth_d1());
+            assert_eq!(
+                mode.rearm_face_auth_d1_once(&mut || Ok(())),
+                FaceAuthRearmOutcome::Rearmed
+            );
+            assert_eq!(fake_camera::current(), d1);
+            assert!(!mode.can_rearm_face_auth_d1());
+            let sets_after_first = fake_camera::log()
+                .iter()
+                .filter(|r| matches!(r, fake_camera::Request::Set(_)))
+                .count();
+            assert_eq!(sets_after_first, 1);
+
+            // Second call in same epoch is a strict no-op.
+            assert_eq!(
+                mode.rearm_face_auth_d1_once(&mut || Ok(())),
+                FaceAuthRearmOutcome::NotApplicable
+            );
+            let sets_after_second = fake_camera::log()
+                .iter()
+                .filter(|r| matches!(r, fake_camera::Request::Set(_)))
+                .count();
+            assert_eq!(sets_after_second, 1);
+
+            // Restore puts back the ORIGINAL displaced D0 bytes, never D1.
+            mode.restore().expect("restore original D0");
+            assert_eq!(fake_camera::current(), d0);
+        }
+
+        // 2. Displaced by a third writer (e.g. D2): stands down with zero SET_CUR writes.
+        {
+            let d2 = vec![1, 3, 4, 0, 0, 0, 0, 0, 0];
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: d2.clone(),
+                len: 9,
+                info: 0x03,
+                ..Default::default()
+            });
+            let mut mode = StreamMode::new(Box::new(UvcMode {
+                handle: None,
+                unit: 14,
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                restore: d0.clone(),
+                applied: d1.clone(),
+                armed: true,
+                active: true,
+                record: None,
+                _lock: None,
+            }));
+            assert_eq!(
+                mode.rearm_face_auth_d1_once(&mut || Ok(())),
+                FaceAuthRearmOutcome::Displaced
+            );
+            assert_eq!(fake_camera::current(), d2);
+            assert!(!fake_camera::log()
+                .iter()
+                .any(|r| matches!(r, fake_camera::Request::Set(_))));
+            std::mem::forget(mode);
+        }
+
+        // 3. Privacy guard refusal blocks write with zero ioctls.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: d0.clone(),
+                len: 9,
+                info: 0x03,
+                ..Default::default()
+            });
+            let mut mode = StreamMode::new(Box::new(UvcMode {
+                handle: None,
+                unit: 14,
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                restore: d0.clone(),
+                applied: d1.clone(),
+                armed: true,
+                active: true,
+                record: None,
+                _lock: None,
+            }));
+            assert_eq!(
+                mode.rearm_face_auth_d1_once(&mut || Err("hardware privacy switch is ON".into())),
+                FaceAuthRearmOutcome::Refused("hardware privacy switch is ON".into())
+            );
+            assert!(fake_camera::log().is_empty());
+            std::mem::forget(mode);
+        }
+
+        // 4. Non-D1 controls (IR Torch, D0 payload, vendor LED, or unarmed) are NotApplicable.
+        for (selector, applied, armed) in [
+            (
+                crate::uvc_descriptor::MSXU_IR_TORCH,
+                vec![2, 0, 0, 0, 100, 0, 0, 0],
+                true,
+            ),
+            (
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                d0.clone(),
+                true,
+            ),
+            (
+                crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+                vec![0x65],
+                true,
+            ),
+            (
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                d1.clone(),
+                false,
+            ),
+        ] {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: d0.clone(),
+                len: applied.len(),
+                info: 0x03,
+                ..Default::default()
+            });
+            let mut mode = StreamMode::new(Box::new(UvcMode {
+                handle: None,
+                unit: 14,
+                selector,
+                restore: d0.clone(),
+                applied,
+                armed,
+                active: true,
+                record: None,
+                _lock: None,
+            }));
+            assert!(!mode.can_rearm_face_auth_d1());
+            assert_eq!(
+                mode.rearm_face_auth_d1_once(&mut || Ok(())),
+                FaceAuthRearmOutcome::NotApplicable
+            );
+            assert!(fake_camera::log().is_empty());
+            std::mem::forget(mode);
+        }
+
+        // 5. Check-to-write race: guard permits early check (before get_cur)
+        //    and refuses on the immediate pre-SET_CUR check -> zero SET_CUR writes.
+        {
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: d0.clone(),
+                len: 9,
+                info: 0x03,
+                ..Default::default()
+            });
+            let mut mode = StreamMode::new(Box::new(UvcMode {
+                handle: None,
+                unit: 14,
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                restore: d0.clone(),
+                applied: d1.clone(),
+                armed: true,
+                active: true,
+                record: None,
+                _lock: None,
+            }));
+            let mut guard_calls = 0usize;
+            let outcome = mode.rearm_face_auth_d1_once(&mut || {
+                guard_calls += 1;
+                if guard_calls == 1 {
+                    Ok(())
+                } else {
+                    Err("privacy engaged during get_cur".into())
+                }
+            });
+            assert_eq!(
+                outcome,
+                FaceAuthRearmOutcome::Refused("privacy engaged during get_cur".into())
+            );
+            assert_eq!(
+                guard_calls, 2,
+                "must re-check guard immediately before SET_CUR"
+            );
+            assert_eq!(fake_camera::current(), d0);
+            assert!(
+                !fake_camera::log()
+                    .iter()
+                    .any(|r| matches!(r, fake_camera::Request::Set(_))),
+                "zero SET_CUR writes when pre-write guard flips"
+            );
+            std::mem::forget(mode);
+        }
+    }
+
+    #[test]
+    fn recover_pending_write_restores_allowlisted_vendor_ir_led_fallbacks() {
+        use crate::emitter_journal as journal;
+
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("vendor-fallback-crash-recovery");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        // 1. SunplusIT isolated IR LED (unit 5 sel 0x02): interrupted at 0x65 -> restores 0x00.
+        {
+            let desc = synthetic_xu_descriptor(&[(
+                5,
+                crate::uvc_descriptor::SUNPLUS_IR_LED_XU,
+                &[1 << 1],
+            )]);
+            let id = identity_from_fixture(&desc, 0, 0x1BCF, 0x28C4, "sunplus-crash-rec");
+            let record = journal::PendingWrite {
+                schema_version: journal::SCHEMA_VERSION,
+                engine_version: env!("CARGO_PKG_VERSION").into(),
+                descriptor_sha256: journal::fingerprint(&id),
+                usb_id: id.usb_id(),
+                interface_number: id.interface_number,
+                unit: 5,
+                selector: crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+                len: 1,
+                original: journal::to_hex(&[0x00]),
+                attempted: journal::to_hex(&[crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON]),
+                restore_attempts: 0,
+                boot_id: Some("00000000-0000-0000-0000-000000000000".into()),
+                pid: Some(0),
+                serial: id.serial.clone(),
+                usb_devpath: id.usb_devpath.clone(),
+            };
+            let path = journal::save(&record).expect("save SunplusIT pending write");
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![crate::uvc_descriptor::SUNPLUS_IR_LED_AUTO_ON],
+                len: 1,
+                info: 0x03,
+                ..Default::default()
+            });
+            let outcome = recover_pending_write_locked(-1, &id);
+            assert_eq!(
+                outcome,
+                RecoveryOutcome::Restored {
+                    unit: 5,
+                    selector: crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+                }
+            );
+            assert_eq!(fake_camera::current(), vec![0x00]);
+            assert!(
+                !path.exists(),
+                "resolved SunplusIT journal record must be removed"
+            );
+        }
+
+        // 2. Realtek Mirametrix IR LED (unit 6 sel 0x0E): interrupted at [0x02, 0x20] -> restores [0x01, 0x20].
+        {
+            let desc = synthetic_xu_descriptor(&[(
+                6,
+                crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                &[0x00, 1 << (0x0E - 9)],
+            )]);
+            let id = identity_from_fixture(&desc, 0, 0x0BDA, 0x58F4, "realtek-crash-rec");
+            let record = journal::PendingWrite {
+                schema_version: journal::SCHEMA_VERSION,
+                engine_version: env!("CARGO_PKG_VERSION").into(),
+                descriptor_sha256: journal::fingerprint(&id),
+                usb_id: id.usb_id(),
+                interface_number: id.interface_number,
+                unit: 6,
+                selector: crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+                len: 2,
+                original: journal::to_hex(&[0x01, 0x20]),
+                attempted: journal::to_hex(&[0x02, 0x20]),
+                restore_attempts: 0,
+                boot_id: Some("00000000-0000-0000-0000-000000000000".into()),
+                pid: Some(0),
+                serial: id.serial.clone(),
+                usb_devpath: id.usb_devpath.clone(),
+            };
+            let path = journal::save(&record).expect("save Realtek pending write");
+            let _fake = fake_camera::install(fake_camera::Camera {
+                current: vec![0x02, 0x20],
+                len: 2,
+                info: 0x03,
+                ..Default::default()
+            });
+            let outcome = recover_pending_write_locked(-1, &id);
+            assert_eq!(
+                outcome,
+                RecoveryOutcome::Restored {
+                    unit: 6,
+                    selector: crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+                }
+            );
+            assert_eq!(fake_camera::current(), vec![0x01, 0x20]);
+            assert!(
+                !path.exists(),
+                "resolved Realtek journal record must be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_guid_across_distinct_units_fails_closed_everywhere() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("dup-guid-fail-closed");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+
+        struct DupGuidCase {
+            label: &'static str,
+            unit_a: u8,
+            unit_b: u8,
+            guid: [u8; 16],
+            bm: &'static [u8],
+            selector: u8,
+        }
+        let cases = [
+            DupGuidCase {
+                label: "MS_CAMERA_CONTROL_XU",
+                unit_a: 8,
+                unit_b: 14,
+                guid: crate::uvc_descriptor::MS_CAMERA_CONTROL_XU,
+                bm: &[1 << 5],
+                selector: crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+            },
+            DupGuidCase {
+                label: "SUNPLUS_IR_LED_XU",
+                unit_a: 5,
+                unit_b: 9,
+                guid: crate::uvc_descriptor::SUNPLUS_IR_LED_XU,
+                bm: &[1 << 1],
+                selector: crate::uvc_descriptor::SUNPLUS_IR_LED_SELECTOR,
+            },
+            DupGuidCase {
+                label: "REALTEK_ISP_EXT_XU",
+                unit_a: 6,
+                unit_b: 10,
+                guid: crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                bm: &[0x00, 1 << (0x0E - 9)],
+                selector: crate::uvc_descriptor::REALTEK_MIRAMETRIX_IR_LED_SELECTOR,
+            },
+        ];
+
+        for DupGuidCase {
+            label,
+            unit_a,
+            unit_b,
+            guid,
+            bm,
+            selector,
+        } in cases
+        {
+            let desc = synthetic_xu_descriptor(&[(unit_a, guid, bm), (unit_b, guid, bm)]);
+            let id = identity_from_fixture(&desc, 0, 0x1234, 0x5678, label);
+            for unit in [unit_a, unit_b] {
+                assert_eq!(
+                    documented_emitter_kind(&id, unit, selector),
+                    None,
+                    "{label}: duplicate GUID on unit {unit} must fail closed"
+                );
+                assert_eq!(
+                    emitter_kind_for_apply(&id, unit, selector),
+                    None,
+                    "{label}: emitter_kind_for_apply on unit {unit} must fail closed"
+                );
+                assert!(
+                    !control_is_documented(
+                        &id,
+                        &EmitterControl {
+                            unit,
+                            selector,
+                            payload: vec![1],
+                        }
+                    ),
+                    "{label}: control_is_documented on unit {unit} must fail closed"
+                );
+            }
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let err = discover_with_measurements(
+                -1,
+                &id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("duplicate GUID must fail closed in discovery");
+            assert!(
+                matches!(err, DiscoveryError::NoMicrosoftXu { .. }),
+                "{label}: expected NoMicrosoftXu, got {err:?}"
+            );
+            assert!(
+                fake_camera::log().is_empty(),
+                "{label}: zero ioctls permitted on duplicate GUID"
+            );
+        }
+    }
+
+    #[test]
+    fn ms_xu_precedence_survives_colliding_vendor_unit_unsafe_target() {
+        let _lock = env_guard();
+        let fixture = ConfigurationFixture::new("ms-xu-over-unsafe-vendor");
+        let _state = EnvGuard::set("IRLUME_STATE_DIR", &fixture.root);
+        let _locks = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &fixture.root);
+        let _conf = EnvGuard::set(
+            "IRLUME_IR_EMITTER_CONF",
+            fixture.root.join("ir_emitter.conf"),
+        );
+
+        // Clean MS-XU on unit 8 sel 0x06 + colliding Realtek ISP Ext and denylisted
+        // Sonix XU both on unit 6 sel 0x0E.
+        let desc = synthetic_xu_descriptor(&[
+            (8, crate::uvc_descriptor::MS_CAMERA_CONTROL_XU, &[1 << 5]),
+            (
+                6,
+                crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                &[0x00, 1 << (0x0E - 9)],
+            ),
+            (
+                6,
+                crate::xu_safety::SONIX_VENDOR_XU,
+                &[0x00, 1 << (0x0E - 9)],
+            ),
+        ]);
+        let id = identity_from_fixture(&desc, 0, 0x5986, 0x1141, "ms-over-unsafe-vendor");
+        let d0 = vec![1, 1, 1, 0, 0, 0, 0, 0, 0];
+        let d1 = vec![1, 1, 2, 0, 0, 0, 0, 0, 0];
+
+        // 1. When MS-XU unit 8 succeeds, colliding unit 6 must NOT block discovery.
+        {
+            let mut controls = std::collections::BTreeMap::new();
+            controls.insert(
+                (8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+                fake_camera::ControlState {
+                    current: d0.clone(),
+                    len: 9,
+                    info: 0x03,
+                    def: d0.clone(),
+                    max: vec![1, 1, 3, 0, 0, 0, 0, 0, 0],
+                    min: vec![0; 9],
+                    res: vec![0; 9],
+                },
+            );
+            let _fake = fake_camera::install(fake_camera::Camera {
+                controls,
+                ..Default::default()
+            });
+            let mut measure = || {
+                let cur =
+                    fake_camera::current_for(8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION);
+                if cur == d1 {
+                    Some(optical_burst(&[
+                        10.0, 40.0, 11.0, 41.0, 9.0, 39.0, 10.0, 40.0,
+                    ]))
+                } else {
+                    Some(optical_burst(&[10.0; 8]))
+                }
+            };
+            let outcome = discover_with_measurements(-1, &id, &mut measure, &mut || Ok(()))
+                .expect("valid MS-XU unit 8 must succeed despite colliding vendor unit 6");
+            let DiscoveryOutcome::Applied(discovered) = outcome else {
+                panic!("expected Applied, got {outcome:?}");
+            };
+            assert_eq!(discovered.control().unit, 8);
+            assert_eq!(discovered.kind(), DocumentedEmitterKind::MsFaceAuth);
+            assert!(
+                !fake_camera::targets().iter().any(|&(u, _, _)| u == 6),
+                "unit 6 must never be touched when MS-XU unit 8 succeeds"
+            );
+            discovered.finish(&id).expect("commit MS-XU");
+        }
+
+        // 2. When MS-XU unit 8 is NotUsable, fallback surfaces UnsafeTarget for unit 6 with zero writes to unit 6.
+        {
+            let mut controls = std::collections::BTreeMap::new();
+            controls.insert(
+                (8, crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION),
+                fake_camera::ControlState {
+                    current: d0.clone(),
+                    len: 9,
+                    info: 0x01, // GET only -> NotUsable
+                    def: d0.clone(),
+                    max: vec![1, 1, 3, 0, 0, 0, 0, 0, 0],
+                    min: vec![0; 9],
+                    res: vec![0; 9],
+                },
+            );
+            let _fake = fake_camera::install(fake_camera::Camera {
+                controls,
+                ..Default::default()
+            });
+            let err = discover_with_measurements(
+                -1,
+                &id,
+                &mut || Some(SetupMeasurement::optical(10.0)),
+                &mut || Ok(()),
+            )
+            .expect_err("after MS-XU fails, colliding vendor unit must report UnsafeTarget");
+            assert!(
+                matches!(
+                    err,
+                    DiscoveryError::UnsafeTarget(
+                        crate::xu_safety::UnsafeXuTarget::SonixVendorXu { .. }
+                    )
+                ),
+                "{err:?}"
+            );
+            assert!(
+                !fake_camera::targets().iter().any(|&(u, _, _)| u == 6),
+                "zero ioctls permitted to colliding unit 6"
+            );
+        }
+    }
+
+    #[test]
+    fn realtek_mirametrix_payload_handles_binary_and_variable_levels() {
+        // Binary on/off firmware (GET_DEF[1] == 0, GET_MAX[1] == 0) preserves level 0.
+        assert_eq!(
+            realtek_mirametrix_ir_led_payload(&[0x01, 0x00], &[0x03, 0x00]),
+            Ok(vec![0x02, 0x00])
+        );
+        // Variable-intensity firmware whose default is 0 falls back to GET_MAX[1].
+        assert_eq!(
+            realtek_mirametrix_ir_led_payload(&[0x01, 0x00], &[0x03, 0x64]),
+            Ok(vec![0x02, 0x64])
+        );
+        // Default level above max fails closed.
+        assert!(realtek_mirametrix_ir_led_payload(&[0x01, 0x70], &[0x03, 0x64]).is_err());
     }
 }

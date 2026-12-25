@@ -449,17 +449,10 @@ pub fn check_identity_write_allowed(
 mod tests {
     use super::*;
     use crate::uvc_descriptor::{
-        MSXU_EXPOSURE, MSXU_FACE_AUTHENTICATION, MSXU_IR_TORCH, MSXU_METADATA, MS_CAMERA_CONTROL_XU,
+        MSXU_EXPOSURE, MSXU_FACE_AUTHENTICATION, MSXU_IR_TORCH, MSXU_METADATA,
+        MS_CAMERA_CONTROL_XU, REALTEK_ISP_EXT_XU, SUNPLUS_IR_LED_XU,
     };
 
-    const SUNPLUS_IR_LED_XU: [u8; 16] = [
-        0x91, 0x20, 0x18, 0x52, 0xD0, 0x70, 0xF5, 0x4F, 0xAC, 0xBC, 0x0D, 0x04, 0xCC, 0x5F, 0x5A,
-        0x64,
-    ];
-    const REALTEK_ISP_XU: [u8; 16] = [
-        0x5A, 0x10, 0xB8, 0x26, 0x13, 0x07, 0x70, 0x48, 0x97, 0x9D, 0xDA, 0x79, 0x44, 0x4B, 0xB6,
-        0x8E,
-    ];
     const LOGITECH_VENDOR_XU: [u8; 16] = [
         0x6A, 0xD1, 0x49, 0x2C, 0xB8, 0x32, 0x85, 0x44, 0x3E, 0xA8, 0x64, 0x3A, 0x15, 0x23, 0x62,
         0xF2,
@@ -512,7 +505,7 @@ mod tests {
             "{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}"
         );
         assert_eq!(
-            format_guid_le(&REALTEK_ISP_XU),
+            format_guid_le(&REALTEK_ISP_EXT_XU),
             "{26B8105A-0713-4870-979D-DA79444BB68E}"
         );
     }
@@ -734,7 +727,7 @@ mod tests {
         // Realtek ISP XU selector 0x0E (Mirametrix IR LED) and shutter controls.
         for selector in [0x0D, 0x0E, 0x10] {
             assert_eq!(
-                check_emitter_write_allowed(0x5986, 0x1141, &REALTEK_ISP_XU, selector),
+                check_emitter_write_allowed(0x5986, 0x1141, &REALTEK_ISP_EXT_XU, selector),
                 Ok(())
             );
         }

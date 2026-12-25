@@ -790,6 +790,8 @@ APPARMOR_RUNTIME_RULES=(
   # Camera classification reads the media graph to tell a node's role
   # without opening it (#428); without the rule it falls back to opening.
   "/dev/media[0-9]* r,"
+  # Passive Lenovo SMBIOS Type 11 camera privacy shutter hint (read-only).
+  "/sys/firmware/dmi/entries/11-0/raw r,"
   "/ r,"
   "/var/ r,"
   "/var/lib/ r,"

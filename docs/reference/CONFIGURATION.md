@@ -73,6 +73,7 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 | `IRLUME_RGB_DEVICE`, `IRLUME_IR_DEVICE` | Explicit camera-pair device nodes; both must be set. | auto |
 | `IRLUME_IR_EMITTER` | Emitter override: `off`, or `unit:selector:b,b,...` (decimal or `0x` hex bytes). Validated against the USB descriptor, applied once per camera per process, bypasses `ir_emitter.conf`. | conf, else known-module table |
 | `IRLUME_IR_EMITTER_CONF` | Alternate path for `ir_emitter.conf`. | `/var/lib/irlume/ir_emitter.conf` |
+| `IRLUME_IR_FACEAUTH_REARM` | Set `0` to disable the once-per-stream-epoch first-frame `MSXU_FACE_AUTHENTICATION` D1 re-arm workaround on `640x360` at `<= 15 fps` IR streams (some Realtek firmware drops a pre-`STREAMON` D1 strobe until re-issued once after the first frame arrives; re-checks privacy, lease, and `#159` safety without changing the saved restore bytes). | on |
 | `IRLUME_LOG_EMITTER_WRITES` | Set `1` to log each emitter read/write and undo-record event with node name and returned bytes. | off |
 | `IRLUME_RGB_MOIRE_MAX` | Per-camera ceiling for the screen-replay moire cue. | `28` |
 | `IRLUME_RGB_FIXED_FRAMERATE` | Set `0` to leave `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched (useful if a very dim RGB-only setup prefers longer exposures over frame rate). | on |
@@ -143,8 +144,8 @@ sudo irlume ir-setup
 
 How `ir-setup` protects your hardware:
 
-- Addresses only Microsoft's documented camera-control extension unit and selectors advertised in the camera's USB descriptor.
-- Builds payloads strictly from the camera's own control defaults or advertised interface modes (never invented byte patterns).
+- Addresses Microsoft's documented camera-control extension unit first, and only when it is absent or yields no working emitter control checks two explicitly allowlisted, isolated vendor IR LED controls (SunplusIT `{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}` selector `0x02` and Realtek ISP Extended `{26B8105A-0713-4870-979D-DA79444BB68E}` selector `0x0E`) after verifying exact GUID, `bmControls` bit, `#159` safety denylist, `GET_LEN`, and `GET_INFO`.
+- Builds payloads from the camera's own control defaults or advertised capabilities (Microsoft XU `GET_DEF`/`GET_MAX` and Realtek ISP Extended `GET_DEF`/`GET_MAX`), or uses the vendor-documented fixed toggle byte (`0x65`) for SunplusIT IR LED selector `0x02` (never guessed byte patterns).
 - Accepts a control only when frames brighten on apply and dim again on restore. Stops immediately on any camera error or dropped frame without retrying other controls.
 - Saves an undo record in `/var/lib/irlume/ir-emitter-journal/` before writing and clears it only after verifying the original bytes read back. After a crash or power loss, the next capture restores those bytes; `irlume doctor` reports any pending undo record (including under `IRLUME_IR_EMITTER=off`).
 - Records only which control worked, never raw payload bytes, so future captures rebuild values from the camera.

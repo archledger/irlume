@@ -7,6 +7,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add safe hardware interoperability upgrades for vendor IR emitters and
+  privacy shutters: descriptor-checked fallback in `irlume ir-setup` and
+  `ir_emitter.conf` persistence for the isolated SunplusIT IR LED
+  (`{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}` selector `0x02`) and Realtek ISP
+  Extended Mirametrix IR LED (`{26B8105A-0713-4870-979D-DA79444BB68E}` selector
+  `0x0E`) controls when Microsoft's camera-control XU is absent or unusable
+  (always gated by exact GUID, unique `bUnitID`/GUID, `bmControls`, `#159`
+  safety denylist, `GET_LEN`, `GET_INFO`, journaled undo and crash recovery,
+  and optical lift), a once-per-stream-epoch first-frame
+  `MSXU_FACE_AUTHENTICATION` D1 re-arm workaround on `640x360` at `<= 15 fps`
+  IR streams (`IRLUME_IR_FACEAUTH_REARM=0` rollback valve), and read-only
+  passive Lenovo SMBIOS Type 11 camera shutter detection
+  (`CAM_ST_NO`/`ME`/`EL`/`EA`, with matching AppArmor read rules) surfacing
+  advisory guidance in `irlume doctor` and `Error::PrivacyShutter` without
+  relaxing live `V4L2_CID_PRIVACY` checks.
+
 - Add additive `startup_ms`, `ae_warmup_frames`, and `ae_warmup_ms` timing
   fields to `CameraStreamRateEvidence` (`irlume camera diagnostics` human output,
   `--compare-formats` summaries, `--json`, `schemas/machine-api-v1.schema.json`,

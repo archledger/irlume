@@ -1092,6 +1092,21 @@ pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Rep
     }
 }
 
+pub(crate) fn format_smbios_shutter_line(
+    shutter: Option<irlume_camera::SmbiosCameraShutter>,
+) -> Option<String> {
+    let shutter = shutter?;
+    let detail = match shutter.privacy_refusal_hint() {
+        Some(hint) => format!(
+            "{} ({}); if capture is refused by V4L2_CID_PRIVACY, {hint}",
+            shutter.label(),
+            shutter.token()
+        ),
+        None => format!("{} ({})", shutter.label(), shutter.token()),
+    };
+    Some(format!("[doctor] firmware privacy shutter hint: {detail}"))
+}
+
 pub(crate) fn doctor_run(
     report: &mut crate::doctor_report::Report,
     args: &[String],
@@ -1408,6 +1423,9 @@ pub(crate) fn doctor_run(
         "[doctor] experimental split pairs: {}",
         split::experimental_status_line()
     );
+    if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
+        dout!(report, "{line}");
+    }
 
     // --- IR node access for the no-records YUYV class (#1069) --------------
     // A descriptor-attested YUYV IR camera without per-frame illumination
@@ -2158,5 +2176,33 @@ mod model_cache_report_tests {
 
         let (state, _) = format_model_cache_status(&ModelCacheStatus::Unknown);
         assert_eq!(state, State::Unknown);
+    }
+
+    #[test]
+    fn format_smbios_shutter_line_covers_all_variants() {
+        use super::format_smbios_shutter_line;
+        use irlume_camera::SmbiosCameraShutter;
+
+        assert_eq!(format_smbios_shutter_line(None), None);
+
+        let none_line = format_smbios_shutter_line(Some(SmbiosCameraShutter::None))
+            .expect("CAM_ST_NO still reports the parsed firmware token");
+        assert!(none_line.contains("CAM_ST_NO"));
+        assert!(!none_line.contains("V4L2_CID_PRIVACY"));
+
+        let mech_line = format_smbios_shutter_line(Some(SmbiosCameraShutter::Mechanical))
+            .expect("CAM_ST_ME emits advisory hint");
+        assert!(mech_line.contains("CAM_ST_ME"));
+        assert!(mech_line.contains("slide the physical camera shutter open"));
+
+        let elec_line = format_smbios_shutter_line(Some(SmbiosCameraShutter::Electronic))
+            .expect("CAM_ST_EL emits advisory hint");
+        assert!(elec_line.contains("CAM_ST_EL"));
+        assert!(elec_line.contains("toggle the keyboard camera privacy key or shutter switch"));
+
+        let auto_line = format_smbios_shutter_line(Some(SmbiosCameraShutter::ElectronicAuto))
+            .expect("CAM_ST_EA emits advisory hint");
+        assert!(auto_line.contains("CAM_ST_EA"));
+        assert!(auto_line.contains("toggle the keyboard camera privacy key or shutter switch"));
     }
 }

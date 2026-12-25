@@ -23,8 +23,8 @@ authors:
 repository-code: "https://github.com/archledger/irlume"
 url: "https://github.com/archledger/irlume"
 license: GPL-3.0-or-later
-version: 0.19.1
-date-released: 2026-12-23
+version: 0.20.0
+date-released: 2026-12-24
 keywords:
   - face-authentication
   - infrared

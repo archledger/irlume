@@ -69,7 +69,9 @@ pub mod ir_metadata;
 pub mod ir_roi;
 mod ir_target;
 pub mod sensor_mount;
+pub mod smbios_shutter;
 pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, IrTargetError};
+pub use smbios_shutter::{smbios_camera_shutter, SmbiosCameraShutter};
 mod hostfs;
 pub mod lease;
 mod lifecycle;
@@ -2526,6 +2528,27 @@ fn is_privacy_shutter_engaged(error: &std::io::Error) -> bool {
         .is_some_and(|refusal| refusal.engaged)
 }
 
+/// Append a passive Lenovo SMBIOS Type 11 shutter hint when the live
+/// `V4L2_CID_PRIVACY` check already refused capture. Advisory only: never
+/// relaxes or overrides the live kernel privacy verdict.
+fn enrich_privacy_shutter_message(
+    message: String,
+    shutter: Option<smbios_shutter::SmbiosCameraShutter>,
+) -> String {
+    let Some(hint) = shutter.and_then(smbios_shutter::SmbiosCameraShutter::privacy_refusal_hint)
+    else {
+        return message;
+    };
+    format!("{message} ({hint})")
+}
+
+fn privacy_shutter_error(message: String) -> Error {
+    Error::PrivacyShutter(enrich_privacy_shutter_message(
+        message,
+        smbios_shutter::advisory_smbios_camera_shutter(),
+    ))
+}
+
 /// The typed error for a refused privacy check (ADR-0030 §5): an engaged
 /// shutter is `Error::PrivacyShutter`, so the daemon can name it; an
 /// unreadable control is the camera being unusable.
@@ -2538,7 +2561,7 @@ fn privacy_refusal_error(
     privacy_permits_ir_capture(observed).map_err(|why| {
         let message = format!("{device}: {stage}: {why}");
         if engaged {
-            Error::PrivacyShutter(message)
+            privacy_shutter_error(message)
         } else {
             Error::CameraUnavailable(message)
         }
@@ -6308,6 +6331,7 @@ struct PairedRateCompletion {
     startup_flush_settled: bool,
 }
 
+#[cfg(test)]
 fn establish_concurrent_rate_with_obs_hooks<
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
@@ -6317,6 +6341,27 @@ fn establish_concurrent_rate_with_obs_hooks<
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
     on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
+) -> std::io::Result<()> {
+    establish_concurrent_rate_with_obs_hooks_and_flush(
+        primary,
+        secondary,
+        cancelled,
+        on_primary_dequeue,
+        on_secondary_dequeue,
+        false,
+    )
+}
+
+fn establish_concurrent_rate_with_obs_hooks_and_flush<
+    A: ValidatedStream + Send,
+    B: ValidatedStream + Send,
+>(
+    primary: &mut TrackedStream<A>,
+    secondary: &mut TrackedStream<B>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
+    on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
+    force_secondary_flush: bool,
 ) -> std::io::Result<()> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
@@ -6332,7 +6377,10 @@ fn establish_concurrent_rate_with_obs_hooks<
     primary.clear_retained_probe_frames();
     secondary.clear_retained_probe_frames();
     let primary_pass1_flush = pass1_startup_flush_override(primary, primary_primed_parked);
-    let secondary_pass1_flush = pass1_startup_flush_override(secondary, secondary_primed_parked);
+    let secondary_pass1_flush = pass1_startup_flush_override(secondary, secondary_primed_parked)
+        .or_else(|| {
+            force_secondary_flush.then(|| rate_gate::startup_flush(secondary.rate_config.role()))
+        });
     let (preparation, primary_parked, secondary_parked) = establish_paired_rate_pass(
         primary,
         secondary,
@@ -7317,7 +7365,7 @@ fn map_io(device: &str, e: std::io::Error) -> Error {
     // An engaged shutter is its own cause (ADR-0030 §5); an unreadable
     // privacy control falls through to the hardware arms below.
     if is_privacy_shutter_engaged(&e) {
-        return Error::PrivacyShutter(format!("{device}: {e}"));
+        return privacy_shutter_error(format!("{device}: {e}"));
     }
     use std::io::ErrorKind;
     match mmap_capture::source_io(&e).raw_os_error() {
@@ -8343,7 +8391,7 @@ fn enable_ir_emitter_privacy_bounded(
         if let Some(error) = stopped {
             error
         } else if shutter_engaged.get() {
-            Error::PrivacyShutter(message)
+            privacy_shutter_error(message)
         } else {
             Error::CameraUnavailable(message)
         }
@@ -10457,7 +10505,7 @@ impl RgbCamera {
         // per-USB-device open lock so sibling RGB/IR opens never interleave
         // EP0 controls or open a duplicate fd.
         if matches!(privacy_state(&dev), Ok(Some(true))) {
-            return Err(Error::PrivacyShutter(format!(
+            return Err(privacy_shutter_error(format!(
                 "{device}: hardware privacy switch is ON"
             )));
         }
@@ -13709,6 +13757,7 @@ impl IrCamera {
         };
         let emitter_ms = emitter_started.elapsed().as_millis();
         let setup_duration = session_started.elapsed();
+        let faceauth_rearm_pending = IrSession::should_rearm_faceauth_on_first_frame(self, &mode);
         // Install the producer-first owner before any operation can STREAMON.
         // Every warm-up/fill error now follows the same cleanup as success.
         let mut session = IrSession {
@@ -13716,6 +13765,7 @@ impl IrCamera {
             stream,
             epoch_sound_baseline: 0,
             setup_duration,
+            faceauth_rearm_pending,
             pending_roi_settle_sensor_bbox: None,
             dec: IrDecoder::new(self.pix, self.quantization),
             content: self
@@ -13740,6 +13790,7 @@ impl IrCamera {
             let _timing = control.stage(Stage::Warmup);
             startup.warm_up(&self.device, &mut session.stream, &control.progress)?;
         }
+        session.rearm_face_auth_after_first_frame_if_needed();
         let warmup_ms = warmup_started.elapsed().as_millis();
         // Rate establishment internally discards more frames than the metadata
         // ring can hold. Drain those records now, after the fill, so buffers are
@@ -13927,6 +13978,74 @@ fn begin_ir_burst_metadata(meta: &mut Option<ir_metadata::IlluminationLog>, has_
     }
 }
 
+const IR_FACEAUTH_REARM_ENV: &str = "IRLUME_IR_FACEAUTH_REARM";
+
+fn faceauth_first_frame_rearm_enabled() -> bool {
+    std::env::var(IR_FACEAUTH_REARM_ENV)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some("0")
+}
+
+/// Whether the Realtek `640x360 @ <=15 fps` first-frame `MSXU_FACE_AUTHENTICATION`
+/// D1 re-arm workaround applies to this negotiated IR stream geometry.
+///
+/// Exact match on `640x360` with frame interval `>= 1/15 s` (`num * 15 >= den`),
+/// matching `RsDMFTIR64.dll` (`CIROutPin::AddSample`) while never firing on
+/// `640x360 @ 30 fps` (NexiGo), `640x400 @ 15 fps` (ASUS), or `340x340 @ 30 fps`
+/// (BRIO).
+pub(crate) fn realtek_640x360_15fps_rearm_applies(
+    width: u32,
+    height: u32,
+    accepted_interval: frame_interval::FrameInterval,
+) -> bool {
+    let (num, den) = accepted_interval.parts();
+    width == 640 && height == 360 && u64::from(num) * 15 >= u64::from(den)
+}
+
+fn rearm_ir_face_auth_d1_once(
+    cam: &IrCamera,
+    mode: &mut ir_emitter::StreamMode,
+    control: &capture_control::CaptureControl,
+) {
+    let outcome = mode.rearm_face_auth_d1_once(&mut || {
+        cam.lease
+            .require_endpoint(&cam.device)
+            .map_err(|error| error.to_string())?;
+        privacy_permits_ir_capture(privacy_state(&cam.dev))?;
+        control.check().map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    match outcome {
+        ir_emitter::FaceAuthRearmOutcome::Rearmed => {
+            irlume_common::dlog!(
+                "[ir-emitter] {}: re-armed MSXU_FACE_AUTHENTICATION D1 after first 640x360<=15fps frame",
+                camera_text(&cam.device)
+            );
+        }
+        ir_emitter::FaceAuthRearmOutcome::NotApplicable => {}
+        ir_emitter::FaceAuthRearmOutcome::Displaced => {
+            irlume_common::dlog!(
+                "[ir-emitter] {}: skipped first-frame FaceAuth D1 re-arm because another writer changed the control",
+                camera_text(&cam.device)
+            );
+        }
+        ir_emitter::FaceAuthRearmOutcome::Refused(why) => {
+            irlume_common::dlog!(
+                "[ir-emitter] {}: refused first-frame FaceAuth D1 re-arm: {why}",
+                camera_text(&cam.device)
+            );
+        }
+        ir_emitter::FaceAuthRearmOutcome::Failed(why) => {
+            irlume_common::dlog!(
+                "[ir-emitter] {}: first-frame FaceAuth D1 re-arm failed (non-fatal): {why}",
+                camera_text(&cam.device)
+            );
+        }
+    }
+}
+
 /// A running IR stream with its emitter lit.
 pub struct IrSession<'a> {
     cam: &'a IrCamera,
@@ -13941,6 +14060,11 @@ pub struct IrSession<'a> {
     /// Wall-clock duration spent arming this session before stream `STREAMON`
     /// (buffer allocation, metadata queue open, and emitter enable).
     setup_duration: std::time::Duration,
+    /// Armed once per stream epoch when this session runs `640x360 @ <=15 fps`
+    /// with an active `MSXU_FACE_AUTHENTICATION` D1 write owned by `_mode`, so
+    /// the D1 strobe is re-issued strictly once after the first sound frame of
+    /// the epoch arrives (cleared on fire, privacy teardown, or `recover()`).
+    faceauth_rearm_pending: bool,
     /// Single-use raw sensor normalized bbox `[x0, y0, x1, y1]` recorded when
     /// [`Self::apply_face_roi`] returns [`ir_roi::RoiApplyOutcome::Applied`]
     /// and consumed by the immediately following [`drain_pair_for_roi_settle`]
@@ -14007,6 +14131,27 @@ impl Drop for IrSession<'_> {
 }
 
 impl IrSession<'_> {
+    fn should_rearm_faceauth_on_first_frame(cam: &IrCamera, mode: &ir_emitter::StreamMode) -> bool {
+        faceauth_first_frame_rearm_enabled()
+            && realtek_640x360_15fps_rearm_applies(cam.width, cam.height, cam.accepted_interval)
+            && mode.can_rearm_face_auth_d1()
+    }
+
+    fn rearm_face_auth_after_first_frame_if_needed(&mut self) {
+        if !self.faceauth_rearm_pending {
+            return;
+        }
+        if self.stream.privacy_refused() {
+            self.faceauth_rearm_pending = false;
+            return;
+        }
+        if self.stream.sound_observations <= self.epoch_sound_baseline {
+            return;
+        }
+        self.faceauth_rearm_pending = false;
+        rearm_ir_face_auth_d1_once(self.cam, &mut self._mode, &self.stream.control);
+    }
+
     pub(crate) fn disable_rate_amortization(&mut self) {
         self.stream.disable_rate_amortization();
     }
@@ -14140,6 +14285,7 @@ impl IrSession<'_> {
             return Err(self.stop_after_privacy_refusal(refusal));
         }
         result?;
+        self.rearm_face_auth_after_first_frame_if_needed();
         let (stamp, stats) = match observed {
             Some((stamp, stats)) => (Some(stamp), stats),
             None => (None, None),
@@ -14182,6 +14328,7 @@ impl IrSession<'_> {
             self.stream.clear_retained_probe_frames();
             return result;
         }
+        self.rearm_face_auth_after_first_frame_if_needed();
         if !ir_drain_post_emitter_ok(emitter_before, require_emitter, || {
             self._mode.still_active()
         }) {
@@ -14228,6 +14375,7 @@ impl IrSession<'_> {
         }
         self._metadata_opt_in = None;
         self._zoom_restore = None;
+        self.faceauth_rearm_pending = false;
         self.pending_roi_settle_sensor_bbox = None;
         self._roi.restore_after_privacy_refusal();
         self._mode = ir_emitter::StreamMode::inert();
@@ -14291,6 +14439,11 @@ impl IrSession<'_> {
         if self.cam.format_evidence.is_some() && !emitter_before {
             self.stream.clear_retained_probe_frames();
         }
+        self.rearm_face_auth_after_first_frame_if_needed();
+        let cam = self.cam;
+        let epoch_sound_baseline = self.epoch_sound_baseline;
+        let faceauth_rearm_pending = &mut self.faceauth_rearm_pending;
+        let mode = &mut self._mode;
         let stream = &mut self.stream;
         let dec = &mut self.dec;
         let content = &mut self.content;
@@ -14425,6 +14578,13 @@ impl IrSession<'_> {
             }
             means.push(data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64);
             frames.push(data);
+            if *faceauth_rearm_pending
+                && !stream.privacy_refused()
+                && stream.sound_observations > epoch_sound_baseline
+            {
+                *faceauth_rearm_pending = false;
+                rearm_ir_face_auth_d1_once(cam, mode, &stream.control);
+            }
             // Early exit on a decided plateau: once the plateau-setting CLEAN,
             // camera-lit anchor is two frames behind the head with no later
             // clean lit (or lagging unclassified) frame improving beyond the
@@ -14925,6 +15085,7 @@ impl IrSession<'_> {
     /// grace window returned dark IR frames.
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
     pub fn recover(&mut self) -> irlume_common::Result<()> {
+        self.faceauth_rearm_pending = false;
         self.pending_roi_settle_sensor_bbox = None;
         self.stream.control.check()?;
         self.cam
@@ -15061,6 +15222,8 @@ impl IrSession<'_> {
         self.lit = lit;
         self.epoch_sound_baseline = self.stream.sound_observations;
         self.setup_duration = recover_setup_started.elapsed();
+        self.faceauth_rearm_pending =
+            Self::should_rearm_faceauth_on_first_frame(self.cam, &self._mode);
         self.stream.control.check()
     }
 
@@ -15349,6 +15512,23 @@ where
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
 {
+    let mut noop_ir = |_phase: DequeuePhase, _sound_obs: u64| {};
+    run_concurrent_pair_rate_with_hooks(rgb, ir, ir_meta, ir_uvch, rgb_hook, &mut noop_ir, false)
+}
+
+fn run_concurrent_pair_rate_with_hooks<A, B>(
+    rgb: &mut TrackedStream<A>,
+    ir: &mut TrackedStream<B>,
+    ir_meta: &mut Option<ir_metadata::IlluminationLog>,
+    ir_uvch: &mut Option<ir_metadata::UvchTelemetryLog>,
+    rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) -> Option<u64> + Send),
+    ir_first_frame_hook: &mut (dyn FnMut(DequeuePhase, u64) + Send),
+    force_ir_startup_flush: bool,
+) -> std::io::Result<()>
+where
+    A: ValidatedStream + Send,
+    B: ValidatedStream + Send,
+{
     if rgb.rate_window.ready() && ir.rate_window.ready() {
         return Ok(());
     }
@@ -15357,7 +15537,10 @@ where
     let mut rgb_pass_hook = |phase: Option<DequeuePhase>, sound_obs: u64| -> Option<u64> {
         phase.and_then(|phase| rgb_hook(phase, sound_obs))
     };
-    let mut ir_hook = |phase: Option<DequeuePhase>, _sound_obs: u64| -> Option<u64> {
+    let mut ir_hook = |phase: Option<DequeuePhase>, sound_obs: u64| -> Option<u64> {
+        if let Some(phase) = phase {
+            ir_first_frame_hook(phase, sound_obs);
+        }
         if let Some(log) = ir_uvch.as_mut() {
             log.drain();
         }
@@ -15374,12 +15557,13 @@ where
         }
         None
     };
-    establish_concurrent_rate_with_obs_hooks(
+    establish_concurrent_rate_with_obs_hooks_and_flush(
         rgb,
         ir,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         &mut rgb_pass_hook,
         &mut ir_hook,
+        force_ir_startup_flush,
     )
 }
 
@@ -15452,8 +15636,15 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
     fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
         let mut reset_sound_obs: Option<u64> = None;
         let rgb_ae_warmup = self.rgb.cam.ae_warmup as u64;
+        let mut rearmed_in_post_flush = false;
         let rgb_stream = &mut self.rgb.stream;
         let rgb_roi = &mut self.rgb._roi_restore;
+        let ir_cam = self.ir.cam;
+        let ir_control = self.ir.stream.control.clone();
+        let ir_epoch_baseline = self.ir.epoch_sound_baseline;
+        let force_ir_startup_flush = self.ir.faceauth_rearm_pending;
+        let ir_faceauth_rearm_pending = &mut self.ir.faceauth_rearm_pending;
+        let ir_mode = &mut self.ir._mode;
         let ir_stream = &mut self.ir.stream;
         let ir_meta = &mut self.ir.meta;
         let mut rgb_hook = |_phase: DequeuePhase, sound_obs: u64| -> Option<u64> {
@@ -15463,13 +15654,27 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
             }
             None
         };
-        let result = run_concurrent_pair_rate_with_rgb_hook(
+        let mut ir_first_frame_hook = |phase: DequeuePhase, sound_obs: u64| {
+            if *ir_faceauth_rearm_pending && sound_obs > ir_epoch_baseline {
+                *ir_faceauth_rearm_pending = false;
+                if phase == DequeuePhase::PostFlushRetaining {
+                    rearmed_in_post_flush = true;
+                }
+                rearm_ir_face_auth_d1_once(ir_cam, ir_mode, &ir_control);
+            }
+        };
+        let result = run_concurrent_pair_rate_with_hooks(
             rgb_stream,
             ir_stream,
             ir_meta,
             &mut self.ir.uvch_telemetry,
             &mut rgb_hook,
+            &mut ir_first_frame_hook,
+            force_ir_startup_flush,
         );
+        if rearmed_in_post_flush {
+            self.ir.stream.clear_retained_probe_frames();
+        }
         if let Some(reset_obs) = reset_sound_obs {
             self.rgb.apply_post_roi_reset_warmup(reset_obs);
             // Keep RGB and IR aligned on Sample 1 whenever RGB still owes
@@ -20153,27 +20358,13 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
         ) {
             Ok(ir_emitter::DiscoveryOutcome::Applied(found)) => {
                 let encoded = found.control().encode();
-                // The accepted mode rides along for the USB-ID promotion
-                // evidence chain (#565): descriptor, write, read-back, optical
-                // output, restoration, and now WHICH face-authentication mode
-                // the camera took. IR Torch has no per-interface modes to name.
-                let accepted = if found.control().selector
-                    == crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION
-                {
-                    ir_emitter::face_auth_mode_evidence(&found.control().payload)
-                        .map(|evidence| format!("; accepted: {evidence}"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let kind = found.kind();
+                let message =
+                    format_setup_applied_message(&encoded, kind, &found.control().payload);
                 // Confirm, publish, release, in that order. The sequence lives in
                 // `finish` rather than here so it is reachable by a test.
                 found.finish(&id).map_err(Error::Hardware)?;
-                Ok(format!(
-                    "IR emitter enabled: {encoded} on the camera's Microsoft camera-control unit, \
-                 using a value built from what the camera reports about that control \
-                     (saved; future captures rebuild it the same way){accepted}"
-                ))
+                Ok(message)
             }
             Ok(ir_emitter::DiscoveryOutcome::ActiveByDeviceDefault(control)) => {
                 Ok(active_by_device_default_message(&control))
@@ -20185,6 +20376,50 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             )),
         }
     })
+}
+
+fn format_setup_applied_message(
+    encoded: &str,
+    kind: ir_emitter::DocumentedEmitterKind,
+    payload: &[u8],
+) -> String {
+    match kind {
+        ir_emitter::DocumentedEmitterKind::MsFaceAuth => {
+            // The accepted mode rides along for the USB-ID promotion
+            // evidence chain (#565): descriptor, write, read-back, optical
+            // output, restoration, and now WHICH face-authentication mode
+            // the camera took.
+            let accepted = ir_emitter::face_auth_mode_evidence(payload)
+                .map(|evidence| format!("; accepted: {evidence}"))
+                .unwrap_or_default();
+            format!(
+                "IR emitter enabled: {encoded} on the camera's Microsoft camera-control unit, \
+                 using a value built from what the camera reports about that control \
+                 (saved; future captures rebuild it the same way){accepted}"
+            )
+        }
+        ir_emitter::DocumentedEmitterKind::MsIrTorch => {
+            format!(
+                "IR emitter enabled: {encoded} on the camera's Microsoft camera-control unit, \
+                 using a value built from what the camera reports about that control \
+                 (saved; future captures rebuild it the same way)"
+            )
+        }
+        ir_emitter::DocumentedEmitterKind::SunplusIrLed => {
+            format!(
+                "IR emitter enabled: {encoded} on the camera's SunplusIT IR LED unit, \
+                 using the vendor-documented auto-ON toggle byte 0x65 \
+                 (saved; future captures re-apply it after checking the descriptor)"
+            )
+        }
+        ir_emitter::DocumentedEmitterKind::RealtekMirametrixIrLed => {
+            format!(
+                "IR emitter enabled: {encoded} on the camera's Realtek ISP Extended unit, \
+                 using a value built from the control's GET_DEF and GET_MAX replies \
+                 (saved; future captures rebuild it the same way)"
+            )
+        }
+    }
 }
 
 /// Convert an `ir_emitter::discover_with_measurements` error into a user-facing
@@ -41375,6 +41610,325 @@ mod tests {
                 && probe_rgb < probe_ir
                 && probe_ir < probe_drop,
             "negotiated_stream must hold usb_open_lock across privacy and TRY_FMT negotiation"
+        );
+    }
+
+    #[test]
+    fn realtek_640x360_15fps_rearm_predicate_and_env_valve_contract() {
+        let fps15 = frame_interval::FrameInterval::new(1, 15).expect("1/15");
+        let fps10 = frame_interval::FrameInterval::new(1, 10).expect("1/10");
+        let ntsc15 = frame_interval::FrameInterval::new(1001, 15000).expect("1001/15000");
+        let fps30 = frame_interval::FrameInterval::new(1, 30).expect("1/30");
+        let fps16 = frame_interval::FrameInterval::new(1, 16).expect("1/16");
+
+        // Exact 640x360 at <= 15 fps matches.
+        assert!(realtek_640x360_15fps_rearm_applies(640, 360, fps15));
+        assert!(realtek_640x360_15fps_rearm_applies(640, 360, fps10));
+        assert!(realtek_640x360_15fps_rearm_applies(640, 360, ntsc15));
+
+        // Faster frame rates or other IR geometries never match:
+        // NexiGo (640x360@30), ASUS (640x400@15), BRIO (340x340@30), T480 (400x400@15).
+        assert!(!realtek_640x360_15fps_rearm_applies(640, 360, fps30));
+        assert!(!realtek_640x360_15fps_rearm_applies(640, 360, fps16));
+        assert!(!realtek_640x360_15fps_rearm_applies(640, 400, fps15));
+        assert!(!realtek_640x360_15fps_rearm_applies(340, 340, fps30));
+        assert!(!realtek_640x360_15fps_rearm_applies(400, 400, fps15));
+
+        // Rollback valve IRLUME_IR_FACEAUTH_REARM=0 disables the workaround.
+        let _lock = testenv::env_lock();
+        {
+            let _unset = testenv::EnvGuard::unset(IR_FACEAUTH_REARM_ENV);
+            assert!(faceauth_first_frame_rearm_enabled());
+        }
+        {
+            let _off = testenv::EnvGuard::set(IR_FACEAUTH_REARM_ENV, "0");
+            assert!(!faceauth_first_frame_rearm_enabled());
+        }
+        {
+            let _on = testenv::EnvGuard::set(IR_FACEAUTH_REARM_ENV, "1");
+            assert!(faceauth_first_frame_rearm_enabled());
+        }
+
+        // Source-shape invariants: recover() clears before fallible steps and re-evaluates
+        // for the fresh epoch; stop_after_privacy_refusal() clears it.
+        let lib = include_str!("lib.rs");
+        let ir_impl = source_body(lib, "\nimpl IrSession<'_> {");
+        let recover_start = ir_impl
+            .find("\n    pub fn recover(&mut self)")
+            .expect("IrSession::recover");
+        let recover_end = ir_impl[recover_start..]
+            .find("\n    }\n")
+            .expect("recover end");
+        let recover_body = &ir_impl[recover_start..recover_start + recover_end];
+        let clear_pos = recover_body
+            .find("self.faceauth_rearm_pending = false;")
+            .expect("recover clears faceauth_rearm_pending at entry");
+        let rearm_pos = recover_body
+            .find("self.faceauth_rearm_pending =\n            Self::should_rearm_faceauth_on_first_frame(")
+            .expect("recover re-arms faceauth_rearm_pending for new epoch");
+        assert!(clear_pos < rearm_pos);
+
+        let privacy_start = ir_impl
+            .find("\n    fn stop_after_privacy_refusal(&mut self")
+            .expect("IrSession::stop_after_privacy_refusal");
+        let privacy_end = ir_impl[privacy_start..]
+            .find("\n    }\n")
+            .expect("privacy end");
+        let privacy_body = &ir_impl[privacy_start..privacy_start + privacy_end];
+        assert!(privacy_body.contains("self.faceauth_rearm_pending = false;"));
+    }
+
+    #[test]
+    fn smbios_privacy_shutter_hints_enrich_refusal_without_relaxing_v4l2() {
+        fn build_type11(token: &str) -> Vec<u8> {
+            let mut raw = vec![11u8, 5, 0x10, 0x00, 1];
+            raw.extend_from_slice(token.as_bytes());
+            raw.push(0);
+            raw.push(0);
+            raw
+        }
+
+        // Mechanical shutter appends the physical-slider guidance.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dir = sys.join("firmware/dmi/entries/11-0");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("raw"), build_type11("CAM_ST_ME")).unwrap();
+            });
+            assert_eq!(
+                smbios_camera_shutter(),
+                Some(SmbiosCameraShutter::Mechanical)
+            );
+            let err = privacy_refusal_error("/dev/video2", "open", Ok(Some(true)))
+                .expect_err("engaged V4L2_CID_PRIVACY must refuse");
+            match err {
+                Error::PrivacyShutter(msg) => {
+                    assert!(
+                        msg.contains("the hardware privacy shutter is engaged"),
+                        "{msg}"
+                    );
+                    assert!(
+                        msg.contains("slide the physical camera shutter open"),
+                        "{msg}"
+                    );
+                }
+                other => panic!("expected Error::PrivacyShutter, got {other:?}"),
+            }
+        }
+
+        // Electronic and ElectronicAuto append the privacy-key guidance.
+        for (token, expected) in [
+            ("CAM_ST_EL", SmbiosCameraShutter::Electronic),
+            ("CAM_ST_EA", SmbiosCameraShutter::ElectronicAuto),
+        ] {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dir = sys.join("firmware/dmi/entries/11-0");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("raw"), build_type11(token)).unwrap();
+            });
+            assert_eq!(smbios_camera_shutter(), Some(expected));
+            let err = privacy_refusal_error("/dev/video2", "open", Ok(Some(true)))
+                .expect_err("engaged V4L2_CID_PRIVACY must refuse");
+            match err {
+                Error::PrivacyShutter(msg) => {
+                    assert!(
+                        msg.contains("toggle the keyboard camera privacy key or shutter switch"),
+                        "{msg}"
+                    );
+                }
+                other => panic!("expected Error::PrivacyShutter, got {other:?}"),
+            }
+        }
+
+        // CAM_ST_NO NEVER relaxes a live V4L2_CID_PRIVACY refusal or unreadable error.
+        {
+            let _fixture = hostfs::test::fixture_with(|_, sys| {
+                let dir = sys.join("firmware/dmi/entries/11-0");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("raw"), build_type11("CAM_ST_NO")).unwrap();
+            });
+            assert_eq!(smbios_camera_shutter(), Some(SmbiosCameraShutter::None));
+            let engaged = privacy_refusal_error("/dev/video2", "open", Ok(Some(true)))
+                .expect_err("CAM_ST_NO must never relax V4L2_CID_PRIVACY=1");
+            assert!(matches!(engaged, Error::PrivacyShutter(_)), "{engaged:?}");
+            let unreadable = privacy_refusal_error(
+                "/dev/video2",
+                "open",
+                Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            )
+            .expect_err("CAM_ST_NO must never relax unreadable V4L2_CID_PRIVACY");
+            assert!(
+                matches!(unreadable, Error::CameraUnavailable(_)),
+                "{unreadable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_applied_message_names_exact_unit_family_and_gates_face_auth_evidence() {
+        let d1_payload = [1u8, 3, 2, 0, 0, 0, 0, 0, 0];
+
+        let ms_face = format_setup_applied_message(
+            "14:6:0x01,0x03,0x02,0x00,0x00,0x00,0x00,0x00,0x00",
+            ir_emitter::DocumentedEmitterKind::MsFaceAuth,
+            &d1_payload,
+        );
+        assert!(
+            ms_face.contains("Microsoft camera-control unit"),
+            "{ms_face}"
+        );
+        assert!(
+            ms_face.contains("; accepted: interface 0x03 set to D1 (alternative illumination)"),
+            "{ms_face}"
+        );
+
+        let ms_torch = format_setup_applied_message(
+            "14:10:0x02,0x00,0x00,0x00,0x64,0x00,0x00,0x00",
+            ir_emitter::DocumentedEmitterKind::MsIrTorch,
+            &d1_payload,
+        );
+        assert!(
+            ms_torch.contains("Microsoft camera-control unit"),
+            "{ms_torch}"
+        );
+        assert!(!ms_torch.contains("; accepted:"), "{ms_torch}");
+
+        let sunplus = format_setup_applied_message(
+            "5:2:0x65",
+            ir_emitter::DocumentedEmitterKind::SunplusIrLed,
+            &[0x65],
+        );
+        assert!(sunplus.contains("SunplusIT IR LED unit"), "{sunplus}");
+        assert!(sunplus.contains("0x65"), "{sunplus}");
+        assert!(!sunplus.contains("Microsoft camera-control"), "{sunplus}");
+        assert!(!sunplus.contains("; accepted:"), "{sunplus}");
+
+        let realtek = format_setup_applied_message(
+            "6:14:0x02,0x20",
+            ir_emitter::DocumentedEmitterKind::RealtekMirametrixIrLed,
+            &[0x02, 0x20],
+        );
+        assert!(realtek.contains("Realtek ISP Extended unit"), "{realtek}");
+        assert!(realtek.contains("GET_DEF and GET_MAX"), "{realtek}");
+        assert!(!realtek.contains("Microsoft camera-control"), "{realtek}");
+        assert!(!realtek.contains("; accepted:"), "{realtek}");
+    }
+
+    #[test]
+    fn force_secondary_flush_suppresses_warm_zero_ir_flush_for_rearm_safety() {
+        struct ClearKey(rate_amortization::Key);
+        impl Drop for ClearKey {
+            fn drop(&mut self) {
+                rate_amortization::test_support::force_completion(self.0.clone(), None);
+            }
+        }
+
+        let _lock = testenv::env_lock();
+        let _amort = testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+        let _adaptive = testenv::EnvGuard::unset("IRLUME_ADAPTIVE_IR_FLUSH");
+        let _retained = testenv::EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
+
+        let rgb_node = "/dev/video-rearm-zeroflush-rgb";
+        let ir_node = "/dev/video-rearm-zeroflush-ir";
+        let rgb_key = rate_amortization::Key::new(rgb_node, contracts::StreamRole::Rgb);
+        let ir_key = rate_amortization::Key::new(ir_node, contracts::StreamRole::Ir);
+        let _cleanup_rgb = ClearKey(rgb_key.clone());
+        let _cleanup_ir = ClearKey(ir_key.clone());
+
+        // Warm both roles and settle IR zero-flush so an ordinary warm paired
+        // fill would skip the 5-frame IR startup flush.
+        let mut warm_rgb = rate_fill_fixture(contracts::StreamRole::Rgb, 400, 33_333)
+            .with_rate_amortization(rgb_node);
+        let mut warm_ir = rate_fill_fixture(contracts::StreamRole::Ir, 400, 66_667)
+            .with_rate_amortization(ir_node);
+        rate_amortization::test_support::force_completion(rgb_key, None);
+        rate_amortization::test_support::force_completion(ir_key, None);
+        let mut noop_a = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+        let mut noop_b = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+        establish_concurrent_rate_with_obs_hooks(
+            &mut warm_rgb,
+            &mut warm_ir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut noop_a,
+            &mut noop_b,
+        )
+        .expect("cold paired fill settles IR zero-flush");
+
+        // Control check: without force_secondary_flush, warm paired fill skips
+        // the 5-frame IR startup flush (proving zero-flush really is active).
+        {
+            let mut rgb_ctrl = rate_fill_fixture(contracts::StreamRole::Rgb, 400, 33_333)
+                .with_rate_amortization(rgb_node);
+            let mut ir_ctrl = rate_fill_fixture(contracts::StreamRole::Ir, 400, 66_667)
+                .with_rate_amortization(ir_node);
+            let mut ctrl_flush_count = 0usize;
+            let mut rgb_cb = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+            let mut ir_cb = |phase: Option<DequeuePhase>, _: u64| -> Option<u64> {
+                if phase == Some(DequeuePhase::StartupFlush) {
+                    ctrl_flush_count += 1;
+                }
+                None
+            };
+            establish_concurrent_rate_with_obs_hooks_and_flush(
+                &mut rgb_ctrl,
+                &mut ir_ctrl,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &mut rgb_cb,
+                &mut ir_cb,
+                false,
+            )
+            .expect("warm unforced paired fill succeeds");
+            assert_eq!(ctrl_flush_count, 0, "control warm fill uses zero IR flush");
+        }
+
+        // Now run a warm paired fill with force_secondary_flush=true (as
+        // LivePairRateTarget sets when faceauth_rearm_pending is true).
+        let mut rgb = rate_fill_fixture(contracts::StreamRole::Rgb, 400, 33_333)
+            .with_rate_amortization(rgb_node);
+        let mut ir = rate_fill_fixture(contracts::StreamRole::Ir, 400, 66_667)
+            .with_rate_amortization(ir_node);
+        ir.enable_probe_retention(IR_BURST, 1);
+
+        let mut ir_phases: Vec<(DequeuePhase, u64)> = Vec::new();
+        let mut rgb_cb = |_: Option<DequeuePhase>, _: u64| -> Option<u64> { None };
+        let mut ir_cb = |phase: Option<DequeuePhase>, sound_obs: u64| -> Option<u64> {
+            if let Some(phase) = phase {
+                ir_phases.push((phase, sound_obs));
+            }
+            None
+        };
+        establish_concurrent_rate_with_obs_hooks_and_flush(
+            &mut rgb,
+            &mut ir,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut rgb_cb,
+            &mut ir_cb,
+            true,
+        )
+        .expect("warm paired fill with forced IR flush succeeds");
+
+        let flush_count = ir_phases
+            .iter()
+            .filter(|&&(phase, _)| phase == DequeuePhase::StartupFlush)
+            .count();
+        assert_eq!(
+            flush_count,
+            rate_gate::startup_flush(contracts::StreamRole::Ir),
+            "forced IR startup flush must suppress warm zero-flush so pre-rearm frames never enter PostFlushRetaining"
+        );
+        assert_eq!(
+            ir_phases.first().map(|&(p, _)| p),
+            Some(DequeuePhase::StartupFlush),
+            "frame 1 (when FaceAuth D1 re-arm fires) must be in StartupFlush"
+        );
+        let retained = ir.take_retained_probe_frames(std::time::Instant::now());
+        assert!(
+            retained.iter().all(|f| f.sequence.raw() >= 5),
+            "no pre-rearm/flush frame (seq < 5) may be retained for Sample 1: {:?}",
+            retained
+                .iter()
+                .map(|f| f.sequence.raw())
+                .collect::<Vec<_>>()
         );
     }
 }

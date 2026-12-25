@@ -76,6 +76,21 @@ pub(crate) fn sys_root() -> PathBuf {
     PathBuf::from("/sys")
 }
 
+/// Returns the sysfs root for optional advisory reads without panicking in unit
+/// tests that did not install `hostfs` roots (and still never touching real
+/// host `/sys` in unit tests).
+pub(crate) fn sys_root_if_installed() -> Option<PathBuf> {
+    #[cfg(test)]
+    return ROOTS.with(|roots| {
+        roots
+            .borrow()
+            .as_ref()
+            .map(|installed| installed.sys.clone())
+    });
+    #[cfg(not(test))]
+    Some(PathBuf::from("/sys"))
+}
+
 /// `/sys/class/video4linux`, where the kernel lists every video node.
 pub(crate) fn video_class_root() -> PathBuf {
     sys_root().join("class/video4linux")

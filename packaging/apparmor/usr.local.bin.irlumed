@@ -179,6 +179,9 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /sys/class/video4linux/ r,
   /sys/class/video4linux/** r,
   /sys/devices/** r,
+  # Passive Lenovo SMBIOS Type 11 (OEM Strings) camera privacy shutter hint;
+  # strictly read-only advisory text, never weakens live V4L2_CID_PRIVACY.
+  /sys/firmware/dmi/entries/11-0/raw r,
 
   # ONNX Runtime enumerates PCI devices during hardware discovery at startup.
   # Per-device attributes resolve under /sys/devices, covered above.

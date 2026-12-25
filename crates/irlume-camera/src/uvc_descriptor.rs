@@ -64,6 +64,53 @@ pub const MSXU_METADATA: u8 = 0x09;
 /// `MSXU_CONTROL_IR_TORCH`. Direct control of the IR lamp's power and mode.
 pub const MSXU_IR_TORCH: u8 = 0x0A;
 
+/// SunplusIT isolated IR LED / firmware torch Extension Unit
+/// (`{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}`), in USB descriptor little-endian
+/// byte order.
+///
+/// Separate from SunplusIT's primary ASIC/SPI-flash XU chain (`{63610682-...}`,
+/// `{C385B80F-...}`, `{7D5A1D99-...}`), exposing only a dedicated 1-byte IR LED
+/// control on selector `0x02` (`0x00` OFF, `0x01..=0x64` intensity, `0x65`
+/// firmware auto-ON).
+pub const SUNPLUS_IR_LED_XU: [u8; 16] = [
+    0x91, 0x20, 0x18, 0x52, 0xD0, 0x70, 0xF5, 0x4F, 0xAC, 0xBC, 0x0D, 0x04, 0xCC, 0x5F, 0x5A, 0x64,
+];
+
+/// SunplusIT isolated IR LED selector on [`SUNPLUS_IR_LED_XU`].
+pub const SUNPLUS_IR_LED_SELECTOR: u8 = 0x02;
+
+/// Expected UVC `GET_LEN` payload size (in bytes) for [`SUNPLUS_IR_LED_XU`]
+/// selector [`SUNPLUS_IR_LED_SELECTOR`].
+pub const SUNPLUS_IR_LED_LEN: usize = 1;
+
+/// Firmware auto-ON byte for [`SUNPLUS_IR_LED_XU`] selector
+/// [`SUNPLUS_IR_LED_SELECTOR`] (`0x00` turns the LED off; `0x65` selects
+/// firmware-managed IR LED illumination).
+pub const SUNPLUS_IR_LED_AUTO_ON: u8 = 0x65;
+
+/// Realtek ISP Extended Control Extension Unit
+/// (`{26B8105A-0713-4870-979D-DA79444BB68E}`), in USB descriptor little-endian
+/// byte order.
+///
+/// Separate from Realtek's denylisted vendor command XU (`{1229A78C-...}`).
+/// Selector `0x0E` (`RTK_EXT_MIRAMATRIX_IR_LED_CTL`) exposes a 2-byte IR LED
+/// control `[flags & 3, level]` (`0x01` OFF, `0x02` ON).
+pub const REALTEK_ISP_EXT_XU: [u8; 16] = [
+    0x5A, 0x10, 0xB8, 0x26, 0x13, 0x07, 0x70, 0x48, 0x97, 0x9D, 0xDA, 0x79, 0x44, 0x4B, 0xB6, 0x8E,
+];
+
+/// Realtek Mirametrix IR LED selector (`RTK_EXT_MIRAMATRIX_IR_LED_CTL`) on
+/// [`REALTEK_ISP_EXT_XU`].
+pub const REALTEK_MIRAMETRIX_IR_LED_SELECTOR: u8 = 0x0E;
+
+/// Expected UVC `GET_LEN` payload size (in bytes) for [`REALTEK_ISP_EXT_XU`]
+/// selector [`REALTEK_MIRAMETRIX_IR_LED_SELECTOR`].
+pub const REALTEK_MIRAMETRIX_IR_LED_LEN: usize = 2;
+
+/// Flag byte (`KSCAMERA_EXTENDEDPROP_VIDEOTORCH_ON`) for
+/// [`REALTEK_ISP_EXT_XU`] selector [`REALTEK_MIRAMETRIX_IR_LED_SELECTOR`].
+pub const REALTEK_MIRAMETRIX_IR_LED_ON: u8 = 0x02;
+
 /// `KSDATAFORMAT_SUBTYPE_L8_IR` (`{00000032-0002-0010-8000-00aa00389b71}`),
 /// in USB descriptor little-endian byte order. Microsoft's UVC IR subtype for
 /// uncompressed 8-bit luma-only IR frames (`Data2 == 0x0002`). Linux
@@ -245,6 +292,20 @@ pub struct ExtensionUnit {
 impl ExtensionUnit {
     pub fn is_microsoft_xu(&self) -> bool {
         self.guid == MS_CAMERA_CONTROL_XU
+    }
+
+    /// Whether this unit is SunplusIT's isolated IR LED extension unit
+    /// (`{52182091-70D0-4FF5-ACBC-0D04CC5F5A64}`).
+    #[must_use]
+    pub fn is_sunplus_ir_led_xu(&self) -> bool {
+        self.guid == SUNPLUS_IR_LED_XU
+    }
+
+    /// Whether this unit is Realtek's ISP Extended Control extension unit
+    /// (`{26B8105A-0713-4870-979D-DA79444BB68E}`).
+    #[must_use]
+    pub fn is_realtek_isp_ext_xu(&self) -> bool {
+        self.guid == REALTEK_ISP_EXT_XU
     }
 
     /// Whether the unit advertises `selector`.

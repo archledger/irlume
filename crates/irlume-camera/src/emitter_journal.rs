@@ -532,11 +532,12 @@ pub(crate) fn record_applies(record: &PendingWrite, id: &CameraIdentity) -> Resu
             record.len
         )));
     }
-    // The same descriptor gate every other write in this crate passes. A record
-    // cannot be a way around it.
-    match id.microsoft_xu() {
-        Some(ms) if ms.unit_id == record.unit && ms.advertises(record.selector) => {}
-        _ => return Err(Mismatch::ControlNotPublished),
+    // The same descriptor gate every other automatic write in this crate passes
+    // (Microsoft camera-control XU or the two explicitly allowlisted isolated
+    // vendor IR LED controls, enforcing #159 safety, unique bUnitID, unique
+    // GUID, and advertised selector). A record cannot be a way around it.
+    if crate::ir_emitter::documented_emitter_kind(id, record.unit, record.selector).is_none() {
+        return Err(Mismatch::ControlNotPublished);
     }
     if record.restore_attempts >= MAX_RESTORE_ATTEMPTS {
         return Err(Mismatch::OutOfAttempts {
@@ -2800,6 +2801,223 @@ mod tests {
         assert!(
             why.contains("disk went away"),
             "the underlying error must survive into the message, got: {why}"
+        );
+    }
+
+    #[test]
+    fn record_applies_accepts_allowlisted_vendor_fallbacks_and_rejects_ambiguous_or_non_allowlisted(
+    ) {
+        fn synthetic_identity(
+            units: &[(u8, [u8; 16], &[u8])],
+            vid: u16,
+            pid: u16,
+        ) -> CameraIdentity {
+            let mut body = Vec::new();
+            // Minimal VC interface 0 header.
+            body.extend_from_slice(&[9, 4, 0, 0, 0, 14, 1, 0, 0]);
+            for &(unit_id, guid, bm) in units {
+                let num_controls = bm.iter().map(|b| b.count_ones() as u8).sum::<u8>();
+                let len = 25 + bm.len();
+                let mut xu = Vec::with_capacity(len);
+                xu.push(u8::try_from(len).expect("descriptor length"));
+                xu.push(0x24);
+                xu.push(0x06);
+                xu.push(unit_id);
+                xu.extend_from_slice(&guid);
+                xu.push(num_controls);
+                xu.push(1); // bNrInPins
+                xu.push(1); // baSourceID[0]
+                xu.push(u8::try_from(bm.len()).expect("bControlSize"));
+                xu.extend_from_slice(bm);
+                xu.push(0); // iExtension
+                body.extend_from_slice(&xu);
+            }
+            let total_len = u16::try_from(9 + body.len()).expect("config total len");
+            let mut desc = vec![
+                18,
+                1,
+                0,
+                2,
+                0,
+                0,
+                0,
+                64,
+                0x34,
+                0x12,
+                0x78,
+                0x56,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                9,
+                2,
+                (total_len & 0xff) as u8,
+                (total_len >> 8) as u8,
+                1,
+                1,
+                0,
+                0x80,
+                50,
+            ];
+            desc.extend_from_slice(&body);
+            CameraIdentity {
+                descriptors: desc,
+                active_configuration: 1,
+                interface_number: 0,
+                vid,
+                pid,
+                serial: Some("vendor-journal-test".into()),
+                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb3/3-9".into(),
+            }
+        }
+
+        fn make_record(
+            id: &CameraIdentity,
+            unit: u8,
+            selector: u8,
+            original: &[u8],
+            attempted: &[u8],
+        ) -> PendingWrite {
+            PendingWrite {
+                schema_version: SCHEMA_VERSION,
+                engine_version: env!("CARGO_PKG_VERSION").into(),
+                descriptor_sha256: fingerprint(id),
+                usb_id: id.usb_id(),
+                interface_number: id.interface_number,
+                unit,
+                selector,
+                len: original.len(),
+                original: to_hex(original),
+                attempted: to_hex(attempted),
+                restore_attempts: 0,
+                boot_id: Some("00000000-0000-0000-0000-000000000000".into()),
+                pid: Some(0),
+                serial: id.serial.clone(),
+                usb_devpath: id.usb_devpath.clone(),
+            }
+        }
+
+        // 1. SunplusIT isolated IR LED (sel 0x02) applies cleanly; non-allowlisted sel 0x01/0x03 refused.
+        let sunplus_id = synthetic_identity(
+            &[(5, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[0b0000_0111])],
+            0x1BCF,
+            0x28C4,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&sunplus_id, 5, 0x02, &[0x00], &[0x65]),
+                &sunplus_id
+            ),
+            Ok(())
+        );
+        for bad_sel in [0x01, 0x03] {
+            assert_eq!(
+                record_applies(
+                    &make_record(&sunplus_id, 5, bad_sel, &[0x00], &[0x65]),
+                    &sunplus_id
+                ),
+                Err(Mismatch::ControlNotPublished)
+            );
+        }
+
+        // 2. Realtek Mirametrix IR LED (sel 0x0E) applies cleanly; non-allowlisted sel 0x0D refused.
+        let realtek_id = synthetic_identity(
+            &[(
+                6,
+                crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                &[0x00, (1 << (0x0D - 9)) | (1 << (0x0E - 9))],
+            )],
+            0x0BDA,
+            0x58F4,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&realtek_id, 6, 0x0E, &[0x01, 0x20], &[0x02, 0x20]),
+                &realtek_id
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&realtek_id, 6, 0x0D, &[0x01, 0x20], &[0x02, 0x20]),
+                &realtek_id
+            ),
+            Err(Mismatch::ControlNotPublished)
+        );
+
+        // 3. Duplicate bUnitID on active VC interface refuses fail-closed.
+        let dup_unit_id = synthetic_identity(
+            &[
+                (5, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[1 << 1]),
+                (5, [0x99; 16], &[1 << 1]),
+            ],
+            0x1BCF,
+            0x28C4,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&dup_unit_id, 5, 0x02, &[0x00], &[0x65]),
+                &dup_unit_id
+            ),
+            Err(Mismatch::ControlNotPublished)
+        );
+
+        // 4. Duplicate GUID across distinct bUnitIDs fails closed for all three XU families.
+        let dup_ms = synthetic_identity(
+            &[
+                (8, crate::uvc_descriptor::MS_CAMERA_CONTROL_XU, &[1 << 5]),
+                (14, crate::uvc_descriptor::MS_CAMERA_CONTROL_XU, &[1 << 5]),
+            ],
+            0x3277,
+            0x0059,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&dup_ms, 8, 0x06, &[1, 3, 1], &[1, 3, 2]),
+                &dup_ms
+            ),
+            Err(Mismatch::ControlNotPublished)
+        );
+        let dup_sunplus = synthetic_identity(
+            &[
+                (5, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[1 << 1]),
+                (9, crate::uvc_descriptor::SUNPLUS_IR_LED_XU, &[1 << 1]),
+            ],
+            0x1BCF,
+            0x28C4,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&dup_sunplus, 5, 0x02, &[0x00], &[0x65]),
+                &dup_sunplus
+            ),
+            Err(Mismatch::ControlNotPublished)
+        );
+        let dup_realtek = synthetic_identity(
+            &[
+                (
+                    6,
+                    crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                    &[0x00, 1 << (0x0E - 9)],
+                ),
+                (
+                    10,
+                    crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+                    &[0x00, 1 << (0x0E - 9)],
+                ),
+            ],
+            0x0BDA,
+            0x58F4,
+        );
+        assert_eq!(
+            record_applies(
+                &make_record(&dup_realtek, 6, 0x0E, &[0x01, 0x20], &[0x02, 0x20]),
+                &dup_realtek
+            ),
+            Err(Mismatch::ControlNotPublished)
         );
     }
 }

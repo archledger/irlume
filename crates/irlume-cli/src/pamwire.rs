@@ -1927,6 +1927,7 @@ fn read_wants() -> Wants {
 }
 
 /// One surface's planned change, for machine output.
+#[derive(Clone, Debug)]
 pub(crate) struct PlannedSurface {
     pub(crate) id: &'static str,
     pub(crate) role: &'static str,
@@ -2010,7 +2011,16 @@ fn greeter_recipe_for(
 /// a plan that walked a different set than the apply would describe changes
 /// that never happen, or miss ones that do.
 fn walk_surfaces(enable: bool, with_sudo: bool, with_polkit: bool, visit: &mut SurfaceVisitor<'_>) {
-    let wanted_now = wants();
+    walk_surfaces_with_wants(enable, with_sudo, with_polkit, wants(), visit);
+}
+
+fn walk_surfaces_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+    visit: &mut SurfaceVisitor<'_>,
+) {
     let Wants {
         face_lock,
         fp_keyring,
@@ -2104,17 +2114,88 @@ pub(crate) fn tokens_a_run_strands(enable: bool) -> Result<Vec<String>, String> 
     token::tokens_stranded_by(&dropping)
 }
 
+/// TUI read-only PAM plan preview with explicit NixOS and unreadable-stack
+/// reporting. Computed from caller-supplied [`Wants`] so it never reads the
+/// process-global `WANTS` / `CAPS` `OnceLock` or probes `/dev/video*`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PamPlanPreview {
+    pub(crate) surfaces: Vec<PlannedSurface>,
+    pub(crate) unreadable: Vec<&'static str>,
+    pub(crate) is_nixos: bool,
+}
+
 pub(crate) fn plan(enable: bool, with_sudo: bool, with_polkit: bool) -> Vec<PlannedSurface> {
+    plan_with_wants(enable, with_sudo, with_polkit, wants())
+}
+
+/// Pure/parameterized PAM wiring plan driven strictly by caller-supplied
+/// [`Wants`] (never consults process-global `WANTS`/`CAPS` `OnceLock` or opens
+/// camera nodes).
+pub(crate) fn plan_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+) -> Vec<PlannedSurface> {
     let mut out = Vec::new();
-    walk_surfaces(
+    walk_surfaces_with_wants(
         enable,
         with_sudo,
         with_polkit,
+        wanted_now,
         &mut |svc, role, wire, want, blocked| {
             out.push(plan_surface(svc, role, wire, enable && want, blocked));
         },
     );
     out
+}
+
+/// Read-only PAM plan preview for the TUI Login & Apps Inspector.
+///
+/// Honors NixOS declarative PAM management, surfaces unreadable `/etc/pam.d`
+/// stacks distinctly from `NotInstalled`, and uses only the caller's
+/// [`Wants`] without touching process-global `WANTS`/`CAPS` or camera nodes.
+pub(crate) fn preview_plan_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+) -> PamPlanPreview {
+    if crate::nixos::host_is_nixos() {
+        return PamPlanPreview {
+            surfaces: Vec::new(),
+            unreadable: Vec::new(),
+            is_nixos: true,
+        };
+    }
+    let mut surfaces = Vec::new();
+    let mut unreadable = Vec::new();
+    walk_surfaces_with_wants(
+        enable,
+        with_sudo,
+        with_polkit,
+        wanted_now,
+        &mut |svc, role, wire, want, blocked| match wire_service(svc, enable && want, false, wire) {
+            Ok(outcome) => surfaces.push(PlannedSurface {
+                id: service_name(svc.etc),
+                role,
+                change: outcome.change,
+                state: surface_state_for(svc),
+                want: enable && want,
+                face_blocked: blocked,
+                kept: outcome.unmet,
+                adjustable: outcome.adjustable,
+            }),
+            Err(_) => {
+                unreadable.push(service_name(svc.etc));
+            }
+        },
+    );
+    PamPlanPreview {
+        surfaces,
+        unreadable,
+        is_nixos: false,
+    }
 }
 
 /// One surface of a plan. `want` is whether this run wants irlume's lines in

@@ -28,34 +28,56 @@ pub(in crate::tui) fn format_tui_coverage_badge(cov: &irlume_common::ProfileCove
     )
 }
 
-/// Compact 6-bin heuristic frontal pose spread facts for a Faces profile card.
+/// Visual 6-segment pose-coverage heatbars for a Faces profile card.
 /// Returns an empty list when the daemon omitted 6-bin histograms or the
-/// profile has no classified scans yet. Rendered via [`fact_lines`] so narrower
-/// sidebar viewports (90-98 cols) wrap the second axis whole onto an indented
-/// continuation line instead of clipping mid-histogram (ADR-0030 §2).
-fn format_tui_pose_spread_facts(cov: &irlume_common::ProfileCoverage) -> Vec<String> {
+/// profile has no classified scans yet. Renders crisp `░▒▓█` density blocks
+/// that stay legible at `80x24`, `90x24`, and under `NO_COLOR=1`.
+fn format_tui_pose_heatbar_lines(
+    cov: &irlume_common::ProfileCoverage,
+    width: usize,
+) -> Vec<Line<'static>> {
     if cov.total_scans == 0 || cov.classified_scans == 0 {
         return Vec::new();
     }
-    let mut parts = Vec::new();
+    let theme = th();
+    let mut parts: Vec<(&str, [usize; 6])> = Vec::new();
     if let Some(bins) = cov.yaw_bins_6 {
-        let filled = bins.iter().filter(|&&c| c > 0).count();
-        parts.push(format!(
-            "yaw {filled}/6 [{},{},{},{},{},{}]",
-            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
-        ));
+        parts.push(("Yaw", bins));
     }
     if let Some(bins) = cov.pitch_bins_6 {
-        let filled = bins.iter().filter(|&&c| c > 0).count();
-        parts.push(format!(
-            "pitch {filled}/6 [{},{},{},{},{},{}]",
-            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]
-        ));
+        parts.push(("Pitch", bins));
     }
-    if let Some(first) = parts.first_mut() {
-        *first = format!("     pose spread: {first}");
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    // Try fitting both axes on one line (`     pose: Yaw ░▒██▓░ 4/6 · Pitch ░▓██▒░ 4/6`)
+    // when room allows; wrap cleanly onto one indented line per axis on narrow panes.
+    let mut single_spans = vec![Span::styled("     pose: ", theme.muted_style())];
+    for (idx, (axis, bins)) in parts.iter().enumerate() {
+        if idx > 0 {
+            single_spans.push(Span::styled(" · ", theme.muted_style()));
+        }
+        single_spans.push(Span::styled(format!("{axis} "), theme.muted_style()));
+        single_spans.extend(widgets::pose_heatbar_spans(bins));
+    }
+    let single = Line::from(single_spans);
+    if single.width() <= width {
+        return vec![single];
     }
     parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (axis, bins))| {
+            let prefix = if idx == 0 {
+                format!("     pose: {axis:<5} ")
+            } else {
+                format!("           {axis:<5} ")
+            };
+            let mut spans = vec![Span::styled(prefix, theme.muted_style())];
+            spans.extend(widgets::pose_heatbar_spans(&bins));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn format_tui_improve_tip(cov: &irlume_common::ProfileCoverage, width: usize) -> Option<String> {
@@ -162,7 +184,23 @@ impl App {
         } else {
             String::new()
         };
-        draw_enrollment_panel(f, area, cue, (captured, total), &e.profile, detail, guide);
+        let wizard_step = if matches!(e.phase, EnrollmentPhase::Capturing) || captured > 0 {
+            2
+        } else {
+            1
+        };
+        let panel_area =
+            widgets::render_wizard_header(f, area, widgets::ENROLL_WIZARD_STEPS, wizard_step);
+        draw_enrollment_panel(
+            f,
+            panel_area,
+            cue,
+            (captured, total),
+            &e.profile,
+            detail,
+            guide,
+            r,
+        );
     }
 
     pub(in crate::tui) fn draw_enrollment_result(
@@ -180,18 +218,33 @@ impl App {
         } else {
             Guide::TextOnly
         };
+        let panel_area = widgets::render_wizard_header(f, area, widgets::ENROLL_WIZARD_STEPS, 3);
         draw_enrollment_panel(
             f,
-            area,
+            panel_area,
             cue,
             (result.captured, result.total),
             &result.profile,
             String::new(),
             guide,
+            None,
         );
     }
 
     pub(in crate::tui) fn draw_profiles(&self, f: &mut Frame, area: Rect) {
+        let rows = self.rows();
+        let (left_area, inspector_area) = if rows.is_empty() {
+            (area, None)
+        } else {
+            self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH)
+        };
+        let area = Self::split_left_with_gutter(left_area, inspector_area.is_some());
+        if let Some(right_area) = inspector_area {
+            let utc_offset = |at| self.utc_offset(at);
+            let spec = self.faces_inspector_spec(rows.get(self.sel).copied(), &utc_offset);
+            self.draw_inspector_pane(f, right_area, spec);
+        }
+
         // Whether the added cameras could be read, and this session's last
         // recognition test, sit under the list, not in it: a full list
         // cannot push them off the pane (the List draws nothing after the
@@ -258,7 +311,6 @@ impl App {
             }
             list
         };
-        let rows = self.rows();
         // An added camera whose profile is gone still lists (and can be
         // removed) with no profile beside it.
         if rows.is_empty() {
@@ -298,6 +350,7 @@ impl App {
                 ("R", "refresh"),
                 ("n", "rename"),
                 ("d", "delete"),
+                ("t", "test auth"),
                 ("i", "test RGB"),
             ],
             area.width,
@@ -591,10 +644,7 @@ impl App {
                         format!("     {}", format_tui_coverage_badge(cov)),
                         Style::new().dim(),
                     )));
-                    let spread = format_tui_pose_spread_facts(cov);
-                    if !spread.is_empty() {
-                        lines.extend(fact_lines(&spread, width, Style::new().dim()));
-                    }
+                    lines.extend(format_tui_pose_heatbar_lines(cov, width));
                 }
                 lines
             }
@@ -710,5 +760,262 @@ impl App {
             Span::styled(printable(text), Style::new().fg(color)),
             Span::styled(format!(" · {when}"), Style::new().dim()),
         ]))
+    }
+
+    /// Wide-viewport right-hand Profile / Camera / Scan Inspector for Faces.
+    fn faces_inspector_spec(
+        &self,
+        selected: Option<Row>,
+        utc_offset: &dyn Fn(u64) -> i64,
+    ) -> widgets::InspectorSpec {
+        use widgets::InspectorItem;
+        let theme = th();
+        let mut items = Vec::new();
+        match selected {
+            Some(Row::Profile(pi)) if pi < self.profiles.len() => {
+                let p = &self.profiles[pi];
+                let live = p.live_recognizer.as_deref();
+                let live_count = match live {
+                    Some(live) => p.scans_by_recognizer.get(live).copied().unwrap_or(0),
+                    None => p.scans.len(),
+                };
+                items.push(InspectorItem::Section(format!(
+                    "Profile: {}",
+                    printable(&p.name)
+                )));
+                items.push(InspectorItem::Kv {
+                    label: "scans".into(),
+                    value: format!("{} / {} stored", p.scans.len(), MAX_SCANS_PER_PROFILE),
+                    value_style: Style::new(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "active".into(),
+                    value: format!("{live_count} matching loaded recognizer"),
+                    value_style: if live_count > 0 {
+                        Style::new().fg(theme.ok)
+                    } else {
+                        Style::new().fg(theme.warn)
+                    },
+                });
+                let ir_lines = crate::profile_ir::lines(p);
+                let ir_summary = if ir_lines.is_empty() {
+                    "compatible with current sensor policy".to_string()
+                } else {
+                    ir_lines.join("; ")
+                };
+                items.push(InspectorItem::Kv {
+                    label: "IR status".into(),
+                    value: ir_summary,
+                    value_style: if crate::profile_ir::needs_capture(p) {
+                        Style::new().fg(theme.warn)
+                    } else {
+                        Style::new().fg(theme.ok)
+                    },
+                });
+                let dates_text = if p.scans.is_empty() {
+                    "none".to_string()
+                } else {
+                    match dates::aligned(&p.scan_captured_at, p.scans.len()) {
+                        Some(captured) => dates::scan_dates(captured, utc_offset),
+                        None => dates::UNDATED.to_string(),
+                    }
+                };
+                items.push(InspectorItem::Kv {
+                    label: "captured".into(),
+                    value: dates_text,
+                    value_style: theme.muted_style(),
+                });
+                if let Some(cov) = &p.coverage {
+                    items.push(InspectorItem::Blank);
+                    items.push(InspectorItem::Section("Pose & lighting coverage".into()));
+                    if cov.classified_scans == 0 {
+                        items.push(InspectorItem::Text {
+                            line: Line::from(Span::styled(
+                                "  Legacy scans without pose metadata.",
+                                theme.muted_style(),
+                            )),
+                            indent: 2,
+                            action: None,
+                            required: false,
+                        });
+                    } else {
+                        if let Some(bins) = cov.yaw_bins_6 {
+                            items.push(InspectorItem::Heatbar {
+                                label: "Yaw".into(),
+                                bins,
+                            });
+                        }
+                        if let Some(bins) = cov.pitch_bins_6 {
+                            items.push(InspectorItem::Heatbar {
+                                label: "Pitch".into(),
+                                bins,
+                            });
+                        }
+                        items.push(InspectorItem::Kv {
+                            label: "lighting".into(),
+                            value: format!(
+                                "dim {} · normal {} · bright {}",
+                                cov.lighting.dim, cov.lighting.normal, cov.lighting.bright
+                            ),
+                            value_style: theme.muted_style(),
+                        });
+                        if let Some(tip) = cov.suggested_next_conditions().first() {
+                            items.push(InspectorItem::Kv {
+                                label: "next tip".into(),
+                                value: (*tip).to_string(),
+                                value_style: Style::new().fg(theme.accent),
+                            });
+                        }
+                    }
+                }
+            }
+            Some(Row::PrimaryCamera(pi)) if pi < self.profiles.len() => {
+                let p = &self.profiles[pi];
+                items.push(InspectorItem::Section("Primary camera store".into()));
+                items.push(InspectorItem::Kv {
+                    label: "profile".into(),
+                    value: printable(&p.name),
+                    value_style: Style::new().fg(theme.accent),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "scans".into(),
+                    value: scan_count(p.scans.len()),
+                    value_style: Style::new(),
+                });
+                let date_str = match dates::aligned(&p.scan_captured_at, p.scans.len()) {
+                    Some(captured) => dates::scan_dates(captured, utc_offset),
+                    None => dates::UNDATED.to_string(),
+                };
+                items.push(InspectorItem::Kv {
+                    label: "dates".into(),
+                    value: date_str,
+                    value_style: theme.muted_style(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "expand".into(),
+                    value: if self.faces_expanded.contains(&p.name) {
+                        "expanded (Enter to collapse)".into()
+                    } else {
+                        "collapsed (Enter to view scans)".into()
+                    },
+                    value_style: theme.muted_style(),
+                });
+            }
+            Some(Row::Scan(pi, si))
+                if pi < self.profiles.len() && si < self.profiles[pi].scans.len() =>
+            {
+                let p = &self.profiles[pi];
+                let date = dates::aligned(&p.scan_captured_at, p.scans.len())
+                    .and_then(|captured| captured[si])
+                    .map_or_else(
+                        || dates::UNDATED.to_string(),
+                        |at| dates::capture_range(at, at, utc_offset),
+                    );
+                items.push(InspectorItem::Section("Enrolled scan".into()));
+                items.push(InspectorItem::Kv {
+                    label: "name".into(),
+                    value: printable(&p.scans[si]),
+                    value_style: Style::new().fg(theme.accent),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "profile".into(),
+                    value: printable(&p.name),
+                    value_style: Style::new(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "position".into(),
+                    value: format!("{} of {}", si + 1, p.scans.len()),
+                    value_style: theme.muted_style(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "captured".into(),
+                    value: date,
+                    value_style: theme.muted_style(),
+                });
+            }
+            Some(Row::AddedCamera(gi, gpi))
+                if gi < self.camera_groups.len() && gpi < self.camera_groups[gi].profiles.len() =>
+            {
+                let group = &self.camera_groups[gi];
+                let entry = &group.profiles[gpi];
+                items.push(InspectorItem::Section(format!("Added camera #{}", gi + 1)));
+                items.push(InspectorItem::Kv {
+                    label: "profile".into(),
+                    value: printable(&entry.profile),
+                    value_style: Style::new().fg(theme.accent),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "scans".into(),
+                    value: capture_count(entry.scans, entry.capture_target_met, false),
+                    value_style: Style::new(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "calibration".into(),
+                    value: if entry.calibrated {
+                        "calibrated".into()
+                    } else if entry.calibration_fittable {
+                        "uncalibrated".into()
+                    } else {
+                        "no IR calibration".into()
+                    },
+                    value_style: if entry.calibrated {
+                        Style::new().fg(theme.ok)
+                    } else {
+                        Style::new().fg(theme.warn)
+                    },
+                });
+                items.push(InspectorItem::Kv {
+                    label: "captured".into(),
+                    value: dates::group_dates(
+                        entry.first_captured_at,
+                        entry.last_captured_at,
+                        utc_offset,
+                    ),
+                    value_style: theme.muted_style(),
+                });
+                items.push(InspectorItem::Kv {
+                    label: "status".into(),
+                    value: format!(
+                        "{}{}{}",
+                        if group.connected {
+                            "connected"
+                        } else {
+                            "not connected"
+                        },
+                        if group.selected { ", selected" } else { "" },
+                        if group.stale {
+                            ", stale (re-add required)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    value_style: if group.stale {
+                        Style::new().fg(theme.warn)
+                    } else if group.connected {
+                        Style::new().fg(theme.ok)
+                    } else {
+                        theme.muted_style()
+                    },
+                });
+                items.push(InspectorItem::Kv {
+                    label: "generation".into(),
+                    value: format!("{}", group.generation),
+                    value_style: theme.muted_style(),
+                });
+            }
+            _ => {
+                items.push(InspectorItem::Section("Face inspector".into()));
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(
+                        "  Select a profile, camera, or scan to inspect.",
+                        theme.muted_style(),
+                    )),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            }
+        }
+        widgets::InspectorSpec::new(items).with_label_width(11)
     }
 }

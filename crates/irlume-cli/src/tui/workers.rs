@@ -347,9 +347,18 @@ impl App {
                         self.freshness
                             .observation_mut(Source::Fingerprint)
                             .record(probes.fp_enrollment_observed, now);
+                        let prev_fp_avail = self.fp.available;
+                        let prev_fp_method = self.fp.method.clone();
+                        let prev_pam_rows = self.pam_cache.rows.clone();
                         self.probes = probes;
                         self.probes_landed = true;
                         self.recompute_checks();
+                        if self.fp.available != prev_fp_avail
+                            || self.fp.method != prev_fp_method
+                            || self.pam_cache.rows != prev_pam_rows
+                        {
+                            self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                        }
                     }
                     Err(()) => {
                         for source in [
@@ -424,6 +433,78 @@ impl App {
                 }
             }
         }
+        if let Some(result) = receive_finished(&self.pam_plan_load) {
+            self.pam_plan_load = None;
+            if self.freshness.cycle_mut(Worker::PamPlan).finish(now) {
+                if let Ok(plan) = result {
+                    self.pam_plan = Some(plan);
+                }
+            } else if self.screen == SC_PAM {
+                self.refresh_pam_plan();
+            }
+        }
+        if let Some(sheet) = self.doctor_sheet.as_mut() {
+            let _ = sheet.poll();
+        }
+        if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+            let _ = sheet.poll();
+        }
+        let support_done = self
+            .support_report_sheet
+            .as_mut()
+            .and_then(SupportReportSheet::poll);
+        if let Some(res) = support_done {
+            match res {
+                Ok((notice, warning)) => {
+                    self.log('✓', notice);
+                    if let Some(warn) = warning {
+                        self.log('⚠', format!("support report durability warning: {warn}"));
+                    }
+                    self.show_toast("Support report created", false);
+                }
+                Err(err) => {
+                    self.log('✗', format!("support report failed: {err}"));
+                }
+            }
+        }
+        if let Some(res) = receive_finished(&self.support_report_bg) {
+            self.support_report_bg = None;
+            match res {
+                Ok(Ok(outcome)) => {
+                    self.log('✓', outcome.notice);
+                    if let Some(warn) = outcome.durability_warning {
+                        self.log('⚠', format!("support report durability warning: {warn}"));
+                    }
+                    self.show_toast(
+                        format!("Support report saved: {}", outcome.display_path),
+                        false,
+                    );
+                }
+                Ok(Err(err)) => {
+                    self.log('✗', format!("support report failed: {err}"));
+                    self.show_toast_kind(format!("Support report failed: {err}"), ToastKind::Error);
+                }
+                Err(()) => {
+                    self.log('✗', "support report worker ended unexpectedly");
+                }
+            }
+        }
+        if let Some(drawer) = self.logs_drawer.as_mut() {
+            let _ = drawer.poll();
+        }
+        let auth_done = self.auth_test_sheet.as_mut().and_then(AuthTestSheet::poll);
+        if let Some(outcome) = auth_done {
+            if outcome.granted {
+                match outcome.tier.as_deref() {
+                    Some(tier) => self.log('✓', format!("auth test recognized ({tier})")),
+                    None => self.log('✓', "auth test recognized"),
+                }
+            } else {
+                self.log('!', format!("auth test: {}", outcome.reason));
+            }
+            self.freshness.cycle_mut(Worker::Attempts).invalidate();
+            self.refresh_attempts();
+        }
         if let Some(result) = receive_finished(&self.profiles_load) {
             self.profiles_load = None;
             if self.freshness.cycle_mut(Worker::Profiles).finish(now) {
@@ -445,9 +526,17 @@ impl App {
                         // not only while a listing is loaded: a backend switch
                         // restarts the daemon, which clears the listing and parks
                         // the selected row, and the next listing is another
-                        // store's. A stock host is the all-zero generation.
-                        let changed_generation = self.profile_generation.unwrap_or([0; 16])
-                            != backend_generation.unwrap_or([0; 16]);
+                        // store's. On the initial load (before any store was
+                        // observed), leave row 0 selected so `--page faces`
+                        // populates its Inspector immediately. A stock host is
+                        // the all-zero generation.
+                        let had_prior_store = self.profile_generation.is_some()
+                            || self.profiles_loaded
+                            || !self.profiles.is_empty()
+                            || self.selected_profile_identity.is_some();
+                        let changed_generation = had_prior_store
+                            && self.profile_generation.unwrap_or([0; 16])
+                                != backend_generation.unwrap_or([0; 16]);
                         self.profile_generation = backend_generation;
                         if changed_generation {
                             self.selected_profile_identity = None;
@@ -924,6 +1013,14 @@ impl App {
             || self.keyring_load.is_some()
             || self.attempts_load.is_some()
             || self.heavy_load.is_some()
+            || self.pam_plan_load.is_some()
+            || self.doctor_sheet.as_ref().is_some_and(|s| s.loading)
+            || self
+                .support_report_sheet
+                .as_ref()
+                .is_some_and(|s| s.rx.is_some())
+            || self.support_report_bg.is_some()
+            || self.logs_drawer.as_ref().is_some_and(|d| d.streaming)
             || !self.toasts.is_empty()
     }
 
@@ -1091,6 +1188,7 @@ impl App {
                         if let Some(enrollment) = &self.enroll {
                             enrollment.stop.store(true, Ordering::Relaxed);
                         }
+                        self.close_active_sheets();
                         self.quit = true;
                     } else if !key.modifiers.contains(KeyModifiers::CONTROL)
                         && matches!(key.code, KeyCode::Esc)
@@ -1450,6 +1548,12 @@ impl App {
                         )),
                     }
                 }
+                if matches!(
+                    invocation.action.args.first().copied(),
+                    Some("login" | "fingerprint")
+                ) {
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
             }
             Suspend::FingerprintAdd => {
                 let _ = crate::fingerprint::run(Some("add"), &for_user);
@@ -1459,10 +1563,14 @@ impl App {
             }
             // Wire the login stack for the current method+tier (adds the keyring
             // line where the DM needs it). Idempotent; runs as root.
-            Suspend::LoginEnable => self.sudo_step(
-                "wire the login stack",
-                &["irlume", "login", "enable", "--apply"],
-            ),
+            Suspend::LoginEnable => {
+                self.sudo_step(
+                    "wire the login stack",
+                    &["irlume", "login", "enable", "--apply"],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                self.refresh_pam_plan();
+            }
             Suspend::SetCameras(rgb, ir, expected) => {
                 let guard =
                     serde_json::to_string(&expected).expect("camera selection is serializable");
@@ -1487,22 +1595,38 @@ impl App {
                 "install Bitwarden's polkit action",
                 &["irlume", "bitwarden", "setup", "--apply"],
             ),
-            Suspend::LoginEnableSudo => self.sudo_step(
-                "wire face-sudo (opt-in)",
-                &["irlume", "login", "enable", "--with-sudo", "--apply"],
-            ),
-            Suspend::LoginEnablePolkit => self.sudo_step(
-                "wire app prompts / polkit (opt-in)",
-                &["irlume", "login", "enable", "--with-polkit", "--apply"],
-            ),
-            Suspend::LoginDisable => self.sudo_step(
-                "un-wire face auth from PAM",
-                &["irlume", "login", "disable", "--apply"],
-            ),
-            Suspend::LoginReconcile => self.sudo_step(
-                "re-apply the login wiring",
-                &["irlume", "login", "reconcile"],
-            ),
+            Suspend::LoginEnableSudo => {
+                self.sudo_step(
+                    "wire face-sudo (opt-in)",
+                    &["irlume", "login", "enable", "--with-sudo", "--apply"],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                self.refresh_pam_plan();
+            }
+            Suspend::LoginEnablePolkit => {
+                self.sudo_step(
+                    "wire app prompts / polkit (opt-in)",
+                    &["irlume", "login", "enable", "--with-polkit", "--apply"],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                self.refresh_pam_plan();
+            }
+            Suspend::LoginDisable => {
+                self.sudo_step(
+                    "un-wire face auth from PAM",
+                    &["irlume", "login", "disable", "--apply"],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                self.refresh_pam_plan();
+            }
+            Suspend::LoginReconcile => {
+                self.sudo_step(
+                    "re-apply the login wiring",
+                    &["irlume", "login", "reconcile"],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                self.refresh_pam_plan();
+            }
             Suspend::LogsDebug(on) => self.sudo_step(
                 if on {
                     "turn daemon debug logging ON"
@@ -1514,14 +1638,20 @@ impl App {
             Suspend::FingerprintVerify => {
                 let _ = crate::fingerprint::run(Some("verify"), &for_user);
             }
-            Suspend::FingerprintEnable => self.sudo_step(
-                "enable fingerprint login",
-                &["irlume", "fingerprint", "enable", "--user", &target],
-            ),
-            Suspend::FingerprintDisable => self.sudo_step(
-                "disable fingerprint for login",
-                &["irlume", "fingerprint", "disable", "--user", &target],
-            ),
+            Suspend::FingerprintEnable => {
+                self.sudo_step(
+                    "enable fingerprint login",
+                    &["irlume", "fingerprint", "enable", "--user", &target],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+            }
+            Suspend::FingerprintDisable => {
+                self.sudo_step(
+                    "disable fingerprint for login",
+                    &["irlume", "fingerprint", "disable", "--user", &target],
+                );
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+            }
             Suspend::FingerprintReset => self.sudo_step(
                 "delete ALL enrolled fingerprints",
                 &["irlume", "fingerprint", "reset", "--user", &target],
@@ -1532,37 +1662,10 @@ impl App {
             Suspend::Diag => {
                 let _ = crate::commands::diag(&["--user".to_string(), self.user.clone()]);
             }
-            Suspend::Doctor => {
-                // The TUI already knows its target account; pass it so doctor
-                // reports on the same user the rest of the screen does.
-                let _ = crate::doctor(&["--user".to_string(), self.user.clone()]);
-            }
             Suspend::DoctorAsRoot => self.sudo_step(
                 "run the full diagnostics as administrator",
                 &["irlume", "doctor", "--user", &target],
             ),
-            Suspend::SupportReport => match crate::support_report::create_read_only_default() {
-                Ok((path, who)) => {
-                    // Print on the SUSPENDED terminal too: the report lands in
-                    // the TUI's working directory, and a success line buried in
-                    // the Activity log read as "nothing happened" (user report
-                    // 2026-08-23: "[s] seems to not work"). Absolute path so
-                    // the file is findable from wherever the TUI was launched,
-                    // with the running account's home shown as `~`.
-                    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
-                    let (printed, logged) = support_report_created(
-                        &absolute,
-                        &crate::where_to_report::display_homes(),
-                        who,
-                    );
-                    print!("{printed}");
-                    self.log('✓', logged);
-                }
-                Err(error) => {
-                    println!("Support report FAILED: {error}");
-                    self.set_error(format!("support report: {error}"));
-                }
-            },
             Suspend::PcrlockMakePolicy => self.sudo_step(
                 "refresh the pcrlock policy (re-predict the boot measurements)",
                 &["systemd-pcrlock", "make-policy"],

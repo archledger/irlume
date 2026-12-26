@@ -167,12 +167,29 @@ confirms_shortcut!(
     Suspend::Update
 );
 
-confirms_shortcut!(
-    privileged_logs_shortcut_confirms,
-    SC_REPAIR,
-    'w',
-    Suspend::Logs
-);
+#[test]
+fn privileged_logs_shortcut_confirms() {
+    let _sock = dead_socket();
+    let mut app = confirmation_app();
+    app.screen = SC_REPAIR;
+    // [w] opens the non-blocking in-TUI LogsDrawer directly without sudo.
+    app.on_key(KeyCode::Char('w'));
+    assert!(app.logs_drawer.is_some());
+    assert!(app.confirm.is_none());
+    assert!(app.suspend.is_none());
+    drain_loads(&mut app);
+    // When journalctl reports permission denied, [S] escalates via confirmation to Suspend::Logs.
+    app.logs_drawer = Some(LogsDrawer::from_entries(&[], Some("insufficient permissions")));
+    app.on_key(KeyCode::Char('S'));
+    assert!(app.logs_drawer.is_none());
+    assert!(app.suspend.is_none());
+    assert!(
+        matches!(app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::Logs)))),
+        "sudo logs escalation must confirm first"
+    );
+    app.on_key(KeyCode::Char('y'));
+    assert!(matches!(app.suspend, Some(Suspend::Logs)));
+}
 
 confirms_shortcut!(
     liveness_shortcut_confirms,
@@ -181,12 +198,21 @@ confirms_shortcut!(
     Suspend::SelfTestLiveness
 );
 
-confirms_shortcut!(
-    support_report_shortcut_confirms,
-    SC_REPAIR,
-    's',
-    Suspend::SupportReport
-);
+#[test]
+fn support_report_shortcut_confirms() {
+    let mut app = confirmation_app();
+    app.screen = SC_REPAIR;
+    app.on_key(KeyCode::Char('s'));
+    assert!(app.suspend.is_none());
+    assert!(app.support_report_sheet.is_none());
+    assert!(
+        matches!(app.confirm, Some((_, _, ConfirmAct::SupportReport))),
+        "support report must confirm before writing a file"
+    );
+    app.on_key(KeyCode::Char('n'));
+    assert!(app.confirm.is_none());
+    assert!(app.support_report_sheet.is_none());
+}
 
 #[test]
 fn daemon_start_confirmation_cancellation_clears_parked_enrollment() {
@@ -210,9 +236,9 @@ fn daemon_start_confirmation_cancellation_clears_parked_enrollment() {
 
 #[test]
 fn read_only_shortcuts_remain_direct() {
+    let _sock = dead_socket();
     for (screen, key, expected) in [
         (SC_PAM, 's', Suspend::LoginStatus),
-        (SC_REPAIR, 'd', Suspend::Doctor),
         (SC_REPAIR, 'a', Suspend::Diag),
         (SC_FINGERPRINT, 't', Suspend::FingerprintVerify),
     ] {
@@ -222,6 +248,14 @@ fn read_only_shortcuts_remain_direct() {
         assert!(app.confirm.is_none());
         assert_same_suspend(app.suspend.as_ref().expect("read-only command"), &expected);
     }
+    // Diagnostics [d] opens the read-only in-TUI DoctorSheet directly without confirmation.
+    let mut app = confirmation_app();
+    app.screen = SC_REPAIR;
+    app.on_key(KeyCode::Char('d'));
+    assert!(app.confirm.is_none());
+    assert!(app.suspend.is_none());
+    assert!(app.doctor_sheet.is_some());
+    drain_loads(&mut app);
 }
 
 #[test]
@@ -803,18 +837,20 @@ fn activity_scroll_reaches_panel_during_op_and_enroll() {
 // without opening logs.
 #[test]
 fn repair_logs_binding_not_swallowed_by_global_toggle() {
+    let _sock = dead_socket();
     let mut app = test_app();
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('v'));
     assert!(app.advanced, "[v] is the global view toggle");
-    assert!(app.suspend.is_none(), "[v] must not open the logs view");
+    assert!(app.logs_drawer.is_none(), "[v] must not open the logs view");
+    assert!(app.suspend.is_none(), "[v] must not suspend to logs");
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('w'));
-    confirm_suspended_action(&mut app);
     assert!(
-        matches!(app.suspend, Some(Suspend::Logs)),
+        app.logs_drawer.is_some(),
         "the advertised logs key must actually reach the Repair action"
     );
+    drain_loads(&mut app);
 }
 
 // Regression: 0be786b. A cancelled or failed sudo during the enroll

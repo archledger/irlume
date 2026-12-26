@@ -1,0 +1,1056 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! In-TUI scrollable, filterable live authentication log drawer (`LogsDrawer`).
+//!
+//! Elevates Diagnostics `[w]` off-thread by streaming `journalctl` into a
+//! bounded 500-line ring buffer with guaranteed child-process kill + reap on
+//! close or drop. Supports `All` / `ERR` / `WARN` / `INFO` level pills, `/`
+//! inline text filtering via [`TextInput`], `Space` pause/follow, `[y]` gated
+//! OSC 52 copy of the selected line, and a graceful confirmed `sudo` handoff
+//! ONLY if `journalctl` reports permission denied.
+
+use super::super::*;
+use super::{render_sheet_frame, sheet_bounds};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+pub(in crate::tui) const MAX_LOG_LINES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum LogLevel {
+    Err,
+    Warn,
+    Info,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum LogLevelFilter {
+    All,
+    Err,
+    Warn,
+    Info,
+}
+
+impl LogLevelFilter {
+    pub(in crate::tui) const ALL: [Self; 4] = [Self::All, Self::Err, Self::Warn, Self::Info];
+
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Err => "ERR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+
+    pub(in crate::tui) const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Err,
+            Self::Err => Self::Warn,
+            Self::Warn => Self::Info,
+            Self::Info => Self::All,
+        }
+    }
+
+    pub(in crate::tui) const fn matches(self, level: LogLevel) -> bool {
+        match self {
+            Self::All => true,
+            Self::Err => matches!(level, LogLevel::Err),
+            Self::Warn => matches!(level, LogLevel::Warn),
+            Self::Info => matches!(level, LogLevel::Info),
+        }
+    }
+}
+
+/// Maximum byte length retained per streamed journal line before draining
+/// the remainder up to `\n` so a pathological single line cannot OOM the TUI.
+pub(in crate::tui) const MAX_LOG_LINE_BYTES: usize = 4096;
+
+/// Bounded queue capacity between the `journalctl` worker and the UI thread.
+const LOG_CHANNEL_CAPACITY: usize = 512;
+
+/// Strip Unicode BiDi override/isolate controls matching `text_input`.
+fn strip_bidi_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+            )
+        })
+        .collect()
+}
+
+/// Read one `\n`-terminated line from `reader`, retaining at most `max_bytes`
+/// and discarding any remaining bytes up to the next `\n` without allocating
+/// unbounded memory.
+pub(in crate::tui) fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    let n = reader
+        .by_ref()
+        .take((max_bytes.saturating_add(1)) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let truncated = if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        false
+    } else if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        // Drain remaining bytes of this oversized line until `\n` or EOF.
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+                reader.consume(nl + 1);
+                break;
+            }
+            let len = available.len();
+            reader.consume(len);
+        }
+        true
+    } else {
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        false
+    };
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("… (truncated)");
+    }
+    Ok(Some(text))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct LogEntry {
+    pub text: String,
+    pub level: LogLevel,
+}
+
+impl LogEntry {
+    pub(in crate::tui) fn parse(raw: &str) -> Self {
+        let clean = strip_bidi_controls(&printable(raw));
+        let lower = clean.to_ascii_lowercase();
+        let level = if lower.contains("error")
+            || lower.contains(" err ")
+            || lower.contains("[err]")
+            || lower.contains("failed")
+            || lower.contains("fatal")
+            || lower.contains("panic")
+            || lower.contains("denied")
+        {
+            LogLevel::Err
+        } else if lower.contains("warn")
+            || lower.contains("refused")
+            || lower.contains("timeout")
+            || lower.contains("timed out")
+        {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        Self { text: clean, level }
+    }
+}
+
+pub(in crate::tui) enum LogStreamMsg {
+    Line(LogEntry),
+    PermissionDenied(String),
+    Error(String),
+    Ended,
+}
+
+pub(in crate::tui) struct LogsDrawer {
+    pub entries: VecDeque<LogEntry>,
+    pub level_filter: LogLevelFilter,
+    pub filter_query: String,
+    pub filter_active: bool,
+    pub filter_cursor: Cell<widgets::TextCursor>,
+    pub following: bool,
+    pub selected: usize,
+    pub scroll: usize,
+    pub list_height: Cell<usize>,
+    pub permission_denied: Option<String>,
+    pub stream_error: Option<String>,
+    pub streaming: bool,
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    rx: Option<mpsc::Receiver<LogStreamMsg>>,
+}
+
+impl Drop for LogsDrawer {
+    fn drop(&mut self) {
+        self.stop_and_reap();
+    }
+}
+
+impl LogsDrawer {
+    pub(in crate::tui) fn spawn() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
+        let stop_w = Arc::clone(&stop);
+        let child_w = Arc::clone(&child_slot);
+        let _ = std::thread::Builder::new()
+            .name("tui-logs-drawer".into())
+            .spawn(move || {
+                run_journalctl_worker(stop_w, child_w, tx);
+            });
+        Self {
+            entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            level_filter: LogLevelFilter::All,
+            filter_query: String::new(),
+            filter_active: false,
+            filter_cursor: Cell::new(widgets::TextCursor::default()),
+            following: true,
+            selected: 0,
+            scroll: 0,
+            list_height: Cell::new(10),
+            permission_denied: None,
+            stream_error: None,
+            streaming: true,
+            stop,
+            child: child_slot,
+            rx: Some(rx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn from_receiver(rx: mpsc::Receiver<LogStreamMsg>) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            level_filter: LogLevelFilter::All,
+            filter_query: String::new(),
+            filter_active: false,
+            filter_cursor: Cell::new(widgets::TextCursor::default()),
+            following: true,
+            selected: 0,
+            scroll: 0,
+            list_height: Cell::new(10),
+            permission_denied: None,
+            stream_error: None,
+            streaming: true,
+            stop: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            rx: Some(rx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn from_entries(lines: &[&str], permission_denied: Option<&str>) -> Self {
+        let mut entries = VecDeque::with_capacity(MAX_LOG_LINES);
+        for line in lines {
+            if entries.len() >= MAX_LOG_LINES {
+                entries.pop_front();
+            }
+            entries.push_back(LogEntry::parse(line));
+        }
+        let selected = entries.len().saturating_sub(1);
+        Self {
+            entries,
+            level_filter: LogLevelFilter::All,
+            filter_query: String::new(),
+            filter_active: false,
+            filter_cursor: Cell::new(widgets::TextCursor::default()),
+            following: true,
+            selected,
+            scroll: 0,
+            list_height: Cell::new(10),
+            permission_denied: permission_denied.map(String::from),
+            stream_error: None,
+            streaming: false,
+            stop: Arc::new(AtomicBool::new(true)),
+            child: Arc::new(Mutex::new(None)),
+            rx: None,
+        }
+    }
+
+    /// Explicitly terminate and reap any running `journalctl` child process.
+    pub(in crate::tui) fn stop_and_reap(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.streaming = false;
+        self.rx = None;
+    }
+
+    pub(in crate::tui) fn push_entry(&mut self, entry: LogEntry) {
+        if self.entries.len() >= MAX_LOG_LINES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+        if self.following {
+            let count = self.filtered_indices().len();
+            let h = self.list_height.get().max(1);
+            self.selected = count.saturating_sub(1);
+            self.scroll = count.saturating_sub(h);
+        }
+    }
+
+    pub(in crate::tui) fn poll(&mut self) -> bool {
+        let Some(rx) = self.rx.take() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut keep_rx = true;
+        // Drain a bounded batch per tick so a noisy journal cannot stall frames.
+        for _ in 0..128 {
+            match rx.try_recv() {
+                Ok(LogStreamMsg::Line(entry)) => {
+                    self.push_entry(entry);
+                    changed = true;
+                }
+                Ok(LogStreamMsg::PermissionDenied(msg)) => {
+                    // Keep `streaming = true` until `Ended` because journalctl
+                    // can emit a non-fatal hint on stderr while continuing to
+                    // stream user-readable journal entries.
+                    self.permission_denied = Some(msg);
+                    changed = true;
+                }
+                Ok(LogStreamMsg::Error(msg)) => {
+                    self.stream_error = Some(msg);
+                    self.streaming = false;
+                    changed = true;
+                }
+                Ok(LogStreamMsg::Ended) => {
+                    self.streaming = false;
+                    keep_rx = false;
+                    changed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.streaming = false;
+                    keep_rx = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if keep_rx {
+            self.rx = Some(rx);
+        }
+        changed
+    }
+
+    pub(in crate::tui) fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                self.level_filter.matches(e.level)
+                    && (q.is_empty() || e.text.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub(in crate::tui) fn selected_line(&self) -> Option<&str> {
+        let indices = self.filtered_indices();
+        let &idx = indices.get(self.selected)?;
+        self.entries.get(idx).map(|e| e.text.as_str())
+    }
+
+    pub(in crate::tui) fn clamp_view(&mut self) {
+        let len = self.filtered_indices().len();
+        let h = self.list_height.get().max(1);
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+        } else {
+            self.selected = self.selected.min(len - 1);
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + h {
+                self.scroll = self.selected + 1 - h;
+            }
+            self.scroll = self.scroll.min(len.saturating_sub(h));
+        }
+    }
+
+    pub(in crate::tui) fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            self.following = false;
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(len.saturating_sub(1))
+        };
+        self.selected = next;
+        if next + 1 >= len && delta > 0 {
+            self.following = true;
+        }
+        self.clamp_view();
+    }
+
+    pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
+        let len = self.filtered_indices().len();
+        let h = self.list_height.get().max(1);
+        let max_off = len.saturating_sub(h);
+        if delta < 0 {
+            self.following = false;
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll = self.scroll.saturating_add(delta as usize).min(max_off);
+            if self.scroll >= max_off {
+                self.following = true;
+            }
+        }
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + h {
+            self.selected = (self.scroll + h)
+                .saturating_sub(1)
+                .min(len.saturating_sub(1));
+        }
+    }
+
+    pub(in crate::tui) fn toggle_follow(&mut self) {
+        self.following = !self.following;
+        if self.following {
+            let len = self.filtered_indices().len();
+            let h = self.list_height.get().max(1);
+            self.selected = len.saturating_sub(1);
+            self.scroll = len.saturating_sub(h);
+        }
+    }
+}
+
+fn looks_like_journal_permission_denied(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("insufficient permissions")
+        || lower.contains("permission denied")
+        || lower.contains("not seeing messages from other users and the system")
+        || lower.contains("failed to open system journal")
+        || lower.contains("eacces")
+}
+
+fn run_journalctl_worker(
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    tx: mpsc::SyncSender<LogStreamMsg>,
+) {
+    if stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+    let spawned = Command::new("journalctl")
+        .args([
+            "--no-pager",
+            "-b",
+            "-f",
+            "-n",
+            "200",
+            "-g",
+            crate::logs::PATTERN,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = tx.try_send(LogStreamMsg::PermissionDenied(
+                "Permission denied running journalctl.".into(),
+            ));
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        Err(e) => {
+            let _ = tx.try_send(LogStreamMsg::Error(format!(
+                "Could not start journalctl: {}",
+                strip_bidi_controls(&printable(&e.to_string()))
+            )));
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if let Ok(mut guard) = child_slot.lock() {
+        // Re-check `stop` under the same mutex `stop_and_reap()` acquires so
+        // an early close while `Command::spawn()` was in flight can never leak
+        // a live `journalctl -f` child process.
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        *guard = Some(child);
+    }
+
+    // Monitor stderr on a helper thread with bounded reads so permission hints
+    // and non-permission errors surface promptly without unbounded memory growth.
+    let tx_err = tx.clone();
+    let stop_err = Arc::clone(&stop);
+    let saw_perm_denied = Arc::new(AtomicBool::new(false));
+    let saw_perm_err = Arc::clone(&saw_perm_denied);
+    let saw_err_msg = Arc::new(AtomicBool::new(false));
+    let saw_err_w = Arc::clone(&saw_err_msg);
+    let stderr_handle = stderr.map(|err_pipe| {
+        std::thread::Builder::new()
+            .name("tui-logs-stderr".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(err_pipe);
+                while !stop_err.load(Ordering::Relaxed) {
+                    match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+                        Ok(None) | Err(_) => break,
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let clean = strip_bidi_controls(&printable(trimmed));
+                            if looks_like_journal_permission_denied(&clean) {
+                                saw_perm_err.store(true, Ordering::Relaxed);
+                                let _ = tx_err.try_send(LogStreamMsg::PermissionDenied(clean));
+                            } else if !saw_err_w.swap(true, Ordering::Relaxed) {
+                                let _ = tx_err.try_send(LogStreamMsg::Error(clean));
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()
+    });
+
+    if let Some(out_pipe) = stdout {
+        let mut reader = BufReader::new(out_pipe);
+        while !stop.load(Ordering::Relaxed) {
+            match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+                Ok(None) | Err(_) => break,
+                Ok(Some(line)) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        match tx.try_send(LogStreamMsg::Line(LogEntry::parse(trimmed))) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                // Bounded backpressure: drop excess burst lines
+                                // rather than growing memory unboundedly.
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reap child process cleanly and surface non-zero exit if not stopped.
+    let mut exit_status = None;
+    if let Ok(mut guard) = child_slot.lock() {
+        if let Some(mut c) = guard.take() {
+            if stop.load(Ordering::SeqCst) {
+                let _ = c.kill();
+            }
+            exit_status = c.wait().ok();
+        }
+    }
+    if let Some(Some(handle)) = stderr_handle {
+        let _ = handle.join();
+    }
+    if !stop.load(Ordering::SeqCst) {
+        if let Some(status) = exit_status {
+            if !status.success()
+                && !saw_perm_denied.load(Ordering::Relaxed)
+                && !saw_err_msg.load(Ordering::Relaxed)
+            {
+                let _ = tx.try_send(LogStreamMsg::Error(format!(
+                    "journalctl exited with status {status}."
+                )));
+            }
+        }
+    }
+    let _ = tx.try_send(LogStreamMsg::Ended);
+}
+
+impl App {
+    pub(in crate::tui) fn open_logs_drawer(&mut self) {
+        self.close_active_sheets();
+        self.log('→', "streaming authentication logs in-TUI (journalctl)");
+        self.logs_drawer = Some(LogsDrawer::spawn());
+    }
+
+    pub(in crate::tui) fn close_logs_drawer(&mut self) {
+        if let Some(mut drawer) = self.logs_drawer.take() {
+            drawer.stop_and_reap();
+        }
+    }
+
+    pub(in crate::tui) fn prompt_sudo_logs_handoff(&mut self) {
+        self.close_logs_drawer();
+        self.log(
+            '→',
+            "sudo irlume logs: the daemon/PAM/keyring journal in one view",
+        );
+        self.confirm = Some((
+            "Show authentication logs as administrator? Debug logs may contain sensitive measurements. Nothing is changed.".into(),
+            "Show logs",
+            ConfirmAct::Sus(Suspend::Logs),
+        ));
+    }
+
+    pub(in crate::tui) fn handle_logs_drawer_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let filter_active = self.logs_drawer.as_ref().is_some_and(|d| d.filter_active);
+        if filter_active {
+            match code {
+                KeyCode::Esc => {
+                    if let Some(d) = self.logs_drawer.as_mut() {
+                        if !d.filter_query.is_empty() {
+                            d.filter_query.clear();
+                            d.filter_cursor.set(widgets::TextCursor::default());
+                            d.clamp_view();
+                        } else {
+                            d.filter_active = false;
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(d) = self.logs_drawer.as_mut() {
+                        d.filter_active = false;
+                    }
+                }
+                _ => {
+                    if let Some(d) = self.logs_drawer.as_mut() {
+                        let mut cur = d.filter_cursor.get();
+                        let outcome = cur.handle_key(&mut d.filter_query, code, mods, 128);
+                        d.filter_cursor.set(cur);
+                        if outcome == widgets::text_input::EditOutcome::Changed {
+                            d.clamp_view();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        match code {
+            KeyCode::Esc => {
+                let had_query = self
+                    .logs_drawer
+                    .as_ref()
+                    .is_some_and(|d| !d.filter_query.is_empty());
+                if had_query {
+                    if let Some(d) = self.logs_drawer.as_mut() {
+                        d.filter_query.clear();
+                        d.filter_cursor.set(widgets::TextCursor::default());
+                        d.clamp_view();
+                    }
+                } else {
+                    self.close_logs_drawer();
+                }
+            }
+            KeyCode::Char('/') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.filter_active = true;
+                    d.filter_cursor
+                        .set(widgets::TextCursor::end_of(&d.filter_query));
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.toggle_follow();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.move_selection(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.move_selection(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    let step = d.list_height.get().max(1) as isize;
+                    d.move_selection(-step);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    let step = d.list_height.get().max(1) as isize;
+                    d.move_selection(step);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.following = false;
+                    d.selected = 0;
+                    d.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.following = true;
+                    let len = d.filtered_indices().len();
+                    let h = d.list_height.get().max(1);
+                    d.selected = len.saturating_sub(1);
+                    d.scroll = len.saturating_sub(h);
+                }
+            }
+            KeyCode::Tab => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.level_filter = d.level_filter.next();
+                    d.clamp_view();
+                }
+            }
+            KeyCode::Char('1') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.level_filter = LogLevelFilter::All;
+                    d.clamp_view();
+                }
+            }
+            KeyCode::Char('2') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.level_filter = LogLevelFilter::Err;
+                    d.clamp_view();
+                }
+            }
+            KeyCode::Char('3') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.level_filter = LogLevelFilter::Warn;
+                    d.clamp_view();
+                }
+            }
+            KeyCode::Char('4') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.level_filter = LogLevelFilter::Info;
+                    d.clamp_view();
+                }
+            }
+            KeyCode::Char('y') => {
+                let line = self
+                    .logs_drawer
+                    .as_ref()
+                    .and_then(|d| d.selected_line().map(String::from));
+                if let Some(text) = line {
+                    self.copy_text_osc52("log line", &text, false);
+                } else {
+                    self.show_toast("No log line selected", false);
+                }
+            }
+            KeyCode::Char('S') => {
+                let denied = self
+                    .logs_drawer
+                    .as_ref()
+                    .is_some_and(|d| d.permission_denied.is_some());
+                if denied {
+                    self.prompt_sudo_logs_handoff();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn draw_logs_drawer(&self, f: &mut Frame) {
+        let Some(drawer) = &self.logs_drawer else {
+            return;
+        };
+        self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
+
+        let bounds = self.modal_bounds(f.area());
+        let rect = sheet_bounds(bounds, 98, 28);
+        let follow_tag = if drawer.following { "LIVE" } else { "PAUSED" };
+        let title = format!("Authentication Logs ({follow_tag})");
+        let inner = render_sheet_frame(self, f, rect, &title, Some(Click::CloseSheet));
+        if inner.width < 18 || inner.height < 5 {
+            return;
+        }
+        let theme = th();
+        let has_perm_banner = drawer.permission_denied.is_some();
+        let [pill_row, filter_row, banner_row, list_area, footer_row] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(if has_perm_banner { 2 } else { 0 }),
+            Constraint::Min(2),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        // Level filter pills + live/pause toggle.
+        let mut px = pill_row.x;
+        let mut pill_spans = Vec::new();
+        for (idx, level) in LogLevelFilter::ALL.iter().copied().enumerate() {
+            let text = format!(" {}:{} ", idx + 1, level.label());
+            let w = u16::try_from(text.len()).unwrap_or(8);
+            let p_rect = Rect::new(
+                px,
+                pill_row.y,
+                w.min(pill_row.right().saturating_sub(px)),
+                1,
+            );
+            let active = drawer.level_filter == level;
+            let style = if active {
+                selected_style()
+            } else if self.is_hovered(p_rect) {
+                hover_style()
+            } else {
+                theme.muted_style()
+            };
+            if p_rect.width > 0 {
+                self.hit(p_rect, Click::LogsLevel(level));
+            }
+            pill_spans.push(Span::styled(text, style));
+            pill_spans.push(Span::raw(" "));
+            px = px.saturating_add(w).saturating_add(1);
+        }
+        let follow_btn = if drawer.following {
+            "[Space] Pause"
+        } else {
+            "[Space] Follow"
+        };
+        let fw = u16::try_from(follow_btn.len()).unwrap_or(14);
+        let f_rect = Rect::new(
+            px,
+            pill_row.y,
+            fw.min(pill_row.right().saturating_sub(px)),
+            1,
+        );
+        let f_style = if self.is_hovered(f_rect) {
+            button_hover_style()
+        } else if drawer.following {
+            Style::new().fg(theme.ok)
+        } else {
+            Style::new().fg(theme.warn)
+        };
+        if f_rect.width > 0 {
+            self.hit(f_rect, Click::LogsToggleFollow);
+        }
+        pill_spans.push(Span::styled(follow_btn, f_style));
+        f.render_widget(Paragraph::new(Line::from(pill_spans)), pill_row);
+
+        // `/` inline TextInput filter bar.
+        let prefix = "Filter (/): ";
+        let prefix_w = u16::try_from(prefix.len()).unwrap_or(12);
+        let field_w = usize::from(filter_row.width.saturating_sub(prefix_w)).max(1);
+        if drawer.filter_active {
+            let mut cursor = drawer.filter_cursor.get();
+            let rendered = cursor.render_line(
+                &drawer.filter_query,
+                false,
+                field_w,
+                Style::default(),
+                Style::new().fg(theme.accent),
+            );
+            drawer.filter_cursor.set(cursor);
+            let mut spans = vec![Span::styled(prefix, Style::new().fg(theme.accent))];
+            spans.extend(rendered.line.spans);
+            f.render_widget(Paragraph::new(Line::from(spans)), filter_row);
+            let field_rect = Rect::new(
+                filter_row.x.saturating_add(prefix_w),
+                filter_row.y,
+                filter_row.width.saturating_sub(prefix_w),
+                1,
+            );
+            if field_rect.width > 0 {
+                self.hit(
+                    field_rect,
+                    Click::TextField {
+                        kind: TextFieldKind::LogsFilter,
+                        origin_x: field_rect.x,
+                        scroll_cols: rendered.scroll_cols,
+                    },
+                );
+            }
+        } else {
+            let placeholder = if drawer.filter_query.is_empty() {
+                "press / to filter lines"
+            } else {
+                drawer.filter_query.as_str()
+            };
+            let style = if drawer.filter_query.is_empty() {
+                theme.muted_style()
+            } else {
+                Style::new().fg(theme.accent)
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(prefix, theme.muted_style()),
+                    Span::styled(fit_columns(placeholder, field_w), style),
+                ])),
+                filter_row,
+            );
+        }
+
+        // Graceful sudo handoff banner ONLY on permission denied.
+        if let Some(reason) = &drawer.permission_denied {
+            let btn = "[S] Open logs as administrator (sudo)";
+            let b_rect = Rect::new(
+                banner_row.x,
+                banner_row.y.saturating_add(1),
+                u16::try_from(btn.len()).unwrap_or(36).min(banner_row.width),
+                1,
+            );
+            let b_style = if self.is_hovered(b_rect) {
+                button_hover_style()
+            } else {
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+            };
+            self.hit(b_rect, Click::LogsSudoHandoff);
+            let lines = vec![
+                clip_line(
+                    Line::from(Span::styled(
+                        format!("⚠ System journal restricted: {reason}"),
+                        Style::new().fg(theme.warn),
+                    )),
+                    usize::from(banner_row.width),
+                ),
+                Line::from(Span::styled(btn, b_style)),
+            ];
+            f.render_widget(Paragraph::new(lines), banner_row);
+        }
+
+        // Log lines viewport.
+        let filtered = drawer.filtered_indices();
+        let list_h = usize::from(list_area.height).max(1);
+        drawer.list_height.set(list_h);
+        if filtered.is_empty() {
+            let empty_msg = if let Some(err) = &drawer.stream_error {
+                err.clone()
+            } else if drawer.permission_denied.is_some() {
+                "No user-readable irlume journal lines. Use [S] above to view system logs with sudo."
+                    .into()
+            } else if drawer.entries.is_empty() {
+                if drawer.streaming {
+                    "Waiting for matching journal entries…".into()
+                } else {
+                    "No matching authentication journal entries found for this boot.".into()
+                }
+            } else {
+                "No log lines match the active level/text filter.".into()
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(empty_msg, theme.muted_style()))
+                    .wrap(Wrap { trim: false }),
+                list_area,
+            );
+        } else {
+            let max_off = filtered.len().saturating_sub(list_h);
+            let offset = if drawer.following {
+                max_off
+            } else {
+                drawer.scroll.min(max_off)
+            };
+            let show_bar = max_off > 0 && list_area.width > 4;
+            let text_w = usize::from(if show_bar {
+                list_area.width.saturating_sub(1)
+            } else {
+                list_area.width
+            });
+            for (vis, &entry_idx) in filtered.iter().skip(offset).take(list_h).enumerate() {
+                let row_idx = offset + vis;
+                let entry = &drawer.entries[entry_idx];
+                let y = list_area.y.saturating_add(vis as u16);
+                let row_rect = Rect::new(list_area.x, y, text_w as u16, 1);
+                let is_sel = row_idx == drawer.selected;
+                let (tag, col) = match entry.level {
+                    LogLevel::Err => ("ERR ", theme.err),
+                    LogLevel::Warn => ("WRN ", theme.warn),
+                    LogLevel::Info => ("INF ", theme.muted),
+                };
+                let line = Line::from(vec![
+                    Span::styled(tag, Style::new().fg(col)),
+                    Span::raw(entry.text.clone()),
+                ]);
+                let styled = if is_sel {
+                    clip_line(line, text_w).style(list_selection_style())
+                } else if self.is_hovered(row_rect) {
+                    clip_line(line, text_w).style(hover_style())
+                } else {
+                    clip_line(line, text_w)
+                };
+                f.render_widget(Paragraph::new(styled), row_rect);
+                self.hit(row_rect, Click::LogsRow(row_idx));
+            }
+            if show_bar {
+                let track = Rect::new(
+                    list_area.right().saturating_sub(1),
+                    list_area.y,
+                    1,
+                    list_area.height,
+                );
+                let mut sb = ScrollbarState::new(max_off.saturating_add(1)).position(offset);
+                let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .thumb_symbol("█")
+                    .thumb_style(Style::new().fg(theme.accent))
+                    .track_style(Style::new().dim());
+                f.render_stateful_widget(bar, track, &mut sb);
+                self.register_drag(
+                    track,
+                    DragTarget::ModalScrollbar {
+                        kind: ScrollbarKind::LogsDrawer,
+                        track,
+                        max: max_off,
+                    },
+                );
+                let h = track.height;
+                for r in 0..h {
+                    let target = if h <= 1 {
+                        0
+                    } else {
+                        (usize::from(r) * max_off) / usize::from(h - 1)
+                    };
+                    self.hit(
+                        Rect::new(track.x, track.y.saturating_add(r), 1, 1),
+                        Click::ScrollLogsDrawer(target),
+                    );
+                }
+            }
+        }
+
+        let footer_text = format!(
+            "{}/{} lines · / filter · 1-4 level · Space pause · y copy · Esc close",
+            filtered.len(),
+            drawer.entries.len()
+        );
+        f.render_widget(
+            Paragraph::new(clip_line(
+                Line::from(Span::styled(footer_text, theme.muted_style())),
+                usize::from(footer_row.width),
+            )),
+            footer_row,
+        );
+    }
+}

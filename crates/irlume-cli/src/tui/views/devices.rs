@@ -171,8 +171,9 @@ impl App {
     pub(in crate::tui) fn draw_cameras(&self, f: &mut Frame, area: Rect) {
         // Wide terminals get the selected camera's details in a right-hand
         // column, always; narrower ones keep the Enter panel below the list.
-        let (area, details_area) = self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
+        let (left_area, details_area) = self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
         let wide = details_area.is_some();
+        let area = Self::split_left_with_gutter(left_area, wide);
         let mut page_actions = Vec::new();
         // The active pair comes from the daemon's Health, NOT from
         // select_pair(): that helper falls through to discovery when no
@@ -614,6 +615,10 @@ impl App {
                         ),
                         ("a", "add as secondary camera (asks first)"),
                         ("s", "set up IR emitter"),
+                        (
+                            "d",
+                            "camera diagnostics (asks first; restores session controls)",
+                        ),
                         ("t", "tune capture (holds the camera ~1 min)"),
                         ("p", "list emitter units (writes nothing)"),
                         ("o", "open Camera Controls (RGB/IR tuning & V4L2 inspect)"),
@@ -628,14 +633,14 @@ impl App {
             .then(|| pairs.get(self.cam_sel))
             .flatten();
         if let Some(details_area) = details_area {
-            let lines = match selected_pair {
-                Some(p) => details_for(p, false).0,
-                None => vec![Line::from(Span::styled(
-                    "  select a camera to see its details",
-                    Style::new().dim(),
-                ))],
-            };
-            self.draw_details_column(f, details_area, lines, &[], &[]);
+            let spec = self.camera_inspector_spec(
+                selected_pair,
+                &argb,
+                &air,
+                &capture,
+                qualification_failed,
+            );
+            self.draw_inspector_pane(f, details_area, spec);
         }
         // Enter opens the full panel below the list in either layout: on a
         // wide terminal it is the readable, scrollable copy of the column
@@ -707,6 +712,10 @@ impl App {
                 ("a", "add selected pair as secondary camera (asks first)"),
                 ("r", "refresh the camera list"),
                 ("c", "inspect capture qualification (asks first)"),
+                (
+                    "d",
+                    "camera diagnostics (asks first; restores session controls)",
+                ),
                 ("s", "set up emitter"),
                 ("t", "tune capture (holds the camera ~1 min)"),
                 ("p", "list units (writes nothing)"),
@@ -715,6 +724,273 @@ impl App {
         );
         // Borderless (no box-in-box); the content panel is the only frame.
         self.draw_action_paragraph(f, info_area, lines, &page_actions);
+    }
+
+    /// Chronological `capture_ms` latency samples from already-populated
+    /// `LastAttempts` for `pair` (zero extra daemon calls or camera opens).
+    pub(in crate::tui) fn camera_latency_samples(
+        &self,
+        pair: &irlume_common::CameraPairInfo,
+    ) -> Vec<u64> {
+        let Some(attempts::AttemptsReply::Loaded(record)) = &self.attempts else {
+            return Vec::new();
+        };
+        let row_name = camera_row_name(pair);
+        let model_unique = pair.id.as_deref().is_some_and(|id| {
+            self.pairs
+                .iter()
+                .filter(|other| other.id.as_deref() == Some(id))
+                .count()
+                == 1
+        });
+        let name_unique = self
+            .pairs
+            .iter()
+            .filter(|other| camera_row_name(other) == row_name)
+            .count()
+            == 1;
+        let bucket = record
+            .cameras
+            .iter()
+            .filter(|b| b.connected != Some(false))
+            .find(|b| {
+                if b.camera.descriptor_token.is_some()
+                    && pair.descriptor_token.is_some()
+                    && b.camera.port_chain.is_some()
+                    && pair.port_chain.is_some()
+                {
+                    b.camera.descriptor_token == pair.descriptor_token
+                        && b.camera.port_chain == pair.port_chain
+                } else {
+                    (model_unique && pair.id.as_deref() == Some(b.camera.model.as_str()))
+                        || (name_unique && b.name.as_deref() == Some(row_name.as_str()))
+                }
+            });
+        let Some(bucket) = bucket else {
+            return Vec::new();
+        };
+        // `bucket.attempts` is newest-first; reverse so the Sparkline flows
+        // chronologically left-to-right.
+        bucket
+            .attempts
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.capture_ms)
+            .collect()
+    }
+
+    /// Wide-viewport right-hand Camera Inspector with hanging-indent KV rows
+    /// and a per-camera capture latency `Sparkline`.
+    fn camera_inspector_spec(
+        &self,
+        selected: Option<&irlume_common::CameraPairInfo>,
+        argb: &str,
+        air: &str,
+        capture: &Span<'static>,
+        qualification_failed: bool,
+    ) -> widgets::InspectorSpec {
+        use widgets::InspectorItem;
+        let theme = th();
+        let Some(p) = selected else {
+            return widgets::InspectorSpec::new(vec![InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  select a camera to see its details",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            }]);
+        };
+
+        let configured = argb == p.rgb && air == p.ir;
+        let role = self.camera_role(p);
+        let role_text = match role {
+            CameraRole::Secondary(index) => format!("Added camera #{index}"),
+            CameraRole::Unknown
+                if p.identity.is_none() && p.serial_present && p.handle.is_none() =>
+            {
+                "role unknown (serial shown to root only; a newer daemon resolves this)".into()
+            }
+            CameraRole::Unknown if p.id.is_none() => "role unknown (no USB identity)".into(),
+            CameraRole::Unknown => "role unknown (enrollment not observed yet)".into(),
+            other => other.label().to_string(),
+        };
+        let (identity_text, identity_style) = match (
+            p.identity.as_deref().map(printable),
+            p.id.as_deref().map(printable),
+        ) {
+            (Some(id), _) if p.serial_present => (format!("{id} · serial present"), Style::new()),
+            (Some(id), _) => (
+                format!("{id} · no serial: another unit of this model could not be told apart"),
+                Style::new().fg(theme.warn),
+            ),
+            (None, Some(id)) if p.serial_present => (
+                format!("{id} · serial present (shown to root only)"),
+                theme.muted_style(),
+            ),
+            (None, Some(id)) => (
+                format!("{id} · no serial reported (none, or an older daemon)"),
+                theme.muted_style(),
+            ),
+            (None, None) => ("no USB descriptor readable".into(), theme.muted_style()),
+        };
+        let enrolled_val = match role {
+            CameraRole::Primary => (
+                format!("primary enrollment · {} profile(s)", self.profiles.len()),
+                Style::new(),
+            ),
+            CameraRole::Secondary(index) => {
+                let group = &self.camera_groups[index - 1];
+                let scans: usize = group.profiles.iter().map(|profile| profile.scans).sum();
+                (
+                    format!(
+                        "added camera · {} profile(s), {scans} scan(s) · store generation {}{}",
+                        group.profiles.len(),
+                        group.generation,
+                        if group.stale {
+                            " · inactive: the primary enrollment changed"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Style::new(),
+                )
+            }
+            CameraRole::Unenrolled => {
+                let add = format!(
+                    "`irlume enroll --add-camera{}`",
+                    if self.profiles.len() > 1 {
+                        " --name <profile>"
+                    } else {
+                        ""
+                    }
+                );
+                let msg = if self.profiles_loaded && self.profiles.is_empty() {
+                    "not enrolled for this account · enroll a face on Faces first".into()
+                } else if configured {
+                    format!("not enrolled for this account · add it with {add}")
+                } else {
+                    format!(
+                        "not enrolled for this account · make it the daemon's camera, then add it with {add}"
+                    )
+                };
+                (msg, theme.muted_style())
+            }
+            CameraRole::Unknown => ("unknown".into(), theme.muted_style()),
+        };
+        let (privacy_text, privacy_style) =
+            if p.privacy && self.source_usable(Source::CameraPrivacy) {
+                let label = match self.probes.smbios_shutter {
+                    Some(shutter) => match shutter.privacy_refusal_hint() {
+                        Some(hint) => format!("⚠ {} ({hint})", shutter.label()),
+                        None => "⚠ shutter or switch ON".into(),
+                    },
+                    None => "⚠ shutter or switch ON".into(),
+                };
+                (label, Style::new().fg(theme.err))
+            } else if !self.source_usable(Source::CameraPrivacy) {
+                ("◐ unobserved".into(), Style::new().fg(theme.warn))
+            } else {
+                ("● open".into(), Style::new().fg(theme.ok))
+            };
+
+        let mut items = vec![
+            InspectorItem::Section(format!("{} - {role_text}", camera_row_name(p))),
+            InspectorItem::Kv {
+                label: "identity".into(),
+                value: identity_text,
+                value_style: identity_style,
+            },
+            InspectorItem::Kv {
+                label: "nodes".into(),
+                value: format!("{} (RGB) + {} (IR)", p.rgb, p.ir),
+                value_style: Style::new(),
+            },
+            InspectorItem::Kv {
+                label: "connection".into(),
+                value: format!(
+                    "{}{}",
+                    if p.fixed { "built-in" } else { "external USB" },
+                    if configured {
+                        " · the daemon's configured pair"
+                    } else {
+                        ""
+                    }
+                ),
+                value_style: Style::new(),
+            },
+            InspectorItem::Kv {
+                label: "enrolled".into(),
+                value: enrolled_val.0,
+                value_style: enrolled_val.1,
+            },
+            InspectorItem::Kv {
+                label: "privacy".into(),
+                value: privacy_text,
+                value_style: privacy_style,
+            },
+            InspectorItem::Kv {
+                label: "schedule".into(),
+                value: if configured {
+                    capture.content.to_string()
+                } else {
+                    "measured for the configured pair only; use this camera (u) to qualify it"
+                        .into()
+                },
+                value_style: if configured {
+                    capture.style
+                } else {
+                    theme.muted_style()
+                },
+            },
+        ];
+
+        if configured && !qualification_failed {
+            if let Some(observed) = self
+                .capture_mode
+                .as_ref()
+                .filter(|obs| self.health.is_none() || (obs.rgb == argb && obs.ir == air))
+            {
+                if let Some(ctx) = &observed.runtime_context {
+                    items.push(InspectorItem::Kv {
+                        label: "runtime ctx".into(),
+                        value: ctx.clone(),
+                        value_style: theme.muted_style(),
+                    });
+                }
+                if let Some(ctx) = &observed.qualification_context {
+                    items.push(InspectorItem::Kv {
+                        label: "qualify ctx".into(),
+                        value: ctx.clone(),
+                        value_style: theme.muted_style(),
+                    });
+                }
+            }
+        }
+
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("Capture latency".into()));
+        let samples = self.camera_latency_samples(p);
+        if samples.is_empty() {
+            items.push(InspectorItem::Kv {
+                label: "latency".into(),
+                value: "no recent capture timings yet".into(),
+                value_style: theme.muted_style(),
+            });
+        } else {
+            let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
+            let avg = (sum / (samples.len() as u128)) as u64;
+            let max_ms = samples.iter().copied().max().unwrap_or(avg);
+            let n = samples.len();
+            items.push(InspectorItem::Sparkline {
+                label: "latency".into(),
+                samples,
+                summary: format!("avg {avg} ms · max {max_ms} ms ({n} samples)"),
+            });
+        }
+
+        widgets::InspectorSpec::new(items).with_label_width(10)
     }
 
     pub(in crate::tui) fn draw_fingerprint(&self, f: &mut Frame, area: Rect) {

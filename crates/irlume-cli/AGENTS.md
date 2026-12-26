@@ -4,9 +4,9 @@ The root [AGENTS.md](../../AGENTS.md) applies; this adds rules for the `irlume`
 CLI, TUI and machine API. `src/tui.rs` holds core TUI state, types and the
 entrypoint (~1.8k lines; test-only hooks around `MockSudoStatus`); TUI logic is
 split across sibling modules (`src/tui/observations.rs`, `src/tui/diagnostics.rs`,
-`src/tui/workers.rs`, `src/tui/input.rs`, `src/tui/render.rs`, and
-`src/tui/views/`), while its `mod tests` block includes the sibling
-`src/tui/*_tests.rs` suites: search for the names below.
+`src/tui/workers.rs`, `src/tui/input.rs`, `src/tui/render.rs`, `src/tui/views/`,
+`src/tui/sheets/`, and `src/tui/widgets/`), while its `mod tests` block includes
+the sibling `src/tui/*_tests.rs` suites: search for the names below.
 
 ## CLI
 
@@ -153,9 +153,13 @@ where older pages break them.
   `help_overlay_lists_every_bound_key_of_the_screen` and
   `footer_lists_each_screens_action_keys` check only the labels they list:
   add the new one. Test helper: `fake_op()`.
-- A new background load is an `App` field: add it to `App::new`, the
-  `test_app()` literal and `drain_loads`, or its worker outlives the guard and
-  reads the next test's `IRLUME_SOCKET`.
+- A new background load or worker-owning sheet (`pam_plan_load`, `doctor_sheet`,
+  `camera_diag_sheet`, `support_report_sheet`, `logs_drawer`, `auth_test_sheet`)
+  is an `App` field: add it to `App::new`, the `test_app()` literal,
+  `drain_loads`, `any_overlay_open()` (for sheets), and `daemon_task_running()`
+  (for daemon-backed sheets), with explicit cancellation/child cleanup on close
+  and `Drop`, or its worker outlives the guard and reads the next test's
+  `IRLUME_SOCKET`.
 - Other env tests hold `crate::testenv::ENV_LOCK`. Black-box tests
   (`tests/cli.rs`: `Sandbox`, `serve`) run the binary directly under the
   sandbox environment overrides. Tests built on

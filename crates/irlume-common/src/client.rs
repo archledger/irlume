@@ -22,7 +22,8 @@ use zeroize::Zeroizing;
 
 mod guidance;
 pub use guidance::{
-    authenticate_with_brightness_boost, verify_with_detailed_guidance, verify_with_guidance,
+    authenticate_with_brightness_boost, verify_with_detailed_guidance,
+    verify_with_detailed_guidance_cancellable, verify_with_guidance,
 };
 #[cfg(test)]
 mod guidance_tests;

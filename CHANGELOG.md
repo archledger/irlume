@@ -7,6 +7,61 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Upgrade `irlume tui` with wide master-detail Inspector panes, zero-jank in-TUI
+  sheets, a 2x-resolution viewfinder, in-TUI auth coaching, fuzzy Command
+  Palette, and guided enrollment stepper:
+  - Add a shared scrollable 2-column hanging-indent `InspectorPane` widget
+    (mouse wheel scrolling, `Alt+Up`/`Alt+Down`, draggable vertical scrollbar,
+    1-column breathing gutter before the draggable split divider) wired into
+    wide-viewport master-detail splits on **Overview** (System summary & Recent
+    sign-ins while preserving the full-width Last Attempt banner), **Faces**
+    (Profile / Camera / Scan Inspector with 6-segment visual pose-coverage
+    heatbars `░▒▓█` + `N/6`, `NO_COLOR`-safe), **Login & Apps** (off-thread
+    read-only **Live PAM plan preview** via `pamwire::preview_plan_with_wants()`
+    alongside the fail-safe password fallback guarantee), **Cameras** (per-camera capture
+    latency `Sparkline` + `avg N ms` derived passively from retained
+    `LastAttempts` records), and **Diagnostics** (scrollable right-hand details
+    column).
+  - Add elevated in-TUI sheets clamped inside `modal_bounds` with drop shadows
+    and `[×]`/`Esc` dismissal under `crates/irlume-cli/src/tui/sheets/`:
+    `DoctorSheet` (Diagnostics `[d]` running passive camera-free `irlume doctor`
+    checks off-thread without opening `/dev/video*`, with `All`/`Fail`/`Warn`
+    filter chips, expandable remediation, and `[y]` gated OSC 52 copy fix
+    command; `[D]` remains confirmed root CLI handoff), `CameraDiagSheet` (Cameras `[d]`, `Ctrl+K`, and `F2` human
+    `camera diagnostics` routed through `ConfirmAct` disclosing camera open and
+    best-effort temporary session control restoration, guarded by active
+    capture checks, rendering side-by-side RGB/IR negotiated format, delivered
+    FPS gauges, startup/AE warmup, skew, pre-tuning RGB controls, and
+    qualification verdict while keeping `F2` `--concurrent` and
+    `--compare-formats` CLI routes), `SupportReportSheet` (Diagnostics `[s]`
+    async progress-to-result sheet showing saved `~/...` path, `[y]` copy path,
+    and scrollable share-safe preview), and `LogsDrawer` (Diagnostics `[w]`
+    off-thread `journalctl` stream bounded to 500 lines with
+    `All`/`ERR`/`WARN`/`INFO` pills, `/` inline filter, `Space` pause/follow,
+    `[y]` copy line, race-free child reaping on close/drop, and confirmed `[S]`
+    `sudo` handoff offered only on permission denied).
+  - Upgrade `FramingViewfinder` with a 2x-resolution `Canvas`
+    (`Marker::HalfBlock` in color, `Marker::Braille` under `NO_COLOR=1` and
+    `--high-contrast`, text-only on compact viewports and
+    `IRLUME_REDUCE_MOTION=1`), qualitative **Framing / Light / IR** `LineGauge`
+    telemetry strip, and dual-styled scan progress gauge + step dots (strictly
+    qualitative; never shows match scores, similarity values, PAD
+    probabilities, or numeric thresholds).
+  - Add the in-TUI `AuthTestSheet` (Faces `[t]`, `Ctrl+K`, and `F2`
+    "Test authentication for this account") backed by cancellable tier-aware
+    `Request::VerifyTest` (`verify_with_detailed_guidance_cancellable`),
+    confirming camera open, reusing `FramingViewfinder`, live 8-state
+    `AuthGuidance` badges, elapsed timer, `Esc` cancellation, and plain-word
+    verdict/reason while keeping `[i]` RGB recognition test compatible.
+  - Upgrade the `Ctrl+K` Command Palette with a zero-dependency fuzzy
+    subsequence scorer, highlighted match character spans, grouped categories
+    (`Recent`, `Sheets & Actions`, `Screens`, `Camera Controls`, `Preferences`),
+    right-aligned shortcut and `in-TUI`/`sudo`/`camera` badges, live `N / M`
+    count, draggable scrollbar, 2-line preview footer, and entries for all new
+    sheets; add the unified `WizardModal` multi-step progress stepper
+    (`1. Name` -> `2. Frame` -> `3. Capture` -> `4. Done`) to guided
+    enrollment.
+
 - Upgrade `irlume tui` input responsiveness, desktop mouse ergonomics, and CLI
   parity:
   - Add a modifier-aware global keyboard engine (`Ctrl+F` / `/` inline list

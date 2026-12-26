@@ -1,0 +1,2149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+// Included inside tui::tests. Wave 3 regression suite: InspectorPane, pose heatbars,
+// latency Sparklines, Live PAM Plan Preview, DoctorSheet, CameraDiagSheet,
+// SupportReportSheet, LogsDrawer, HalfBlock/Braille FramingViewfinder, AuthTestSheet,
+// fuzzy categorized Ctrl+K Command Palette, WizardModal, shadow clamping, and worker cleanup.
+
+#[test]
+fn wave3_inspector_pane_hanging_indent_scrolling_and_scrollbar_drag() {
+    use widgets::inspector_pane::format_kv_hanging;
+
+    // 1. Two-column hanging-indent KV formatting aligns continuations under the value column.
+    let lines = format_kv_hanging(
+        "identity",
+        "very long camera descriptor string that wraps cleanly across multiple inspector rows",
+        10,
+        36,
+        Style::default(),
+        Style::default(),
+    );
+    assert!(lines.len() >= 2, "expected multi-line wrapping: {lines:?}");
+    let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+    let second: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(first.starts_with("  identity    "), "{first:?}");
+    assert!(
+        second.starts_with("              "),
+        "continuation must hang under value column, never col 0: {second:?}"
+    );
+
+    // 2. Scrollable Diagnostics InspectorPane responds to wheel, Alt+Up/Down, and scrollbar click.
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    app.repair = vec![Check {
+        label: "Long Diagnostic Check".into(),
+        sev: Sev::Fail,
+        detail: "policy module missing and needs attention; ".repeat(24),
+        fix: Fix::Root(RootFix::SelinuxLoad),
+    }];
+    app.repair_sel = 0;
+
+    let area = Rect::new(0, 0, 120, 24);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let (insp_sc, insp_bounds, insp_scroll, insp_max) = app.inspector_view.get();
+    assert_eq!(insp_sc, SC_REPAIR);
+    assert!(
+        insp_max > 0,
+        "long diagnostic detail must overflow at 120x24"
+    );
+    assert_eq!(insp_scroll, 0);
+
+    // Wheel scroll down inside inspector bounds updates inspector_scroll.
+    app.on_scroll(insp_bounds.x + 2, insp_bounds.y + 1, area, 1);
+    assert_eq!(app.inspector_scroll, 1);
+    // Alt+Down scrolls inspector further; Alt+Up scrolls back.
+    app.on_key_event(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(app.inspector_scroll, 2);
+    app.on_key_event(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(app.inspector_scroll, 1);
+    // Clicking scrollbar track jumps inspector_scroll.
+    let sb_rect = target_rect(&app, |c| matches!(c, Click::ScrollInspector(p) if p > 0))
+        .expect("inspector scrollbar click target");
+    app.on_click(sb_rect.x, sb_rect.y, area);
+    assert!(app.inspector_scroll > 0);
+}
+
+#[test]
+fn wave3_wide_overview_faces_pam_and_cameras_inspectors() {
+    use crate::pamwire::{PlannedChange, PlannedSurface};
+    use irlume_common::{
+        AttemptCamera, AttemptEntry, AttemptKind, AttemptRecord, AttemptResult, AttemptSurface,
+        CameraAttempts, LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage,
+    };
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.daemon_reach = crate::commands::DaemonReach::Running;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.profiles_loaded = true;
+    app.probes_landed = true;
+    app.wall_override = Some(1_790_164_800);
+    app.recompute_visible();
+
+    let cam = AttemptCamera {
+        model: "3277:0059".into(),
+        port_chain: Some("1-2".into()),
+        descriptor_token: Some("tok-1".into()),
+        unit: None,
+    };
+    let make_attempt = |seq, ms, res| AttemptEntry {
+        at: 1_790_164_800 - seq * 60,
+        seq,
+        kind: AttemptKind::Authenticate,
+        surface: AttemptSurface::Lock,
+        result: res,
+        cause: None,
+        elapsed_ms: ms + 120,
+        capture_ms: Some(ms),
+        camera: Some(cam.clone()),
+    };
+    app.attempts = Some(AttemptsReply::Loaded(Box::new(AttemptRecord {
+        latest_authenticate: Some(make_attempt(3, 210, AttemptResult::Granted)),
+        latest_identify: None,
+        cameras: vec![
+            CameraAttempts {
+                camera: cam.clone(),
+                attempts: vec![
+                    make_attempt(3, 210, AttemptResult::Granted),
+                    make_attempt(2, 180, AttemptResult::Granted),
+                    make_attempt(1, 240, AttemptResult::Granted),
+                ],
+                connected: Some(true),
+                name: Some("Integrated IR Camera".into()),
+            },
+            // Disconnected camera bucket must never bleed into connected camera timings.
+            CameraAttempts {
+                camera: AttemptCamera {
+                    model: "3277:0059".into(),
+                    port_chain: Some("9-9".into()),
+                    descriptor_token: Some("tok-old".into()),
+                    unit: None,
+                },
+                attempts: vec![make_attempt(9, 9999, AttemptResult::Failed)],
+                connected: Some(false),
+                name: Some("Replaced Camera".into()),
+            },
+        ],
+    })));
+
+    let mut prof = profile("Primary", &["s1", "s2", "s3", "s4"]);
+    prof.coverage = Some(ProfileCoverage {
+        total_scans: 4,
+        max_scans: 30,
+        classified_scans: 4,
+        yaw: PoseYawBuckets {
+            left: 1,
+            center: 2,
+            right: 1,
+        },
+        pitch: PosePitchBuckets {
+            up: 1,
+            level: 2,
+            down: 1,
+        },
+        lighting: LightingBuckets {
+            dim: 1,
+            normal: 2,
+            bright: 1,
+        },
+        yaw_bins_6: Some([0, 2, 1, 1, 2, 0]),
+        pitch_bins_6: Some([1, 0, 2, 2, 0, 1]),
+    });
+    app.profiles = vec![prof];
+
+    // 1. Overview wide inspector at 140x38 vs compact single-column at 80x24.
+    app.screen = SC_WELCOME;
+    let wide_ov = draw_text_at(&app, 140, 38);
+    assert!(wide_ov.contains("System summary"), "{wide_ov}");
+    assert!(wide_ov.contains("Recent sign-ins"), "{wide_ov}");
+    let compact_ov = draw_text_at(&app, 80, 24);
+    assert!(!compact_ov.contains("System summary"), "{compact_ov}");
+
+    // 2. Faces wide inspector + 6-segment visual pose heatbars (color & NO_COLOR).
+    app.screen = SC_PROFILES;
+    let wide_faces = draw_text_at(&app, 140, 38);
+    assert!(wide_faces.contains("Profile: Primary"), "{wide_faces}");
+    assert!(
+        wide_faces.contains("Pose & lighting coverage"),
+        "{wide_faces}"
+    );
+    assert!(wide_faces.contains("░█▒▒█░  4/6"), "{wide_faces}");
+
+    // 3. Login & Apps wide Live PAM Plan Preview Inspector.
+    app.screen = SC_PAM;
+    app.pam_plan = Some(crate::pamwire::PamPlanPreview {
+        surfaces: vec![
+            PlannedSurface {
+                id: "sddm",
+                role: "greeter",
+                change: PlannedChange::Wire,
+                state: "abc".into(),
+                want: true,
+                face_blocked: false,
+                kept: false,
+                adjustable: false,
+            },
+            PlannedSurface {
+                id: "kde",
+                role: "lock",
+                change: PlannedChange::AlreadyCorrect,
+                state: "def".into(),
+                want: true,
+                face_blocked: false,
+                kept: false,
+                adjustable: false,
+            },
+        ],
+        unreadable: Vec::new(),
+        is_nixos: false,
+    });
+    let wide_pam = draw_text_at(&app, 140, 38);
+    assert!(wide_pam.contains("Live PAM plan preview"), "{wide_pam}");
+    assert!(wide_pam.contains("sddm"), "{wide_pam}");
+    assert!(wide_pam.contains("wire in place"), "{wide_pam}");
+    assert!(wide_pam.contains("already wired"), "{wide_pam}");
+    assert!(wide_pam.contains("Fail-safe guarantee"), "{wide_pam}");
+    let narrow_pam = draw_text_at(&app, 80, 24);
+    assert!(
+        !narrow_pam.contains("Live PAM plan preview"),
+        "{narrow_pam}"
+    );
+
+    // 4. Cameras wide inspector latency Sparkline computed from LastAttempts.
+    let pair = irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("3277:0059".into()),
+        fixed: true,
+        privacy: false,
+        name: Some("Integrated IR Camera".into()),
+        identity: Some("3277:0059".into()),
+        serial_present: true,
+        port_chain: Some("1-2".into()),
+        descriptor_token: Some("tok-1".into()),
+        handle: None,
+    };
+    assert_eq!(app.camera_latency_samples(&pair), vec![240, 180, 210]);
+    app.pairs = vec![pair];
+    app.pairs_known = true;
+    let live = visual_live_snapshot("ready", true);
+    app.live = Some(live);
+    app.screen = SC_CAMERAS;
+    let wide_cams = draw_text_at(&app, 150, 40);
+    assert!(wide_cams.contains("Capture latency"), "{wide_cams}");
+    assert!(wide_cams.contains("avg 210 ms"), "{wide_cams}");
+    assert!(
+        !wide_cams.contains("9999"),
+        "disconnected bucket leaked: {wide_cams}"
+    );
+
+    // Ensure off-thread PAM plan worker drains cleanly with zero leaks.
+    app.refresh_pam_plan();
+    drain_loads(&mut app);
+}
+
+#[test]
+fn wave3_doctor_sheet_filter_chips_expand_and_osc52_copy() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    let old_tmux = std::env::var_os("TMUX");
+    let old_sty = std::env::var_os("STY");
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    let rows = vec![
+        DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "daemon_service",
+            state: DoctorState::Fail,
+            detail: Some("irlumed stopped; run `sudo systemctl restart irlumed`".into()),
+        }),
+        DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "models_cache",
+            state: DoctorState::Warn,
+            detail: Some("model cache stale".into()),
+        }),
+        DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform_os",
+            state: DoctorState::Pass,
+            detail: Some("Arch Linux".into()),
+        }),
+    ];
+    app.doctor_sheet = Some(DoctorSheet::from_checks("alice", rows));
+    assert!(app.any_overlay_open());
+
+    let rendered_all = draw_text_at(&app, 120, 36);
+    assert!(
+        rendered_all.contains("Full Diagnostics (alice)"),
+        "{rendered_all}"
+    );
+    assert!(rendered_all.contains("1 pass"), "{rendered_all}");
+    assert!(rendered_all.contains("1 warn"), "{rendered_all}");
+    assert!(rendered_all.contains("1 fail"), "{rendered_all}");
+
+    // Filter chip [2] Fail keeps only failing checks.
+    app.on_key(KeyCode::Char('2'));
+    assert_eq!(
+        app.doctor_sheet.as_ref().unwrap().filter,
+        DoctorFilter::Fail
+    );
+    assert_eq!(
+        app.doctor_sheet.as_ref().unwrap().filtered_indices().len(),
+        1
+    );
+
+    // Enter expands details without mutating anything.
+    app.on_key(KeyCode::Enter);
+    assert!(app.doctor_sheet.as_ref().unwrap().expanded);
+    assert!(app.confirm.is_none() && app.suspend.is_none());
+
+    // [y] copies the extracted fix command via gated OSC 52.
+    app.clipboard_output.clear();
+    app.on_key(KeyCode::Char('y'));
+    let osc = String::from_utf8_lossy(&app.clipboard_output);
+    assert!(osc.contains("\x1b]52;c;"), "expected OSC 52 copy: {osc:?}");
+
+    // Filter chip [3] Warn shows only warnings.
+    app.on_key(KeyCode::Char('3'));
+    assert_eq!(
+        app.doctor_sheet.as_ref().unwrap().filter,
+        DoctorFilter::Warn
+    );
+    assert_eq!(
+        app.doctor_sheet.as_ref().unwrap().filtered_indices().len(),
+        1
+    );
+
+    // Esc closes DoctorSheet and NEVER quits.
+    app.on_key(KeyCode::Esc);
+    assert!(app.doctor_sheet.is_none());
+    assert!(!app.quit);
+
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(v) = old_tmux {
+        std::env::set_var("TMUX", v);
+    }
+    if let Some(v) = old_sty {
+        std::env::set_var("STY", v);
+    }
+}
+
+#[test]
+fn wave3_camera_diag_sheet_confirm_capture_blocked_running_and_render() {
+    use irlume_common::{
+        CameraDiagnosticsReport, CameraRoleDiagnostic, CameraStreamRateEvidence,
+        RgbControlDiagnostic,
+    };
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.recompute_visible();
+    app.screen = SC_CAMERAS;
+
+    // 1. Cameras [d] must confirm and disclose camera open + temporary session control restore.
+    app.on_key(KeyCode::Char('d'));
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::CameraDiagnostics))
+    ));
+    let body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.as_str())
+        .unwrap_or("");
+    assert!(body.contains("Opens the camera"), "{body}");
+    assert!(body.contains("restored on close"), "{body}");
+
+    // 2. capture_blocked() blocks upfront before opening confirmation.
+    app.confirm = None;
+    app.capture_blocked = true;
+    app.on_key(KeyCode::Char('d'));
+    assert!(app.confirm.is_none());
+    assert!(app.error.is_some());
+    app.error = None;
+    // And blocks even if start_camera_diag_sheet is invoked directly on confirm.
+    app.start_camera_diag_sheet();
+    assert!(app.camera_diag_sheet.is_none());
+    assert!(app.error.is_some());
+    app.error = None;
+    app.capture_blocked = false;
+
+    // 3. F2 "Run camera diagnostics" routes to ConfirmAct::CameraDiagnostics while
+    //    --concurrent and --compare-formats keep their Suspend::MoreAction routes.
+    let human_diag = actions::ACTIONS
+        .iter()
+        .find(|a| a.args == ["camera", "diagnostics"])
+        .unwrap();
+    app.prepare_action(actions::Invocation {
+        action: human_diag,
+        values: Vec::new(),
+    });
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::CameraDiagnostics))
+    ));
+    app.confirm = None;
+    let concurrent = actions::ACTIONS
+        .iter()
+        .find(|a| a.args == ["camera", "diagnostics", "--concurrent"])
+        .unwrap();
+    app.prepare_action(actions::Invocation {
+        action: concurrent,
+        values: Vec::new(),
+    });
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::MoreAction(_))))
+    ));
+    app.confirm = None;
+
+    // 4. Running CameraDiagSheet participates in daemon_task_running() and cancels on Esc.
+    let running = CameraDiagSheet::from_running(app.now());
+    let cancel_flag = Arc::clone(&running.cancel);
+    app.camera_diag_sheet = Some(running);
+    assert!(app.daemon_task_running());
+    app.on_key(KeyCode::Esc);
+    assert!(app.camera_diag_sheet.is_none());
+    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert!(!app.daemon_task_running());
+
+    // 5. Ready report renders side-by-side RGB/IR metrics, warmup, skew, and RGB controls.
+    let report = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "rgb".into(),
+                requested_num: 1,
+                requested_den: 30,
+                accepted_num: 1,
+                accepted_den: 30,
+                floor_num: 15,
+                floor_den: 1,
+                tolerance_percent: 98,
+                window_count: 10,
+                window_span_us: 333_000,
+                delivered_num: 30,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1_000_000,
+                stream_epoch: 1,
+                fourcc: Some("YUYV".into()),
+                width: Some(1280),
+                height: Some(720),
+                parked_startup_buffers: None,
+                startup_ms: Some(145),
+                ae_warmup_frames: Some(4),
+                ae_warmup_ms: Some(130),
+            }),
+            rgb_controls: Some(vec![RgbControlDiagnostic {
+                key: "blc".into(),
+                kind: "integer".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            }]),
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "ir".into(),
+                requested_num: 1,
+                requested_den: 30,
+                accepted_num: 1,
+                accepted_den: 30,
+                floor_num: 15,
+                floor_den: 1,
+                tolerance_percent: 98,
+                window_count: 10,
+                window_span_us: 333_000,
+                delivered_num: 30,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1_004_500,
+                stream_epoch: 1,
+                fourcc: Some("GREY".into()),
+                width: Some(640),
+                height: Some(360),
+                parked_startup_buffers: None,
+                startup_ms: Some(88),
+                ae_warmup_frames: None,
+                ae_warmup_ms: None,
+            }),
+            rgb_controls: None,
+        },
+        skew_us: Some(4500),
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(report));
+    let wide = draw_text_at(&app, 120, 36);
+    assert!(wide.contains("QUALIFIED"), "{wide}");
+    assert!(wide.contains("YUYV 1280x720"), "{wide}");
+    assert!(wide.contains("GREY 640x360"), "{wide}");
+    assert!(wide.contains("145 ms"), "{wide}");
+    assert!(wide.contains("4 frames (130 ms)"), "{wide}");
+    assert!(wide.contains("4.5 ms"), "{wide}");
+    assert!(wide.contains("blc=1(def=1,0..=2)"), "{wide}");
+    // Compact stacked layout renders cleanly at 80x24 too.
+    let compact = draw_text_at(&app, 80, 24);
+    assert!(compact.contains("Camera Diagnostics"), "{compact}");
+    assert!(compact.contains("QUALIFIED"), "{compact}");
+}
+
+#[test]
+fn wave3_support_report_sheet_spinner_preview_and_copy() {
+    use sheets::support_report_sheet::SupportReportOutcome;
+
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    let old_tmux = std::env::var_os("TMUX");
+    let old_sty = std::env::var_os("STY");
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    let mut app = test_app();
+    app.screen = SC_REPAIR;
+    app.support_report_sheet = Some(SupportReportSheet::from_generating(app.now()));
+    let spinning = draw_text_at(&app, 100, 28);
+    assert!(
+        spinning.contains("Collecting read-only support report"),
+        "{spinning}"
+    );
+
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "~/irlume-support-20261226.txt".into(),
+        copy_path: "/home/alice/irlume-support-20261226.txt".into(),
+        notice: "Support report written to ~/irlume-support-20261226.txt".into(),
+        durability_warning: None,
+        preview_lines: vec![
+            "irlume support report (read-only)".into(),
+            "platform: arch".into(),
+            "camera_probe: disabled".into(),
+        ],
+    }));
+    let ready = draw_text_at(&app, 100, 28);
+    assert!(ready.contains("~/irlume-support-20261226.txt"), "{ready}");
+    assert!(ready.contains("camera_probe: disabled"), "{ready}");
+    assert!(ready.contains("[y] Copy path"), "{ready}");
+
+    app.clipboard_output.clear();
+    app.on_key(KeyCode::Char('y'));
+    assert!(
+        String::from_utf8_lossy(&app.clipboard_output).contains("\x1b]52;c;"),
+        "expected OSC 52 sequence copying report path"
+    );
+    app.on_key(KeyCode::Esc);
+    assert!(app.support_report_sheet.is_none());
+
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(v) = old_tmux {
+        std::env::set_var("TMUX", v);
+    }
+    if let Some(v) = old_sty {
+        std::env::set_var("STY", v);
+    }
+}
+
+#[test]
+fn wave3_logs_drawer_ring_buffer_filters_pause_copy_and_sudo_handoff() {
+    use sheets::logs_drawer::{LogEntry, MAX_LOG_LINES};
+
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    let old_tmux = std::env::var_os("TMUX");
+    let old_sty = std::env::var_os("STY");
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    let mut app = test_app();
+    let mut drawer = LogsDrawer::from_entries(
+        &[
+            "Dec 26 04:00:01 host irlumed[1]: INFO daemon ready",
+            "Dec 26 04:00:02 host irlumed[1]: WARN face refused by liveness",
+            "Dec 26 04:00:03 host pam_irlume[2]: ERROR failed to open camera",
+        ],
+        None,
+    );
+    // 1. Bounded 500-line ring buffer.
+    for i in 0..600 {
+        drawer.push_entry(LogEntry::parse(&format!("irlumed line #{i}")));
+    }
+    assert_eq!(drawer.entries.len(), MAX_LOG_LINES);
+    assert!(drawer.entries.back().unwrap().text.contains("line #599"));
+
+    // 2. Severity level filtering + `/` text filter + Space pause/follow + OSC 52 copy.
+    app.logs_drawer = Some(LogsDrawer::from_entries(
+        &[
+            "irlumed: INFO ready for auth",
+            "irlumed: WARN timeout waiting for face",
+            "pam_irlume: ERROR failed socket connect",
+        ],
+        None,
+    ));
+    app.on_key(KeyCode::Char('2')); // ERR only
+    assert_eq!(
+        app.logs_drawer.as_ref().unwrap().level_filter,
+        LogLevelFilter::Err
+    );
+    assert_eq!(
+        app.logs_drawer.as_ref().unwrap().filtered_indices().len(),
+        1
+    );
+    app.on_key(KeyCode::Char('1')); // All
+    assert_eq!(
+        app.logs_drawer.as_ref().unwrap().filtered_indices().len(),
+        3
+    );
+
+    // `/` opens inline text filter; first Esc clears filter instead of closing drawer.
+    app.on_key(KeyCode::Char('/'));
+    for ch in "timeout".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    app.on_key(KeyCode::Enter);
+    assert_eq!(
+        app.logs_drawer.as_ref().unwrap().filtered_indices().len(),
+        1
+    );
+    app.on_key(KeyCode::Esc);
+    assert!(
+        app.logs_drawer.is_some(),
+        "first Esc must clear filter query first"
+    );
+    assert!(app.logs_drawer.as_ref().unwrap().filter_query.is_empty());
+
+    // Space toggles LIVE / PAUSED.
+    assert!(app.logs_drawer.as_ref().unwrap().following);
+    app.on_key(KeyCode::Char(' '));
+    assert!(!app.logs_drawer.as_ref().unwrap().following);
+
+    // [y] copies selected log line via OSC 52.
+    app.clipboard_output.clear();
+    app.on_key(KeyCode::Char('y'));
+    assert!(String::from_utf8_lossy(&app.clipboard_output).contains("\x1b]52;c;"));
+
+    // [S] does nothing when permission_denied is None.
+    app.on_key(KeyCode::Char('S'));
+    assert!(app.confirm.is_none());
+    assert!(app.logs_drawer.is_some());
+
+    // Second Esc closes drawer cleanly without quitting.
+    app.on_key(KeyCode::Esc);
+    assert!(app.logs_drawer.is_none());
+    assert!(!app.quit);
+
+    // 3. Permission denied exposes graceful confirmed sudo handoff.
+    app.logs_drawer = Some(LogsDrawer::from_entries(
+        &[],
+        Some("insufficient permissions"),
+    ));
+    let denied_view = draw_text_at(&app, 100, 28);
+    assert!(
+        denied_view.contains("Open logs as administrator (sudo)"),
+        "{denied_view}"
+    );
+    app.on_key(KeyCode::Char('S'));
+    assert!(app.logs_drawer.is_none());
+    assert!(matches!(
+        app.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::Logs)))
+    ));
+
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(v) = old_tmux {
+        std::env::set_var("TMUX", v);
+    }
+    if let Some(v) = old_sty {
+        std::env::set_var("STY", v);
+    }
+}
+
+#[test]
+fn wave3_framing_viewfinder_halfblock_braille_nocolor_and_reduce_motion() {
+    use ratatui::symbols::Marker;
+
+    // 1. TrueColor -> HalfBlock; Monochrome (NO_COLOR) & high_contrast -> Braille.
+    theme::with_test_theme(
+        theme::Theme::resolve(
+            theme::ThemePolarity::Dark,
+            theme::ColorDepth::TrueColor,
+            false,
+        ),
+        || {
+            assert_eq!(framing_viewfinder::canvas_marker(), Marker::HalfBlock);
+        },
+    );
+
+    // Under Monochrome (NO_COLOR=1), canvas + telemetry strip emit ZERO non-Reset colors.
+    theme::with_test_theme(
+        theme::Theme::resolve(
+            theme::ThemePolarity::AnsiFallback,
+            theme::ColorDepth::Monochrome,
+            false,
+        ),
+        || {
+            assert_eq!(framing_viewfinder::canvas_marker(), Marker::Braille);
+            let rep = good_report("Hold still");
+            let mut term = Terminal::new(TestBackend::new(68, 24)).unwrap();
+            term.draw(|f| {
+                framing_viewfinder::draw_stack_with_telemetry(
+                    f,
+                    f.area(),
+                    Line::raw("Hold still"),
+                    vec![Line::raw("3 of 10 captured")],
+                    vec![Line::raw("Profile 'demo'"), Line::raw("Embeddings only")],
+                    framing_viewfinder::Guide::Frame(None),
+                    Some(&rep),
+                    Some((3, 10)),
+                );
+            })
+            .unwrap();
+            for cell in &term.backend().buffer().content {
+                assert_eq!(cell.fg, Color::Reset, "NO_COLOR fg leak in viewfinder");
+                assert_eq!(cell.bg, Color::Reset, "NO_COLOR bg leak in viewfinder");
+            }
+            let mono_text = rendered(&term);
+            assert!(mono_text.contains("Framing: Ready"), "{mono_text}");
+            assert!(mono_text.contains("Light: Good"), "{mono_text}");
+            assert!(mono_text.contains("IR: Ready"), "{mono_text}");
+            assert!(mono_text.contains("● ● ● ○ ○ ○ ○ ○ ○ ○"), "{mono_text}");
+            assert!(
+                !mono_text.contains("85"),
+                "must not print raw numeric quality score: {mono_text}"
+            );
+        },
+    );
+
+    // 2. IRLUME_REDUCE_MOTION=1 renders text-only fallback in AuthTestSheet.
+    let mut app = test_app();
+    app.reduce_motion = true;
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        sheets::auth_test_sheet::AuthTestState::Running {
+            started: app.now(),
+            guidance: Some(irlume_common::AuthGuidance::MoveCloser),
+        },
+    ));
+    let reduced = draw_text_at(&app, 100, 30);
+    assert!(reduced.contains("Coaching: Move closer"), "{reduced}");
+    assert!(
+        !reduced.contains("Live viewfinder"),
+        "reduce_motion must use text-only guide: {reduced}"
+    );
+}
+
+#[test]
+fn wave3_auth_test_sheet_eight_guidance_states_no_score_invariant_and_cancel() {
+    use irlume_common::{AuthGuidance, AuthTier, OutcomeCause};
+    use sheets::auth_test_sheet::{guidance_badge, outcome_from_reply, AuthTestState};
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.recompute_visible();
+
+    // 1. Faces [t] and F2 "Test authentication" route to ConfirmAct::AuthTest;
+    //    Faces [t] without a camera surfaces an explicit error instead of opening confirm.
+    app.screen = SC_PROFILES;
+    app.confirm = None;
+    app.on_key(KeyCode::Char('t'));
+    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::AuthTest))));
+    let body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.as_str())
+        .unwrap_or("");
+    assert!(body.contains("Engages the camera"), "{body}");
+    app.confirm = None;
+    // Overview leaves bare [t] unbound (reachable via Ctrl+K / F2).
+    app.screen = SC_WELCOME;
+    app.on_key(KeyCode::Char('t'));
+    assert!(app.confirm.is_none());
+    // Camera-less Faces [t] sets an explicit error rather than opening a broken confirm.
+    app.screen = SC_PROFILES;
+    app.caps.rgb = false;
+    app.on_key(KeyCode::Char('t'));
+    assert!(app.confirm.is_none() && app.error.is_some());
+    app.error = None;
+    app.caps.rgb = true;
+    app.confirm = None;
+    let f2_auth = actions::ACTIONS
+        .iter()
+        .find(|a| a.args == ["auth", "test", "--events=jsonl", "--guidance=detailed"])
+        .unwrap();
+    app.prepare_action(actions::Invocation {
+        action: f2_auth,
+        values: Vec::new(),
+    });
+    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::AuthTest))));
+
+    // 2. capture_blocked() blocks upfront AND on confirm.
+    app.confirm = None;
+    app.capture_blocked = true;
+    app.on_key(KeyCode::Char('t'));
+    assert!(app.confirm.is_none() && app.error.is_some());
+    app.error = None;
+    app.start_auth_test_sheet();
+    assert!(app.auth_test_sheet.is_none() && app.error.is_some());
+    app.error = None;
+    app.capture_blocked = false;
+
+    // 3. All 8 live AuthGuidance states (+ Clear) render cleanly.
+    for hint in [
+        AuthGuidance::LookTowardCamera,
+        AuthGuidance::HoldStill,
+        AuthGuidance::MoveCloser,
+        AuthGuidance::MoveFarther,
+        AuthGuidance::CenterFace,
+        AuthGuidance::SingleFaceOnly,
+        AuthGuidance::TooDark,
+        AuthGuidance::TooBright,
+        AuthGuidance::Clear,
+    ] {
+        let (badge, _) = guidance_badge(hint);
+        app.auth_test_sheet = Some(AuthTestSheet::from_state(
+            "alice",
+            AuthTestState::Running {
+                started: app.now(),
+                guidance: Some(hint),
+            },
+        ));
+        assert!(app.daemon_task_running());
+        let text = draw_text_at(&app, 100, 30);
+        assert!(
+            text.contains(badge),
+            "missing badge {badge:?} for {hint:?}:\n{text}"
+        );
+    }
+
+    // 4. Esc cancels active AuthTestSheet and sets cancel flag.
+    let cancel = Arc::clone(&app.auth_test_sheet.as_ref().unwrap().cancel);
+    app.on_key(KeyCode::Esc);
+    assert!(app.auth_test_sheet.is_none());
+    assert!(cancel.load(Ordering::Relaxed));
+
+    // 5. ADR-0030 §5 strict no-score / no-threshold invariant on both Grant and Refusal.
+    for reply in [
+        Response::AuthResult {
+            granted: true,
+            score: 0.98765,
+            live: true,
+            reason: "cosine=0.98765 threshold=0.52 pad=0.01".into(),
+            refused_by_policy: false,
+            declined_by_gesture: false,
+            situation: String::new(),
+            cause: None,
+            tier: Some(AuthTier::Secure),
+        },
+        Response::AuthResult {
+            granted: false,
+            score: 0.41234,
+            live: false,
+            reason: "cosine=0.41234 below threshold=0.55 spoof=0.89".into(),
+            refused_by_policy: false,
+            declined_by_gesture: false,
+            situation: String::new(),
+            cause: Some(OutcomeCause::BelowThreshold),
+            tier: Some(AuthTier::Secure),
+        },
+    ] {
+        let outcome = outcome_from_reply(Ok(reply), 1350);
+        app.auth_test_sheet = Some(AuthTestSheet::from_state(
+            "alice",
+            AuthTestState::Done(outcome),
+        ));
+        let text = draw_text_at(&app, 100, 30);
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "0.98",
+            "0.41",
+            "0.52",
+            "0.55",
+            "0.89",
+            "score",
+            "threshold",
+            "cosine",
+            "spoof",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "AuthTestSheet leaked forbidden matcher token {forbidden:?}:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("1.4 s"),
+            "expected plain duration in:\n{text}"
+        );
+    }
+
+    // 6. Pre-cancelled verify_with_detailed_guidance_cancellable returns ConnectionAborted immediately.
+    let already_cancelled = AtomicBool::new(true);
+    let err = irlume_common::client::verify_with_detailed_guidance_cancellable(
+        "alice".into(),
+        Duration::from_secs(5),
+        &already_cancelled,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+}
+
+#[test]
+fn wave3_fuzzy_command_palette_scoring_categories_recent_and_sheets() {
+    use sheets::command_palette::{fuzzy_match, PaletteCategory};
+
+    // 1. Zero-dep fuzzy subsequence scorer + character indices.
+    let (prefix_score, prefix_idx) = fuzzy_match("doc", "Full Diagnostics (Doctor)").unwrap();
+    let (word_score, word_idx) = fuzzy_match("doc", "Doctor").unwrap();
+    assert!(
+        word_score > prefix_score,
+        "prefix match must outscore late match"
+    );
+    assert_eq!(word_idx, vec![0, 1, 2]);
+    assert!(!prefix_idx.is_empty());
+    assert!(fuzzy_match("zzz", "Full Diagnostics").is_none());
+
+    // 2. All 5 Wave 3 sheets appear with categories, badges, N/M counter, and preview footer.
+    let mut app = test_app();
+    app.advanced = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    let (all_matches, total) = app.palette_matches("");
+    assert_eq!(all_matches.len(), total);
+    for wanted in [
+        PaletteAction::OpenDoctorSheet,
+        PaletteAction::OpenCameraDiagSheet,
+        PaletteAction::OpenSupportReportSheet,
+        PaletteAction::OpenLogsDrawer,
+        PaletteAction::OpenAuthTestSheet,
+    ] {
+        assert!(
+            all_matches.iter().any(|m| m.item.action == wanted),
+            "missing Wave 3 sheet action {wanted:?} from Command Palette"
+        );
+    }
+
+    // 3. Executing an action records it in MRU `Recent` category.
+    app.record_palette_recent(PaletteAction::OpenDoctorSheet);
+    let (with_recent, _) = app.palette_matches("");
+    assert_eq!(with_recent[0].item.category, PaletteCategory::Recent);
+    assert_eq!(with_recent[0].item.action, PaletteAction::OpenDoctorSheet);
+
+    app.toggle_command_palette();
+    let pal_text = draw_text_at(&app, 120, 36);
+    assert!(pal_text.contains("── Recent ──"), "{pal_text}");
+    assert!(pal_text.contains("── Sheets & Actions ──"), "{pal_text}");
+    assert!(pal_text.contains("[in-TUI]"), "{pal_text}");
+    assert!(
+        pal_text.contains(&format!("{} / {}", with_recent.len(), total)),
+        "{pal_text}"
+    );
+}
+
+#[test]
+fn wave3_wizard_modal_stepper_wide_narrow_and_enrollment_phases() {
+    use widgets::wizard::{stepper_line, ENROLL_WIZARD_STEPS};
+
+    let wide: String = stepper_line(ENROLL_WIZARD_STEPS, 1, 80)
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        wide.contains("✓ 1. Name")
+            && wide.contains("● 2. Frame")
+            && wide.contains("○ 3. Capture")
+            && wide.contains("○ 4. Done"),
+        "{wide}"
+    );
+
+    let compact: String = stepper_line(ENROLL_WIZARD_STEPS, 2, 36)
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(compact.contains("● 3. Capture"), "{compact}");
+    assert!(Line::raw(&compact).width() <= 36, "{compact}");
+
+    let ultra_narrow: String = stepper_line(ENROLL_WIZARD_STEPS, 3, 20)
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(ultra_narrow.contains("Step 4/4: Done"), "{ultra_narrow}");
+
+    // EnrollName modal renders step 1 cleanly.
+    let mut app = test_app();
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.daemon_up = true;
+    app.screen = SC_PROFILES;
+    app.on_key(KeyCode::Char('e'));
+    let modal_text = draw_text_at(&app, 100, 30);
+    assert!(modal_text.contains("Enroll Face"), "{modal_text}");
+    assert!(modal_text.contains("1. Name"), "{modal_text}");
+}
+
+#[test]
+fn wave3_all_sheets_clamp_strictly_inside_modal_bounds_with_shadow_at_80x24_and_90x24() {
+    use sheets::auth_test_sheet::AuthTestState;
+    use sheets::support_report_sheet::SupportReportOutcome;
+
+    type SheetSetup = fn(&mut App);
+    let cases: [(&str, SheetSetup); 6] = [
+        ("DoctorSheet", |app| {
+            app.doctor_sheet = Some(DoctorSheet::from_checks("alice", Vec::new()));
+        }),
+        ("CameraDiagSheet", |app| {
+            app.camera_diag_sheet = Some(CameraDiagSheet::from_running(app.now()));
+        }),
+        ("SupportReportSheet", |app| {
+            app.support_report_sheet =
+                Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+                    display_path: "~/report.txt".into(),
+                    copy_path: "/home/alice/report.txt".into(),
+                    notice: "saved".into(),
+                    durability_warning: None,
+                    preview_lines: vec!["line 1".into()],
+                }));
+        }),
+        ("LogsDrawer", |app| {
+            app.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed: INFO ok"], None));
+        }),
+        ("AuthTestSheet", |app| {
+            app.auth_test_sheet = Some(AuthTestSheet::from_state(
+                "alice",
+                AuthTestState::Running {
+                    started: app.now(),
+                    guidance: Some(irlume_common::AuthGuidance::HoldStill),
+                },
+            ));
+        }),
+        ("CommandPalette", |app| {
+            app.palette = Some(CommandPaletteState::default());
+        }),
+    ];
+
+    for (name, setup) in &cases {
+        for (w, h) in [(80, 24), (90, 24)] {
+            let mut app = test_app();
+            app.advanced = true;
+            app.activity_open = true;
+            app.recompute_visible();
+            setup(&mut app);
+
+            let area = Rect::new(0, 0, w, h);
+            let bounds = app.modal_bounds(area);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let rect = app
+                .overlay_rect
+                .get()
+                .unwrap_or_else(|| panic!("{name} at {w}x{h} must record overlay_rect"));
+            assert!(
+                rect.x >= bounds.x
+                    && rect.y >= bounds.y
+                    && rect.right().saturating_add(2) <= bounds.right()
+                    && rect.bottom().saturating_add(1) <= bounds.bottom(),
+                "{name} at {w}x{h} exceeded modal_bounds with shadow margin: rect={rect:?}, bounds={bounds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave3_review_critical1_nan_inf_viewfinder_never_panics() {
+    use irlume_common::{
+        AuthGuidance, CameraDiagnosticsReport, CameraRoleDiagnostic, CameraStreamRateEvidence,
+        PositionReport,
+    };
+
+    for (b, y, p, f_frac) in [
+        (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+        (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        ),
+        (f32::NEG_INFINITY, 0.0, f32::NAN, f32::NEG_INFINITY),
+    ] {
+        let rep = PositionReport {
+            face: true,
+            centered: false,
+            well_framed: false,
+            face_frac: f_frac,
+            yaw_asym: y,
+            pitch_frac: p,
+            brightness: b,
+            ir_ok: true,
+            quality: 50,
+            guidance: "Hold still".into(),
+            viewfinder: None,
+        };
+        for depth in [theme::ColorDepth::TrueColor, theme::ColorDepth::Monochrome] {
+            theme::with_test_theme(
+                theme::Theme::resolve(theme::ThemePolarity::Dark, depth, false),
+                || {
+                    let mut term = Terminal::new(TestBackend::new(68, 24)).unwrap();
+                    term.draw(|f| {
+                        framing_viewfinder::draw_stack_with_telemetry(
+                            f,
+                            f.area(),
+                            Line::raw("Hold still"),
+                            vec![Line::raw("1 of 10 captured")],
+                            vec![Line::raw("Profile 'demo'")],
+                            framing_viewfinder::Guide::Frame(None),
+                            Some(&rep),
+                            Some((1, 10)),
+                        );
+                    })
+                    .unwrap();
+                    let text = rendered(&term);
+                    assert!(
+                        text.contains("Light: Waiting"),
+                        "expected Waiting for {b:?}:\n{text}"
+                    );
+                },
+            );
+        }
+    }
+
+    // Auth viewfinder + CameraDiagSheet 0/0 FPS floor never panic.
+    let mut term = Terminal::new(TestBackend::new(72, 20)).unwrap();
+    term.draw(|f| {
+        framing_viewfinder::draw_auth_viewfinder(
+            f,
+            f.area(),
+            Some(AuthGuidance::Unknown),
+            true,
+            false,
+        );
+    })
+    .unwrap();
+    let mut app = test_app();
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "fail".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "rgb".into(),
+                requested_num: 0,
+                requested_den: 0,
+                accepted_num: 0,
+                accepted_den: 0,
+                floor_num: 0,
+                floor_den: 0,
+                tolerance_percent: 98,
+                window_count: 0,
+                window_span_us: 0,
+                delivered_num: 0,
+                delivered_den: 0,
+                meets_floor: false,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 0,
+                stream_epoch: 0,
+                fourcc: None,
+                width: None,
+                height: None,
+                parked_startup_buffers: None,
+                startup_ms: None,
+                ae_warmup_frames: None,
+                ae_warmup_ms: None,
+            }),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: false,
+            state: "missing".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "sequential".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    }));
+    let _ = draw_text_at(&app, 100, 30);
+}
+
+#[test]
+fn wave3_review_critical2_doctor_passive_no_camera_open_and_med13_guards() {
+    use crate::doctor_report::{Mode as DoctorMode, Report as DoctorReport, State as DoctorState};
+    use sheets::doctor_sheet::extract_fix_command;
+
+    let _sock = dead_socket();
+    // Run passive doctor with explicit ir_pair=false AND ir_pair=true so both
+    // branches verify zero crate::caps() / /dev/video* probes.
+    let mut report = DoctorReport::new(DoctorMode::Collect);
+    let _ = crate::doctor::doctor_run_passive_tui(
+        &mut report,
+        &["--user".into(), "alice".into()],
+        false,
+    );
+    let checks = report.into_checks();
+    for id in [
+        "camera-nodes",
+        "ir-node-access",
+        "ir-stream-hello-minimum",
+        "rgb-stream-hello-minimum",
+    ] {
+        let row = checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing passive check {id}"));
+        assert_eq!(row.state, DoctorState::Info, "passive check {id} must be Info");
+        let detail = row.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("never opens camera devices") && detail.contains("Cameras [d]"),
+            "passive check {id} missing guidance: {detail:?}"
+        );
+    }
+    let ir_cal = checks
+        .iter()
+        .find(|c| c.id == "ir-calibration")
+        .expect("missing ir-calibration check");
+    assert_eq!(
+        ir_cal.state,
+        DoctorState::Info,
+        "passive ir_pair=false must keep ir-calibration Info without calling crate::caps()"
+    );
+    let mut report_ir = DoctorReport::new(DoctorMode::Collect);
+    let _ = crate::doctor::doctor_run_passive_tui(
+        &mut report_ir,
+        &["--user".into(), "alice".into()],
+        true,
+    );
+    assert!(
+        report_ir
+            .into_checks()
+            .iter()
+            .any(|c| c.id == "ir-calibration"),
+        "passive ir_pair=true must emit ir-calibration without calling crate::caps()"
+    );
+
+    // Medium 13: extract_fix_command rejects shell metacharacters in backtick candidates.
+    for dangerous in [
+        "run `sudo irlume doctor; rm -rf /`",
+        "run `irlume status | tee /tmp/x`",
+        "run `sudo systemctl restart irlumed && id`",
+        "run `irlume doctor > /tmp/out`",
+        "run `irlume status $(id)`",
+    ] {
+        let got = extract_fix_command("daemon_service", Some(dangerous), DoctorState::Fail);
+        assert_eq!(
+            got.as_deref(),
+            Some("sudo systemctl restart irlumed"),
+            "dangerous candidate must be rejected: {dangerous:?} -> {got:?}"
+        );
+    }
+
+    // Medium 13: DoctorSheet [r] is ignored while already loading.
+    let mut app = test_app();
+    let (tx, rx) = mpsc::channel();
+    let mut loading_sheet = DoctorSheet::from_checks("alice", Vec::new());
+    loading_sheet.loading = true;
+    loading_sheet.rx = Some(rx);
+    app.doctor_sheet = Some(loading_sheet);
+    app.on_key(KeyCode::Char('r'));
+    // Original receiver must still be attached (not replaced by a duplicate worker).
+    assert!(app.doctor_sheet.as_ref().unwrap().loading);
+    tx.send(Vec::new()).unwrap();
+    drain_loads(&mut app);
+    assert!(!app.doctor_sheet.as_ref().unwrap().loading);
+}
+
+#[test]
+fn wave3_review_critical3_pam_plan_nixos_unreadable_and_already_correct() {
+    use crate::pamwire::{PamPlanPreview, PlannedChange, PlannedSurface, Wants};
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_PAM;
+
+    // 1. NixOS declarative notice never fabricates mutating Wire claims.
+    app.pam_plan = Some(PamPlanPreview {
+        surfaces: Vec::new(),
+        unreadable: Vec::new(),
+        is_nixos: true,
+    });
+    let nix = draw_text_at(&app, 140, 38);
+    assert!(nix.contains("NixOS manages PAM declaratively"), "{nix}");
+    assert!(!nix.contains("would change on Wire"), "{nix}");
+    assert!(!nix.contains("already wired"), "{nix}");
+    assert!(
+        !nix.contains("Un-wire restores the previous state"),
+        "NixOS must omit local Un-wire transaction claim:\n{nix}"
+    );
+
+    // 2. Unreadable /etc/pam.d stacks surface distinctly from NotInstalled.
+    app.pam_plan = Some(PamPlanPreview {
+        surfaces: Vec::new(),
+        unreadable: vec!["sddm", "kde"],
+        is_nixos: false,
+    });
+    let unreadable = draw_text_at(&app, 140, 38);
+    assert!(
+        unreadable.contains("Could not read 2 PAM stack(s)"),
+        "{unreadable}"
+    );
+    assert!(unreadable.contains("◐ unreadable"), "{unreadable}");
+    assert!(unreadable.contains("root)"), "{unreadable}");
+    assert!(
+        !unreadable.contains("No supported PAM login surfaces detected"),
+        "{unreadable}"
+    );
+
+    // 3. writes == 0 with NotWired / NoAnchor / KeepEditedOverride must NEVER
+    //    falsely claim "All N detected login surface(s) are already wired."
+    let surface = |id: &'static str, change: PlannedChange, kept: bool| PlannedSurface {
+        id,
+        role: "greeter",
+        change,
+        state: "x".into(),
+        want: false,
+        face_blocked: false,
+        kept,
+        adjustable: false,
+    };
+    app.pam_plan = Some(PamPlanPreview {
+        surfaces: vec![
+            surface("sddm", PlannedChange::NotWired, false),
+            surface("kde", PlannedChange::NoAnchor, false),
+            surface("gdm-password", PlannedChange::KeepEditedOverride, true),
+        ],
+        unreadable: Vec::new(),
+        is_nixos: false,
+    });
+    let non_wired = draw_text_at(&app, 140, 38);
+    assert!(
+        !non_wired.contains("are already wired"),
+        "must not falsely report already wired:\n{non_wired}"
+    );
+
+    // 4. All AlreadyCorrect surfaces with 0 unreadable reports all wired accurately.
+    app.pam_plan = Some(PamPlanPreview {
+        surfaces: vec![surface("sddm", PlannedChange::AlreadyCorrect, false)],
+        unreadable: Vec::new(),
+        is_nixos: false,
+    });
+    let all_wired = draw_text_at(&app, 140, 38);
+    assert!(
+        all_wired.contains("All 1 detected login surface(s) are")
+            && all_wired.contains("already wired."),
+        "{all_wired}"
+    );
+
+    // 5. Parameterized plan_with_wants runs purely from explicit Wants without OnceLock.
+    let zero_wants = Wants {
+        face_login: false,
+        face_lock: false,
+        fp_keyring: false,
+    };
+    let pure_plan = crate::pamwire::plan_with_wants(true, false, false, zero_wants);
+    assert!(
+        pure_plan.iter().all(|s| !s.want),
+        "zero wants must request no wiring"
+    );
+}
+
+#[test]
+fn wave3_review_high4_and_med14_support_report_durability_warning_and_bg_detach() {
+    use sheets::support_report_sheet::SupportReportOutcome;
+
+    let mut app = test_app();
+    app.screen = SC_REPAIR;
+
+    // 1. Durability warning renders inside SupportReportSheet (no raw eprintln!).
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "~/report.txt".into(),
+        copy_path: "/home/alice/report.txt".into(),
+        notice: "Support report written to ~/report.txt".into(),
+        durability_warning: Some("parent directory fsync unsupported".into()),
+        preview_lines: vec!["line 1".into()],
+    }));
+    let text = draw_text_at(&app, 100, 28);
+    assert!(
+        text.contains("Durability warning: parent directory fsync unsupported"),
+        "{text}"
+    );
+
+    // 2. Esc while Generating detaches receiver into support_report_bg and logs/toasts on completion.
+    let (tx, rx) = mpsc::channel();
+    let mut sheet = SupportReportSheet::from_generating(app.now());
+    sheet.rx = Some(rx);
+    app.support_report_sheet = Some(sheet);
+    app.on_key(KeyCode::Esc);
+    assert!(app.support_report_sheet.is_none());
+    assert!(app.support_report_bg.is_some());
+    assert!(app.is_visually_active());
+
+    tx.send(Ok(SupportReportOutcome {
+        display_path: "~/bg-report.txt".into(),
+        copy_path: "/home/alice/bg-report.txt".into(),
+        notice: "Support report written to ~/bg-report.txt".into(),
+        durability_warning: Some("tmpfs dir sync skipped".into()),
+        preview_lines: vec!["ok".into()],
+    }))
+    .unwrap();
+    app.poll();
+    assert!(app.support_report_bg.is_none());
+    let recent = app.activity.recent_lines(5);
+    assert!(
+        recent
+            .iter()
+            .any(|(_, line)| line.contains("~/bg-report.txt")),
+        "missing bg completion notice in Activity: {recent:?}"
+    );
+    assert!(
+        recent
+            .iter()
+            .any(|(_, line)| line.contains("tmpfs dir sync skipped")),
+        "missing durability warning in Activity: {recent:?}"
+    );
+    assert!(!app.toasts.is_empty());
+}
+
+#[test]
+fn wave3_review_high5_high6_high9_overlay_isolation_running_quit_and_paste() {
+    use sheets::auth_test_sheet::AuthTestState;
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    app.screen = SC_CAMERA_CONTROLS;
+
+    // 1. Open DoctorSheet: right-click, Shift+F10, and Ctrl+K stay blocked (no stacking).
+    app.doctor_sheet = Some(DoctorSheet::from_checks("alice", Vec::new()));
+    let area = Rect::new(0, 0, 120, 36);
+    app.on_right_click(10, 10, area);
+    assert!(app.context_menu.is_none() && app.page_context_menu.is_none());
+    app.open_context_menu_for_selection();
+    assert!(app.context_menu.is_none() && app.page_context_menu.is_none());
+    app.on_key_event(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert!(
+        app.palette.is_none(),
+        "Ctrl+K must stay blocked while sheet is open"
+    );
+
+    // 2. High 9: on_paste while DoctorSheet is open must NOT leak into a hidden page filter bar.
+    app.filter_bar = Some(FilterBarState {
+        screen: SC_CAMERA_CONTROLS,
+        input: widgets::TextInput::new(),
+        editing: true,
+    });
+    app.on_paste("leaked-query");
+    assert!(
+        app.filter_bar.as_ref().unwrap().input.is_empty(),
+        "paste leaked into page filter bar behind active sheet"
+    );
+    app.doctor_sheet = None;
+
+    // 3. High 9: on_paste routes into LogsDrawer `/` filter when filter_active is true.
+    let mut drawer = LogsDrawer::from_entries(&["irlumed: INFO ready"], None);
+    drawer.filter_active = true;
+    app.logs_drawer = Some(drawer);
+    app.on_paste("ready");
+    assert_eq!(app.logs_drawer.as_ref().unwrap().filter_query, "ready");
+    assert!(app.filter_bar.as_ref().unwrap().input.is_empty());
+    app.close_logs_drawer();
+    app.filter_bar = None;
+
+    // 4. High 6 & Med 12: running CameraDiagSheet / AuthTestSheet block backdrop dismiss,
+    //    hide [×], set background_idle() == false, and route plain 'q' to ConfirmAct::Quit.
+    for is_auth in [false, true] {
+        app.confirm = None;
+        app.close_active_sheets();
+        if is_auth {
+            app.auth_test_sheet = Some(AuthTestSheet::from_state(
+                "alice",
+                AuthTestState::Running {
+                    started: app.now(),
+                    guidance: Some(irlume_common::AuthGuidance::HoldStill),
+                },
+            ));
+        } else {
+            app.camera_diag_sheet = Some(CameraDiagSheet::from_running(app.now()));
+        }
+        assert!(app.running_daemon_sheet_open());
+        assert!(!app.dismissible_overlay_open());
+        assert!(!app.background_idle());
+
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let text = rendered(&term);
+        assert!(
+            !text.contains("[×]"),
+            "running daemon sheet must hide [×] close button:\n{text}"
+        );
+        // Outside click must NOT abort running camera/auth sheet.
+        app.on_click(0, 0, area);
+        assert!(app.running_daemon_sheet_open());
+
+        // Plain 'q' opens ConfirmAct::Quit with cancellation copy.
+        app.on_key(KeyCode::Char('q'));
+        assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+        let body = app
+            .confirm
+            .as_ref()
+            .map(|(b, _, _)| b.as_str())
+            .unwrap_or("");
+        assert!(body.contains("cancellation"), "{body}");
+        app.confirm = None;
+    }
+
+    // 5. Unavailable palette action is NOT recorded in MRU Recent.
+    app.close_active_sheets();
+    app.caps = irlume_camera::Caps::default();
+    app.reported_caps = app.caps;
+    app.fp_present = false;
+    app.recompute_visible();
+    app.palette_recent.clear();
+    app.execute_palette_action(PaletteAction::GotoScreen(SC_FINGERPRINT));
+    assert!(
+        app.palette_recent.is_empty(),
+        "unavailable screen must not be recorded in palette_recent"
+    );
+}
+
+#[test]
+fn wave3_review_high7_logs_drawer_bounded_line_bidi_streaming_and_no_echo() {
+    use sheets::logs_drawer::{read_bounded_line, LogEntry, LogStreamMsg, MAX_LOG_LINE_BYTES};
+    use std::io::Cursor;
+
+    // 1. Bounded line reading caps an oversized 10 KiB line and still reads the following line.
+    let mut payload = "A".repeat(10 * 1024);
+    payload.push('\n');
+    payload.push_str("second line ok\n");
+    let mut cursor = Cursor::new(payload.into_bytes());
+    let first = read_bounded_line(&mut cursor, MAX_LOG_LINE_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(first.ends_with("… (truncated)"));
+    assert!(first.len() <= MAX_LOG_LINE_BYTES + 32);
+    let second = read_bounded_line(&mut cursor, MAX_LOG_LINE_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, "second line ok");
+    assert!(read_bounded_line(&mut cursor, MAX_LOG_LINE_BYTES)
+        .unwrap()
+        .is_none());
+
+    // 2. LogEntry::parse strips Unicode BiDi override/isolate controls.
+    let parsed = LogEntry::parse("irlumed: \u{202E}spoof\u{2066}ok\u{200F}\u{061C}");
+    assert!(!parsed.text.contains('\u{202E}'));
+    assert!(!parsed.text.contains('\u{2066}'));
+    assert!(!parsed.text.contains('\u{200F}'));
+    assert!(!parsed.text.contains('\u{061C}'));
+    assert!(parsed.text.contains("spoofok"));
+
+    // 3. Non-fatal PermissionDenied keeps streaming == true until Ended; Error surfaces text.
+    let (tx, rx) = mpsc::channel();
+    let mut drawer = LogsDrawer::from_receiver(rx);
+    tx.send(LogStreamMsg::PermissionDenied(
+        "Hint: user not in systemd-journal".into(),
+    ))
+    .unwrap();
+    drawer.poll();
+    assert!(drawer.permission_denied.is_some());
+    assert!(
+        drawer.streaming,
+        "non-fatal permission hint must keep streaming until Ended"
+    );
+    tx.send(LogStreamMsg::Error("journalctl failed with exit 1".into()))
+        .unwrap();
+    tx.send(LogStreamMsg::Ended).unwrap();
+    drawer.poll();
+    assert!(!drawer.streaming);
+    assert_eq!(
+        drawer.stream_error.as_deref(),
+        Some("journalctl failed with exit 1")
+    );
+
+    // 4. Low/Nit: when OSC 52 is unavailable, copying a log line does NOT echo raw log text into Activity.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    std::env::set_var("TERM", "dumb");
+    let mut app = test_app();
+    app.logs_drawer = Some(LogsDrawer::from_entries(
+        &["irlumed: SENSITIVE_DEBUG_PAYLOAD_XYZ"],
+        None,
+    ));
+    app.on_key(KeyCode::Char('y'));
+    let recent = app.activity.recent_lines(5);
+    assert!(
+        !recent
+            .iter()
+            .any(|(_, line)| line.contains("SENSITIVE_DEBUG_PAYLOAD_XYZ")),
+        "raw log line must never be echoed into Session Activity: {recent:?}"
+    );
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+}
+
+#[test]
+fn wave3_review_high8_command_palette_dedup_unicode_and_scrollbar_no_snapback() {
+    use sheets::command_palette::{fuzzy_match, PaletteCategory};
+
+    // 1. Unicode case-folding handles multi-char expansions cleanly (`İ` -> 'i' + '\u{307}').
+    let (sc, idxs) = fuzzy_match("i", "İrlume").expect("Unicode case-fold match");
+    assert!(sc > 0 && idxs == vec![0], "sc={sc} idxs={idxs:?}");
+
+    // 2. Deduplicating Recent guarantees N <= M and each action appears once.
+    let mut app = test_app();
+    app.advanced = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    app.record_palette_recent(PaletteAction::OpenDoctorSheet);
+    app.record_palette_recent(PaletteAction::OpenLogsDrawer);
+    let (matches, total) = app.palette_matches("");
+    assert_eq!(
+        matches.len(),
+        total,
+        "deduplicated Recent must never inflate N above M"
+    );
+    assert_eq!(
+        matches
+            .iter()
+            .filter(|m| m.item.action == PaletteAction::OpenDoctorSheet)
+            .count(),
+        1
+    );
+    assert_eq!(matches[0].item.category, PaletteCategory::Recent);
+
+    // 3. Clicking/dragging CommandPalette scrollbar moves selection into view (zero snap-back).
+    app.toggle_command_palette();
+    let area = Rect::new(0, 0, 100, 28);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    app.scroll_command_palette_to(10);
+    let after_scroll = app.palette_scroll.get();
+    let after_sel = app.palette.as_ref().unwrap().selected;
+    assert!(after_scroll > 0 && after_sel > 0);
+    // Re-drawing MUST keep the scrolled offset (no snap-back to 0).
+    term.draw(|f| app.draw(f)).unwrap();
+    assert_eq!(
+        app.palette_scroll.get(),
+        after_scroll,
+        "palette scrollbar snapped back after redraw"
+    );
+}
+
+#[test]
+fn wave3_review_med11_med15_med16_auth_inspector_devices_and_cam_diag() {
+    use irlume_common::{
+        AttemptCamera, AttemptEntry, AttemptKind, AttemptRecord, AttemptResult, AttemptSurface,
+        AuthTier, CameraAttempts, CameraDiagnosticsReport, CameraPairInfo, CameraRoleDiagnostic,
+        CameraStreamRateEvidence, RgbControlDiagnostic,
+    };
+    use sheets::auth_test_sheet::{outcome_from_reply, AuthTestState};
+    use sheets::camera_diag_sheet::format_fps_floor;
+    use widgets::inspector_pane::wrap_styled_line;
+
+    // 1. Med 11: AuthTestSheet displays "Auth tier" (not "Matched profile"),
+    //    handles declined_by_gesture before BelowThreshold, and maps arbitrary Response::Error.
+    let grant = outcome_from_reply(
+        Ok(Response::AuthResult {
+            granted: true,
+            score: 0.9,
+            live: true,
+            reason: String::new(),
+            refused_by_policy: false,
+            declined_by_gesture: false,
+            situation: String::new(),
+            cause: None,
+            tier: Some(AuthTier::Secure),
+        }),
+        420,
+    );
+    assert_eq!(grant.tier.as_deref(), Some("Secure (IR-verified)"));
+    let mut app = test_app();
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Done(grant),
+    ));
+    let done_text = draw_text_at(&app, 100, 30);
+    assert!(done_text.contains("Auth tier"), "{done_text}");
+    assert!(!done_text.contains("Matched profile"), "{done_text}");
+
+    let gesture = outcome_from_reply(
+        Ok(Response::AuthResult {
+            granted: false,
+            score: 0.0,
+            live: false,
+            reason: String::new(),
+            refused_by_policy: false,
+            declined_by_gesture: true,
+            situation: String::new(),
+            cause: None,
+            tier: None,
+        }),
+        300,
+    );
+    assert_eq!(gesture.reason, "declined by gesture");
+
+    let custom_err = outcome_from_reply(
+        Ok(Response::Error("camera pipeline busy\x1b[31m!".into())),
+        100,
+    );
+    assert!(custom_err.reason.contains("camera pipeline busy"));
+    assert!(!custom_err.reason.contains('\x1b'));
+
+    // 2. Med 15: wrap_styled_line preserves distinct per-span styles across wrapped rows.
+    let styled_line = Line::from(vec![
+        Span::styled("  WARN ", Style::new().fg(Color::Yellow)),
+        Span::styled(
+            "this is a long secondary span that must wrap cleanly while keeping cyan style",
+            Style::new().fg(Color::Cyan),
+        ),
+    ]);
+    let wrapped = wrap_styled_line(&styled_line, 2, 28);
+    assert!(
+        wrapped.len() >= 3,
+        "expected >=3 wrapped lines: {wrapped:?}"
+    );
+    assert!(
+        wrapped[0]
+            .spans
+            .iter()
+            .any(|s| s.content.contains("WARN") && s.style.fg == Some(Color::Yellow)),
+        "first span style lost: {:?}",
+        wrapped[0]
+    );
+    assert!(
+        wrapped[1]
+            .spans
+            .iter()
+            .any(|s| s.style.fg == Some(Color::Cyan)),
+        "second span style lost on continuation: {:?}",
+        wrapped[1]
+    );
+
+    // 3. Med 15: inspector_scroll resets to 0 on move_sel_to_end and Click::Select.
+    app.auth_test_sheet = None;
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    app.repair = vec![
+        Check {
+            label: "Check A".into(),
+            sev: Sev::Ok,
+            detail: "ok".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "Check B".into(),
+            sev: Sev::Warn,
+            detail: "warn".into(),
+            fix: Fix::None,
+        },
+    ];
+    app.inspector_scroll = 5;
+    app.move_sel_to_end(true);
+    assert_eq!(app.inspector_scroll, 0);
+
+    // 4. Med 15 & Low/Nit: twin same-model cameras without identity tokens do not cross-attribute.
+    let make_pair = |rgb: &str, ir: &str| CameraPairInfo {
+        rgb: rgb.into(),
+        ir: ir.into(),
+        id: Some("046d:085e".into()),
+        fixed: false,
+        privacy: false,
+        name: Some("Twin Cam".into()),
+        identity: Some("046d:085e".into()),
+        serial_present: false,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    };
+    let twin1 = make_pair("/dev/video0", "/dev/video2");
+    let twin2 = make_pair("/dev/video4", "/dev/video6");
+    app.pairs = vec![twin1.clone(), twin2];
+    app.attempts = Some(AttemptsReply::Loaded(Box::new(AttemptRecord {
+        latest_authenticate: None,
+        latest_identify: None,
+        cameras: vec![CameraAttempts {
+            camera: AttemptCamera {
+                model: "046d:085e".into(),
+                port_chain: None,
+                descriptor_token: None,
+                unit: None,
+            },
+            attempts: vec![AttemptEntry {
+                at: 1_790_164_800,
+                seq: 1,
+                kind: AttemptKind::Authenticate,
+                surface: AttemptSurface::Lock,
+                result: AttemptResult::Granted,
+                cause: None,
+                elapsed_ms: 500,
+                capture_ms: Some(300),
+                camera: None,
+            }],
+            connected: Some(true),
+            name: Some("Twin Cam".into()),
+        }],
+    })));
+    assert!(
+        app.camera_latency_samples(&twin1).is_empty(),
+        "ambiguous twin cameras without identity tokens must not cross-attribute samples"
+    );
+
+    // 5. Med 16: format_fps_floor preserves fractional floors (7.5 -> "7.5", 15.0 -> "15")
+    //    and CameraDiagSheet sanitizes rgb_controls via printable().
+    assert_eq!(format_fps_floor(7.5), "7.5");
+    assert_eq!(format_fps_floor(15.0), "15");
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "rgb".into(),
+                requested_num: 1,
+                requested_den: 15,
+                accepted_num: 1,
+                accepted_den: 15,
+                floor_num: 15,
+                floor_den: 2,
+                tolerance_percent: 98,
+                window_count: 8,
+                window_span_us: 500_000,
+                delivered_num: 15,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1000,
+                stream_epoch: 1,
+                fourcc: Some("YUYV".into()),
+                width: Some(640),
+                height: Some(480),
+                parked_startup_buffers: None,
+                startup_ms: Some(100),
+                ae_warmup_frames: None,
+                ae_warmup_ms: None,
+            }),
+            rgb_controls: Some(vec![RgbControlDiagnostic {
+                key: "blc\x1b[31m".into(),
+                kind: "integer".into(),
+                current: Some(1),
+                default: 0,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            }]),
+        },
+        ir: CameraRoleDiagnostic {
+            known: false,
+            state: "missing".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    }));
+    let diag_wide = draw_text_at(&app, 120, 36);
+    assert!(diag_wide.contains("15.0/7.5 fps"), "{diag_wide}");
+    assert!(
+        !diag_wide.contains('\x1b'),
+        "control escape leaked: {diag_wide:?}"
+    );
+}
+
+#[test]
+fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
+    use crate::pamwire::PamPlanPreview;
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_PAM;
+    let now = app.now();
+
+    // 1. In-flight Worker::PamPlan invalidated before completion must NOT publish
+    //    stale results, must re-dispatch cleanly via poll() / refresh_due().
+    app.freshness.cycle_mut(Worker::PamPlan).begin();
+    let (tx_stale, rx_stale) = mpsc::channel();
+    app.pam_plan_load = Some(rx_stale);
+    app.freshness.cycle_mut(Worker::PamPlan).invalidate();
+    tx_stale
+        .send(PamPlanPreview {
+            surfaces: Vec::new(),
+            unreadable: vec!["stale_surface"],
+            is_nixos: false,
+        })
+        .unwrap();
+    app.poll();
+    assert!(
+        app.pam_plan.is_none(),
+        "stale invalidated PamPlan must never be published"
+    );
+    assert!(
+        app.pam_plan_load.is_some(),
+        "invalidated PamPlan finishing on SC_PAM must immediately re-dispatch"
+    );
+    drain_loads(&mut app);
+    assert!(!app.freshness.cycle(Worker::PamPlan).pending());
+
+    // 2. When invalidated while off SC_PAM, entering/being on SC_PAM dispatches via refresh_due()
+    //    and once landed, repeated refresh_due() calls with unchanged state do NOT re-spawn.
+    app.freshness.cycle_mut(Worker::PamPlan).invalidate();
+    assert!(app.freshness.cycle(Worker::PamPlan).pending());
+    assert!(app.pam_plan_load.is_none());
+    app.refresh_due(now);
+    assert!(
+        app.pam_plan_load.is_some(),
+        "refresh_due() on SC_PAM must dispatch pending Worker::PamPlan"
+    );
+    drain_loads(&mut app);
+    assert!(!app.freshness.cycle(Worker::PamPlan).pending());
+    app.refresh_due(now);
+    assert!(
+        app.pam_plan_load.is_none(),
+        "unchanged state must not cause a PamPlan reload loop"
+    );
+
+    // 3. Updating camera availability with changed caps invalidates Worker::PamPlan,
+    //    while repeating with identical caps does NOT re-invalidate.
+    app.caps = irlume_camera::Caps {
+        rgb: true,
+        ir_pair: true,
+    };
+    app.update_camera_availability();
+    assert!(
+        app.freshness.cycle(Worker::PamPlan).pending(),
+        "caps change must invalidate Worker::PamPlan"
+    );
+    // Clear pending and call update_camera_availability() again with unchanged caps.
+    app.freshness.cycle_mut(Worker::PamPlan).begin();
+    assert!(app.freshness.cycle_mut(Worker::PamPlan).finish(now));
+    assert!(!app.freshness.cycle(Worker::PamPlan).pending());
+    app.update_camera_availability();
+    assert!(
+        !app.freshness.cycle(Worker::PamPlan).pending(),
+        "unchanged caps must not re-invalidate Worker::PamPlan"
+    );
+
+    // 4. probes_load landing with changed fp/pam_cache invalidates Worker::PamPlan,
+    //    while landing again with identical probes does NOT re-invalidate.
+    let mut changed_probes = app.probes.clone();
+    changed_probes.fp.available = !app.fp.available;
+    changed_probes.fp.method = "fingerprint".into();
+    let (tx_p1, rx_p1) = mpsc::channel();
+    app.freshness.cycle_mut(Worker::Machine).begin();
+    app.probes_load = Some(rx_p1);
+    tx_p1.send(changed_probes.clone()).unwrap();
+    app.poll();
+    assert!(
+        app.freshness.cycle(Worker::PamPlan).pending(),
+        "probes change must invalidate Worker::PamPlan"
+    );
+    app.freshness.cycle_mut(Worker::PamPlan).begin();
+    assert!(app.freshness.cycle_mut(Worker::PamPlan).finish(now));
+    assert!(!app.freshness.cycle(Worker::PamPlan).pending());
+
+    let (tx_p2, rx_p2) = mpsc::channel();
+    app.freshness.cycle_mut(Worker::Machine).begin();
+    app.probes_load = Some(rx_p2);
+    tx_p2.send(changed_probes).unwrap();
+    app.poll();
+    assert!(
+        !app.freshness.cycle(Worker::PamPlan).pending(),
+        "identical probes landing again must not re-invalidate Worker::PamPlan"
+    );
+}
+
+#[test]
+fn wave3_kvm_qa_polish_dedup_progress_hanging_verdict_and_faces_initial_sel() {
+    use sheets::auth_test_sheet::{AuthTestOutcome, AuthTestState};
+
+    // 1. Enrollment framing guide prints "3 of 10 captured" exactly once (no duplicate bar/count).
+    let rep = good_report("Hold still");
+    let mut term = Terminal::new(TestBackend::new(68, 24)).unwrap();
+    term.draw(|f| {
+        framing_viewfinder::draw_stack_with_telemetry(
+            f,
+            f.area(),
+            Line::raw("Hold still"),
+            vec![Line::raw("[━━━━━━━─────────────────]   3 of 10 captured")],
+            vec![Line::raw("Profile 'Jordan'"), Line::raw("Embeddings only")],
+            framing_viewfinder::Guide::Frame(None),
+            Some(&rep),
+            Some((3, 10)),
+        );
+    })
+    .unwrap();
+    let enrolled_view = rendered(&term);
+    assert_eq!(
+        enrolled_view.matches("3 of 10 captured").count(),
+        1,
+        "scan count must appear cleanly once:\n{enrolled_view}"
+    );
+    assert!(enrolled_view.contains("Framing: Ready"), "{enrolled_view}");
+    assert!(
+        enrolled_view.contains("● ● ● ○ ○ ○ ○ ○ ○ ○"),
+        "{enrolled_view}"
+    );
+
+    // 2. AuthTestSheet Done Result uses hanging indent under value column when wrapping
+    //    (both on compact 64x24 and when a longer verdict reason wraps at 80x24).
+    let mut app = test_app();
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Done(AuthTestOutcome {
+            granted: true,
+            tier: Some("Secure (IR-verified)".into()),
+            reason: "Face recognized under your configured login sensor policy.".into(),
+            elapsed_ms: 1400,
+        }),
+    ));
+    let narrow_sheet = draw_text_at(&app, 64, 24);
+    let result_row_idx = narrow_sheet
+        .lines()
+        .position(|l| l.contains("Result") && l.contains("Face recognized"))
+        .expect("Result row in AuthTestSheet");
+    let cont_line = narrow_sheet
+        .lines()
+        .nth(result_row_idx + 1)
+        .expect("wrapped continuation row for Result");
+    let result_inner = cont_line
+        .split('│')
+        .nth(1)
+        .expect("inside sheet border");
+    assert!(
+        result_inner.starts_with("                ") && result_inner.trim().contains("policy."),
+        "wrapped Result continuation must hang under value column, not col 0: {cont_line:?}"
+    );
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Done(AuthTestOutcome {
+            granted: false,
+            tier: None,
+            reason: "Face did not match under the configured dual RGB and IR login sensor policy."
+                .into(),
+            elapsed_ms: 1800,
+        }),
+    ));
+    let std_sheet = draw_text_at(&app, 80, 24);
+    let std_row_idx = std_sheet
+        .lines()
+        .position(|l| l.contains("Result") && l.contains("Face did not match"))
+        .expect("Result row in 80x24 AuthTestSheet");
+    let std_cont = std_sheet
+        .lines()
+        .nth(std_row_idx + 1)
+        .expect("wrapped continuation row at 80x24");
+    let std_inner = std_cont.split('│').nth(1).expect("inside sheet border");
+    assert!(
+        std_inner.starts_with("                ") && std_inner.trim().contains("policy."),
+        "80x24 wrapped Result continuation must hang under value column: {std_cont:?}"
+    );
+
+    // 3. Direct `--page faces` initial profiles_load with non-zero backend_generation
+    //    keeps row 0 selected so the wide Faces Inspector populates immediately.
+    let _sock = dead_socket();
+    let mut faces_app = test_app();
+    faces_app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    faces_app.reported_caps = faces_app.caps;
+    faces_app.recompute_visible();
+    faces_app.screen = SC_PROFILES;
+    assert_eq!(faces_app.sel, 0);
+    assert!(faces_app.profile_generation.is_none());
+    let (tx, rx) = mpsc::channel();
+    faces_app.freshness.cycle_mut(Worker::Profiles).begin();
+    faces_app.profiles_load = Some(rx);
+    tx.send(ProfilesOutcome::Loaded {
+        backend_generation: Some([42; 16]),
+        profiles: vec![profile("Jordan", &["s1", "s2"])],
+        camera_groups: Vec::new(),
+        camera_store_error: None,
+        primary_camera: None,
+        ir_ratio_calibrated: true,
+        require_eyes_open: false,
+    })
+    .unwrap();
+    faces_app.poll();
+    assert_eq!(
+        faces_app.sel, 0,
+        "initial load must select row 0 instead of parking past the end"
+    );
+    let wide_faces = draw_text_at(&faces_app, 140, 38);
+    assert!(
+        wide_faces.contains("Profile: Jordan"),
+        "Faces wide Inspector must populate immediately on first load:\n{wide_faces}"
+    );
+}

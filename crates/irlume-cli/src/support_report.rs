@@ -641,7 +641,10 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     let report = collect(parsed.since, parsed.probe);
     let who = report_run(&report, parsed.probe);
     match publish(report, &output) {
-        Ok(path) => {
+        Ok((path, durability_warning)) => {
+            if let Some(warning) = durability_warning {
+                eprintln!("irlume support-report: durability warning: {warning}");
+            }
             println!(
                 "Support report created: {}",
                 where_to_report::display_path(&path, &where_to_report::display_homes())
@@ -657,14 +660,26 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// Output of [`create_read_only_default`], carrying any durability warning as
+/// structured data so the TUI never writes raw `eprintln!` onto the alt-screen.
+pub(crate) struct Created {
+    pub(crate) path: PathBuf,
+    pub(crate) who: ReportRun,
+    pub(crate) durability_warning: Option<String>,
+}
+
 /// The TUI's report: the default history, no probe, in the working
-/// directory. Returns the written path and who made the report, for the
-/// lines printed after it.
-pub(crate) fn create_read_only_default() -> Result<(PathBuf, ReportRun), String> {
+/// directory. Returns the written path, who made the report, and any
+/// durability warning so callers can display it cleanly.
+pub(crate) fn create_read_only_default() -> Result<Created, String> {
     let output = default_output_path();
     let report = collect(Duration::from_millis(DEFAULT_HISTORY_MS), false);
     let who = report_run(&report, false);
-    publish(report, &output).map(|path| (path, who))
+    publish(report, &output).map(|(path, durability_warning)| Created {
+        path,
+        who,
+        durability_warning,
+    })
 }
 
 /// Who made `report` and which other accounts' events it lists, from the
@@ -701,7 +716,7 @@ pub(crate) fn report_run(report: &SupportReport, probe: bool) -> ReportRun {
     }
 }
 
-fn publish(report: SupportReport, output: &Path) -> Result<PathBuf, String> {
+fn publish(report: SupportReport, output: &Path) -> Result<(PathBuf, Option<String>), String> {
     let bytes = render_text(&report).map_err(str::to_owned)?;
     let mut artifact = SecureArtifact::create(output, MAX_REPORT_BYTES)
         .map_err(|error| format!("{}: {error}", output.display()))?;
@@ -711,10 +726,7 @@ fn publish(report: SupportReport, output: &Path) -> Result<PathBuf, String> {
     let published = artifact
         .commit()
         .map_err(|error| format!("{}: {error}", output.display()))?;
-    if let Some(warning) = published.durability_warning {
-        eprintln!("irlume support-report: durability warning: {warning}");
-    }
-    Ok(published.final_path)
+    Ok((published.final_path, published.durability_warning))
 }
 
 struct HumanArgs {

@@ -153,6 +153,22 @@ impl Activity {
         )
     }
 
+    /// Return up to `limit` most recent single-line activity summaries,
+    /// oldest-to-newest, for the wide Overview inspector.
+    pub(super) fn recent_lines(&self, limit: usize) -> Vec<(&'static str, String)> {
+        if limit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let start = self.entries.len().saturating_sub(limit);
+        self.entries[start..]
+            .iter()
+            .map(|(icon, msg)| {
+                let first = msg.split('\n').next().unwrap_or_default().to_string();
+                (status(*icon), first)
+            })
+            .collect()
+    }
+
     pub(super) fn follow(&self) {
         self.view.borrow_mut().anchor = None;
     }

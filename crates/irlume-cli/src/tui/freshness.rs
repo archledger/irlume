@@ -74,12 +74,13 @@ pub(super) enum Worker {
     Attempts,
     Settings,
     Reconnect,
+    PamPlan,
 }
 
 #[derive(Default)]
 pub(super) struct Freshness {
     observations: [Observation; 14],
-    cycles: [RefreshCycle; 10],
+    cycles: [RefreshCycle; 11],
 }
 
 impl Freshness {

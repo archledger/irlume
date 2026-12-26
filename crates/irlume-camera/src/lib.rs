@@ -1348,6 +1348,61 @@ fn blc_restore_decision(
     }
 }
 
+/// Outcome of best-effort `V4L2_CID_BACKLIGHT_COMPENSATION` restoration when a
+/// capture session tears down after `VIDIOC_STREAMOFF`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlcRestoreOutcome {
+    /// Hardware BLC was not modified during capture (no restore needed).
+    NotModified,
+    /// Driver accepted the restore write back to the displaced hardware value.
+    RestoreWriteAccepted,
+    /// Control no longer read as irlume's applied value (moved externally or unreadable); left untouched.
+    LeftMovedOrUnreadable,
+    /// Driver rejected the best-effort restore write.
+    RestoreFailed,
+    /// Restore was withheld because the capture producer was not quiescent.
+    WithheldNotQuiescent,
+    /// Restore was skipped because the camera lease or fd identity was invalidated.
+    LeaseInvalidated,
+}
+
+impl BlcRestoreOutcome {
+    /// Stable diagnostic label for logging and diagnostic tools.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotModified => "not_modified",
+            Self::RestoreWriteAccepted => "restore_write_accepted",
+            Self::LeftMovedOrUnreadable => "left_moved_or_unreadable",
+            Self::RestoreFailed => "restore_failed",
+            Self::WithheldNotQuiescent => "withheld_not_quiescent",
+            Self::LeaseInvalidated => "lease_invalidated",
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::NotModified => 0,
+            Self::RestoreWriteAccepted => 1,
+            Self::LeftMovedOrUnreadable => 2,
+            Self::RestoreFailed => 3,
+            Self::WithheldNotQuiescent => 4,
+            Self::LeaseInvalidated => 5,
+        }
+    }
+
+    const fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::RestoreWriteAccepted,
+            2 => Self::LeftMovedOrUnreadable,
+            3 => Self::RestoreFailed,
+            4 => Self::WithheldNotQuiescent,
+            5 => Self::LeaseInvalidated,
+            _ => Self::NotModified,
+        }
+    }
+}
+
 /// Owns the one restore of a backlight-compensation write (#426). Held by
 /// the session, CONSTRUCTED BEFORE the stream opens: the first version
 /// restored from the session's own `Drop`, so a stream open that failed
@@ -1359,11 +1414,21 @@ struct BlcRestore<'a> {
     target: i64,
     displaced: i64,
     producer: Option<capture_shutdown::Producer>,
+    outcome: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+}
+
+impl BlcRestore<'_> {
+    fn record_outcome(&self, outcome: BlcRestoreOutcome) {
+        if let Some(slot) = &self.outcome {
+            slot.store(outcome.to_u8(), std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl Drop for BlcRestore<'_> {
     fn drop(&mut self) {
         if self.producer.as_ref().is_some_and(|p| !p.is_quiescent()) {
+            self.record_outcome(BlcRestoreOutcome::WithheldNotQuiescent);
             irlume_common::jout_err!(
                 "irlume: withholding backlight restore to {}: capture producer is not quiescent",
                 self.displaced
@@ -1376,36 +1441,41 @@ impl Drop for BlcRestore<'_> {
         // tuned picture, which is the pre-#426 behaviour on every session,
         // and must not disturb an authentication's teardown.
         let read = self.cam.dev.control(V4L2_CID_BACKLIGHT_COMPENSATION);
-        if let Some(put_back) = blc_restore_decision(self.target, self.displaced, read) {
-            if self
-                .cam
-                .lease
-                .require_restore_fd(&self.cam.device, self.cam.dev.handle().fd())
-                .is_err()
-            {
-                irlume_common::dlog!(
-                    "{}: skipped backlight-compensation restore after lease invalidation",
-                    camera_text(&self.cam.device)
-                );
-                return;
-            }
-            let restored = self.cam.dev.set_control(v4l::control::Control {
-                id: V4L2_CID_BACKLIGHT_COMPENSATION,
-                value: v4l::control::Value::Integer(put_back),
-            });
-            if restored.is_err() {
-                irlume_common::dlog!(
-                    "{}: backlight compensation left at {}; restoring {put_back} failed",
-                    camera_text(&self.cam.device),
-                    self.target
-                );
-            } else {
-                irlume_common::dlog!(
-                    "{}: backlight compensation restore write accepted ({} -> {put_back})",
-                    camera_text(&self.cam.device),
-                    self.target
-                );
-            }
+        let Some(put_back) = blc_restore_decision(self.target, self.displaced, read) else {
+            self.record_outcome(BlcRestoreOutcome::LeftMovedOrUnreadable);
+            return;
+        };
+        if self
+            .cam
+            .lease
+            .require_restore_fd(&self.cam.device, self.cam.dev.handle().fd())
+            .is_err()
+        {
+            self.record_outcome(BlcRestoreOutcome::LeaseInvalidated);
+            irlume_common::dlog!(
+                "{}: skipped backlight-compensation restore after lease invalidation",
+                camera_text(&self.cam.device)
+            );
+            return;
+        }
+        let restored = self.cam.dev.set_control(v4l::control::Control {
+            id: V4L2_CID_BACKLIGHT_COMPENSATION,
+            value: v4l::control::Value::Integer(put_back),
+        });
+        if restored.is_err() {
+            self.record_outcome(BlcRestoreOutcome::RestoreFailed);
+            irlume_common::dlog!(
+                "{}: backlight compensation left at {}; restoring {put_back} failed",
+                camera_text(&self.cam.device),
+                self.target
+            );
+        } else {
+            self.record_outcome(BlcRestoreOutcome::RestoreWriteAccepted);
+            irlume_common::dlog!(
+                "{}: backlight compensation restore write accepted ({} -> {put_back})",
+                camera_text(&self.cam.device),
+                self.target
+            );
         }
     }
 }
@@ -1420,6 +1490,22 @@ fn rgb_blc_enabled() -> bool {
 /// Effective RGB backlight-compensation policy for this session.
 fn effective_rgb_blc_policy() -> irlume_common::settings::RgbBlcPolicy {
     irlume_common::settings::effective_rgb_blc_policy(None)
+}
+
+/// Resolve an explicit caller BLC policy against the master `rgb_blc=0` kill
+/// switch so diagnostic single-stream captures cannot bypass `IRLUME_RGB_BLC=0`
+/// or `settings.conf rgb_blc=0`.
+fn resolve_diagnostic_blc_policy(
+    requested: irlume_common::settings::RgbBlcPolicy,
+) -> (irlume_common::settings::RgbBlcPolicy, BlcKeepReason) {
+    if !rgb_blc_enabled() {
+        (
+            irlume_common::settings::RgbBlcPolicy::Keep,
+            BlcKeepReason::ConfigResolved,
+        )
+    } else {
+        (requested, BlcKeepReason::ExplicitCaller)
+    }
 }
 
 /// Provenance for [`irlume_common::settings::RgbBlcPolicy::Keep`] debug logging.
@@ -1479,6 +1565,7 @@ fn apply_blc_with_policy(
         target,
         displaced,
         producer: None,
+        outcome: None,
     })
 }
 
@@ -5500,7 +5587,15 @@ impl<S: ValidatedStream> TrackedStream<S> {
         &mut self,
         inspect: impl FnOnce(Option<&[u8]>),
     ) -> std::io::Result<()> {
-        self.next_discarded_tracking_parks_inspecting(&mut 0, false, inspect)
+        self.next_discarded_tracking_parks_inspecting(&mut 0, false, None, inspect)
+    }
+
+    fn next_discarded_inspecting_with_deadline(
+        &mut self,
+        extra_deadline: Option<std::time::Instant>,
+        inspect: impl FnOnce(Option<&[u8]>),
+    ) -> std::io::Result<()> {
+        self.next_discarded_tracking_parks_inspecting(&mut 0, false, extra_deadline, inspect)
     }
 
     fn next_discarded_tracking_parks(&mut self, parked: &mut u32) -> std::io::Result<()> {
@@ -5512,13 +5607,14 @@ impl<S: ValidatedStream> TrackedStream<S> {
         parked: &mut u32,
         retain: bool,
     ) -> std::io::Result<()> {
-        self.next_discarded_tracking_parks_inspecting(parked, retain, |_| {})
+        self.next_discarded_tracking_parks_inspecting(parked, retain, None, |_| {})
     }
 
     fn next_discarded_tracking_parks_inspecting(
         &mut self,
         parked: &mut u32,
         retain: bool,
+        extra_deadline: Option<std::time::Instant>,
         inspect: impl FnOnce(Option<&[u8]>),
     ) -> std::io::Result<()> {
         if let Some(admission) = &mut self.admission {
@@ -5533,6 +5629,13 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 self.clear_retained_probe_frames();
                 return Err(error);
             }
+        };
+        let effective_poll_deadline = match extra_deadline {
+            Some(cap) => [poll_deadline, self.control.deadline(), Some(cap)]
+                .into_iter()
+                .flatten()
+                .min(),
+            None => poll_deadline,
         };
         let Self {
             control,
@@ -5566,7 +5669,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
         let dequeued = stream
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
-            .next_validated_with_timeout(poll_deadline);
+            .next_validated_with_timeout(effective_poll_deadline);
         // Cancellation takes precedence, but the pair must still revoke
         // both admissions if this dequeue parked a buffer.
         if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
@@ -11393,10 +11496,17 @@ impl RgbCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let _session_slot = SessionSlot::acquire(&self.session_active, &self.device)?;
 
-        rgb_controls::log_rgb_control_snapshot(self);
+        let (effective_policy, keep_reason) = resolve_diagnostic_blc_policy(blc_policy);
+        let blc_allowed = effective_policy != irlume_common::settings::RgbBlcPolicy::Keep;
+        rgb_controls::log_rgb_control_snapshot_with_policy(self, effective_policy);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
-        let mut blc_restore =
-            apply_blc_with_policy(self, blc_policy, BlcKeepReason::ExplicitCaller);
+        let mut blc_restore = apply_blc_with_policy(self, effective_policy, keep_reason);
+        let blc_restore_slot = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            BlcRestoreOutcome::NotModified.to_u8(),
+        ));
+        if let Some(restore) = blc_restore.as_mut() {
+            restore.outcome = Some(std::sync::Arc::clone(&blc_restore_slot));
+        }
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
         let mut power_line_restore = apply_power_line_frequency(self);
         let mut focus_auto_restore = apply_focus_auto(self);
@@ -11405,7 +11515,9 @@ impl RgbCamera {
         let mut roi_restore = ir_roi::RgbRoiSessionState::new(self);
 
         let blc_mutated = blc_restore.is_some();
-        let pre_streamon_blc = self.read_backlight_compensation();
+        let pre_streamon_blc = blc_allowed
+            .then(|| self.read_backlight_compensation())
+            .flatten();
 
         let mut stream = SafeStream::open(
             V4l2CameraState::with_interval(
@@ -11452,7 +11564,7 @@ impl RgbCamera {
             .start_streaming(None)
             .map_err(|e| map_io(&self.device, e))?;
 
-        let mut post_streamon_blc = if total == 0 {
+        let mut post_streamon_blc = if total == 0 && blc_allowed {
             self.read_backlight_compensation()
         } else {
             None
@@ -11472,7 +11584,9 @@ impl RgbCamera {
             prev_at = now;
             if idx == 0 {
                 let _ = roi_restore.reset_stale_once();
-                post_streamon_blc = self.read_backlight_compensation();
+                if blc_allowed {
+                    post_streamon_blc = self.read_backlight_compensation();
+                }
             }
             if let Some(raw) = raw_copy {
                 let data = match &self.chosen {
@@ -11513,10 +11627,15 @@ impl RgbCamera {
         drop(blc_restore);
         drop(exposure_auto_restore);
 
+        let blc_restore_outcome =
+            BlcRestoreOutcome::from_u8(blc_restore_slot.load(std::sync::atomic::Ordering::Acquire));
+
         Ok(RgbDiagnosticCapture {
+            effective_blc_policy: effective_policy,
             pre_streamon_blc,
             post_streamon_blc,
             blc_mutated,
+            blc_restore_outcome,
             frames: captured,
         })
     }
@@ -11631,16 +11750,21 @@ pub struct RgbDiagnosticFrame {
 /// ([`RgbCamera::capture_diagnostic_single_stream`]).
 #[derive(Clone, Debug)]
 pub struct RgbDiagnosticCapture {
+    /// Effective BLC policy applied for this capture (forced to
+    /// [`irlume_common::settings::RgbBlcPolicy::Keep`] when `rgb_blc=0`).
+    pub effective_blc_policy: irlume_common::settings::RgbBlcPolicy,
     /// `V4L2_CID_BACKLIGHT_COMPENSATION` read back after applying the policy
-    /// and before `VIDIOC_STREAMON`.
+    /// and before `VIDIOC_STREAMON` (`None` under `Keep` or when unreadable).
     pub pre_streamon_blc: Option<i64>,
     /// `V4L2_CID_BACKLIGHT_COMPENSATION` read back after `VIDIOC_STREAMON`
     /// (after frame 0 arrives, or immediately after `STREAMON` when 0 frames
-    /// were requested).
+    /// were requested; `None` under `Keep` or when unreadable).
     pub post_streamon_blc: Option<i64>,
-    /// Whether the requested BLC policy actively mutated hardware and armed
+    /// Whether the effective BLC policy actively mutated hardware and armed
     /// RAII restoration.
     pub blc_mutated: bool,
+    /// Outcome of best-effort RAII BLC restoration after `VIDIOC_STREAMOFF`.
+    pub blc_restore_outcome: BlcRestoreOutcome,
     /// Captured frames in stream order.
     pub frames: Vec<RgbDiagnosticFrame>,
 }
@@ -12615,12 +12739,45 @@ fn rgb_blc_settle_stats_from_raw(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RgbBlcSettleSample {
+    /// One extra frame was dequeued (stats are `None` if corrupt/undecodable).
+    Frame(Option<RgbBlcSettleStats>),
+    /// Frame dequeue timed out solely because the 300 ms BLC settle deadline expired.
+    TimeCapped,
+}
+
+/// Whether a dequeue I/O error represents a bounded BLC-settle deadline expiry
+/// rather than cancellation, overall request-deadline expiry, first-frame
+/// watchdog expiry, or a hard camera error.
+fn is_settle_deadline_timeout(
+    error: &std::io::Error,
+    control: &CaptureControl,
+    settle_deadline: std::time::Instant,
+) -> bool {
+    if error.kind() != std::io::ErrorKind::TimedOut {
+        return false;
+    }
+    if capture_control::is_cancelled(error)
+        || capture_control::is_expired(error)
+        || capture_control::is_first_frame_timed_out(error)
+    {
+        return false;
+    }
+    if control.check_io().is_err() {
+        return false;
+    }
+    control
+        .deadline()
+        .is_none_or(|overall| settle_deadline <= overall)
+}
+
 fn run_rgb_blc_settle_extra_loop<E>(
     tracker: &mut RgbBlcSettleTracker,
     max_extra: usize,
     max_wall: std::time::Duration,
     mut elapsed: impl FnMut() -> std::time::Duration,
-    mut next_sample: impl FnMut() -> Result<Option<RgbBlcSettleStats>, E>,
+    mut next_sample: impl FnMut() -> Result<RgbBlcSettleSample, E>,
 ) -> Result<RgbBlcSettleReport, E> {
     if tracker.is_settled() {
         return Ok(RgbBlcSettleReport {
@@ -12639,10 +12796,14 @@ fn run_rgb_blc_settle_extra_loop<E>(
         if elapsed() >= max_wall {
             break RgbBlcSettleOutcome::TimeCapped;
         }
-        let sample = next_sample()?;
-        extra_frames += 1;
-        if tracker.observe(sample) {
-            break RgbBlcSettleOutcome::Settled;
+        match next_sample()? {
+            RgbBlcSettleSample::TimeCapped => break RgbBlcSettleOutcome::TimeCapped,
+            RgbBlcSettleSample::Frame(sample) => {
+                extra_frames += 1;
+                if tracker.observe(sample) {
+                    break RgbBlcSettleOutcome::Settled;
+                }
+            }
         }
         if extra_frames >= max_extra {
             break RgbBlcSettleOutcome::FrameCapped;
@@ -12852,6 +13013,7 @@ fn warm_up_ae_discards_with_blc_settle<S: ValidatedStream>(
     };
 
     let settle_started = std::time::Instant::now();
+    let settle_deadline = settle_started + RGB_BLC_SETTLE_MAX_WALL;
     let report = run_rgb_blc_settle_extra_loop(
         &mut tracker,
         max_extra,
@@ -12859,14 +13021,21 @@ fn warm_up_ae_discards_with_blc_settle<S: ValidatedStream>(
         || settle_started.elapsed(),
         || {
             check_endpoint()?;
+            stream.control.check()?;
+            if std::time::Instant::now() >= settle_deadline {
+                return Ok(RgbBlcSettleSample::TimeCapped);
+            }
             let mut sample = None;
-            stream
-                .next_discarded_inspecting(|payload| {
-                    sample = payload
-                        .and_then(|raw| rgb_blc_settle_stats_from_raw(raw, chosen, width, height));
-                })
-                .map_err(|e| map_io(device, e))?;
-            Ok(sample)
+            match stream.next_discarded_inspecting_with_deadline(Some(settle_deadline), |payload| {
+                sample = payload
+                    .and_then(|raw| rgb_blc_settle_stats_from_raw(raw, chosen, width, height));
+            }) {
+                Ok(()) => Ok(RgbBlcSettleSample::Frame(sample)),
+                Err(err) if is_settle_deadline_timeout(&err, &stream.control, settle_deadline) => {
+                    Ok(RgbBlcSettleSample::TimeCapped)
+                }
+                Err(err) => Err(map_io(device, err)),
+            }
         },
     )?;
     if report.extra_frames > 0 {
@@ -37543,9 +37712,9 @@ mod tests {
             RGB_BLC_SETTLE_MAX_EXTRA_FRAMES,
             RGB_BLC_SETTLE_MAX_WALL,
             || Duration::ZERO,
-            || -> Result<Option<RgbBlcSettleStats>, ()> {
+            || -> Result<RgbBlcSettleSample, ()> {
                 sampled += 1;
-                Ok(None)
+                Ok(RgbBlcSettleSample::Frame(None))
             },
         )
         .unwrap();
@@ -37568,9 +37737,9 @@ mod tests {
             RGB_BLC_SETTLE_MAX_EXTRA_FRAMES,
             RGB_BLC_SETTLE_MAX_WALL,
             || Duration::ZERO,
-            || -> Result<Option<RgbBlcSettleStats>, ()> {
+            || -> Result<RgbBlcSettleSample, ()> {
                 extra_called += 1;
-                Ok(None)
+                Ok(RgbBlcSettleSample::Frame(None))
             },
         )
         .unwrap();
@@ -37601,13 +37770,13 @@ mod tests {
             RGB_BLC_SETTLE_MAX_EXTRA_FRAMES,
             RGB_BLC_SETTLE_MAX_WALL,
             || Duration::from_millis(clock_ms.get()),
-            || -> Result<Option<RgbBlcSettleStats>, ()> {
+            || -> Result<RgbBlcSettleSample, ()> {
                 clock_ms.set(clock_ms.get() + 33);
                 let (mean_luma, contrast_p90_p10) = ramp_extra.next().unwrap();
-                Ok(Some(RgbBlcSettleStats {
+                Ok(RgbBlcSettleSample::Frame(Some(RgbBlcSettleStats {
                     mean_luma,
                     contrast_p90_p10,
-                }))
+                })))
             },
         )
         .unwrap();
@@ -37628,14 +37797,14 @@ mod tests {
             RGB_BLC_SETTLE_MAX_EXTRA_FRAMES,
             RGB_BLC_SETTLE_MAX_WALL,
             || Duration::from_millis((step.get() as u64) * 30),
-            || -> Result<Option<RgbBlcSettleStats>, ()> {
+            || -> Result<RgbBlcSettleSample, ()> {
                 let next_step = step.get() + 1;
                 step.set(next_step);
                 let luma = if next_step % 2 == 0 { 80.0 } else { 95.0 };
-                Ok(Some(RgbBlcSettleStats {
+                Ok(RgbBlcSettleSample::Frame(Some(RgbBlcSettleStats {
                     mean_luma: luma,
                     contrast_p90_p10: 60.0,
-                }))
+                })))
             },
         )
         .unwrap();
@@ -37655,13 +37824,13 @@ mod tests {
             RGB_BLC_SETTLE_MAX_EXTRA_FRAMES,
             RGB_BLC_SETTLE_MAX_WALL,
             || Duration::from_millis(slow_ms.get()),
-            || -> Result<Option<RgbBlcSettleStats>, ()> {
+            || -> Result<RgbBlcSettleSample, ()> {
                 slow_idx += 1;
                 slow_ms.set(slow_ms.get() + 75); // 4 frames = 300 ms -> TimeCapped before frame 5
-                Ok(Some(RgbBlcSettleStats {
+                Ok(RgbBlcSettleSample::Frame(Some(RgbBlcSettleStats {
                     mean_luma: 120.0 - (slow_idx as f32) * 5.0,
                     contrast_p90_p10: 95.0 - (slow_idx as f32) * 3.0,
-                }))
+                })))
             },
         )
         .unwrap();
@@ -38200,6 +38369,331 @@ mod tests {
         assert!(
             !msg.contains('\n'),
             "diagnostic error must sanitize device path via camera_text: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn warm_up_ae_discards_with_blc_settle_propagates_deadline_and_preserves_cancel_and_overall_expiry(
+    ) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        enum DelayedAction {
+            ImmediateTimeout,
+            ExpireOverall(Instant),
+            CancelRequest(Arc<AtomicBool>),
+        }
+
+        struct DeadlineCapturingFixture {
+            frames: Vec<Vec<u8>>,
+            index: usize,
+            next_ts_us: i64,
+            seen_deadlines: Vec<Option<Instant>>,
+            on_exhaust: DelayedAction,
+        }
+
+        impl ValidatedStream for DeadlineCapturingFixture {
+            fn next_validated(
+                &mut self,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                self.next_validated_with_timeout(None)
+            }
+
+            fn next_validated_with_timeout(
+                &mut self,
+                deadline: Option<Instant>,
+            ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError>
+            {
+                self.seen_deadlines.push(deadline);
+                let idx = self.index;
+                if let Some(payload) = self.frames.get(idx) {
+                    self.index += 1;
+                    let micros = self.next_ts_us;
+                    self.next_ts_us += 33_333;
+                    let metadata = v4l::buffer::Metadata {
+                        bytesused: u32::try_from(payload.len()).unwrap(),
+                        sequence: u32::try_from(idx + 1).unwrap(),
+                        flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                        timestamp: v4l::timestamp::Timestamp::new(
+                            micros / 1_000_000,
+                            micros % 1_000_000,
+                        ),
+                        ..v4l::buffer::Metadata::default()
+                    };
+                    let layout =
+                        frame_provenance::PayloadLayout::new(*b"YUYV", 16, 16, 32).expect("layout");
+                    validate_dequeued(payload, &metadata, layout)
+                } else {
+                    match &self.on_exhaust {
+                        DelayedAction::ImmediateTimeout => Err(ValidatedDequeueError::Io(
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "settle wait"),
+                        )),
+                        DelayedAction::ExpireOverall(overall) => {
+                            while Instant::now() < *overall {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(ValidatedDequeueError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "overall wait",
+                            )))
+                        }
+                        DelayedAction::CancelRequest(flag) => {
+                            flag.store(true, Ordering::Release);
+                            Err(ValidatedDequeueError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "cancelled wait",
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+
+        let make_frame = |luma: u8| {
+            let mut buf = vec![128u8; 16 * 16 * 2];
+            for px in 0..(16 * 16) {
+                buf[px * 2] = luma;
+            }
+            buf
+        };
+        // 1 first frame + 6 warmup frames (tail 120 -> 110 -> 100 is ramping), then extra dequeue stalls.
+        let ramping_warmup = || -> Vec<Vec<u8>> {
+            [140u8, 135, 130, 125, 120, 110, 100]
+                .into_iter()
+                .map(make_frame)
+                .collect()
+        };
+
+        // 1. Delayed frame during extra BLC settle receives a bounded ~300ms deadline
+        //    and exits cleanly as TimeCapped (NOT a capture error).
+        let before = Instant::now();
+        let fixture = DeadlineCapturingFixture {
+            frames: ramping_warmup(),
+            index: 0,
+            next_ts_us: 1_000_000,
+            seen_deadlines: Vec::new(),
+            on_exhaust: DelayedAction::ImmediateTimeout,
+        };
+        let long_overall = before + Duration::from_secs(10);
+        let control =
+            CaptureControl::with_progress(no_progress()).with_deadline(Some(long_overall));
+        let mut stream = TrackedStream::new(
+            fixture,
+            rate_gate::StreamRateConfig::new(
+                contracts::StreamRole::Rgb,
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+            ),
+        )
+        .with_control(&control);
+        warm_up_stream("/dev/test-rgb", &mut stream, &no_progress()).unwrap();
+        let report = warm_up_ae_discards_with_blc_settle(
+            &mut stream,
+            AE_WARMUP,
+            0,
+            "/dev/test-rgb",
+            *b"YUYV",
+            16,
+            16,
+            || Ok(()),
+        )
+        .expect("settle deadline expiry must resolve cleanly as TimeCapped");
+        assert_eq!(report.outcome, RgbBlcSettleOutcome::TimeCapped);
+        assert_eq!(report.extra_frames, 0);
+        let settle_deadline_seen = stream
+            .stream
+            .as_ref()
+            .unwrap()
+            .seen_deadlines
+            .last()
+            .copied()
+            .flatten()
+            .expect("extra settle dequeue must receive bounded settle deadline");
+        assert!(
+            settle_deadline_seen < long_overall,
+            "extra settle dequeue deadline must be clamped to 300ms settle cap, not 10s overall"
+        );
+        assert!(
+            settle_deadline_seen.saturating_duration_since(before)
+                <= RGB_BLC_SETTLE_MAX_WALL + Duration::from_secs(1),
+            "bounded settle deadline exceeded expected 300ms window"
+        );
+
+        // 2. Overall request deadline expiring BEFORE 300ms propagates as Error::DeadlineExpired.
+        let overall = Instant::now() + Duration::from_millis(15);
+        let control_exp = CaptureControl::with_progress(no_progress()).with_deadline(Some(overall));
+        let fixture_exp = DeadlineCapturingFixture {
+            frames: ramping_warmup(),
+            index: 0,
+            next_ts_us: 1_000_000,
+            seen_deadlines: Vec::new(),
+            on_exhaust: DelayedAction::ExpireOverall(overall),
+        };
+        let mut stream_exp = TrackedStream::new(
+            fixture_exp,
+            rate_gate::StreamRateConfig::new(
+                contracts::StreamRole::Rgb,
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+            ),
+        )
+        .with_control(&control_exp);
+        warm_up_stream("/dev/test-rgb", &mut stream_exp, &no_progress()).unwrap();
+        let err_exp = warm_up_ae_discards_with_blc_settle(
+            &mut stream_exp,
+            AE_WARMUP,
+            0,
+            "/dev/test-rgb",
+            *b"YUYV",
+            16,
+            16,
+            || Ok(()),
+        )
+        .expect_err("overall request deadline expiry must propagate as error");
+        assert!(
+            matches!(err_exp, Error::DeadlineExpired),
+            "expected DeadlineExpired, got {err_exp:?}"
+        );
+        let clamped_seen = stream_exp
+            .stream
+            .as_ref()
+            .unwrap()
+            .seen_deadlines
+            .last()
+            .copied()
+            .flatten()
+            .expect("extra settle dequeue must receive clamped overall deadline");
+        assert!(
+            clamped_seen <= overall,
+            "effective poll deadline must clamp to min(overall, settle)"
+        );
+
+        // 3. Cancellation during extra BLC settle propagates as Error::Preempted (never TimeCapped).
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let control_cancel = CaptureControl::new(
+            no_progress(),
+            Arc::new(move || flag.load(Ordering::Acquire)),
+        );
+        let fixture_cancel = DeadlineCapturingFixture {
+            frames: ramping_warmup(),
+            index: 0,
+            next_ts_us: 1_000_000,
+            seen_deadlines: Vec::new(),
+            on_exhaust: DelayedAction::CancelRequest(Arc::clone(&cancelled)),
+        };
+        let mut stream_cancel = TrackedStream::new(
+            fixture_cancel,
+            rate_gate::StreamRateConfig::new(
+                contracts::StreamRole::Rgb,
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+                frame_interval::FrameInterval::new(1, 30).unwrap(),
+            ),
+        )
+        .with_control(&control_cancel);
+        warm_up_stream("/dev/test-rgb", &mut stream_cancel, &no_progress()).unwrap();
+        let err_cancel = warm_up_ae_discards_with_blc_settle(
+            &mut stream_cancel,
+            AE_WARMUP,
+            0,
+            "/dev/test-rgb",
+            *b"YUYV",
+            16,
+            16,
+            || Ok(()),
+        )
+        .expect_err("cancellation during settle dequeue must propagate");
+        assert!(
+            matches!(err_cancel, Error::Preempted(_)),
+            "expected Preempted, got {err_cancel:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_diagnostic_blc_policy_enforces_kill_switch_and_restore_outcome_roundtrips() {
+        use irlume_common::settings::RgbBlcPolicy;
+
+        {
+            let _lock = crate::testenv::env_lock();
+            let cfg = crate::testenv::empty_config_dir();
+            let _unset_blc = EnvGuard::unset("IRLUME_RGB_BLC");
+            let _unset_pol = EnvGuard::unset("IRLUME_RGB_BLC_POLICY");
+
+            assert_eq!(
+                resolve_diagnostic_blc_policy(RgbBlcPolicy::Zero),
+                (RgbBlcPolicy::Zero, BlcKeepReason::ExplicitCaller)
+            );
+            assert_eq!(
+                resolve_diagnostic_blc_policy(RgbBlcPolicy::Boost),
+                (RgbBlcPolicy::Boost, BlcKeepReason::ExplicitCaller)
+            );
+
+            // IRLUME_RGB_BLC=0 forces Keep even if caller requested Boost or Zero.
+            {
+                let _off = EnvGuard::set("IRLUME_RGB_BLC", "0");
+                for requested in [
+                    RgbBlcPolicy::Auto,
+                    RgbBlcPolicy::Boost,
+                    RgbBlcPolicy::Keep,
+                    RgbBlcPolicy::Zero,
+                ] {
+                    assert_eq!(
+                        resolve_diagnostic_blc_policy(requested),
+                        (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+                    );
+                }
+            }
+
+            // settings.conf rgb_blc=0 also forces Keep at the diagnostic API boundary.
+            std::fs::write(cfg.path().join("settings.conf"), "rgb_blc=0\n").unwrap();
+            assert_eq!(
+                resolve_diagnostic_blc_policy(RgbBlcPolicy::Zero),
+                (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+            );
+            assert_eq!(
+                resolve_diagnostic_blc_policy(RgbBlcPolicy::Boost),
+                (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+            );
+        }
+
+        // BlcRestoreOutcome atomic code round-trip and labels.
+        for outcome in [
+            BlcRestoreOutcome::NotModified,
+            BlcRestoreOutcome::RestoreWriteAccepted,
+            BlcRestoreOutcome::LeftMovedOrUnreadable,
+            BlcRestoreOutcome::RestoreFailed,
+            BlcRestoreOutcome::WithheldNotQuiescent,
+            BlcRestoreOutcome::LeaseInvalidated,
+        ] {
+            assert_eq!(BlcRestoreOutcome::from_u8(outcome.to_u8()), outcome);
+            assert!(!outcome.as_str().is_empty());
+        }
+
+        // Structural guard: capture_diagnostic_single_stream enforces effective_policy
+        // across pre-tune debug snapshot and all BLC readback sites.
+        let lib = include_str!("lib.rs");
+        let diag_fn = source_body(lib, "\n    pub fn capture_diagnostic_single_stream(");
+        let diag_compact: String = source_code_lines(diag_fn)
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            diag_compact.contains("resolve_diagnostic_blc_policy(blc_policy)"),
+            "capture_diagnostic_single_stream must resolve master rgb_blc kill switch"
+        );
+        assert!(
+            diag_compact.contains(
+                "rgb_controls::log_rgb_control_snapshot_with_policy(self,effective_policy)"
+            ),
+            "capture_diagnostic_single_stream must pass effective_policy into debug snapshot"
+        );
+        assert!(
+            diag_compact
+                .contains("blc_allowed=effective_policy!=irlume_common::settings::RgbBlcPolicy::Keep"),
+            "capture_diagnostic_single_stream must gate all BLC readbacks on effective_policy != Keep"
         );
     }
 

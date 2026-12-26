@@ -10205,3 +10205,102 @@ fn config_set_warns_when_running_daemon_env_override_masks_saved_value() {
         "expected daemon env override warning: {err}"
     );
 }
+
+#[test]
+fn config_set_and_reset_warn_when_running_daemon_omits_setting_key() {
+    use irlume_common::settings::{
+        SettingKey, SettingObservation, SettingSource, SettingsFileState, SettingsSnapshot,
+        ALL_SETTINGS, SETTINGS_SNAPSHOT_SCHEMA,
+    };
+
+    let sb = Sandbox::new("config-daemon-omits-key-warn");
+    // Simulate an older irlumed that supports SettingsStatus but predates rgb_blc_policy.
+    let entries: Vec<SettingObservation> = ALL_SETTINGS
+        .iter()
+        .filter(|def| def.key != SettingKey::RgbBlcPolicy)
+        .map(|def| SettingObservation {
+            key: def.name.to_owned(),
+            section: def.section(),
+            category: def.category,
+            value_kind: def.value_kind.wire_kind(),
+            apply_mode: def.apply_mode,
+            safety: def.safety,
+            env_var: def.env_var.map(str::to_owned),
+            active_env_var: None,
+            source: SettingSource::Default,
+            effective_value: def.default_value.map(str::to_owned),
+            file_value: None,
+            file_invalid: false,
+            default_value: def.default_value.map(str::to_owned),
+            env_overridden: false,
+            fail_closed: false,
+        })
+        .collect();
+    let snap = SettingsSnapshot {
+        schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+        file_state: SettingsFileState::Readable,
+        settings: entries,
+    };
+    let _reqs = serve(&sock(&sb), move |req| {
+        assert!(matches!(req, Request::SettingsStatus));
+        Response::SettingsStatus(snap.clone())
+    });
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "set", "rgb_blc_policy", "zero"], &[])
+        .env_remove("IRLUME_RGB_BLC_POLICY"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved rgb_blc_policy=zero"), "{out}");
+    assert!(
+        err.contains("does not yet recognize")
+            && err.contains("rgb_blc_policy")
+            && err.contains("restart irlumed"),
+        "expected unrecognized-key warning on set: {err}"
+    );
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "reset", "rgb_blc_policy"], &[])
+        .env_remove("IRLUME_RGB_BLC_POLICY"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("reset rgb_blc_policy"), "{out}");
+    assert!(
+        err.contains("does not yet recognize")
+            && err.contains("rgb_blc_policy")
+            && err.contains("restart irlumed"),
+        "expected unrecognized-key warning on reset: {err}"
+    );
+}
+
+#[test]
+fn config_get_rgb_blc_policy_notes_when_rgb_blc_kill_switch_overrides_it() {
+    let sb = Sandbox::new("config-get-rgb-blc-policy-note");
+    std::fs::create_dir_all(sb.path("cfg")).unwrap();
+    std::fs::write(
+        sb.path("cfg/settings.conf"),
+        "rgb_blc=0\nrgb_blc_policy=zero\n",
+    )
+    .unwrap();
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "get", "rgb_blc_policy"], &[])
+        .env_remove("IRLUME_RGB_BLC")
+        .env_remove("IRLUME_RGB_BLC_POLICY"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("effective   : zero"), "{out}");
+    assert!(
+        out.contains("note        : rgb_blc=0")
+            && out.contains("overrides rgb_blc_policy to 'keep'"),
+        "expected kill-switch override note in human config get output:\n{out}"
+    );
+
+    // Contract 1 JSON output stays strictly unchanged (no extra fields).
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "get", "rgb_blc_policy", "--json"], &[])
+        .env_remove("IRLUME_RGB_BLC")
+        .env_remove("IRLUME_RGB_BLC_POLICY"));
+    assert_eq!(code, 0, "{out} {err}");
+    let doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(doc["data"]["setting"]["key"], "rgb_blc_policy");
+    assert_eq!(doc["data"]["setting"]["effective_value"], "zero");
+    assert!(doc["data"]["note"].is_null());
+}

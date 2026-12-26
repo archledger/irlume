@@ -2530,3 +2530,36 @@ fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
     assert!(app.source_usable(Source::Preferences));
     assert_eq!(app.preference_state().enforce_biopolicy, Some(true));
 }
+
+#[test]
+fn rgb_blc_policy_compact_details_render_full_guidance_at_80x24_and_90x24() {
+    use irlume_common::settings::SettingKey;
+
+    let mut app = camera_controls_app();
+    app.screen = SC_CAMERA_CONTROLS;
+    let keys = app.camera_control_keys();
+    let pol_idx = keys
+        .iter()
+        .position(|&k| k == SettingKey::RgbBlcPolicy)
+        .expect("rgb_blc_policy in camera_controls_keys");
+    app.cam_ctrl_sel = pol_idx;
+    app.cam_ctrl_details_expanded = false;
+    app.on_key(KeyCode::Enter);
+    assert!(app.cam_ctrl_details_expanded);
+
+    for (w, h) in [(80u16, 24u16), (90, 24)] {
+        let text = draw_text_at(&app, w, h);
+        let flat: String = text
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains("two-sided PAD verification")
+                && flat.contains("print/screen attacks")
+                && flat.contains("rgb_blc=0 forces keep. Live.")
+                && flat.contains("[p] Inspect V4L2"),
+            "expanded compact details strip at {w}x{h} must render full RgbBlcPolicy guidance unclipped:\n{text}"
+        );
+    }
+}

@@ -238,15 +238,19 @@ fn run(args: &Args) -> Result<(), String> {
         let cap = cam
             .capture_diagnostic_single_stream(policy, warmup, args.frames)
             .map_err(|err| format!("single-stream capture: {err}"))?;
-        let post_drop_blc = cam.read_backlight_compensation();
+        let post_drop_blc = (cap.effective_blc_policy != RgbBlcPolicy::Keep)
+            .then(|| cam.read_backlight_compensation())
+            .flatten();
         println!(
-            "single_stream: blc_policy={} warmup={} pre_streamon_blc={} post_streamon_blc={} post_drop_blc={} blc_mutated={}",
+            "single_stream: blc_policy={} requested_blc_policy={} warmup={} pre_streamon_blc={} post_streamon_blc={} post_drop_blc={} blc_mutated={} blc_restore={}",
+            cap.effective_blc_policy.as_str(),
             policy.as_str(),
             warmup,
             fmt_opt_i64(cap.pre_streamon_blc),
             fmt_opt_i64(cap.post_streamon_blc),
             fmt_opt_i64(post_drop_blc),
             cap.blc_mutated,
+            cap.blc_restore_outcome.as_str(),
         );
         for (i, f) in cap.frames.iter().enumerate() {
             let path = format!("{}/rgb{i:02}.ppm", args.out_dir);
@@ -283,7 +287,9 @@ fn run(args: &Args) -> Result<(), String> {
             let cap = cam
                 .capture_diagnostic_single_stream(policy, warmup, 1)
                 .map_err(|err| format!("capture frame {i}: {err}"))?;
-            let post_drop_blc = cam.read_backlight_compensation();
+            let post_drop_blc = (cap.effective_blc_policy != RgbBlcPolicy::Keep)
+                .then(|| cam.read_backlight_compensation())
+                .flatten();
             if let Some(f) = cap.frames.first() {
                 let path = format!("{}/rgb{i:02}.ppm", args.out_dir);
                 write_ppm(&path, f.width, f.height, &f.data)
@@ -295,7 +301,7 @@ fn run(args: &Args) -> Result<(), String> {
                         sharp: 0.0,
                     });
                 println!(
-                    "rgb{i:02}: {}x{} frame_idx={} dt_ms={:.2} luma={:.2} contrast={:.2} sharp={:.2} pre_streamon_blc={} post_streamon_blc={} post_drop_blc={} blc_mutated={}",
+                    "rgb{i:02}: {}x{} frame_idx={} dt_ms={:.2} luma={:.2} contrast={:.2} sharp={:.2} blc_policy={} pre_streamon_blc={} post_streamon_blc={} post_drop_blc={} blc_mutated={} blc_restore={}",
                     f.width,
                     f.height,
                     f.frame_idx,
@@ -303,10 +309,12 @@ fn run(args: &Args) -> Result<(), String> {
                     metrics.luma,
                     metrics.contrast,
                     metrics.sharp,
+                    cap.effective_blc_policy.as_str(),
                     fmt_opt_i64(cap.pre_streamon_blc),
                     fmt_opt_i64(cap.post_streamon_blc),
                     fmt_opt_i64(post_drop_blc),
                     cap.blc_mutated,
+                    cap.blc_restore_outcome.as_str(),
                 );
             }
         }

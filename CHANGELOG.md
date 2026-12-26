@@ -11,17 +11,19 @@ All notable changes to irlume are documented here. This project adheres to
   `auto | boost | keep | zero`, default `auto`, live apply) in the typed
   `/etc/irlume/settings.conf` registry (22 keys total) while keeping `rgb_blc`
   (`IRLUME_RGB_BLC`, bool `1`/`0`) unchanged in Machine API Contract 1 as the
-  hard kill switch (`rgb_blc=0` forces `keep` with zero V4L2 BLC ioctls),
+  hard kill switch (`rgb_blc=0` forces `keep` with zero V4L2 BLC ioctls during
+  RGB sessions, even with debug logging enabled),
   rejecting `off` (and `0`/`1`) on `rgb_blc_policy` so `rgb_blc=off` can never
   invert between `keep` and `zero`, exposing the `[ Auto | Boost | Keep | Zero ]`
   segmented control in TUI **Camera Controls -> RGB Lighting**, adding a
   mutation-gated closed-loop RGB BLC settle tracker (`RgbBlcSettleTracker`:
   `0 ms` overhead when hardware is untouched; inspects the last 3 `AE_WARMUP`
-  frames and drains up to 6 extra frames / `300 ms` cap when still ramping),
-  and adding backwards-compatible `--single-stream`, `--warmup <N>`, and
-  `--blc <auto|boost|keep|zero>` diagnostic flags with pre-/post-`STREAMON`
-  BLC read-back and per-frame center-crop luma, contrast, and 3x3 Laplacian
-  sharpness metrics to `rgb_burst_dump` (#1672).
+  frames and drains up to 6 extra frames / bounded `300 ms` deadline when still
+  ramping), and adding backwards-compatible `--single-stream`, `--warmup <N>`,
+  and `--blc <auto|boost|keep|zero>` diagnostic flags with pre-/post-`STREAMON`
+  BLC read-back, best-effort `blc_restore` outcome reporting, and per-frame
+  center-crop luma, contrast, and 3x3 Laplacian sharpness metrics to
+  `rgb_burst_dump` (#1672).
 
 - Upgrade `irlume tui` with wide master-detail Inspector panes, zero-jank in-TUI
   sheets, a 2x-resolution viewfinder, in-TUI auth coaching, fuzzy Command

@@ -140,7 +140,7 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
             "When ON (default), follows rgb_blc_policy (auto boosts def=0 up to min(2, maximum), leaves def>=1 untouched) and restores on close. When OFF, kill switch forcing keep (untouched). Takes effect live."
         }
         SettingKey::RgbBlcPolicy => {
-            "Controls V4L2 backlight compensation when rgb_blc=1: auto boosts only def=0 cameras (leaves def>=1 untouched), boost forces min(2, maximum), keep skips all BLC ioctls, and zero disables hardware BLC (writes 0 when minimum=0) with RAII restore on close. Using zero as a permanent override requires two-sided PAD verification (genuine plus print/screen attacks). Overridden to keep when rgb_blc=0. Takes effect live."
+            "V4L2 BLC (rgb_blc=1): auto boosts def=0 (keeps def>=1); boost forces min(2, max); keep skips BLC ioctls; zero writes 0 (min=0) with best-effort RAII restore. Permanent zero needs two-sided PAD verification (genuine + print/screen attacks); rgb_blc=0 forces keep. Live."
         }
         SettingKey::IrFaceRoiProactive => {
             "Issues a fire-and-forget Round-1 IR Face-AE ROI write on clean detections to prevent Round-2 AE overshoot while preserving Vote 1 with zero settle drain. Also disabled when ir_face_roi=0. Takes effect live."
@@ -1492,11 +1492,8 @@ impl App {
         {
             (left, Some(right), None)
         } else {
-            let strip_h = if self.cam_ctrl_details_expanded {
-                8u16.min(main_area.height.saturating_sub(3))
-            } else {
-                3u16.min(main_area.height.saturating_sub(3))
-            };
+            let strip_h =
+                self.compact_inspector_strip_height(main_area, selected_key, selected_extra, true);
             let [top, bottom] = Layout::vertical([Constraint::Min(3), Constraint::Length(strip_h)])
                 .areas(main_area);
             (top, None, (strip_h > 0).then_some(bottom))
@@ -2447,6 +2444,88 @@ impl App {
         f.render_widget(Paragraph::new(body_lines).wrap(Wrap { trim: true }), body);
     }
 
+    fn compact_inspector_lines(
+        &self,
+        width: u16,
+        selected_key: Option<SettingKey>,
+        selected_extra: Option<&SettingObservation>,
+    ) -> Vec<Line<'static>> {
+        let theme = th();
+        let muted = theme.muted_style();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(key) = selected_key {
+            let obs = self.setting_observation(key);
+            let eff = crate::config_cmd::format_effective_value(&obs);
+            let env_tag = if let Some(local) = Self::local_env_override(key) {
+                format!(" · LOCKED ({local})")
+            } else if let Some(daemon_var) = self.daemon_env_override(key, &obs) {
+                format!(" · daemon env ({daemon_var})")
+            } else {
+                String::new()
+            };
+            lines.push(clip_line(
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}={eff}", key.as_str()),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(env_tag, Style::new().fg(theme.warn)),
+                    Span::styled("  [Space] toggle · [Enter] details", muted),
+                ]),
+                usize::from(width),
+            ));
+            if self.cam_ctrl_details_expanded || self.settings_details_expanded {
+                let next = self.setting_next_value(key);
+                lines.push(clip_line(
+                    Line::from(Span::styled(
+                        format!(
+                            "CLI: {}",
+                            Self::setting_cli_command_for_obs(key, &obs, next.as_deref())
+                        ),
+                        Style::new().fg(theme.accent),
+                    )),
+                    usize::from(width),
+                ));
+                lines.push(Line::from(Span::styled(setting_safety_note(key), muted)));
+            }
+        } else if let Some(obs) = selected_extra {
+            let eff = crate::config_cmd::format_effective_value(obs);
+            lines.push(clip_line(
+                Line::from(vec![
+                    Span::styled(
+                        format!("{}={eff}", obs.key),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  (read-only newer daemon key)", muted),
+                ]),
+                usize::from(width),
+            ));
+        }
+        lines
+    }
+
+    fn compact_inspector_strip_height(
+        &self,
+        main_area: Rect,
+        selected_key: Option<SettingKey>,
+        selected_extra: Option<&SettingObservation>,
+        include_v4l2: bool,
+    ) -> u16 {
+        let max_strip = main_area.height.saturating_sub(3);
+        if max_strip == 0 {
+            return 0;
+        }
+        if !self.cam_ctrl_details_expanded {
+            return 3u16.min(max_strip);
+        }
+        let lines = self.compact_inspector_lines(main_area.width, selected_key, selected_extra);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: true });
+        let text_rows = u16::try_from(para.line_count(main_area.width)).unwrap_or(u16::MAX);
+        // 1 row for Borders::TOP + optional 1 row for the V4L2 action footer.
+        let chrome: u16 = if include_v4l2 { 2 } else { 1 };
+        text_rows.saturating_add(chrome).max(8).min(max_strip)
+    }
+
     /// Compact bottom detail strip for narrow viewports (`80x24`, `90x24`) on
     /// `SC_CAMERA_CONTROLS` or `SC_SETTINGS`.
     pub(in crate::tui) fn draw_compact_inspector_strip(
@@ -2477,55 +2556,7 @@ impl App {
             inner.height
         };
         let text_area = Rect::new(inner.x, inner.y, inner.width, text_h);
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        if let Some(key) = selected_key {
-            let obs = self.setting_observation(key);
-            let eff = crate::config_cmd::format_effective_value(&obs);
-            let env_tag = if let Some(local) = Self::local_env_override(key) {
-                format!(" · LOCKED ({local})")
-            } else if let Some(daemon_var) = self.daemon_env_override(key, &obs) {
-                format!(" · daemon env ({daemon_var})")
-            } else {
-                String::new()
-            };
-            lines.push(clip_line(
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}={eff}", key.as_str()),
-                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(env_tag, Style::new().fg(theme.warn)),
-                    Span::styled("  [Space] toggle · [Enter] details", muted),
-                ]),
-                usize::from(text_area.width),
-            ));
-            if self.cam_ctrl_details_expanded || self.settings_details_expanded {
-                let next = self.setting_next_value(key);
-                lines.push(clip_line(
-                    Line::from(Span::styled(
-                        format!(
-                            "CLI: {}",
-                            Self::setting_cli_command_for_obs(key, &obs, next.as_deref())
-                        ),
-                        Style::new().fg(theme.accent),
-                    )),
-                    usize::from(text_area.width),
-                ));
-                lines.push(Line::from(Span::styled(setting_safety_note(key), muted)));
-            }
-        } else if let Some(obs) = selected_extra {
-            let eff = crate::config_cmd::format_effective_value(obs);
-            lines.push(clip_line(
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}={eff}", obs.key),
-                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("  (read-only newer daemon key)", muted),
-                ]),
-                usize::from(text_area.width),
-            ));
-        }
+        let lines = self.compact_inspector_lines(text_area.width, selected_key, selected_extra);
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text_area);
         if show_v4l2_row {
             let v4l2_status = match &self.v4l2_inspect {

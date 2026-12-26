@@ -1722,7 +1722,58 @@ pub fn rgb_blc_policy() -> RgbBlcPolicy {
     }
 }
 
+fn effective_rgb_blc_policy_from_parts(
+    env_blc: Option<&std::ffi::OsStr>,
+    env_policy: Option<&std::ffi::OsStr>,
+    file: &FileSnapshot,
+    profile_override: Option<RgbBlcPolicy>,
+) -> RgbBlcPolicy {
+    // 1. Master kill switch: IRLUME_RGB_BLC > settings.conf rgb_blc > true.
+    let blc_enabled = match env_blc {
+        Some(raw) => !raw.to_str().is_some_and(config::falsy),
+        None => match file {
+            FileSnapshot::Readable(text) => {
+                match config::scan_kv(text, SettingKey::RgbBlc.as_str()) {
+                    KvLine::Value(v) => !config::falsy(v),
+                    KvLine::Absent | KvLine::Empty => true,
+                }
+            }
+            FileSnapshot::Absent | FileSnapshot::Unreadable => true,
+        },
+    };
+    if !blc_enabled {
+        return RgbBlcPolicy::Keep;
+    }
+
+    // 2. Explicit IRLUME_RGB_BLC_POLICY env override (invalid falls back safely to Auto).
+    if let Some(raw) = env_policy {
+        return raw
+            .to_str()
+            .and_then(RgbBlcPolicy::parse)
+            .unwrap_or_else(|| {
+                crate::dlog!("ignoring invalid IRLUME_RGB_BLC_POLICY; using auto");
+                RgbBlcPolicy::Auto
+            });
+    }
+
+    // 3. Explicit valid settings.conf rgb_blc_policy from the SAME file snapshot.
+    if let FileSnapshot::Readable(text) = file {
+        if let KvLine::Value(v) = config::scan_kv(text, SettingKey::RgbBlcPolicy.as_str()) {
+            if let Some(policy) = RgbBlcPolicy::parse(v) {
+                return policy;
+            }
+            crate::dlog!("ignoring invalid settings.conf rgb_blc_policy; using fallback policy");
+        }
+    }
+
+    // 4 & 5. Profile override, else compiled default Auto.
+    profile_override.unwrap_or(RgbBlcPolicy::Auto)
+}
+
 /// Effective `V4L2_CID_BACKLIGHT_COMPENSATION` policy for an RGB capture session.
+///
+/// Reads `settings.conf` at most once into a single snapshot so `rgb_blc` and
+/// `rgb_blc_policy` are always evaluated consistently without a two-open race.
 ///
 /// Precedence:
 /// 1. `!rgb_blc_enabled()` (`IRLUME_RGB_BLC=0` or `settings.conf rgb_blc=0`) -> [`RgbBlcPolicy::Keep`].
@@ -1732,27 +1783,26 @@ pub fn rgb_blc_policy() -> RgbBlcPolicy {
 /// 5. Built-in default -> [`RgbBlcPolicy::Auto`].
 #[must_use]
 pub fn effective_rgb_blc_policy(profile_override: Option<RgbBlcPolicy>) -> RgbBlcPolicy {
-    if !rgb_blc_enabled() {
+    let env_blc = read_env_raw(SettingKey::RgbBlc);
+    if env_blc
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(config::falsy)
+    {
         return RgbBlcPolicy::Keep;
     }
-    if let Some(raw) = read_env_raw(SettingKey::RgbBlcPolicy) {
-        return raw
-            .to_str()
-            .and_then(RgbBlcPolicy::parse)
-            .unwrap_or_else(|| {
-                crate::dlog!("ignoring invalid IRLUME_RGB_BLC_POLICY; using auto");
-                RgbBlcPolicy::Auto
-            });
-    }
-    if let config::KvObservation::Value(v) =
-        config::observe_kv(SETTINGS_CONF, SettingKey::RgbBlcPolicy.as_str())
-    {
-        if let Some(policy) = RgbBlcPolicy::parse(&v) {
-            return policy;
-        }
-        crate::dlog!("ignoring invalid settings.conf rgb_blc_policy; using fallback policy");
-    }
-    profile_override.unwrap_or(RgbBlcPolicy::Auto)
+    let env_policy = read_env_raw(SettingKey::RgbBlcPolicy);
+    let file = if env_blc.is_none() || env_policy.is_none() {
+        read_settings_snapshot()
+    } else {
+        FileSnapshot::Absent
+    };
+    effective_rgb_blc_policy_from_parts(
+        env_blc.as_deref(),
+        env_policy.as_deref(),
+        &file,
+        profile_override,
+    )
 }
 
 /// Whether `V4L2_CID_EXPOSURE_AUTO_PRIORITY` fixed-framerate tuning is enabled.
@@ -2875,5 +2925,99 @@ mod tests {
         assert!(!unread_pol.fail_closed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_rgb_blc_policy_resolves_single_snapshot_and_env_precedence() {
+        use std::ffi::OsStr;
+
+        // Single readable snapshot carrying both rgb_blc=0 and rgb_blc_policy=zero:
+        // kill switch wins unless IRLUME_RGB_BLC=1 overrides rgb_blc in env.
+        let both_disabled = FileSnapshot::Readable("rgb_blc=0\nrgb_blc_policy=zero\n".to_owned());
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                None,
+                None,
+                &both_disabled,
+                Some(RgbBlcPolicy::Boost)
+            ),
+            RgbBlcPolicy::Keep
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                Some(OsStr::new("1")),
+                None,
+                &both_disabled,
+                Some(RgbBlcPolicy::Boost)
+            ),
+            RgbBlcPolicy::Zero
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                Some(OsStr::new("1")),
+                Some(OsStr::new("boost")),
+                &both_disabled,
+                Some(RgbBlcPolicy::Zero)
+            ),
+            RgbBlcPolicy::Boost
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                Some(OsStr::new("0")),
+                Some(OsStr::new("zero")),
+                &FileSnapshot::Readable("rgb_blc=1\nrgb_blc_policy=boost\n".to_owned()),
+                Some(RgbBlcPolicy::Boost)
+            ),
+            RgbBlcPolicy::Keep
+        );
+
+        // Invalid settings.conf rgb_blc_policy falls through to profile_override / Auto.
+        let invalid_policy = FileSnapshot::Readable("rgb_blc=1\nrgb_blc_policy=off\n".to_owned());
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                None,
+                None,
+                &invalid_policy,
+                Some(RgbBlcPolicy::Zero)
+            ),
+            RgbBlcPolicy::Zero
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(None, None, &invalid_policy, None),
+            RgbBlcPolicy::Auto
+        );
+
+        // Unreadable file falls back safely to profile_override / Auto (and respects env overrides).
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                None,
+                None,
+                &FileSnapshot::Unreadable,
+                Some(RgbBlcPolicy::Zero)
+            ),
+            RgbBlcPolicy::Zero
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(None, None, &FileSnapshot::Unreadable, None),
+            RgbBlcPolicy::Auto
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                None,
+                Some(OsStr::new("zero")),
+                &FileSnapshot::Unreadable,
+                None
+            ),
+            RgbBlcPolicy::Zero
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_from_parts(
+                Some(OsStr::new("0")),
+                Some(OsStr::new("zero")),
+                &FileSnapshot::Unreadable,
+                None
+            ),
+            RgbBlcPolicy::Keep
+        );
     }
 }

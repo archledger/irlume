@@ -22,6 +22,7 @@ pub(in crate::tui) struct SupportReportOutcome {
     pub display_path: String,
     pub copy_path: String,
     pub notice: String,
+    pub after_report: String,
     pub durability_warning: Option<String>,
     pub preview_lines: Vec<String>,
 }
@@ -48,8 +49,15 @@ impl SupportReportSheet {
                 let outcome = generate_read_only_report_off_thread();
                 let _ = tx.send(outcome);
             });
+        Self::from_in_flight(rx, now)
+    }
+
+    pub(in crate::tui) fn from_in_flight(
+        rx: mpsc::Receiver<Result<SupportReportOutcome, String>>,
+        started: Instant,
+    ) -> Self {
         Self {
-            state: SupportReportState::Generating { started: now },
+            state: SupportReportState::Generating { started },
             rx: Some(rx),
             scroll: 0,
             max_scroll: Cell::new(0),
@@ -113,8 +121,9 @@ impl SupportReportSheet {
     }
 }
 
-/// Off-thread execution of `support_report::create_read_only_default()` plus
-/// bounded share-safe preview read.
+/// Off-thread execution of `support_report::create_read_only_default()`,
+/// building the share-safe preview directly from the committed report bytes so
+/// the preview can never diverge via a pathname reopen (zero TOCTOU).
 fn generate_read_only_report_off_thread() -> Result<SupportReportOutcome, String> {
     let created = crate::support_report::create_read_only_default()?;
     let path = created.path;
@@ -123,11 +132,13 @@ fn generate_read_only_report_off_thread() -> Result<SupportReportOutcome, String
     let homes = crate::where_to_report::display_homes();
     let display_path = shorten_home_path(&absolute, &homes);
     let (_, logged) = support_report_created(&absolute, &homes, who);
-    let preview_lines = read_bounded_preview(&absolute);
+    let after_report = crate::where_to_report::after_support_report(who);
+    let preview_lines = preview_lines_from_text(&created.committed_text);
     Ok(SupportReportOutcome {
         display_path: printable(&display_path),
         copy_path: printable(&absolute.display().to_string()),
         notice: printable(&logged),
+        after_report,
         durability_warning: created.durability_warning.map(|w| printable(&w)),
         preview_lines,
     })
@@ -142,20 +153,21 @@ fn shorten_home_path(path: &std::path::Path, homes: &[std::path::PathBuf]) -> St
     path.display().to_string()
 }
 
-fn read_bounded_preview(path: &std::path::Path) -> Vec<String> {
-    use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(path) else {
-        return vec!["(saved report could not be reopened for preview)".into()];
-    };
-    let mut buf = Vec::new();
-    let _ = file.take(MAX_PREVIEW_BYTES as u64).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = text
+/// Build bounded, terminal-safe preview lines directly from the committed
+/// support-report text without reopening any path on disk.
+pub(in crate::tui) fn preview_lines_from_text(text: &str) -> Vec<String> {
+    let mut end = text.len().min(MAX_PREVIEW_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    let byte_truncated = end < text.len();
+    let mut lines: Vec<String> = slice
         .lines()
         .take(MAX_PREVIEW_LINES)
         .map(printable)
         .collect();
-    if text.lines().count() > MAX_PREVIEW_LINES || buf.len() >= MAX_PREVIEW_BYTES {
+    if byte_truncated || slice.lines().count() > MAX_PREVIEW_LINES {
         lines.push("… (preview truncated; inspect the full file before sharing)".into());
     }
     lines
@@ -164,6 +176,11 @@ fn read_bounded_preview(path: &std::path::Path) -> Vec<String> {
 impl App {
     pub(in crate::tui) fn start_support_report_sheet(&mut self) {
         self.close_active_sheets();
+        if let Some((started, rx)) = self.support_report_bg.take() {
+            self.support_report_sheet = Some(SupportReportSheet::from_in_flight(rx, started));
+            self.show_toast("Support report is already being generated", false);
+            return;
+        }
         self.log(
             '→',
             "creating a read-only support report (no camera capture)…",
@@ -172,11 +189,16 @@ impl App {
     }
 
     /// Close `SupportReportSheet`, preserving any in-flight generation
-    /// receiver in `self.support_report_bg` so completion still logs & toasts.
+    /// receiver in `self.support_report_bg` so completion still logs & toasts
+    /// and a second invocation reattaches instead of losing it.
     pub(in crate::tui) fn dismiss_support_report_sheet(&mut self) {
         if let Some(mut sheet) = self.support_report_sheet.take() {
+            let started = match sheet.state {
+                SupportReportState::Generating { started } => started,
+                _ => self.now(),
+            };
             if let Some(rx) = sheet.rx.take() {
-                self.support_report_bg = Some(rx);
+                self.support_report_bg = Some((started, rx));
             }
         }
     }
@@ -185,6 +207,9 @@ impl App {
         match code {
             KeyCode::Esc => {
                 self.dismiss_support_report_sheet();
+            }
+            KeyCode::Char('q') => {
+                self.request_quit();
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(sheet) = self.support_report_sheet.as_mut() {
@@ -297,7 +322,7 @@ impl App {
             }
             SupportReportState::Ready(out) => {
                 let has_warn = out.durability_warning.is_some();
-                let hdr_h = if has_warn { 4 } else { 3 };
+                let hdr_h = if has_warn { 3 } else { 2 };
                 let [hdr_area, preview_area] =
                     Layout::vertical([Constraint::Length(hdr_h), Constraint::Min(2)])
                         .areas(body_area);
@@ -310,7 +335,7 @@ impl App {
                         Span::raw(out.display_path.clone()),
                     ]),
                     Line::from(Span::styled(
-                        "Read-only share-safe report (no camera capture). Review before sharing.",
+                        "Read-only share-safe report (no camera capture). Inspect before sharing.",
                         theme.muted_style(),
                     )),
                 ];
@@ -320,22 +345,40 @@ impl App {
                         Style::new().fg(theme.warn),
                     )));
                 }
-                hdr_lines.push(Line::from(Span::styled(
-                    "─── Report preview ───",
-                    theme.muted_style(),
-                )));
                 f.render_widget(
                     Paragraph::new(hdr_lines).wrap(Wrap { trim: false }),
                     hdr_area,
                 );
 
+                // Place account-scope & where-to-report guidance (`after_support_report`)
+                // inside the scrollable area above the committed report preview so long
+                // notices (e.g. root/older-daemon scope) are never clipped at 80x24.
+                let mut scroll_lines: Vec<Line<'static>> = Vec::new();
+                if !out.after_report.trim().is_empty() {
+                    for line in out.after_report.trim().lines() {
+                        let style = if line.starts_with("This report was made")
+                            || line.starts_with("It lists ")
+                            || line.starts_with("It can list ")
+                            || line.starts_with("Restart irlumed")
+                            || line.starts_with("Run it as your own")
+                            || line.starts_with("A probe needs root")
+                        {
+                            Style::new().fg(theme.warn)
+                        } else {
+                            theme.muted_style()
+                        };
+                        scroll_lines.push(Line::from(Span::styled(printable(line), style)));
+                    }
+                    scroll_lines.push(Line::raw(""));
+                }
+                scroll_lines.push(Line::from(Span::styled(
+                    "─── Report preview ───",
+                    theme.muted_style(),
+                )));
+                scroll_lines.extend(out.preview_lines.iter().map(|l| Line::raw(l.clone())));
+
                 let text_w = preview_area.width.saturating_sub(1).max(1);
-                let preview_lines: Vec<Line<'static>> = out
-                    .preview_lines
-                    .iter()
-                    .map(|l| Line::raw(l.clone()))
-                    .collect();
-                let para = Paragraph::new(preview_lines).wrap(Wrap { trim: false });
+                let para = Paragraph::new(scroll_lines).wrap(Wrap { trim: false });
                 let total_h = u16::try_from(para.line_count(text_w)).unwrap_or(u16::MAX);
                 let max_s = total_h.saturating_sub(preview_area.height);
                 sheet.max_scroll.set(max_s);

@@ -446,6 +446,22 @@ impl App {
         if let Some(sheet) = self.doctor_sheet.as_mut() {
             let _ = sheet.poll();
         }
+        if let Some((_, rx)) = &self.doctor_sheet_bg {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    let count = rows.len();
+                    self.doctor_sheet_bg = None;
+                    self.log(
+                        '✓',
+                        format!("passive diagnostics finished ({count} checks)"),
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.doctor_sheet_bg = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(sheet) = self.camera_diag_sheet.as_mut() {
             let _ = sheet.poll();
         }
@@ -467,7 +483,15 @@ impl App {
                 }
             }
         }
-        if let Some(res) = receive_finished(&self.support_report_bg) {
+        let bg_support = self
+            .support_report_bg
+            .as_ref()
+            .and_then(|(_, rx)| match rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
+        if let Some(res) = bg_support {
             self.support_report_bg = None;
             match res {
                 Ok(Ok(outcome)) => {
@@ -494,13 +518,24 @@ impl App {
         }
         let auth_done = self.auth_test_sheet.as_mut().and_then(AuthTestSheet::poll);
         if let Some(outcome) = auth_done {
-            if outcome.granted {
-                match outcome.tier.as_deref() {
+            use sheets::auth_test_sheet::AuthTestVerdict;
+            match outcome.verdict {
+                AuthTestVerdict::Recognized => match outcome.tier.as_deref() {
                     Some(tier) => self.log('✓', format!("auth test recognized ({tier})")),
                     None => self.log('✓', "auth test recognized"),
+                },
+                AuthTestVerdict::Refused => {
+                    self.log('!', format!("auth test not recognized: {}", outcome.reason));
                 }
-            } else {
-                self.log('!', format!("auth test: {}", outcome.reason));
+                AuthTestVerdict::Cancelled => {
+                    self.log('·', "auth test cancelled");
+                }
+                AuthTestVerdict::Incomplete => {
+                    self.log(
+                        '✗',
+                        format!("auth test did not complete: {}", outcome.reason),
+                    );
+                }
             }
             self.freshness.cycle_mut(Worker::Attempts).invalidate();
             self.refresh_attempts();
@@ -1015,6 +1050,7 @@ impl App {
             || self.heavy_load.is_some()
             || self.pam_plan_load.is_some()
             || self.doctor_sheet.as_ref().is_some_and(|s| s.loading)
+            || self.doctor_sheet_bg.is_some()
             || self
                 .support_report_sheet
                 .as_ref()

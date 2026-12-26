@@ -315,6 +315,8 @@ enum Click {
     DoctorRow(usize),
     /// Jump the `DoctorSheet` scroll offset via its scrollbar track.
     ScrollDoctorSheet(usize),
+    /// Jump the `DoctorSheet` detail pane scroll offset via its scrollbar track.
+    ScrollDoctorDetail(u16),
     /// Jump the `CameraDiagSheet` scroll offset via its scrollbar track.
     ScrollCameraDiagSheet(u16),
     /// Jump the `SupportReportSheet` preview scroll offset via its scrollbar track.
@@ -357,6 +359,7 @@ pub(super) enum ScrollbarKind {
     FacesList,
     Inspector,
     DoctorSheet,
+    DoctorDetail,
     CameraDiagSheet,
     SupportReportSheet,
     LogsDrawer,
@@ -1892,12 +1895,21 @@ struct App {
     pam_plan_load: Option<mpsc::Receiver<crate::pamwire::PamPlanPreview>>,
     /// Active Wave 3 in-TUI elevated sheets & drawers.
     doctor_sheet: Option<DoctorSheet>,
+    /// Detached background passive-doctor collector when `DoctorSheet` is
+    /// dismissed while still loading, preventing overlapping doctor sweeps.
+    doctor_sheet_bg: Option<(
+        String,
+        mpsc::Receiver<Vec<sheets::doctor_sheet::DoctorCheckRow>>,
+    )>,
     camera_diag_sheet: Option<CameraDiagSheet>,
     support_report_sheet: Option<SupportReportSheet>,
     /// Detached background support-report receiver when the user hides the
-    /// sheet while generation is still running, so completion still logs & toasts.
-    support_report_bg:
-        Option<mpsc::Receiver<Result<sheets::support_report_sheet::SupportReportOutcome, String>>>,
+    /// sheet while generation is still running, so completion still logs & toasts
+    /// and re-opening reattaches instead of dropping it.
+    support_report_bg: Option<(
+        Instant,
+        mpsc::Receiver<Result<sheets::support_report_sheet::SupportReportOutcome, String>>,
+    )>,
     logs_drawer: Option<LogsDrawer>,
     auth_test_sheet: Option<AuthTestSheet>,
     /// Test-only deterministic override for `DoctorSheet` collection so unit
@@ -2256,6 +2268,7 @@ impl App {
             pam_plan: None,
             pam_plan_load: None,
             doctor_sheet: None,
+            doctor_sheet_bg: None,
             camera_diag_sheet: None,
             support_report_sheet: None,
             support_report_bg: None,
@@ -2699,11 +2712,23 @@ impl App {
                 .is_some_and(AuthTestSheet::is_running)
     }
 
+    /// True when a read-only support report is actively writing either inside
+    /// an open `SupportReportSheet` or detached in `self.support_report_bg`.
+    pub(super) fn support_report_running(&self) -> bool {
+        self.support_report_bg.is_some()
+            || self.support_report_sheet.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    sheets::support_report_sheet::SupportReportState::Generating { .. }
+                ) || s.rx.is_some()
+            })
+    }
+
     /// Close any open Wave 3 sheet/drawer, cancelling and reaping any worker
-    /// process cleanly and preserving any in-flight support-report generation
-    /// in the background receiver.
+    /// process cleanly and preserving any in-flight passive doctor or
+    /// support-report generation in its background receiver.
     pub(super) fn close_active_sheets(&mut self) {
-        self.doctor_sheet = None;
+        self.dismiss_doctor_sheet();
         self.camera_diag_sheet = None;
         self.dismiss_support_report_sheet();
         self.close_logs_drawer();

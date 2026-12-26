@@ -22,7 +22,9 @@ use irlume_common::{AuthGuidance, OperationErrorCode, Response};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-const AUTH_TEST_BUDGET: Duration = Duration::from_secs(30);
+/// Matches `machine::auth_test`'s 120 s budget so configured `grace_ms`
+/// overrides (up to 60 s) complete without premature client timeout.
+pub(in crate::tui) const AUTH_TEST_BUDGET: Duration = Duration::from_secs(120);
 
 /// Plain-word user-facing coaching text for each of the 8 [`AuthGuidance`] states.
 pub(in crate::tui) fn guidance_badge(hint: AuthGuidance) -> (&'static str, &'static str) {
@@ -44,14 +46,28 @@ pub(in crate::tui) fn guidance_badge(hint: AuthGuidance) -> (&'static str, &'sta
         ),
         AuthGuidance::TooDark => ("Too dark", "Add a little light or face the screen."),
         AuthGuidance::TooBright => ("Reduce bright glare", "Turn away from direct bright light."),
-        AuthGuidance::Clear => ("Framed", "Position looks good; verifying…"),
+        AuthGuidance::Clear => (
+            "Checking face…",
+            "No active coaching hint; waiting for verification verdict.",
+        ),
         AuthGuidance::Unknown => ("Verifying", "Position your face in front of the camera."),
     }
 }
 
+/// Distinguishes a real daemon verification decision from user cancellation or
+/// an incomplete/transport failure so unreachable daemons or timeouts are never
+/// misreported as `"Not recognized"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum AuthTestVerdict {
+    Recognized,
+    Refused,
+    Cancelled,
+    Incomplete,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct AuthTestOutcome {
-    pub granted: bool,
+    pub verdict: AuthTestVerdict,
     pub tier: Option<String>,
     pub reason: String,
     pub elapsed_ms: u64,
@@ -150,7 +166,7 @@ impl AuthTestSheet {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if let AuthTestState::Running { started, .. } = self.state {
                         let out = AuthTestOutcome {
-                            granted: false,
+                            verdict: AuthTestVerdict::Incomplete,
                             tier: None,
                             reason: "Authentication test ended without a final reply.".into(),
                             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -191,7 +207,7 @@ pub(in crate::tui) fn outcome_from_reply(
                 _ => None,
             };
             AuthTestOutcome {
-                granted: true,
+                verdict: AuthTestVerdict::Recognized,
                 tier: tier_label,
                 reason: "Face recognized under your configured login sensor policy.".into(),
                 elapsed_ms,
@@ -217,7 +233,7 @@ pub(in crate::tui) fn outcome_from_reply(
                 attempts::cause_phrase(Some(irlume_common::OutcomeCause::BelowThreshold))
             };
             AuthTestOutcome {
-                granted: false,
+                verdict: AuthTestVerdict::Refused,
                 tier: None,
                 reason: reason.into(),
                 elapsed_ms,
@@ -245,14 +261,14 @@ pub(in crate::tui) fn outcome_from_reply(
                 }
             };
             AuthTestOutcome {
-                granted: false,
+                verdict: AuthTestVerdict::Incomplete,
                 tier: None,
                 reason: reason.into(),
                 elapsed_ms,
             }
         }
         Ok(Response::Error(msg)) if msg == "bad request" => AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Incomplete,
             tier: None,
             reason: "Running irlumed needs an upgrade or restart for guided auth tests.".into(),
             elapsed_ms,
@@ -261,7 +277,7 @@ pub(in crate::tui) fn outcome_from_reply(
             let clean = printable(&msg);
             let bounded: String = clean.chars().take(180).collect();
             AuthTestOutcome {
-                granted: false,
+                verdict: AuthTestVerdict::Incomplete,
                 tier: None,
                 reason: if bounded.is_empty() {
                     "Daemon reported an error.".into()
@@ -272,25 +288,25 @@ pub(in crate::tui) fn outcome_from_reply(
             }
         }
         Ok(_) => AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Incomplete,
             tier: None,
             reason: "Unexpected reply from daemon.".into(),
             elapsed_ms,
         },
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Cancelled,
             tier: None,
             reason: "Cancelled.".into(),
             elapsed_ms,
         },
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Incomplete,
             tier: None,
             reason: "Timed out waiting for daemon.".into(),
             elapsed_ms,
         },
         Err(_) => AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Incomplete,
             tier: None,
             reason: "Could not reach irlumed; check Diagnostics.".into(),
             elapsed_ms,
@@ -357,13 +373,7 @@ impl App {
                 }
             }
             KeyCode::Char('q') => {
-                if self
-                    .auth_test_sheet
-                    .as_ref()
-                    .is_some_and(AuthTestSheet::is_running)
-                {
-                    self.request_quit();
-                }
+                self.request_quit();
             }
             KeyCode::Char('r') => {
                 let running = self
@@ -424,8 +434,8 @@ impl App {
                     "Face the camera; no password is released.",
                 ));
                 let badge_col = match guidance {
-                    Some(AuthGuidance::HoldStill | AuthGuidance::Clear) => theme.ok,
-                    Some(AuthGuidance::Unknown) | None => theme.accent,
+                    Some(AuthGuidance::HoldStill) => theme.ok,
+                    Some(AuthGuidance::Clear | AuthGuidance::Unknown) | None => theme.accent,
                     Some(_) => theme.warn,
                 };
                 let spin = if self.reduce_motion {
@@ -467,10 +477,11 @@ impl App {
             }
             AuthTestState::Done(outcome) => {
                 let elapsed_s = format!("{:.1} s", outcome.elapsed_ms as f64 / 1000.0);
-                let (pill, col) = if outcome.granted {
-                    ("● Recognized", theme.ok)
-                } else {
-                    ("⚠ Not recognized", theme.warn)
+                let (pill, col) = match outcome.verdict {
+                    AuthTestVerdict::Recognized => ("● Recognized", theme.ok),
+                    AuthTestVerdict::Refused => ("⚠ Not recognized", theme.warn),
+                    AuthTestVerdict::Cancelled => ("○ Cancelled", theme.muted),
+                    AuthTestVerdict::Incomplete => ("✕ Did not complete", theme.warn),
                 };
                 let hdr = vec![
                     Line::from(vec![

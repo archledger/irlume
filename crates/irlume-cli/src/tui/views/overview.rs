@@ -741,6 +741,7 @@ impl App {
                 Style::new().fg(theme.ok),
             )
         };
+        let unknowns = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
         let checks_val = if fails > 0 {
             (
                 format!("{fails} failed, {warns} advisory"),
@@ -748,6 +749,12 @@ impl App {
             )
         } else if warns > 0 {
             (format!("{warns} advisory"), Style::new().fg(theme.warn))
+        } else if unknowns > 0 {
+            let noun = if unknowns == 1 { "check" } else { "checks" };
+            (
+                format!("{unknowns} unknown {noun}"),
+                Style::new().fg(theme.warn),
+            )
         } else if self.probes_landed {
             ("all checks healthy".to_string(), Style::new().fg(theme.ok))
         } else {

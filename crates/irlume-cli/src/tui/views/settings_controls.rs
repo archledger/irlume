@@ -1282,15 +1282,19 @@ impl App {
             }
             PaletteAction::OpenSupportReportSheet => {
                 self.record_palette_recent(action);
-                self.log(
-                    '→',
-                    "irlume support-report: read-only report (no camera capture; review before sharing)",
-                );
-                self.confirm = Some((
-                    "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
-                    "Create",
-                    ConfirmAct::SupportReport,
-                ));
+                if self.support_report_bg.is_some() {
+                    self.start_support_report_sheet();
+                } else {
+                    self.log(
+                        '→',
+                        "irlume support-report: read-only report (no camera capture; review before sharing)",
+                    );
+                    self.confirm = Some((
+                        "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
+                        "Create",
+                        ConfirmAct::SupportReport,
+                    ));
+                }
             }
             PaletteAction::OpenLogsDrawer => {
                 self.record_palette_recent(action);

@@ -246,6 +246,7 @@ fn wave3_wide_overview_faces_pam_and_cameras_inspectors() {
     );
 
     // Ensure off-thread PAM plan worker drains cleanly with zero leaks.
+    app.mark_fixture_observations_fresh(app.now());
     app.refresh_pam_plan();
     drain_loads(&mut app);
 }
@@ -551,6 +552,7 @@ fn wave3_support_report_sheet_spinner_preview_and_copy() {
         display_path: "~/irlume-support-20261226.txt".into(),
         copy_path: "/home/alice/irlume-support-20261226.txt".into(),
         notice: "Support report written to ~/irlume-support-20261226.txt".into(),
+        after_report: String::new(),
         durability_warning: None,
         preview_lines: vec![
             "irlume support report (read-only)".into(),
@@ -1056,6 +1058,7 @@ fn wave3_all_sheets_clamp_strictly_inside_modal_bounds_with_shadow_at_80x24_and_
                     display_path: "~/report.txt".into(),
                     copy_path: "/home/alice/report.txt".into(),
                     notice: "saved".into(),
+                    after_report: String::new(),
                     durability_warning: None,
                     preview_lines: vec!["line 1".into()],
                 }));
@@ -1415,6 +1418,7 @@ fn wave3_review_high4_and_med14_support_report_durability_warning_and_bg_detach(
         display_path: "~/report.txt".into(),
         copy_path: "/home/alice/report.txt".into(),
         notice: "Support report written to ~/report.txt".into(),
+        after_report: String::new(),
         durability_warning: Some("parent directory fsync unsupported".into()),
         preview_lines: vec!["line 1".into()],
     }));
@@ -1438,6 +1442,7 @@ fn wave3_review_high4_and_med14_support_report_durability_warning_and_bg_detach(
         display_path: "~/bg-report.txt".into(),
         copy_path: "/home/alice/bg-report.txt".into(),
         notice: "Support report written to ~/bg-report.txt".into(),
+        after_report: String::new(),
         durability_warning: Some("tmpfs dir sync skipped".into()),
         preview_lines: vec!["ok".into()],
     }))
@@ -1930,6 +1935,36 @@ fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
     app.advanced = true;
     app.screen = SC_PAM;
     let now = app.now();
+    app.daemon_up = true;
+    app.health = Some(HealthInfo {
+        tier: "none".into(),
+        rgb_dev: None,
+        ir_dev: None,
+        mesh: false,
+        adapter: false,
+        rgb_pad: None,
+        ir_pad: None,
+        version: "test".into(),
+        apparmor: None,
+        split_trust: None,
+        model_cache: None,
+    });
+    app.mark_fixture_observations_fresh(now);
+    // Mark unrelated background workers recently finished so `refresh_due(now)`
+    // isolates `Worker::PamPlan` without failing against `dead_socket()`.
+    for worker in [
+        Worker::Live,
+        Worker::Light,
+        Worker::Machine,
+        Worker::Apps,
+        Worker::Attempts,
+        Worker::Profiles,
+        Worker::Cameras,
+        Worker::Settings,
+    ] {
+        app.freshness.cycle_mut(worker).begin();
+        let _ = app.freshness.cycle_mut(worker).finish(now);
+    }
 
     // 1. In-flight Worker::PamPlan invalidated before completion must NOT publish
     //    stale results, must re-dispatch cleanly via poll() / refresh_due().
@@ -1995,9 +2030,11 @@ fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
         "unchanged caps must not re-invalidate Worker::PamPlan"
     );
 
-    // 4. probes_load landing with changed fp/pam_cache invalidates Worker::PamPlan,
-    //    while landing again with identical probes does NOT re-invalidate.
+    // 4. probes_load landing with changed fp/pam_cache invalidates Worker::PamPlan
+    //    (which immediately dispatches on SC_PAM), while landing again with identical
+    //    probes neither invalidates nor re-spawns Worker::PamPlan.
     let mut changed_probes = app.probes.clone();
+    changed_probes.fp_present = Some(true);
     changed_probes.fp.available = !app.fp.available;
     changed_probes.fp.method = "fingerprint".into();
     let (tx_p1, rx_p1) = mpsc::channel();
@@ -2009,8 +2046,12 @@ fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
         app.freshness.cycle(Worker::PamPlan).pending(),
         "probes change must invalidate Worker::PamPlan"
     );
-    app.freshness.cycle_mut(Worker::PamPlan).begin();
-    assert!(app.freshness.cycle_mut(Worker::PamPlan).finish(now));
+    app.refresh_due(now);
+    assert!(
+        app.pam_plan_load.is_some(),
+        "refresh_due() must dispatch invalidated Worker::PamPlan"
+    );
+    drain_loads(&mut app);
     assert!(!app.freshness.cycle(Worker::PamPlan).pending());
 
     let (tx_p2, rx_p2) = mpsc::channel();
@@ -2019,14 +2060,14 @@ fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
     tx_p2.send(changed_probes).unwrap();
     app.poll();
     assert!(
-        !app.freshness.cycle(Worker::PamPlan).pending(),
-        "identical probes landing again must not re-invalidate Worker::PamPlan"
+        app.pam_plan_load.is_none() && !app.freshness.cycle(Worker::PamPlan).pending(),
+        "identical probes landing again must not re-invalidate or re-spawn Worker::PamPlan"
     );
 }
 
 #[test]
 fn wave3_kvm_qa_polish_dedup_progress_hanging_verdict_and_faces_initial_sel() {
-    use sheets::auth_test_sheet::{AuthTestOutcome, AuthTestState};
+    use sheets::auth_test_sheet::{AuthTestOutcome, AuthTestState, AuthTestVerdict};
 
     // 1. Enrollment framing guide prints "3 of 10 captured" exactly once (no duplicate bar/count).
     let rep = good_report("Hold still");
@@ -2062,7 +2103,7 @@ fn wave3_kvm_qa_polish_dedup_progress_hanging_verdict_and_faces_initial_sel() {
     app.auth_test_sheet = Some(AuthTestSheet::from_state(
         "alice",
         AuthTestState::Done(AuthTestOutcome {
-            granted: true,
+            verdict: AuthTestVerdict::Recognized,
             tier: Some("Secure (IR-verified)".into()),
             reason: "Face recognized under your configured login sensor policy.".into(),
             elapsed_ms: 1400,
@@ -2088,7 +2129,7 @@ fn wave3_kvm_qa_polish_dedup_progress_hanging_verdict_and_faces_initial_sel() {
     app.auth_test_sheet = Some(AuthTestSheet::from_state(
         "alice",
         AuthTestState::Done(AuthTestOutcome {
-            granted: false,
+            verdict: AuthTestVerdict::Refused,
             tier: None,
             reason: "Face did not match under the configured dual RGB and IR login sensor policy."
                 .into(),
@@ -2146,4 +2187,667 @@ fn wave3_kvm_qa_polish_dedup_progress_hanging_verdict_and_faces_initial_sel() {
         wide_faces.contains("Profile: Jordan"),
         "Faces wide Inspector must populate immediately on first load:\n{wide_faces}"
     );
+}
+
+#[test]
+fn wave3_pr1693_group_a_logs_redaction_paused_eviction_error_banner_and_status_tags() {
+    use sheets::logs_drawer::{LogEntry, LogStreamMsg, MAX_LOG_LINES};
+
+    // 1. All 6 real daemon/auth biometric log formats are redacted BEFORE storage,
+    //    rendering, filtering, or OSC 52 copying (ADR-0030 §5).
+    let samples = [
+        (
+            "irlumed: face auth 'alice': granted=true live=true score=0.842 (matched)",
+            &["0.842"][..],
+        ),
+        ("irlumed: pad-vit: p_spoof 0.042", &["0.042"][..]),
+        (
+            "irlumed: pad-vit: 5-frame median >= 0.55; downgrading Live to Spoof",
+            &["0.55"][..],
+        ),
+        (
+            "irlumed: match(fusion): p=0.912 grant=true (rgb 0.871 bright 120 / ir 0.803 bright 140)",
+            &["0.912", "0.871", "0.803"][..],
+        ),
+        (
+            "irlumed: attempt: no face; face_frac=0.00 yaw=0.10 glint=n/a ir_bright=140 rgb_bright=0 score=0.73",
+            &["0.73"][..],
+        ),
+        (
+            "irlumed: liveness(ir-only/dark): Live (ok); ir_bright=120 ir_center_edge_ratio=1.65 glint=true ambient=30 ir_pad_p_fake=Some(0.031) rgb_frame_mean=80",
+            &["1.65", "0.031"][..],
+        ),
+    ];
+    let raw_lines: Vec<&str> = samples.iter().map(|(line, _)| *line).collect();
+    let drawer = LogsDrawer::from_entries(&raw_lines, None);
+    for (idx, (_, forbidden)) in samples.iter().enumerate() {
+        let stored = &drawer.entries[idx].text;
+        assert!(stored.contains("[redacted]"), "expected redaction in {stored:?}");
+        for leak in *forbidden {
+            assert!(
+                !stored.contains(leak),
+                "biometric value {leak:?} survived in LogEntry: {stored:?}"
+            );
+        }
+    }
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    let old_tmux = std::env::var_os("TMUX");
+    let old_sty = std::env::var_os("STY");
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    let mut app = test_app();
+    app.logs_drawer = Some(drawer);
+    let rendered_logs = draw_text_at(&app, 110, 28);
+    for (_, forbidden) in &samples {
+        for leak in *forbidden {
+            assert!(
+                !rendered_logs.contains(leak),
+                "biometric value {leak:?} leaked into rendered LogsDrawer:\n{rendered_logs}"
+            );
+        }
+    }
+    // Copying the selected line via OSC 52 copies ONLY the redacted string.
+    app.clipboard_output.clear();
+    app.on_key(KeyCode::Char('y'));
+    let osc = String::from_utf8_lossy(&app.clipboard_output).into_owned();
+    assert!(osc.contains("\x1b]52;c;"), "expected OSC 52 payload");
+    let selected = app
+        .logs_drawer
+        .as_ref()
+        .unwrap()
+        .selected_line()
+        .unwrap()
+        .to_string();
+    assert!(!selected.contains("1.65") && !selected.contains("0.031"));
+    assert!(selected.contains("[redacted]"));
+
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(v) = old_tmux {
+        std::env::set_var("TMUX", v);
+    }
+    if let Some(v) = old_sty {
+        std::env::set_var("STY", v);
+    }
+
+    // 2. Paused LogsDrawer preserves selection and scroll target across 500-line eviction.
+    let mut ring = LogsDrawer::from_entries(&[], None);
+    for i in 0..MAX_LOG_LINES {
+        ring.push_entry(LogEntry::parse(&format!("irlumed: INFO seq-{i}")));
+    }
+    ring.following = false;
+    ring.selected = 25;
+    ring.scroll = 20;
+    let pinned_text = ring.selected_line().unwrap().to_string();
+    assert!(pinned_text.contains("seq-25"));
+    for i in 0..10 {
+        ring.push_entry(LogEntry::parse(&format!("irlumed: INFO extra-{i}")));
+    }
+    assert_eq!(ring.selected, 15);
+    assert_eq!(ring.scroll, 10);
+    assert_eq!(
+        ring.selected_line().unwrap(),
+        pinned_text,
+        "paused selection must stay pinned to the exact same entry after eviction"
+    );
+
+    // 3. Dedicated stream error banner renders even when retained entries exist,
+    //    and title badge reflects LIVE / PAUSED / ENDED / ERROR accurately.
+    let (tx, rx) = mpsc::channel();
+    let mut live_drawer = LogsDrawer::from_receiver(rx);
+    tx.send(LogStreamMsg::Line(LogEntry::parse("irlumed: INFO retained line")))
+        .unwrap();
+    live_drawer.poll();
+    app.logs_drawer = Some(live_drawer);
+    let live_view = draw_text_at(&app, 100, 26);
+    assert!(live_view.contains("Authentication Logs (LIVE)"), "{live_view}");
+
+    app.logs_drawer.as_mut().unwrap().following = false;
+    let paused_view = draw_text_at(&app, 100, 26);
+    assert!(
+        paused_view.contains("Authentication Logs (PAUSED)"),
+        "{paused_view}"
+    );
+
+    tx.send(LogStreamMsg::Error("journalctl exited with status 1".into()))
+        .unwrap();
+    tx.send(LogStreamMsg::Ended).unwrap();
+    app.logs_drawer.as_mut().unwrap().poll();
+    let err_view = draw_text_at(&app, 100, 26);
+    assert!(err_view.contains("Authentication Logs (ERROR)"), "{err_view}");
+    assert!(
+        err_view.contains("Log stream error: journalctl exited with status 1"),
+        "error banner must render alongside retained entries:\n{err_view}"
+    );
+    assert!(
+        err_view.contains("retained line"),
+        "retained log entries must remain visible under the error banner:\n{err_view}"
+    );
+
+    // Ended cleanly without error shows ENDED, never LIVE.
+    app.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed: INFO done"], None));
+    let ended_view = draw_text_at(&app, 100, 26);
+    assert!(
+        ended_view.contains("Authentication Logs (ENDED)"),
+        "{ended_view}"
+    );
+    assert!(!ended_view.contains("(LIVE)"), "{ended_view}");
+}
+
+#[test]
+fn wave3_pr1693_group_b_auth_viewfinder_honest_clear_budget_and_verdict_enum() {
+    use irlume_common::{AuthGuidance, OperationErrorCode, Response};
+    use sheets::auth_test_sheet::{
+        guidance_badge, outcome_from_reply, AuthTestState, AuthTestVerdict, AUTH_TEST_BUDGET,
+    };
+
+    // 1. AUTH_TEST_BUDGET covers grace_ms=60000 overrides (120 s).
+    assert_eq!(AUTH_TEST_BUDGET, Duration::from_secs(120));
+
+    // 2. draw_auth_viewfinder NEVER synthesizes RGB/IR sensor gauges from AuthGuidance
+    //    and treats Clear as neutral verification progress (never "Framed").
+    let (clear_title, _) = guidance_badge(AuthGuidance::Clear);
+    assert!(!clear_title.contains("Framed"), "{clear_title}");
+    assert!(clear_title.contains("Checking"), "{clear_title}");
+
+    for reduce_motion in [false, true] {
+        for hint in [
+            None,
+            Some(AuthGuidance::HoldStill),
+            Some(AuthGuidance::Clear),
+            Some(AuthGuidance::TooDark),
+            Some(AuthGuidance::TooBright),
+            Some(AuthGuidance::MoveCloser),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
+            term.draw(|f| {
+                framing_viewfinder::draw_auth_viewfinder(f, f.area(), hint, true, reduce_motion);
+            })
+            .unwrap();
+            let view = rendered(&term);
+            for fabricated in [
+                "IR: Active",
+                "IR: Glare",
+                "IR: Assisting",
+                "IR: Checking",
+                "Light: Good",
+                "Light: Bright",
+                "Light: Dim",
+                "Light: Checking",
+            ] {
+                assert!(
+                    !view.contains(fabricated),
+                    "fabricated sensor telemetry {fabricated:?} leaked for {hint:?} (reduce_motion={reduce_motion}):\n{view}"
+                );
+            }
+        }
+    }
+
+    // 3. AuthTestVerdict distinguishes Recognized / Refused / Cancelled / Incomplete.
+    let unreachable = outcome_from_reply(
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        )),
+        120,
+    );
+    assert_eq!(unreachable.verdict, AuthTestVerdict::Incomplete);
+    let timed_out = outcome_from_reply(
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+        120_000,
+    );
+    assert_eq!(timed_out.verdict, AuthTestVerdict::Incomplete);
+    let op_err = outcome_from_reply(
+        Ok(Response::OperationError {
+            code: OperationErrorCode::CameraBusy,
+            cause: None,
+            retryable: true,
+        }),
+        200,
+    );
+    assert_eq!(op_err.verdict, AuthTestVerdict::Incomplete);
+    let cancelled = outcome_from_reply(
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "cancelled",
+        )),
+        80,
+    );
+    assert_eq!(cancelled.verdict, AuthTestVerdict::Cancelled);
+
+    let mut app = test_app();
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Done(unreachable),
+    ));
+    let inc_view = draw_text_at(&app, 90, 26);
+    assert!(inc_view.contains("Did not complete"), "{inc_view}");
+    assert!(!inc_view.contains("Not recognized"), "{inc_view}");
+
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Done(cancelled),
+    ));
+    let can_view = draw_text_at(&app, 90, 26);
+    assert!(can_view.contains("Cancelled"), "{can_view}");
+    assert!(!can_view.contains("Not recognized"), "{can_view}");
+}
+
+#[test]
+fn wave3_pr1693_group_c_pam_unobserved_stale_alt_up_faces_and_overview_unknown() {
+    use crate::pamwire::{PamPlanPreview, PlannedChange, PlannedSurface};
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_PAM;
+
+    // 1. Unavailable observations must NOT spawn a guessed-false PAM plan preview.
+    assert!(!app.pam_plan_observations_usable());
+    app.refresh_pam_plan();
+    assert!(
+        app.pam_plan_load.is_none(),
+        "must not compute a definite PAM plan while observations are unavailable"
+    );
+    let unavail = draw_text_at(&app, 140, 38);
+    assert!(
+        unavail.contains("PAM plan preview unavailable until")
+            && unavail.contains("daemon and hardware observations"),
+        "{unavail}"
+    );
+
+    // When daemon health names rgb_dev but live inventory has not confirmed presence,
+    // observations are still unusable so we never preview removing PAM lines.
+    let now = app.now();
+    app.daemon_up = true;
+    app.mark_fixture_observations_fresh(now);
+    app.health = Some(HealthInfo {
+        tier: "secure".into(),
+        rgb_dev: Some("/dev/video0".into()),
+        ir_dev: Some("/dev/video2".into()),
+        mesh: true,
+        adapter: false,
+        rgb_pad: None,
+        ir_pad: None,
+        version: "test".into(),
+        apparmor: None,
+        split_trust: Some(false),
+        model_cache: None,
+    });
+    app.live = None;
+    assert_eq!(app.face_camera_presence(), None);
+    assert!(!app.pam_plan_observations_usable());
+    app.refresh_pam_plan();
+    assert!(app.pam_plan_load.is_none());
+
+    // 2. Cached PAM plan while refreshing or waiting for observations carries explicit label.
+    app.pam_plan = Some(PamPlanPreview {
+        surfaces: vec![PlannedSurface {
+            id: "sddm",
+            role: "login",
+            change: PlannedChange::AlreadyCorrect,
+            state: "abc".into(),
+            want: true,
+            face_blocked: false,
+            kept: false,
+            adjustable: false,
+        }],
+        unreadable: Vec::new(),
+        is_nixos: false,
+    });
+    app.freshness.cycle_mut(Worker::PamPlan).invalidate();
+    let stale_view = draw_text_at(&app, 140, 38);
+    assert!(
+        stale_view.contains("Previous preview"),
+        "cached PAM plan must be labeled while stale/refreshing:\n{stale_view}"
+    );
+
+    // 3. Alt+Up scrolls immediately from the clamped rendered offset after a resize shrinks max.
+    app.inspector_scroll = 25;
+    app.inspector_view
+        .set((SC_PAM, Rect::new(70, 3, 60, 20), 4, 4));
+    app.on_key_event(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(
+        app.inspector_scroll, 3,
+        "Alt+Up must decrement from clamped offset (4 -> 3), not stale 25 -> 24"
+    );
+
+    // 4. Faces wide split reflows guidance prose cleanly and marks live_recognizer == None
+    //    as unavailable rather than showing total stored scans as active.
+    app.caps = irlume_camera::Caps {
+        rgb: true,
+        ir_pair: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    let mut prof = profile("Alice", &["s1", "s2", "s3"]);
+    prof.live_recognizer = None;
+    app.profiles = vec![prof];
+    app.profiles_loaded = true;
+    app.screen = SC_PROFILES;
+    app.sel = 0;
+    let wide_faces = draw_text_at(&app, 140, 38);
+    assert!(
+        wide_faces.contains("unavailable (recognizer") && wide_faces.contains("not reported)"),
+        "live_recognizer == None must not claim stored scans match:\n{wide_faces}"
+    );
+    assert!(
+        wide_faces.contains("unreliable.") && wide_faces.contains("second profile."),
+        "Faces guidance prose must wrap cleanly in wide split instead of clipping:\n{wide_faces}"
+    );
+
+    // 5. Overview Inspector keeps Sev::Unknown distinct from healthy checks.
+    app.screen = SC_WELCOME;
+    app.probes_landed = true;
+    app.repair = vec![
+        Check {
+            label: "Daemon".into(),
+            sev: Sev::Ok,
+            detail: "running".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "TPM".into(),
+            sev: Sev::Unknown,
+            detail: "needs root".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "SELinux".into(),
+            sev: Sev::Unknown,
+            detail: "unobserved".into(),
+            fix: Fix::None,
+        },
+    ];
+    let wide_overview = draw_text_at(&app, 140, 38);
+    assert!(
+        wide_overview.contains("2 unknown checks"),
+        "Overview must surface Sev::Unknown count instead of claiming healthy:\n{wide_overview}"
+    );
+    assert!(
+        !wide_overview.contains("all checks healthy"),
+        "{wide_overview}"
+    );
+}
+
+#[test]
+fn wave3_pr1693_group_d_cam_diag_doctor_notes_bg_scroll_support_toctou_and_global_q() {
+    use crate::doctor_report::{Check as DoctorCheck, Report as DoctorReport, State as DoctorState};
+    use crate::where_to_report::{OtherAccounts, ReportRun};
+    use irlume_common::{
+        CameraDiagnosticsReport, CameraRoleDiagnostic, CameraStreamRateEvidence, Response,
+    };
+    use sheets::auth_test_sheet::{AuthTestOutcome, AuthTestState, AuthTestVerdict};
+    use sheets::camera_diag_sheet::map_camera_diag_reply;
+    use sheets::doctor_sheet::{rows_from_report, DoctorCheckRow};
+    use sheets::support_report_sheet::{preview_lines_from_text, SupportReportOutcome};
+
+    // 1. CameraDiagSheet maps Response::Error("bad request") to version guidance.
+    let bad_req = map_camera_diag_reply(Ok(Response::Error("bad request".into())));
+    assert_eq!(
+        bad_req.unwrap_err(),
+        "Camera diagnostics requires a newer irlumed."
+    );
+
+    // 2. CameraDiagSheet falls back to scrollable stacked layout when long wrapped
+    //    evidence lines would clip side-by-side at 66-76 content cols.
+    let mut app = test_app();
+    let long_ev = CameraStreamRateEvidence {
+        role: "rgb".into(),
+        requested_num: 30,
+        requested_den: 1,
+        accepted_num: 30,
+        accepted_den: 1,
+        floor_num: 15,
+        floor_den: 1,
+        tolerance_percent: 98,
+        window_count: 30,
+        window_span_us: 1_000_000,
+        delivered_num: 30,
+        delivered_den: 1,
+        meets_floor: true,
+        sequence_gap: 0,
+        cumulative_drops: 0,
+        clock: "CLOCK_MONOTONIC_RAW".into(),
+        source: "v4l2-kernel-driver-timestamps".into(),
+        latest_timestamp_us: 1_000_000,
+        stream_epoch: 1,
+        fourcc: Some("YUYV".into()),
+        width: Some(1280),
+        height: Some(720),
+        parked_startup_buffers: None,
+        startup_ms: Some(140),
+        ae_warmup_frames: Some(5),
+        ae_warmup_ms: Some(160),
+    };
+    let mut ir_ev = long_ev.clone();
+    ir_ev.role = "ir".into();
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(long_ev),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(ir_ev),
+            rgb_controls: None,
+        },
+        skew_us: Some(1200),
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    }));
+    // Render at 80x24 where side-by-side wrapping would overflow, then scroll down
+    // and verify the stacked fallback exposes `clock` / `source` without clipping.
+    let _ = draw_text_at(&app, 80, 24);
+    let max_s = app.camera_diag_sheet.as_ref().unwrap().max_scroll.get();
+    assert!(
+        max_s > 0,
+        "overflowing side-by-side evidence must fall back to scrollable stacked view"
+    );
+    app.camera_diag_sheet.as_mut().unwrap().scroll = max_s;
+    let scrolled_cam = draw_text_at(&app, 80, 24);
+    assert!(
+        scrolled_cam.contains("v4l2-kernel-driver-timestamps")
+            || scrolled_cam.contains("Pre-tuning RGB controls"),
+        "{scrolled_cam}"
+    );
+    app.camera_diag_sheet = None;
+
+    // 3. DoctorSheet retains non-check `dout!` warning advisories without stdout writes
+    //    and extracts `fix:` remediation commands safely.
+    let mut report = DoctorReport::new_collecting_notes();
+    report.check("fingerprint-reader", DoctorState::Pass);
+    crate::dout!(
+        report,
+        "  ⚠ the reader is held by a stale fprintd claim (finger prompts will not appear); fix: sudo systemctl restart fprintd"
+    );
+    crate::dout!(
+        report,
+        "  [doctor] informational non-warning status line"
+    );
+    let (checks, notes) = report.into_checks_and_notes();
+    let merged = rows_from_report(checks, notes);
+    let advisory = merged
+        .iter()
+        .find(|r| r.id == "diagnostic-advisory")
+        .expect("non-check dout! warning must be retained for DoctorSheet");
+    assert_eq!(advisory.state, DoctorState::Warn);
+    assert_eq!(
+        advisory.fix_command.as_deref(),
+        Some("sudo systemctl restart fprintd")
+    );
+
+    // 4. Dismissing loading DoctorSheet keeps receiver in doctor_sheet_bg and re-opening
+    //    reattaches instead of spawning overlapping doctor sweeps.
+    let (tx_doc, rx_doc) = mpsc::channel();
+    app.doctor_sheet = Some(DoctorSheet::from_in_flight(app.user.clone(), rx_doc));
+    app.on_key(KeyCode::Esc);
+    assert!(app.doctor_sheet.is_none());
+    assert!(app.doctor_sheet_bg.is_some());
+    app.open_doctor_sheet();
+    assert!(
+        app.doctor_sheet_bg.is_none(),
+        "re-opening DoctorSheet for same user must reattach doctor_sheet_bg"
+    );
+    assert!(app.doctor_sheet.as_ref().unwrap().loading);
+    tx_doc
+        .send(vec![DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "tpm-lockout",
+            state: DoctorState::Warn,
+            detail: Some(
+                "Line one of a very long TPM diagnosis. ".repeat(14)
+                    + "TAIL_MARKER_REACHABLE `sudo irlume doctor`",
+            ),
+        })])
+        .unwrap();
+    app.poll();
+    assert!(!app.doctor_sheet.as_ref().unwrap().loading);
+
+    // 5. DoctorSheet detail pane scrolls via Alt+Down / PgDn / mouse wheel and resets on selection change.
+    app.on_key(KeyCode::Enter); // expand
+    let before = draw_text_at(&app, 80, 24);
+    assert!(before.contains("more (Alt+↑↓)"), "{before}");
+    let dmax = app.doctor_sheet.as_ref().unwrap().detail_max_scroll.get();
+    assert!(dmax > 0);
+    app.on_key_event(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(app.doctor_sheet.as_ref().unwrap().detail_scroll, 1);
+    app.on_key(KeyCode::PageDown);
+    assert!(app.doctor_sheet.as_ref().unwrap().detail_scroll > 1);
+    app.doctor_sheet.as_mut().unwrap().detail_scroll = dmax;
+    let scrolled_detail = draw_text_at(&app, 80, 24);
+    assert!(
+        scrolled_detail.contains("TAIL_MARKER_REACHABLE")
+            || scrolled_detail.contains("sudo irlume doctor"),
+        "{scrolled_detail}"
+    );
+    app.doctor_sheet = None;
+
+    // 6. SupportReportSheet preview comes strictly from committed text (zero TOCTOU reopen),
+    //    surfaces `after_support_report(who)` notice, guards unfinished `support_report_bg`,
+    //    and prompts on `q` while writing.
+    let preview = preview_lines_from_text("line A\nline B\x1b[31m!\n");
+    assert_eq!(preview.len(), 2);
+    assert_eq!(preview[0], "line A");
+    assert!(!preview[1].contains('\x1b') && preview[1].contains("line B"));
+    let after_root = crate::where_to_report::after_support_report(ReportRun::Root {
+        other_accounts: OtherAccounts::Authentications,
+        probe: false,
+    });
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "~/root-report.txt".into(),
+        copy_path: "/root/root-report.txt".into(),
+        notice: "saved".into(),
+        after_report: after_root,
+        durability_warning: None,
+        preview_lines: vec!["COMMITTED_PREVIEW_LINE".into()],
+    }));
+    let sr_view = draw_text_at(&app, 96, 28);
+    assert!(
+        sr_view.contains("This report was made as root"),
+        "after_support_report account-scope notice must render inside sheet:\n{sr_view}"
+    );
+    app.support_report_sheet = None;
+
+    let (tx_sr, rx_sr) = mpsc::channel();
+    app.support_report_sheet = Some(SupportReportSheet::from_in_flight(rx_sr, app.now()));
+    // Pressing 'q' while generating asks explicitly before quitting.
+    app.on_key(KeyCode::Char('q'));
+    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+    assert!(app
+        .confirm
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("support report is still being written"));
+    app.confirm = None;
+    // Esc detaches into support_report_bg; pressing 'q' still asks explicitly;
+    // starting SupportReportSheet again reattaches instead of overwriting!
+    app.on_key(KeyCode::Esc);
+    assert!(app.support_report_bg.is_some());
+    app.on_key(KeyCode::Char('q'));
+    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+    app.confirm = None;
+    app.start_support_report_sheet();
+    assert!(
+        app.support_report_bg.is_none() && app.support_report_sheet.is_some(),
+        "re-invoking support report while background job runs must reattach instead of dropping it"
+    );
+    drop(tx_sr);
+    app.poll();
+    app.support_report_sheet = None;
+
+    // 7. Global `q` quit works across ALL 5 finished sheets, while `/` filter in LogsDrawer
+    //    still accepts literal 'q' as text input.
+    type FinishedSheetSetup = fn(&mut App);
+    let finished_sheets: [(&str, FinishedSheetSetup); 5] = [
+        ("DoctorSheet", |a| {
+            a.doctor_sheet = Some(DoctorSheet::from_checks("alice", Vec::new()));
+        }),
+        ("CameraDiagSheet", |a| {
+            a.camera_diag_sheet = Some(CameraDiagSheet::from_report(CameraDiagnosticsReport {
+                rgb: CameraRoleDiagnostic {
+                    known: false,
+                    state: "missing".into(),
+                    evidence: None,
+                    rgb_controls: None,
+                },
+                ir: CameraRoleDiagnostic {
+                    known: false,
+                    state: "missing".into(),
+                    evidence: None,
+                    rgb_controls: None,
+                },
+                skew_us: None,
+                capture_strategy: "none".into(),
+                illumination: None,
+                comparisons: Vec::new(),
+            }));
+        }),
+        ("SupportReportSheet", |a| {
+            a.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+                display_path: "~/r.txt".into(),
+                copy_path: "/home/alice/r.txt".into(),
+                notice: "saved".into(),
+                after_report: String::new(),
+                durability_warning: None,
+                preview_lines: vec!["ok".into()],
+            }));
+        }),
+        ("LogsDrawer", |a| {
+            a.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed: INFO ok"], None));
+        }),
+        ("AuthTestSheet", |a| {
+            a.auth_test_sheet = Some(AuthTestSheet::from_state(
+                "alice",
+                AuthTestState::Done(AuthTestOutcome {
+                    verdict: AuthTestVerdict::Recognized,
+                    tier: None,
+                    reason: "ok".into(),
+                    elapsed_ms: 100,
+                }),
+            ));
+        }),
+    ];
+    for (name, setup) in finished_sheets {
+        let mut qa = test_app();
+        setup(&mut qa);
+        qa.on_key(KeyCode::Char('q'));
+        assert!(qa.quit, "global 'q' must quit from finished {name}");
+    }
+    // Literal 'q' inside LogsDrawer `/` filter types 'q' instead of quitting.
+    let mut lf = test_app();
+    lf.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed: INFO queue"], None));
+    lf.on_key(KeyCode::Char('/'));
+    lf.on_key(KeyCode::Char('q'));
+    assert!(!lf.quit);
+    assert_eq!(lf.logs_drawer.as_ref().unwrap().filter_query, "q");
 }

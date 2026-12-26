@@ -44,6 +44,51 @@ impl Drop for CameraDiagSheet {
     }
 }
 
+/// Map a daemon `Request::CameraDiagnostics` reply into a structured report or
+/// plain-word error message (including `"bad request"` version guidance).
+pub(in crate::tui) fn map_camera_diag_reply(
+    reply: std::io::Result<Response>,
+) -> Result<CameraDiagnosticsReport, String> {
+    match reply {
+        Ok(Response::CameraDiagnostics(report)) => Ok(*report),
+        Ok(Response::OperationError { code, cause, .. }) => {
+            let phrase = match code {
+                OperationErrorCode::CameraBusy => {
+                    "Camera is in use by another app. Close it and retry."
+                }
+                OperationErrorCode::NotAuthorized => {
+                    "This account is not permitted to run camera diagnostics."
+                }
+                OperationErrorCode::DeadlineExpired => "Camera diagnostics timed out.",
+                OperationErrorCode::StartupTimedOut => "Camera did not start in time.",
+                OperationErrorCode::EnrollmentWaitExhausted => {
+                    "Camera initialization wait expired; try again shortly."
+                }
+                OperationErrorCode::OperationFailed | OperationErrorCode::Unknown => {
+                    if cause.is_some() {
+                        attempts::cause_phrase(cause)
+                    } else {
+                        "Camera diagnostics could not complete; check Diagnostics."
+                    }
+                }
+            };
+            Err(phrase.into())
+        }
+        Ok(Response::Error(msg)) if msg == "bad request" => {
+            Err("Camera diagnostics requires a newer irlumed.".into())
+        }
+        Ok(Response::Error(msg)) => Err(printable(&msg)),
+        Ok(_) => Err("Unexpected daemon reply to camera diagnostics.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+            Err("Camera diagnostics cancelled.".into())
+        }
+        Err(e) => Err(format!(
+            "Camera diagnostics failed: {}",
+            printable(&e.to_string())
+        )),
+    }
+}
+
 impl CameraDiagSheet {
     pub(in crate::tui) fn spawn(now: Instant) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -52,46 +97,12 @@ impl CameraDiagSheet {
         let _ = std::thread::Builder::new()
             .name("tui-cam-diag-sheet".into())
             .spawn(move || {
-                let res = match irlume_common::client::request_cancellable(
+                let reply = irlume_common::client::request_cancellable(
                     &Request::CameraDiagnostics,
                     CAMERA_DIAG_TIMEOUT,
                     &worker_cancel,
-                ) {
-                    Ok(Response::CameraDiagnostics(report)) => Ok(*report),
-                    Ok(Response::OperationError { code, cause, .. }) => {
-                        let phrase = match code {
-                            OperationErrorCode::CameraBusy => {
-                                "Camera is in use by another app. Close it and retry."
-                            }
-                            OperationErrorCode::NotAuthorized => {
-                                "This account is not permitted to run camera diagnostics."
-                            }
-                            OperationErrorCode::DeadlineExpired => "Camera diagnostics timed out.",
-                            OperationErrorCode::StartupTimedOut => "Camera did not start in time.",
-                            OperationErrorCode::EnrollmentWaitExhausted => {
-                                "Camera initialization wait expired; try again shortly."
-                            }
-                            OperationErrorCode::OperationFailed | OperationErrorCode::Unknown => {
-                                if cause.is_some() {
-                                    attempts::cause_phrase(cause)
-                                } else {
-                                    "Camera diagnostics could not complete; check Diagnostics."
-                                }
-                            }
-                        };
-                        Err(phrase.into())
-                    }
-                    Ok(Response::Error(msg)) => Err(printable(&msg)),
-                    Ok(_) => Err("Unexpected daemon reply to camera diagnostics.".into()),
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
-                        Err("Camera diagnostics cancelled.".into())
-                    }
-                    Err(e) => Err(format!(
-                        "Camera diagnostics failed: {}",
-                        printable(&e.to_string())
-                    )),
-                };
-                let _ = tx.send(res);
+                );
+                let _ = tx.send(map_camera_diag_reply(reply));
             });
         Self {
             state: CameraDiagState::Running { started: now },
@@ -362,13 +373,7 @@ impl App {
                 }
             }
             KeyCode::Char('q') => {
-                if self
-                    .camera_diag_sheet
-                    .as_ref()
-                    .is_some_and(CameraDiagSheet::is_running)
-                {
-                    self.request_quit();
-                }
+                self.request_quit();
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(sheet) = self.camera_diag_sheet.as_mut() {
@@ -545,32 +550,36 @@ impl App {
                     .map(|c| printable(&format_rgb_control_diagnostics(c)))
                     .unwrap_or_else(|| "not reported".into());
 
-                if content_area.width >= 66 && content_area.height >= 9 {
-                    let role_h =
-                        u16::try_from(rgb_lines.len().max(ir_lines.len())).unwrap_or(u16::MAX);
-                    let [cols_area, extra_area] = Layout::vertical([
-                        Constraint::Length(role_h.min(content_area.height.saturating_sub(3))),
-                        Constraint::Min(2),
-                    ])
-                    .areas(content_area);
+                let [probe_left, probe_right] =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .areas(content_area);
+                let left_w = probe_left.width.max(1);
+                let right_w = probe_right.width.saturating_sub(1).max(1);
+                let rgb_para = Paragraph::new(rgb_lines.clone()).wrap(Wrap { trim: false });
+                let ir_para = Paragraph::new(ir_lines.clone()).wrap(Wrap { trim: false });
+                let wrapped_role_h =
+                    u16::try_from(rgb_para.line_count(left_w).max(ir_para.line_count(right_w)))
+                        .unwrap_or(u16::MAX);
+                let fits_side_by_side = content_area.width >= 66
+                    && content_area.height >= 9
+                    && wrapped_role_h <= content_area.height.saturating_sub(3);
+
+                if fits_side_by_side {
+                    let [cols_area, extra_area] =
+                        Layout::vertical([Constraint::Length(wrapped_role_h), Constraint::Min(2)])
+                            .areas(content_area);
                     let [left_col, right_col] = Layout::horizontal([
                         Constraint::Percentage(50),
                         Constraint::Percentage(50),
                     ])
                     .areas(cols_area);
-                    f.render_widget(
-                        Paragraph::new(rgb_lines).wrap(Wrap { trim: false }),
-                        left_col,
-                    );
+                    f.render_widget(rgb_para, left_col);
                     let right_blk = Block::new()
                         .borders(ratatui::widgets::Borders::LEFT)
                         .border_style(theme.muted_style());
                     let right_inner = right_blk.inner(right_col);
                     f.render_widget(right_blk, right_col);
-                    f.render_widget(
-                        Paragraph::new(ir_lines).wrap(Wrap { trim: false }),
-                        right_inner,
-                    );
+                    f.render_widget(ir_para, right_inner);
 
                     let extra_lines = vec![
                         Line::from(Span::styled(
@@ -619,7 +628,14 @@ impl App {
                     )));
                     all_lines.push(Line::from(Span::styled(controls_text, theme.muted_style())));
                     let para = Paragraph::new(all_lines).wrap(Wrap { trim: false });
-                    let text_w = content_area.width.saturating_sub(1).max(1);
+                    let full_h =
+                        u16::try_from(para.line_count(content_area.width)).unwrap_or(u16::MAX);
+                    let needs_sb = full_h > content_area.height && content_area.width > 2;
+                    let text_w = if needs_sb {
+                        content_area.width.saturating_sub(1).max(1)
+                    } else {
+                        content_area.width
+                    };
                     let total_h = u16::try_from(para.line_count(text_w)).unwrap_or(u16::MAX);
                     let max_s = total_h.saturating_sub(content_area.height);
                     sheet.max_scroll.set(max_s);

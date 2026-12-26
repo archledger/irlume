@@ -9,10 +9,9 @@
 //! & remediation, and gated OSC 52 copy of suggested fix commands.
 
 use super::super::*;
+use super::camera_diag_sheet::draw_sheet_scrollbar;
 use super::{render_sheet_frame, sheet_bounds};
-use crate::doctor_report::{
-    Check as DoctorCheck, Mode as DoctorMode, Report as DoctorReport, State as DoctorState,
-};
+use crate::doctor_report::{Check as DoctorCheck, Report as DoctorReport, State as DoctorState};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use std::cell::Cell;
 use std::sync::mpsc;
@@ -89,9 +88,21 @@ impl DoctorCheckRow {
     }
 }
 
+fn is_safe_cli_fix(candidate: &str) -> bool {
+    let has_shell_meta = candidate
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r'));
+    !has_shell_meta
+        && (candidate.starts_with("irlume ")
+            || candidate.starts_with("sudo ")
+            || candidate.starts_with("systemctl ")
+            || candidate.starts_with("journalctl ")
+            || candidate.starts_with("faillock "))
+}
+
 /// Extract a share-safe suggested CLI fix command from a doctor check's detail
-/// (preferring a backtick-quoted `irlume` or `sudo` command), or synthesize a
-/// safe default remediation command for failing/warning checks.
+/// (preferring a backtick-quoted or `fix:` `irlume`/`sudo`/`systemctl` command),
+/// or synthesize a safe default remediation command for failing/warning checks.
 pub(in crate::tui) fn extract_fix_command(
     id: &str,
     detail: Option<&str>,
@@ -105,18 +116,24 @@ pub(in crate::tui) fn extract_fix_command(
                 break;
             };
             let candidate = after[..end].trim();
-            let has_shell_meta = candidate
-                .chars()
-                .any(|c| matches!(c, '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r'));
-            if !has_shell_meta
-                && (candidate.starts_with("irlume ")
-                    || candidate.starts_with("sudo ")
-                    || candidate.starts_with("systemctl ")
-                    || candidate.starts_with("journalctl "))
-            {
+            if is_safe_cli_fix(candidate) {
                 return Some(printable(candidate));
             }
             rest = &after[end + 1..];
+        }
+        // Also support plain `fix: sudo systemctl restart fprintd` advisories.
+        let lower = text.to_ascii_lowercase();
+        if let Some(pos) = lower.find("fix:") {
+            let after = text[pos + 4..].trim();
+            let candidate = after
+                .split([';', '\n', '\r'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.');
+            if is_safe_cli_fix(candidate) {
+                return Some(printable(candidate));
+            }
         }
     }
     match state {
@@ -138,6 +155,67 @@ pub(in crate::tui) fn extract_fix_command(
     }
 }
 
+/// Merge structured `doctor` checks with non-check `dout!` warning/error
+/// diagnostic lines (for example stale `fprintd` claims or `pam_faillock`
+/// cohabitation advisories) without duplicating checks that already record
+/// matching detail text.
+pub(in crate::tui) fn rows_from_report(
+    checks: Vec<DoctorCheck>,
+    notes: Vec<String>,
+) -> Vec<DoctorCheckRow> {
+    let mut rows: Vec<DoctorCheckRow> = checks
+        .into_iter()
+        .map(DoctorCheckRow::from_report_check)
+        .collect();
+    let existing_details: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.detail.as_deref())
+        .map(|d| d.to_ascii_lowercase())
+        .collect();
+    let mut seen_notes: Vec<String> = Vec::new();
+    for raw in notes {
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean = printable(&collapsed);
+        let is_fail = clean.contains('✗');
+        let is_warn = clean.contains('⚠');
+        if !is_fail && !is_warn {
+            continue;
+        }
+        let body = clean
+            .trim_start_matches("[doctor]")
+            .trim()
+            .trim_start_matches(['⚠', '✗'])
+            .trim()
+            .to_string();
+        if body.is_empty() {
+            continue;
+        }
+        let body_lower = body.to_ascii_lowercase();
+        if seen_notes.iter().any(|s| s == &body_lower) {
+            continue;
+        }
+        // Skip `dout!` lines already represented inside a structured check's detail.
+        let probe: String = body_lower.chars().take(36).collect();
+        if !probe.is_empty() && existing_details.iter().any(|d| d.contains(&probe)) {
+            continue;
+        }
+        seen_notes.push(body_lower);
+        let state = if is_fail {
+            DoctorState::Fail
+        } else {
+            DoctorState::Warn
+        };
+        let fix_command = extract_fix_command("diagnostic-advisory", Some(&body), state);
+        rows.push(DoctorCheckRow {
+            id: "diagnostic-advisory".into(),
+            state,
+            detail: Some(body),
+            fix_command,
+        });
+    }
+    rows
+}
+
 pub(in crate::tui) struct DoctorSheet {
     pub loading: bool,
     pub checks: Vec<DoctorCheckRow>,
@@ -145,6 +223,9 @@ pub(in crate::tui) struct DoctorSheet {
     pub selected: usize,
     pub scroll: usize,
     pub expanded: bool,
+    pub detail_scroll: u16,
+    pub detail_max_scroll: Cell<u16>,
+    pub detail_rect: Cell<Rect>,
     pub rx: Option<mpsc::Receiver<Vec<DoctorCheckRow>>>,
     pub list_height: Cell<usize>,
     pub user: String,
@@ -153,17 +234,14 @@ pub(in crate::tui) struct DoctorSheet {
 impl DoctorSheet {
     pub(in crate::tui) fn spawn(user: String, ir_pair: bool) -> Self {
         Self::spawn_with(user, move |worker_user| {
-            let mut report = DoctorReport::new(DoctorMode::Collect);
+            let mut report = DoctorReport::new_collecting_notes();
             let _ = crate::doctor::doctor_run_passive_tui(
                 &mut report,
                 &["--user".to_string(), worker_user],
                 ir_pair,
             );
-            report
-                .into_checks()
-                .into_iter()
-                .map(DoctorCheckRow::from_report_check)
-                .collect()
+            let (checks, notes) = report.into_checks_and_notes();
+            rows_from_report(checks, notes)
         })
     }
 
@@ -179,6 +257,13 @@ impl DoctorSheet {
                 let rows = collector(worker_user);
                 let _ = tx.send(rows);
             });
+        Self::from_in_flight(user, rx)
+    }
+
+    pub(in crate::tui) fn from_in_flight(
+        user: String,
+        rx: mpsc::Receiver<Vec<DoctorCheckRow>>,
+    ) -> Self {
         Self {
             loading: true,
             checks: Vec::new(),
@@ -186,6 +271,9 @@ impl DoctorSheet {
             selected: 0,
             scroll: 0,
             expanded: false,
+            detail_scroll: 0,
+            detail_max_scroll: Cell::new(0),
+            detail_rect: Cell::new(Rect::default()),
             rx: Some(rx),
             list_height: Cell::new(8),
             user,
@@ -204,6 +292,9 @@ impl DoctorSheet {
             selected: 0,
             scroll: 0,
             expanded: false,
+            detail_scroll: 0,
+            detail_max_scroll: Cell::new(0),
+            detail_rect: Cell::new(Rect::default()),
             rx: None,
             list_height: Cell::new(8),
             user: user.into(),
@@ -257,10 +348,12 @@ impl DoctorSheet {
             self.filter = filter;
             self.selected = 0;
             self.scroll = 0;
+            self.detail_scroll = 0;
         }
     }
 
     pub(in crate::tui) fn clamp_selection(&mut self) {
+        let prev = self.selected;
         let len = self.filtered_indices().len();
         if len == 0 {
             self.selected = 0;
@@ -274,6 +367,9 @@ impl DoctorSheet {
                 self.scroll = self.selected + 1 - h;
             }
             self.scroll = self.scroll.min(len.saturating_sub(h));
+        }
+        if self.selected != prev {
+            self.detail_scroll = 0;
         }
     }
 
@@ -289,11 +385,15 @@ impl DoctorSheet {
                 .saturating_add(delta as usize)
                 .min(len.saturating_sub(1))
         };
-        self.selected = next;
+        if next != self.selected {
+            self.selected = next;
+            self.detail_scroll = 0;
+        }
         self.clamp_selection();
     }
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
+        let prev = self.selected;
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
@@ -308,6 +408,20 @@ impl DoctorSheet {
             self.selected = (self.scroll + h)
                 .saturating_sub(1)
                 .min(len.saturating_sub(1));
+        }
+        if self.selected != prev {
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(in crate::tui) fn scroll_detail_by(&mut self, delta: isize) {
+        let max = self.detail_max_scroll.get();
+        if delta < 0 {
+            let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+            self.detail_scroll = self.detail_scroll.saturating_sub(step);
+        } else {
+            let step = u16::try_from(delta).unwrap_or(u16::MAX);
+            self.detail_scroll = self.detail_scroll.saturating_add(step).min(max);
         }
     }
 
@@ -337,8 +451,33 @@ impl App {
         DoctorSheet::spawn(user, self.caps.ir_pair)
     }
 
+    /// Dismiss `DoctorSheet`, preserving any in-flight passive doctor sweep in
+    /// `self.doctor_sheet_bg` so re-opening reattaches cleanly and overlapping
+    /// doctor sweeps cannot accumulate.
+    pub(in crate::tui) fn dismiss_doctor_sheet(&mut self) {
+        if let Some(mut sheet) = self.doctor_sheet.take() {
+            if let Some(rx) = sheet.rx.take() {
+                self.doctor_sheet_bg = Some((sheet.user, rx));
+            }
+        }
+    }
+
     pub(in crate::tui) fn open_doctor_sheet(&mut self) {
         self.close_active_sheets();
+        if let Some((bg_user, _)) = &self.doctor_sheet_bg {
+            if bg_user == &self.user {
+                if let Some((user, rx)) = self.doctor_sheet_bg.take() {
+                    self.doctor_sheet = Some(DoctorSheet::from_in_flight(user, rx));
+                    return;
+                }
+            } else {
+                self.show_toast(
+                    "Diagnostics collection is already running; wait a moment",
+                    false,
+                );
+                return;
+            }
+        }
         self.log(
             '→',
             "irlume doctor (passive, no camera capture): platform readout (shows your account name)",
@@ -346,10 +485,44 @@ impl App {
         self.doctor_sheet = Some(self.spawn_doctor_sheet_for(self.user.clone()));
     }
 
-    pub(in crate::tui) fn handle_doctor_sheet_key(&mut self, code: KeyCode) {
+    pub(in crate::tui) fn handle_doctor_sheet_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if alt && !ctrl {
+            match code {
+                KeyCode::Up => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.scroll_detail_by(-1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.scroll_detail_by(1);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ctrl {
+            return;
+        }
         match code {
             KeyCode::Esc => {
-                self.doctor_sheet = None;
+                self.dismiss_doctor_sheet();
+            }
+            KeyCode::Char('q') => {
+                self.request_quit();
+            }
+            KeyCode::Char('[') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.scroll_detail_by(-1);
+                }
+            }
+            KeyCode::Char(']') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.scroll_detail_by(1);
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
@@ -363,18 +536,29 @@ impl App {
             }
             KeyCode::PageUp => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    let step = sheet.list_height.get().max(1) as isize;
-                    sheet.move_selection(-step);
+                    if sheet.expanded && sheet.detail_max_scroll.get() > 0 {
+                        sheet.scroll_detail_by(-4);
+                    } else {
+                        let step = sheet.list_height.get().max(1) as isize;
+                        sheet.move_selection(-step);
+                    }
                 }
             }
             KeyCode::PageDown => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    let step = sheet.list_height.get().max(1) as isize;
-                    sheet.move_selection(step);
+                    if sheet.expanded && sheet.detail_max_scroll.get() > 0 {
+                        sheet.scroll_detail_by(4);
+                    } else {
+                        let step = sheet.list_height.get().max(1) as isize;
+                        sheet.move_selection(step);
+                    }
                 }
             }
             KeyCode::Home => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    if sheet.selected != 0 {
+                        sheet.detail_scroll = 0;
+                    }
                     sheet.selected = 0;
                     sheet.scroll = 0;
                 }
@@ -383,6 +567,9 @@ impl App {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
                     let len = sheet.filtered_indices().len();
                     if len > 0 {
+                        if sheet.selected != len - 1 {
+                            sheet.detail_scroll = 0;
+                        }
                         sheet.selected = len - 1;
                         sheet.clamp_selection();
                     }
@@ -391,6 +578,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
                     sheet.expanded = !sheet.expanded;
+                    sheet.detail_scroll = 0;
                 }
             }
             KeyCode::Tab | KeyCode::Right => {
@@ -433,7 +621,9 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                if self.doctor_sheet.as_ref().is_some_and(|s| s.loading) {
+                if self.doctor_sheet.as_ref().is_some_and(|s| s.loading)
+                    || self.doctor_sheet_bg.is_some()
+                {
                     return;
                 }
                 let user = self
@@ -653,7 +843,8 @@ impl App {
             }
         }
 
-        // Selected check diagnosis & remediation preview.
+        // Selected check diagnosis & remediation preview (scrollable when long).
+        sheet.detail_rect.set(detail_area);
         if detail_area.height > 0 {
             let mut dlines = Vec::new();
             if let Some(sel) = sheet.selected_check() {
@@ -677,18 +868,68 @@ impl App {
                     ]));
                 }
             }
-            let sep = Block::new()
+            let d_inner_probe = Rect::new(
+                detail_area.x,
+                detail_area.y.saturating_add(1),
+                detail_area.width,
+                detail_area.height.saturating_sub(1),
+            );
+            let detail_p = Paragraph::new(dlines).wrap(Wrap { trim: false });
+            let full_h =
+                u16::try_from(detail_p.line_count(d_inner_probe.width.max(1))).unwrap_or(u16::MAX);
+            let needs_sb = full_h > d_inner_probe.height && d_inner_probe.width > 2;
+            let text_w = if needs_sb {
+                d_inner_probe.width.saturating_sub(1).max(1)
+            } else {
+                d_inner_probe.width.max(1)
+            };
+            let total_h = u16::try_from(detail_p.line_count(text_w)).unwrap_or(u16::MAX);
+            let max_s = total_h.saturating_sub(d_inner_probe.height);
+            sheet.detail_max_scroll.set(max_s);
+            let scroll = sheet.detail_scroll.min(max_s);
+            let mut sep = Block::new()
                 .borders(ratatui::widgets::Borders::TOP)
                 .border_style(theme.muted_style());
+            if max_s > 0 {
+                let hint = if scroll < max_s {
+                    " ▼ more (Alt+↑↓) "
+                } else {
+                    " ▲ scrolled (Alt+↑↓) "
+                };
+                sep = sep.title(Span::styled(hint, Style::new().fg(theme.accent)));
+            }
             let d_inner = sep.inner(detail_area);
             f.render_widget(sep, detail_area);
-            f.render_widget(Paragraph::new(dlines).wrap(Wrap { trim: false }), d_inner);
+            if d_inner.height > 0 && d_inner.width > 0 {
+                f.render_widget(
+                    detail_p.scroll((scroll, 0)),
+                    Rect::new(
+                        d_inner.x,
+                        d_inner.y,
+                        text_w.min(d_inner.width),
+                        d_inner.height,
+                    ),
+                );
+                if max_s > 0 {
+                    draw_sheet_scrollbar(
+                        self,
+                        f,
+                        d_inner,
+                        scroll,
+                        max_s,
+                        ScrollbarKind::DoctorDetail,
+                        Click::ScrollDoctorDetail,
+                    );
+                }
+            }
+        } else {
+            sheet.detail_max_scroll.set(0);
         }
 
         // Footer bar.
         let footer = clip_line(
             Line::from(Span::styled(
-                "↑↓ select · Enter expand · 1-3/Tab filter · y copy fix · r re-run · Esc close",
+                "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close",
                 theme.muted_style(),
             )),
             usize::from(footer_row.width),

@@ -453,34 +453,36 @@ impl App {
                     .collect()
             };
             // Windows-Hello-style enrollment guidance (selection never reaches
-            // these: `sel` is clamped to the real rows above).
+            // these: `sel` is clamped to the real rows above). Reflowed to
+            // `draw_width` so prose never clips when the wide Inspector narrows
+            // the left list pane.
             items.push(ListItem::new(Line::raw("")));
-            items.push(ListItem::new(
-                "  One profile per person sharing this Linux account (up to 3).",
-            ));
-            items.push(ListItem::new(
-                "  Each enrolled person can authenticate as this account.",
-            ));
-            // Pre-split like the two lines below: ratatui Lists never wrap a
-            // ListItem, so one long line here was clipped at the terminal edge
-            // and the sentence ended mid-word at every width. 74 columns is the
-            // budget (80-col terminal minus borders and padding).
-            items.push(ListItem::new(Line::from(Span::styled(
-                "  Tips: look different sometimes (glasses, low light)? Add scans with",
-                Style::new().dim(),
-            ))));
-            items.push(ListItem::new(Line::from(Span::styled(
-                "  Improve Recognition; same identity, not a second profile.",
-                Style::new().dim(),
-            ))));
-            items.push(ListItem::new(Line::from(Span::styled(
-                "  Improve after big appearance changes, or where strong sunlight",
-                Style::new().dim(),
-            ))));
-            items.push(ListItem::new(Line::from(Span::styled(
-                "  (high ambient IR) makes recognition unreliable.",
-                Style::new().dim(),
-            ))));
+            let wrap_w = draw_width.max(12);
+            for (text, style) in [
+                (
+                    "  One profile per person sharing this Linux account (up to 3).",
+                    Style::default(),
+                ),
+                (
+                    "  Each enrolled person can authenticate as this account.",
+                    Style::default(),
+                ),
+                (
+                    "  Tips: look different sometimes (glasses, low light)? Add scans with Improve Recognition; same identity, not a second profile.",
+                    Style::new().dim(),
+                ),
+                (
+                    "  Improve after big appearance changes, or where strong sunlight (high ambient IR) makes recognition unreliable.",
+                    Style::new().dim(),
+                ),
+            ] {
+                let wrapped = widgets::inspector_pane::wrap_styled_line(
+                    &Line::from(Span::styled(text, style)),
+                    2,
+                    wrap_w,
+                );
+                items.push(ListItem::new(wrapped));
+            }
             let all_heights: Vec<u16> = items
                 .iter()
                 .map(|item| u16::try_from(item.height()).unwrap_or(u16::MAX))
@@ -775,9 +777,22 @@ impl App {
             Some(Row::Profile(pi)) if pi < self.profiles.len() => {
                 let p = &self.profiles[pi];
                 let live = p.live_recognizer.as_deref();
-                let live_count = match live {
-                    Some(live) => p.scans_by_recognizer.get(live).copied().unwrap_or(0),
-                    None => p.scans.len(),
+                let (active_val, active_style) = match live {
+                    Some(live) => {
+                        let count = p.scans_by_recognizer.get(live).copied().unwrap_or(0);
+                        (
+                            format!("{count} matching loaded recognizer"),
+                            if count > 0 {
+                                Style::new().fg(theme.ok)
+                            } else {
+                                Style::new().fg(theme.warn)
+                            },
+                        )
+                    }
+                    None => (
+                        "unavailable (recognizer not reported)".to_string(),
+                        theme.muted_style(),
+                    ),
                 };
                 items.push(InspectorItem::Section(format!(
                     "Profile: {}",
@@ -790,12 +805,8 @@ impl App {
                 });
                 items.push(InspectorItem::Kv {
                     label: "active".into(),
-                    value: format!("{live_count} matching loaded recognizer"),
-                    value_style: if live_count > 0 {
-                        Style::new().fg(theme.ok)
-                    } else {
-                        Style::new().fg(theme.warn)
-                    },
+                    value: active_val,
+                    value_style: active_style,
                 });
                 let ir_lines = crate::profile_ir::lines(p);
                 let ir_summary = if ir_lines.is_empty() {

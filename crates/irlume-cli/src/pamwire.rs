@@ -2175,7 +2175,16 @@ pub(crate) fn preview_plan_with_wants(
         with_sudo,
         with_polkit,
         wanted_now,
-        &mut |svc, role, wire, want, blocked| match wire_service(svc, enable && want, false, wire) {
+        &mut |svc, role, wire, want, blocked| match wire_service_with(
+            svc,
+            enable && want,
+            &WireOpts {
+                apply: false,
+                silent: true,
+                ..WireOpts::default()
+            },
+            wire,
+        ) {
             Ok(outcome) => surfaces.push(PlannedSurface {
                 id: service_name(svc.etc),
                 role,
@@ -2566,6 +2575,7 @@ fn apply_surface(
             .filter(|_| svc.vendor.is_some())
             .and_then(|state| state.split(' ').nth(2))
             .map(str::to_string),
+        silent: false,
     };
     let (change, error, kept) = match wire_service_with(svc, want, &opts, wire) {
         // Kept rather than changed as asked: updating irlume's lines would
@@ -2869,6 +2879,7 @@ fn act_holding_lock(
         adjust_jumps: adjust_jumps && origin == ScopeOrigin::Command,
         enabling: enable,
         expect_vendor: None,
+        silent: false,
     };
     if !apply {
         println!("[login] DRY RUN: showing what `--apply` would change (nothing is written):");
@@ -3389,6 +3400,9 @@ struct WireOpts {
     /// different one at the moment of reading refuses the surface, so the
     /// vendor copy a plan showed is the one the write uses.
     expect_vendor: Option<String>,
+    /// Suppress diagnostic stderr notes (used by background TUI read-only PAM
+    /// previews so stderr writes never corrupt the raw alternate screen).
+    silent: bool,
 }
 
 impl std::fmt::Display for WireOutcome {
@@ -3718,7 +3732,7 @@ fn wire_service_with(
             // should know their backup no longer describes the file.
             if bak.exists() {
                 if let Ok(bak_content) = read(&bak.to_string_lossy()) {
-                    if bak_content.trim() != base.trim() {
+                    if bak_content.trim() != base.trim() && !opts.silent {
                         eprintln!(
                             "[login] note: {} changed since irlume first wired it; keeping \
                              those changes and re-applying irlume's lines on top",

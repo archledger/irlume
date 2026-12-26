@@ -486,10 +486,12 @@ pub(super) fn enrollment_step_dots_line(
 
 /// Reusable live viewfinder for `AuthTestSheet` (`Request::VerifyTest`).
 ///
-/// Reflects all 8 [`AuthGuidance`] coaching states via the 2x-res `Canvas`
+/// Reflects [`AuthGuidance`] coaching states via the 2x-res `Canvas`
 /// (`HalfBlock` in color, `Braille` in `NO_COLOR`/`--high-contrast`) and falls
 /// back to a clean text-only guide when `reduce_motion` is active or space is
-/// tight. Displays strictly qualitative state - zero scores or thresholds.
+/// tight. Displays strictly honest coaching hints - NEVER synthesizes sensor
+/// telemetry (RGB/IR brightness or IR status) from sensor-agnostic
+/// `AuthGuidance` and NEVER displays scores or thresholds (ADR-0030 §5).
 pub(super) fn draw_auth_viewfinder(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -502,123 +504,33 @@ pub(super) fn draw_auth_viewfinder(
     }
     let t = theme::th();
     let mono = t.depth == ColorDepth::Monochrome;
-    let (badge, status_color, cx, cy, radius, light_label, light_ratio, ir_label, ir_ratio) =
-        match guidance {
-            Some(AuthGuidance::HoldStill) => (
-                "Hold still",
-                t.ok,
-                0.0,
-                0.0,
-                34.0,
-                "Light: Good",
-                0.70,
-                "IR: Active",
-                1.0,
-            ),
-            Some(AuthGuidance::Clear) => (
-                "Framed",
-                t.ok,
-                0.0,
-                0.0,
-                34.0,
-                "Light: Good",
-                0.70,
-                "IR: Active",
-                1.0,
-            ),
-            Some(AuthGuidance::MoveCloser) => (
-                "Move closer",
-                t.warn,
-                0.0,
-                0.0,
-                18.0,
-                "Light: Good",
-                0.65,
-                "IR: Active",
-                0.8,
-            ),
-            Some(AuthGuidance::MoveFarther) => (
-                "Move slightly back",
-                t.warn,
-                0.0,
-                0.0,
-                50.0,
-                "Light: Good",
-                0.65,
-                "IR: Active",
-                0.8,
-            ),
-            Some(AuthGuidance::SingleFaceOnly) => (
-                "One face at a time",
-                t.warn,
-                22.0,
-                0.0,
-                28.0,
-                "Light: Good",
-                0.65,
-                "IR: Active",
-                0.8,
-            ),
-            Some(AuthGuidance::CenterFace) => (
-                "Center your face",
-                t.warn,
-                38.0,
-                18.0,
-                30.0,
-                "Light: Good",
-                0.65,
-                "IR: Active",
-                0.8,
-            ),
-            Some(AuthGuidance::LookTowardCamera) => (
-                "Look toward the camera",
-                t.warn,
-                -26.0,
-                6.0,
-                30.0,
-                "Light: Good",
-                0.65,
-                "IR: Active",
-                0.8,
-            ),
-            Some(AuthGuidance::TooDark) => (
-                "Too dark",
-                t.warn,
-                0.0,
-                0.0,
-                32.0,
-                "Light: Dim",
-                0.22,
-                "IR: Assisting",
-                0.6,
-            ),
-            Some(AuthGuidance::TooBright) => (
-                "Reduce bright glare",
-                t.warn,
-                0.0,
-                0.0,
-                32.0,
-                "Light: Bright",
-                0.95,
-                "IR: Glare",
-                0.4,
-            ),
-            Some(AuthGuidance::Unknown) | None => (
-                if running {
-                    "Looking for your face…"
-                } else {
-                    "Ready"
-                },
-                t.accent,
-                0.0,
-                0.0,
-                30.0,
-                "Light: Checking",
-                0.45,
-                "IR: Checking",
-                0.45,
-            ),
-        };
+    let (badge, status_color, cx, cy, radius) = match guidance {
+        Some(AuthGuidance::HoldStill) => ("Hold still", t.ok, 0.0, 0.0, 34.0),
+        // `Clear` clears an earlier coaching hint (including right before a
+        // spoof refusal), so treat it as neutral verification progress rather
+        // than confirmed framing.
+        Some(AuthGuidance::Clear) => ("Checking…", t.accent, 0.0, 0.0, 32.0),
+        Some(AuthGuidance::MoveCloser) => ("Move closer", t.warn, 0.0, 0.0, 18.0),
+        Some(AuthGuidance::MoveFarther) => ("Move slightly back", t.warn, 0.0, 0.0, 50.0),
+        Some(AuthGuidance::SingleFaceOnly) => ("One face at a time", t.warn, 22.0, 0.0, 28.0),
+        Some(AuthGuidance::CenterFace) => ("Center your face", t.warn, 38.0, 18.0, 30.0),
+        Some(AuthGuidance::LookTowardCamera) => {
+            ("Look toward the camera", t.warn, -26.0, 6.0, 30.0)
+        }
+        Some(AuthGuidance::TooDark) => ("Too dark", t.warn, 0.0, 0.0, 32.0),
+        Some(AuthGuidance::TooBright) => ("Reduce bright glare", t.warn, 0.0, 0.0, 32.0),
+        Some(AuthGuidance::Unknown) | None => (
+            if running {
+                "Looking for your face…"
+            } else {
+                "Ready"
+            },
+            t.accent,
+            0.0,
+            0.0,
+            30.0,
+        ),
+    };
 
     // Text-only fallback under IRLUME_REDUCE_MOTION=1 or short panes.
     if reduce_motion || area.height < 8 || area.width < 34 {
@@ -630,7 +542,7 @@ pub(super) fn draw_auth_viewfinder(
         let lines = vec![
             Line::from(Span::styled(format!("  Coaching: {badge}"), style)),
             Line::from(Span::styled(
-                format!("  {light_label} · {ir_label}"),
+                "  Sensor telemetry: not reported during live auth coaching",
                 t.muted_style(),
             )),
         ];
@@ -704,46 +616,22 @@ pub(super) fn draw_auth_viewfinder(
         });
     frame.render_widget(canvas, inside);
 
-    // Qualitative strip below canvas: Framing + Lighting + IR.
-    if strip_row.width >= 36 {
-        let [c1, _, c2, _, c3] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(2),
-            Constraint::Fill(1),
-            Constraint::Length(2),
-            Constraint::Fill(1),
-        ])
-        .areas(strip_row);
-        let framing_ratio = match guidance {
-            Some(AuthGuidance::HoldStill | AuthGuidance::Clear) => 1.0,
-            Some(_) => 0.45,
-            None => 0.25,
+    // Honest coaching status line below canvas - never synthesizes sensor-
+    // specific RGB/IR telemetry that VerifyTest does not report.
+    if strip_row.width >= 18 {
+        let guide_style = if mono {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(status_color).add_modifier(Modifier::BOLD)
         };
-        let framing_lbl = format!("Guide: {badge}");
-        for (rect, label, ratio, col) in [
-            (c1, framing_lbl.as_str(), framing_ratio, status_color),
-            (c2, light_label, light_ratio, status_color),
-            (c3, ir_label, ir_ratio, status_color),
-        ] {
-            let filled = if mono {
-                Style::default()
-            } else {
-                Style::new().fg(col)
-            };
-            let unfilled = if mono {
-                Style::default()
-            } else {
-                t.muted_style()
-            };
-            let gauge = LineGauge::default()
-                .ratio(safe_ratio(ratio))
-                .filled_symbol("━")
-                .unfilled_symbol("─")
-                .filled_style(filled)
-                .unfilled_style(unfilled)
-                .label(Span::styled(label, filled));
-            frame.render_widget(gauge, rect);
-        }
+        let strip = Line::from(vec![
+            Span::styled(format!("Guide: {badge}"), guide_style),
+            Span::styled("  ·  sensor telemetry unobserved", t.muted_style()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(strip).alignment(Alignment::Center),
+            strip_row,
+        );
     }
 }
 

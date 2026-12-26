@@ -143,6 +143,277 @@ pub(in crate::tui) fn read_bounded_line<R: std::io::BufRead>(
     Ok(Some(text))
 }
 
+/// Biometric key names whose values must never be stored, rendered, or copied
+/// in the TUI (ADR-0030 §5; `crates/irlume-cli/AGENTS.md`). Ordered longest
+/// prefix first so more specific keys match before shorter stems.
+const BIOMETRIC_KEY_PREFIXES: &[&str] = &[
+    "ir_center_edge_ratio_floor",
+    "ir_center_edge_ratio",
+    "center_edge_ratio",
+    "vit_pad_threshold",
+    "rgb_pad_p_fake",
+    "ir_pad_p_fake",
+    "liveness_score",
+    "embedding_sim",
+    "match_score",
+    "fused_score",
+    "score_floor",
+    "ratio_floor",
+    "best_score",
+    "raw_score",
+    "rgb_score",
+    "pad_score",
+    "pad_median",
+    "spoof_prob",
+    "similarity",
+    "probability",
+    "confidence",
+    "ir_score",
+    "min_score",
+    "threshold",
+    "distance",
+    "p_spoof",
+    "rgb_pad",
+    "ir_pad",
+    "p_fake",
+    "p_live",
+    "p_real",
+    "cosine",
+    "cos_sim",
+    "margin",
+    "thresh",
+    "score",
+    "prob",
+    "conf",
+    "dist",
+    "sim",
+    "gap",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_non_biometric_unit(rest: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "ms", "us", "ns", "fps", "hz", "kib", "mib", "gib", "kb", "mb", "gb", "px", "s",
+    ];
+    for unit in UNITS {
+        if let Some(after) = rest.strip_prefix(unit) {
+            if after.as_bytes().first().is_none_or(|&b| !is_ident_byte(b)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Match a numeric, range, or wrapped (`Some(...)` / `Score(...)`) biometric
+/// measurement starting at the beginning of `lower`, returning its byte length.
+fn biometric_value_len(lower: &str, require_decimal: bool) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if !require_decimal && (lower.starts_with("some(") || lower.starts_with("score(")) {
+        let open = lower.find('(')?;
+        let close = lower[open + 1..].find(')')?;
+        return Some(open + 1 + close + 1);
+    }
+    for special in ["nan", "+inf", "-inf", "inf"] {
+        if let Some(after) = lower.strip_prefix(special) {
+            if after.as_bytes().first().is_none_or(|&b| !is_ident_byte(b)) {
+                return Some(special.len());
+            }
+        }
+    }
+    let mut pos = 0usize;
+    if !require_decimal {
+        if lower.starts_with(">=") || lower.starts_with("<=") {
+            pos += 2;
+        } else if bytes[0] == b'<' || bytes[0] == b'>' {
+            pos += 1;
+        }
+    }
+    if bytes.get(pos).is_some_and(|&b| b == b'+' || b == b'-') {
+        pos += 1;
+    }
+    if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut saw_dot = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_digit() {
+            pos += 1;
+        } else if b == b'.' {
+            if bytes.get(pos + 1) == Some(&b'.')
+                && bytes.get(pos + 2).is_some_and(u8::is_ascii_digit)
+            {
+                // Range like `0.45..0.50`
+                pos += 2;
+            } else if bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+                saw_dot = true;
+                pos += 1;
+            } else {
+                break;
+            }
+        } else if (b == b'-' || b == b'+') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        } else if b == b'e'
+            && (bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
+                || (bytes.get(pos + 1).is_some_and(|&c| c == b'+' || c == b'-')
+                    && bytes.get(pos + 2).is_some_and(u8::is_ascii_digit)))
+        {
+            pos += 1;
+            if bytes.get(pos).is_some_and(|&c| c == b'+' || c == b'-') {
+                pos += 1;
+            }
+        } else if b == b'%' {
+            pos += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    if require_decimal && !saw_dot {
+        return None;
+    }
+    if bytes.get(pos).is_some_and(|&b| is_ident_byte(b)) {
+        // Reject tokens like `5-frame` or `640x480` unless it is purely numeric.
+        return None;
+    }
+    Some(pos)
+}
+
+/// Redact biometric match scores, similarity values, PAD spoof probabilities,
+/// liveness ratios, and numeric thresholds before a journal line is stored,
+/// displayed, filtered, or copied (ADR-0030 §5).
+pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
+    // `to_ascii_lowercase` preserves exact byte offsets and UTF-8 boundaries.
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < input.len() {
+        let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
+
+        if at_boundary {
+            // 1. Named biometric keys (`score=0.842`, `p_spoof 0.042`, `ir_pad_p_fake=Some(0.031)`, etc.).
+            let mut matched_named = false;
+            for key in BIOMETRIC_KEY_PREFIXES {
+                if lower[i..].starts_with(key) {
+                    let after_key = i + key.len();
+                    let next = bytes.get(after_key).copied();
+                    let val_start = match next {
+                        Some(b'=' | b':') => {
+                            let mut p = after_key + 1;
+                            while bytes.get(p).is_some_and(|&b| b == b' ' || b == b'\t') {
+                                p += 1;
+                            }
+                            Some(p)
+                        }
+                        Some(b' ' | b'\t') => {
+                            let mut p = after_key;
+                            while bytes.get(p).is_some_and(|&b| b == b' ' || b == b'\t') {
+                                p += 1;
+                            }
+                            Some(p)
+                        }
+                        _ => None,
+                    };
+                    if let Some(vs) = val_start {
+                        if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
+                            out.push_str(&input[i..vs]);
+                            out.push_str("[redacted]");
+                            i = vs + vlen;
+                            matched_named = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_named {
+                continue;
+            }
+
+            // 2. Short probability key `p=0.912` / `p=Some(0.12)`.
+            if lower[i..].starts_with("p=") {
+                let vs = i + 2;
+                if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
+                    out.push_str(&input[i..vs]);
+                    out.push_str("[redacted]");
+                    i = vs + vlen;
+                    continue;
+                }
+            }
+
+            // 3. Inline sensor score pairs like `(rgb 0.871 bright 120 / ir 0.803 bright 140)`.
+            let sensor_key_len = if lower[i..].starts_with("rgb") {
+                Some(3)
+            } else if lower[i..].starts_with("ir") {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(klen) = sensor_key_len {
+                let after = i + klen;
+                let mut vs = after;
+                if bytes.get(vs).is_some_and(|&b| b == b'=' || b == b':') {
+                    vs += 1;
+                }
+                if bytes.get(vs).is_some_and(|&b| b == b' ' || b == b'\t') || vs > after {
+                    while bytes.get(vs).is_some_and(|&b| b == b' ' || b == b'\t') {
+                        vs += 1;
+                    }
+                    if let Some(vlen) = biometric_value_len(&lower[vs..], true) {
+                        out.push_str(&input[i..vs]);
+                        out.push_str("[redacted]");
+                        i = vs + vlen;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 4. Comparison threshold expressions (`median >= 0.55`, `ratio < 1.15`).
+        let cmp_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if cmp_boundary {
+            let op_len = if lower[i..].starts_with(">=") || lower[i..].starts_with("<=") {
+                Some(2)
+            } else if bytes[i] == b'>' || bytes[i] == b'<' {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(olen) = op_len {
+                let mut vs = i + olen;
+                while bytes.get(vs).is_some_and(|&b| b == b' ' || b == b'\t') {
+                    vs += 1;
+                }
+                if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
+                    let after_val = &lower[vs + vlen..];
+                    let trimmed_after = after_val.trim_start_matches([' ', '\t']);
+                    if !is_non_biometric_unit(trimmed_after) {
+                        out.push_str(&input[i..vs]);
+                        out.push_str("[redacted]");
+                        i = vs + vlen;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Advance by one full UTF-8 character.
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct LogEntry {
     pub text: String,
@@ -151,7 +422,7 @@ pub(in crate::tui) struct LogEntry {
 
 impl LogEntry {
     pub(in crate::tui) fn parse(raw: &str) -> Self {
-        let clean = strip_bidi_controls(&printable(raw));
+        let clean = redact_biometric_measurements(&strip_bidi_controls(&printable(raw)));
         let lower = clean.to_ascii_lowercase();
         let level = if lower.contains("error")
             || lower.contains(" err ")
@@ -300,16 +571,32 @@ impl LogsDrawer {
         self.rx = None;
     }
 
+    fn entry_matches_filter(&self, entry: &LogEntry) -> bool {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        self.level_filter.matches(entry.level)
+            && (q.is_empty() || entry.text.to_ascii_lowercase().contains(&q))
+    }
+
     pub(in crate::tui) fn push_entry(&mut self, entry: LogEntry) {
-        if self.entries.len() >= MAX_LOG_LINES {
-            self.entries.pop_front();
-        }
+        let evicted_matched = if self.entries.len() >= MAX_LOG_LINES {
+            self.entries
+                .pop_front()
+                .is_some_and(|old| self.entry_matches_filter(&old))
+        } else {
+            false
+        };
         self.entries.push_back(entry);
         if self.following {
             let count = self.filtered_indices().len();
             let h = self.list_height.get().max(1);
             self.selected = count.saturating_sub(1);
             self.scroll = count.saturating_sub(h);
+        } else if evicted_matched {
+            // Preserve the user's paused selection and scroll position on the
+            // same retained entry across ring-buffer evictions.
+            self.selected = self.selected.saturating_sub(1);
+            self.scroll = self.scroll.saturating_sub(1);
+            self.clamp_view();
         }
     }
 
@@ -360,14 +647,10 @@ impl LogsDrawer {
     }
 
     pub(in crate::tui) fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.filter_query.trim().to_ascii_lowercase();
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                self.level_filter.matches(e.level)
-                    && (q.is_empty() || e.text.to_ascii_lowercase().contains(&q))
-            })
+            .filter(|(_, e)| self.entry_matches_filter(e))
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -767,6 +1050,9 @@ impl App {
                     self.show_toast("No log line selected", false);
                 }
             }
+            KeyCode::Char('q') => {
+                self.request_quit();
+            }
             KeyCode::Char('S') => {
                 let denied = self
                     .logs_drawer
@@ -789,22 +1075,33 @@ impl App {
 
         let bounds = self.modal_bounds(f.area());
         let rect = sheet_bounds(bounds, 98, 28);
-        let follow_tag = if drawer.following { "LIVE" } else { "PAUSED" };
-        let title = format!("Authentication Logs ({follow_tag})");
+        let status_tag = if drawer.stream_error.is_some() && !drawer.streaming {
+            "ERROR"
+        } else if !drawer.streaming {
+            "ENDED"
+        } else if drawer.following {
+            "LIVE"
+        } else {
+            "PAUSED"
+        };
+        let title = format!("Authentication Logs ({status_tag})");
         let inner = render_sheet_frame(self, f, rect, &title, Some(Click::CloseSheet));
         if inner.width < 18 || inner.height < 5 {
             return;
         }
         let theme = th();
         let has_perm_banner = drawer.permission_denied.is_some();
-        let [pill_row, filter_row, banner_row, list_area, footer_row] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(if has_perm_banner { 2 } else { 0 }),
-            Constraint::Min(2),
-            Constraint::Length(1),
-        ])
-        .areas(inner);
+        let has_err_banner = drawer.stream_error.is_some();
+        let [pill_row, filter_row, banner_row, err_row, list_area, footer_row] =
+            Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(if has_perm_banner { 2 } else { 0 }),
+                Constraint::Length(if has_err_banner { 1 } else { 0 }),
+                Constraint::Min(2),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
 
         // Level filter pills + live/pause toggle.
         let mut px = pill_row.x;
@@ -847,6 +1144,8 @@ impl App {
         );
         let f_style = if self.is_hovered(f_rect) {
             button_hover_style()
+        } else if !drawer.streaming {
+            theme.muted_style()
         } else if drawer.following {
             Style::new().fg(theme.ok)
         } else {
@@ -939,24 +1238,35 @@ impl App {
             f.render_widget(Paragraph::new(lines), banner_row);
         }
 
+        // Dedicated stream error banner visible even when prior entries remain.
+        if let Some(err) = &drawer.stream_error {
+            let err_line = clip_line(
+                Line::from(Span::styled(
+                    format!("✕ Log stream error: {err}"),
+                    Style::new().fg(theme.err),
+                )),
+                usize::from(err_row.width),
+            );
+            f.render_widget(Paragraph::new(err_line), err_row);
+        }
+
         // Log lines viewport.
         let filtered = drawer.filtered_indices();
         let list_h = usize::from(list_area.height).max(1);
         drawer.list_height.set(list_h);
         if filtered.is_empty() {
-            let empty_msg = if let Some(err) = &drawer.stream_error {
-                err.clone()
+            let empty_msg = if drawer.stream_error.is_some() {
+                "Log stream stopped before any matching entries were retained."
             } else if drawer.permission_denied.is_some() {
                 "No user-readable irlume journal lines. Use [S] above to view system logs with sudo."
-                    .into()
             } else if drawer.entries.is_empty() {
                 if drawer.streaming {
-                    "Waiting for matching journal entries…".into()
+                    "Waiting for matching journal entries…"
                 } else {
-                    "No matching authentication journal entries found for this boot.".into()
+                    "No matching authentication journal entries found for this boot."
                 }
             } else {
-                "No log lines match the active level/text filter.".into()
+                "No log lines match the active level/text filter."
             };
             f.render_widget(
                 Paragraph::new(Span::styled(empty_msg, theme.muted_style()))

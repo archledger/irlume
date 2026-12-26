@@ -195,6 +195,7 @@ fn test_app() -> App {
         pam_plan: None,
         pam_plan_load: None,
         doctor_sheet: None,
+        doctor_sheet_bg: None,
         camera_diag_sheet: None,
         support_report_sheet: None,
         support_report_bg: None,
@@ -386,6 +387,7 @@ fn drain_loads(app: &mut App) {
         || app.reconnect_load.is_some()
         || app.pam_plan_load.is_some()
         || app.doctor_sheet.as_ref().is_some_and(|s| s.rx.is_some())
+        || app.doctor_sheet_bg.is_some()
         || app
             .camera_diag_sheet
             .as_ref()
@@ -416,6 +418,7 @@ fn drain_loads(app: &mut App) {
             && app.reconnect_load.is_none()
             && app.pam_plan_load.is_none()
             && app.doctor_sheet.as_ref().is_none_or(|s| s.rx.is_none())
+            && app.doctor_sheet_bg.is_none()
             && app
                 .camera_diag_sheet
                 .as_ref()
@@ -426,7 +429,26 @@ fn drain_loads(app: &mut App) {
                 .is_none_or(|s| s.rx.is_none())
             && app.support_report_bg.is_none()
             && app.auth_test_sheet.as_ref().is_none_or(|s| s.rx.is_none()),
-        "background loads must finish before releasing the test socket"
+        "background loads must finish before releasing the test socket (light={} backend={} tier={} probes={} profiles={} camera={} heavy={} keyring={} attempts={} settings={} v4l2={} reconnect={} pam_plan={} doctor={} doctor_bg={} cam_diag={} sr={} sr_bg={} auth={})",
+        app.light_load.is_some(),
+        app.backend.load.is_some(),
+        app.backend.tier_load.is_some(),
+        app.probes_load.is_some(),
+        app.profiles_load.is_some(),
+        app.camera_load.is_some(),
+        app.heavy_load.is_some(),
+        app.keyring_load.is_some(),
+        app.attempts_load.is_some(),
+        app.settings_load.is_some(),
+        app.v4l2_inspect_load.is_some(),
+        app.reconnect_load.is_some(),
+        app.pam_plan_load.is_some(),
+        app.doctor_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.doctor_sheet_bg.is_some(),
+        app.camera_diag_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.support_report_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.support_report_bg.is_some(),
+        app.auth_test_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
     );
 }
 

@@ -163,6 +163,7 @@ fn visual_assert_expected_state(
             && app.reconnect_load.is_none()
             && app.pam_plan_load.is_none()
             && app.doctor_sheet.as_ref().is_none_or(|s| s.rx.is_none())
+            && app.doctor_sheet_bg.is_none()
             && app
                 .camera_diag_sheet
                 .as_ref()

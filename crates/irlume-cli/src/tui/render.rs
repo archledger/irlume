@@ -2556,6 +2556,7 @@ impl App {
                 | ScrollbarKind::MoreActions
                 | ScrollbarKind::ActivityHistory
                 | ScrollbarKind::DoctorSheet
+                | ScrollbarKind::DoctorDetail
                 | ScrollbarKind::CameraDiagSheet
                 | ScrollbarKind::SupportReportSheet
                 | ScrollbarKind::LogsDrawer

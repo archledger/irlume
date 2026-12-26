@@ -1257,6 +1257,22 @@ impl App {
         let theme = th();
         let mut items = vec![InspectorItem::Section("Live PAM plan preview".into())];
         if let Some(plan) = &self.pam_plan {
+            let stale_or_refreshing = self.pam_plan_load.is_some()
+                || self.freshness.cycle(Worker::PamPlan).pending()
+                || !self.pam_plan_observations_usable();
+            if stale_or_refreshing {
+                let note = if self.pam_plan_observations_usable() {
+                    "  ◐ Previous preview (refreshing…)"
+                } else {
+                    "  ◐ Previous preview (waiting for current observations…)"
+                };
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(note, Style::new().fg(theme.warn))),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            }
             if plan.is_nixos {
                 items.push(InspectorItem::Text {
                     line: Line::from(Span::styled(
@@ -1388,6 +1404,16 @@ impl App {
             items.push(InspectorItem::Text {
                 line: Line::from(Span::styled(
                     "  Inspecting PAM surfaces (read-only)…",
+                    Style::new().fg(theme.warn),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else if !self.pam_plan_observations_usable() {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  PAM plan preview unavailable until daemon and hardware observations are current.",
                     Style::new().fg(theme.warn),
                 )),
                 indent: 2,

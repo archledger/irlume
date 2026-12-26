@@ -535,8 +535,16 @@ impl App {
 
     pub(super) fn clear_source(&mut self, source: Source) {
         match source {
-            Source::Live => self.live = None,
-            Source::Health => self.health = None,
+            Source::Live => {
+                if self.live.take().is_some() {
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
+            }
+            Source::Health => {
+                if self.health.take().is_some() {
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
+            }
             Source::Preferences => {
                 self.preferences = None;
                 self.preferences_observed_at = None;
@@ -1344,6 +1352,7 @@ impl App {
         if self.screen == SC_PAM
             && self.pam_plan_load.is_none()
             && self.freshness.cycle(Worker::PamPlan).pending()
+            && self.pam_plan_observations_usable()
         {
             self.refresh_pam_plan();
         }
@@ -1813,6 +1822,31 @@ impl App {
         self.keyring_load = Some(rx);
     }
 
+    /// Whether current daemon and hardware observations are complete enough to
+    /// preview a truthful PAM wiring plan without guessing `false` capabilities
+    /// (which would preview removing existing PAM lines while unobserved).
+    pub(super) fn pam_plan_observations_usable(&self) -> bool {
+        if crate::nixos::host_is_nixos() {
+            return true;
+        }
+        if !self.daemon_up
+            || self.health.is_none()
+            || !self.source_usable(Source::Machine)
+            || !self.source_usable(Source::Health)
+        {
+            return false;
+        }
+        if self.capture_blocked() {
+            return false;
+        }
+        if self.health.as_ref().is_some_and(|h| h.rgb_dev.is_some())
+            && self.face_camera_presence().is_none()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Off-thread read-only PAM login wiring plan preview
     /// (`pamwire::preview_plan_with_wants`). Driven strictly by TUI-observed
     /// capabilities (`self.caps`, `self.fp.available`, `self.probes.method`) so
@@ -1820,6 +1854,12 @@ impl App {
     /// `/dev/video*` nodes, and never runs on the UI render thread.
     pub(super) fn refresh_pam_plan(&mut self) {
         if self.pam_plan_load.is_some() {
+            return;
+        }
+        if !self.pam_plan_observations_usable() {
+            // Keep pending so the preview dispatches automatically once
+            // daemon and camera/fingerprint observations become usable.
+            self.freshness.cycle_mut(Worker::PamPlan).invalidate();
             return;
         }
         self.freshness.cycle_mut(Worker::PamPlan).begin();

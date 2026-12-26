@@ -54,6 +54,14 @@ impl App {
                 "Quit",
                 ConfirmAct::Quit,
             ));
+        } else if self.support_report_running() {
+            self.confirm = Some((
+                "A read-only support report is still being written. Quit the TUI now?\n\n\
+                 Leaving closes this window before the saved path is shown; wait a moment to confirm the report finished."
+                    .into(),
+                "Quit",
+                ConfirmAct::Quit,
+            ));
         } else {
             self.quit = true;
         }
@@ -384,9 +392,7 @@ impl App {
         // Wave 3 in-TUI sheets own keyboard input while open (below blocking modals).
         if !self.dialog_open() {
             if self.doctor_sheet.is_some() {
-                if !ctrl && !alt {
-                    self.handle_doctor_sheet_key(code);
-                }
+                self.handle_doctor_sheet_key(code, modifiers);
                 return;
             }
             if self.camera_diag_sheet.is_some() {
@@ -412,14 +418,18 @@ impl App {
                 return;
             }
             // Keyboard scrolling for wide master-detail InspectorPane (`Alt+Up`/`Alt+Down`).
+            // Start from the clamped rendered offset and keep `inspector_view`
+            // in sync so consecutive key/wheel events before redraw accumulate.
             if alt && !ctrl && matches!(code, KeyCode::Up | KeyCode::Down) {
-                let (screen, _, _, max) = self.inspector_view.get();
+                let (screen, bounds, scroll, max) = self.inspector_view.get();
                 if screen == self.screen && max > 0 {
-                    self.inspector_scroll = if code == KeyCode::Up {
-                        self.inspector_scroll.saturating_sub(1)
+                    let next = if code == KeyCode::Up {
+                        scroll.saturating_sub(1)
                     } else {
-                        self.inspector_scroll.saturating_add(1).min(max)
+                        scroll.saturating_add(1).min(max)
                     };
+                    self.inspector_scroll = next;
+                    self.inspector_view.set((screen, bounds, next, max));
                     return;
                 }
             }
@@ -1772,14 +1782,18 @@ impl App {
                 ));
             }
             (SC_REPAIR, KeyCode::Char('s')) => {
-                self.log(
-                    '→',
-                    "creating a read-only support report (no camera capture)…",
-                );
-                self.confirm = Some((
-                    "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
-                    "Create", ConfirmAct::SupportReport,
-                ));
+                if self.support_report_bg.is_some() {
+                    self.start_support_report_sheet();
+                } else {
+                    self.log(
+                        '→',
+                        "creating a read-only support report (no camera capture)…",
+                    );
+                    self.confirm = Some((
+                        "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
+                        "Create", ConfirmAct::SupportReport,
+                    ));
+                }
             }
             // IR liveness self-test: the daemon root-gates it (the raw
             // measurements are a spoof-tuning oracle), so like every other root
@@ -3082,7 +3096,14 @@ impl App {
                 .is_some_and(|r| r.contains((col, row).into()))
             {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+                    let step = if direction < 0 { -1 } else { 1 };
+                    if sheet.detail_rect.get().contains((col, row).into())
+                        && sheet.detail_max_scroll.get() > 0
+                    {
+                        sheet.scroll_detail_by(step);
+                    } else {
+                        sheet.scroll_by(step);
+                    }
                 }
             }
             return;
@@ -3152,6 +3173,8 @@ impl App {
             }
             .min(insp_max);
             self.inspector_scroll = next;
+            self.inspector_view
+                .set((insp_screen, insp_bounds, next, insp_max));
             return;
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
@@ -3346,17 +3369,29 @@ impl App {
                         }
                     }
                     ScrollbarKind::Inspector => {
-                        let (screen, _, _, insp_max) = self.inspector_view.get();
+                        let (screen, bounds, _, insp_max) = self.inspector_view.get();
                         if screen == self.screen {
-                            self.inspector_scroll =
-                                u16::try_from(pos).unwrap_or(u16::MAX).min(insp_max);
+                            let next = u16::try_from(pos).unwrap_or(u16::MAX).min(insp_max);
+                            self.inspector_scroll = next;
+                            self.inspector_view.set((screen, bounds, next, insp_max));
                         }
                     }
                     ScrollbarKind::DoctorSheet => {
                         if let Some(sheet) = self.doctor_sheet.as_mut() {
+                            let prev = sheet.selected;
                             sheet.scroll = pos.min(max);
                             sheet.selected = sheet.scroll;
                             sheet.clamp_selection();
+                            if sheet.selected != prev {
+                                sheet.detail_scroll = 0;
+                            }
+                        }
+                    }
+                    ScrollbarKind::DoctorDetail => {
+                        if let Some(sheet) = self.doctor_sheet.as_mut() {
+                            sheet.detail_scroll = u16::try_from(pos)
+                                .unwrap_or(u16::MAX)
+                                .min(sheet.detail_max_scroll.get());
                         }
                     }
                     ScrollbarKind::CameraDiagSheet => {
@@ -3874,17 +3909,28 @@ impl App {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         if sheet.selected == idx {
                             sheet.expanded = !sheet.expanded;
+                            sheet.detail_scroll = 0;
                         } else {
                             sheet.selected = idx;
+                            sheet.detail_scroll = 0;
                             sheet.clamp_selection();
                         }
                     }
                 }
                 Some(Click::ScrollDoctorSheet(pos)) if !self.dialog_open() => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        let prev = sheet.selected;
                         sheet.scroll = pos;
                         sheet.selected = pos;
                         sheet.clamp_selection();
+                        if sheet.selected != prev {
+                            sheet.detail_scroll = 0;
+                        }
+                    }
+                }
+                Some(Click::ScrollDoctorDetail(pos)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.detail_scroll = pos.min(sheet.detail_max_scroll.get());
                     }
                 }
                 Some(Click::ScrollCameraDiagSheet(pos)) if !self.dialog_open() => {
@@ -4139,6 +4185,7 @@ impl App {
                 | Click::DoctorFilter(_)
                 | Click::DoctorRow(_)
                 | Click::ScrollDoctorSheet(_)
+                | Click::ScrollDoctorDetail(_)
                 | Click::ScrollCameraDiagSheet(_)
                 | Click::ScrollSupportReportSheet(_)
                 | Click::SupportReportCopyPath
@@ -4149,9 +4196,11 @@ impl App {
                 | Click::ScrollLogsDrawer(_)
                 | Click::ScrollCommandPalette(_) => {}
                 Click::ScrollInspector(pos) => {
-                    let (screen, _, _, max) = self.inspector_view.get();
+                    let (screen, bounds, _, max) = self.inspector_view.get();
                     if screen == self.screen {
-                        self.inspector_scroll = pos.min(max);
+                        let next = pos.min(max);
+                        self.inspector_scroll = next;
+                        self.inspector_view.set((screen, bounds, next, max));
                     }
                 }
                 Click::ScrollCameraControls(pos) => {

@@ -40,10 +40,10 @@ window.IRLUME_SEARCH_INDEX = [
   },
   {
     url: "/compare/",
-    title: "Compare 7 Linux face authentication tools",
+    title: "Compare 9 Linux face authentication tools",
     category: "Guides",
-    summary: "Factual matrix comparing irlume, Howdy, Gaze, Visage, Biopass, Winky, and authFace across runtime, default-on PAD anti-spoofing, TPM keyring unlock, IR emitters, package size, and honest trade-offs.",
-    keywords: "compare comparison howdy gaze visage biopass winky authface alternative python dlib rust pad anti-spoofing package size"
+    summary: "Factual matrix comparing irlume, Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, and authFace across runtime, default-on PAD anti-spoofing, TPM keyring unlock, IR emitters, package size, and honest trade-offs.",
+    keywords: "compare comparison howdy gaze facelock ward visage biopass winky authface alternative python dlib rust pad anti-spoofing package size"
   },
   {
     url: "/hardware/",
@@ -85,7 +85,7 @@ window.IRLUME_SEARCH_INDEX = [
     title: "Desktop environments, login managers, lockers, and Bitwarden",
     category: "Guides",
     summary: "Behavior across KDE Plasma 6 (plasmalogin, SDDM, KCM), GNOME/GDM, Cinnamon, LightDM, greetd, ly, COSMIC, Swaylock, Hyprlock, Bitwarden polkit unlock, and xfce4-screensaver limits.",
-    keywords: "desktop wayland x11 kde plasma plasmalogin sddm kcm gnome gdm cinnamon lightdm greetd tuigreet ly cosmic swaylock hyprlock bitwarden polkit xfce"
+    keywords: "desktop wayland x11 kde plasma plasmalogin sddm kcm gnome gdm cinnamon lightdm greetd tuigreet ly cosmic swaylock hyprlock gtklock waylock omarchy bitwarden polkit xfce"
   },
   {
     url: "/guides/tpm-keyring/",

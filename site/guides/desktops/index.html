@@ -42,7 +42,7 @@
         "description": "Exact PAM trigger behavior, KDE Plasma 6 KCM details, GNOME/GDM and COSMIC rules, Bitwarden polkit setup, and XFCE screensaver limits for irlume.",
         "url": "https://irlume.org/guides/desktops/",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-26",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -51,6 +51,8 @@
         "about": [
           "KDE Plasma 6 face unlock",
           "GNOME GDM face authentication",
+          "Hyprlock face unlock",
+          "Swaylock face unlock",
           "Bitwarden Linux polkit unlock",
           "Wayland lock screen face unlock"
         ]
@@ -168,7 +170,7 @@
                   <td>Wired and exercised in automated login-manager matrix tests.</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">Cinnamon, Swaylock, Hyprlock</td>
+                  <td class="td-strong">Cinnamon, Swaylock, Hyprlock, <code class="inline-code">gtklock</code>, <code class="inline-code">waylock</code></td>
                   <td>Empty Enter</td>
                   <td>IR unlocks login/lock; RGB-only webcams are permitted on dedicated live-session lockers in lit rooms.</td>
                 </tr>
@@ -190,6 +192,17 @@
               </tbody>
             </table>
           </div>
+
+          <h2 id="wayland-lockers">Wayland lockers: Hyprlock, Swaylock, gtklock, and waylock</h2>
+          <p>
+            Standalone Wayland screen lockers (<code class="inline-code">hyprlock</code>, <code class="inline-code">swaylock</code>, <code class="inline-code">gtklock</code>, and <code class="inline-code">waylock</code>) are classified in <code class="inline-code">irlume-common</code> as live-session <code class="inline-code">ScreenUnlock</code> services rather than cold login. Because your login keyring is already unlocked while the session is active, PAM stacks for these lockers use <code class="inline-code">sufficient</code> without keyring unsealing (<code class="inline-code">kr</code>).
+          </p>
+          <ul>
+            <li><strong>Trigger behavior:</strong> Press <strong>Enter</strong> with an empty password field to start one bounded face attempt (15-second max window); typing your password skips the camera and falls straight through to normal PAM password verification.</li>
+            <li><strong>Hyprlock and Omarchy:</strong> Standard <code class="inline-code">/etc/pam.d/hyprlock</code> stacks work directly with <code class="inline-code">pam_irlume.so</code>. On Omarchy systems that enable the dedicated <code class="inline-code">/etc/pam.d/omarchy-lock-face</code> lane via <code class="inline-code">omarchy-setup-security-face</code>, irlume detects that lane and yields the stock password lock stack so face misses do not spend extra <code class="inline-code">pam_faillock</code> strikes.</li>
+            <li><strong>Swaylock, gtklock, and waylock:</strong> Both <code class="inline-code">gtklock</code> and <code class="inline-code">waylock</code> declare their own PAM service names (<code class="inline-code">/etc/pam.d/gtklock</code> and <code class="inline-code">/etc/pam.d/waylock</code>) rather than reusing <code class="inline-code">swaylock</code>. On NixOS, enable them declaratively via <code class="inline-code">services.irlume.pam.services</code> (see the <a class="inline-link" href="../nixos/">NixOS guide</a>).</li>
+            <li><strong>RGB-only webcams on lockers:</strong> Machines without an infrared camera can still use RGB face unlock on dedicated live-session lockers in lit rooms, while cold login, GDM lock, COSMIC lock, <code class="inline-code">sudo</code>, Polkit, and keyring unsealing stay password-only.</li>
+          </ul>
 
           <h2 id="kcm">KDE Plasma 6 System Settings module (irlume-kcm)</h2>
           <p>
@@ -239,6 +252,7 @@ sudo irlume bitwarden setup --apply</code></pre>
           <div class="toc-title">On this page</div>
           <ul class="toc-list">
             <li><a href="#matrix">Login &amp; lock matrix</a></li>
+            <li><a href="#wayland-lockers">Wayland lockers</a></li>
             <li><a href="#kcm">KDE Plasma 6 KCM</a></li>
             <li><a href="#sudo-polkit">sudo &amp; Bitwarden</a></li>
           </ul>

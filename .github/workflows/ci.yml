@@ -874,6 +874,7 @@ jobs:
           set -euo pipefail
           python3 -B scripts/ci/check-site.py --check
           python3 -B scripts/ci/test-check-site.py
+          python3 -B scripts/ci/test-notify-indexnow.py
 
       - name: systemd boot-order contract (no host service changes)
         run: python3 scripts/test-systemd-boot-order.py

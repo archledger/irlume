@@ -317,6 +317,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Expand the `irlume.org` comparison matrix to 9 active Linux face
+  authentication tools (adding primary-source-verified Facelock v0.3.0 and Ward
+  v0.15.0 alongside cross-links in `llms.txt`, `llms-full.txt`, and local docs
+  search), add Wayland locker (`hyprlock`, `swaylock`, `gtklock`, `waylock`,
+  Omarchy) and measured hardware family notes, automate post-deploy IndexNow
+  notification (`.github/workflows/indexnow.yml`, `scripts/ci/notify-indexnow.py`),
+  and align the remaining Polkit policy `<vendor_url>` entries to
+  `https://irlume.org/`.
+
 - Retain the freshest validated post-AE-warmup RGB tail during the ADR-0048
   Face-AE ROI settle drain (`drain_pair_for_roi_settle`) via
   `RgbSession::discard_frame_retaining()` (bounded to `RGB_BURST = 5`,

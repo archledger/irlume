@@ -618,26 +618,27 @@ fn faces_added_camera_rows_state_calibration_and_connection() {
     let mut stale = camera_group("g3", &[("A", 2)], None);
     stale.stale = true;
     app.camera_groups = vec![calibrated, fittable, stale];
-    // Wide enough that no row wraps.
-    let area = Rect::new(0, 0, 160, 20);
+    // Wide enough that no row wraps even with the wide Faces Inspector split.
+    let area = Rect::new(0, 0, 220, 20);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw_profiles(f, area)).unwrap();
     let text = rendered(&term);
-    let first = row_with(&text, "added camera #1");
+    let left_col = |needle: &str| {
+        row_with(&text, needle)
+            .split('│')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+    };
+    let first = left_col("added camera #1");
     assert!(first.contains(" · calibrated · "), "{first}");
-    assert!(first.trim_end().ends_with(" · connected"), "{first}");
-    let second = row_with(&text, "added camera #2");
+    assert!(first.ends_with(" · connected"), "{first}");
+    let second = left_col("added camera #2");
     assert!(second.contains(" · uncalibrated · "), "{second}");
-    assert!(
-        second.trim_end().ends_with(" · not connected, selected"),
-        "{second}"
-    );
-    let third = row_with(&text, "added camera #3");
+    assert!(second.ends_with(" · not connected, selected"), "{second}");
+    let third = left_col("added camera #3");
     assert!(third.contains(" · no IR calibration · "), "{third}");
-    assert!(
-        third.trim_end().ends_with(" · connected, stale: re-add it"),
-        "{third}"
-    );
+    assert!(third.ends_with(" · connected, stale: re-add it"), "{third}");
     let fg = |needle: &str| {
         let y = text.lines().position(|line| line.contains(needle)).unwrap();
         // The "a" of "added camera".
@@ -1942,25 +1943,23 @@ fn diagnostics_offers_only_the_read_only_support_report() {
 
     app.on_key(KeyCode::Char('s'));
 
-    confirm_suspended_action(&mut app);
-    assert!(matches!(app.suspend, Some(Suspend::SupportReport)));
-    let source = include_str!("workers.rs");
-    let branch = source
-        .split("Suspend::SupportReport =>")
+    assert!(
+        matches!(app.confirm, Some((_, _, ConfirmAct::SupportReport))),
+        "Diagnostics [s] must confirm before opening SupportReportSheet"
+    );
+    let sheet_source = include_str!("sheets/support_report_sheet.rs");
+    let worker_fn = sheet_source
+        .split("fn generate_read_only_report_off_thread()")
         .nth(1)
-        .and_then(|tail| tail.split("Suspend::PcrlockMakePolicy").next())
-        .expect("support-report suspend branch");
-    assert!(branch.contains("create_read_only_default"));
-    assert!(!branch.contains("--probe"));
-    assert!(!branch.contains("trace"));
-    // The written path, with the home as `~`, and where to report, both
-    // from `support_report_created`.
-    assert!(branch.contains("canonicalize(&path)"));
-    assert!(branch.contains("support_report_created("));
-    assert!(branch.contains("&crate::where_to_report::display_homes()"));
-    assert!(branch.contains("print!(\"{printed}\")"));
-    assert!(branch.contains("self.log('✓', logged)"));
-    assert!(!branch.contains('\u{2014}'));
+        .and_then(|tail| tail.split("\n}\n").next())
+        .expect("support-report off-thread worker");
+    assert!(worker_fn.contains("create_read_only_default"));
+    assert!(!worker_fn.contains("--probe"));
+    assert!(!worker_fn.contains("trace"));
+    assert!(worker_fn.contains("canonicalize(&path)"));
+    assert!(worker_fn.contains("support_report_created("));
+    assert!(worker_fn.contains("display_homes()"));
+    assert!(!worker_fn.contains('\u{2014}'));
     // The TUI's report is made and described without a probe.
     let report_source = include_str!("../support_report.rs");
     let default_report = report_source
@@ -2228,33 +2227,32 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
 
     let faces_screen = draw_text_at(&app, 80, 24);
     assert!(
-        faces_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0] · pitch 4/6 [1,0,2,2,0,1]"),
-        "Faces card must render 6-bin pose spread line cleanly at 80x24:\n{faces_screen}"
+        faces_screen.contains("pose: Yaw ░█▒▒█░  4/6 · Pitch ▒░██░▒  4/6"),
+        "Faces card must render 6-segment visual pose heatbars cleanly at 80x24:\n{faces_screen}"
+    );
+    assert!(
+        !faces_screen.contains("[0,2,1,1,2,0]"),
+        "Faces card must replace raw integer arrays with visual heatbars:\n{faces_screen}"
     );
     assert_eq!(
-        faces_screen.matches("pose spread:").count(),
+        faces_screen.matches("pose:").count(),
         1,
-        "Older-daemon profile without 6-bin histograms must hide the pose spread line:\n{faces_screen}"
+        "Older-daemon profile without 6-bin histograms must hide the pose heatbar line:\n{faces_screen}"
     );
 
-    // At 90x24 (SIDEBAR_MIN_COLS = 90, inner content width = 62), fact_lines must
-    // wrap `pitch 4/6 [1,0,2,2,0,1]` whole onto an indented continuation line
-    // instead of clipping mid-array.
+    // At 90x24 (SIDEBAR_MIN_COLS = 90, inner content width = 62), the compact
+    // visual heatbar still fits cleanly without mid-axis truncation.
     let sidebar_screen = draw_text_at(&app, 90, 24);
     assert!(
-        sidebar_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0]"),
-        "90x24 Faces card must show full yaw spread:\n{sidebar_screen}"
+        sidebar_screen.contains("Yaw ░█▒▒█░  4/6") || sidebar_screen.contains("Yaw   ░█▒▒█░  4/6"),
+        "90x24 Faces card must show full yaw heatbar:\n{sidebar_screen}"
     );
     assert!(
-        sidebar_screen.contains("pitch 4/6 [1,0,2,2,0,1]"),
-        "90x24 Faces card must wrap full pitch spread without mid-array truncation:\n{sidebar_screen}"
-    );
-    assert!(
-        !sidebar_screen.contains("pose spread: yaw 4/6 [0,2,1,1,2,0] · pitch 4/6 [1,0,2,2,0,1]"),
-        "90x24 Faces card should wrap onto two lines at 62-col content width:\n{sidebar_screen}"
+        sidebar_screen.contains("Pitch ▒░██░▒  4/6"),
+        "90x24 Faces card must show full pitch heatbar:\n{sidebar_screen}"
     );
 
-    // Two-digit 30-scan counts must also render intact at both 80x24 and 90x24.
+    // Two-digit 30-scan counts render clean visual heatbars at both 80x24 and 90x24.
     let mut thirty = profile("Full30", &["s1"]);
     thirty.coverage = Some(ProfileCoverage {
         total_scans: 30,
@@ -2286,12 +2284,12 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
     for (w, h) in [(80, 24), (90, 24)] {
         let rendered = draw_text_at(&app_30, w, h);
         assert!(
-            rendered.contains("pose spread: yaw 3/6 [0,10,10,10,0,0]"),
-            "{w}x{h} must preserve two-digit yaw spread:\n{rendered}"
+            rendered.contains("Yaw ░███░░  3/6") || rendered.contains("Yaw   ░███░░  3/6"),
+            "{w}x{h} must preserve 30-scan yaw heatbar:\n{rendered}"
         );
         assert!(
-            rendered.contains("pitch 3/6 [0,0,10,10,10,0]"),
-            "{w}x{h} must preserve two-digit pitch spread:\n{rendered}"
+            rendered.contains("Pitch ░░███░  3/6"),
+            "{w}x{h} must preserve 30-scan pitch heatbar:\n{rendered}"
         );
     }
 
@@ -2353,8 +2351,8 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
     app_hidden.profiles = vec![zero_prof, legacy_pitch_prof];
     let hidden_screen = draw_text_at(&app_hidden, 80, 24);
     assert!(
-        !hidden_screen.contains("pose spread:"),
-        "zero-scan and legacy unclassified profiles must hide pose spread:\n{hidden_screen}"
+        !hidden_screen.contains("pose:"),
+        "zero-scan and legacy unclassified profiles must hide pose heatbars:\n{hidden_screen}"
     );
 
     let mut app_single_axis = test_app();
@@ -2364,15 +2362,15 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
     app_single_axis.profiles = vec![yaw_only_prof, pitch_only_prof];
     let single_axis_screen = draw_text_at(&app_single_axis, 80, 24);
     assert!(
-        single_axis_screen.contains("pose spread: yaw 4/6 [1,0,1,1,0,1]"),
-        "yaw-only profile must render yaw spread without pitch:\n{single_axis_screen}"
+        single_axis_screen.contains("pose: Yaw █░██░█  4/6"),
+        "yaw-only profile must render yaw heatbar without pitch:\n{single_axis_screen}"
     );
     assert!(
-        single_axis_screen.contains("pose spread: pitch 4/6 [0,1,1,1,1,0]"),
-        "pitch-only profile must render pitch spread without yaw:\n{single_axis_screen}"
+        single_axis_screen.contains("pose: Pitch ░████░  4/6"),
+        "pitch-only profile must render pitch heatbar without yaw:\n{single_axis_screen}"
     );
     assert!(
-        !single_axis_screen.contains("yaw 4/6 [1,0,1,1,0,1] · pitch"),
+        !single_axis_screen.contains("Yaw █░██░█  4/6 · Pitch"),
         "yaw-only profile must omit pitch separator:\n{single_axis_screen}"
     );
 

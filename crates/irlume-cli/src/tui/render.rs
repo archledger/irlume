@@ -450,6 +450,9 @@ impl App {
         self.setting_row_hits.borrow_mut().clear();
         self.page_row_hits.borrow_mut().clear();
         self.overlay_rect.set(None);
+        // Clear inspector hit geometry every frame so shrinking out of a wide
+        // split never leaves stale inspector bounds intercepting page scroll.
+        self.inspector_view.set((usize::MAX, Rect::default(), 0, 0));
         if self.activity_history_open && !self.dialog_open() {
             self.draw_activity_history(f);
             return;
@@ -486,7 +489,8 @@ impl App {
             || self.sections.is_some()
             || self.palette.is_some()
             || self.context_menu.is_some()
-            || self.page_context_menu.is_some();
+            || self.page_context_menu.is_some()
+            || self.active_sheet_open();
         if !has_overlay {
             self.draw_toast(f, main_pane);
         }
@@ -494,7 +498,13 @@ impl App {
             self.error_modal(f, err);
         } else if let Some((prompt, buf, pending)) = &self.input {
             let prompt = self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
-            self.draw_input_modal(f, &prompt, buf, pending.masked());
+            self.draw_input_modal(
+                f,
+                &prompt,
+                buf,
+                pending.masked(),
+                matches!(pending, Pending::EnrollName),
+            );
         } else if let Some((what, verb, act)) = &self.confirm {
             // Question in the body so a long target name isn't clipped by the
             // single-line border title.
@@ -570,12 +580,29 @@ impl App {
             self.draw_context_menu(f);
         } else if self.page_context_menu.is_some() && !self.dialog_open() {
             self.draw_page_context_menu(f);
+        } else if self.doctor_sheet.is_some() && !self.dialog_open() {
+            self.draw_doctor_sheet(f);
+        } else if self.camera_diag_sheet.is_some() && !self.dialog_open() {
+            self.draw_camera_diag_sheet(f);
+        } else if self.support_report_sheet.is_some() && !self.dialog_open() {
+            self.draw_support_report_sheet(f);
+        } else if self.logs_drawer.is_some() && !self.dialog_open() {
+            self.draw_logs_drawer(f);
+        } else if self.auth_test_sheet.is_some() && !self.dialog_open() {
+            self.draw_auth_test_sheet(f);
         }
     }
 
     /// Elevated floating modal for single-line text and masked passphrase entry
     /// using cursor-aware horizontal-scrolling `TextInput`.
-    pub(super) fn draw_input_modal(&self, f: &mut Frame, prompt: &str, buf: &str, masked: bool) {
+    pub(super) fn draw_input_modal(
+        &self,
+        f: &mut Frame,
+        prompt: &str,
+        buf: &str,
+        masked: bool,
+        is_enroll_wizard: bool,
+    ) {
         self.click_targets.borrow_mut().clear();
         self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
@@ -590,6 +617,7 @@ impl App {
         let desired_h = prompt_lines
             .saturating_add(4)
             .saturating_add(u16::from(show_lock_hint))
+            .saturating_add(u16::from(is_enroll_wizard))
             .saturating_add(2);
         let h = desired_h.min(bounds.height.max(1));
         let rect = Rect::new(
@@ -602,8 +630,13 @@ impl App {
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
         let theme = th();
+        let modal_title = if is_enroll_wizard {
+            " Enroll Face "
+        } else {
+            " Input "
+        };
         let mut blk = Block::bordered()
-            .title(" Input ")
+            .title(modal_title)
             .border_type(BorderType::Rounded)
             .border_style(theme.active_border_style())
             .padding(ratatui::widgets::Padding::horizontal(1))
@@ -616,6 +649,18 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        // Only show the 1-line wizard stepper when vertical slack remains so
+        // 80x24 webcam disclosure copy is never crowded out.
+        let show_stepper = is_enroll_wizard
+            && inner.height
+                >= prompt_lines
+                    .saturating_add(4)
+                    .saturating_add(u16::from(show_lock_hint));
+        let inner = if show_stepper {
+            widgets::render_wizard_header(f, inner, widgets::ENROLL_WIZARD_STEPS, 0)
+        } else {
+            inner
+        };
         let [prompt_area, _gap, input_area, hint_area, button_area] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(u16::from(inner.height >= 4)),
@@ -1816,6 +1861,7 @@ impl App {
     /// page is the readable copy. Returns whether every action row, and
     /// every row `required` names (a remedy with no key of its own), was
     /// drawn whole, so the page can keep its own copy of one the column cut.
+    #[cfg(test)]
     pub(super) fn draw_details_column(
         &self,
         f: &mut Frame,
@@ -2137,6 +2183,8 @@ impl App {
             // (ADR-0030 §1.2: Esc never quits).
             let (chip, code, label) = if self.enroll.is_some() {
                 ("esc", KeyCode::Esc, " cancel enrollment")
+            } else if self.running_daemon_sheet_open() {
+                ("esc", KeyCode::Esc, " cancel · q quit")
             } else if self.daemon_task_running() {
                 ("q", KeyCode::Char('q'), " quit · task keeps running")
             } else {
@@ -2507,7 +2555,15 @@ impl App {
         f.render_stateful_widget(bar, track, &mut state);
         let is_modal = matches!(
             kind,
-            ScrollbarKind::Dialog | ScrollbarKind::MoreActions | ScrollbarKind::ActivityHistory
+            ScrollbarKind::Dialog
+                | ScrollbarKind::MoreActions
+                | ScrollbarKind::ActivityHistory
+                | ScrollbarKind::DoctorSheet
+                | ScrollbarKind::DoctorDetail
+                | ScrollbarKind::CameraDiagSheet
+                | ScrollbarKind::SupportReportSheet
+                | ScrollbarKind::LogsDrawer
+                | ScrollbarKind::CommandPalette
         );
         let drag_target = if is_modal {
             DragTarget::ModalScrollbar {
@@ -3101,6 +3157,10 @@ pub(super) fn enrollment_progress_line(
     Line::from(spans)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "draws one enrollment screen panel from current view state"
+)]
 pub(super) fn draw_enrollment_panel(
     f: &mut Frame,
     area: Rect,
@@ -3109,6 +3169,7 @@ pub(super) fn draw_enrollment_panel(
     profile: &str,
     detail: String,
     guide: framing_viewfinder::Guide,
+    report: Option<&irlume_common::PositionReport>,
 ) {
     let bar_width = usize::from(area.width.saturating_sub(23).min(24));
     let progress = enrollment_progress_line(captured, total, bar_width);
@@ -3121,13 +3182,15 @@ pub(super) fn draw_enrollment_panel(
     } else {
         Line::raw(detail)
     };
-    if !framing_viewfinder::draw_stack(
+    if !framing_viewfinder::draw_stack_with_telemetry(
         f,
         area,
         cue.clone(),
         vec![progress.clone()],
         vec![profile.clone(), detail.clone()],
         guide,
+        report,
+        Some((captured, total)),
     ) {
         f.render_widget(
             Paragraph::new(vec![cue, progress, profile, detail]).wrap(Wrap { trim: false }),

@@ -367,12 +367,12 @@ impl App {
             )
         };
         // ADR-0030 §2: the Overview leads with the account's last face
-        // attempt, and the one recommended step stays on screen under it. A
-        // pane too short for every row at full spacing (`needed`; 13 rows at
-        // 80x24) sheds the blank rows, then the "Recommended method" label,
-        // before any row that carries content. Click targets take each row's
-        // final place.
-        let width = usize::from(area.width);
+        // attempt across the full pane width, and the one recommended step
+        // stays on screen under it. On wide viewports (`>= 90` content cols,
+        // i.e. `>= 118` terminal cols with sidebar) the area below the attempt
+        // banner splits into Status/CTA on the left and a scrollable System
+        // Summary & Recent Sign-ins Inspector on the right.
+        let full_width = usize::from(area.width);
         let rows = self.hub_rows();
         let show_checklist = self.simple_checklist_active() && area.height >= 16;
         let checklist_rows = if show_checklist { 4 } else { 0 };
@@ -381,9 +381,9 @@ impl App {
         };
         // The camera takes a row of its own only when the pane has one to
         // spare at full spacing.
-        let mut block = self.attempt_lines(width, false);
+        let mut block = self.attempt_lines(full_width, false);
         if needed(&block) < usize::from(area.height) {
-            block = self.attempt_lines(width, true);
+            block = self.attempt_lines(full_width, true);
         }
         let needed = needed(&block);
         let mut excess = needed.saturating_sub(usize::from(area.height));
@@ -399,6 +399,53 @@ impl App {
         let gap_before_action = keep();
         let method_label = keep();
         let overlay_open = self.any_overlay_open();
+
+        // Render the full-width attempt banner at the top when present, then
+        // split the remaining body on wide viewports so the attempt banner
+        // keeps full width while wide dashboards eliminate the right void.
+        let body_area = if let Some(block) = block {
+            let banner_lines: Vec<Line<'static>> = block
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let style = if index == 0 {
+                        Style::new()
+                    } else {
+                        Style::new().dim()
+                    };
+                    clip_line(Line::from(Span::styled(text, style)), full_width)
+                })
+                .collect();
+            let banner_h = u16::try_from(banner_lines.len())
+                .unwrap_or(0)
+                .min(area.height);
+            if banner_h > 0 {
+                f.render_widget(
+                    Paragraph::new(banner_lines),
+                    Rect::new(area.x, area.y, area.width, banner_h),
+                );
+            }
+            let skip = banner_h
+                .saturating_add(u16::from(gap_after_block))
+                .min(area.height);
+            Rect::new(
+                area.x,
+                area.y.saturating_add(skip),
+                area.width,
+                area.height.saturating_sub(skip),
+            )
+        } else {
+            area
+        };
+
+        let (left_area, inspector_area) =
+            self.wide_split_layout(body_area, 94, Self::DETAILS_COLUMN_WIDTH);
+        let area = Self::split_left_with_gutter(left_area, inspector_area.is_some());
+        let width = usize::from(area.width);
+        if let Some(right_area) = inspector_area {
+            let spec = self.overview_inspector_spec(scans, fails, warns);
+            self.draw_inspector_pane(f, right_area, spec);
+        }
 
         // Recommended method color: never style unknown or unconfirmed hardware
         // green (`th().ok`); pair unknown/unconfirmed states with a `◐` glyph.
@@ -418,19 +465,6 @@ impl App {
         };
 
         let mut lines = Vec::new();
-        if let Some(block) = block {
-            for (index, text) in block.into_iter().enumerate() {
-                let style = if index == 0 {
-                    Style::new()
-                } else {
-                    Style::new().dim()
-                };
-                lines.push(Line::from(Span::styled(text, style)));
-            }
-            if gap_after_block {
-                lines.push(Line::raw(""));
-            }
-        }
         lines.push(Line::from(Span::styled(
             format!("  {headline}"),
             Style::new().fg(color).add_modifier(Modifier::BOLD),
@@ -654,5 +688,198 @@ impl App {
             .map(|line| clip_line(line, width))
             .collect();
         f.render_widget(Paragraph::new(lines), area);
+    }
+
+    /// Wide-viewport right-hand System Summary & Recent Activity Inspector for
+    /// Overview (`>= 118` cols). Never opens cameras, never leaks listed camera
+    /// names into moved-unit attempts, and uses strictly plain-word ADR-0030 §5
+    /// vocabulary (zero scores, thresholds, or matcher terms).
+    fn overview_inspector_spec(
+        &self,
+        scans: usize,
+        fails: usize,
+        warns: usize,
+    ) -> widgets::InspectorSpec {
+        use widgets::InspectorItem;
+        let theme = th();
+        let service = if self.daemon_up {
+            ("running".to_string(), Style::new().fg(theme.ok))
+        } else {
+            use crate::commands::DaemonReach as R;
+            let (lbl, col) = match self.daemon_reach {
+                R::Starting => ("starting", theme.warn),
+                R::AccessDenied => ("access denied", theme.err),
+                R::Down | R::Running => ("stopped", theme.err),
+            };
+            (lbl.to_string(), Style::new().fg(col))
+        };
+        let sensor = if self.observed_ir_pair() {
+            (
+                "IR + RGB camera pair".to_string(),
+                Style::new().fg(theme.ok),
+            )
+        } else if self.observed_webcam_only() {
+            (
+                "RGB camera only (lock screen)".to_string(),
+                Style::new().fg(theme.warn),
+            )
+        } else if self.fp_present {
+            (
+                "fingerprint reader".to_string(),
+                Style::new().fg(theme.accent),
+            )
+        } else {
+            ("hardware unobserved".to_string(), theme.muted_style())
+        };
+        let profiles_val = if !self.profiles_loaded {
+            ("checking…".to_string(), Style::new().fg(theme.warn))
+        } else if self.profiles.is_empty() {
+            ("none enrolled".to_string(), theme.muted_style())
+        } else {
+            (
+                format!("{} profile(s), {scans} scan(s)", self.profiles.len()),
+                Style::new().fg(theme.ok),
+            )
+        };
+        let unknowns = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+        let checks_val = if fails > 0 {
+            (
+                format!("{fails} failed, {warns} advisory"),
+                Style::new().fg(theme.err),
+            )
+        } else if warns > 0 {
+            (format!("{warns} advisory"), Style::new().fg(theme.warn))
+        } else if unknowns > 0 {
+            let noun = if unknowns == 1 { "check" } else { "checks" };
+            (
+                format!("{unknowns} unknown {noun}"),
+                Style::new().fg(theme.warn),
+            )
+        } else if self.probes_landed {
+            ("all checks healthy".to_string(), Style::new().fg(theme.ok))
+        } else {
+            ("checks pending".to_string(), theme.muted_style())
+        };
+
+        let mut items = vec![
+            InspectorItem::Section("System summary".into()),
+            InspectorItem::Kv {
+                label: "account".into(),
+                value: printable(&self.user),
+                value_style: Style::new(),
+            },
+            InspectorItem::Kv {
+                label: "service".into(),
+                value: service.0,
+                value_style: service.1,
+            },
+            InspectorItem::Kv {
+                label: "hardware".into(),
+                value: sensor.0,
+                value_style: sensor.1,
+            },
+            InspectorItem::Kv {
+                label: "profiles".into(),
+                value: profiles_val.0,
+                value_style: profiles_val.1,
+            },
+            InspectorItem::Kv {
+                label: "checks".into(),
+                value: checks_val.0,
+                value_style: checks_val.1,
+            },
+        ];
+
+        if self.shows_attempts() {
+            items.push(InspectorItem::Blank);
+            items.push(InspectorItem::Section("Recent sign-ins".into()));
+            if let Some(attempts::AttemptsReply::Loaded(record)) = &self.attempts {
+                let mut auth_entries: Vec<&irlume_common::AttemptEntry> = record
+                    .cameras
+                    .iter()
+                    .flat_map(|bucket| bucket.attempts.iter())
+                    .filter(|entry| entry.kind == irlume_common::AttemptKind::Authenticate)
+                    .collect();
+                auth_entries.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| b.at.cmp(&a.at)));
+                auth_entries.truncate(5);
+                if auth_entries.is_empty() {
+                    items.push(InspectorItem::Text {
+                        line: Line::from(Span::styled(
+                            "  No sign-in attempts retained yet.",
+                            theme.muted_style(),
+                        )),
+                        indent: 2,
+                        action: None,
+                        required: false,
+                    });
+                } else {
+                    let now = self.wall_now();
+                    for entry in auth_entries {
+                        let when =
+                            attempts::relative_time(entry.at, now, &|at| self.utc_offset(at));
+                        let status = match entry.result {
+                            irlume_common::AttemptResult::Granted => "granted".to_string(),
+                            irlume_common::AttemptResult::Refused
+                            | irlume_common::AttemptResult::Failed => {
+                                format!(
+                                    "{}: {}",
+                                    attempts::outcome(entry.result),
+                                    attempts::cause_phrase(entry.cause)
+                                )
+                            }
+                        };
+                        let style = match entry.result {
+                            irlume_common::AttemptResult::Granted => Style::new().fg(theme.ok),
+                            irlume_common::AttemptResult::Refused => Style::new().fg(theme.warn),
+                            irlume_common::AttemptResult::Failed => Style::new().fg(theme.err),
+                        };
+                        let timing = entry
+                            .capture_ms
+                            .map_or_else(String::new, |ms| format!(" · {ms} ms"));
+                        items.push(InspectorItem::Kv {
+                            label: when,
+                            value: format!("{status}{timing}"),
+                            value_style: style,
+                        });
+                    }
+                }
+            } else {
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(
+                        "  Waiting for attempt history from daemon.",
+                        theme.muted_style(),
+                    )),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            }
+        }
+
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("Recent session activity".into()));
+        let recent = self.activity.recent_lines(3);
+        if recent.is_empty() {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Press Ctrl+K for commands or F4 for live details.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else {
+            for (icon, msg) in recent {
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(format!("  {icon} {msg}"), theme.muted_style())),
+                    indent: 4,
+                    action: None,
+                    required: false,
+                });
+            }
+        }
+
+        widgets::InspectorSpec::new(items).with_label_width(10)
     }
 }

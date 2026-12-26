@@ -38,10 +38,26 @@ impl App {
                 "Quit",
                 ConfirmAct::Quit,
             ));
+        } else if self.running_daemon_sheet_open() {
+            self.confirm = Some((
+                "A live camera diagnostic or authentication test is currently running. Quit the TUI now?\n\n\
+                 Leaving requests cancellation of the active camera session and closes this window."
+                    .into(),
+                "Quit",
+                ConfirmAct::Quit,
+            ));
         } else if self.daemon_task_running() {
             self.confirm = Some((
                 "A daemon task is currently running. Quit the TUI now?\n\n\
                  Leaving closes only this window; the daemon task continues running in the background."
+                    .into(),
+                "Quit",
+                ConfirmAct::Quit,
+            ));
+        } else if self.support_report_running() {
+            self.confirm = Some((
+                "A read-only support report is still being written. Quit the TUI now?\n\n\
+                 Leaving closes this window before the saved path is shown; wait a moment to confirm the report finished."
                     .into(),
                 "Quit",
                 ConfirmAct::Quit,
@@ -81,6 +97,7 @@ impl App {
                     if let Some(e) = &self.enroll {
                         e.stop.store(true, Ordering::Relaxed);
                     }
+                    self.close_active_sheets();
                     self.quit = true;
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
@@ -91,12 +108,13 @@ impl App {
             return;
         }
 
-        // Global Ctrl+K Command Palette toggle (when no blocking modal or active
-        // daemon/enrollment flow owns the screen).
+        // Global Ctrl+K Command Palette toggle (when no blocking modal, sheet,
+        // or active daemon/enrollment flow owns the screen).
         if ctrl
             && !alt
             && matches!(code, KeyCode::Char('k' | 'K'))
             && !self.blocking_modal_open()
+            && !self.active_sheet_open()
             && !self.daemon_task_running()
             && self.enroll.is_none()
         {
@@ -182,6 +200,7 @@ impl App {
             && self.palette.is_none()
             && self.context_menu.is_none()
             && self.page_context_menu.is_none()
+            && !self.active_sheet_open()
         {
             self.show_live = true;
             return;
@@ -283,17 +302,22 @@ impl App {
                     }
                 }
                 KeyCode::PageUp if !ctrl && !alt => {
+                    let step = self.palette_page_h.get().max(1);
                     if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = pal.selected.saturating_sub(6);
+                        pal.selected = pal.selected.saturating_sub(step);
                     }
                 }
                 KeyCode::PageDown if !ctrl && !alt => {
+                    let step = self.palette_page_h.get().max(1);
                     let count = self
                         .palette
                         .as_ref()
                         .map_or(0, |p| self.palette_entries(&p.query).len());
                     if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = pal.selected.saturating_add(6).min(count.saturating_sub(1));
+                        pal.selected = pal
+                            .selected
+                            .saturating_add(step)
+                            .min(count.saturating_sub(1));
                     }
                 }
                 KeyCode::Enter if !ctrl && !alt => {
@@ -364,6 +388,51 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        // Wave 3 in-TUI sheets own keyboard input while open (below blocking modals).
+        if !self.dialog_open() {
+            if self.doctor_sheet.is_some() {
+                self.handle_doctor_sheet_key(code, modifiers);
+                return;
+            }
+            if self.camera_diag_sheet.is_some() {
+                if !ctrl && !alt {
+                    self.handle_camera_diag_sheet_key(code);
+                }
+                return;
+            }
+            if self.support_report_sheet.is_some() {
+                if !ctrl && !alt {
+                    self.handle_support_report_sheet_key(code);
+                }
+                return;
+            }
+            if self.logs_drawer.is_some() {
+                self.handle_logs_drawer_key(code, modifiers);
+                return;
+            }
+            if self.auth_test_sheet.is_some() {
+                if !ctrl && !alt {
+                    self.handle_auth_test_sheet_key(code);
+                }
+                return;
+            }
+            // Keyboard scrolling for wide master-detail InspectorPane (`Alt+Up`/`Alt+Down`).
+            // Start from the clamped rendered offset and keep `inspector_view`
+            // in sync so consecutive key/wheel events before redraw accumulate.
+            if alt && !ctrl && matches!(code, KeyCode::Up | KeyCode::Down) {
+                let (screen, bounds, scroll, max) = self.inspector_view.get();
+                if screen == self.screen && max > 0 {
+                    let next = if code == KeyCode::Up {
+                        scroll.saturating_sub(1)
+                    } else {
+                        scroll.saturating_add(1).min(max)
+                    };
+                    self.inspector_scroll = next;
+                    self.inspector_view.set((screen, bounds, next, max));
+                    return;
+                }
+            }
         }
         // Explicit page focus owns page reading. Without it, keep Activity's
         // established PgUp/PgDn contract, including during a running operation.
@@ -545,12 +614,8 @@ impl App {
                         return;
                     }
                     match act {
-                        ConfirmAct::Quit => {
-                            if let Some(e) = &self.enroll {
-                                e.stop.store(true, Ordering::Relaxed);
-                            }
-                            self.quit = true;
-                        }
+                        // Handled ahead of the running-op gate at the top of `on_key_inner`.
+                        ConfirmAct::Quit => {}
                         // Async so the UI keeps animating; poll() logs the
                         // result (✓/error banner) and refreshes. map_confirm
                         // handles the Ok acks and PasswordForgotten.
@@ -626,6 +691,9 @@ impl App {
                             }
                         }
                         ConfirmAct::TestRecognition => self.test_recognition(),
+                        ConfirmAct::CameraDiagnostics => self.start_camera_diag_sheet(),
+                        ConfirmAct::SupportReport => self.start_support_report_sheet(),
+                        ConfirmAct::AuthTest => self.start_auth_test_sheet(),
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
@@ -966,9 +1034,11 @@ impl App {
         self.context_menu = None;
         self.page_context_menu = None;
         self.palette = None;
+        self.close_active_sheets();
         self.filter_bar = None;
         self.filter_bar_scroll.set(0);
         self.active_drag = None;
+        self.inspector_scroll = 0;
         self.screen = screen;
         self.sel = 0;
         // Fast diagnostics on entering Repair/Fingerprint (no slow profile
@@ -1001,6 +1071,9 @@ impl App {
         }
         if self.screen == SC_CAMERA_CONTROLS {
             self.refresh_settings();
+        }
+        if self.screen == SC_PAM {
+            self.refresh_pam_plan();
         }
         if self.screen == SC_REPAIR {
             self.repair_reveal.set(true);
@@ -1345,6 +1418,7 @@ impl App {
                 None => 0,
             };
             *cur = visible[next_pos];
+            self.inspector_scroll = 0;
             return;
         }
         let len = match self.screen {
@@ -1374,6 +1448,7 @@ impl App {
         } else {
             (((*cur as i32 + d) % n + n) % n) as usize
         };
+        self.inspector_scroll = 0;
     }
 
     /// Why a fixed-digit section is absent from the sidebar, in the terms
@@ -1431,6 +1506,7 @@ impl App {
                     SC_CAMERAS => self.cam_sel = target,
                     _ => self.sel = target,
                 }
+                self.inspector_scroll = 0;
             }
             return;
         }
@@ -1452,6 +1528,7 @@ impl App {
             _ => &mut self.sel,
         };
         *cur = if last { len.saturating_sub(1) } else { 0 };
+        self.inspector_scroll = 0;
     }
 
     pub(super) fn on_action(&mut self, code: KeyCode) {
@@ -1459,10 +1536,10 @@ impl App {
             && matches!(
                 (self.screen, code),
                 (_, KeyCode::Char('i'))
-                    | (SC_CAMERAS, KeyCode::Char('t' | 's' | 'a'))
+                    | (SC_CAMERAS, KeyCode::Char('t' | 's' | 'a' | 'd'))
                     | (SC_REPAIR, KeyCode::Char('l'))
                     | (SC_WELCOME | SC_PROFILES, KeyCode::Char('e'))
-                    | (SC_PROFILES, KeyCode::Char('a' | 'R'))
+                    | (SC_PROFILES, KeyCode::Char('a' | 'R' | 't'))
             )
         {
             self.set_error(crate::CAPTURE_BLOCKED);
@@ -1540,9 +1617,20 @@ impl App {
                 self.freshness.cycle_mut(Worker::Machine).invalidate();
                 self.freshness.cycle_mut(Worker::Apps).invalidate();
                 self.freshness.cycle_mut(Worker::Light).invalidate();
+                self.freshness.cycle_mut(Worker::PamPlan).invalidate();
                 self.request_probes();
                 self.refresh_heavy();
                 self.refresh_light();
+                self.refresh_pam_plan();
+            }
+            // Tier-aware live authentication test overlay on Faces (also
+            // reachable from any screen via Ctrl+K or F2; honors dual RGB+IR
+            // and IR-only sensor policy).
+            (SC_PROFILES, KeyCode::Char('t')) if self.caps.rgb => {
+                self.prompt_auth_test();
+            }
+            (SC_PROFILES, KeyCode::Char('t')) => {
+                self.set_error("No face camera is available on this system.");
             }
             // Welcome: start the uninstall challenge (capital U, so a stray
             // lower-case key can't begin it). The user must TYPE the word to
@@ -1661,24 +1749,14 @@ impl App {
                     self.log('·', "no check is selected to show");
                 }
             }
-            // View the face-auth journal to see WHY a check failed. `logs debug
-            // on` (a console step) adds per-stage tracing when a number is needed.
-            // Key is 'g'; 'v' is the global basic/all-tabs toggle (on_key).
+            // View the face-auth journal in-TUI via LogsDrawer (streaming journalctl
+            // off-thread with level/text filters and graceful confirmed sudo handoff
+            // only if the system journal reports permission denied).
             (SC_REPAIR, KeyCode::Char('w')) if self.advanced => {
-                self.log(
-                    '→',
-                    "sudo irlume logs: the daemon/PAM/keyring journal in one view",
-                );
-                self.log('·', "For bounded diagnostics use [T] Record Trace; review sensitive measurements before sharing.");
-                self.confirm = Some((
-                    "Show authentication logs as administrator? Debug logs may contain sensitive measurements. Nothing is changed.".into(),
-                    "Show logs", ConfirmAct::Sus(Suspend::Logs),
-                ));
+                self.open_logs_drawer();
             }
-            // Full `irlume doctor` readout: the complete authoritative dump,
-            // including the info-only lines the Repair checklist omits, for a
-            // bug report. Runs as the user (no sudo prompt); root-only lines
-            // say so.
+            // Full `irlume doctor` readout: elevated into the in-TUI interactive
+            // DoctorSheet (runs off-thread via doctor_report::Mode::Collect).
             (SC_REPAIR, KeyCode::Char('a')) if self.advanced => {
                 self.log('→', "irlume diag: TPM seal + PCR-drift readout (sudo adds envelope detail)");
                 self.suspend = Some(Suspend::Diag);
@@ -1691,8 +1769,7 @@ impl App {
                 ));
             }
             (SC_REPAIR, KeyCode::Char('d')) if self.advanced => {
-                self.log('→', "irlume doctor: the complete platform readout (it shows your account name)");
-                self.suspend = Some(Suspend::Doctor);
+                self.open_doctor_sheet();
             }
             // The same readout as root, for the checks irlumed answers only
             // to root (the TPM's firmware, lockout, storage keys and
@@ -1705,14 +1782,18 @@ impl App {
                 ));
             }
             (SC_REPAIR, KeyCode::Char('s')) => {
-                self.log(
-                    '→',
-                    "creating a read-only support report (no camera capture)…",
-                );
-                self.confirm = Some((
-                    "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
-                    "Create", ConfirmAct::Sus(Suspend::SupportReport),
-                ));
+                if self.support_report_bg.is_some() {
+                    self.start_support_report_sheet();
+                } else {
+                    self.log(
+                        '→',
+                        "creating a read-only support report (no camera capture)…",
+                    );
+                    self.confirm = Some((
+                        "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
+                        "Create", ConfirmAct::SupportReport,
+                    ));
+                }
             }
             // IR liveness self-test: the daemon root-gates it (the raw
             // measurements are a spoof-tuning oracle), so like every other root
@@ -1746,6 +1827,9 @@ impl App {
             }
             (SC_CAMERAS, KeyCode::Char('c')) => {
                 self.confirm = Some(("Inspect capture qualification? This opens camera controls when available; it does not capture frames. The result is a dated observation, not a live readiness guarantee.".into(), "Inspect", ConfirmAct::CameraQualification));
+            }
+            (SC_CAMERAS, KeyCode::Char('d')) => {
+                self.prompt_camera_diagnostics();
             }
             (SC_CAMERAS, KeyCode::Char('s')) => {
                 self.log('→', "sudo irlume ir-setup: set up the 850nm emitter; this writes to the camera (you'll be asked for your password)");
@@ -2549,6 +2633,19 @@ impl App {
             self.set_error(crate::CAPTURE_BLOCKED);
             return;
         }
+        // Elevate default human-facing F2 authentication test and single-run
+        // camera diagnostics into their confirmed in-TUI Wave 3 sheets while
+        // keeping `--concurrent` and `--compare-formats` CLI routes intact.
+        if invocation.values.is_empty() {
+            if invocation.action.args == ["auth", "test", "--events=jsonl", "--guidance=detailed"] {
+                self.prompt_auth_test();
+                return;
+            }
+            if invocation.action.args == ["camera", "diagnostics"] {
+                self.prompt_camera_diagnostics();
+                return;
+            }
+        }
         if let Some(field) = invocation.action.fields.get(invocation.values.len()) {
             self.input = Some((
                 field.label.into(),
@@ -2881,6 +2978,21 @@ impl App {
         {
             return;
         }
+        if let Some(drawer) = self.logs_drawer.as_mut() {
+            if drawer.filter_active {
+                self.pointer = None;
+                let mut cur = drawer.filter_cursor.get();
+                let changed = cur.paste(&mut drawer.filter_query, text, 128);
+                drawer.filter_cursor.set(cur);
+                if changed {
+                    drawer.clamp_view();
+                }
+            }
+            return;
+        }
+        if self.active_sheet_open() {
+            return;
+        }
         if let Some(pal) = self.palette.as_mut() {
             self.pointer = None;
             let mut cursor = self.palette_cursor.get();
@@ -2977,6 +3089,64 @@ impl App {
         if self.context_menu.is_some() || self.page_context_menu.is_some() {
             return;
         }
+        if self.doctor_sheet.is_some() {
+            if self
+                .overlay_rect
+                .get()
+                .is_some_and(|r| r.contains((col, row).into()))
+            {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    let step = if direction < 0 { -1 } else { 1 };
+                    if sheet.detail_rect.get().contains((col, row).into())
+                        && sheet.detail_max_scroll.get() > 0
+                    {
+                        sheet.scroll_detail_by(step);
+                    } else {
+                        sheet.scroll_by(step);
+                    }
+                }
+            }
+            return;
+        }
+        if self.camera_diag_sheet.is_some() {
+            if self
+                .overlay_rect
+                .get()
+                .is_some_and(|r| r.contains((col, row).into()))
+            {
+                if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                    sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+                }
+            }
+            return;
+        }
+        if self.support_report_sheet.is_some() {
+            if self
+                .overlay_rect
+                .get()
+                .is_some_and(|r| r.contains((col, row).into()))
+            {
+                if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+                }
+            }
+            return;
+        }
+        if self.logs_drawer.is_some() {
+            if self
+                .overlay_rect
+                .get()
+                .is_some_and(|r| r.contains((col, row).into()))
+            {
+                if let Some(drawer) = self.logs_drawer.as_mut() {
+                    drawer.scroll_by(if direction < 0 { -1 } else { 1 });
+                }
+            }
+            return;
+        }
+        if self.auth_test_sheet.is_some() {
+            return;
+        }
         let [_, _, body, activity, _] = self.frame_rows(area);
         if activity.contains((col, row).into()) {
             if direction < 0 {
@@ -2992,6 +3162,19 @@ impl App {
         }
         let (_, content) = self.body_split(body);
         if !content.contains((col, row).into()) {
+            return;
+        }
+        let (insp_screen, insp_bounds, insp_scroll, insp_max) = self.inspector_view.get();
+        if insp_screen == self.screen && insp_max > 0 && insp_bounds.contains((col, row).into()) {
+            let next = if direction < 0 {
+                insp_scroll.saturating_sub(1)
+            } else {
+                insp_scroll.saturating_add(1)
+            }
+            .min(insp_max);
+            self.inspector_scroll = next;
+            self.inspector_view
+                .set((insp_screen, insp_bounds, next, insp_max));
             return;
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
@@ -3011,14 +3194,20 @@ impl App {
             SC_PROFILES if self.active_filter_query().is_some() => {
                 let visible = self.filtered_face_row_indices();
                 if let Some(next) = Self::step_in_visible(&visible, self.sel, direction) {
-                    self.sel = next;
+                    if self.sel != next {
+                        self.sel = next;
+                        self.inspector_scroll = 0;
+                    }
                 }
                 return;
             }
             SC_CAMERAS if self.active_filter_query().is_some() => {
                 let visible = self.filtered_camera_indices();
                 if let Some(next) = Self::step_in_visible(&visible, self.cam_sel, direction) {
-                    self.cam_sel = next;
+                    if self.cam_sel != next {
+                        self.cam_sel = next;
+                        self.inspector_scroll = 0;
+                    }
                 }
                 return;
             }
@@ -3040,12 +3229,16 @@ impl App {
             }
             _ => return,
         };
+        let prev = *selected;
         *selected = if direction < 0 {
             selected.saturating_sub(1)
         } else {
             selected.saturating_add(1)
         }
         .min(len.saturating_sub(1));
+        if *selected != prev {
+            self.inspector_scroll = 0;
+        }
     }
 
     /// Begin a left-button drag on a scrollbar track or wide split divider, or
@@ -3175,6 +3368,57 @@ impl App {
                             self.sel = real;
                         }
                     }
+                    ScrollbarKind::Inspector => {
+                        let (screen, bounds, _, insp_max) = self.inspector_view.get();
+                        if screen == self.screen {
+                            let next = u16::try_from(pos).unwrap_or(u16::MAX).min(insp_max);
+                            self.inspector_scroll = next;
+                            self.inspector_view.set((screen, bounds, next, insp_max));
+                        }
+                    }
+                    ScrollbarKind::DoctorSheet => {
+                        if let Some(sheet) = self.doctor_sheet.as_mut() {
+                            let prev = sheet.selected;
+                            sheet.scroll = pos.min(max);
+                            sheet.selected = sheet.scroll;
+                            sheet.clamp_selection();
+                            if sheet.selected != prev {
+                                sheet.detail_scroll = 0;
+                            }
+                        }
+                    }
+                    ScrollbarKind::DoctorDetail => {
+                        if let Some(sheet) = self.doctor_sheet.as_mut() {
+                            sheet.detail_scroll = u16::try_from(pos)
+                                .unwrap_or(u16::MAX)
+                                .min(sheet.detail_max_scroll.get());
+                        }
+                    }
+                    ScrollbarKind::CameraDiagSheet => {
+                        if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                            sheet.scroll = u16::try_from(pos)
+                                .unwrap_or(u16::MAX)
+                                .min(sheet.max_scroll.get());
+                        }
+                    }
+                    ScrollbarKind::SupportReportSheet => {
+                        if let Some(sheet) = self.support_report_sheet.as_mut() {
+                            sheet.scroll = u16::try_from(pos)
+                                .unwrap_or(u16::MAX)
+                                .min(sheet.max_scroll.get());
+                        }
+                    }
+                    ScrollbarKind::LogsDrawer => {
+                        if let Some(drawer) = self.logs_drawer.as_mut() {
+                            drawer.following = pos >= max;
+                            drawer.scroll = pos.min(max);
+                            drawer.selected = drawer.scroll;
+                            drawer.clamp_view();
+                        }
+                    }
+                    ScrollbarKind::CommandPalette => {
+                        self.scroll_command_palette_to(pos.min(max));
+                    }
                 }
             }
             DragTarget::SplitDivider { container, .. } => {
@@ -3229,6 +3473,14 @@ impl App {
                     fb.input.click_to_place(scroll_cols, rel_col);
                 }
             }
+            TextFieldKind::LogsFilter => {
+                if let Some(drawer) = self.logs_drawer.as_mut() {
+                    drawer.filter_active = true;
+                    let mut cur = drawer.filter_cursor.get();
+                    cur.click_to_place(&drawer.filter_query, false, scroll_cols, rel_col);
+                    drawer.filter_cursor.set(cur);
+                }
+            }
         }
     }
 
@@ -3240,6 +3492,7 @@ impl App {
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.activity_history_open
+            || self.active_sheet_open()
             || self.enroll.is_some()
             || self.daemon_task_running()
         {
@@ -3563,6 +3816,36 @@ impl App {
         }
     }
 
+    /// Copy text (e.g. a saved report path or log line) via gated OSC 52.
+    /// When `echo_on_fallback` is false (used for raw journal log lines), a
+    /// clipboard fallback logs a short non-sensitive note rather than echoing
+    /// the raw line into Session Activity.
+    pub(super) fn copy_text_osc52(&mut self, label: &str, text: &str, echo_on_fallback: bool) {
+        let emitted = widgets::context_menu::copy_via_osc52(text);
+        #[cfg(test)]
+        if let Some(ref seq) = emitted {
+            self.clipboard_output.extend_from_slice(seq.as_bytes());
+        }
+        if emitted.is_some() {
+            self.log('✓', format!("copied {label}"));
+            self.show_toast(format!("Copied {label} to clipboard"), false);
+        } else if echo_on_fallback {
+            self.log('·', format!("{label}: {text}"));
+            self.show_toast(format!("Clipboard unavailable ({label} logged)"), false);
+        } else {
+            self.log(
+                '·',
+                format!(
+                    "clipboard unavailable; could not copy {label} (OSC 52 unsupported or > 512 B)"
+                ),
+            );
+            self.show_toast(
+                format!("Clipboard unavailable for {label} (OSC 52 unsupported or > 512 B)"),
+                false,
+            );
+        }
+    }
+
     /// Map a mouse click (or touchscreen tap, delivered as the same left-click)
     /// to an action: a sidebar row jumps to that screen, a footer chip or the
     /// first-run button replays its key. Clicks while a modal/flow owns the
@@ -3600,6 +3883,7 @@ impl App {
             || self.palette.is_some()
             || self.context_menu.is_some()
             || self.page_context_menu.is_some()
+            || self.active_sheet_open()
         {
             let target = self
                 .click_targets
@@ -3607,6 +3891,93 @@ impl App {
                 .iter()
                 .find_map(|(r, c)| r.contains((col, row).into()).then_some(*c));
             match target {
+                Some(Click::CloseSheet)
+                    if !self.dialog_open() && !self.running_daemon_sheet_open() =>
+                {
+                    if self.palette.is_some() {
+                        self.palette = None;
+                    } else {
+                        self.close_active_sheets();
+                    }
+                }
+                Some(Click::DoctorFilter(filter)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.set_filter(filter);
+                    }
+                }
+                Some(Click::DoctorRow(idx)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        if sheet.selected == idx {
+                            sheet.expanded = !sheet.expanded;
+                            sheet.detail_scroll = 0;
+                        } else {
+                            sheet.selected = idx;
+                            sheet.detail_scroll = 0;
+                            sheet.clamp_selection();
+                        }
+                    }
+                }
+                Some(Click::ScrollDoctorSheet(pos)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        let prev = sheet.selected;
+                        sheet.scroll = pos;
+                        sheet.selected = pos;
+                        sheet.clamp_selection();
+                        if sheet.selected != prev {
+                            sheet.detail_scroll = 0;
+                        }
+                    }
+                }
+                Some(Click::ScrollDoctorDetail(pos)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.detail_scroll = pos.min(sheet.detail_max_scroll.get());
+                    }
+                }
+                Some(Click::ScrollCameraDiagSheet(pos)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                        sheet.scroll = pos.min(sheet.max_scroll.get());
+                    }
+                }
+                Some(Click::ScrollSupportReportSheet(pos)) if !self.dialog_open() => {
+                    if let Some(sheet) = self.support_report_sheet.as_mut() {
+                        sheet.scroll = pos.min(sheet.max_scroll.get());
+                    }
+                }
+                Some(Click::SupportReportCopyPath) if !self.dialog_open() => {
+                    self.handle_support_report_sheet_key(KeyCode::Char('y'));
+                }
+                Some(Click::LogsLevel(level)) if !self.dialog_open() => {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.level_filter = level;
+                        drawer.clamp_view();
+                    }
+                }
+                Some(Click::LogsRow(idx)) if !self.dialog_open() => {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.following = false;
+                        drawer.selected = idx;
+                        drawer.clamp_view();
+                    }
+                }
+                Some(Click::LogsToggleFollow) if !self.dialog_open() => {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.toggle_follow();
+                    }
+                }
+                Some(Click::LogsSudoHandoff) if !self.dialog_open() => {
+                    self.prompt_sudo_logs_handoff();
+                }
+                Some(Click::ScrollLogsDrawer(pos)) if !self.dialog_open() => {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.following = false;
+                        drawer.scroll = pos;
+                        drawer.selected = pos;
+                        drawer.clamp_view();
+                    }
+                }
+                Some(Click::ScrollCommandPalette(pos)) if !self.dialog_open() => {
+                    self.scroll_command_palette_to(pos);
+                }
                 Some(Click::DialogKey(key)) => {
                     self.dialog_lock_hint = false;
                     self.on_key(key);
@@ -3809,7 +4180,29 @@ impl App {
                 | Click::ToggleInputReveal
                 | Click::ScrollDialog(_)
                 | Click::ScrollMoreActions(_)
-                | Click::ScrollActivityHistory(_) => {}
+                | Click::ScrollActivityHistory(_)
+                | Click::CloseSheet
+                | Click::DoctorFilter(_)
+                | Click::DoctorRow(_)
+                | Click::ScrollDoctorSheet(_)
+                | Click::ScrollDoctorDetail(_)
+                | Click::ScrollCameraDiagSheet(_)
+                | Click::ScrollSupportReportSheet(_)
+                | Click::SupportReportCopyPath
+                | Click::LogsLevel(_)
+                | Click::LogsRow(_)
+                | Click::LogsToggleFollow
+                | Click::LogsSudoHandoff
+                | Click::ScrollLogsDrawer(_)
+                | Click::ScrollCommandPalette(_) => {}
+                Click::ScrollInspector(pos) => {
+                    let (screen, bounds, _, max) = self.inspector_view.get();
+                    if screen == self.screen {
+                        let next = pos.min(max);
+                        self.inspector_scroll = next;
+                        self.inspector_view.set((screen, bounds, next, max));
+                    }
+                }
                 Click::ScrollCameraControls(pos) => {
                     let total = self.camera_controls_row_count();
                     if total > 0 {
@@ -3901,6 +4294,7 @@ impl App {
                             self.on_key(KeyCode::Enter);
                         } else {
                             self.repair_sel = i;
+                            self.inspector_scroll = 0;
                             self.repair_reveal.set(true);
                         }
                         self.repair_click = Some((col, row, self.now(), i));
@@ -3910,6 +4304,7 @@ impl App {
                             self.on_key(KeyCode::Enter);
                         } else {
                             self.cam_sel = i;
+                            self.inspector_scroll = 0;
                         }
                     }
                     // A second click on the selected row is Enter.
@@ -3918,6 +4313,7 @@ impl App {
                             self.on_key(KeyCode::Enter);
                         } else {
                             self.sel = i;
+                            self.inspector_scroll = 0;
                         }
                     }
                     _ => {}
@@ -4105,6 +4501,7 @@ impl App {
                 ("a", "Add Secondary Camera…"),
                 ("r", "Refresh Cameras"),
                 ("c", "Inspect Qualification"),
+                ("d", "Camera Diagnostics…"),
                 ("s", "Set Up Emitter…"),
                 ("p", "List Units"),
                 ("t", "Tune Capture…"),
@@ -4133,6 +4530,7 @@ impl App {
                 ("R", "Refresh Scans…"),
                 ("n", "Rename…"),
                 ("d", "Delete…"),
+                ("t", "Test Auth…"),
                 ("i", "Test Recognition (RGB)"),
                 ("enter", "Show or Hide Scans"),
             ],

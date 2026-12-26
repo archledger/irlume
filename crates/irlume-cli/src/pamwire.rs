@@ -1927,6 +1927,7 @@ fn read_wants() -> Wants {
 }
 
 /// One surface's planned change, for machine output.
+#[derive(Clone, Debug)]
 pub(crate) struct PlannedSurface {
     pub(crate) id: &'static str,
     pub(crate) role: &'static str,
@@ -2010,7 +2011,16 @@ fn greeter_recipe_for(
 /// a plan that walked a different set than the apply would describe changes
 /// that never happen, or miss ones that do.
 fn walk_surfaces(enable: bool, with_sudo: bool, with_polkit: bool, visit: &mut SurfaceVisitor<'_>) {
-    let wanted_now = wants();
+    walk_surfaces_with_wants(enable, with_sudo, with_polkit, wants(), visit);
+}
+
+fn walk_surfaces_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+    visit: &mut SurfaceVisitor<'_>,
+) {
     let Wants {
         face_lock,
         fp_keyring,
@@ -2104,17 +2114,97 @@ pub(crate) fn tokens_a_run_strands(enable: bool) -> Result<Vec<String>, String> 
     token::tokens_stranded_by(&dropping)
 }
 
+/// TUI read-only PAM plan preview with explicit NixOS and unreadable-stack
+/// reporting. Computed from caller-supplied [`Wants`] so it never reads the
+/// process-global `WANTS` / `CAPS` `OnceLock` or probes `/dev/video*`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PamPlanPreview {
+    pub(crate) surfaces: Vec<PlannedSurface>,
+    pub(crate) unreadable: Vec<&'static str>,
+    pub(crate) is_nixos: bool,
+}
+
 pub(crate) fn plan(enable: bool, with_sudo: bool, with_polkit: bool) -> Vec<PlannedSurface> {
+    plan_with_wants(enable, with_sudo, with_polkit, wants())
+}
+
+/// Pure/parameterized PAM wiring plan driven strictly by caller-supplied
+/// [`Wants`] (never consults process-global `WANTS`/`CAPS` `OnceLock` or opens
+/// camera nodes).
+pub(crate) fn plan_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+) -> Vec<PlannedSurface> {
     let mut out = Vec::new();
-    walk_surfaces(
+    walk_surfaces_with_wants(
         enable,
         with_sudo,
         with_polkit,
+        wanted_now,
         &mut |svc, role, wire, want, blocked| {
             out.push(plan_surface(svc, role, wire, enable && want, blocked));
         },
     );
     out
+}
+
+/// Read-only PAM plan preview for the TUI Login & Apps Inspector.
+///
+/// Honors NixOS declarative PAM management, surfaces unreadable `/etc/pam.d`
+/// stacks distinctly from `NotInstalled`, and uses only the caller's
+/// [`Wants`] without touching process-global `WANTS`/`CAPS` or camera nodes.
+pub(crate) fn preview_plan_with_wants(
+    enable: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    wanted_now: Wants,
+) -> PamPlanPreview {
+    if crate::nixos::host_is_nixos() {
+        return PamPlanPreview {
+            surfaces: Vec::new(),
+            unreadable: Vec::new(),
+            is_nixos: true,
+        };
+    }
+    let mut surfaces = Vec::new();
+    let mut unreadable = Vec::new();
+    walk_surfaces_with_wants(
+        enable,
+        with_sudo,
+        with_polkit,
+        wanted_now,
+        &mut |svc, role, wire, want, blocked| match wire_service_with(
+            svc,
+            enable && want,
+            &WireOpts {
+                apply: false,
+                silent: true,
+                ..WireOpts::default()
+            },
+            wire,
+        ) {
+            Ok(outcome) => surfaces.push(PlannedSurface {
+                id: service_name(svc.etc),
+                role,
+                change: outcome.change,
+                state: surface_state_for(svc),
+                want: enable && want,
+                face_blocked: blocked,
+                kept: outcome.unmet,
+                adjustable: outcome.adjustable,
+            }),
+            Err(_) => {
+                unreadable.push(service_name(svc.etc));
+            }
+        },
+    );
+    PamPlanPreview {
+        surfaces,
+        unreadable,
+        is_nixos: false,
+    }
 }
 
 /// One surface of a plan. `want` is whether this run wants irlume's lines in
@@ -2485,6 +2575,7 @@ fn apply_surface(
             .filter(|_| svc.vendor.is_some())
             .and_then(|state| state.split(' ').nth(2))
             .map(str::to_string),
+        silent: false,
     };
     let (change, error, kept) = match wire_service_with(svc, want, &opts, wire) {
         // Kept rather than changed as asked: updating irlume's lines would
@@ -2788,6 +2879,7 @@ fn act_holding_lock(
         adjust_jumps: adjust_jumps && origin == ScopeOrigin::Command,
         enabling: enable,
         expect_vendor: None,
+        silent: false,
     };
     if !apply {
         println!("[login] DRY RUN: showing what `--apply` would change (nothing is written):");
@@ -3308,6 +3400,9 @@ struct WireOpts {
     /// different one at the moment of reading refuses the surface, so the
     /// vendor copy a plan showed is the one the write uses.
     expect_vendor: Option<String>,
+    /// Suppress diagnostic stderr notes (used by background TUI read-only PAM
+    /// previews so stderr writes never corrupt the raw alternate screen).
+    silent: bool,
 }
 
 impl std::fmt::Display for WireOutcome {
@@ -3637,7 +3732,7 @@ fn wire_service_with(
             // should know their backup no longer describes the file.
             if bak.exists() {
                 if let Ok(bak_content) = read(&bak.to_string_lossy()) {
-                    if bak_content.trim() != base.trim() {
+                    if bak_content.trim() != base.trim() && !opts.silent {
                         eprintln!(
                             "[login] note: {} changed since irlume first wired it; keeping \
                              those changes and re-applying irlume's lines on top",

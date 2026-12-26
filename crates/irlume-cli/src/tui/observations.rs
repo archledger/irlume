@@ -535,8 +535,16 @@ impl App {
 
     pub(super) fn clear_source(&mut self, source: Source) {
         match source {
-            Source::Live => self.live = None,
-            Source::Health => self.health = None,
+            Source::Live => {
+                if self.live.take().is_some() {
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
+            }
+            Source::Health => {
+                if self.health.take().is_some() {
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
+            }
             Source::Preferences => {
                 self.preferences = None;
                 self.preferences_observed_at = None;
@@ -596,7 +604,10 @@ impl App {
                 self.pam_cache = PamCache::default();
             }
             Source::FingerprintReader => {
-                self.fp_known = false;
+                if self.fp_known {
+                    self.fp_known = false;
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
             }
             Source::Fingerprint => {
                 self.fp.enrolled.clear();
@@ -741,7 +752,10 @@ impl App {
                         .zip(health.ir_dev.as_deref())
                         .is_some_and(|(rgb, ir)| self.camera_choice(rgb, ir).is_some())
             });
-        self.caps = irlume_camera::Caps { rgb, ir_pair };
+        if self.caps.rgb != rgb || self.caps.ir_pair != ir_pair {
+            self.caps = irlume_camera::Caps { rgb, ir_pair };
+            self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+        }
     }
 
     pub(super) fn refresh_qualification(&mut self) {
@@ -1246,7 +1260,7 @@ impl App {
     }
 
     pub(super) fn background_idle(&self) -> bool {
-        self.op.is_none()
+        !self.daemon_task_running()
             && self.enroll.is_none()
             && self.input.is_none()
             && self.confirm.is_none()
@@ -1337,6 +1351,13 @@ impl App {
         }
         if self.attempts_refresh_due(now) {
             self.refresh_attempts();
+        }
+        if self.screen == SC_PAM
+            && self.pam_plan_load.is_none()
+            && self.freshness.cycle(Worker::PamPlan).pending()
+            && self.pam_plan_observations_usable()
+        {
+            self.refresh_pam_plan();
         }
         use irlume_common::live::LiveStage;
         let idle_stage = self
@@ -1660,6 +1681,7 @@ impl App {
         }
         self.freshness.cycle_mut(Worker::Machine).invalidate();
         self.freshness.cycle_mut(Worker::Apps).invalidate();
+        self.freshness.cycle_mut(Worker::PamPlan).invalidate();
         self.refresh_live();
         self.refresh_light();
         self.refresh_settings();
@@ -1667,6 +1689,9 @@ impl App {
         self.request_probes();
         self.refresh_heavy();
         self.refresh_attempts();
+        if self.screen == SC_PAM {
+            self.refresh_pam_plan();
+        }
     }
 
     /// Observe registered settings off the UI thread via `observe_settings()`
@@ -1798,6 +1823,88 @@ impl App {
             let _ = tx.send((generation, reply));
         });
         self.keyring_load = Some(rx);
+    }
+
+    /// Whether current daemon and hardware observations are complete enough to
+    /// preview a truthful PAM wiring plan without guessing `false` capabilities
+    /// (which would preview removing existing PAM lines while unobserved).
+    pub(super) fn pam_plan_observations_usable(&self) -> bool {
+        if self.is_nixos {
+            return true;
+        }
+        if !self.daemon_up
+            || self.health.is_none()
+            || !self.source_usable(Source::Machine)
+            || !self.source_usable(Source::Health)
+            || !self.source_usable(Source::FingerprintReader)
+            || !self.fp_known
+        {
+            return false;
+        }
+        if self.probes_landed && self.probes.fp_present.is_none() {
+            return false;
+        }
+        if self.capture_blocked() {
+            return false;
+        }
+        if self.health.as_ref().is_some_and(|h| h.rgb_dev.is_some())
+            && self.face_camera_presence().is_none()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Off-thread read-only PAM login wiring plan preview
+    /// (`pamwire::preview_plan_with_wants`). Driven strictly by TUI-observed
+    /// capabilities (`self.caps`, observed `probes.fp_present`, and observed
+    /// `probes.fp.method`) so it never consults process-global `OnceLock`
+    /// `WANTS`/`CAPS`, never opens `/dev/video*` nodes, and never runs on the
+    /// UI render thread.
+    pub(super) fn refresh_pam_plan(&mut self) {
+        if self.pam_plan_load.is_some() {
+            return;
+        }
+        if !self.pam_plan_observations_usable() {
+            // Keep pending so the preview dispatches automatically once
+            // daemon and camera/fingerprint observations become usable.
+            self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+            return;
+        }
+        self.freshness.cycle_mut(Worker::PamPlan).begin();
+        let (fp_available, method) = if self.probes_landed {
+            (
+                self.probes.fp_present == Some(true),
+                self.probes.fp.method.as_str(),
+            )
+        } else {
+            (
+                self.fp_present && self.fp.available,
+                self.fp.method.as_str(),
+            )
+        };
+        let is_fp_method = method.eq_ignore_ascii_case("fingerprint");
+        let is_face_method = method.eq_ignore_ascii_case("face");
+        let wants = crate::pamwire::Wants {
+            face_login: self.caps.ir_pair && !is_fp_method,
+            face_lock: self.caps.rgb && !is_fp_method,
+            fp_keyring: fp_available && !is_face_method,
+        };
+        let with_sudo = self.pam_cache.rows.iter().any(|(label, present, wired)| {
+            *present && *wired && label.eq_ignore_ascii_case("sudo")
+        });
+        let with_polkit = self.pam_cache.rows.iter().any(|(label, present, wired)| {
+            *present && *wired && label.to_ascii_lowercase().contains("polkit")
+        });
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("tui-pam-plan".into())
+            .spawn(move || {
+                let plan =
+                    crate::pamwire::preview_plan_with_wants(true, with_sudo, with_polkit, wants);
+                let _ = tx.send(plan);
+            });
+        self.pam_plan_load = Some(rx);
     }
 
     /// How long the cached Bitwarden state may be reused before the poll

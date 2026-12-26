@@ -26,6 +26,8 @@ fn inert_workers(app: &mut App) {
     app.settings_load = Some(r);
     let (_t, r) = mpsc::channel();
     app.reconnect_load = Some(r);
+    let (_t, r) = mpsc::channel();
+    app.pam_plan_load = Some(r);
 }
 
 fn app_with_user(user: &str) -> App {
@@ -185,6 +187,22 @@ fn test_app() -> App {
         more_actions_scroll: std::cell::Cell::new(0),
         more_actions_page_h: std::cell::Cell::new(8),
         palette_cursor: std::cell::Cell::new(TextCursor::default()),
+        palette_scroll: std::cell::Cell::new(0),
+        palette_page_h: std::cell::Cell::new(10),
+        palette_recent: Vec::new(),
+        inspector_scroll: 0,
+        inspector_view: std::cell::Cell::new((usize::MAX, Rect::default(), 0, 0)),
+        pam_plan: None,
+        pam_plan_load: None,
+        is_nixos: crate::nixos::host_is_nixos(),
+        doctor_sheet: None,
+        doctor_sheet_bg: None,
+        camera_diag_sheet: None,
+        support_report_sheet: None,
+        support_report_bg: None,
+        logs_drawer: None,
+        auth_test_sheet: None,
+        doctor_sheet_runner: Some(|_| Vec::new()),
         filter_bar: None,
         filter_bar_scroll: std::cell::Cell::new(0),
         clipboard_output: Vec::new(),
@@ -346,6 +364,15 @@ fn wait_enroll_done(app: &mut App) {
 /// the NEXT test's environment: a leaked worker reads IRLUME_SOCKET at
 /// request time and connects to whatever socket that test set up.
 fn drain_loads(app: &mut App) {
+    if let Some(drawer) = app.logs_drawer.as_mut() {
+        drawer.stop_and_reap();
+    }
+    if let Some(sheet) = app.camera_diag_sheet.as_ref() {
+        sheet.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(sheet) = app.auth_test_sheet.as_ref() {
+        sheet.cancel.store(true, Ordering::Relaxed);
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while (app.light_load.is_some()
         || app.backend.load.is_some()
@@ -358,7 +385,20 @@ fn drain_loads(app: &mut App) {
         || app.attempts_load.is_some()
         || app.settings_load.is_some()
         || app.v4l2_inspect_load.is_some()
-        || app.reconnect_load.is_some())
+        || app.reconnect_load.is_some()
+        || app.pam_plan_load.is_some()
+        || app.doctor_sheet.as_ref().is_some_and(|s| s.rx.is_some())
+        || app.doctor_sheet_bg.is_some()
+        || app
+            .camera_diag_sheet
+            .as_ref()
+            .is_some_and(|s| s.rx.is_some())
+        || app
+            .support_report_sheet
+            .as_ref()
+            .is_some_and(|s| s.rx.is_some())
+        || app.support_report_bg.is_some()
+        || app.auth_test_sheet.as_ref().is_some_and(|s| s.rx.is_some()))
         && std::time::Instant::now() < deadline
     {
         app.poll();
@@ -376,8 +416,40 @@ fn drain_loads(app: &mut App) {
             && app.attempts_load.is_none()
             && app.settings_load.is_none()
             && app.v4l2_inspect_load.is_none()
-            && app.reconnect_load.is_none(),
-        "background loads must finish before releasing the test socket"
+            && app.reconnect_load.is_none()
+            && app.pam_plan_load.is_none()
+            && app.doctor_sheet.as_ref().is_none_or(|s| s.rx.is_none())
+            && app.doctor_sheet_bg.is_none()
+            && app
+                .camera_diag_sheet
+                .as_ref()
+                .is_none_or(|s| s.rx.is_none())
+            && app
+                .support_report_sheet
+                .as_ref()
+                .is_none_or(|s| s.rx.is_none())
+            && app.support_report_bg.is_none()
+            && app.auth_test_sheet.as_ref().is_none_or(|s| s.rx.is_none()),
+        "background loads must finish before releasing the test socket (light={} backend={} tier={} probes={} profiles={} camera={} heavy={} keyring={} attempts={} settings={} v4l2={} reconnect={} pam_plan={} doctor={} doctor_bg={} cam_diag={} sr={} sr_bg={} auth={})",
+        app.light_load.is_some(),
+        app.backend.load.is_some(),
+        app.backend.tier_load.is_some(),
+        app.probes_load.is_some(),
+        app.profiles_load.is_some(),
+        app.camera_load.is_some(),
+        app.heavy_load.is_some(),
+        app.keyring_load.is_some(),
+        app.attempts_load.is_some(),
+        app.settings_load.is_some(),
+        app.v4l2_inspect_load.is_some(),
+        app.reconnect_load.is_some(),
+        app.pam_plan_load.is_some(),
+        app.doctor_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.doctor_sheet_bg.is_some(),
+        app.camera_diag_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.support_report_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
+        app.support_report_bg.is_some(),
+        app.auth_test_sheet.as_ref().is_some_and(|s| s.rx.is_some()),
     );
 }
 

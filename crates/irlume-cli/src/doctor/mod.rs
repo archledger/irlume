@@ -1168,6 +1168,29 @@ pub(crate) fn doctor_run(
     report: &mut crate::doctor_report::Report,
     args: &[String],
 ) -> std::process::ExitCode {
+    doctor_run_inner(report, args, None)
+}
+
+/// Passive, camera-free doctor collection for the in-TUI `DoctorSheet`.
+///
+/// Never opens `/dev/video*` nodes (`scan_nodes`, `select_pair`,
+/// `negotiated_stream`, and process-global `crate::caps()` are all bypassed in
+/// favor of the caller-supplied `ir_pair` observation), honoring `#187` and
+/// passive TUI invariants.
+pub(crate) fn doctor_run_passive_tui(
+    report: &mut crate::doctor_report::Report,
+    args: &[String],
+    ir_pair: bool,
+) -> std::process::ExitCode {
+    doctor_run_inner(report, args, Some(ir_pair))
+}
+
+fn doctor_run_inner(
+    report: &mut crate::doctor_report::Report,
+    args: &[String],
+    passive_ir_pair: Option<bool>,
+) -> std::process::ExitCode {
+    let passive_no_camera_open = passive_ir_pair.is_some();
     use crate::doctor_report::State;
     use irlume_common::secureboot;
     // --- platform / trust anchors ------------------------------------------
@@ -1416,139 +1439,163 @@ pub(crate) fn doctor_run(
     );
 
     // --- cameras -----------------------------------------------------------
-    dout!(
-        report,
-        "[doctor] camera nodes (classified by pixel format):"
-    );
-    let scan = irlume_camera::scan_nodes();
-    let nodes = scan.classified.clone();
-    // Capability, not identity: a consumer is told an IR node was classified,
-    // never which device it is. The human report below still names them, since
-    // a person debugging their own machine needs the path.
-    // The verdict is unchanged by #227: a node irlume cannot read is still a
-    // node it cannot use, so "nodes present, none readable" fails exactly as
-    // "no nodes" does. What changed is that the lines below now say which.
-    // One deliberate exception (#1069, Codex round 5): a no-records YUYV IR
-    // node hardened by the packaged udev rule is unreadable to this seat-user
-    // scan BECAUSE hardening succeeded; the daemon opens it as root, so it
-    // counts as the machine's IR capability when its own state proves the
-    // hardening (refused on permissions, in the USB identity table, and
-    // reading hardened).
-    let hardened_ir_present = scan.unreadable.iter().any(|u| {
-        hardened_ir_node_present(
-            u.errno,
-            irlume_camera::uvc_descriptor::usb_ids(&u.path).ok(),
-            irlume_camera::node_access::node_access(std::path::Path::new(&u.path)),
-        )
-    });
-    report.check(
-        "camera-nodes",
-        camera_nodes_state(
-            nodes.iter().any(|(_, r)| *r == irlume_camera::Role::Ir),
-            nodes.is_empty(),
-            hardened_ir_present,
-        ),
-    );
-    // "Could not look" is not "nothing there". Reporting a /dev that would not
-    // list as a machine with no cameras is the same mistake at one level up.
-    if let Some(why) = &scan.listing_error {
+    if passive_no_camera_open {
+        // Passive TUI mode: never open `/dev/video*` nodes directly inside the
+        // TUI process (honoring #187 and passive sheet invariants). Emit only
+        // zero-camera-open policy/sysfs/profile checks and explicit guidance to
+        // run live probes via Cameras [d] or `sudo irlume doctor`.
+        const PASSIVE_CAMERA_SKIP: &str =
+            "skipped in passive TUI view (never opens camera devices); use Cameras [d] or run `sudo irlume doctor` for live node and stream probes";
+        dout!(report, "[doctor] camera nodes: {PASSIVE_CAMERA_SKIP}");
+        report.check_detail("camera-nodes", State::Info, PASSIVE_CAMERA_SKIP);
+        dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
         dout!(
             report,
-            "  ⚠ {why}; whether this machine has camera nodes is unknown"
+            "[doctor] experimental split pairs: {}",
+            split::experimental_status_line()
         );
-    } else if nodes.is_empty()
-        && scan.unreadable.is_empty()
-        && scan.mc_centric.is_empty()
-        && scan.other.is_empty()
-    {
-        dout!(report, "  (no /dev/video* nodes on this machine)");
-    }
-    // #575: the census renders every video-adjacent node and every
-    // machine-level camera fact, each line carrying the evidence its
-    // classification keyed on. The pieces this replaces (the per-node loop,
-    // the IPU/bridge fallbacks, the grouped unreadable and MC-centric
-    // lines) each told one part of the story; the census is the whole
-    // answer to "broken, unusable class, or configuration", and it comes
-    // from the same single scan the capability check above read, so doctor
-    // classifies each node exactly once.
-    let census_entries = irlume_camera::census::census_from(&scan);
-    for entry in &census_entries {
-        dout!(report, "  {}", irlume_camera::census::render_line(entry));
-    }
-    if let Some(hint) = irlume_camera::census::split_pair_candidate_hint(&census_entries) {
-        dout!(report, "[doctor] {hint}");
-    }
-    dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
-    dout!(
-        report,
-        "[doctor] experimental split pairs: {}",
-        split::experimental_status_line()
-    );
-    if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
-        dout!(report, "{line}");
-    }
-
-    // --- IR node access for the no-records YUYV class (#1069) --------------
-    // A descriptor-attested YUYV IR camera without per-frame illumination
-    // records proves active IR from the burst's own alternation, and that
-    // proof is complete only while no non-root program can open the node
-    // (ADR-0031, amendment 2026-10-17). Report the device's real access
-    // state: a node still carrying the seat ACL keeps the proof inside the
-    // experimental opt-in. A successfully hardened node is one this scan
-    // cannot open as the seat user, so it lands in `unreadable`, not
-    // `classified`: both buckets are searched (Codex #1109 round 1). The
-    // class membership is keyed on the USB identity table the packaged udev
-    // rule ships, so this row names exactly the cameras it covers.
-    {
-        let mut entries: Vec<NodeAccessFact> = Vec::new();
-        for (path, role) in &scan.classified {
-            entries.push((
-                Some(*role),
-                irlume_camera::uvc_descriptor::usb_ids(path).ok(),
-                irlume_camera::node_access::node_access(std::path::Path::new(path)),
-                path.clone(),
-            ));
+        if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
+            dout!(report, "{line}");
         }
-        for unreadable in &scan.unreadable {
-            entries.push((
-                None,
-                irlume_camera::uvc_descriptor::usb_ids(&unreadable.path).ok(),
-                irlume_camera::node_access::node_access(std::path::Path::new(&unreadable.path)),
-                unreadable.path.clone(),
-            ));
-        }
-        let rows = ir_node_access_rows(entries, report);
-        for (_, detail) in &rows {
-            dout!(report, "[doctor] IR node access: {detail}");
-        }
-        let (state, detail) = if rows.is_empty() {
-            (
-                State::Info,
-                "no descriptor-attested YUYV IR camera without per-frame illumination \
-                 records on this machine"
-                    .to_string(),
+        report.check_detail("ir-node-access", State::Info, PASSIVE_CAMERA_SKIP);
+        selected_camera_profiles_check(report, None);
+        report.check_detail("ir-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
+        report.check_detail("rgb-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
+    } else {
+        dout!(
+            report,
+            "[doctor] camera nodes (classified by pixel format):"
+        );
+        let scan = irlume_camera::scan_nodes();
+        let nodes = scan.classified.clone();
+        // Capability, not identity: a consumer is told an IR node was classified,
+        // never which device it is. The human report below still names them, since
+        // a person debugging their own machine needs the path.
+        // The verdict is unchanged by #227: a node irlume cannot read is still a
+        // node it cannot use, so "nodes present, none readable" fails exactly as
+        // "no nodes" does. What changed is that the lines below now say which.
+        // One deliberate exception (#1069, Codex round 5): a no-records YUYV IR
+        // node hardened by the packaged udev rule is unreadable to this seat-user
+        // scan BECAUSE hardening succeeded; the daemon opens it as root, so it
+        // counts as the machine's IR capability when its own state proves the
+        // hardening (refused on permissions, in the USB identity table, and
+        // reading hardened).
+        let hardened_ir_present = scan.unreadable.iter().any(|u| {
+            hardened_ir_node_present(
+                u.errno,
+                irlume_camera::uvc_descriptor::usb_ids(&u.path).ok(),
+                irlume_camera::node_access::node_access(std::path::Path::new(&u.path)),
             )
-        } else {
-            (
-                ir_node_access_worst(&rows),
-                rows.iter()
-                    .map(|(_, detail)| detail.clone())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        };
-        report.check_detail("ir-node-access", state, detail);
-    }
+        });
+        report.check(
+            "camera-nodes",
+            camera_nodes_state(
+                nodes.iter().any(|(_, r)| *r == irlume_camera::Role::Ir),
+                nodes.is_empty(),
+                hardened_ir_present,
+            ),
+        );
+        // "Could not look" is not "nothing there". Reporting a /dev that would not
+        // list as a machine with no cameras is the same mistake at one level up.
+        if let Some(why) = &scan.listing_error {
+            dout!(
+                report,
+                "  ⚠ {why}; whether this machine has camera nodes is unknown"
+            );
+        } else if nodes.is_empty()
+            && scan.unreadable.is_empty()
+            && scan.mc_centric.is_empty()
+            && scan.other.is_empty()
+        {
+            dout!(report, "  (no /dev/video* nodes on this machine)");
+        }
+        // #575: the census renders every video-adjacent node and every
+        // machine-level camera fact, each line carrying the evidence its
+        // classification keyed on. The pieces this replaces (the per-node loop,
+        // the IPU/bridge fallbacks, the grouped unreadable and MC-centric
+        // lines) each told one part of the story; the census is the whole
+        // answer to "broken, unusable class, or configuration", and it comes
+        // from the same single scan the capability check above read, so doctor
+        // classifies each node exactly once.
+        let census_entries = irlume_camera::census::census_from(&scan);
+        for entry in &census_entries {
+            dout!(report, "  {}", irlume_camera::census::render_line(entry));
+        }
+        if let Some(hint) = irlume_camera::census::split_pair_candidate_hint(&census_entries) {
+            dout!(report, "[doctor] {hint}");
+        }
+        dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
+        dout!(
+            report,
+            "[doctor] experimental split pairs: {}",
+            split::experimental_status_line()
+        );
+        if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
+            dout!(report, "{line}");
+        }
 
-    // --- stream vs the Windows Hello minimums (#223) -----------------------
-    {
-        // deliberate camera probe: doctor's job is to inspect the hardware,
-        // and negotiating a stream format needs the node open. Foreground and
-        // occasional, not a refresh loop, so it is not the #187 shape.
-        let selected_pair = irlume_camera::select_pair();
-        selected_camera_profiles_check(report, selected_pair.as_ref());
-        selected_rgb_usb_streaming_check(report, selected_pair.as_ref());
-        selected_stream_minimum_checks(report, selected_pair);
+        // --- IR node access for the no-records YUYV class (#1069) --------------
+        // A descriptor-attested YUYV IR camera without per-frame illumination
+        // records proves active IR from the burst's own alternation, and that
+        // proof is complete only while no non-root program can open the node
+        // (ADR-0031, amendment 2026-10-17). Report the device's real access
+        // state: a node still carrying the seat ACL keeps the proof inside the
+        // experimental opt-in. A successfully hardened node is one this scan
+        // cannot open as the seat user, so it lands in `unreadable`, not
+        // `classified`: both buckets are searched (Codex #1109 round 1). The
+        // class membership is keyed on the USB identity table the packaged udev
+        // rule ships, so this row names exactly the cameras it covers.
+        {
+            let mut entries: Vec<NodeAccessFact> = Vec::new();
+            for (path, role) in &scan.classified {
+                entries.push((
+                    Some(*role),
+                    irlume_camera::uvc_descriptor::usb_ids(path).ok(),
+                    irlume_camera::node_access::node_access(std::path::Path::new(path)),
+                    path.clone(),
+                ));
+            }
+            for unreadable in &scan.unreadable {
+                entries.push((
+                    None,
+                    irlume_camera::uvc_descriptor::usb_ids(&unreadable.path).ok(),
+                    irlume_camera::node_access::node_access(std::path::Path::new(&unreadable.path)),
+                    unreadable.path.clone(),
+                ));
+            }
+            let rows = ir_node_access_rows(entries, report);
+            for (_, detail) in &rows {
+                dout!(report, "[doctor] IR node access: {detail}");
+            }
+            let (state, detail) = if rows.is_empty() {
+                (
+                    State::Info,
+                    "no descriptor-attested YUYV IR camera without per-frame illumination \
+                     records on this machine"
+                        .to_string(),
+                )
+            } else {
+                (
+                    ir_node_access_worst(&rows),
+                    rows.iter()
+                        .map(|(_, detail)| detail.clone())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            };
+            report.check_detail("ir-node-access", state, detail);
+        }
+
+        // --- stream vs the Windows Hello minimums (#223) -----------------------
+        {
+            // deliberate camera probe: doctor's job is to inspect the hardware,
+            // and negotiating a stream format needs the node open. Foreground and
+            // occasional, not a refresh loop, so it is not the #187 shape.
+            let selected_pair = irlume_camera::select_pair();
+            selected_camera_profiles_check(report, selected_pair.as_ref());
+            selected_rgb_usb_streaming_check(report, selected_pair.as_ref());
+            selected_stream_minimum_checks(report, selected_pair);
+        }
     }
 
     report_model_runtime_checks(report);
@@ -1901,9 +1948,10 @@ pub(crate) fn doctor_run(
     // no recorded ratio, so the personalized anti-print check never engages (new
     // IR enrollments fit it automatically). Nudge a re-enroll to activate it.
     // Secure/IR hardware only, and only when actually enrolled.
+    let ir_pair = passive_ir_pair.unwrap_or_else(|| crate::caps().ir_pair);
     report.check(
         "ir-calibration",
-        if !enrolled || !crate::caps().ir_pair {
+        if !enrolled || !ir_pair {
             // Not applicable on this machine or for this account; reported so a
             // consumer sees the check ran rather than silently vanishing.
             State::Info
@@ -1913,7 +1961,7 @@ pub(crate) fn doctor_run(
             State::Warn
         },
     );
-    if enrolled && !ir_ratio_calibrated && crate::caps().ir_pair {
+    if enrolled && !ir_ratio_calibrated && ir_pair {
         dout!(
             report,
             "[doctor] {user}'s face enrollment predates the per-user IR center/edge floor\n     \

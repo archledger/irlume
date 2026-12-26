@@ -21,6 +21,7 @@ mod launch;
 mod observations;
 mod polling;
 mod render;
+mod sheets;
 mod theme;
 mod ui_prefs;
 mod views;
@@ -31,6 +32,10 @@ use diagnostics::*;
 use freshness::{Freshness, RefreshCycle, Source, Worker};
 use observations::*;
 use render::*;
+use sheets::{
+    AuthTestSheet, CameraDiagSheet, DoctorFilter, DoctorSheet, LogLevelFilter, LogsDrawer,
+    SupportReportSheet,
+};
 use theme::{dim_backdrop, th};
 use widgets::{PageContextAction, PageContextMenu, PageContextMenuItem, TextCursor, TextInput};
 use workers::*;
@@ -300,6 +305,36 @@ enum Click {
     },
     /// Clear and close the active inline `/` / `Ctrl+F` filter bar.
     ClearFilter,
+    /// Jump the wide master-detail Inspector pane scroll offset via its scrollbar track.
+    ScrollInspector(u16),
+    /// Close the active non-destructive in-TUI sheet or palette via its `[×]` button.
+    CloseSheet,
+    /// Select a filter chip inside `DoctorSheet`.
+    DoctorFilter(DoctorFilter),
+    /// Select a row inside `DoctorSheet`.
+    DoctorRow(usize),
+    /// Jump the `DoctorSheet` scroll offset via its scrollbar track.
+    ScrollDoctorSheet(usize),
+    /// Jump the `DoctorSheet` detail pane scroll offset via its scrollbar track.
+    ScrollDoctorDetail(u16),
+    /// Jump the `CameraDiagSheet` scroll offset via its scrollbar track.
+    ScrollCameraDiagSheet(u16),
+    /// Jump the `SupportReportSheet` preview scroll offset via its scrollbar track.
+    ScrollSupportReportSheet(u16),
+    /// Copy the saved report path from `SupportReportSheet` via OSC 52.
+    SupportReportCopyPath,
+    /// Select a severity filter pill inside `LogsDrawer`.
+    LogsLevel(LogLevelFilter),
+    /// Select a log line inside `LogsDrawer`.
+    LogsRow(usize),
+    /// Toggle live follow/pause inside `LogsDrawer`.
+    LogsToggleFollow,
+    /// Trigger confirmed `sudo irlume logs` handoff from `LogsDrawer` on permission denied.
+    LogsSudoHandoff,
+    /// Jump the `LogsDrawer` scroll offset via its scrollbar track.
+    ScrollLogsDrawer(usize),
+    /// Jump the `Ctrl+K` Command Palette scroll offset via its scrollbar track.
+    ScrollCommandPalette(usize),
 }
 
 /// Identifies which inline text input field owns a click-to-place target.
@@ -309,6 +344,7 @@ pub(super) enum TextFieldKind {
     MoreActions,
     Palette,
     FilterBar,
+    LogsFilter,
 }
 
 /// Identifies which scrollable region a scrollbar drag controls.
@@ -321,6 +357,13 @@ pub(super) enum ScrollbarKind {
     CameraControls,
     CamerasList,
     FacesList,
+    Inspector,
+    DoctorSheet,
+    DoctorDetail,
+    CameraDiagSheet,
+    SupportReportSheet,
+    LogsDrawer,
+    CommandPalette,
 }
 
 /// Active left-button drag target for scrollbars and master-detail split dividers.
@@ -687,6 +730,13 @@ pub(super) enum PaletteAction {
     ResetSection(irlume_common::settings::SettingSection),
     IrPreflight,
     RestartDaemon,
+    OpenDoctorSheet,
+    OpenCameraDiagSheet,
+    OpenSupportReportSheet,
+    OpenLogsDrawer,
+    OpenAuthTestSheet,
+    ResetSplitRatio,
+    RefreshStatus,
 }
 
 /// Floating right-click context menu over a setting row.
@@ -837,17 +887,10 @@ enum Suspend {
     /// `irlume diag` in the cooked terminal: TPM seal + PCR-drift summary.
     /// Unprivileged (sudo adds envelope detail; the summary is useful alone).
     Diag,
-    /// The full `irlume doctor` text readout in the cooked terminal: the
-    /// complete authoritative dump (incl. the info-only lines the Repair
-    /// checklist omits). It shows the account name.
-    Doctor,
     /// `irlume doctor` as root (`sudo irlume doctor --user <user>`): its TPM
     /// checks come from irlumed's root-only requests, which a doctor run as
     /// the user reads as `unknown`. The CLI parity of `sudo irlume doctor`.
     DoctorAsRoot,
-    /// Create the ordinary share-safe support report in the current directory.
-    /// This route is deliberately read-only: no probe and no trace flags.
-    SupportReport,
     /// Refresh the systemd-pcrlock policy after a firmware/Secure Boot change
     /// so a Tier-2 seal keeps validating. Idempotent (re-predicts the current
     /// PCRs); a system operation, so it is root-gated and clearly labeled.
@@ -892,6 +935,12 @@ enum ConfirmAct {
     },
     /// Confirmed RGB face recognition test from a context menu.
     TestRecognition,
+    /// Confirmed in-TUI camera diagnostics sheet (`Request::CameraDiagnostics`).
+    CameraDiagnostics,
+    /// Confirmed in-TUI read-only support report creation (`SupportReportSheet`).
+    SupportReport,
+    /// Confirmed in-TUI tier-aware authentication test (`AuthTestSheet`).
+    AuthTest,
     /// Confirm leaving the TUI while a daemon task or guided enrollment is active.
     Quit,
 }
@@ -1833,6 +1882,42 @@ struct App {
     more_actions_page_h: std::cell::Cell<usize>,
     /// Cursor and horizontal scroll state for `Ctrl+K` Command Palette search.
     palette_cursor: std::cell::Cell<TextCursor>,
+    /// Current scroll offset and visible page height of `Ctrl+K` Command Palette.
+    palette_scroll: std::cell::Cell<usize>,
+    palette_page_h: std::cell::Cell<usize>,
+    /// MRU recently executed Command Palette actions (up to 4).
+    palette_recent: Vec<PaletteAction>,
+    /// Wide master-detail right-hand InspectorPane scroll offset & last rendered bounds.
+    inspector_scroll: u16,
+    inspector_view: std::cell::Cell<(usize, Rect, u16, u16)>,
+    /// Off-thread read-only PAM plan preview for wide Login & Apps Inspector.
+    pam_plan: Option<crate::pamwire::PamPlanPreview>,
+    pam_plan_load: Option<mpsc::Receiver<crate::pamwire::PamPlanPreview>>,
+    /// Cached once at startup so rendering never reads `/etc/os-release` per frame.
+    is_nixos: bool,
+    /// Active Wave 3 in-TUI elevated sheets & drawers.
+    doctor_sheet: Option<DoctorSheet>,
+    /// Detached background passive-doctor collector when `DoctorSheet` is
+    /// dismissed while still loading, preventing overlapping doctor sweeps.
+    doctor_sheet_bg: Option<(
+        String,
+        mpsc::Receiver<Vec<sheets::doctor_sheet::DoctorCheckRow>>,
+    )>,
+    camera_diag_sheet: Option<CameraDiagSheet>,
+    support_report_sheet: Option<SupportReportSheet>,
+    /// Detached background support-report receiver when the user hides the
+    /// sheet while generation is still running, so completion still logs & toasts
+    /// and re-opening reattaches instead of dropping it.
+    support_report_bg: Option<(
+        Instant,
+        mpsc::Receiver<Result<sheets::support_report_sheet::SupportReportOutcome, String>>,
+    )>,
+    logs_drawer: Option<LogsDrawer>,
+    auth_test_sheet: Option<AuthTestSheet>,
+    /// Test-only deterministic override for `DoctorSheet` collection so unit
+    /// tests never probe host systemd/filesystems.
+    #[cfg(test)]
+    doctor_sheet_runner: Option<fn(String) -> Vec<sheets::doctor_sheet::DoctorCheckRow>>,
     /// Inline `/` / `Ctrl+F` filter bar active on filterable screens.
     filter_bar: Option<FilterBarState>,
     /// Horizontal scroll column offset for the inline filter bar.
@@ -2177,6 +2262,23 @@ impl App {
             more_actions_scroll: std::cell::Cell::new(0),
             more_actions_page_h: std::cell::Cell::new(8),
             palette_cursor: std::cell::Cell::new(TextCursor::default()),
+            palette_scroll: std::cell::Cell::new(0),
+            palette_page_h: std::cell::Cell::new(10),
+            palette_recent: Vec::new(),
+            inspector_scroll: 0,
+            inspector_view: std::cell::Cell::new((usize::MAX, Rect::default(), 0, 0)),
+            pam_plan: None,
+            pam_plan_load: None,
+            is_nixos: crate::nixos::host_is_nixos(),
+            doctor_sheet: None,
+            doctor_sheet_bg: None,
+            camera_diag_sheet: None,
+            support_report_sheet: None,
+            support_report_bg: None,
+            logs_drawer: None,
+            auth_test_sheet: None,
+            #[cfg(test)]
+            doctor_sheet_runner: None,
             filter_bar: None,
             filter_bar_scroll: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -2592,16 +2694,64 @@ impl App {
                 .is_some_and(|e| e.session_merge.is_some())
     }
 
+    /// True when any Wave 3 in-TUI elevated sheet or drawer is open.
+    pub(super) fn active_sheet_open(&self) -> bool {
+        self.doctor_sheet.is_some()
+            || self.camera_diag_sheet.is_some()
+            || self.support_report_sheet.is_some()
+            || self.logs_drawer.is_some()
+            || self.auth_test_sheet.is_some()
+    }
+
+    /// True when an in-TUI camera diagnostic or authentication test sheet is
+    /// actively running a daemon/camera session.
+    pub(super) fn running_daemon_sheet_open(&self) -> bool {
+        self.camera_diag_sheet
+            .as_ref()
+            .is_some_and(CameraDiagSheet::is_running)
+            || self
+                .auth_test_sheet
+                .as_ref()
+                .is_some_and(AuthTestSheet::is_running)
+    }
+
+    /// True when a read-only support report is actively writing either inside
+    /// an open `SupportReportSheet` or detached in `self.support_report_bg`.
+    pub(super) fn support_report_running(&self) -> bool {
+        self.support_report_bg.is_some()
+            || self.support_report_sheet.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    sheets::support_report_sheet::SupportReportState::Generating { .. }
+                ) || s.rx.is_some()
+            })
+    }
+
+    /// Close any open Wave 3 sheet/drawer, cancelling and reaping any worker
+    /// process cleanly and preserving any in-flight passive doctor or
+    /// support-report generation in its background receiver.
+    pub(super) fn close_active_sheets(&mut self) {
+        self.dismiss_doctor_sheet();
+        self.camera_diag_sheet = None;
+        self.dismiss_support_report_sheet();
+        self.close_logs_drawer();
+        self.auth_test_sheet = None;
+    }
+
     /// Non-destructive read-only or navigation overlays that support both
     /// explicit `[×]` close buttons and safe outside-backdrop click dismissal.
+    /// Excludes actively running camera/auth sheets so stray outside clicks
+    /// never silently abort active camera work.
     pub(super) fn dismissible_overlay_open(&self) -> bool {
         !self.blocking_modal_open()
+            && !self.running_daemon_sheet_open()
             && (self.show_help
                 || self.more_actions.is_some()
                 || self.sections.is_some()
                 || self.palette.is_some()
                 || self.context_menu.is_some()
                 || self.page_context_menu.is_some()
+                || self.active_sheet_open()
                 || self.live_overlay_visible())
     }
 
@@ -2624,11 +2774,20 @@ impl App {
         }
     }
 
-    /// True when an explicit foreground daemon operation (`self.op`) or
-    /// on-demand camera diagnostics V4L2 inspect (`self.v4l2_inspect_load`)
-    /// is currently running.
+    /// True when an explicit foreground daemon operation (`self.op`),
+    /// on-demand camera diagnostics V4L2 inspect (`self.v4l2_inspect_load`),
+    /// `CameraDiagSheet`, or `AuthTestSheet` is currently running.
     pub(super) fn daemon_task_running(&self) -> bool {
-        self.op.is_some() || self.v4l2_inspect_load.is_some()
+        self.op.is_some()
+            || self.v4l2_inspect_load.is_some()
+            || self
+                .camera_diag_sheet
+                .as_ref()
+                .is_some_and(CameraDiagSheet::is_running)
+            || self
+                .auth_test_sheet
+                .as_ref()
+                .is_some_and(AuthTestSheet::is_running)
     }
 
     /// Whether the bottom Activity strip should occupy frame rows right now.
@@ -2786,5 +2945,6 @@ mod tests {
     include!("tui/simple_advanced_tests.rs");
     include!("tui/wave1_tests.rs");
     include!("tui/wave2_tests.rs");
+    include!("tui/wave3_tests.rs");
     include!("tui/camera_controls_tests.rs");
 }

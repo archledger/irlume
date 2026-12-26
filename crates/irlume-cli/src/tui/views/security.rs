@@ -680,35 +680,47 @@ impl App {
         let unknown = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
 
         // ---- details column ---------------------------------------------
-        // Drawn first, so the page knows whether the column holds the fix.
-        // An open check carries its fix under its row instead, so the fix's
-        // action row is drawn once.
+        // Drawn first via the scrollable InspectorPane so the page knows
+        // whether the column holds the fix. An open check carries its fix
+        // under its row instead, so the fix's action row is drawn once.
         let column_holds_fix = match details_area {
             Some(column) => {
-                let (lines, actions, manual) = match check {
+                use widgets::{InspectorItem, InspectorSpec};
+                let mut items = Vec::new();
+                match check {
                     Some(c) => {
                         let (details, actions, manual) =
                             repair_details(c, fail, !self.repair_expanded);
-                        let mut lines = vec![section(&c.label)];
-                        lines.extend(details);
-                        let actions: Vec<(usize, KeyCode)> = actions
-                            .into_iter()
-                            .map(|(row, key)| (row + 1, key))
-                            .collect();
-                        (lines, actions, manual.map(|row| row + 1))
+                        items.push(InspectorItem::Section(c.label.clone()));
+                        for (row_idx, line) in details.into_iter().enumerate() {
+                            let action = actions
+                                .iter()
+                                .find(|(r, _)| *r == row_idx)
+                                .map(|(_, key)| *key);
+                            let required = manual == Some(row_idx);
+                            items.push(InspectorItem::Text {
+                                line,
+                                indent: 2,
+                                action,
+                                required,
+                            });
+                        }
                     }
-                    None => (
-                        vec![Line::from(Span::styled(
-                            "  no check selected",
-                            Style::new().dim(),
-                        ))],
-                        Vec::new(),
-                        None,
-                    ),
-                };
+                    None => {
+                        items.push(InspectorItem::Text {
+                            line: Line::from(Span::styled(
+                                "  no check selected",
+                                Style::new().dim(),
+                            )),
+                            indent: 2,
+                            action: None,
+                            required: false,
+                        });
+                    }
+                }
                 // A manual instruction the column cuts is shown nowhere, so
                 // the page keeps `f`, which echoes it to Activity.
-                self.draw_details_column(f, column, lines, &actions, manual.as_slice())
+                self.draw_inspector_pane(f, column, InspectorSpec::new(items))
             }
             None => false,
         };
@@ -903,6 +915,13 @@ impl App {
     }
 
     pub(in crate::tui) fn draw_pam(&self, f: &mut Frame, area: Rect) {
+        let (left_area, inspector_area) =
+            self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH);
+        let area = Self::split_left_with_gutter(left_area, inspector_area.is_some());
+        if let Some(right_area) = inspector_area {
+            let spec = self.pam_plan_inspector_spec();
+            self.draw_inspector_pane(f, right_area, spec);
+        }
         let mut page_actions = Vec::new();
         let mut switch_targets = Vec::new();
         let mut lines = vec![
@@ -1227,5 +1246,215 @@ impl App {
         targets.extend(switch_targets);
         self.draw_page_paragraph(f, area, lines, &targets, None);
         self.register_page_row_hit(area, PageRowHit::LoginService);
+    }
+
+    /// Wide-viewport right-hand Live PAM Plan Preview Inspector powered by the
+    /// off-thread read-only `pamwire::preview_plan_with_wants` worker.
+    fn pam_plan_inspector_spec(&self) -> widgets::InspectorSpec {
+        use crate::pamwire::PlannedChange;
+        use widgets::InspectorItem;
+
+        let theme = th();
+        let mut items = vec![InspectorItem::Section("Live PAM plan preview".into())];
+        if let Some(plan) = &self.pam_plan {
+            let stale_or_refreshing = self.pam_plan_load.is_some()
+                || self.freshness.cycle(Worker::PamPlan).pending()
+                || !self.pam_plan_observations_usable();
+            if stale_or_refreshing {
+                let note = if self.pam_plan_observations_usable() {
+                    "  ◐ Previous preview (refreshing…)"
+                } else {
+                    "  ◐ Previous preview (waiting for current observations…)"
+                };
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(note, Style::new().fg(theme.warn))),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            }
+            if plan.is_nixos {
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(
+                        "  NixOS manages PAM declaratively via services.irlume (local PAM edits are disabled on this host).",
+                        Style::new().fg(theme.warn),
+                    )),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            } else {
+                let writes = plan.surfaces.iter().filter(|s| s.change.writes()).count();
+                let installed = plan
+                    .surfaces
+                    .iter()
+                    .filter(|s| !matches!(s.change, PlannedChange::NotInstalled))
+                    .count();
+                let already_correct = plan
+                    .surfaces
+                    .iter()
+                    .filter(|s| matches!(s.change, PlannedChange::AlreadyCorrect))
+                    .count();
+                let unreadable = plan.unreadable.len();
+
+                let summary = if installed == 0 && unreadable > 0 {
+                    format!(
+                        "Could not read {unreadable} PAM stack(s) without administrator privileges ({}); run sudo irlume login status to inspect.",
+                        plan.unreadable.join(", ")
+                    )
+                } else if installed == 0 {
+                    "No supported PAM login surfaces detected on this host.".to_string()
+                } else if writes > 0 {
+                    format!(
+                        "{writes} of {installed} detected login surface(s) would change on Wire."
+                    )
+                } else if unreadable == 0 && already_correct == installed {
+                    format!("All {installed} detected login surface(s) are already wired.")
+                } else if already_correct > 0 {
+                    let other = installed.saturating_sub(already_correct);
+                    format!(
+                        "{already_correct} of {installed} surface(s) already wired; {other} unchanged (not wanted, kept override, or missing anchor)."
+                    )
+                } else {
+                    format!(
+                        "{installed} detected surface(s): none would be written by Wire (not wanted by current method/hardware, kept override, or missing anchor)."
+                    )
+                };
+                let summary_style = if unreadable > 0 && installed == 0 {
+                    Style::new().fg(theme.warn)
+                } else {
+                    theme.muted_style()
+                };
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(format!("  {summary}"), summary_style)),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+                if unreadable > 0 && installed > 0 {
+                    items.push(InspectorItem::Text {
+                        line: Line::from(Span::styled(
+                            format!(
+                                "  ⚠ Unreadable without root: {}",
+                                plan.unreadable.join(", ")
+                            ),
+                            Style::new().fg(theme.warn),
+                        )),
+                        indent: 2,
+                        action: None,
+                        required: false,
+                    });
+                }
+                items.push(InspectorItem::Blank);
+                for surface in &plan.surfaces {
+                    if matches!(surface.change, PlannedChange::NotInstalled) {
+                        continue;
+                    }
+                    let (label, style) = match surface.change {
+                        PlannedChange::AlreadyCorrect => {
+                            ("● already wired", Style::new().fg(theme.ok))
+                        }
+                        PlannedChange::Wire => {
+                            ("+ wire in place (backup)", Style::new().fg(theme.accent))
+                        }
+                        PlannedChange::MaterializeOverride => {
+                            ("+ create /etc override", Style::new().fg(theme.accent))
+                        }
+                        PlannedChange::RewireOverride => {
+                            ("~ update override", Style::new().fg(theme.accent))
+                        }
+                        PlannedChange::KeepEditedOverride if surface.kept => {
+                            ("⚠ custom override kept", Style::new().fg(theme.warn))
+                        }
+                        PlannedChange::KeepEditedOverride => {
+                            ("● custom override kept", Style::new().fg(theme.ok))
+                        }
+                        PlannedChange::RemoveOverride | PlannedChange::RestoreBackup => {
+                            ("- restore original", Style::new().fg(theme.warn))
+                        }
+                        PlannedChange::StripInPlace => {
+                            ("- remove irlume lines", Style::new().fg(theme.warn))
+                        }
+                        PlannedChange::NoAnchor => {
+                            ("⚠ no PAM anchor found", Style::new().fg(theme.warn))
+                        }
+                        PlannedChange::NotWired => ("○ not wired", theme.muted_style()),
+                        PlannedChange::NotInstalled => continue,
+                    };
+                    let suffix = if surface.face_blocked {
+                        " (blocked by remote seats)"
+                    } else {
+                        ""
+                    };
+                    items.push(InspectorItem::Kv {
+                        label: surface.id.to_string(),
+                        value: format!("{label}{suffix}"),
+                        value_style: style,
+                    });
+                }
+                for name in &plan.unreadable {
+                    items.push(InspectorItem::Kv {
+                        label: (*name).to_string(),
+                        value: "◐ unreadable (needs root)".to_string(),
+                        value_style: Style::new().fg(theme.warn),
+                    });
+                }
+            }
+        } else if self.pam_plan_load.is_some() {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Inspecting PAM surfaces (read-only)…",
+                    Style::new().fg(theme.warn),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else if !self.pam_plan_observations_usable() {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  PAM plan preview unavailable until daemon and hardware observations are current.",
+                    Style::new().fg(theme.warn),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  PAM preview pending; read-only and never modifies files.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        }
+
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("Fail-safe guarantee".into()));
+        items.push(InspectorItem::Text {
+            line: Line::from(Span::styled(
+                "  Password login always remains available as a fallback. No lockout can occur.",
+                Style::new().fg(theme.ok),
+            )),
+            indent: 2,
+            action: None,
+            required: false,
+        });
+        if !self.pam_plan.as_ref().is_some_and(|p| p.is_nixos) {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Every change writes a reversible transaction; [x] Un-wire restores the previous state.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        }
+
+        widgets::InspectorSpec::new(items).with_label_width(14)
     }
 }

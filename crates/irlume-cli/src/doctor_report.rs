@@ -58,10 +58,21 @@ pub struct Check {
     pub detail: Option<String>,
 }
 
+/// A human `dout!` line recorded during [`Report::new_collecting_notes`] with
+/// its position in [`Report::checks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    /// Number of structured checks already pushed when this note was emitted.
+    pub after_checks: usize,
+    pub text: String,
+}
+
 /// Collects check results during a `doctor` run.
 pub struct Report {
     mode: Mode,
     checks: Vec<Check>,
+    record_notes: bool,
+    notes: Vec<Note>,
 }
 
 impl Report {
@@ -69,11 +80,37 @@ impl Report {
         Report {
             mode,
             checks: Vec::new(),
+            record_notes: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Collect structured checks and non-check `dout!` diagnostic lines without
+    /// printing anything to stdout (used by the in-TUI `DoctorSheet`).
+    pub fn new_collecting_notes() -> Self {
+        Report {
+            mode: Mode::Collect,
+            checks: Vec::new(),
+            record_notes: true,
+            notes: Vec::new(),
         }
     }
 
     pub fn human(&self) -> bool {
         self.mode == Mode::Human
+    }
+
+    pub fn collects_notes(&self) -> bool {
+        self.record_notes
+    }
+
+    pub fn push_note(&mut self, line: String) {
+        if self.record_notes {
+            self.notes.push(Note {
+                after_checks: self.checks.len(),
+                text: line,
+            });
+        }
     }
 
     /// Record one check. Call this next to the line that reports it, so the two
@@ -113,6 +150,10 @@ impl Report {
 
     pub fn into_checks(self) -> Vec<Check> {
         self.checks
+    }
+
+    pub fn into_checks_and_notes(self) -> (Vec<Check>, Vec<Note>) {
+        (self.checks, self.notes)
     }
 
     /// How the run ended: warnings and failures, the two states a script or a
@@ -212,12 +253,15 @@ fn without_camera_nodes(text: &str) -> String {
     out
 }
 
-/// Print a `doctor` line, unless this run is collecting for the machine report.
+/// Print a `doctor` line, unless this run is collecting for the machine report
+/// (or recording non-check notes for the in-TUI `DoctorSheet`).
 #[macro_export]
 macro_rules! dout {
     ($report:expr, $($arg:tt)*) => {
         if $report.human() {
             println!($($arg)*);
+        } else if $report.collects_notes() {
+            $report.push_note(format!($($arg)*));
         }
     };
 }

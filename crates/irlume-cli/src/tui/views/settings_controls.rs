@@ -1142,6 +1142,7 @@ impl App {
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.activity_history_open
+            || self.active_sheet_open()
             || self.enroll.is_some()
             || self.daemon_task_running()
         {
@@ -1149,119 +1150,29 @@ impl App {
         }
         self.context_menu = None;
         self.action_focus = None;
+        self.palette_scroll.set(0);
         self.palette = Some(CommandPaletteState::default());
     }
 
-    /// Build live filtered Command Palette entries for `query`.
+    /// Build live filtered Command Palette entries for `query` using the Wave 3
+    /// fuzzy categorized matcher.
     pub(in crate::tui) fn palette_entries(
         &self,
         query: &str,
     ) -> Vec<(String, String, PaletteAction)> {
-        let needle = query.trim().to_ascii_lowercase();
-        let mut all: Vec<(String, String, String, PaletteAction)> = Vec::new();
-        let camera_available = self.camera_controls_available();
-
-        // Direct actions
-        if camera_available {
-            all.push((
-                "Inspect Live RGB V4L2 Controls".into(),
-                "Camera Controls · camera diagnostics (asks first; restores on close)".into(),
-                "inspect v4l2 rgb controls probe camera diagnostics".into(),
-                PaletteAction::InspectV4l2,
-            ));
-            all.push((
-                "Reset Camera Controls to Defaults".into(),
-                "sudo irlume config reset --section camera --yes".into(),
-                "reset defaults camera controls settings.conf".into(),
-                PaletteAction::ResetSection(SettingSection::Camera),
-            ));
-        }
-        all.push((
-            "Reset Settings to Defaults".into(),
-            "sudo irlume config reset --section settings --yes".into(),
-            "reset defaults settings preferences settings.conf".into(),
-            PaletteAction::ResetSection(SettingSection::Settings),
-        ));
-        all.push((
-            "Check IR-Only Readiness (Preflight)".into(),
-            "camera-free experimental IR prerequisites".into(),
-            "ir-only preflight readiness sensor auth".into(),
-            PaletteAction::IrPreflight,
-        ));
-        all.push((
-            if self.restart_needed {
-                "Restart irlumed Daemon (recommended now)".into()
-            } else {
-                "Restart irlumed Daemon".into()
-            },
-            "sudo systemctl restart irlumed".into(),
-            "restart daemon irlumed service reload".into(),
-            PaletteAction::RestartDaemon,
-        ));
-
-        // All registered settings from `ALL_SETTINGS` (omit camera controls when
-        // this host has no camera hardware).
-        for def in ALL_SETTINGS {
-            if def.section() == SettingSection::Camera && !camera_available {
-                continue;
-            }
-            let sec_label = if def.section() == SettingSection::Camera {
-                "Camera Controls"
-            } else {
-                "Preferences"
-            };
-            let title = format!("{} ({})", setting_label(def.key), def.key.as_str());
-            let detail = format!("{sec_label} · {}", setting_short_desc(def.key));
-            let haystack = format!(
-                "{} {} {} {:?} {}",
-                def.key.as_str(),
-                setting_label(def.key),
-                def.env_var.unwrap_or(""),
-                def.category,
-                setting_short_desc(def.key)
-            )
-            .to_ascii_lowercase();
-            all.push((title, detail, haystack, PaletteAction::JumpSetting(def.key)));
-        }
-
-        // Screen jumps
-        for &screen in &self.visible {
-            let title = format!("Go to {}", self.screen_title(screen));
-            let digit_hint = section_digit(screen)
-                .map(|d| format!("Screen [{d}]"))
-                .unwrap_or_else(|| "Screen".into());
-            let haystack = format!(
-                "go to jump screen {} {}",
-                self.screen_title(screen),
-                SCREENS[screen]
-            )
-            .to_ascii_lowercase();
-            all.push((
-                title,
-                digit_hint,
-                haystack,
-                PaletteAction::GotoScreen(screen),
-            ));
-        }
-
-        all.into_iter()
-            .filter(|(title, detail, haystack, _)| {
-                if needle.is_empty() {
-                    return true;
-                }
-                needle.split_whitespace().all(|tok| {
-                    haystack.contains(tok)
-                        || title.to_ascii_lowercase().contains(tok)
-                        || detail.to_ascii_lowercase().contains(tok)
-                })
-            })
-            .map(|(title, detail, _, action)| (title, detail, action))
+        let (matches, _) = self.palette_matches(query);
+        matches
+            .into_iter()
+            .map(|m| (m.item.title, m.item.preview, m.item.action))
             .collect()
     }
 
-    /// Execute a Command Palette action.
+    /// Execute a Command Palette action. Closes any active sheet first so two
+    /// sheets can never stack, and records the action in MRU `Recent` only
+    /// after availability/guard checks pass.
     pub(in crate::tui) fn execute_palette_action(&mut self, action: PaletteAction) {
         self.palette = None;
+        self.close_active_sheets();
         match action {
             PaletteAction::GotoScreen(screen) => {
                 if !self.visible.contains(&screen)
@@ -1280,6 +1191,7 @@ impl App {
                     self.show_toast_kind(msg, ToastKind::Warn);
                     return;
                 }
+                self.record_palette_recent(action);
                 self.enter_screen(screen);
             }
             PaletteAction::JumpSetting(key) => {
@@ -1301,6 +1213,7 @@ impl App {
                     self.show_toast_kind(msg, ToastKind::Warn);
                     return;
                 }
+                self.record_palette_recent(action);
                 // Switch screen first so any active inline filter bar is
                 // cleared before resolving the target setting index.
                 self.enter_screen(target_screen);
@@ -1336,22 +1249,73 @@ impl App {
                     self.show_toast_kind(msg, ToastKind::Warn);
                     return;
                 }
+                self.record_palette_recent(action);
                 if self.screen != SC_CAMERA_CONTROLS {
                     self.enter_screen(SC_CAMERA_CONTROLS);
                 }
                 self.open_v4l2_inspect_confirm();
             }
             PaletteAction::ResetSection(section) => {
+                self.record_palette_recent(action);
                 self.request_setting_reset(ConfigResetTarget::Section(section));
             }
             PaletteAction::IrPreflight => {
+                self.record_palette_recent(action);
                 self.prepare_action(actions::Invocation {
                     action: &actions::SENSOR_PREFLIGHT,
                     values: Vec::new(),
                 });
             }
             PaletteAction::RestartDaemon => {
+                self.record_palette_recent(action);
                 self.open_restart_daemon_confirm();
+            }
+            PaletteAction::OpenDoctorSheet => {
+                self.record_palette_recent(action);
+                self.open_doctor_sheet();
+            }
+            PaletteAction::OpenCameraDiagSheet => {
+                if !self.capture_blocked() {
+                    self.record_palette_recent(action);
+                }
+                self.prompt_camera_diagnostics();
+            }
+            PaletteAction::OpenSupportReportSheet => {
+                self.record_palette_recent(action);
+                if self.support_report_bg.is_some() {
+                    self.start_support_report_sheet();
+                } else {
+                    self.log(
+                        '→',
+                        "irlume support-report: read-only report (no camera capture; review before sharing)",
+                    );
+                    self.confirm = Some((
+                        "Create a support report in the current directory? No camera capture is performed. Inspect the report before sharing.".into(),
+                        "Create",
+                        ConfirmAct::SupportReport,
+                    ));
+                }
+            }
+            PaletteAction::OpenLogsDrawer => {
+                self.record_palette_recent(action);
+                self.open_logs_drawer();
+            }
+            PaletteAction::OpenAuthTestSheet => {
+                if !self.capture_blocked() {
+                    self.record_palette_recent(action);
+                }
+                self.prompt_auth_test();
+            }
+            PaletteAction::ResetSplitRatio => {
+                self.record_palette_recent(action);
+                self.split_ratio_pct = None;
+                let _ = self.persist_ui_prefs();
+                self.show_toast("Split layout reset to default", false);
+            }
+            PaletteAction::RefreshStatus => {
+                self.record_palette_recent(action);
+                self.refresh();
+                self.show_toast("Refreshing status…", false);
             }
         }
     }
@@ -1413,6 +1377,7 @@ impl App {
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.activity_history_open
+            || self.active_sheet_open()
             || self.enroll.is_some()
             || self.daemon_task_running()
         {
@@ -3225,156 +3190,10 @@ impl App {
         (line, clicks)
     }
 
-    /// Elevated shadow modal for the `Ctrl+K` Command Palette.
+    /// Elevated shadow modal for the `Ctrl+K` Command Palette (delegates to the
+    /// Wave 3 fuzzy categorized Command Palette renderer).
     pub(in crate::tui) fn draw_command_palette(&self, f: &mut Frame) {
-        let Some(pal) = self.palette.as_ref() else {
-            return;
-        };
-        self.click_targets.borrow_mut().clear();
-        self.drag_regions.borrow_mut().clear();
-        let bounds = self.modal_bounds(f.area());
-        let width = bounds
-            .width
-            .saturating_sub(4)
-            .clamp(24.min(bounds.width), 78);
-        let height = bounds.height.clamp(1, 20);
-        let rect = Rect::new(
-            bounds.x + bounds.width.saturating_sub(width) / 2,
-            bounds.y + bounds.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
-        self.overlay_rect.set(Some(rect));
-        dim_backdrop(f, rect);
-        f.render_widget(Clear, rect);
-
-        let theme = th();
-        let close_rect = Self::corner_close_rect(rect);
-        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
-            button_hover_style()
-        } else {
-            Style::new().fg(theme.accent)
-        };
-        let mut block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(" Command Palette (Ctrl+K) ")
-            .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(theme.active_border_style())
-            .shadow(theme.modal_shadow());
-        if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
-        }
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
-        if let Some(cr) = close_rect {
-            self.hit(cr, Click::DialogKey(KeyCode::Esc));
-        }
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-        let rows = Layout::vertical([
-            Constraint::Length(2.min(inner.height)),
-            Constraint::Min(1),
-            Constraint::Length(1.min(inner.height.saturating_sub(2))),
-        ])
-        .split(inner);
-        let prefix = "Search: ";
-        let prefix_w = u16::try_from(Line::raw(prefix).width()).unwrap_or(8);
-        let field_w = usize::from(rows[0].width.saturating_sub(prefix_w)).max(1);
-        let mut cursor = self.palette_cursor.get();
-        let rendered = cursor.render_line(
-            &pal.query,
-            false,
-            field_w,
-            Style::default(),
-            Style::new().fg(theme.accent),
-        );
-        self.palette_cursor.set(cursor);
-        let mut search_spans = vec![Span::raw(prefix)];
-        search_spans.extend(rendered.line.spans);
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(search_spans),
-                Line::styled(
-                    "Type to filter settings, camera controls, or screens",
-                    theme.muted_style(),
-                ),
-            ]),
-            rows[0],
-        );
-        if rows[0].height > 0 && rows[0].width > prefix_w {
-            let field_rect = Rect::new(
-                rows[0].x.saturating_add(prefix_w),
-                rows[0].y,
-                rows[0].width.saturating_sub(prefix_w),
-                1,
-            );
-            self.hit(
-                field_rect,
-                Click::TextField {
-                    kind: TextFieldKind::Palette,
-                    origin_x: field_rect.x,
-                    scroll_cols: rendered.scroll_cols,
-                },
-            );
-        }
-
-        let entries = self.palette_entries(&pal.query);
-        if entries.is_empty() {
-            f.render_widget(
-                Paragraph::new("No matches. Press Backspace to edit your search."),
-                rows[1],
-            );
-        } else {
-            let selected = pal.selected.min(entries.len().saturating_sub(1));
-            let list_w = usize::from(rows[1].width.saturating_sub(2));
-            let items: Vec<ListItem<'static>> = entries
-                .iter()
-                .map(|(title, detail, _)| {
-                    let row = format!(
-                        "{}  {}",
-                        fit_columns(title, list_w / 2),
-                        fit_columns(detail, list_w.saturating_sub(list_w / 2 + 2))
-                    );
-                    ListItem::new(clip_line(Line::raw(row), list_w))
-                })
-                .collect();
-            let mut state = ListState::default().with_selected(Some(selected));
-            f.render_stateful_widget(
-                List::new(items)
-                    .highlight_style(list_selection_style())
-                    .highlight_symbol(if theme.uses_surface_elevation() {
-                        "▎ "
-                    } else {
-                        "› "
-                    }),
-                rows[1],
-                &mut state,
-            );
-            let offset = state.offset();
-            for (vis_row, idx) in (offset..entries.len())
-                .take(usize::from(rows[1].height))
-                .enumerate()
-            {
-                let r = Rect::new(
-                    rows[1].x,
-                    rows[1].y.saturating_add(vis_row as u16),
-                    rows[1].width,
-                    1,
-                );
-                self.hit(r, Click::PaletteRow(idx));
-            }
-        }
-        if rows[2].height > 0 {
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    "[↑↓] Select  [Enter] Run  [Esc] Close",
-                    theme.muted_style(),
-                )),
-                rows[2],
-            );
-        }
+        self.draw_command_palette_upgraded(f);
     }
 
     /// Elevated floating shadow Context Menu anchored near a right-clicked setting row.
@@ -3456,5 +3275,6 @@ impl App {
             || self.palette.is_some()
             || self.context_menu.is_some()
             || self.page_context_menu.is_some()
+            || self.active_sheet_open()
     }
 }

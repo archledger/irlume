@@ -446,6 +446,7 @@ fn force_apply() -> WireOpts {
         adjust_jumps: false,
         enabling: false,
         expect_vendor: None,
+        silent: false,
     }
 }
 
@@ -1751,6 +1752,7 @@ fn the_write_refuses_a_vendor_copy_other_than_the_one_checked() {
         adjust_jumps: false,
         enabling: false,
         expect_vendor: Some(crate::logintx::sha256_hex(UPSTREAM_FEDORA.as_bytes())),
+        silent: false,
     };
     std::fs::write(svc.vendor.unwrap(), fedora_with_oo7()).unwrap();
     let err = wire_service_with(&svc, true, &opts, &face_and_keyring)
@@ -2210,6 +2212,7 @@ fn an_override_whose_vendor_copy_changes_during_the_write_is_not_kept() {
         adjust_jumps: false,
         enabling: false,
         expect_vendor: None,
+        silent: false,
     };
     let dir = TestDir::new("ovr-write-vendor-race");
     let svc = plasmalogin(&dir.0, UPSTREAM_FEDORA);
@@ -4527,4 +4530,29 @@ fn a_jump_in_an_included_stack_holds_an_override_write_that_moves_it() {
     assert_eq!(change_id(&rewire), "rewire-override", "{rewire}");
     assert!(!rewire.unmet, "{rewire}");
     assert_ne!(read_file(svc.etc), edited);
+}
+
+#[test]
+fn silent_dry_run_preview_handles_admin_edited_backup_without_writes() {
+    let dir = TestDir::new("silent-preview");
+    ship_fedora_stacks(&dir.0.join("etc/pam.d"));
+    let svc = under_root(
+        &dir.0,
+        &Svc {
+            etc: "/etc/pam.d/sddm",
+            vendor: None,
+        },
+    );
+    let bak = backup_of(&svc);
+    std::fs::write(&bak, UPSTREAM_FEDORA).unwrap();
+    let current = with_line(UPSTREAM_FEDORA, LOCAL_LINE);
+    std::fs::write(svc.etc, &current).unwrap();
+    let opts = WireOpts {
+        apply: false,
+        silent: true,
+        ..WireOpts::default()
+    };
+    let outcome = wire_service_with(&svc, true, &opts, &face_and_keyring).unwrap();
+    assert_eq!(outcome.change, PlannedChange::Wire);
+    assert_eq!(read_file(svc.etc), current);
 }

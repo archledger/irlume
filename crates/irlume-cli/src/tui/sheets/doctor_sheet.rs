@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! In-TUI interactive Full Diagnostics inspector sheet (`DoctorSheet`).
+//!
+//! Elevates Diagnostics `[d]` off-thread via `doctor_report::Mode::Collect`
+//! without leaving the alternate screen. Supports `All` / `Fail` / `Warn`
+//! filter chips, keyboard + mouse-wheel scrolling, expandable check diagnosis
+//! & remediation, and gated OSC 52 copy of suggested fix commands.
+
+use super::super::*;
+use super::camera_diag_sheet::draw_sheet_scrollbar;
+use super::{render_sheet_frame, sheet_bounds};
+use crate::doctor_report::{
+    Check as DoctorCheck, Note as DoctorNote, Report as DoctorReport, State as DoctorState,
+};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use std::cell::Cell;
+use std::sync::mpsc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum DoctorFilter {
+    All,
+    Fail,
+    Warn,
+}
+
+impl DoctorFilter {
+    pub(in crate::tui) const ALL: [Self; 3] = [Self::All, Self::Fail, Self::Warn];
+
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Fail => "Fail",
+            Self::Warn => "Warn",
+        }
+    }
+
+    pub(in crate::tui) const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Fail,
+            Self::Fail => Self::Warn,
+            Self::Warn => Self::All,
+        }
+    }
+
+    pub(in crate::tui) const fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Warn,
+            Self::Fail => Self::All,
+            Self::Warn => Self::Fail,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct DoctorCheckRow {
+    pub id: String,
+    pub state: DoctorState,
+    pub detail: Option<String>,
+    pub fix_command: Option<String>,
+}
+
+impl DoctorCheckRow {
+    pub(in crate::tui) fn from_report_check(check: DoctorCheck) -> Self {
+        let fix_command = extract_fix_command(check.id, check.detail.as_deref(), check.state);
+        Self {
+            id: check.id.to_string(),
+            state: check.state,
+            detail: check.detail.map(|d| printable(&d)),
+            fix_command,
+        }
+    }
+
+    pub(in crate::tui) fn title(&self) -> String {
+        let mut out = String::with_capacity(self.id.len());
+        let mut cap = true;
+        for ch in self.id.chars() {
+            if ch == '_' || ch == '-' || ch == '.' {
+                out.push(' ');
+                cap = true;
+            } else if cap {
+                out.extend(ch.to_uppercase());
+                cap = false;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+}
+
+fn is_safe_cli_fix(candidate: &str) -> bool {
+    let has_shell_meta = candidate.chars().any(|c| {
+        matches!(
+            c,
+            '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '(' | ')' | '\'' | '"' | '\\'
+        )
+    });
+    !has_shell_meta
+        && (candidate.starts_with("irlume ")
+            || candidate.starts_with("sudo ")
+            || candidate.starts_with("systemctl ")
+            || candidate.starts_with("journalctl ")
+            || candidate.starts_with("faillock "))
+}
+
+/// Extract a share-safe suggested CLI fix command from a doctor check's detail
+/// (preferring a backtick-quoted or `fix:` `irlume`/`sudo`/`systemctl` command),
+/// or synthesize a safe default remediation command for failing/warning checks.
+pub(in crate::tui) fn extract_fix_command(
+    id: &str,
+    detail: Option<&str>,
+    state: DoctorState,
+) -> Option<String> {
+    if let Some(text) = detail {
+        let mut rest = text;
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('`') else {
+                break;
+            };
+            let candidate = after[..end].trim();
+            if is_safe_cli_fix(candidate) {
+                return Some(printable(candidate));
+            }
+            rest = &after[end + 1..];
+        }
+        // Also support plain `fix:`, `clear it:`, `enable it:`, `re-wire with:`,
+        // and `restore the packaged build with:` advisories.
+        let lower = text.to_ascii_lowercase();
+        for marker in [
+            "fix:",
+            "clear it:",
+            "enable it:",
+            "re-wire with:",
+            "restore the packaged build with:",
+        ] {
+            if let Some(pos) = lower.find(marker) {
+                let after = text[pos + marker.len()..].trim();
+                let candidate = after
+                    .split([';', '\n', '\r', '·'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('.');
+                if is_safe_cli_fix(candidate) {
+                    return Some(printable(candidate));
+                }
+            }
+        }
+    }
+    match state {
+        DoctorState::Fail | DoctorState::Warn => {
+            if id.contains("daemon") || id.contains("service") {
+                Some("sudo systemctl restart irlumed".into())
+            } else if id.contains("selinux") {
+                Some("sudo irlume selinux install".into())
+            } else if id.contains("pam") || id.contains("login") {
+                Some("sudo irlume login reconcile".into())
+            } else if id.contains("tpm") || id.contains("lockout") {
+                Some("sudo irlume doctor".into())
+            } else {
+                Some("irlume doctor".into())
+            }
+        }
+        DoctorState::Unknown => Some("sudo irlume doctor".into()),
+        DoctorState::Pass | DoctorState::Info => None,
+    }
+}
+
+fn is_non_diagnostic_note(clean: &str, body_lower: &str, is_warn: bool, is_fail: bool) -> bool {
+    if is_warn || is_fail {
+        return false;
+    }
+    body_lower == "models:"
+        || body_lower.starts_with("summary:")
+        || body_lower.ends_with("is healthy")
+        || (clean.contains('✓')
+            && !body_lower.contains("not set")
+            && !body_lower.contains("missing"))
+}
+
+fn check_matches_pre_note(id: &str, body_lower: &str) -> bool {
+    match id {
+        "polkit-helper-sandbox" => body_lower.contains("polkit helper sandbox"),
+        "pam-faillock" => body_lower.starts_with("pam_faillock ("),
+        "tpm" => body_lower.starts_with("tpm"),
+        "secure-boot" => body_lower.starts_with("secure boot:"),
+        "templates" => body_lower.starts_with("templates ("),
+        "recovery-passphrase" => {
+            body_lower.contains("recovery passphrase") || body_lower.starts_with("templates (")
+        }
+        "camera-groups" => {
+            body_lower.starts_with("camera group") && !body_lower.ends_with("is healthy")
+        }
+        "install-hygiene" => {
+            body_lower.contains("stray file")
+                || body_lower.contains("differs from the packaged")
+                || body_lower.contains("shadows the packaged")
+                || body_lower.starts_with("/usr/")
+                || body_lower.starts_with("/lib/")
+        }
+        _ => false,
+    }
+}
+
+fn is_standalone_advisory_text(body_lower: &str) -> bool {
+    body_lower.contains("fprint") || body_lower.starts_with("bitwarden ")
+}
+
+fn accepts_post_note(id: &str, body_lower: &str) -> bool {
+    match id {
+        "models" => body_lower.contains("not found"),
+        "ir-calibration"
+        | "login-wiring"
+        | "display-manager"
+        | "pam-regeneration-guard"
+        | "camera-nodes" => true,
+        // Known pre-note or note-less checks must never claim a trailing note
+        // (such as a standalone fprintd or Bitwarden advisory).
+        "polkit-helper-sandbox"
+        | "pam-faillock"
+        | "tpm"
+        | "secure-boot"
+        | "templates"
+        | "recovery-passphrase"
+        | "camera-groups"
+        | "install-hygiene"
+        | "keyring-secrets"
+        | "keyring-os-upgrade"
+        | "polkit-app-prompts"
+        | "fingerprint-reader" => false,
+        _ => !is_standalone_advisory_text(body_lower),
+    }
+}
+
+fn attach_detail_to_row(row: &mut DoctorCheckRow, text: &str) {
+    match &mut row.detail {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str(" · ");
+            existing.push_str(text);
+        }
+        _ => {
+            row.detail = Some(text.to_string());
+        }
+    }
+    row.fix_command = extract_fix_command(&row.id, row.detail.as_deref(), row.state);
+}
+
+/// Merge structured `doctor` checks with human `dout!` diagnostic lines:
+/// - Attach explanatory `dout!` lines (even without `⚠`/`✗`, such as
+///   `ir-calibration`, `pam-faillock`, `camera-groups`, `models`, `tpm`,
+///   `secure-boot`, and `recovery-passphrase`) directly onto their adjacent
+///   detail-less `Warn`/`Fail`/`Unknown` check and recompute `fix_command`.
+/// - Surface standalone non-check advisories (such as stale `fprintd` claims,
+///   `pam_faillock` cohabitation warnings, or missing Bitwarden polkit action)
+///   as `diagnostic-advisory` rows without duplicating structured check details.
+pub(in crate::tui) fn rows_from_report(
+    checks: Vec<DoctorCheck>,
+    notes: Vec<DoctorNote>,
+) -> Vec<DoctorCheckRow> {
+    let structured: Vec<bool> = checks.iter().map(|c| c.detail.is_some()).collect();
+    let mut rows: Vec<DoctorCheckRow> = checks
+        .into_iter()
+        .map(DoctorCheckRow::from_report_check)
+        .collect();
+    let structured_details: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| structured[*idx])
+        .filter_map(|(_, r)| r.detail.as_deref())
+        .map(|d| d.to_ascii_lowercase())
+        .collect();
+    let check_count = rows.len();
+    let needs_detail = |idx: usize, rows: &[DoctorCheckRow]| -> bool {
+        idx < check_count
+            && !structured[idx]
+            && matches!(
+                rows[idx].state,
+                DoctorState::Warn | DoctorState::Fail | DoctorState::Unknown
+            )
+    };
+    let mut seen_notes: Vec<String> = Vec::new();
+    for note in notes {
+        let collapsed: String = note.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean = printable(&collapsed);
+        let is_fail = clean.contains('✗');
+        let is_warn = clean.contains('⚠');
+        let body = clean
+            .trim_start_matches("[doctor]")
+            .trim()
+            .trim_start_matches(['⚠', '✗', '⠿', '·'])
+            .trim()
+            .to_string();
+        if body.is_empty() {
+            continue;
+        }
+        let body_lower = body.to_ascii_lowercase();
+        if is_non_diagnostic_note(&clean, &body_lower, is_warn, is_fail) {
+            continue;
+        }
+        if seen_notes.iter().any(|s| s == &body_lower) {
+            continue;
+        }
+        // Skip `dout!` lines already represented inside an existing structured
+        // check's detail so we never duplicate structured checks as advisories.
+        let probe: String = body_lower.chars().take(36).collect();
+        let adjacent_structured_dup = |idx: usize| -> bool {
+            if idx >= check_count || !structured[idx] {
+                return false;
+            }
+            let Some(detail) = rows[idx].detail.as_deref() else {
+                return false;
+            };
+            let d_lower = detail.to_ascii_lowercase();
+            (!probe.is_empty() && d_lower.contains(&probe))
+                || (d_lower.len() >= 12 && body_lower.contains(&d_lower))
+                || (rows[idx].id == "login-overrides" && body_lower.starts_with("login override "))
+                || (rows[idx].id == "secure-boot" && body_lower.starts_with("secure boot:"))
+        };
+        let dup_adjacent = note
+            .after_checks
+            .checked_sub(1)
+            .is_some_and(adjacent_structured_dup)
+            || adjacent_structured_dup(note.after_checks);
+        let dup_global = !probe.is_empty() && structured_details.iter().any(|d| d.contains(&probe));
+        if dup_adjacent || dup_global {
+            continue;
+        }
+        seen_notes.push(body_lower.clone());
+
+        // 1. Pre-check explanations emitted immediately before `report.check(...)`.
+        let next = note.after_checks;
+        let mut attached = false;
+        if next < check_count
+            && needs_detail(next, &rows)
+            && check_matches_pre_note(&rows[next].id, &body_lower)
+        {
+            attach_detail_to_row(&mut rows[next], &body);
+            attached = true;
+        }
+        // `templates` and `recovery-passphrase` share the single pre-check
+        // `[doctor] templates ({user}): ... · recovery passphrase ...` summary.
+        if next + 1 < check_count
+            && rows[next].id == "templates"
+            && rows[next + 1].id == "recovery-passphrase"
+            && needs_detail(next + 1, &rows)
+            && check_matches_pre_note("recovery-passphrase", &body_lower)
+        {
+            attach_detail_to_row(&mut rows[next + 1], &body);
+            attached = true;
+        }
+        if attached {
+            continue;
+        }
+
+        // 2. Post-check explanations emitted immediately after `report.check(...)`
+        //    (e.g. `ir-calibration`, `login-wiring`, `display-manager`,
+        //    `pam-regeneration-guard`, and missing `models`).
+        if let Some(prev) = note.after_checks.checked_sub(1) {
+            if needs_detail(prev, &rows) && accepts_post_note(&rows[prev].id, &body_lower) {
+                attach_detail_to_row(&mut rows[prev], &body);
+                continue;
+            }
+        }
+
+        // 3. Standalone non-check warning/error/fix advisories.
+        if !is_fail && !is_warn && !body_lower.contains("fix:") {
+            continue;
+        }
+        let state = if is_fail {
+            DoctorState::Fail
+        } else {
+            DoctorState::Warn
+        };
+        let fix_command = extract_fix_command("diagnostic-advisory", Some(&body), state);
+        rows.push(DoctorCheckRow {
+            id: "diagnostic-advisory".into(),
+            state,
+            detail: Some(body),
+            fix_command,
+        });
+    }
+    rows
+}
+
+pub(in crate::tui) struct DoctorSheet {
+    pub loading: bool,
+    pub checks: Vec<DoctorCheckRow>,
+    pub filter: DoctorFilter,
+    pub selected: usize,
+    pub scroll: usize,
+    pub expanded: bool,
+    pub detail_scroll: u16,
+    pub detail_max_scroll: Cell<u16>,
+    pub detail_rect: Cell<Rect>,
+    pub rx: Option<mpsc::Receiver<Vec<DoctorCheckRow>>>,
+    pub list_height: Cell<usize>,
+    pub user: String,
+}
+
+impl DoctorSheet {
+    pub(in crate::tui) fn spawn(user: String, ir_pair: bool) -> Self {
+        Self::spawn_with(user, move |worker_user| {
+            let mut report = DoctorReport::new_collecting_notes();
+            let _ = crate::doctor::doctor_run_passive_tui(
+                &mut report,
+                &["--user".to_string(), worker_user],
+                ir_pair,
+            );
+            let (checks, notes) = report.into_checks_and_notes();
+            rows_from_report(checks, notes)
+        })
+    }
+
+    pub(in crate::tui) fn spawn_with(
+        user: String,
+        collector: impl FnOnce(String) -> Vec<DoctorCheckRow> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let worker_user = user.clone();
+        let _ = std::thread::Builder::new()
+            .name("tui-doctor-sheet".into())
+            .spawn(move || {
+                let rows = collector(worker_user);
+                let _ = tx.send(rows);
+            });
+        Self::from_in_flight(user, rx)
+    }
+
+    pub(in crate::tui) fn from_in_flight(
+        user: String,
+        rx: mpsc::Receiver<Vec<DoctorCheckRow>>,
+    ) -> Self {
+        Self {
+            loading: true,
+            checks: Vec::new(),
+            filter: DoctorFilter::All,
+            selected: 0,
+            scroll: 0,
+            expanded: false,
+            detail_scroll: 0,
+            detail_max_scroll: Cell::new(0),
+            detail_rect: Cell::new(Rect::default()),
+            rx: Some(rx),
+            list_height: Cell::new(8),
+            user,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn from_checks(
+        user: impl Into<String>,
+        checks: Vec<DoctorCheckRow>,
+    ) -> Self {
+        Self {
+            loading: false,
+            checks,
+            filter: DoctorFilter::All,
+            selected: 0,
+            scroll: 0,
+            expanded: false,
+            detail_scroll: 0,
+            detail_max_scroll: Cell::new(0),
+            detail_rect: Cell::new(Rect::default()),
+            rx: None,
+            list_height: Cell::new(8),
+            user: user.into(),
+        }
+    }
+
+    pub(in crate::tui) fn poll(&mut self) -> bool {
+        let Some(rx) = &self.rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(rows) => {
+                self.checks = rows;
+                self.loading = false;
+                self.rx = None;
+                self.clamp_selection();
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.loading = false;
+                self.rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub(in crate::tui) fn filtered_indices(&self) -> Vec<usize> {
+        self.checks
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match self.filter {
+                DoctorFilter::All => true,
+                DoctorFilter::Fail => row.state == DoctorState::Fail,
+                DoctorFilter::Warn => {
+                    matches!(row.state, DoctorState::Warn | DoctorState::Unknown)
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub(in crate::tui) fn selected_check(&self) -> Option<&DoctorCheckRow> {
+        let indices = self.filtered_indices();
+        let &idx = indices.get(self.selected)?;
+        self.checks.get(idx)
+    }
+
+    pub(in crate::tui) fn set_filter(&mut self, filter: DoctorFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.selected = 0;
+            self.scroll = 0;
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(in crate::tui) fn clamp_selection(&mut self) {
+        let prev = self.selected;
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+        } else {
+            self.selected = self.selected.min(len.saturating_sub(1));
+            let h = self.list_height.get().max(1);
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + h {
+                self.scroll = self.selected + 1 - h;
+            }
+            self.scroll = self.scroll.min(len.saturating_sub(h));
+        }
+        if self.selected != prev {
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(in crate::tui) fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(len.saturating_sub(1))
+        };
+        if next != self.selected {
+            self.selected = next;
+            self.detail_scroll = 0;
+        }
+        self.clamp_selection();
+    }
+
+    pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
+        let prev = self.selected;
+        let len = self.filtered_indices().len();
+        let h = self.list_height.get().max(1);
+        let max_off = len.saturating_sub(h);
+        if delta < 0 {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll = self.scroll.saturating_add(delta as usize).min(max_off);
+        }
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + h {
+            self.selected = (self.scroll + h)
+                .saturating_sub(1)
+                .min(len.saturating_sub(1));
+        }
+        if self.selected != prev {
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(in crate::tui) fn scroll_detail_by(&mut self, delta: isize) {
+        let max = self.detail_max_scroll.get();
+        if delta < 0 {
+            let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+            self.detail_scroll = self.detail_scroll.saturating_sub(step);
+        } else {
+            let step = u16::try_from(delta).unwrap_or(u16::MAX);
+            self.detail_scroll = self.detail_scroll.saturating_add(step).min(max);
+        }
+    }
+
+    pub(in crate::tui) fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut pass = 0;
+        let mut fail = 0;
+        let mut warn = 0;
+        let mut info = 0;
+        for row in &self.checks {
+            match row.state {
+                DoctorState::Pass => pass += 1,
+                DoctorState::Fail => fail += 1,
+                DoctorState::Warn | DoctorState::Unknown => warn += 1,
+                DoctorState::Info => info += 1,
+            }
+        }
+        (pass, warn, fail, info)
+    }
+}
+
+impl App {
+    fn spawn_doctor_sheet_for(&self, user: String) -> DoctorSheet {
+        #[cfg(test)]
+        if let Some(runner) = self.doctor_sheet_runner {
+            return DoctorSheet::spawn_with(user, runner);
+        }
+        DoctorSheet::spawn(user, self.caps.ir_pair)
+    }
+
+    /// Dismiss `DoctorSheet`, preserving any in-flight passive doctor sweep in
+    /// `self.doctor_sheet_bg` so re-opening reattaches cleanly and overlapping
+    /// doctor sweeps cannot accumulate.
+    pub(in crate::tui) fn dismiss_doctor_sheet(&mut self) {
+        if let Some(mut sheet) = self.doctor_sheet.take() {
+            if let Some(rx) = sheet.rx.take() {
+                self.doctor_sheet_bg = Some((sheet.user, rx));
+            }
+        }
+    }
+
+    pub(in crate::tui) fn open_doctor_sheet(&mut self) {
+        self.close_active_sheets();
+        if let Some((bg_user, _)) = &self.doctor_sheet_bg {
+            if bg_user == &self.user {
+                if let Some((user, rx)) = self.doctor_sheet_bg.take() {
+                    self.doctor_sheet = Some(DoctorSheet::from_in_flight(user, rx));
+                    return;
+                }
+            } else {
+                self.show_toast(
+                    "Diagnostics collection is already running; wait a moment",
+                    false,
+                );
+                return;
+            }
+        }
+        self.log(
+            '→',
+            "irlume doctor (passive, no camera capture): platform readout (shows your account name)",
+        );
+        self.doctor_sheet = Some(self.spawn_doctor_sheet_for(self.user.clone()));
+    }
+
+    pub(in crate::tui) fn handle_doctor_sheet_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if alt && !ctrl {
+            match code {
+                KeyCode::Up => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.scroll_detail_by(-1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.scroll_detail_by(1);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ctrl {
+            return;
+        }
+        match code {
+            KeyCode::Esc => {
+                self.dismiss_doctor_sheet();
+            }
+            KeyCode::Char('q') => {
+                self.request_quit();
+            }
+            KeyCode::Char('[') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.scroll_detail_by(-1);
+                }
+            }
+            KeyCode::Char(']') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.scroll_detail_by(1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.move_selection(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.move_selection(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    if sheet.expanded && sheet.detail_max_scroll.get() > 0 {
+                        sheet.scroll_detail_by(-4);
+                    } else {
+                        let step = sheet.list_height.get().max(1) as isize;
+                        sheet.move_selection(-step);
+                    }
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    if sheet.expanded && sheet.detail_max_scroll.get() > 0 {
+                        sheet.scroll_detail_by(4);
+                    } else {
+                        let step = sheet.list_height.get().max(1) as isize;
+                        sheet.move_selection(step);
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    if sheet.selected != 0 {
+                        sheet.detail_scroll = 0;
+                    }
+                    sheet.selected = 0;
+                    sheet.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    let len = sheet.filtered_indices().len();
+                    if len > 0 {
+                        if sheet.selected != len - 1 {
+                            sheet.detail_scroll = 0;
+                        }
+                        sheet.selected = len - 1;
+                        sheet.clamp_selection();
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.expanded = !sheet.expanded;
+                    sheet.detail_scroll = 0;
+                }
+            }
+            KeyCode::Tab | KeyCode::Right => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    let next = sheet.filter.next();
+                    sheet.set_filter(next);
+                }
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    let prev = sheet.filter.prev();
+                    sheet.set_filter(prev);
+                }
+            }
+            KeyCode::Char('1') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.set_filter(DoctorFilter::All);
+                }
+            }
+            KeyCode::Char('2') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.set_filter(DoctorFilter::Fail);
+                }
+            }
+            KeyCode::Char('3') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.set_filter(DoctorFilter::Warn);
+                }
+            }
+            KeyCode::Char('y') => {
+                let cmd = self
+                    .doctor_sheet
+                    .as_ref()
+                    .and_then(|s| s.selected_check())
+                    .and_then(|c| c.fix_command.clone());
+                if let Some(cmd) = cmd {
+                    self.copy_cli_command_osc52(&cmd);
+                } else {
+                    self.show_toast("No remediation command for this check", false);
+                }
+            }
+            KeyCode::Char('r') => {
+                if self.doctor_sheet.as_ref().is_some_and(|s| s.loading)
+                    || self.doctor_sheet_bg.is_some()
+                {
+                    return;
+                }
+                let user = self
+                    .doctor_sheet
+                    .as_ref()
+                    .map(|s| s.user.clone())
+                    .unwrap_or_else(|| self.user.clone());
+                self.doctor_sheet = Some(self.spawn_doctor_sheet_for(user));
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn draw_doctor_sheet(&self, f: &mut Frame) {
+        let Some(sheet) = &self.doctor_sheet else {
+            return;
+        };
+        self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
+
+        let bounds = self.modal_bounds(f.area());
+        let rect = sheet_bounds(bounds, 92, 28);
+        let title = format!("Full Diagnostics ({})", printable(&sheet.user));
+        let inner = render_sheet_frame(self, f, rect, &title, Some(Click::CloseSheet));
+        if inner.width < 12 || inner.height < 4 {
+            return;
+        }
+        let theme = th();
+        let (pass, warn, fail, info) = sheet.counts();
+        let show_detail = sheet.expanded || inner.height >= 14;
+        let detail_h = if show_detail {
+            if sheet.expanded {
+                6
+            } else {
+                4
+            }
+        } else {
+            0
+        };
+        let [chip_row, summary_row, list_area, detail_area, footer_row] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(detail_h),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        // Filter chips row (`All` / `Fail` / `Warn`).
+        let mut chip_x = chip_row.x;
+        let mut chip_spans = Vec::new();
+        for (idx, filter) in DoctorFilter::ALL.iter().copied().enumerate() {
+            let count = match filter {
+                DoctorFilter::All => sheet.checks.len(),
+                DoctorFilter::Fail => fail,
+                DoctorFilter::Warn => warn,
+            };
+            let text = format!(" {}: {} ({count}) ", idx + 1, filter.label());
+            let w = u16::try_from(Line::raw(text.as_str()).width()).unwrap_or(10);
+            let chip_rect = Rect::new(
+                chip_x,
+                chip_row.y,
+                w.min(chip_row.right().saturating_sub(chip_x)),
+                1,
+            );
+            let active = sheet.filter == filter;
+            let style = if active {
+                selected_style()
+            } else if self.is_hovered(chip_rect) {
+                hover_style()
+            } else {
+                theme.muted_style()
+            };
+            if chip_rect.width > 0 {
+                self.hit(chip_rect, Click::DoctorFilter(filter));
+            }
+            chip_spans.push(Span::styled(text, style));
+            chip_spans.push(Span::raw(" "));
+            chip_x = chip_x.saturating_add(w).saturating_add(1);
+        }
+        f.render_widget(Paragraph::new(Line::from(chip_spans)), chip_row);
+
+        // Summary line.
+        let summary_line = if sheet.loading {
+            let spin = if self.reduce_motion {
+                "·"
+            } else {
+                SPIN[self.spin]
+            };
+            Line::from(Span::styled(
+                format!("{spin} Collecting full platform diagnostics (read-only)…"),
+                Style::new().fg(theme.accent),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(format!("{pass} pass"), Style::new().fg(theme.ok)),
+                Span::raw("  "),
+                Span::styled(format!("{warn} warn"), Style::new().fg(theme.warn)),
+                Span::raw("  "),
+                Span::styled(format!("{fail} fail"), Style::new().fg(theme.err)),
+                Span::raw("  "),
+                Span::styled(format!("{info} info"), theme.muted_style()),
+            ])
+        };
+        f.render_widget(Paragraph::new(summary_line), summary_row);
+
+        // Scrollable check list.
+        let filtered = sheet.filtered_indices();
+        let list_h = usize::from(list_area.height).max(1);
+        sheet.list_height.set(list_h);
+        if sheet.loading {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "Running checks off-thread; press Esc to cancel view.",
+                    theme.muted_style(),
+                )),
+                list_area,
+            );
+        } else if filtered.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "No checks match this filter.",
+                    theme.muted_style(),
+                )),
+                list_area,
+            );
+        } else {
+            let max_off = filtered.len().saturating_sub(list_h);
+            let offset = sheet.scroll.min(max_off);
+            let show_bar = max_off > 0 && list_area.width > 4;
+            let text_w = usize::from(if show_bar {
+                list_area.width.saturating_sub(1)
+            } else {
+                list_area.width
+            });
+            for (vis, &check_idx) in filtered.iter().skip(offset).take(list_h).enumerate() {
+                let row_idx = offset + vis;
+                let row = &sheet.checks[check_idx];
+                let y = list_area.y.saturating_add(vis as u16);
+                let row_rect = Rect::new(list_area.x, y, text_w as u16, 1);
+                let is_sel = row_idx == sheet.selected;
+                let (glyph, col) = match row.state {
+                    DoctorState::Pass => ("●", theme.ok),
+                    DoctorState::Fail => ("✕", theme.err),
+                    DoctorState::Warn => ("⚠", theme.warn),
+                    DoctorState::Unknown => ("◐", theme.warn),
+                    DoctorState::Info => ("·", theme.muted),
+                };
+                let title_text = row.title();
+                let preview = row.detail.as_deref().unwrap_or("");
+                let lead = if is_sel && theme.uses_surface_elevation() {
+                    "▎"
+                } else {
+                    " "
+                };
+                let line = if preview.is_empty() {
+                    Line::from(vec![
+                        Span::styled(lead, Style::new().fg(theme.accent)),
+                        Span::styled(format!("{glyph} "), Style::new().fg(col)),
+                        Span::raw(title_text),
+                    ])
+                } else {
+                    let name_col = fit_columns(&title_text, 26);
+                    Line::from(vec![
+                        Span::styled(lead, Style::new().fg(theme.accent)),
+                        Span::styled(format!("{glyph} "), Style::new().fg(col)),
+                        Span::raw(format!("{name_col:<26} ")),
+                        Span::styled(preview.to_string(), theme.muted_style()),
+                    ])
+                };
+                let styled = if is_sel {
+                    clip_line(line, text_w).style(list_selection_style())
+                } else if self.is_hovered(row_rect) {
+                    clip_line(line, text_w).style(hover_style())
+                } else {
+                    clip_line(line, text_w)
+                };
+                f.render_widget(Paragraph::new(styled), row_rect);
+                self.hit(row_rect, Click::DoctorRow(row_idx));
+            }
+            if show_bar {
+                let track = Rect::new(
+                    list_area.right().saturating_sub(1),
+                    list_area.y,
+                    1,
+                    list_area.height,
+                );
+                let mut sb = ScrollbarState::new(max_off.saturating_add(1)).position(offset);
+                let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .thumb_symbol("█")
+                    .thumb_style(Style::new().fg(theme.accent))
+                    .track_style(Style::new().dim());
+                f.render_stateful_widget(bar, track, &mut sb);
+                self.register_drag(
+                    track,
+                    DragTarget::ModalScrollbar {
+                        kind: ScrollbarKind::DoctorSheet,
+                        track,
+                        max: max_off,
+                    },
+                );
+                let h = track.height;
+                for r in 0..h {
+                    let target = if h <= 1 {
+                        0
+                    } else {
+                        (usize::from(r) * max_off) / usize::from(h - 1)
+                    };
+                    self.hit(
+                        Rect::new(track.x, track.y.saturating_add(r), 1, 1),
+                        Click::ScrollDoctorSheet(target),
+                    );
+                }
+            }
+        }
+
+        // Selected check diagnosis & remediation preview (scrollable when long).
+        sheet.detail_rect.set(detail_area);
+        if detail_area.height > 0 {
+            let mut dlines = Vec::new();
+            if let Some(sel) = sheet.selected_check() {
+                dlines.push(Line::from(vec![
+                    Span::styled("Check: ", theme.muted_style()),
+                    Span::styled(
+                        format!("{} ({})", sel.title(), sel.id),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                let body = sel
+                    .detail
+                    .as_deref()
+                    .unwrap_or("No additional details reported.");
+                dlines.push(Line::raw(body.to_string()));
+                if let Some(cmd) = &sel.fix_command {
+                    dlines.push(Line::from(vec![
+                        Span::styled("Fix: ", Style::new().fg(theme.ok)),
+                        Span::raw(cmd.clone()),
+                        Span::styled("  ([y] copy)", theme.muted_style()),
+                    ]));
+                }
+            }
+            let d_inner_probe = Rect::new(
+                detail_area.x,
+                detail_area.y.saturating_add(1),
+                detail_area.width,
+                detail_area.height.saturating_sub(1),
+            );
+            let detail_p = Paragraph::new(dlines).wrap(Wrap { trim: false });
+            let full_h =
+                u16::try_from(detail_p.line_count(d_inner_probe.width.max(1))).unwrap_or(u16::MAX);
+            let needs_sb = full_h > d_inner_probe.height && d_inner_probe.width > 2;
+            let text_w = if needs_sb {
+                d_inner_probe.width.saturating_sub(1).max(1)
+            } else {
+                d_inner_probe.width.max(1)
+            };
+            let total_h = u16::try_from(detail_p.line_count(text_w)).unwrap_or(u16::MAX);
+            let max_s = total_h.saturating_sub(d_inner_probe.height);
+            sheet.detail_max_scroll.set(max_s);
+            let scroll = sheet.detail_scroll.min(max_s);
+            let mut sep = Block::new()
+                .borders(ratatui::widgets::Borders::TOP)
+                .border_style(theme.muted_style());
+            if max_s > 0 {
+                let hint = if scroll < max_s {
+                    " ▼ more (Alt+↑↓) "
+                } else {
+                    " ▲ scrolled (Alt+↑↓) "
+                };
+                sep = sep.title(Span::styled(hint, Style::new().fg(theme.accent)));
+            }
+            let d_inner = sep.inner(detail_area);
+            f.render_widget(sep, detail_area);
+            if d_inner.height > 0 && d_inner.width > 0 {
+                f.render_widget(
+                    detail_p.scroll((scroll, 0)),
+                    Rect::new(
+                        d_inner.x,
+                        d_inner.y,
+                        text_w.min(d_inner.width),
+                        d_inner.height,
+                    ),
+                );
+                if max_s > 0 {
+                    draw_sheet_scrollbar(
+                        self,
+                        f,
+                        d_inner,
+                        scroll,
+                        max_s,
+                        ScrollbarKind::DoctorDetail,
+                        Click::ScrollDoctorDetail,
+                    );
+                }
+            }
+        } else {
+            sheet.detail_max_scroll.set(0);
+        }
+
+        // Footer bar.
+        let footer = clip_line(
+            Line::from(Span::styled(
+                "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close",
+                theme.muted_style(),
+            )),
+            usize::from(footer_row.width),
+        );
+        f.render_widget(Paragraph::new(footer), footer_row);
+    }
+}

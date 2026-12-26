@@ -1331,12 +1331,13 @@ fn the_doctor_entry_says_it_shows_the_account_name() {
     app.advanced = true;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('d'));
-    assert!(matches!(app.suspend, Some(Suspend::Doctor)));
+    assert!(app.doctor_sheet.is_some());
+    assert!(app.suspend.is_none());
     let (icon, entry) = app.activity.last().expect("an entry");
     assert_eq!(*icon, '→');
     assert_eq!(
         entry,
-        "irlume doctor: the complete platform readout (it shows your account name)"
+        "irlume doctor (passive, no camera capture): platform readout (shows your account name)"
     );
     assert!(!app
         .activity

@@ -161,6 +161,20 @@ fn visual_assert_expected_state(
             && app.settings_load.is_none()
             && app.v4l2_inspect_load.is_none()
             && app.reconnect_load.is_none()
+            && app.pam_plan_load.is_none()
+            && app.doctor_sheet.as_ref().is_none_or(|s| s.rx.is_none())
+            && app.doctor_sheet_bg.is_none()
+            && app
+                .camera_diag_sheet
+                .as_ref()
+                .is_none_or(|s| s.rx.is_none())
+            && app
+                .support_report_sheet
+                .as_ref()
+                .is_none_or(|s| s.rx.is_none())
+            && app.support_report_bg.is_none()
+            && app.logs_drawer.as_ref().is_none_or(|d| !d.streaming)
+            && app.auth_test_sheet.as_ref().is_none_or(|s| s.rx.is_none())
     );
 }
 
@@ -361,7 +375,10 @@ fn synthetic_visual_gallery_all_screens_and_overlays() {
         stale.stale = true;
         let orphan = camera_group(
             "synthetic-group-c",
-            &[("Synthetic profile renamed long ago with a long descriptive name", 3)],
+            &[(
+                "Synthetic profile renamed long ago with a long descriptive name",
+                3,
+            )],
             None,
         );
         faces.camera_groups = vec![added, stale, orphan];
@@ -480,18 +497,29 @@ fn synthetic_visual_gallery_all_screens_and_overlays() {
         frames.push(frame);
         visual_assert_no_work(&input);
 
-        for state in ["guidance", "countdown", "stalled", "approval", "capture", "capture without position", "finishing"] {
+        for state in [
+            "guidance",
+            "countdown",
+            "stalled",
+            "approval",
+            "capture",
+            "capture without position",
+            "finishing",
+        ] {
             let mut app = visual_fixture(SC_PROFILES);
             // Pure in-memory channel/report fixtures. No enrollment worker,
             // camera request, poll, cancellation or command is invoked.
             let (_sender, mut enrollment) = fake_enroll(0, 4);
             enrollment.profile = "Synthetic enrollment".into();
             let now = app.now();
-            enrollment.last = Some((PositionReport {
-                centered: false,
-                well_framed: false,
-                ..good_report("Center your face in the frame")
-            }, now));
+            enrollment.last = Some((
+                PositionReport {
+                    centered: false,
+                    well_framed: false,
+                    ..good_report("Center your face in the frame")
+                },
+                now,
+            ));
             enrollment.viewfinder = Some(ViewfinderSample {
                 position: Some(FramingPosition {
                     x: if state == "countdown" { 5 } else { 2 },
@@ -508,8 +536,17 @@ fn synthetic_visual_gallery_all_screens_and_overlays() {
                     enrollment.phase = EnrollmentPhase::Capturing;
                     enrollment.captured = if state == "finishing" { 4 } else { 1 };
                     if state == "capture" {
-                        enrollment.capture_framing = irlume_common::enrollment_monotonic_ms()
-                            .map(|now| (FramingPosition { x: 5, y: 5, size: 2 }, now));
+                        enrollment.capture_framing =
+                            irlume_common::enrollment_monotonic_ms().map(|now| {
+                                (
+                                    FramingPosition {
+                                        x: 5,
+                                        y: 5,
+                                        size: 2,
+                                    },
+                                    now,
+                                )
+                            });
                     }
                 }
                 _ => {}

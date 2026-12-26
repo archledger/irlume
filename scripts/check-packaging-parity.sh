@@ -1431,6 +1431,203 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+echo
+echo "== packaging license metadata consistency =="
+python3 - <<'PY' || fail=1
+from pathlib import Path
+import re
+import sys
+
+errors = 0
+
+def ok(label, detail):
+    print(f"  ok    {label:38s} {detail}")
+
+def miss(label, detail):
+    global errors
+    print(f"  MISS  {label:38s} {detail}")
+    errors = 1
+
+def read_text_checked(rel):
+    try:
+        return Path(rel).read_text(encoding="utf-8")
+    except OSError as exc:
+        miss("read manifest", f"{rel}: {exc}")
+        return None
+
+def strip_nix_comments(text):
+    """Strip Nix `#` and `/* ... */` comments outside double-quoted and `''...''` strings."""
+    out = []
+    i = 0
+    n = len(text)
+    in_dq = False
+    in_indented = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_dq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_indented:
+            if ch == "'" and nxt == "'":
+                third = text[i + 2] if i + 2 < n else ""
+                if third in ("'", "$"):
+                    out.append(text[i : i + 3])
+                    i += 3
+                    continue
+                if third == "\\" and i + 3 < n:
+                    out.append(text[i : i + 4])
+                    i += 4
+                    continue
+                out.append("''")
+                in_indented = False
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+        elif ch == "'" and nxt == "'":
+            in_indented = True
+            out.append("''")
+            i += 2
+        elif ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+# Self-check: globs like `${models}/*.onnx` inside Nix indented/quoted strings
+# must not trigger block-comment stripping when a real `/* ... */` appears later.
+assert "license = lib.licenses.gpl3Plus;" in strip_nix_comments(
+    "installPhase = ''\n  cp ${models}/*.onnx $out/\n  # not a comment\n'';\n"
+    "/* real comment */\n"
+    "meta = { license = lib.licenses.gpl3Plus; };\n"
+)
+assert "lib.licenses.gpl3Only" not in strip_nix_comments(
+    "/* license = lib.licenses.gpl3Only; */\n"
+    "# license = lib.licenses.gpl3Only;\n"
+    's = "/* not comment */";\n'
+    "meta = { license = lib.licenses.gpl3Plus; };\n"
+)
+
+for nix_rel in ("nix/package.nix", "nix/package-kcm.nix"):
+    raw_nix = read_text_checked(nix_rel)
+    if raw_nix is None:
+        continue
+    clean_nix = strip_nix_comments(raw_nix)
+    matches = re.findall(r"(?m)^\s*license\s*=\s*([^;]+);", clean_nix)
+    if (
+        len(matches) == 1
+        and matches[0].strip() == "lib.licenses.gpl3Plus"
+        and "lib.licenses.gpl3Only" not in clean_nix
+    ):
+        ok("nix license gpl3Plus", nix_rel)
+    else:
+        miss(
+            "nix license gpl3Plus",
+            f"{nix_rel}: expected single active license = lib.licenses.gpl3Plus (got {matches!r})",
+        )
+
+spec_rel = "packaging/fedora/irlume.spec"
+spec_text = read_text_checked(spec_rel)
+if spec_text is not None:
+    section_re = (
+        r"^%(?:package|description|prep|build|install|check|files|"
+        r"pre|post|preun|postun|trigger\w*|changelog)\b"
+    )
+    preamble_m = re.search(rf"(?m){section_re}", spec_text)
+    preamble = spec_text[: preamble_m.start()] if preamble_m else spec_text
+    main_lics = re.findall(r"(?m)^License:[ \t]*([^\n]*)$", preamble)
+    required_spdx = (
+        "GPL-3.0-or-later",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "ISC",
+        "LicenseRef-Fedora-UltraPermissive",
+        "MIT",
+        "MPL-2.0",
+        "Zlib",
+    )
+    spdx_token_re = re.compile(r"^[A-Za-z0-9.-]+$")
+    if len(main_lics) != 1 or not main_lics[0].strip():
+        miss("fedora main SPDX conjunction", f"{spec_rel}: expected 1 non-empty preamble License tag, got {main_lics!r}")
+    else:
+        tokens = re.split(r"[ \t]+AND[ \t]+", main_lics[0].strip())
+        bad_tokens = [t for t in tokens if not spdx_token_re.fullmatch(t)]
+        has_dups = len(tokens) != len(set(tokens))
+        missing_spdx = [t for t in required_spdx if t not in tokens]
+        if bad_tokens or has_dups or missing_spdx:
+            miss(
+                "fedora main SPDX conjunction",
+                f"{spec_rel}: bad={bad_tokens} dups={has_dups} missing={missing_spdx}",
+            )
+        else:
+            ok("fedora main SPDX conjunction", spec_rel)
+
+    for subpkg in ("selinux", "kcm"):
+        block_m = re.search(
+            rf"(?ms)^%package[ \t]+{re.escape(subpkg)}[ \t]*\n(.*?)(?={section_re}|\Z)",
+            spec_text,
+        )
+        if not block_m:
+            miss(f"fedora {subpkg} subpackage license", f"{spec_rel}: %package {subpkg} not found")
+            continue
+        sub_lics = [v.strip() for v in re.findall(r"(?m)^License:[ \t]*([^\n]*)$", block_m.group(1))]
+        if sub_lics == ["GPL-3.0-or-later"]:
+            ok(f"fedora {subpkg} subpackage license", spec_rel)
+        else:
+            miss(
+                f"fedora {subpkg} subpackage license",
+                f"{spec_rel}: expected ['GPL-3.0-or-later'], got {sub_lics!r}",
+            )
+
+    main_files_m = re.search(rf"(?ms)^%files[ \t]*\n(.*?)(?={section_re}|\Z)", spec_text)
+    if not main_files_m:
+        miss("fedora main %files section", f"{spec_rel}: %files not found")
+    else:
+        main_files = main_files_m.group(1)
+        for notice_path in (
+            "LICENSE",
+            "%{_datadir}/%{name}/tflite/LICENSE.tensorflow",
+            "%{_datadir}/%{name}/tflite/THIRD-PARTY-NOTICES",
+            "%{_datadir}/%{name}/onnxruntime/LICENSE",
+            "%{_datadir}/%{name}/onnxruntime/ThirdPartyNotices.txt",
+        ):
+            if re.search(rf"(?m)^%license[ \t]+{re.escape(notice_path)}[ \t]*$", main_files):
+                ok(f"fedora %license {notice_path.split('/')[-1]}", spec_rel)
+            else:
+                miss(
+                    f"fedora %license {notice_path.split('/')[-1]}",
+                    f"{spec_rel}: missing active '%license {notice_path}' in main %files",
+                )
+
+if errors:
+    sys.exit(1)
+PY
+
+if [ "$fail" -ne 0 ]; then
+  echo "packaging parity: FAILED"
+  exit 1
+fi
+
 # The hardware matrix is GENERATED (survey action item: Howdy's and visage's
 # hand-maintained compat pages both rotted). The committed HARDWARE.md must
 # match what its evidence inputs would render, the same contract as

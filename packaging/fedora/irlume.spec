@@ -7,7 +7,11 @@ Version:        0.20.0
 Release:        1%{?dist}
 Summary:        Face authentication for Linux
 
-License:        GPL-3.0-or-later
+# Main RPM bundles irlume (GPL-3.0-or-later), statically linked Rust crates
+# (Apache-2.0, BSD-3-Clause, ISC, MIT, Zlib), ONNX Runtime and TFLite C
+# runtimes (Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, MIT, MPL-2.0;
+# Ooura fft2d notice ships in THIRD-PARTY-NOTICES), and models (Apache-2.0, MIT).
+License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND MPL-2.0 AND Zlib
 URL:            https://irlume.org/
 # Packit fills VCS source from the signed tag.
 Source0:        %{repo_url}/archive/v%{version}/%{name}-%{version}.tar.gz
@@ -91,6 +95,7 @@ configuration, recovery controls, and current daemon observations.
 
 %package selinux
 Summary:        SELinux policy module for irlume
+License:        GPL-3.0-or-later
 Requires:       %{name} = %{version}-%{release}
 Requires(post): policycoreutils
 BuildArch:      noarch
@@ -100,6 +105,7 @@ daemon socket. Only needed on SELinux-enforcing systems (Fedora default).
 
 %package kcm
 Summary:        Plasma System Settings module for %{name}
+License:        GPL-3.0-or-later
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 Requires:       kf6-kcmutils%{?_isa}
 Requires:       kf6-kio%{?_isa}
@@ -351,7 +357,10 @@ restorecon /run/irlume.sock 2>/dev/null || :
 %dir %{_datadir}/%{name}/onnxruntime
 %dir %{_datadir}/%{name}/onnxruntime/lib
 %dir %{_datadir}/%{name}/tflite
-%{_datadir}/%{name}/tflite/*
+%{_datadir}/%{name}/tflite/libtensorflowlite_c.so
+%license %{_datadir}/%{name}/tflite/LICENSE.tensorflow
+%license %{_datadir}/%{name}/tflite/THIRD-PARTY-NOTICES
+%{_datadir}/%{name}/tflite/PROVENANCE
 %dir %{_datadir}/%{name}/schemas
 %{_datadir}/%{name}/schemas/*.json
 %{_datadir}/%{name}/models/*.onnx

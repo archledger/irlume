@@ -1334,7 +1334,7 @@ fn query_backlight_capability(
 /// read and the restore cannot be excluded) carries somebody else's newer
 /// choice, and restoring over it is the exact harm #426 exists to remove.
 /// Pure for the same reason as the write decision. Doubles as the
-/// confirmation gate in [`apply_blc`]: the predicate that authorises the
+/// confirmation gate in [`apply_blc_with_policy`]: the predicate that authorises the
 /// eventual restore must already hold immediately after the write, or the
 /// write missed and is undone on the spot.
 fn blc_restore_decision(
@@ -1483,49 +1483,74 @@ impl Drop for BlcRestore<'_> {
 /// Rollback valve: `IRLUME_RGB_BLC=0` (or `rgb_blc=0` in `settings.conf`) leaves
 /// `V4L2_CID_BACKLIGHT_COMPENSATION` untouched during RGB sessions (useful when
 /// a camera's backlight compensation degrades RGB exposure or PAD scores).
+#[cfg(test)]
 fn rgb_blc_enabled() -> bool {
     irlume_common::settings::rgb_blc_enabled()
 }
 
-/// Effective RGB backlight-compensation policy for this session.
+/// Effective RGB backlight-compensation policy without a profile override.
+#[cfg(test)]
 fn effective_rgb_blc_policy() -> irlume_common::settings::RgbBlcPolicy {
     irlume_common::settings::effective_rgb_blc_policy(None)
 }
 
-/// Resolve an explicit caller BLC policy against the master `rgb_blc=0` kill
-/// switch so diagnostic single-stream captures cannot bypass `IRLUME_RGB_BLC=0`
-/// or `settings.conf rgb_blc=0`.
-fn resolve_diagnostic_blc_policy(
-    requested: irlume_common::settings::RgbBlcPolicy,
+/// Resolve the effective RGB backlight-compensation policy and honest
+/// `Keep` provenance for a camera whose matched `cameras.d` schema-v3 profile
+/// declared `profile_blc` (ADR-0023).
+///
+/// Precedence (single `settings.conf` snapshot):
+/// `rgb_blc=0` kill switch > `IRLUME_RGB_BLC_POLICY` >
+/// `settings.conf rgb_blc_policy` > `cameras.d` v3 `preferred_rgb_blc`
+/// (only when `profile_rgb_blc=auto`) > compiled `auto`.
+fn effective_rgb_blc_policy_for_profile(
+    profile_blc: Option<irlume_common::settings::RgbBlcPolicy>,
+    device: &str,
 ) -> (irlume_common::settings::RgbBlcPolicy, BlcKeepReason) {
-    if !rgb_blc_enabled() {
-        (
-            irlume_common::settings::RgbBlcPolicy::Keep,
-            BlcKeepReason::ConfigResolved,
-        )
-    } else {
-        (requested, BlcKeepReason::ExplicitCaller)
+    let (policy, source) =
+        irlume_common::settings::effective_rgb_blc_policy_with_source(profile_blc);
+    if let (Some(preferred), Some(label)) = (profile_blc, source.profile_suppression_label()) {
+        irlume_common::dlog!(
+            "{}: suppressing profile-preferred RGB BLC policy {} ({label})",
+            camera_text(device),
+            preferred.as_str(),
+        );
+    }
+    (policy, BlcKeepReason::Resolved(source))
+}
+
+/// Resolve an optional diagnostic caller BLC policy against the master
+/// `rgb_blc=0` kill switch and (when `None`) the full 5-tier runtime
+/// precedence including any matched `cameras.d` schema-v3 `preferred_rgb_blc`.
+fn resolve_diagnostic_blc_policy(
+    requested: Option<irlume_common::settings::RgbBlcPolicy>,
+    profile_blc: Option<irlume_common::settings::RgbBlcPolicy>,
+    device: &str,
+) -> (irlume_common::settings::RgbBlcPolicy, BlcKeepReason) {
+    match requested {
+        None => effective_rgb_blc_policy_for_profile(profile_blc, device),
+        Some(explicit) => {
+            let (resolved, source) =
+                irlume_common::settings::effective_rgb_blc_policy_with_source(None);
+            if matches!(
+                source,
+                irlume_common::settings::RgbBlcPolicySource::KillSwitchEnv
+                    | irlume_common::settings::RgbBlcPolicySource::KillSwitchSettingsConf
+            ) {
+                (resolved, BlcKeepReason::Resolved(source))
+            } else {
+                (explicit, BlcKeepReason::ExplicitCaller)
+            }
+        }
     }
 }
 
 /// Provenance for [`irlume_common::settings::RgbBlcPolicy::Keep`] debug logging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlcKeepReason {
-    /// Policy came from runtime configuration (`rgb_blc=0` kill switch,
-    /// `IRLUME_RGB_BLC_POLICY=keep`, or `settings.conf rgb_blc_policy=keep`).
-    ConfigResolved,
+    /// Policy resolved from the single-snapshot 5-tier BLC resolver.
+    Resolved(irlume_common::settings::RgbBlcPolicySource),
     /// Policy was passed explicitly by a diagnostic caller (e.g. `rgb_burst_dump --blc keep`).
     ExplicitCaller,
-}
-
-/// Apply the effective backlight-compensation policy and arm its restore, or
-/// leave the camera untouched.
-fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
-    apply_blc_with_policy(
-        cam,
-        effective_rgb_blc_policy(),
-        BlcKeepReason::ConfigResolved,
-    )
 }
 
 /// Apply an explicit [`irlume_common::settings::RgbBlcPolicy`] and arm its
@@ -1569,26 +1594,10 @@ fn apply_blc_with_policy(
     })
 }
 
-fn blc_keep_reason_label(reason: BlcKeepReason) -> String {
+const fn blc_keep_reason_label(reason: BlcKeepReason) -> &'static str {
     match reason {
-        BlcKeepReason::ExplicitCaller => "explicit policy=keep".to_owned(),
-        BlcKeepReason::ConfigResolved => {
-            if !rgb_blc_enabled() {
-                disabled_setting_label(irlume_common::SettingKey::RgbBlc)
-            } else if irlume_common::settings::rgb_blc_policy()
-                == irlume_common::settings::RgbBlcPolicy::Keep
-            {
-                if let Some(env) =
-                    irlume_common::settings::active_env_var(irlume_common::SettingKey::RgbBlcPolicy)
-                {
-                    format!("{env}=keep")
-                } else {
-                    "settings.conf rgb_blc_policy=keep".to_owned()
-                }
-            } else {
-                "policy=keep".to_owned()
-            }
-        }
+        BlcKeepReason::ExplicitCaller => "explicit policy=keep",
+        BlcKeepReason::Resolved(source) => source.keep_reason_label(),
     }
 }
 
@@ -1597,7 +1606,8 @@ fn disabled_setting_label(key: irlume_common::SettingKey) -> String {
         format!("{env}=0")
     } else {
         let off = match key {
-            irlume_common::SettingKey::ProfileRgbFormat => "ignore",
+            irlume_common::SettingKey::ProfileRgbFormat
+            | irlume_common::SettingKey::ProfileRgbBlc => "ignore",
             _ => "0",
         };
         format!("settings.conf {}={off}", key.as_str())
@@ -11036,6 +11046,9 @@ pub struct RgbCamera {
     usb_endpoint: Option<UsbStreamEndpointInfo>,
     /// Schema v2 profile `parallel_stream_start` preference resolved at open, if any.
     profile_parallel: Option<bool>,
+    /// Schema v3 profile `preferred_rgb_blc` preference resolved at open, if any
+    /// (evaluated live against `profile_rgb_blc` and higher-precedence settings in `session_with_control_inner`).
+    profile_rgb_blc: Option<irlume_common::settings::RgbBlcPolicy>,
     /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
     sensor_mount: sensor_mount::SensorMount,
 }
@@ -11163,6 +11176,20 @@ fn profile_parallel_for_context(
     .parallel_stream_start
 }
 
+fn profile_rgb_blc_for_context(
+    fd_context: Option<&uvc_descriptor::FdCameraContext>,
+    profiles: &[profiles::CameraProfile],
+) -> Option<irlume_common::settings::RgbBlcPolicy> {
+    let ctx = fd_context?;
+    profiles::resolve_capture_preferences(
+        profiles,
+        ctx.identity.vid,
+        ctx.identity.pid,
+        ctx.connection.speed_millimbps,
+    )
+    .preferred_rgb_blc()
+}
+
 impl RgbCamera {
     /// Verify, open and negotiate. Does not start streaming: no buffers are
     /// allocated and the capture LED stays off until a session is opened.
@@ -11265,6 +11292,7 @@ impl RgbCamera {
         let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
         let preferred_interval = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt);
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
+        let profile_rgb_blc = profile_rgb_blc_for_context(fd_context.as_ref(), runtime_profiles);
         let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
         let interval = negotiate_interval_after_format_with_preference(
             &state,
@@ -11289,6 +11317,7 @@ impl RgbCamera {
             accepted_interval: interval.accepted,
             usb_endpoint: fd_context.as_ref().map(usb_stream_endpoint_info),
             profile_parallel,
+            profile_rgb_blc,
             sensor_mount,
         })
     }
@@ -11368,9 +11397,11 @@ impl RgbCamera {
         // Apply AE mode rescue BEFORE AE priority: UVC 1.50 §4.2.2.1.3 requires
         // auto/aperture-priority mode before AE priority can take effect, and
         // reverse local drop order ensures early unwind drops AE priority first.
-        rgb_controls::log_rgb_control_snapshot(self);
+        let (blc_policy, blc_keep_reason) =
+            effective_rgb_blc_policy_for_profile(self.profile_rgb_blc, &self.device);
+        rgb_controls::log_rgb_control_snapshot_with_policy(self, blc_policy);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
-        let mut blc_restore = apply_blc(self);
+        let mut blc_restore = apply_blc_with_policy(self, blc_policy, blc_keep_reason);
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
         let mut power_line_restore = apply_power_line_frequency(self);
         let mut focus_auto_restore = apply_focus_auto(self);
@@ -11474,10 +11505,22 @@ impl RgbCamera {
         }
     }
 
+    /// Resolve the effective RGB backlight-compensation policy for this camera,
+    /// honoring any matched `cameras.d` schema-v3 `[capture].preferred_rgb_blc`
+    /// under the 5-tier runtime precedence (`rgb_blc=0` > `IRLUME_RGB_BLC_POLICY` >
+    /// `settings.conf rgb_blc_policy` > `cameras.d` v3 `preferred_rgb_blc` when
+    /// `profile_rgb_blc=auto` > compiled `auto`).
+    #[must_use]
+    pub fn effective_rgb_blc_policy(&self) -> irlume_common::settings::RgbBlcPolicy {
+        irlume_common::settings::effective_rgb_blc_policy(self.profile_rgb_blc)
+    }
+
     /// Capture raw diagnostic RGB frames on a single open V4L2 stream with an
-    /// explicit [`irlume_common::settings::RgbBlcPolicy`] and explicit warmup
-    /// discard count (including `warmup = 0` to observe frame `0` onward right
-    /// after `VIDIOC_STREAMON`).
+    /// optional explicit [`irlume_common::settings::RgbBlcPolicy`] (`None`
+    /// resolves through the live 5-tier runtime policy including any matched
+    /// `cameras.d` schema-v3 `preferred_rgb_blc`) and explicit warmup discard
+    /// count (including `warmup = 0` to observe frame `0` onward right after
+    /// `VIDIOC_STREAMON`).
     ///
     /// Diagnostic tool helper only (used by `rgb_burst_dump`); returns raw
     /// pixel buffers without authentication provenance tokens and restores
@@ -11487,7 +11530,7 @@ impl RgbCamera {
     /// Returns lease, busy-session, stream-open, dequeue, or decode errors.
     pub fn capture_diagnostic_single_stream(
         &self,
-        blc_policy: irlume_common::settings::RgbBlcPolicy,
+        blc_policy: Option<irlume_common::settings::RgbBlcPolicy>,
         warmup: usize,
         frames: usize,
     ) -> irlume_common::Result<RgbDiagnosticCapture> {
@@ -11496,7 +11539,8 @@ impl RgbCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let _session_slot = SessionSlot::acquire(&self.session_active, &self.device)?;
 
-        let (effective_policy, keep_reason) = resolve_diagnostic_blc_policy(blc_policy);
+        let (effective_policy, keep_reason) =
+            resolve_diagnostic_blc_policy(blc_policy, self.profile_rgb_blc, &self.device);
         let blc_allowed = effective_policy != irlume_common::settings::RgbBlcPolicy::Keep;
         rgb_controls::log_rgb_control_snapshot_with_policy(self, effective_policy);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
@@ -11751,7 +11795,10 @@ pub struct RgbDiagnosticFrame {
 #[derive(Clone, Debug)]
 pub struct RgbDiagnosticCapture {
     /// Effective BLC policy applied for this capture (forced to
-    /// [`irlume_common::settings::RgbBlcPolicy::Keep`] when `rgb_blc=0`).
+    /// [`irlume_common::settings::RgbBlcPolicy::Keep`] when `rgb_blc=0`;
+    /// otherwise the explicit caller override or, when `None`, the live 5-tier
+    /// resolved policy including any matched `cameras.d` schema-v3
+    /// `preferred_rgb_blc`).
     pub effective_blc_policy: irlume_common::settings::RgbBlcPolicy,
     /// `V4L2_CID_BACKLIGHT_COMPENSATION` read back after applying the policy
     /// and before `VIDIOC_STREAMON` (`None` under `Keep` or when unreadable).
@@ -13987,11 +14034,16 @@ pub fn usb_streaming_diagnostics(device: &str) -> Option<UsbStreamingDiagnostics
 }
 
 /// Passively summarize shipped `/usr/share/irlume/cameras.d` profiles and how
-/// any matching schema v2 `[capture].preferred_rgb_format` applies to
-/// `rgb_device`, without opening `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
+/// any matching schema v2 `[capture].preferred_rgb_format` and schema v3
+/// `[capture].preferred_rgb_blc` apply to `rgb_device`, without opening
+/// `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
 #[must_use]
 pub fn camera_profiles_summary(rgb_device: Option<&str>) -> profiles::CameraProfilesSummary {
-    camera_profiles_summary_with_enabled(rgb_device, profiles::profile_rgb_format_enabled())
+    camera_profiles_summary_with_controls(
+        rgb_device,
+        profiles::profile_rgb_format_enabled(),
+        profiles::profile_rgb_blc_enabled(),
+    )
 }
 
 /// Same as [`camera_profiles_summary`], taking an explicit
@@ -14001,6 +14053,22 @@ pub fn camera_profiles_summary(rgb_device: Option<&str>) -> profiles::CameraProf
 pub fn camera_profiles_summary_with_enabled(
     rgb_device: Option<&str>,
     profile_rgb_format_enabled: bool,
+) -> profiles::CameraProfilesSummary {
+    camera_profiles_summary_with_controls(
+        rgb_device,
+        profile_rgb_format_enabled,
+        profiles::profile_rgb_blc_enabled(),
+    )
+}
+
+/// Same as [`camera_profiles_summary`], taking explicit
+/// `profile_rgb_format_enabled` and `profile_rgb_blc_enabled` observations
+/// (for example from `irlumed`'s `Request::SettingsStatus` snapshot).
+#[must_use]
+pub fn camera_profiles_summary_with_controls(
+    rgb_device: Option<&str>,
+    profile_rgb_format_enabled: bool,
+    profile_rgb_blc_enabled: bool,
 ) -> profiles::CameraProfilesSummary {
     let selected_rgb = rgb_device.and_then(|device| {
         let (identity, connection) =
@@ -14016,10 +14084,11 @@ pub fn camera_profiles_summary_with_enabled(
             brio_concurrent_quirk: brio_rgb_concurrent_endpoint(&context),
         })
     });
-    profiles::summarize_profiles_dir(
+    profiles::summarize_profiles_dir_with_controls(
         std::path::Path::new(profiles::DEFAULT_PROFILES_DIR),
         selected_rgb,
         profile_rgb_format_enabled,
+        profile_rgb_blc_enabled,
     )
 }
 
@@ -32589,6 +32658,7 @@ mod tests {
                     preferred_rgb_format: Some(fmt),
                     preferred_rgb_bus_speed: Some(speed),
                     parallel_stream_start: None,
+                    preferred_rgb_blc: None,
                 }),
             }
         };
@@ -33166,6 +33236,7 @@ mod tests {
                 preferred_rgb_format: Some(profiles::PreferredRgbFormat::Mjpg),
                 preferred_rgb_bus_speed: Some(profiles::BusSpeedScope::Usb2),
                 parallel_stream_start: None,
+                preferred_rgb_blc: None,
             }),
         }];
         let neg = rgb_candidate_walk_with_bandwidth(
@@ -36021,8 +36092,13 @@ mod tests {
         let profiles_src = include_str!("profiles.rs");
         for (src, signature) in [
             (lib, "\npub fn camera_profiles_summary("),
+            (lib, "\npub fn camera_profiles_summary_with_controls("),
             (lib, "\npub fn usb_streaming_diagnostics("),
             (profiles_src, "\npub fn summarize_profiles_dir("),
+            (
+                profiles_src,
+                "\npub fn summarize_profiles_dir_with_controls(",
+            ),
         ] {
             for line in source_code_lines(source_body(src, signature)) {
                 for token in STREAMING.iter().chain(&OPENS) {
@@ -37605,41 +37681,40 @@ mod tests {
         assert_eq!(reads.get(), 0, "Keep must invoke read 0 times");
         assert_eq!(writes.get(), 0, "Keep must invoke write 0 times");
 
-        // Provenance labels stay truthful across explicit caller, env overrides, and settings.conf.
+        // Provenance labels come directly from the single-snapshot resolved source
+        // without performing any second file or environment lookup.
         {
             let _blc0 = EnvGuard::set("IRLUME_RGB_BLC", "0");
             let _pol_boost = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "boost");
+            let (pol, reason) = effective_rgb_blc_policy_for_profile(None, dev_path);
+            assert_eq!(pol, RgbBlcPolicy::Keep);
             assert_eq!(
                 blc_keep_reason_label(BlcKeepReason::ExplicitCaller),
                 "explicit policy=keep"
             );
-            assert_eq!(
-                blc_keep_reason_label(BlcKeepReason::ConfigResolved),
-                "IRLUME_RGB_BLC=0"
-            );
+            assert_eq!(blc_keep_reason_label(reason), "IRLUME_RGB_BLC=0");
         }
         {
             let _pol_keep = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "keep");
-            assert_eq!(
-                blc_keep_reason_label(BlcKeepReason::ConfigResolved),
-                "IRLUME_RGB_BLC_POLICY=keep"
-            );
+            let (pol, reason) = effective_rgb_blc_policy_for_profile(None, dev_path);
+            assert_eq!(pol, RgbBlcPolicy::Keep);
+            assert_eq!(blc_keep_reason_label(reason), "IRLUME_RGB_BLC_POLICY=keep");
             assert_eq!(
                 blc_keep_reason_label(BlcKeepReason::ExplicitCaller),
                 "explicit policy=keep"
             );
         }
-        {
-            // Non-keep env value must never falsely log IRLUME_RGB_BLC_POLICY=keep.
-            let _pol_boost = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "boost");
-            assert_eq!(
-                blc_keep_reason_label(BlcKeepReason::ConfigResolved),
-                "policy=keep"
-            );
-        }
-        std::fs::write(cfg.path().join("settings.conf"), "rgb_blc_policy=keep\n").unwrap();
         assert_eq!(
-            blc_keep_reason_label(BlcKeepReason::ConfigResolved),
+            blc_keep_reason_label(BlcKeepReason::Resolved(
+                irlume_common::settings::RgbBlcPolicySource::CompiledDefault
+            )),
+            "policy=keep"
+        );
+        std::fs::write(cfg.path().join("settings.conf"), "rgb_blc_policy=keep\n").unwrap();
+        let (pol, reason) = effective_rgb_blc_policy_for_profile(None, dev_path);
+        assert_eq!(pol, RgbBlcPolicy::Keep);
+        assert_eq!(
+            blc_keep_reason_label(reason),
             "settings.conf rgb_blc_policy=keep"
         );
         std::fs::write(
@@ -37647,10 +37722,12 @@ mod tests {
             "rgb_blc=0\nrgb_blc_policy=keep\n",
         )
         .unwrap();
-        assert_eq!(
-            blc_keep_reason_label(BlcKeepReason::ConfigResolved),
-            "settings.conf rgb_blc=0"
-        );
+        let (pol, reason) = effective_rgb_blc_policy_for_profile(None, dev_path);
+        assert_eq!(pol, RgbBlcPolicy::Keep);
+        assert_eq!(blc_keep_reason_label(reason), "settings.conf rgb_blc=0");
+        // Removing settings.conf afterwards must NOT alter the already-captured label.
+        std::fs::remove_file(cfg.path().join("settings.conf")).unwrap();
+        assert_eq!(blc_keep_reason_label(reason), "settings.conf rgb_blc=0");
     }
 
     #[test]
@@ -37679,15 +37756,18 @@ mod tests {
         }
 
         let lib = include_str!("lib.rs");
-        let apply_fn = source_body(lib, "\nfn apply_blc(");
-        let apply_compact: String = source_code_lines(apply_fn)
+        let session_fn = source_body(lib, "\n    fn session_with_control_inner(");
+        let session_compact: String = source_code_lines(session_fn)
             .flat_map(str::split_whitespace)
             .collect();
         assert!(
-            apply_compact.contains(
-                "apply_blc_with_policy(cam,effective_rgb_blc_policy(),BlcKeepReason::ConfigResolved"
-            ),
-            "apply_blc must route through apply_blc_with_policy(cam, effective_rgb_blc_policy(), BlcKeepReason::ConfigResolved)"
+            session_compact.contains(
+                "effective_rgb_blc_policy_for_profile(self.profile_rgb_blc,&self.device)"
+            ) && session_compact
+                .contains("rgb_controls::log_rgb_control_snapshot_with_policy(self,blc_policy)")
+                && session_compact
+                    .contains("apply_blc_with_policy(self,blc_policy,blc_keep_reason)"),
+            "session_with_control_inner must resolve profile BLC once via effective_rgb_blc_policy_for_profile and pass it to both log_rgb_control_snapshot_with_policy and apply_blc_with_policy"
         );
         let apply_policy_fn = source_body(lib, "\nfn apply_blc_with_policy(");
         let apply_policy_compact: String = source_code_lines(apply_policy_fn)
@@ -37697,6 +37777,311 @@ mod tests {
             apply_policy_compact.contains("apply_blc_gated(policy,keep_reason,"),
             "apply_blc_with_policy must gate V4L2 access through apply_blc_gated(policy, keep_reason, ...)"
         );
+    }
+
+    #[test]
+    fn cameras_d_v3_preferred_rgb_blc_five_tier_precedence_and_honest_keep_provenance() {
+        use irlume_common::settings::RgbBlcPolicy;
+        use std::cell::Cell;
+
+        let _lock = crate::testenv::env_lock();
+        let cfg = crate::testenv::empty_config_dir();
+        let _unset_blc = EnvGuard::unset("IRLUME_RGB_BLC");
+        let _unset_pol = EnvGuard::unset("IRLUME_RGB_BLC_POLICY");
+        let _unset_prof = EnvGuard::unset("IRLUME_PROFILE_RGB_BLC");
+
+        let make_v3_profile =
+            |vid: &str, pid: &str, blc: profiles::PreferredRgbBlc| profiles::CameraProfile {
+                schema_version: profiles::PROFILE_SCHEMA_VERSION_V3,
+                identity: profiles::ProfileIdentity {
+                    vid: vid.into(),
+                    pid: pid.into(),
+                    model: "Synthetic V3 Camera".into(),
+                },
+                evidence: profiles::ProfileEvidence {
+                    measured_at_unix: 1,
+                    method: "test".into(),
+                    artifact_sha256: "a".repeat(64),
+                },
+                capture: Some(profiles::ProfileCapturePreferences {
+                    preferred_rgb_format: None,
+                    preferred_rgb_bus_speed: None,
+                    parallel_stream_start: None,
+                    preferred_rgb_blc: Some(blc),
+                }),
+            };
+
+        let profiles = vec![
+            make_v3_profile("5986", "2113", profiles::PreferredRgbBlc::Zero),
+            make_v3_profile("1234", "5678", profiles::PreferredRgbBlc::Keep),
+            make_v3_profile("04f2", "b6bf", profiles::PreferredRgbBlc::Boost),
+        ];
+
+        let make_ctx = |vid: u16, pid: u16| uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid,
+                pid,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: Vec::new(),
+                serial: None,
+                usb_devpath: "1-2".into(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/pci0000:00/0000:00:14.0/usb1".into(),
+                speed_millimbps: 480_000,
+                driver: "uvcvideo".into(),
+            },
+        };
+
+        let ctx_zero = make_ctx(0x5986, 0x2113);
+        let ctx_keep = make_ctx(0x1234, 0x5678);
+        let ctx_boost = make_ctx(0x04f2, 0xb6bf);
+        let ctx_unknown = make_ctx(0x9999, 0x8888);
+
+        assert_eq!(
+            profile_rgb_blc_for_context(Some(&ctx_zero), &profiles),
+            Some(RgbBlcPolicy::Zero)
+        );
+        assert_eq!(
+            profile_rgb_blc_for_context(Some(&ctx_keep), &profiles),
+            Some(RgbBlcPolicy::Keep)
+        );
+        assert_eq!(
+            profile_rgb_blc_for_context(Some(&ctx_boost), &profiles),
+            Some(RgbBlcPolicy::Boost)
+        );
+        assert_eq!(
+            profile_rgb_blc_for_context(Some(&ctx_unknown), &profiles),
+            None
+        );
+        assert_eq!(profile_rgb_blc_for_context(None, &profiles), None);
+
+        use irlume_common::settings::RgbBlcPolicySource;
+
+        // Tier 5 (no profile) -> Auto.
+        assert_eq!(
+            effective_rgb_blc_policy_for_profile(None, "/dev/video0"),
+            (
+                RgbBlcPolicy::Auto,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::CompiledDefault)
+            )
+        );
+
+        // Tier 4 (cameras.d v3 profile, rollback valve default auto) -> profile wins with CameraProfile provenance.
+        assert_eq!(
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+            (
+                RgbBlcPolicy::Zero,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)
+            )
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Boost), "/dev/video0"),
+            (
+                RgbBlcPolicy::Boost,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)
+            )
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Keep), "/dev/video0"),
+            (
+                RgbBlcPolicy::Keep,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)
+            )
+        );
+        // CameraProfile provenance reports honest cameras.d label (never env or settings.conf).
+        assert_eq!(
+            blc_keep_reason_label(BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)),
+            "cameras.d profile preferred_rgb_blc=keep"
+        );
+
+        // Zero V4L2 ioctls when profile resolves to Keep.
+        let dev_path = "/dev/blc-profile-keep-rgb";
+        let lease = lease::test_lease_for_endpoint(dev_path);
+        let ioctls = Cell::new(0usize);
+        let (keep_pol, keep_reason) =
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Keep), dev_path);
+        let keep_res = apply_blc_gated(
+            keep_pol,
+            keep_reason,
+            &lease,
+            dev_path,
+            -1,
+            || {
+                ioctls.set(ioctls.get() + 1);
+                Err(std::io::Error::other("must not read"))
+            },
+            || {
+                ioctls.set(ioctls.get() + 1);
+                Err(std::io::Error::other("must not query"))
+            },
+            |_| {
+                ioctls.set(ioctls.get() + 1);
+                Err(std::io::Error::other("must not write"))
+            },
+        );
+        assert_eq!(keep_res, None);
+        assert_eq!(ioctls.get(), 0);
+
+        // Profile Zero actively writes hardware 0 on a default=1 (0..=2) camera and arms restore.
+        let (zero_pol, zero_reason) =
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), dev_path);
+        assert_eq!(zero_pol, RgbBlcPolicy::Zero);
+        let hw_val = Cell::new(1i64);
+        let zero_res = apply_blc_gated(
+            zero_pol,
+            zero_reason,
+            &lease,
+            dev_path,
+            -1,
+            || {
+                Ok(v4l::control::Control {
+                    id: V4L2_CID_BACKLIGHT_COMPENSATION,
+                    value: v4l::control::Value::Integer(hw_val.get()),
+                })
+            },
+            || {
+                // SAFETY: `v4l2_query_ext_ctrl` is a plain C POD struct where all-zero bits are valid.
+                let mut q: v4l::v4l_sys::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+                q.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+                q.type_ = v4l::v4l_sys::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+                q.minimum = 0;
+                q.maximum = 2;
+                q.step = 1;
+                q.default_value = 1;
+                Ok(q)
+            },
+            |v| {
+                hw_val.set(v);
+                Ok(())
+            },
+        );
+        assert_eq!(zero_res, Some((0, 1)));
+        assert_eq!(hw_val.get(), 0);
+
+        // Rollback valve: settings.conf profile_rgb_blc=ignore and IRLUME_PROFILE_RGB_BLC=0/ignore suppress profile.
+        std::fs::write(cfg.path().join("settings.conf"), "profile_rgb_blc=ignore\n").unwrap();
+        assert_eq!(
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+            (
+                RgbBlcPolicy::Auto,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::ProfileSuppressedSettingsConf)
+            )
+        );
+        {
+            let _env_auto = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "auto");
+            assert_eq!(
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Zero,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)
+                )
+            );
+        }
+        std::fs::remove_file(cfg.path().join("settings.conf")).unwrap();
+        {
+            let _env_zero = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "0");
+            assert_eq!(
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Auto,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::ProfileSuppressedEnvZero)
+                )
+            );
+        }
+        {
+            let _env_ignore = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "ignore");
+            assert_eq!(
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Boost), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Auto,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::ProfileSuppressedEnvIgnore)
+                )
+            );
+        }
+
+        // Tier 3 (settings.conf rgb_blc_policy) beats profile (including explicit auto and keep)
+        // and never reports Tier-4 suppression even when IRLUME_PROFILE_RGB_BLC=0 is also set.
+        {
+            let _env_zero = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "0");
+            std::fs::write(cfg.path().join("settings.conf"), "rgb_blc_policy=auto\n").unwrap();
+            assert_eq!(
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Auto,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::PolicySettingsConf)
+                )
+            );
+            std::fs::write(cfg.path().join("settings.conf"), "rgb_blc_policy=keep\n").unwrap();
+            let (pol, reason) =
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Keep), "/dev/video0");
+            assert_eq!(
+                (pol, reason),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::PolicySettingsConf)
+                )
+            );
+            assert_eq!(
+                blc_keep_reason_label(reason),
+                "settings.conf rgb_blc_policy=keep"
+            );
+        }
+
+        // Tier 2 (IRLUME_RGB_BLC_POLICY) beats settings.conf and profile (no Tier-4 suppression).
+        {
+            let _env_zero = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "0");
+            let _pol = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "boost");
+            assert_eq!(
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Boost,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::PolicyEnv)
+                )
+            );
+        }
+        {
+            let _pol = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "keep");
+            let (pol, reason) =
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Keep), "/dev/video0");
+            assert_eq!(
+                (pol, reason),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::PolicyEnv)
+                )
+            );
+            assert_eq!(blc_keep_reason_label(reason), "IRLUME_RGB_BLC_POLICY=keep");
+        }
+
+        // Tier 1 (rgb_blc=0 kill switch) beats everything (env policy, settings.conf, and profile zero/boost).
+        {
+            let _env_zero = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "0");
+            let _pol = EnvGuard::set("IRLUME_RGB_BLC_POLICY", "zero");
+            let _kill = EnvGuard::set("IRLUME_RGB_BLC", "0");
+            let (pol, reason) =
+                effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Boost), "/dev/video0");
+            assert_eq!(
+                (pol, reason),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchEnv)
+                )
+            );
+            assert_eq!(blc_keep_reason_label(reason), "IRLUME_RGB_BLC=0");
+        }
+        std::fs::write(cfg.path().join("settings.conf"), "rgb_blc=0\n").unwrap();
+        let (pol, reason) =
+            effective_rgb_blc_policy_for_profile(Some(RgbBlcPolicy::Zero), "/dev/video0");
+        assert_eq!(
+            (pol, reason),
+            (
+                RgbBlcPolicy::Keep,
+                BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchSettingsConf)
+            )
+        );
+        assert_eq!(blc_keep_reason_label(reason), "settings.conf rgb_blc=0");
     }
 
     #[test]
@@ -38615,26 +39000,52 @@ mod tests {
 
     #[test]
     fn resolve_diagnostic_blc_policy_enforces_kill_switch_and_restore_outcome_roundtrips() {
-        use irlume_common::settings::RgbBlcPolicy;
+        use irlume_common::settings::{RgbBlcPolicy, RgbBlcPolicySource};
 
         {
             let _lock = crate::testenv::env_lock();
             let cfg = crate::testenv::empty_config_dir();
             let _unset_blc = EnvGuard::unset("IRLUME_RGB_BLC");
             let _unset_pol = EnvGuard::unset("IRLUME_RGB_BLC_POLICY");
+            let _unset_prof = EnvGuard::unset("IRLUME_PROFILE_RGB_BLC");
 
             assert_eq!(
-                resolve_diagnostic_blc_policy(RgbBlcPolicy::Zero),
+                resolve_diagnostic_blc_policy(Some(RgbBlcPolicy::Zero), None, "/dev/video0"),
                 (RgbBlcPolicy::Zero, BlcKeepReason::ExplicitCaller)
             );
             assert_eq!(
-                resolve_diagnostic_blc_policy(RgbBlcPolicy::Boost),
+                resolve_diagnostic_blc_policy(Some(RgbBlcPolicy::Boost), None, "/dev/video0"),
                 (RgbBlcPolicy::Boost, BlcKeepReason::ExplicitCaller)
             );
+            // When `None`, live 5-tier resolution honors matched cameras.d v3 profile.
+            assert_eq!(
+                resolve_diagnostic_blc_policy(None, Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Zero,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::CameraProfile)
+                )
+            );
+            {
+                let _prof_off = EnvGuard::set("IRLUME_PROFILE_RGB_BLC", "0");
+                assert_eq!(
+                    resolve_diagnostic_blc_policy(None, Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                    (
+                        RgbBlcPolicy::Auto,
+                        BlcKeepReason::Resolved(RgbBlcPolicySource::ProfileSuppressedEnvZero)
+                    )
+                );
+            }
 
-            // IRLUME_RGB_BLC=0 forces Keep even if caller requested Boost or Zero.
+            // IRLUME_RGB_BLC=0 forces Keep even if caller requested Boost or Zero or profile declared Zero.
             {
                 let _off = EnvGuard::set("IRLUME_RGB_BLC", "0");
+                assert_eq!(
+                    resolve_diagnostic_blc_policy(None, Some(RgbBlcPolicy::Zero), "/dev/video0"),
+                    (
+                        RgbBlcPolicy::Keep,
+                        BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchEnv)
+                    )
+                );
                 for requested in [
                     RgbBlcPolicy::Auto,
                     RgbBlcPolicy::Boost,
@@ -38642,21 +39053,37 @@ mod tests {
                     RgbBlcPolicy::Zero,
                 ] {
                     assert_eq!(
-                        resolve_diagnostic_blc_policy(requested),
-                        (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+                        resolve_diagnostic_blc_policy(Some(requested), None, "/dev/video0"),
+                        (
+                            RgbBlcPolicy::Keep,
+                            BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchEnv)
+                        )
                     );
                 }
             }
 
-            // settings.conf rgb_blc=0 also forces Keep at the diagnostic API boundary.
+            // settings.conf rgb_blc=0 also forces Keep at the diagnostic API boundary with honest provenance.
             std::fs::write(cfg.path().join("settings.conf"), "rgb_blc=0\n").unwrap();
             assert_eq!(
-                resolve_diagnostic_blc_policy(RgbBlcPolicy::Zero),
-                (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+                resolve_diagnostic_blc_policy(Some(RgbBlcPolicy::Zero), None, "/dev/video0"),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchSettingsConf)
+                )
             );
             assert_eq!(
-                resolve_diagnostic_blc_policy(RgbBlcPolicy::Boost),
-                (RgbBlcPolicy::Keep, BlcKeepReason::ConfigResolved)
+                resolve_diagnostic_blc_policy(Some(RgbBlcPolicy::Boost), None, "/dev/video0"),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchSettingsConf)
+                )
+            );
+            assert_eq!(
+                resolve_diagnostic_blc_policy(None, Some(RgbBlcPolicy::Boost), "/dev/video0"),
+                (
+                    RgbBlcPolicy::Keep,
+                    BlcKeepReason::Resolved(RgbBlcPolicySource::KillSwitchSettingsConf)
+                )
             );
         }
 
@@ -38681,8 +39108,9 @@ mod tests {
             .flat_map(str::split_whitespace)
             .collect();
         assert!(
-            diag_compact.contains("resolve_diagnostic_blc_policy(blc_policy)"),
-            "capture_diagnostic_single_stream must resolve master rgb_blc kill switch"
+            diag_compact
+                .contains("resolve_diagnostic_blc_policy(blc_policy,self.profile_rgb_blc,&self.device)"),
+            "capture_diagnostic_single_stream must resolve master rgb_blc kill switch and profile BLC"
         );
         assert!(
             diag_compact.contains(
@@ -39345,24 +39773,33 @@ mod tests {
             );
         }
 
-        let log_fn = source_body(rgb_controls, "\npub(crate) fn log_rgb_control_snapshot(");
+        let log_fn = source_body(
+            rgb_controls,
+            "\npub(crate) fn log_rgb_control_snapshot_with_policy(",
+        );
         let log_compact: String = source_code_lines(log_fn)
             .flat_map(str::split_whitespace)
             .collect();
         let dbglog_guard = log_compact
             .find("if!irlume_common::dbglog::on(){return;}")
-            .expect("log_rgb_control_snapshot must short-circuit on !dbglog::on()");
+            .expect("log_rgb_control_snapshot_with_policy must short-circuit on !dbglog::on()");
+        let probe_no_blc_pos = log_compact
+            .find("probe_rgb_controls_without_blc(&cam.dev)")
+            .expect("log_rgb_control_snapshot_with_policy must skip BLC when policy == Keep");
         let probe_pos = log_compact
             .find("probe_rgb_controls(&cam.dev)")
-            .expect("log_rgb_control_snapshot must probe controls");
+            .expect("log_rgb_control_snapshot_with_policy must probe controls");
         let format_pos = log_compact
             .find("format_rgb_control_snapshot(&entries)")
-            .expect("log_rgb_control_snapshot must format snapshot");
-        let sanitize_pos = log_compact
-            .find("crate::camera_text(&cam.device)")
-            .expect("log_rgb_control_snapshot must sanitize cam.device with camera_text");
+            .expect("log_rgb_control_snapshot_with_policy must format snapshot");
+        let sanitize_pos = log_compact.find("crate::camera_text(&cam.device)").expect(
+            "log_rgb_control_snapshot_with_policy must sanitize cam.device with camera_text",
+        );
         assert!(
-            dbglog_guard < probe_pos && probe_pos < format_pos && format_pos < sanitize_pos,
+            dbglog_guard < probe_no_blc_pos
+                && probe_no_blc_pos < probe_pos
+                && probe_pos < format_pos
+                && format_pos < sanitize_pos,
             "dbglog::on() gate must run before probing, formatting, and camera_text allocation"
         );
 
@@ -39371,12 +39808,19 @@ mod tests {
         let session_compact: String = source_code_lines(session_fn)
             .flat_map(str::split_whitespace)
             .collect();
+        let resolve_pos = session_compact
+            .find("effective_rgb_blc_policy_for_profile(self.profile_rgb_blc,&self.device)")
+            .expect("session_with_control_inner must resolve profile BLC once");
         let snapshot_pos = session_compact
-            .find("rgb_controls::log_rgb_control_snapshot(self);")
-            .expect("session_with_control_inner must call log_rgb_control_snapshot(self)");
+            .find("rgb_controls::log_rgb_control_snapshot_with_policy(self,blc_policy);")
+            .expect("session_with_control_inner must call log_rgb_control_snapshot_with_policy(self, blc_policy)");
+        assert!(
+            resolve_pos < snapshot_pos,
+            "profile BLC resolution must run before log_rgb_control_snapshot_with_policy"
+        );
         for apply_call in [
             "apply_exposure_auto_mode(self)",
-            "apply_blc(self)",
+            "apply_blc_with_policy(self,blc_policy,blc_keep_reason)",
             "apply_exposure_auto_priority(self)",
             "apply_power_line_frequency(self)",
             "apply_focus_auto(self)",
@@ -39388,7 +39832,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("session_with_control_inner missing {apply_call}"));
             assert!(
                 snapshot_pos < apply_pos,
-                "log_rgb_control_snapshot must run BEFORE {apply_call}"
+                "log_rgb_control_snapshot_with_policy must run BEFORE {apply_call}"
             );
         }
 
@@ -44432,6 +44876,7 @@ mod tests {
                     preferred_rgb_format: None,
                     preferred_rgb_bus_speed: None,
                     parallel_stream_start: Some(true),
+                    preferred_rgb_blc: None,
                 }),
             },
             profiles::CameraProfile {
@@ -44450,6 +44895,7 @@ mod tests {
                     preferred_rgb_format: None,
                     preferred_rgb_bus_speed: None,
                     parallel_stream_start: Some(false),
+                    preferred_rgb_blc: None,
                 }),
             },
         ];

@@ -80,7 +80,7 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
         .map(|d| d.key)
         .collect();
     assert_eq!(app.camera_control_keys(), expected_camera_keys);
-    assert_eq!(expected_camera_keys.len(), 15);
+    assert_eq!(expected_camera_keys.len(), 16);
 
     // Forward-compatibility: a future key sent by a newer daemon appears automatically.
     let mut snap = synthetic_settings_snapshot();
@@ -141,12 +141,12 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
 fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
     let mut app = camera_controls_app();
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::All);
-    assert_eq!(app.camera_control_keys().len(), 15);
+    assert_eq!(app.camera_control_keys().len(), 16);
 
     // Keyboard `[f]` cycles All -> RGB Lighting -> IR & Washout -> Hardware Policy -> All.
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::RgbLighting);
-    assert_eq!(app.camera_control_keys().len(), 8);
+    assert_eq!(app.camera_control_keys().len(), 9);
 
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::IrWashout);
@@ -281,6 +281,57 @@ fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation(
             if value == "ignore"
     ));
     app.confirm = None;
+
+    // Direct click and Space cycle on segmented control (`[ Auto | Ignore ]` on `profile_rgb_blc`).
+    let blc_ignore_rect = target_rect(&app, |c| {
+        matches!(c, Click::SettingSet(SettingKey::ProfileRgbBlc, "ignore"))
+    })
+    .expect("profile_rgb_blc Ignore segment hitbox");
+    app.on_click(blc_ignore_rect.x, blc_ignore_rect.y, area);
+    assert!(matches!(
+        &app.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key: SettingKey::ProfileRgbBlc, value, needs_yes: false })))
+            if value == "ignore"
+    ));
+    app.confirm = None;
+    app.cam_ctrl_sel = 8; // profile_rgb_blc
+    for (current, expected_next) in [("auto", "ignore"), ("ignore", "auto")] {
+        if let Some(snap) = app.settings_snapshot.as_mut() {
+            if let Some(obs) = snap
+                .settings
+                .iter_mut()
+                .find(|o| o.key == "profile_rgb_blc")
+            {
+                obs.effective_value = Some(current.to_owned());
+            }
+        }
+        assert_eq!(
+            app.setting_next_value(SettingKey::ProfileRgbBlc).as_deref(),
+            Some(expected_next),
+            "profile_rgb_blc cycle from {current}"
+        );
+        app.confirm = None;
+        app.on_key(KeyCode::Char(' '));
+        assert!(
+            matches!(
+                &app.confirm,
+                Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key: SettingKey::ProfileRgbBlc, value, needs_yes: false })))
+                    if value == expected_next
+            ),
+            "Space on profile_rgb_blc={current} must propose {expected_next}"
+        );
+    }
+    app.confirm = None;
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap
+            .settings
+            .iter_mut()
+            .find(|o| o.key == "profile_rgb_blc")
+        {
+            obs.effective_value = Some("auto".to_owned());
+        }
+    }
+    app.cam_ctrl_sel = 0;
 
     // Switch to Hardware Policy tab and click `RGB-first` (`sequential`) segment on `parallel_stream_start`.
     app.cam_ctrl_tab = CameraControlsTab::HardwarePolicy;
@@ -1569,11 +1620,11 @@ fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
             fail_closed: false,
         });
     }
-    assert_eq!(app.camera_controls_row_count(), 16);
+    assert_eq!(app.camera_controls_row_count(), 17);
 
     // Jump to last row (`G`) on 80x24 -> selects and scrolls to the extra daemon key.
     app.on_key(KeyCode::Char('G'));
-    assert_eq!(app.cam_ctrl_sel, 15);
+    assert_eq!(app.cam_ctrl_sel, 16);
     assert!(app.selected_setting_key().is_none());
     assert_eq!(
         app.selected_extra_camera_observation()
@@ -1758,6 +1809,14 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
             && !blc_policy_note.contains('\u{2014}'),
         "{blc_policy_note}"
     );
+    let profile_blc_note =
+        views::settings_controls::setting_safety_note(SettingKey::ProfileRgbBlc);
+    assert!(
+        profile_blc_note.contains("preferred_rgb_blc")
+            && profile_blc_note.contains("IRLUME_PROFILE_RGB_BLC=0")
+            && !profile_blc_note.contains('\u{2014}'),
+        "{profile_blc_note}"
+    );
     assert!(
         views::settings_controls::setting_short_desc(SettingKey::IrFaceRoiProactive)
             .contains("Round-1")
@@ -1845,6 +1904,7 @@ fn unobserved_settings_stay_unknown_and_refuse_toggle_until_snapshot_arrives() {
         SettingKey::RgbBlc,
         SettingKey::RgbBlcPolicy,
         SettingKey::ProfileRgbFormat,
+        SettingKey::ProfileRgbBlc,
         SettingKey::ParallelStreamStart,
         SettingKey::GraceMs,
         SettingKey::ModelCache,
@@ -2244,7 +2304,7 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
     app.screen = SC_CAMERA_CONTROLS;
     app.on_key(KeyCode::Char('G'));
     assert_eq!(app.cam_ctrl_sel, app.camera_control_keys().len());
-    assert_eq!(app.cam_ctrl_sel, 15);
+    assert_eq!(app.cam_ctrl_sel, 16);
     assert!(app.selected_setting_key().is_none());
     if let Some(snap) = app.settings_snapshot.as_mut() {
         snap.settings.retain(|o| o.key != "future_cam_key");
@@ -2378,6 +2438,44 @@ fn compact_inspector_enter_wraps_full_rgb_blc_safety_note_at_80x24_and_90x24() {
                 && text.contains("Takes")
                 && text.contains("effect live."),
             "{w}x{h} expanded compact Inspector must wrap and reveal the full rgb_blc safety note:\n{text}"
+        );
+        assert!(
+            text.contains("[p] Inspect V4L2"),
+            "{w}x{h} expanded compact Inspector must keep [p] Inspect V4L2 visible:\n{text}"
+        );
+        assert!(
+            target_rect(&app, |c| matches!(c, Click::InspectV4l2)).is_some(),
+            "{w}x{h} expanded compact Inspector must keep Click::InspectV4l2 clickable"
+        );
+    }
+}
+
+#[test]
+fn compact_inspector_enter_wraps_full_profile_rgb_blc_safety_note_at_80x24_and_90x24() {
+    let mut app = camera_controls_app();
+    app.screen = SC_CAMERA_CONTROLS;
+    let idx = app
+        .camera_control_keys()
+        .iter()
+        .position(|&k| k == irlume_common::settings::SettingKey::ProfileRgbBlc)
+        .expect("profile_rgb_blc must be in camera controls");
+    app.cam_ctrl_sel = idx;
+    app.cam_ctrl_details_expanded = false;
+    app.on_key(KeyCode::Enter);
+    assert!(app.cam_ctrl_details_expanded);
+
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw_window(f)).unwrap();
+        let text = rendered(&term);
+        assert!(
+            text.contains("preferred_rgb_blc")
+                && text.contains("IRLUME_PROFILE_RGB_BLC=0/ignore")
+                && text.contains("compiled")
+                && text.contains("auto.")
+                && text.contains("Takes")
+                && text.contains("effect live."),
+            "{w}x{h} expanded compact Inspector must wrap and reveal the full profile_rgb_blc safety note:\n{text}"
         );
         assert!(
             text.contains("[p] Inspect V4L2"),

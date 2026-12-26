@@ -1168,6 +1168,27 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&argv(&["get", "profile_rgb_blc"])).unwrap(),
+            ConfigAction::Get {
+                key: SettingKey::ProfileRgbBlc,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["set", "profile_rgb_blc", "ignore"])).unwrap(),
+            ConfigAction::Set {
+                key: SettingKey::ProfileRgbBlc,
+                raw_value: "ignore".to_owned(),
+                yes: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["reset", "profile_rgb_blc"])).unwrap(),
+            ConfigAction::Reset {
+                target: ResetTarget::Key(SettingKey::ProfileRgbBlc),
+                yes: false,
+            }
+        );
+        assert_eq!(
             parse_list_machine_args(&argv(&["config", "list", "--section", "camera", "--json"]))
                 .unwrap(),
             ListSection::Camera

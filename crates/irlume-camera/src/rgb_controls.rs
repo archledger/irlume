@@ -6,7 +6,7 @@
 //! Queries the seven tuned RGB V4L2 controls via read-only
 //! `VIDIOC_QUERY_EXT_CTRL` and `VIDIOC_G_EXT_CTRLS` without ever writing a
 //! control. Callers on the session hot path go through
-//! `log_rgb_control_snapshot`, which short-circuits immediately when
+//! `log_rgb_control_snapshot_with_policy`, which short-circuits immediately when
 //! `irlume_common::dbglog::on()` is false so default-off runs issue zero V4L2
 //! ioctls and perform zero heap allocations.
 
@@ -342,33 +342,16 @@ pub(crate) fn probe_rgb_control_diagnostics(
 
 /// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`.
 ///
+/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`
+/// honoring a single pre-resolved BLC policy (used by both production sessions
+/// and diagnostic captures).
+///
 /// Short-circuits immediately when `irlume_common::dbglog::on()` is false so
 /// default-off runs issue zero V4L2 ioctls and perform zero allocations.
-/// When effective BLC policy is `Keep` (including `rgb_blc=0`), excludes
+/// When `policy` is `Keep` (from `rgb_blc=0`, explicit `rgb_blc_policy=keep`,
+/// or a matched `cameras.d` schema-v3 `preferred_rgb_blc = "keep"`), excludes
 /// `V4L2_CID_BACKLIGHT_COMPENSATION` so `Keep` issues zero BLC V4L2 ioctls
 /// during RGB sessions even with debug logging enabled.
-pub(crate) fn log_rgb_control_snapshot(cam: &crate::RgbCamera) {
-    if !irlume_common::dbglog::on() {
-        return;
-    }
-    if cam.lease.require_endpoint(&cam.device).is_err() {
-        return;
-    }
-    let entries =
-        if crate::effective_rgb_blc_policy() == irlume_common::settings::RgbBlcPolicy::Keep {
-            probe_rgb_controls_without_blc(&cam.dev)
-        } else {
-            probe_rgb_controls(&cam.dev)
-        };
-    let summary = format_rgb_control_snapshot(&entries);
-    irlume_common::dlog!(
-        "{}: rgb controls (pre-tune): {summary}",
-        crate::camera_text(&cam.device)
-    );
-}
-
-/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`
-/// honoring an explicit resolved BLC policy (used by diagnostic captures).
 pub(crate) fn log_rgb_control_snapshot_with_policy(
     cam: &crate::RgbCamera,
     policy: irlume_common::settings::RgbBlcPolicy,

@@ -274,3 +274,43 @@ recorded hardware evidence; no speculative profiles ship ahead of measurement).
    `VIDIOC_S_FMT` or `VIDIOC_TRY_FMT` rejects or alters a profile-preferred
    format, negotiation logs via `dlog!` and falls back to the compiled
    `DECODABLE_RGB` order.
+
+## Amendment 2026-12-26: Schema v3 optional RGB backlight-compensation preference
+
+Accepted for schema v3 plumbing (per-camera `.toml` files remain gated on
+recorded paired genuine plus presentation-attack evidence; no speculative
+profiles ship ahead of measurement).
+
+1. **Schema version 3 (`[capture].preferred_rgb_blc`):** The loader accepts
+   `schema_version = 1` (evidence-only; `[capture]` rejected),
+   `schema_version = 2` (optional `[capture]` without `preferred_rgb_blc`), and
+   `schema_version = 3` (adds optional `[capture].preferred_rgb_blc` under
+   strict `#[serde(deny_unknown_fields)]`). Files declaring
+   `schema_version >= 4` are ignored cleanly as future data at `info` per
+   section 1; `schema_version <= 0` remains malformed.
+2. **Closed symbolic domain and evidence gating:** `preferred_rgb_blc` accepts
+   only explicit lowercase symbolic values `"boost"`, `"keep"`, or `"zero"`.
+   `"auto"` is omitted so profiles cannot carry no-op entries, and `"off"`,
+   `"0"`, `"1"`, raw integers, and arbitrary strings are rejected so the
+   polarity between `keep` (leave hardware untouched) and `zero` (write
+   hardware `0`) is never ambiguous. Declaring `preferred_rgb_blc` in schema v1
+   or v2 is rejected, and every schema v3 profile requires a valid
+   `[evidence]` block with a 64-lowercase-hex `artifact_sha256` per section 8.
+3. **Five-tier precedence and global rollback valve:** Runtime RGB BLC
+   resolution follows:
+   `rgb_blc=0` kill switch > `IRLUME_RGB_BLC_POLICY` >
+   `settings.conf rgb_blc_policy` > `cameras.d` v3 `preferred_rgb_blc`
+   (when `profile_rgb_blc=auto`) > compiled `auto`.
+   Operators can suppress all shipped `preferred_rgb_blc` entries live via
+   `SettingKey::ProfileRgbBlc` (`profile_rgb_blc=ignore` in
+   `/etc/irlume/settings.conf` or `IRLUME_PROFILE_RGB_BLC=0` / `ignore`).
+   When a profile resolves to `keep`, `apply_blc` executes zero V4L2 control
+   ioctls and logs `cameras.d profile preferred_rgb_blc=keep`; when a profile
+   resolves to `zero` or `boost` and mutates hardware, RAII `BlcRestore`
+   teardown and mutation-gated closed-loop RGB settling engage automatically.
+4. **Doctor visibility:** `irlume doctor` (`camera-profiles`) and TUI
+   Diagnostics report schema v1/v2/v3 counts and whether a matched schema v3
+   `preferred_rgb_blc` preference is active or suppressed by
+   `IRLUME_PROFILE_RGB_BLC=0`, `settings.conf profile_rgb_blc=ignore`,
+   `IRLUME_RGB_BLC=0`, `settings.conf rgb_blc=0`, or an explicit
+   `rgb_blc_policy` override.

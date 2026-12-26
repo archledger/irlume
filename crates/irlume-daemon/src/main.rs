@@ -1537,17 +1537,25 @@ fn main() {
         }
     }
     // ADR-0023 shipped camera profiles: optional, read-only, evidence-only in
-    // schema v1 and optional capture preferences (with runtime fallback) in
-    // schema v2 (ADR-0045 Phase 2). Every refusal is named in the journal; a
-    // missing directory is an empty set, not an error.
+    // schema v1, optional capture preferences (with runtime fallback) in
+    // schema v2 (ADR-0045 Phase 2), and optional RGB BLC preferences in schema
+    // v3. Future schema versions (>= 4) are logged at info; malformed refusals
+    // are warned; a missing directory is an empty set, not an error.
     match irlume_auth::profiles::load_and_install_default() {
         Ok(loaded) => {
             for ignored in &loaded.ignored {
-                jout_warn!(
-                    "irlumed: camera profile ignored ({}): {}",
-                    ignored.path.display(),
-                    ignored.reason
-                );
+                let reason = irlume_common::single_line(&ignored.reason, 256);
+                if ignored.future_schema {
+                    jout_info!(
+                        "irlumed: camera profile ignored as future schema ({}): {reason}",
+                        ignored.path.display(),
+                    );
+                } else {
+                    jout_warn!(
+                        "irlumed: camera profile ignored ({}): {reason}",
+                        ignored.path.display(),
+                    );
+                }
             }
             if !loaded.profiles.is_empty() {
                 let v1_count = loaded
@@ -1564,9 +1572,16 @@ fn main() {
                         p.schema_version == irlume_auth::profiles::PROFILE_SCHEMA_VERSION_V2
                     })
                     .count();
+                let v3_count = loaded
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.schema_version == irlume_auth::profiles::PROFILE_SCHEMA_VERSION_V3
+                    })
+                    .count();
                 jout_info!(
                     "irlumed: {} camera profile(s) loaded ({v1_count} v1 evidence-only, \
-                     {v2_count} v2 capture-preference)",
+                     {v2_count} v2 capture-preference, {v3_count} v3 capture-preference)",
                     loaded.profiles.len()
                 );
             }

@@ -229,22 +229,20 @@ fn run(args: &Args) -> Result<(), String> {
 
     let diagnostic_mode = args.single_stream || args.warmup.is_some() || args.blc.is_some();
     if args.single_stream {
-        let policy = args
-            .blc
-            .unwrap_or_else(|| irlume_common::settings::effective_rgb_blc_policy(None));
         let warmup = args.warmup.unwrap_or(DEFAULT_DIAGNOSTIC_WARMUP);
         let cam = irlume_camera::RgbCamera::open(&args.device)
             .map_err(|err| format!("open '{}': {err}", args.device))?;
         let cap = cam
-            .capture_diagnostic_single_stream(policy, warmup, args.frames)
+            .capture_diagnostic_single_stream(args.blc, warmup, args.frames)
             .map_err(|err| format!("single-stream capture: {err}"))?;
         let post_drop_blc = (cap.effective_blc_policy != RgbBlcPolicy::Keep)
             .then(|| cam.read_backlight_compensation())
             .flatten();
+        let requested_label = args.blc.map_or("live", RgbBlcPolicy::as_str);
         println!(
             "single_stream: blc_policy={} requested_blc_policy={} warmup={} pre_streamon_blc={} post_streamon_blc={} post_drop_blc={} blc_mutated={} blc_restore={}",
             cap.effective_blc_policy.as_str(),
-            policy.as_str(),
+            requested_label,
             warmup,
             fmt_opt_i64(cap.pre_streamon_blc),
             fmt_opt_i64(cap.post_streamon_blc),
@@ -277,15 +275,12 @@ fn run(args: &Args) -> Result<(), String> {
     }
 
     if diagnostic_mode {
-        let policy = args
-            .blc
-            .unwrap_or_else(|| irlume_common::settings::effective_rgb_blc_policy(None));
         let warmup = args.warmup.unwrap_or(DEFAULT_DIAGNOSTIC_WARMUP);
         for i in 0..args.frames {
             let cam = irlume_camera::RgbCamera::open(&args.device)
                 .map_err(|err| format!("open '{}': {err}", args.device))?;
             let cap = cam
-                .capture_diagnostic_single_stream(policy, warmup, 1)
+                .capture_diagnostic_single_stream(args.blc, warmup, 1)
                 .map_err(|err| format!("capture frame {i}: {err}"))?;
             let post_drop_blc = (cap.effective_blc_policy != RgbBlcPolicy::Keep)
                 .then(|| cam.read_backlight_compensation())

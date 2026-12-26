@@ -7,6 +7,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add `cameras.d` schema v3 `[capture].preferred_rgb_blc` (`"boost"`, `"keep"`,
+  or `"zero"` under strict `deny_unknown_fields` and ADR-0023 section 8
+  `artifact_sha256` evidence gating; rejected in schema v1/v2; `schema_version >= 4`
+  ignored cleanly as future data at `info`) and register `profile_rgb_blc`
+  (`IRLUME_PROFILE_RGB_BLC`, enum `auto | ignore`, default `auto`, live apply)
+  as the global rollback valve in `/etc/irlume/settings.conf` (23 registered
+  settings, 16 Camera Controls, 9 RGB Lighting with `[ Auto | Ignore ]`
+  segmented control in TUI **Camera Controls -> RGB Lighting**), wiring 5-tier
+  precedence (`rgb_blc=0` kill switch > `IRLUME_RGB_BLC_POLICY` >
+  `settings.conf rgb_blc_policy` > `cameras.d` v3 `preferred_rgb_blc` when
+  `profile_rgb_blc=auto` > compiled `auto`) and honest
+  `cameras.d profile preferred_rgb_blc=keep` provenance into `apply_blc`, and
+  extending `irlume doctor` (`camera-profiles`) and TUI Diagnostics to surface
+  schema v3 counts and active vs suppressed `preferred_rgb_blc` sources
+  (ADR-0023 amendment 2026-12-26).
+
 - Register `rgb_blc_policy` (`IRLUME_RGB_BLC_POLICY`, enum
   `auto | boost | keep | zero`, default `auto`, live apply) in the typed
   `/etc/irlume/settings.conf` registry (22 keys total) while keeping `rgb_blc`

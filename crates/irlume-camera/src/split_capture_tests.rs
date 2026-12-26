@@ -659,7 +659,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     let operation = acquire(&expected);
     let skipped = crate::apply_blc_gated(
         disabled_policy,
-        crate::BlcKeepReason::ConfigResolved,
+        crate::BlcKeepReason::Resolved(irlume_common::settings::RgbBlcPolicySource::KillSwitchEnv),
         operation.lease(),
         RGB,
         -1,
@@ -674,7 +674,9 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     let writes = std::cell::RefCell::new(Vec::new());
     let applied = crate::apply_blc_gated(
         enabled_policy,
-        crate::BlcKeepReason::ConfigResolved,
+        crate::BlcKeepReason::Resolved(
+            irlume_common::settings::RgbBlcPolicySource::CompiledDefault,
+        ),
         operation.lease(),
         RGB,
         -1,
@@ -699,7 +701,9 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     def1_cap.default_value = 1;
     let kept_def = crate::apply_blc_gated(
         RgbBlcPolicy::Auto,
-        crate::BlcKeepReason::ConfigResolved,
+        crate::BlcKeepReason::Resolved(
+            irlume_common::settings::RgbBlcPolicySource::CompiledDefault,
+        ),
         operation.lease(),
         RGB,
         -1,
@@ -714,7 +718,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     let zero_writes = std::cell::RefCell::new(Vec::new());
     let zeroed = crate::apply_blc_gated(
         RgbBlcPolicy::Zero,
-        crate::BlcKeepReason::ConfigResolved,
+        crate::BlcKeepReason::Resolved(irlume_common::settings::RgbBlcPolicySource::PolicyEnv),
         operation.lease(),
         RGB,
         -1,
@@ -740,7 +744,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     min36_cap.default_value = 54;
     let skipped_min36 = crate::apply_blc_gated(
         RgbBlcPolicy::Zero,
-        crate::BlcKeepReason::ConfigResolved,
+        crate::BlcKeepReason::Resolved(irlume_common::settings::RgbBlcPolicySource::PolicyEnv),
         operation.lease(),
         RGB,
         -1,

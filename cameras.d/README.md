@@ -21,7 +21,7 @@ entries only.
   unknown enum values, empty or oversized strings (`> 256` bytes), invalid
   `artifact_sha256` (must be 64 lowercase hex characters), duplicate
   identities, or filename/identity mismatches reject the entire file.
-- Files declaring an unsupported future `schema_version > 2` are ignored as
+- Files declaring an unsupported future `schema_version > 3` are ignored as
   future data rather than reported as malformed.
 
 ## Supported schema versions
@@ -34,6 +34,10 @@ entries only.
     `"usb3"`; rejected if set without `preferred_rgb_format`.
   - `parallel_stream_start`: optional boolean preference for paired stream
     startup ordering.
+- `schema_version = 3`: extends `[capture]` with:
+  - `preferred_rgb_blc`: optional `"boost"`, `"keep"`, or `"zero"` (rejects
+    `"auto"`, `"off"`, `"0"`, `"1"`, raw integers, and arbitrary strings;
+    rejected in schema v1 and v2).
 
 ## Authority boundaries and contribution requirements
 
@@ -41,7 +45,9 @@ entries only.
   bypass ADR-0007 capture qualifications, delivered-rate floors, PAD gates,
   explicit `--rgb-format` overrides, or the hardware-verified Logitech BRIO
   `800x600 YUYV` concurrent quirk. Operators can disable schema v2
-  `preferred_rgb_format` at runtime with `IRLUME_PROFILE_RGB_FORMAT=0`.
+  `preferred_rgb_format` at runtime with `IRLUME_PROFILE_RGB_FORMAT=0`
+  (`profile_rgb_format=ignore`) and schema v3 `preferred_rgb_blc` with
+  `IRLUME_PROFILE_RGB_BLC=0` (`profile_rgb_blc=ignore`).
 - No speculative profiles ship ahead of hardware measurement. Each added
   `<vid>-<pid>.toml` file requires accompanying share-safe evidence artifacts
   matching `evidence.artifact_sha256` (ADR-0023 section 8; RGB `MJPG`

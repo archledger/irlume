@@ -210,3 +210,167 @@ fn non_toml_readme_beside_valid_profile_does_not_confuse_loader() {
         loaded.ignored
     );
 }
+
+#[test]
+fn schema_v3_contract_validates_preferred_rgb_blc_evidence_gating_and_future_v4() {
+    use irlume_camera::profiles::{
+        resolve_capture_preferences, summarize_profiles_dir_with_controls, PreferredRgbBlc,
+        SelectedRgbBlcProfilePreference, SelectedRgbIdentity, PROFILE_SCHEMA_VERSION_V3,
+    };
+
+    let temp_dir = TempDirGuard::new("irlume-cameras-d-v3-contract");
+    let valid_sha = "a".repeat(64);
+    let write_0644 = |name: &str, body: &str| {
+        let p = temp_dir.path().join(name);
+        std::fs::write(&p, body).expect("write synthetic profile");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+    };
+
+    // Valid schema v3 profile with preferred_rgb_blc = "zero" and valid evidence.
+    write_0644(
+        "5986-2113.toml",
+        &format!(
+            "schema_version = 3\n\
+             [identity]\n\
+             vid = \"5986\"\n\
+             pid = \"2113\"\n\
+             model = \"Synthetic V3 Zero\"\n\
+             [evidence]\n\
+             measured_at_unix = 1789495789\n\
+             method = \"irlume camera-tune --emit-record\"\n\
+             artifact_sha256 = \"{valid_sha}\"\n\
+             [capture]\n\
+             preferred_rgb_blc = \"zero\"\n"
+        ),
+    );
+    // Valid schema v3 profile with preferred_rgb_blc = "keep".
+    write_0644(
+        "1234-5678.toml",
+        &format!(
+            "schema_version = 3\n\
+             [identity]\n\
+             vid = \"1234\"\n\
+             pid = \"5678\"\n\
+             model = \"Synthetic V3 Keep\"\n\
+             [evidence]\n\
+             measured_at_unix = 1789495789\n\
+             method = \"irlume camera-tune --emit-record\"\n\
+             artifact_sha256 = \"{valid_sha}\"\n\
+             [capture]\n\
+             preferred_rgb_blc = \"keep\"\n"
+        ),
+    );
+    // Schema v2 profile attempting preferred_rgb_blc must be rejected as malformed.
+    write_0644(
+        "2222-3333.toml",
+        &format!(
+            "schema_version = 2\n\
+             [identity]\n\
+             vid = \"2222\"\n\
+             pid = \"3333\"\n\
+             model = \"Invalid V2 BLC\"\n\
+             [evidence]\n\
+             measured_at_unix = 1789495789\n\
+             method = \"irlume camera-tune --emit-record\"\n\
+             artifact_sha256 = \"{valid_sha}\"\n\
+             [capture]\n\
+             preferred_rgb_blc = \"boost\"\n"
+        ),
+    );
+    // Schema v3 profile with invalid evidence digest must be rejected as malformed.
+    write_0644(
+        "4444-5555.toml",
+        "schema_version = 3\n\
+         [identity]\n\
+         vid = \"4444\"\n\
+         pid = \"5555\"\n\
+         model = \"Invalid V3 Digest\"\n\
+         [evidence]\n\
+         measured_at_unix = 1789495789\n\
+         method = \"irlume camera-tune --emit-record\"\n\
+         artifact_sha256 = \"short\"\n\
+         [capture]\n\
+         preferred_rgb_blc = \"zero\"\n",
+    );
+    // Future schema v4 profile carrying unknown fields must be ignored cleanly as future data.
+    write_0644(
+        "6666-7777.toml",
+        &format!(
+            "schema_version = 4\n\
+             future_flag = true\n\
+             [identity]\n\
+             vid = \"6666\"\n\
+             pid = \"7777\"\n\
+             model = \"Future V4 Camera\"\n\
+             [evidence]\n\
+             measured_at_unix = 1789495789\n\
+             method = \"irlume camera-tune --emit-record\"\n\
+             artifact_sha256 = \"{valid_sha}\"\n\
+             [capture]\n\
+             preferred_rgb_blc = \"future_mode\"\n"
+        ),
+    );
+
+    let loaded = load_dir(temp_dir.path()).expect("load v3 contract dir");
+    assert_eq!(loaded.profiles.len(), 2);
+    assert_eq!(loaded.ignored.len(), 3);
+    assert!(loaded
+        .ignored
+        .iter()
+        .any(|i| i.path.ends_with("6666-7777.toml") && i.future_schema));
+    assert!(loaded
+        .ignored
+        .iter()
+        .any(|i| i.path.ends_with("2222-3333.toml") && !i.future_schema));
+    assert!(loaded
+        .ignored
+        .iter()
+        .any(|i| i.path.ends_with("4444-5555.toml") && !i.future_schema));
+
+    let p_zero = loaded
+        .profiles
+        .iter()
+        .find(|p| p.identity.vid == "5986")
+        .expect("5986:2113 loaded");
+    assert_eq!(p_zero.schema_version, PROFILE_SCHEMA_VERSION_V3);
+    assert_eq!(
+        p_zero.preferred_rgb_blc(),
+        Some(irlume_common::RgbBlcPolicy::Zero)
+    );
+    assert_eq!(
+        resolve_capture_preferences(&loaded.profiles, 0x5986, 0x2113, 480_000).preferred_rgb_blc(),
+        Some(irlume_common::RgbBlcPolicy::Zero)
+    );
+
+    let sel = SelectedRgbIdentity {
+        vid: 0x5986,
+        pid: 0x2113,
+        speed_millimbps: 480_000,
+        brio_concurrent_quirk: false,
+    };
+    let summary_on = summarize_profiles_dir_with_controls(temp_dir.path(), Some(sel), true, true);
+    assert_eq!(summary_on.v3_count, 2);
+    assert_eq!(summary_on.malformed_ignored_count(), 2);
+    assert_eq!(
+        summary_on.selected_rgb_blc,
+        Some(SelectedRgbBlcProfilePreference::Active {
+            vid: "5986".into(),
+            pid: "2113".into(),
+            policy: PreferredRgbBlc::Zero,
+        })
+    );
+    let summary_off = summarize_profiles_dir_with_controls(temp_dir.path(), Some(sel), true, false);
+    assert_eq!(
+        summary_off.selected_rgb_blc,
+        Some(SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+            vid: "5986".into(),
+            pid: "2113".into(),
+            policy: PreferredRgbBlc::Zero,
+        })
+    );
+}

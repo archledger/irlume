@@ -70,6 +70,7 @@ pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
         SettingKey::RgbAutoFocus => "RGB Auto Focus",
         SettingKey::RgbZoomReset => "RGB Zoom Reset",
         SettingKey::ProfileRgbFormat => "RGB Format Profiling",
+        SettingKey::ProfileRgbBlc => "RGB BLC Profiling",
         SettingKey::IrFaceRoi => "IR Face ROI Exposure",
         SettingKey::IrFaceRoiProactive => "IR Proactive Round-1 ROI",
         SettingKey::IrZoomReset => "IR Zoom Reset",
@@ -101,6 +102,7 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
         SettingKey::RgbAutoFocus => "Keep continuous autofocus enabled during face capture",
         SettingKey::RgbZoomReset => "Reset RGB digital zoom to 1x before capturing frames",
         SettingKey::ProfileRgbFormat => "Pick fastest decodable RGB format or ignore saved profile",
+        SettingKey::ProfileRgbBlc => "Honor or ignore shipped schema-v3 camera RGB BLC profiles",
         SettingKey::IrFaceRoi => "Meter IR exposure around the detected face region",
         SettingKey::IrFaceRoiProactive => {
             "Send fire-and-forget Round-1 IR Face-AE ROI on clean detections"
@@ -141,6 +143,9 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
         }
         SettingKey::RgbBlcPolicy => {
             "V4L2 BLC (rgb_blc=1): auto boosts def=0 (keeps def>=1); boost forces min(2, max); keep skips BLC ioctls; zero writes 0 (min=0) with best-effort RAII restore. Permanent zero needs two-sided PAD verification (genuine + print/screen attacks); rgb_blc=0 forces keep. Live."
+        }
+        SettingKey::ProfileRgbBlc => {
+            "Auto (default) honors cameras.d v3 preferred_rgb_blc when rgb_blc=1 and rgb_blc_policy is unset. Ignore (or IRLUME_PROFILE_RGB_BLC=0/ignore) skips shipped BLC profiles and uses compiled auto. Takes effect live."
         }
         SettingKey::IrFaceRoiProactive => {
             "Issues a fire-and-forget Round-1 IR Face-AE ROI write on clean detections to prevent Round-2 AE overshoot while preserving Vote 1 with zero settle drain. Also disabled when ir_face_roi=0. Takes effect live."
@@ -184,7 +189,7 @@ pub(in crate::tui) fn setting_segments(
 ) -> Option<&'static [(&'static str, &'static str)]> {
     match key {
         SettingKey::RgbBlcPolicy => Some(&RGB_BLC_POLICY_SEGMENTS),
-        SettingKey::ProfileRgbFormat => Some(&PROFILE_RGB_SEGMENTS),
+        SettingKey::ProfileRgbFormat | SettingKey::ProfileRgbBlc => Some(&PROFILE_RGB_SEGMENTS),
         SettingKey::ParallelStreamStart => Some(&PARALLEL_START_SEGMENTS),
         SettingKey::FaceSensorPolicy => Some(&FACE_SENSOR_SEGMENTS),
         SettingKey::GraceMs => Some(&GRACE_SEGMENTS),

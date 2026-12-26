@@ -2192,20 +2192,27 @@ fn usb_streaming_diagnostics_line_and_check_format_usb2_and_usb3() {
 
 #[test]
 fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() {
+    use crate::doctor::{
+        CameraProfilesDoctorContext, ProfileRgbBlcDisableReason, ProfileRgbBlcPrecedenceOverride,
+        ProfileRgbFormatDisableReason,
+    };
     use crate::doctor_report::State;
     use irlume_camera::profiles::{
-        BusSpeedScope, CameraProfilesSummary, IgnoredProfileSummary, PreferredRgbFormat,
-        SelectedRgbProfilePreference,
+        BusSpeedScope, CameraProfilesSummary, IgnoredProfileSummary, PreferredRgbBlc,
+        PreferredRgbFormat, SelectedRgbBlcProfilePreference, SelectedRgbProfilePreference,
     };
 
     // Clean empty directory: Info, 0 loaded.
     let empty = CameraProfilesSummary {
         v1_count: 0,
         v2_count: 0,
+        v3_count: 0,
         ignored: Vec::new(),
         load_error: None,
         profile_rgb_format_enabled: true,
         selected_rgb: None,
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
     };
     let (state, detail) = crate::doctor::format_camera_profiles_summary(&empty);
     assert_eq!(state, State::Info);
@@ -2216,6 +2223,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     let active = CameraProfilesSummary {
         v1_count: 1,
         v2_count: 2,
+        v3_count: 0,
         ignored: Vec::new(),
         load_error: None,
         profile_rgb_format_enabled: true,
@@ -2225,10 +2233,16 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
             format: PreferredRgbFormat::Mjpg,
             scope: BusSpeedScope::Usb2,
         }),
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: Some(SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            schema_version: 2,
+        }),
     };
     let (state, detail) = crate::doctor::format_camera_profiles_summary(&active);
     assert_eq!(state, State::Info);
-    assert!(detail.contains("3 loaded (1 v1, 2 v2)"), "{detail}");
+    assert!(detail.contains("3 loaded (1 v1, 2 v2, 0 v3)"), "{detail}");
     assert!(
         detail.contains("RGB format source: profile 04f2:b6bf prefers MJPG (bus: usb2)"),
         "{detail}"
@@ -2255,11 +2269,145 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     );
     let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
         &suppressed,
-        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+        ProfileRgbFormatDisableReason::SettingsConf,
     );
     assert_eq!(state, State::Info);
     assert!(
         detail.contains("suppressed by settings.conf profile_rgb_format=ignore"),
+        "{detail}"
+    );
+
+    // Schema v3 preferred_rgb_blc: active, rollback valve (env + settings.conf),
+    // kill switch (env + settings.conf), and explicit rgb_blc_policy (env + settings.conf).
+    let v3_blc_active = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 1,
+        v3_count: 1,
+        selected_rgb: Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
+            vid: "5986".into(),
+            pid: "2113".into(),
+            schema_version: 3,
+        }),
+        selected_rgb_blc: Some(SelectedRgbBlcProfilePreference::Active {
+            vid: "5986".into(),
+            pid: "2113".into(),
+            policy: PreferredRgbBlc::Zero,
+        }),
+        ..empty.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&v3_blc_active);
+    assert_eq!(state, State::Info);
+    assert!(detail.contains("2 loaded (0 v1, 1 v2, 1 v3)"), "{detail}");
+    assert!(
+        detail.contains("RGB BLC source: profile 5986:2113 prefers zero"),
+        "{detail}"
+    );
+    assert!(!detail.contains('\u{2014}'));
+
+    let v3_blc_suppressed = CameraProfilesSummary {
+        profile_rgb_blc_enabled: false,
+        selected_rgb_blc: Some(SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+            vid: "5986".into(),
+            pid: "2113".into(),
+            policy: PreferredRgbBlc::Zero,
+        }),
+        ..v3_blc_active.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_blc_suppressed,
+        CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::EnvZero,
+            ..CameraProfilesDoctorContext::default()
+        },
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by IRLUME_PROFILE_RGB_BLC=0 (using compiled auto)"
+        ),
+        "{detail}"
+    );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_blc_suppressed,
+        CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::EnvIgnore,
+            ..CameraProfilesDoctorContext::default()
+        },
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by IRLUME_PROFILE_RGB_BLC=ignore (using compiled auto)"
+        ),
+        "{detail}"
+    );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_blc_suppressed,
+        CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::SettingsConf,
+            ..CameraProfilesDoctorContext::default()
+        },
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by settings.conf profile_rgb_blc=ignore (using compiled auto)"
+        ),
+        "{detail}"
+    );
+
+    for (override_kind, expected_substr) in [
+        (
+            ProfileRgbBlcPrecedenceOverride::KillSwitchEnv,
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by IRLUME_RGB_BLC=0 (using keep)",
+        ),
+        (
+            ProfileRgbBlcPrecedenceOverride::KillSwitchSettingsConf,
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by settings.conf rgb_blc=0 (using keep)",
+        ),
+        (
+            ProfileRgbBlcPrecedenceOverride::PolicyEnv(irlume_common::RgbBlcPolicy::Boost),
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by IRLUME_RGB_BLC_POLICY=boost",
+        ),
+        (
+            ProfileRgbBlcPrecedenceOverride::PolicySettingsConf(irlume_common::RgbBlcPolicy::Auto),
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by settings.conf rgb_blc_policy=auto",
+        ),
+    ] {
+        let (state, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+            &v3_blc_active,
+            CameraProfilesDoctorContext {
+                blc_override: override_kind,
+                ..CameraProfilesDoctorContext::default()
+            },
+        );
+        assert_eq!(state, State::Info);
+        assert!(detail.contains(expected_substr), "{detail}");
+    }
+
+    // No camera selected + profile_rgb_blc disabled surfaces the rollback valve clearly.
+    let none_blc_off = CameraProfilesSummary {
+        profile_rgb_blc_enabled: false,
+        ..empty.clone()
+    };
+    let (state, detail) = crate::doctor::format_camera_profiles_summary(&none_blc_off);
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("IRLUME_PROFILE_RGB_BLC=0 (schema v3 preferred_rgb_blc disabled)"),
+        "{detail}"
+    );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &none_blc_off,
+        CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::SettingsConf,
+            ..CameraProfilesDoctorContext::default()
+        },
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains(
+            "settings.conf profile_rgb_blc=ignore (schema v3 preferred_rgb_blc disabled)"
+        ),
         "{detail}"
     );
 
@@ -2368,7 +2516,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     );
     let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
         &no_match_off,
-        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+        ProfileRgbFormatDisableReason::SettingsConf,
     );
     assert_eq!(state, State::Info);
     assert!(
@@ -2377,7 +2525,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     );
     let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
         &none_off,
-        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+        ProfileRgbFormatDisableReason::SettingsConf,
     );
     assert_eq!(state, State::Info);
     assert!(
@@ -2391,25 +2539,26 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     let prioritized = CameraProfilesSummary {
         v1_count: 0,
         v2_count: 0,
+        v3_count: 0,
         ignored: vec![
             IgnoredProfileSummary {
                 file_name: "0001-0001.toml".into(),
-                reason: "unsupported schema_version 3".into(),
+                reason: "unsupported schema_version 4".into(),
                 future_schema: true,
             },
             IgnoredProfileSummary {
                 file_name: "0002-0002.toml".into(),
-                reason: "unsupported schema_version 3".into(),
+                reason: "unsupported schema_version 4".into(),
                 future_schema: true,
             },
             IgnoredProfileSummary {
                 file_name: "0003-0003.toml".into(),
-                reason: "unsupported schema_version 3".into(),
+                reason: "unsupported schema_version 4".into(),
                 future_schema: true,
             },
             IgnoredProfileSummary {
                 file_name: "0004-0004.toml".into(),
-                reason: "unsupported schema_version 3".into(),
+                reason: "unsupported schema_version 4".into(),
                 future_schema: true,
             },
             IgnoredProfileSummary {
@@ -2421,6 +2570,8 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         load_error: None,
         profile_rgb_format_enabled: true,
         selected_rgb: None,
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
     };
     let (state, detail) = crate::doctor::format_camera_profiles_summary(&prioritized);
     assert_eq!(state, State::Warn);
@@ -2453,19 +2604,22 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     let future_only = CameraProfilesSummary {
         v1_count: 0,
         v2_count: 0,
+        v3_count: 0,
         ignored: vec![IgnoredProfileSummary {
             file_name: "1234-5678.toml".into(),
-            reason: "unsupported schema_version 3 (loader supports 1 or 2)".into(),
+            reason: "unsupported schema_version 4 (loader supports 1, 2, or 3)".into(),
             future_schema: true,
         }],
         load_error: None,
         profile_rgb_format_enabled: true,
         selected_rgb: None,
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
     };
     let (state, detail) = crate::doctor::format_camera_profiles_summary(&future_only);
     assert_eq!(state, State::Info);
     assert!(
-        detail.contains("1 ignored (1234-5678.toml: unsupported schema_version 3"),
+        detail.contains("1 ignored (1234-5678.toml: unsupported schema_version 4"),
         "{detail}"
     );
 
@@ -2473,6 +2627,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     let malformed = CameraProfilesSummary {
         v1_count: 0,
         v2_count: 0,
+        v3_count: 0,
         ignored: vec![IgnoredProfileSummary {
             file_name: "bad.toml".into(),
             reason: "filename bad.toml is not <vid>-<pid>.toml\nextra".into(),
@@ -2481,6 +2636,8 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         load_error: None,
         profile_rgb_format_enabled: true,
         selected_rgb: None,
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
     };
     let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Collect);
     crate::doctor::record_camera_profiles_check(&mut report, &malformed);
@@ -2501,6 +2658,234 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     assert_eq!(state, State::Warn);
     assert!(detail.contains("could not read"), "{detail}");
     assert!(detail.contains("permission denied"), "{detail}");
+}
+
+#[test]
+fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapshot_and_env() {
+    use crate::doctor::{
+        resolve_camera_profiles_from_snapshot, ProfileRgbBlcDisableReason,
+        ProfileRgbBlcPrecedenceOverride,
+    };
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{
+        RgbBlcPolicy, SettingKey, SettingObservation, SettingSource, SettingsSnapshot,
+    };
+
+    struct EnvRestoreGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvRestoreGuard {
+        fn clear(vars: &[&'static str]) -> Self {
+            let saved = vars.iter().map(|&k| (k, std::env::var_os(k))).collect();
+            for &k in vars {
+                std::env::remove_var(k);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvRestoreGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let _lock = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env_guard = EnvRestoreGuard::clear(&[
+        "IRLUME_PROFILE_RGB_FORMAT",
+        "IRLUME_PROFILE_RGB_BLC",
+        "IRLUME_RGB_BLC",
+        "IRLUME_RGB_BLC_POLICY",
+    ]);
+
+    let make_obs = |key: SettingKey, source: SettingSource, val: Option<&str>| SettingObservation {
+        key: key.as_str().to_owned(),
+        source,
+        effective_value: val.map(str::to_owned),
+        ..SettingObservation::default()
+    };
+
+    // 1. Default daemon snapshot: both enabled, no BLC override.
+    let snap_default = SettingsSnapshot {
+        settings: vec![
+            make_obs(
+                SettingKey::ProfileRgbFormat,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+            make_obs(
+                SettingKey::ProfileRgbBlc,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+            make_obs(SettingKey::RgbBlc, SettingSource::Default, Some("1")),
+            make_obs(
+                SettingKey::RgbBlcPolicy,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+        ],
+        ..SettingsSnapshot::default()
+    };
+    let (fmt_on, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_default, SettingsOrigin::Daemon);
+    assert!(fmt_on && blc_on);
+    assert_eq!(ctx.blc_override, ProfileRgbBlcPrecedenceOverride::None);
+
+    // 2. settings.conf profile_rgb_blc=ignore disables with SettingsConf reason;
+    //    daemon env override carrying canonical "ignore" reports EnvIgnore (not fabricated "=0").
+    let snap_file_ignore = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::ProfileRgbBlc,
+            SettingSource::File,
+            Some("ignore"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (_, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_file_ignore, SettingsOrigin::Daemon);
+    assert!(!blc_on);
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::SettingsConf
+    );
+
+    let snap_daemon_env_ignore = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::ProfileRgbBlc,
+            SettingSource::EnvOverride,
+            Some("ignore"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (_, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_daemon_env_ignore, SettingsOrigin::Daemon);
+    assert!(!blc_on);
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::EnvIgnore
+    );
+
+    // 3. Explicit settings.conf rgb_blc_policy=auto preempts profile BLC; invalid does not.
+    let snap_file_auto = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::RgbBlcPolicy,
+            SettingSource::File,
+            Some("auto"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (_, _, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_file_auto, SettingsOrigin::Daemon);
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::PolicySettingsConf(RgbBlcPolicy::Auto)
+    );
+    let snap_file_invalid = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::RgbBlcPolicy,
+            SettingSource::Invalid,
+            Some("auto"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (_, _, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_file_invalid, SettingsOrigin::Daemon);
+    assert_eq!(ctx.blc_override, ProfileRgbBlcPrecedenceOverride::None);
+
+    // 4. Authoritative SettingsOrigin::Daemon: daemon env overrides CANNOT be
+    //    masked by invoking-shell env vars (e.g. shell IRLUME_RGB_BLC=1 or
+    //    IRLUME_PROFILE_RGB_BLC=auto must not hide daemon IRLUME_RGB_BLC=0 /
+    //    daemon IRLUME_PROFILE_RGB_BLC=ignore / daemon IRLUME_PROFILE_RGB_FORMAT=0).
+    let snap_daemon_authoritative = SettingsSnapshot {
+        settings: vec![
+            make_obs(
+                SettingKey::ProfileRgbFormat,
+                SettingSource::EnvOverride,
+                Some("ignore"),
+            ),
+            make_obs(
+                SettingKey::ProfileRgbBlc,
+                SettingSource::EnvOverride,
+                Some("ignore"),
+            ),
+            make_obs(SettingKey::RgbBlc, SettingSource::EnvOverride, Some("0")),
+            make_obs(
+                SettingKey::RgbBlcPolicy,
+                SettingSource::EnvOverride,
+                Some("zero"),
+            ),
+        ],
+        ..SettingsSnapshot::default()
+    };
+    std::env::set_var("IRLUME_RGB_BLC", "1");
+    std::env::set_var("IRLUME_RGB_BLC_POLICY", "boost");
+    std::env::set_var("IRLUME_PROFILE_RGB_BLC", "auto");
+    std::env::set_var("IRLUME_PROFILE_RGB_FORMAT", "auto");
+    let (fmt_on, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_daemon_authoritative, SettingsOrigin::Daemon);
+    assert!(
+        !fmt_on,
+        "shell IRLUME_PROFILE_RGB_FORMAT=auto must not mask daemon override"
+    );
+    assert!(
+        !blc_on,
+        "shell IRLUME_PROFILE_RGB_BLC=auto must not mask daemon override"
+    );
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::EnvIgnore
+    );
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::KillSwitchEnv,
+        "shell IRLUME_RGB_BLC=1 must not mask daemon IRLUME_RGB_BLC=0"
+    );
+
+    // 5. Fallback origin (daemon stopped / older): invoking-shell env overrides
+    //    apply and preserve exact `=0` vs `=ignore` token attribution.
+    std::env::remove_var("IRLUME_RGB_BLC");
+    std::env::set_var("IRLUME_PROFILE_RGB_BLC", "0");
+    std::env::set_var("IRLUME_RGB_BLC_POLICY", "boost");
+    let (_, blc_on, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_default,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!blc_on);
+    assert_eq!(ctx.blc_disable_reason, ProfileRgbBlcDisableReason::EnvZero);
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::PolicyEnv(RgbBlcPolicy::Boost)
+    );
+
+    std::env::set_var("IRLUME_PROFILE_RGB_BLC", "ignore");
+    let (_, blc_on, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_default,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!blc_on);
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::EnvIgnore
+    );
+
+    std::env::set_var("IRLUME_RGB_BLC", "0");
+    let (_, _, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_default,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::KillSwitchEnv
+    );
 }
 
 #[test]

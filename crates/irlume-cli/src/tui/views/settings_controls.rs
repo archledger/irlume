@@ -945,12 +945,19 @@ impl App {
         };
         // Avoid opening a redundant no-op confirmation when clicking an already
         // active segmented option matching the current effective & saved state.
+        // Exception: saving `rgb_blc_policy=auto` explicitly to `settings.conf`
+        // overrides any matched `cameras.d` schema-v3 `preferred_rgb_blc`
+        // (whereas an absent/default setting does not), so allow saving `auto`
+        // whenever `file_value` is still absent.
+        let default_matches_explicit_save = obs.file_value.is_none()
+            && obs.source == SettingSource::Default
+            && key != SettingKey::RgbBlcPolicy;
         let already_active = !matches!(
             obs.source,
             SettingSource::Invalid | SettingSource::Unreadable | SettingSource::Unknown
         ) && obs.effective_value.as_deref() == Some(canonical.as_str())
             && (obs.file_value.as_deref() == Some(canonical.as_str())
-                || (obs.file_value.is_none() && obs.source == SettingSource::Default));
+                || default_matches_explicit_save);
         if already_active {
             let msg = format!("{} is already set to {canonical}", key.as_str());
             self.log('·', msg.clone());

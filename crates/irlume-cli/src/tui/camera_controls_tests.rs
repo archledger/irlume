@@ -2661,3 +2661,63 @@ fn rgb_blc_policy_compact_details_render_full_guidance_at_80x24_and_90x24() {
         );
     }
 }
+
+#[test]
+fn rgb_blc_policy_default_auto_allows_explicit_save_while_saved_auto_is_noop() {
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let mut app = camera_controls_app();
+    app.screen = SC_CAMERA_CONTROLS;
+
+    // 1. When rgb_blc_policy is at built-in Default (file_value == None), selecting
+    //    `auto` must open the confirmation modal so operators can explicitly persist
+    //    `rgb_blc_policy=auto` to override a matched cameras.d schema-v3 profile.
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap
+            .settings
+            .iter_mut()
+            .find(|o| o.setting_key() == Some(SettingKey::RgbBlcPolicy))
+        {
+            obs.source = SettingSource::Default;
+            obs.file_value = None;
+            obs.effective_value = Some("auto".into());
+        }
+    }
+    app.confirm = None;
+    app.toasts.clear();
+    app.request_setting_set(SettingKey::RgbBlcPolicy, "auto");
+    assert!(
+        matches!(
+            &app.confirm,
+            Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key, value, .. })))
+                if *key == SettingKey::RgbBlcPolicy && value == "auto"
+        ),
+        "default rgb_blc_policy with file_value=None must allow explicit save of auto"
+    );
+
+    // 2. Once `rgb_blc_policy=auto` is already saved in settings.conf (file_value == Some("auto")),
+    //    selecting `auto` again returns the no-op toast without opening a modal.
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap
+            .settings
+            .iter_mut()
+            .find(|o| o.setting_key() == Some(SettingKey::RgbBlcPolicy))
+        {
+            obs.source = SettingSource::File;
+            obs.file_value = Some("auto".into());
+            obs.effective_value = Some("auto".into());
+        }
+    }
+    app.confirm = None;
+    app.toasts.clear();
+    app.request_setting_set(SettingKey::RgbBlcPolicy, "auto");
+    assert!(
+        app.confirm.is_none(),
+        "saved rgb_blc_policy=auto must not open a redundant confirmation modal"
+    );
+    let toast = app
+        .toasts
+        .back()
+        .expect("expected already-set toast for saved rgb_blc_policy=auto");
+    assert_eq!(toast.message, "rgb_blc_policy is already set to auto");
+}

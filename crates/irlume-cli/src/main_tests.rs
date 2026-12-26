@@ -2771,8 +2771,173 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
     assert!(!blc_on);
     assert_eq!(
         ctx.blc_disable_reason,
-        ProfileRgbBlcDisableReason::EnvIgnore
+        ProfileRgbBlcDisableReason::DaemonEnvOverride
     );
+
+    // 2b. Older running daemon omitting `profile_rgb_blc` (or LocalOlderDaemon predating
+    //     SettingsStatus) must NOT assume schema v3 profile BLC is enabled.
+    let snap_older_daemon = SettingsSnapshot {
+        settings: vec![
+            make_obs(
+                SettingKey::ProfileRgbFormat,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+            make_obs(SettingKey::RgbBlc, SettingSource::Default, Some("1")),
+            make_obs(
+                SettingKey::RgbBlcPolicy,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+        ],
+        ..SettingsSnapshot::default()
+    };
+    let (_, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_older_daemon, SettingsOrigin::Daemon);
+    assert!(
+        !blc_on,
+        "daemon snapshot omitting profile_rgb_blc must not claim v3 profile BLC applies"
+    );
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon
+    );
+    let (_, blc_on_old, ctx_old) =
+        resolve_camera_profiles_from_snapshot(&snap_default, SettingsOrigin::LocalOlderDaemon);
+    assert!(!blc_on_old);
+    assert_eq!(
+        ctx_old.blc_disable_reason,
+        ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon
+    );
+
+    // 2c. Unreadable/unknown settings.conf must surface unverified state instead of
+    //     asserting that a matched schema v3 profile applies, unless higher-priority
+    //     env vars fully settle the decision.
+    let snap_unreadable = SettingsSnapshot {
+        file_state: irlume_common::settings::SettingsFileState::Unreadable,
+        settings: vec![
+            make_obs(SettingKey::RgbBlc, SettingSource::Unreadable, None),
+            make_obs(SettingKey::RgbBlcPolicy, SettingSource::Unreadable, None),
+            make_obs(SettingKey::ProfileRgbBlc, SettingSource::Unreadable, None),
+        ],
+        ..SettingsSnapshot::default()
+    };
+    let (_, blc_on, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_unreadable,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!blc_on);
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings
+    );
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings
+    );
+    let snap_unknown_profile = SettingsSnapshot {
+        settings: vec![
+            make_obs(SettingKey::RgbBlc, SettingSource::Default, Some("1")),
+            make_obs(
+                SettingKey::RgbBlcPolicy,
+                SettingSource::Default,
+                Some("auto"),
+            ),
+            make_obs(SettingKey::ProfileRgbBlc, SettingSource::Unknown, None),
+        ],
+        ..SettingsSnapshot::default()
+    };
+    let (_, blc_on, ctx) =
+        resolve_camera_profiles_from_snapshot(&snap_unknown_profile, SettingsOrigin::Daemon);
+    assert!(!blc_on);
+    assert_eq!(
+        ctx.blc_disable_reason,
+        ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings
+    );
+    // Higher-priority env kill switch still settles unreadable settings.conf cleanly.
+    std::env::set_var("IRLUME_RGB_BLC", "0");
+    let (_, _, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_unreadable,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::KillSwitchEnv
+    );
+    // IRLUME_RGB_BLC=1 + IRLUME_RGB_BLC_POLICY=boost also settles Tiers 1-2 past unreadable file.
+    std::env::set_var("IRLUME_RGB_BLC", "1");
+    std::env::set_var("IRLUME_RGB_BLC_POLICY", "boost");
+    let (_, _, ctx) = resolve_camera_profiles_from_snapshot(
+        &snap_unreadable,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert_eq!(
+        ctx.blc_override,
+        ProfileRgbBlcPrecedenceOverride::PolicyEnv(RgbBlcPolicy::Boost)
+    );
+    std::env::remove_var("IRLUME_RGB_BLC");
+    std::env::remove_var("IRLUME_RGB_BLC_POLICY");
+
+    // Verify formatting for DaemonEnvOverride, UnsupportedByRunningDaemon, and UnverifiedUnreadableSettings.
+    let v3_matched = irlume_camera::profiles::CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        v3_count: 1,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_rgb: None,
+        profile_rgb_blc_enabled: false,
+        selected_rgb_blc: Some(
+            irlume_camera::profiles::SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                policy: irlume_camera::profiles::PreferredRgbBlc::Zero,
+            },
+        ),
+    };
+    let (_, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_matched,
+        crate::doctor::CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::DaemonEnvOverride,
+            ..crate::doctor::CameraProfilesDoctorContext::default()
+        },
+    );
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero suppressed by IRLUME_PROFILE_RGB_BLC=0/ignore (using compiled auto)"
+        ),
+        "{detail}"
+    );
+    let (_, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_matched,
+        crate::doctor::CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon,
+            ..crate::doctor::CameraProfilesDoctorContext::default()
+        },
+    );
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero not applied by running irlumed (older daemon ignores schema v3 profiles)"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("prefers zero"), "{detail}");
+    let (_, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v3_matched,
+        crate::doctor::CameraProfilesDoctorContext {
+            blc_disable_reason: ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings,
+            blc_override: ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings,
+            ..crate::doctor::CameraProfilesDoctorContext::default()
+        },
+    );
+    assert!(
+        detail.contains(
+            "RGB BLC source: profile 5986:2113 preference zero unverified (settings.conf unreadable; cannot determine effective BLC policy)"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("prefers zero"), "{detail}");
 
     // 3. Explicit settings.conf rgb_blc_policy=auto preempts profile BLC; invalid does not.
     let snap_file_auto = SettingsSnapshot {
@@ -2842,7 +3007,7 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
     );
     assert_eq!(
         ctx.blc_disable_reason,
-        ProfileRgbBlcDisableReason::EnvIgnore
+        ProfileRgbBlcDisableReason::DaemonEnvOverride
     );
     assert_eq!(
         ctx.blc_override,
@@ -2850,7 +3015,7 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
         "shell IRLUME_RGB_BLC=1 must not mask daemon IRLUME_RGB_BLC=0"
     );
 
-    // 5. Fallback origin (daemon stopped / older): invoking-shell env overrides
+    // 5. Fallback origin (daemon stopped): invoking-shell env overrides
     //    apply and preserve exact `=0` vs `=ignore` token attribution.
     std::env::remove_var("IRLUME_RGB_BLC");
     std::env::set_var("IRLUME_PROFILE_RGB_BLC", "0");

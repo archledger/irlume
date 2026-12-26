@@ -102,33 +102,41 @@ impl RealtekCropPid {
     }
 }
 
-/// Explicit, auditable trailing metadata-row crop applied to a decoded IR frame
-/// before [`crate::sensor_mount::SensorRotation`] orientation.
+/// Explicit, auditable pre-rotation IR sensor crop applied to a decoded IR
+/// frame before [`crate::sensor_mount::SensorRotation`] orientation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IrMetadataCrop {
-    /// No trailing metadata-row crop applied; active geometry equals the
-    /// negotiated V4L2 format.
+    /// No pre-rotation IR crop applied; active geometry equals the negotiated
+    /// V4L2 format.
     #[default]
     None,
     /// Trailing 34-row firmware metadata strip (`340x374 -> 340x340`, native
     /// 8-bit greyscale `GREY`/`Y8  `/`Y800`) authorized for an fd-verified
     /// Realtek device in [`REALTEK_340X374_PIDS`].
     Realtek340x374To340x340(RealtekCropPid),
+    /// Centered `400x400 -> 340x340` `YUYV`-to-`L8` border crop (`30` px
+    /// margin on all four sides) authorized for an fd-verified SunplusIT
+    /// device in [`crate::sunplus_ir_crop::SUNPLUS_400X400_IDS`].
+    SunplusCenter400x400To340x340(crate::sunplus_ir_crop::SunplusCropId),
 }
 
 impl IrMetadataCrop {
-    /// Whether this value authorizes stripping trailing metadata rows.
+    /// Whether this value authorizes cropping a decoded IR frame before rotation.
     #[must_use]
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Realtek340x374To340x340(_))
+        matches!(
+            self,
+            Self::Realtek340x374To340x340(_) | Self::SunplusCenter400x400To340x340(_)
+        )
     }
 
-    /// Count of trailing metadata rows stripped (`34` when active, `0` otherwise).
+    /// Count of trailing metadata rows stripped (`34` for Realtek trailing
+    /// metadata-row stripping, `0` otherwise).
     #[must_use]
     pub const fn stripped_trailing_rows(self) -> u32 {
         match self {
-            Self::None => 0,
+            Self::None | Self::SunplusCenter400x400To340x340(_) => 0,
             Self::Realtek340x374To340x340(_) => STRIPPED_METADATA_ROWS,
         }
     }
@@ -138,10 +146,12 @@ impl IrMetadataCrop {
     /// crop does not match that spectrum or format.
     ///
     /// Fails closed: `Self::None` always requires the exact negotiated
-    /// `(format.width(), format.height())`, and `Self::Realtek340x374To340x340`
+    /// `(format.width(), format.height())`; `Self::Realtek340x374To340x340`
     /// only authorizes `(340, 340)` for an IR stream negotiated at `340x374`
     /// in an uncompressed 8-bit greyscale fourcc (`GREY`/`Y8  `/`Y800`) with
-    /// an allowlisted PID.
+    /// an allowlisted PID; `Self::SunplusCenter400x400To340x340` only
+    /// authorizes `(340, 340)` for an IR stream negotiated at `400x400` in
+    /// `YUYV` with an allowlisted SunplusIT `(VID, PID)`.
     #[must_use]
     pub const fn cropped_dims_for(
         self,
@@ -162,6 +172,21 @@ impl IrMetadataCrop {
                     None
                 }
             }
+            Self::SunplusCenter400x400To340x340(id) => {
+                if matches!(spectrum, Spectrum::Ir)
+                    && crate::sunplus_ir_crop::is_allowlisted_id(id.vid(), id.pid())
+                    && crate::sunplus_ir_crop::is_yuyv_fourcc(format.fourcc())
+                    && format.width() == crate::sunplus_ir_crop::RAW_WIDTH
+                    && format.height() == crate::sunplus_ir_crop::RAW_HEIGHT
+                {
+                    Some((
+                        crate::sunplus_ir_crop::CROPPED_WIDTH,
+                        crate::sunplus_ir_crop::CROPPED_HEIGHT,
+                    ))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -171,6 +196,9 @@ impl IrMetadataCrop {
     /// When [`Self::None`], returns `(x, y)` unchanged. When
     /// [`Self::Realtek340x374To340x340`], rescales `y` by `340 / 374` because
     /// rows `0..340` sit verbatim at the top of the raw `340x374` sensor frame.
+    /// When [`Self::SunplusCenter400x400To340x340`], maps both `x` and `y` via
+    /// `(30 + v * 340) / 400` because the active `340x340` window sits
+    /// centered at `(30..370, 30..370)` inside the raw `400x400` sensor frame.
     #[must_use]
     pub const fn uncrop_norm_point_to_raw_sensor(self, x: f32, y: f32) -> (f32, f32) {
         match self {
@@ -179,33 +207,34 @@ impl IrMetadataCrop {
                 x,
                 ((y as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
             ),
+            Self::SunplusCenter400x400To340x340(_) => (
+                (((crate::sunplus_ir_crop::CROP_MARGIN_X as f64)
+                    + (x as f64) * (crate::sunplus_ir_crop::CROPPED_WIDTH as f64))
+                    / (crate::sunplus_ir_crop::RAW_WIDTH as f64)) as f32,
+                (((crate::sunplus_ir_crop::CROP_MARGIN_Y as f64)
+                    + (y as f64) * (crate::sunplus_ir_crop::CROPPED_HEIGHT as f64))
+                    / (crate::sunplus_ir_crop::RAW_HEIGHT as f64)) as f32,
+            ),
         }
     }
 
     /// Map a pre-rotation cropped normalized `[x0, y0, x1, y1]` box back into
     /// raw uncropped sensor normalized coordinates so persisted
     /// `IrToRgbRegistration` matrices stay valid across upgrades and
-    /// `IRLUME_IR_REALTEK_CROP=0` rollbacks.
+    /// `IRLUME_IR_REALTEK_CROP=0` / `IRLUME_IR_SUNPLUS_CROP=0` rollbacks.
     #[must_use]
     pub const fn uncrop_norm_bbox_to_raw_sensor(self, norm_bbox: [f32; 4]) -> [f32; 4] {
         let [x0, y0, x1, y1] = norm_bbox;
-        match self {
-            Self::None => norm_bbox,
-            Self::Realtek340x374To340x340(_) => [
-                x0,
-                ((y0 as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
-                x1,
-                ((y1 as f64) * (CROPPED_HEIGHT as f64) / (RAW_HEIGHT as f64)) as f32,
-            ],
-        }
+        let (rx0, ry0) = self.uncrop_norm_point_to_raw_sensor(x0, y0);
+        let (rx1, ry1) = self.uncrop_norm_point_to_raw_sensor(x1, y1);
+        [rx0, ry0, rx1, ry1]
     }
 
     /// Apply this crop to a freshly decoded 8-bit luma frame before rotation.
     ///
     /// When `Self::None`, returns `data` untouched. When active, verifies the
-    /// exact `340x374` 8-bit greyscale preconditions and exact `127,160`-byte
-    /// buffer length before truncating in place to the leading `115,600` bytes
-    /// (rows `0..340`).
+    /// exact variant preconditions and decoded buffer length before cropping
+    /// to the active `340x340` (`115,600`-byte) `L8` plane.
     pub(crate) fn crop_decoded_luma(
         self,
         mut data: Vec<u8>,
@@ -215,29 +244,54 @@ impl IrMetadataCrop {
         fourcc: [u8; 4],
         device: &str,
     ) -> irlume_common::Result<Vec<u8>> {
-        let Self::Realtek340x374To340x340(pid) = self else {
-            return Ok(data);
-        };
-        if !is_allowlisted_pid(pid.get())
-            || pixel != IrPixel::Grey8
-            || !is_grey8_fourcc(fourcc)
-            || raw_width != RAW_WIDTH
-            || raw_height != RAW_HEIGHT
-        {
-            return Err(Error::Hardware(format!(
-                "{}: Realtek 340x374 IR metadata crop precondition violated ({raw_width}x{raw_height}, {pixel:?})",
-                crate::camera_text(device)
-            )));
+        match self {
+            Self::None => Ok(data),
+            Self::Realtek340x374To340x340(pid) => {
+                if !is_allowlisted_pid(pid.get())
+                    || pixel != IrPixel::Grey8
+                    || !is_grey8_fourcc(fourcc)
+                    || raw_width != RAW_WIDTH
+                    || raw_height != RAW_HEIGHT
+                {
+                    return Err(Error::Hardware(format!(
+                        "{}: Realtek 340x374 IR metadata crop precondition violated ({raw_width}x{raw_height}, {pixel:?})",
+                        crate::camera_text(device)
+                    )));
+                }
+                if data.len() != RAW_BYTES {
+                    return Err(Error::Hardware(format!(
+                        "{}: Realtek 340x374 IR frame length {} disagrees with expected {RAW_BYTES} bytes",
+                        crate::camera_text(device),
+                        data.len()
+                    )));
+                }
+                data.truncate(CROPPED_BYTES);
+                Ok(data)
+            }
+            Self::SunplusCenter400x400To340x340(id) => {
+                if !crate::sunplus_ir_crop::is_allowlisted_id(id.vid(), id.pid())
+                    || pixel != IrPixel::YuyvLuma
+                    || !crate::sunplus_ir_crop::is_yuyv_fourcc(fourcc)
+                    || raw_width != crate::sunplus_ir_crop::RAW_WIDTH
+                    || raw_height != crate::sunplus_ir_crop::RAW_HEIGHT
+                {
+                    return Err(Error::Hardware(format!(
+                        "{}: SunplusIT 400x400 YUYV IR center crop precondition violated ({raw_width}x{raw_height}, {pixel:?})",
+                        crate::camera_text(device)
+                    )));
+                }
+                crate::sunplus_ir_crop::center_crop_luma_400x400_to_340x340(&data).ok_or_else(
+                    || {
+                        Error::Hardware(format!(
+                            "{}: SunplusIT 400x400 YUYV IR frame length {} disagrees with expected {} bytes",
+                            crate::camera_text(device),
+                            data.len(),
+                            crate::sunplus_ir_crop::RAW_LUMA_BYTES
+                        ))
+                    },
+                )
+            }
         }
-        if data.len() != RAW_BYTES {
-            return Err(Error::Hardware(format!(
-                "{}: Realtek 340x374 IR frame length {} disagrees with expected {RAW_BYTES} bytes",
-                crate::camera_text(device),
-                data.len()
-            )));
-        }
-        data.truncate(CROPPED_BYTES);
-        Ok(data)
     }
 }
 

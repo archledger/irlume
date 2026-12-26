@@ -72,6 +72,7 @@ pub mod realtek_ir_crop;
 pub mod rgb_controls;
 pub mod sensor_mount;
 pub mod smbios_shutter;
+pub mod sunplus_ir_crop;
 pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, IrTargetError};
 pub use smbios_shutter::{smbios_camera_shutter, SmbiosCameraShutter};
 mod hostfs;
@@ -462,7 +463,7 @@ impl Frame {
         self.sensor_rotation
     }
 
-    /// Explicit trailing metadata-row crop already applied to `self.data`
+    /// Explicit pre-rotation IR sensor crop already applied to `self.data`
     /// before [`Self::sensor_rotation`] orientation.
     #[must_use]
     pub const fn ir_metadata_crop(&self) -> realtek_ir_crop::IrMetadataCrop {
@@ -13992,9 +13993,10 @@ pub struct IrCamera {
     profile_parallel: Option<bool>,
     /// Read-only V4L2 camera mount orientation and CCW rotation queried on the open fd.
     sensor_mount: sensor_mount::SensorMount,
-    /// Authorized Realtek `340x374 -> 340x340` trailing metadata-row crop
-    /// resolved once at open from `fd_context`, negotiated format, and
-    /// `IRLUME_IR_REALTEK_CROP`.
+    /// Authorized pre-rotation IR crop (Realtek `340x374 -> 340x340` or
+    /// SunplusIT `400x400 -> 340x340`) resolved once at open from `fd_context`,
+    /// negotiated format, and `IRLUME_IR_REALTEK_CROP` /
+    /// `IRLUME_IR_SUNPLUS_CROP`.
     ir_metadata_crop: realtek_ir_crop::IrMetadataCrop,
     /// Fd-bound Logitech BRIO (`046d:085e`) IR reopen-cooldown identity
     /// resolved once at open from `fd_context` (zero extra syscalls at arming).
@@ -14089,12 +14091,7 @@ impl IrCamera {
         let profile_parallel = profile_parallel_for_context(fd_context.as_ref(), runtime_profiles);
         let usb_endpoint = fd_context.as_ref().map(usb_stream_endpoint_info);
         let sensor_mount = sensor_mount::probe_sensor_mount(&dev, device);
-        let ir_metadata_crop = realtek_ir_crop::resolve_and_log(
-            fd_context.as_ref(),
-            device,
-            &fmt,
-            realtek_ir_crop_enabled(),
-        );
+        let ir_metadata_crop = resolve_ir_metadata_crop_and_log(fd_context.as_ref(), device, &fmt);
         drop(usb_open_guard);
         let clock_frequency_hz = fd_context.as_ref().map_or(0, usb_clock_frequency_hz);
         let brio_ir_reopen_key = fd_context
@@ -14131,7 +14128,7 @@ impl IrCamera {
         self.sensor_mount
     }
 
-    /// Authorized trailing metadata-row crop resolved at open.
+    /// Authorized pre-rotation IR sensor crop resolved at open.
     #[must_use]
     pub const fn ir_metadata_crop(&self) -> realtek_ir_crop::IrMetadataCrop {
         self.ir_metadata_crop
@@ -14731,21 +14728,127 @@ fn begin_ir_burst_metadata(meta: &mut Option<ir_metadata::IlluminationLog>, has_
 
 const IR_FACEAUTH_REARM_ENV: &str = "IRLUME_IR_FACEAUTH_REARM";
 pub(crate) const IR_REALTEK_CROP_ENV: &str = "IRLUME_IR_REALTEK_CROP";
+pub(crate) const IR_SUNPLUS_CROP_ENV: &str = "IRLUME_IR_SUNPLUS_CROP";
 
 pub(crate) fn realtek_ir_crop_enabled() -> bool {
     !matches!(std::env::var(IR_REALTEK_CROP_ENV), Ok(v) if v.trim() == "0")
 }
 
-fn resolve_realtek_ir_crop_for_fd(
+pub(crate) fn sunplus_ir_crop_enabled() -> bool {
+    !matches!(std::env::var(IR_SUNPLUS_CROP_ENV), Ok(v) if v.trim() == "0")
+}
+
+fn resolve_ir_metadata_crop_and_log(
+    fd_context: Option<&uvc_descriptor::FdCameraContext>,
+    device: &str,
+    fmt: &Format,
+) -> realtek_ir_crop::IrMetadataCrop {
+    if realtek_ir_crop::format_matches_raw_geometry(fmt) {
+        return realtek_ir_crop::resolve_and_log(
+            fd_context,
+            device,
+            fmt,
+            realtek_ir_crop_enabled(),
+        );
+    }
+    if sunplus_ir_crop::format_matches_raw_geometry(fmt) {
+        return sunplus_ir_crop::resolve_and_log(
+            fd_context,
+            device,
+            fmt,
+            sunplus_ir_crop_enabled(),
+        );
+    }
+    realtek_ir_crop::IrMetadataCrop::None
+}
+
+fn resolve_ir_metadata_crop_for_fd(
     dev: &Device,
     device: &str,
     fmt: &Format,
 ) -> realtek_ir_crop::IrMetadataCrop {
-    if !realtek_ir_crop::format_matches_raw_geometry(fmt) {
+    if !realtek_ir_crop::format_matches_raw_geometry(fmt)
+        && !sunplus_ir_crop::format_matches_raw_geometry(fmt)
+    {
         return realtek_ir_crop::IrMetadataCrop::None;
     }
     let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
-    realtek_ir_crop::resolve_and_log(fd_context.as_ref(), device, fmt, realtek_ir_crop_enabled())
+    resolve_ir_metadata_crop_and_log(fd_context.as_ref(), device, fmt)
+}
+
+fn raw_burst_snapshot_layout(
+    retain_raw_snapshot: bool,
+    dec_pix: IrPixel,
+    negotiated_stride: usize,
+    active_w: u32,
+    active_h: u32,
+    metadata_crop: realtek_ir_crop::IrMetadataCrop,
+) -> (RawIrPixelFormat, usize, bool, usize) {
+    // SunplusIT 400x400 YUYV -> 340x340 L8 center cropping strips 30 px
+    // margins on all four sides during decode. Because YUYV -> L8 extraction
+    // copies every even luma byte losslessly, the center-cropped 340x340 L8
+    // burst frames represent the active region verbatim without copying raw
+    // 400x400 YUYV buffers or misaligning the top-left origin by 30 px.
+    if matches!(
+        metadata_crop,
+        realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(_)
+    ) {
+        return (RawIrPixelFormat::Grey8, active_w as usize, false, 0);
+    }
+    let raw_pixel = RawIrPixelFormat::from(dec_pix);
+    let raw_min_row = flat_cross::min_row_bytes(raw_pixel, active_w).unwrap_or(0);
+    let raw_stride = if negotiated_stride == 0 {
+        raw_min_row
+    } else {
+        negotiated_stride
+    };
+    let raw_min_bytes = flat_cross::min_plane_bytes(raw_pixel, active_w, active_h, raw_stride);
+    // Live V4L2 frames enforce tight row packing via `PayloadLayout::new`;
+    // checking `raw_stride > raw_min_row` defends against future padded-stride
+    // paths without copying non-MJPG buffers unless `dbglog` is active and
+    // plane bounds are valid.
+    let needs_raw_burst = retain_raw_snapshot
+        && raw_min_bytes.is_some()
+        && match raw_pixel {
+            RawIrPixelFormat::MjpgLuma => false,
+            RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => true,
+            RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => raw_stride > raw_min_row,
+        };
+    let raw_plane_cap = raw_stride.saturating_mul(active_h as usize);
+    (raw_pixel, raw_stride, needs_raw_burst, raw_plane_cap)
+}
+
+/// Map a pre-rotation cropped normalized bbox `[x0, y0, x1, y1]` into hardware
+/// sensor normalized coordinates for UVC 1.50 `CT_REGION_OF_INTEREST_CONTROL`.
+///
+/// Only optical center-cropping (`SunplusCenter400x400To340x340`) rescales the
+/// box, and only after verifying it lies strictly inside `[0.0, 1.0]` with
+/// finite ordered bounds; invalid or out-of-range boxes pass through unchanged
+/// so `ir_roi::compute_inner_face_roi` rejects them cleanly without bypassing
+/// `Disabled`/`Unsupported`/`CircuitBroken` precedence in `IrRoiSessionState`.
+fn hardware_roi_bbox_for_sensor_crop(
+    sensor_bbox: [f32; 4],
+    crop: realtek_ir_crop::IrMetadataCrop,
+) -> [f32; 4] {
+    match crop {
+        realtek_ir_crop::IrMetadataCrop::None
+        | realtek_ir_crop::IrMetadataCrop::Realtek340x374To340x340(_) => sensor_bbox,
+        realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(_) => {
+            let [x0, y0, x1, y1] = sensor_bbox;
+            if sensor_bbox.iter().all(|v| v.is_finite())
+                && x0 >= 0.0
+                && y0 >= 0.0
+                && x1 <= 1.0
+                && y1 <= 1.0
+                && x0 < x1
+                && y0 < y1
+            {
+                crop.uncrop_norm_bbox_to_raw_sensor(sensor_bbox)
+            } else {
+                sensor_bbox
+            }
+        }
+    }
 }
 
 fn faceauth_first_frame_rearm_enabled() -> bool {
@@ -14833,10 +14936,14 @@ pub struct IrSession<'a> {
     /// the D1 strobe is re-issued strictly once after the first sound frame of
     /// the epoch arrives (cleared on fire, privacy teardown, or `recover()`).
     faceauth_rearm_pending: bool,
-    /// Single-use raw sensor normalized bbox `[x0, y0, x1, y1]` recorded when
-    /// [`Self::apply_face_roi`] returns [`ir_roi::RoiApplyOutcome::Applied`]
-    /// and consumed by the immediately following [`drain_pair_for_roi_settle`]
-    /// for closed-loop early settle exit on `Grey8` streams (ADR-0048 §7).
+    /// Single-use pre-rotation active-window normalized bbox `[x0, y0, x1, y1]`
+    /// (origin `(0, 0)` in the raw `Grey8` V4L2 buffer) recorded when
+    /// [`Self::apply_face_roi`] returns [`ir_roi::RoiApplyOutcome::Applied`] on
+    /// a `Grey8` stream without an optical center-crop origin offset, and
+    /// consumed by the immediately following [`drain_pair_for_roi_settle`] for
+    /// closed-loop early settle exit (ADR-0048 §7). Always `None` on
+    /// non-`Grey8` streams and on `SunplusCenter400x400To340x340`
+    /// center-cropped streams.
     pending_roi_settle_sensor_bbox: Option<[f32; 4]>,
     dec: IrDecoder,
     /// ADR-0031 §4's footroom and chroma latch, built once from the camera's
@@ -14959,7 +15066,8 @@ impl IrSession<'_> {
 
     /// Lazily apply native-IR UVC 1.50 Face-AE ROI between bursts (ADR-0048).
     /// Maps `norm_bbox` from upright frame coordinates back into raw sensor
-    /// coordinates when `V4L2_CID_CAMERA_SENSOR_ROTATION` is non-zero.
+    /// coordinates when `V4L2_CID_CAMERA_SENSOR_ROTATION` is non-zero (and
+    /// inverts optical center-cropping when active).
     /// Returns a coarse share-safe outcome without failing capture.
     pub fn apply_face_roi(&mut self, norm_bbox: [f32; 4]) -> ir_roi::RoiApplyOutcome {
         let dev = &self.cam.dev;
@@ -14968,11 +15076,19 @@ impl IrSession<'_> {
             .sensor_mount
             .effective_rotation()
             .unrotate_norm_bbox_to_sensor(norm_bbox);
-        let outcome = self._roi.apply_face_roi(sensor_bbox, || {
+        let hardware_roi_bbox =
+            hardware_roi_bbox_for_sensor_crop(sensor_bbox, self.cam.ir_metadata_crop);
+        let outcome = self._roi.apply_face_roi(hardware_roi_bbox, || {
             privacy_permits_ir_capture(privacy_state(dev)).is_ok()
         });
-        self.pending_roi_settle_sensor_bbox =
-            (outcome == ir_roi::RoiApplyOutcome::Applied).then_some(sensor_bbox);
+        let settle_bbox_supported = self.dec.pix == IrPixel::Grey8
+            && !matches!(
+                self.cam.ir_metadata_crop,
+                realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(_)
+            );
+        self.pending_roi_settle_sensor_bbox = (outcome == ir_roi::RoiApplyOutcome::Applied
+            && settle_bbox_supported)
+            .then_some(sensor_bbox);
         outcome
     }
 
@@ -15277,26 +15393,14 @@ impl IrSession<'_> {
         // subtraction, and everything downstream see one uniform layout.
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(IR_BURST);
         let retain_raw_snapshot = irlume_common::dbglog::on();
-        let raw_pixel = RawIrPixelFormat::from(dec.pix);
-        let raw_min_row = flat_cross::min_row_bytes(raw_pixel, active_w).unwrap_or(0);
-        let raw_stride = if self.cam.negotiated.stride == 0 {
-            raw_min_row
-        } else {
-            self.cam.negotiated.stride as usize
-        };
-        let raw_min_bytes = flat_cross::min_plane_bytes(raw_pixel, active_w, active_h, raw_stride);
-        // Live V4L2 frames enforce tight row packing via `PayloadLayout::new`;
-        // checking `raw_stride > raw_min_row` defends against future padded-stride
-        // paths without copying non-MJPG buffers unless `dbglog` is active and
-        // plane bounds are valid.
-        let needs_raw_burst = retain_raw_snapshot
-            && raw_min_bytes.is_some()
-            && match raw_pixel {
-                RawIrPixelFormat::MjpgLuma => false,
-                RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => true,
-                RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => raw_stride > raw_min_row,
-            };
-        let raw_plane_cap = raw_stride.saturating_mul(active_h as usize);
+        let (raw_pixel, raw_stride, needs_raw_burst, raw_plane_cap) = raw_burst_snapshot_layout(
+            retain_raw_snapshot,
+            dec.pix,
+            self.cam.negotiated.stride as usize,
+            active_w,
+            active_h,
+            metadata_crop,
+        );
         let mut raw_burst: Vec<Vec<u8>> = if needs_raw_burst {
             Vec::with_capacity(IR_BURST)
         } else {
@@ -15379,6 +15483,12 @@ impl IrSession<'_> {
             if let Some(log) = uvch_telemetry.as_mut() {
                 log.drain();
             }
+            // ADR-0031 §4: observe the full uncropped wire YUYV buffer before
+            // SunplusIT 400x400 -> 340x340 center cropping. This preserves
+            // RawYuyvFormat stride invariants and fails closed by withholding a
+            // 235 clipping ceiling if the stripped 30 px border carries
+            // non-neutral chroma or black-floor pixels, while burst means and
+            // D1 alternation (burst_ceiling) evaluate the cropped 340x340 luma.
             if let Some(newly) = content.as_mut().and_then(|latch| latch.observe(buf)) {
                 irlume_common::dlog!(
                     "[ir] {}: YUYV content latch set for this session, so its bursts get no clipping ceiling: {newly}",
@@ -17666,7 +17776,7 @@ pub mod ir_probe {
             .frame_binding(device, super::contracts::StreamRole::Ir)
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let format = super::frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
-        let metadata_crop = super::resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+        let metadata_crop = super::resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
         let (w, h) = metadata_crop
             .cropped_dims_for(Spectrum::Ir, &format)
             .ok_or_else(|| {
@@ -18132,7 +18242,7 @@ pub fn capture_ir_streaming<B>(
         .frame_binding(device, contracts::StreamRole::Ir)
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
-    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+    let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
     let (w, h) = metadata_crop
         .cropped_dims_for(Spectrum::Ir, &format)
         .ok_or_else(|| {
@@ -18314,7 +18424,7 @@ pub fn capture_ir_sequence(
         .frame_binding(device, contracts::StreamRole::Ir)
         .map_err(|error| Error::Hardware(error.to_string()))?;
     let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
-    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+    let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
     let (w, h) = metadata_crop
         .cropped_dims_for(Spectrum::Ir, &format)
         .ok_or_else(|| {
@@ -21104,7 +21214,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // signal that stops the process.
     let _abort_orderly = ir_emitter::AbortOnSignal::install();
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
-    let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);
+    let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
     let mut dec = IrDecoder::new(pix, fmt.quantization);
     let (w, h) = (fmt.width, fmt.height);
     let stream = SafeStream::open(
@@ -44180,7 +44290,7 @@ mod tests {
             "uncropped mean should include trailing rows ({expected_uncropped}), got {uncropped_mean}"
         );
 
-        // Source-shape: setup_ir_emitter resolves the fd-bound Realtek crop
+        // Source-shape: setup_ir_emitter resolves the fd-bound IR metadata crop
         // right after format negotiation and applies it between dec.decode and
         // burst mean computation.
         let lib = include_str!("lib.rs");
@@ -44188,7 +44298,7 @@ mod tests {
         let mut cursor = 0;
         for step in [
             "negotiate_ir_format_and_interval(device, &dev, &permit)?;",
-            "let metadata_crop = resolve_realtek_ir_crop_for_fd(&dev, device, &fmt);",
+            "let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);",
             "dec.decode(buf, w, h)",
             "metadata_crop.crop_decoded_luma(",
             "let m = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;",
@@ -44198,6 +44308,715 @@ mod tests {
                 .unwrap_or_else(|| panic!("setup_ir_emitter missing or out-of-order step: {step}"));
             cursor += at + step.len();
         }
+    }
+
+    #[test]
+    fn sunplus_ir_center_crop_frame_provenance_and_contract_invariants() {
+        let make_provenance = |role: contracts::StreamRole,
+                               raw_w: u32,
+                               raw_h: u32,
+                               fourcc: [u8; 4],
+                               stride: u32,
+                               image_size: u32| {
+            let mut seq_tracker = frame_provenance::SequenceTracker::new();
+            let mut ts_tracker = frame_provenance::TimestampTracker::new();
+            let seq_obs = seq_tracker.observe(1).unwrap();
+            let ts_obs = ts_tracker
+                .observe(
+                    100_000,
+                    frame_provenance::TimestampClock::Monotonic,
+                    frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .unwrap();
+            let meta = v4l::buffer::Metadata {
+                bytesused: image_size,
+                sequence: 1,
+                timestamp: v4l::timestamp::Timestamp::new(0, 100_000),
+                flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+                ..Default::default()
+            };
+            let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&meta, image_size as usize)
+                .unwrap();
+            let binding = frame_provenance::FrameBinding::new(
+                contracts::CameraInstanceId::new("c".repeat(32)).unwrap(),
+                contracts::CameraGeneration::new(1).unwrap(),
+                role,
+            );
+            let mut stable = v4l::Format::new(raw_w, raw_h, v4l::FourCC::new(&fourcc));
+            stable.stride = stride;
+            stable.size = image_size;
+            let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&stable);
+            checked_single_provenance(
+                binding,
+                format,
+                facts,
+                seq_obs,
+                ts_obs,
+                std::time::Instant::now(),
+                if role == contracts::StreamRole::Ir {
+                    contracts::IlluminationProvenance::ActiveIr
+                } else {
+                    contracts::IlluminationProvenance::Unknown
+                },
+                frame_provenance::DeliveredRateEvidence::new(
+                    role,
+                    (1, 30),
+                    (1, 30),
+                    (10, 1),
+                    98,
+                    30,
+                    1_000_000,
+                    (30, 1),
+                    33_333,
+                    true,
+                    &seq_obs,
+                    &ts_obs,
+                ),
+            )
+            .unwrap()
+        };
+
+        let id =
+            sunplus_ir_crop::SunplusCropId::new(0x04F2, 0xB5AC).expect("allowlisted Sunplus ID");
+        let crop = realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(id);
+
+        // Verify raw_burst_snapshot_layout avoids misaligned top-left YUYV raw
+        // copies when Sunplus center crop is active, while preserving uncropped
+        // YUYV raw burst behavior when crop is None.
+        assert_eq!(
+            raw_burst_snapshot_layout(true, IrPixel::YuyvLuma, 800, 340, 340, crop),
+            (RawIrPixelFormat::Grey8, 340, false, 0)
+        );
+        assert_eq!(
+            raw_burst_snapshot_layout(
+                true,
+                IrPixel::YuyvLuma,
+                800,
+                400,
+                400,
+                realtek_ir_crop::IrMetadataCrop::None,
+            ),
+            (RawIrPixelFormat::YuyvLuma, 800, true, 320_000)
+        );
+
+        // Build one raw 400x400 YUYV frame with 0xEE in all four 30px borders
+        // and 0x42 in the active 340x340 center.
+        let mut raw_yuyv = vec![0x80u8; sunplus_ir_crop::RAW_YUYV_BYTES];
+        for y in 0..400usize {
+            for x in 0..400usize {
+                let active = (30..370).contains(&x) && (30..370).contains(&y);
+                raw_yuyv[2 * (y * 400 + x)] = if active { 0x42 } else { 0xEE };
+            }
+        }
+        let mut dec = IrDecoder::new(IrPixel::YuyvLuma, Quantization::FullRange);
+        let decoded = dec
+            .decode(&raw_yuyv, 400, 400)
+            .expect("decode 400x400 YUYV");
+
+        for rot in [
+            sensor_mount::SensorRotation::Deg0,
+            sensor_mount::SensorRotation::Deg90,
+            sensor_mount::SensorRotation::Deg180,
+            sensor_mount::SensorRotation::Deg270,
+        ] {
+            let provenance = make_provenance(
+                contracts::StreamRole::Ir,
+                400,
+                400,
+                *b"YUYV",
+                800,
+                sunplus_ir_crop::RAW_YUYV_BYTES as u32,
+            );
+            let cropped = crop
+                .crop_decoded_luma(
+                    decoded.clone(),
+                    400,
+                    400,
+                    IrPixel::YuyvLuma,
+                    *b"YUYV",
+                    "/dev/video2",
+                )
+                .expect("authorized Sunplus center crop succeeds");
+            let (raw_pixel, raw_stride, needs_raw_burst, _) =
+                raw_burst_snapshot_layout(true, IrPixel::YuyvLuma, 800, 340, 340, crop);
+            let snapshot = flat_cross::select_raw_burst_snapshot(
+                true,
+                raw_pixel,
+                340,
+                340,
+                raw_stride,
+                needs_raw_burst,
+                Vec::new(),
+                std::slice::from_ref(&cropped),
+                0,
+            )
+            .expect("cropped Sunplus raw snapshot");
+            assert_eq!(snapshot.pixel, RawIrPixelFormat::Grey8);
+            assert_eq!((snapshot.width, snapshot.height), (340, 340));
+            assert_eq!(snapshot.stride_bytes, 340);
+            assert_eq!(snapshot.payload.len(), 115_600);
+            assert!(!snapshot.payload.contains(&0xEE));
+
+            let (out_w, out_h, oriented) = rot
+                .rotate_pixels(cropped.clone(), 340, 340, 1)
+                .expect("rotation of cropped 340x340 succeeds");
+            let frame = Frame::from_provenance_transformed(
+                out_w,
+                out_h,
+                Spectrum::Ir,
+                oriented,
+                provenance,
+                rot,
+                crop,
+            )
+            .expect("authorized cropped Sunplus IR frame passes provenance check");
+            assert_eq!((frame.width, frame.height), (340, 340));
+            assert_eq!(frame.data.len(), 115_600);
+            assert!(!frame.data.contains(&0xEE));
+            assert_eq!(frame.ir_metadata_crop(), crop);
+            assert_eq!(
+                (
+                    frame.provenance().format().width(),
+                    frame.provenance().format().height(),
+                    frame.provenance().format().fourcc(),
+                ),
+                (400, 400, *b"YUYV"),
+                "raw negotiated 400x400 YUYV format stays verbatim in provenance"
+            );
+            assert_eq!(
+                split_capture::frame_contract_fault(
+                    &frame,
+                    frame.provenance().binding(),
+                    Spectrum::Ir,
+                ),
+                None,
+                "authorized Sunplus cropped frame must pass split_capture contract ({rot:?})"
+            );
+
+            let stats = IrCaptureStats {
+                saturation_frame: Some(cropped.clone()),
+                ambient_partner_frame: Some(cropped.clone()),
+                ambient_bracket_partner: Some(AmbientBracketPartner {
+                    frame: cropped,
+                    alpha: 0.5,
+                    span_us: 66_666,
+                }),
+                lit_mean: 66.0,
+                ambient_mean: 10.0,
+                ambient_observed: true,
+                burst_frames: 10,
+                camera_classified_frames: 10,
+                camera_lit_frames: 5,
+                white_level: None,
+                lit_saturated_frac: None,
+                ambient_saturated_frac: None,
+                persistent_saturated_frac: None,
+                capture_stats: None,
+                illumination_metadata_inverted: false,
+                raw_frame_snapshot: Some(snapshot),
+            }
+            .orient_decoded_frames(rot, 340, 340, "/dev/video2")
+            .expect("orient_decoded_frames rotates all 340x340 buffers cleanly");
+            assert_eq!(
+                stats.saturation_frame.as_deref().map(<[u8]>::len),
+                Some(115_600)
+            );
+            assert_eq!(
+                stats.ambient_partner_frame.as_deref().map(<[u8]>::len),
+                Some(115_600)
+            );
+            assert_eq!(
+                stats
+                    .ambient_bracket_partner
+                    .as_ref()
+                    .map(|b| b.frame.len()),
+                Some(115_600)
+            );
+        }
+
+        // Fail-closed: unauthorized 340x340 frame on a 400x400 YUYV stream
+        // (crop == None) is rejected by Frame construction and split_capture.
+        let uncropped_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            400,
+            400,
+            *b"YUYV",
+            800,
+            sunplus_ir_crop::RAW_YUYV_BYTES as u32,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            uncropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            realtek_ir_crop::IrMetadataCrop::None,
+        )
+        .is_err());
+
+        let mut tampered_uncropped = Frame::from_provenance_transformed(
+            400,
+            400,
+            Spectrum::Ir,
+            vec![0x42; 400 * 400],
+            uncropped_prov,
+            sensor_mount::SensorRotation::Deg0,
+            realtek_ir_crop::IrMetadataCrop::None,
+        )
+        .expect("uncropped 400x400 frame is valid");
+        tampered_uncropped.width = 340;
+        tampered_uncropped.height = 340;
+        tampered_uncropped.data.truncate(340 * 340);
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &tampered_uncropped,
+                tampered_uncropped.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("geometry".into()),
+            "uncropped 400x400 stream must fail closed on mismatched 340x340 geometry"
+        );
+
+        // Tampering an authorized cropped frame's dims or length fails closed.
+        let cropped_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            400,
+            400,
+            *b"YUYV",
+            800,
+            sunplus_ir_crop::RAW_YUYV_BYTES as u32,
+        );
+        let mut bad_width = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            cropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .expect("valid cropped frame");
+        bad_width.width = 320;
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &bad_width,
+                bad_width.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("geometry".into())
+        );
+
+        let mut bad_len = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            cropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .expect("valid cropped frame");
+        bad_len.data.push(0xEE);
+        assert_eq!(
+            split_capture::frame_contract_fault(
+                &bad_len,
+                bad_len.provenance().binding(),
+                Spectrum::Ir,
+            ),
+            Some("data length".into())
+        );
+
+        // Claiming Sunplus crop while leaving uncropped 400x400 dims fails closed.
+        assert!(Frame::from_provenance_transformed(
+            400,
+            400,
+            Spectrum::Ir,
+            vec![0x42; 400 * 400],
+            cropped_prov.clone(),
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        // Claiming Sunplus crop on wrong dims, non-YUYV fourcc, or RGB fails closed.
+        let wrong_size_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"YUYV",
+            680,
+            340 * 374 * 2,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            wrong_size_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        for bad_fourcc in [*b"GREY", *b"MJPG"] {
+            let wrong_fourcc_prov = make_provenance(
+                contracts::StreamRole::Ir,
+                400,
+                400,
+                bad_fourcc,
+                400,
+                400 * 400,
+            );
+            assert!(Frame::from_provenance_transformed(
+                340,
+                340,
+                Spectrum::Ir,
+                vec![0x42; 340 * 340],
+                wrong_fourcc_prov,
+                sensor_mount::SensorRotation::Deg0,
+                crop,
+            )
+            .is_err());
+        }
+
+        let rgb_prov = make_provenance(
+            contracts::StreamRole::Rgb,
+            400,
+            400,
+            *b"YUYV",
+            800,
+            sunplus_ir_crop::RAW_YUYV_BYTES as u32,
+        );
+        assert!(Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Rgb,
+            vec![0x42; 340 * 340 * 3],
+            rgb_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .is_err());
+
+        // Mismatched byte lengths fail closed at Frame construction.
+        for bad_len in [0, 340 * 340 - 1, 340 * 340 + 1, 400 * 400] {
+            assert!(
+                Frame::from_provenance_transformed(
+                    340,
+                    340,
+                    Spectrum::Ir,
+                    vec![0x42; bad_len],
+                    cropped_prov.clone(),
+                    sensor_mount::SensorRotation::Deg0,
+                    crop,
+                )
+                .is_err(),
+                "Sunplus cropped frame with bad len {bad_len} must be rejected"
+            );
+        }
+
+        // median_frame rejects frames disagreeing on IrMetadataCrop variant.
+        let frame_sunplus = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            cropped_prov,
+            sensor_mount::SensorRotation::Deg0,
+            crop,
+        )
+        .expect("Sunplus frame");
+        let realtek_prov = make_provenance(
+            contracts::StreamRole::Ir,
+            340,
+            374,
+            *b"GREY",
+            340,
+            340 * 374,
+        );
+        let realtek_crop = realtek_ir_crop::IrMetadataCrop::Realtek340x374To340x340(
+            realtek_ir_crop::RealtekCropPid::new(0x5690).expect("Realtek PID"),
+        );
+        let frame_realtek = Frame::from_provenance_transformed(
+            340,
+            340,
+            Spectrum::Ir,
+            vec![0x42; 340 * 340],
+            realtek_prov,
+            sensor_mount::SensorRotation::Deg0,
+            realtek_crop,
+        )
+        .expect("Realtek frame");
+        assert!(
+            median_frame(vec![frame_sunplus, frame_realtek]).is_err(),
+            "median_frame must reject frames with differing IrMetadataCrop provenance"
+        );
+    }
+
+    #[test]
+    fn setup_ir_emitter_and_capture_paths_apply_sunplus_center_crop_before_stats() {
+        // Behavioral: bright 30px border margins (Y=255) around a dark 340x340
+        // active center (Y=20) in packed 400x400 YUYV must not inflate the
+        // setup burst mean once SunplusIT center cropping is active.
+        let mut raw_yuyv = vec![0x80u8; sunplus_ir_crop::RAW_YUYV_BYTES];
+        for y in 0..400usize {
+            for x in 0..400usize {
+                let active = (30..370).contains(&x) && (30..370).contains(&y);
+                raw_yuyv[2 * (y * 400 + x)] = if active { 20 } else { 255 };
+            }
+        }
+        let id =
+            sunplus_ir_crop::SunplusCropId::new(0x5986, 0x2117).expect("allowlisted Sunplus ID");
+        let active_crop = realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(id);
+        let mut dec = IrDecoder::new(IrPixel::YuyvLuma, Quantization::FullRange);
+
+        let decoded_active = dec
+            .decode(
+                &raw_yuyv,
+                sunplus_ir_crop::RAW_WIDTH,
+                sunplus_ir_crop::RAW_HEIGHT,
+            )
+            .expect("decode 400x400 YUYV");
+        let cropped = active_crop
+            .crop_decoded_luma(
+                decoded_active,
+                sunplus_ir_crop::RAW_WIDTH,
+                sunplus_ir_crop::RAW_HEIGHT,
+                IrPixel::YuyvLuma,
+                *b"YUYV",
+                "/dev/video2",
+            )
+            .expect("Sunplus center crop 340x340");
+        let cropped_mean = cropped.iter().map(|&p| p as f64).sum::<f64>() / cropped.len() as f64;
+        assert!(
+            (cropped_mean - 20.0).abs() < 1e-9,
+            "cropped setup mean must equal active 340x340 mean 20.0, got {cropped_mean}"
+        );
+
+        let decoded_raw = dec
+            .decode(
+                &raw_yuyv,
+                sunplus_ir_crop::RAW_WIDTH,
+                sunplus_ir_crop::RAW_HEIGHT,
+            )
+            .expect("decode 400x400 YUYV");
+        let uncropped = realtek_ir_crop::IrMetadataCrop::None
+            .crop_decoded_luma(
+                decoded_raw,
+                sunplus_ir_crop::RAW_WIDTH,
+                sunplus_ir_crop::RAW_HEIGHT,
+                IrPixel::YuyvLuma,
+                *b"YUYV",
+                "/dev/video2",
+            )
+            .expect("uncropped pass-through");
+        let uncropped_mean =
+            uncropped.iter().map(|&p| p as f64).sum::<f64>() / uncropped.len() as f64;
+        let expected_uncropped = (20.0 * 115_600.0 + 255.0 * 44_400.0) / 160_000.0;
+        assert!(
+            (uncropped_mean - expected_uncropped).abs() < 1e-9,
+            "uncropped mean should include 30px border ({expected_uncropped}), got {uncropped_mean}"
+        );
+
+        // Source-shape: all IR capture entry points resolve unified
+        // IrMetadataCrop (Realtek + Sunplus) and apply crop_decoded_luma before
+        // downstream means/stats and sensor rotation.
+        let lib = include_str!("lib.rs");
+        fn indented_body<'a>(container: &'a str, sig: &str) -> &'a str {
+            let start = container
+                .find(sig)
+                .unwrap_or_else(|| panic!("{sig} moved; update this test"));
+            let end = container[start..]
+                .find("\n    }")
+                .unwrap_or_else(|| panic!("{sig} missing 4-space closing brace"));
+            &container[start..start + end]
+        }
+        let open_uvc = indented_body(source_body(lib, "\nimpl IrCamera {"), "\n    fn open_uvc(");
+        assert!(
+            open_uvc
+                .contains("resolve_ir_metadata_crop_and_log(fd_context.as_ref(), device, &fmt)"),
+            "IrCamera::open_uvc must resolve unified Realtek + Sunplus IR metadata crop"
+        );
+        let capture_inner = indented_body(
+            source_body(lib, "\nimpl IrSession<'_> {"),
+            "\n    fn capture_with_stats_inner(",
+        );
+        let mut inner_cursor = 0;
+        for step in [
+            "raw_burst_snapshot_layout(",
+            "dec.decode(buf, w, h)",
+            "metadata_crop.crop_decoded_luma(",
+            "means.push(",
+            "flat_cross::select_raw_burst_snapshot(",
+            ".rotate_pixels(grey, active_w, active_h, 1)",
+            "Frame::from_provenance_transformed(",
+        ] {
+            let at = capture_inner[inner_cursor..].find(step).unwrap_or_else(|| {
+                panic!("capture_with_stats_inner missing or out-of-order: {step}")
+            });
+            inner_cursor += at + step.len();
+        }
+
+        let ir_probe_capture = indented_body(
+            source_body(lib, "\npub mod ir_probe {"),
+            "\n    pub fn capture_raw_burst_with_startup(",
+        );
+        for (name, body) in [
+            ("ir_probe::capture_raw_burst_with_startup", ir_probe_capture),
+            (
+                "capture_ir_streaming",
+                source_body(lib, "\npub fn capture_ir_streaming<B>("),
+            ),
+            (
+                "capture_ir_sequence",
+                source_body(lib, "\npub fn capture_ir_sequence("),
+            ),
+        ] {
+            let resolve_pos = body
+                .find("resolve_ir_metadata_crop_for_fd(&dev, device, &fmt)")
+                .unwrap_or_else(|| panic!("{name} missing unified crop resolution"));
+            let crop_pos = body
+                .find("metadata_crop.crop_decoded_luma(")
+                .unwrap_or_else(|| panic!("{name} missing crop_decoded_luma"));
+            let rot_pos = body
+                .find("rotation.rotate_pixels(")
+                .unwrap_or_else(|| panic!("{name} missing rotate_pixels"));
+            assert!(
+                resolve_pos < crop_pos && crop_pos < rot_pos,
+                "{name} must resolve crop, apply crop_decoded_luma, then rotate"
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_roi_bbox_for_sensor_crop_validates_bounds_and_maps_sunplus_across_rotations() {
+        let sunplus_id =
+            sunplus_ir_crop::SunplusCropId::new(0x04F2, 0xB5AC).expect("allowlisted Sunplus ID");
+        let sunplus_crop =
+            realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(sunplus_id);
+        let realtek_pid =
+            realtek_ir_crop::RealtekCropPid::new(0x5690).expect("allowlisted Realtek PID");
+        let realtek_crop = realtek_ir_crop::IrMetadataCrop::Realtek340x374To340x340(realtek_pid);
+        let max_rect_400 = ir_roi::RoiRect {
+            left: 0,
+            top: 0,
+            width: 400,
+            height: 400,
+        };
+
+        // Raw-sensor face box [98, 64, 302, 336] inside 400x400 maps to
+        // [68, 34, 272, 306] in pre-rotation center-cropped 340x340.
+        let raw_box = [98.0 / 400.0, 64.0 / 400.0, 302.0 / 400.0, 336.0 / 400.0];
+        let pre_rot_crop_box = [68.0 / 340.0, 34.0 / 340.0, 272.0 / 340.0, 306.0 / 340.0];
+        let expected_roi = ir_roi::compute_inner_face_roi(raw_box, max_rect_400)
+            .expect("raw 400x400 face box produces valid inner ROI");
+
+        let rotate_box = |rot: sensor_mount::SensorRotation, [x0, y0, x1, y1]: [f32; 4]| match rot {
+            sensor_mount::SensorRotation::Deg0 => [x0, y0, x1, y1],
+            sensor_mount::SensorRotation::Deg90 => [y0, 1.0 - x1, y1, 1.0 - x0],
+            sensor_mount::SensorRotation::Deg180 => [1.0 - x1, 1.0 - y1, 1.0 - x0, 1.0 - y0],
+            sensor_mount::SensorRotation::Deg270 => [1.0 - y1, x0, 1.0 - y0, x1],
+        };
+
+        // Valid boxes across all four sensor rotations recover the exact raw
+        // 400x400 normalized coordinates and hardware ROI rectangle.
+        for rot in [
+            sensor_mount::SensorRotation::Deg0,
+            sensor_mount::SensorRotation::Deg90,
+            sensor_mount::SensorRotation::Deg180,
+            sensor_mount::SensorRotation::Deg270,
+        ] {
+            let upright = rotate_box(rot, pre_rot_crop_box);
+            let sensor_bbox = rot.unrotate_norm_bbox_to_sensor(upright);
+            let mapped = hardware_roi_bbox_for_sensor_crop(sensor_bbox, sunplus_crop);
+            for i in 0..4 {
+                assert!(
+                    (mapped[i] - raw_box[i]).abs() < 1e-6,
+                    "rot={rot:?} mapped[{i}]: {} vs {}",
+                    mapped[i],
+                    raw_box[i]
+                );
+            }
+            let roi = ir_roi::compute_inner_face_roi(mapped, max_rect_400)
+                .expect("mapped Sunplus bbox yields valid inner ROI");
+            assert_eq!(roi, expected_roi, "rot={rot:?} ROI rect mismatch");
+        }
+
+        // Out-of-[0.0, 1.0] boxes (including the [-0.088, 1.088] danger zone
+        // where unguarded affine uncropping would pull negative/over-1 coords
+        // back inside [0.0, 1.0]), inverted/degenerate boxes, and non-finite
+        // boxes must pass through unchanged and be rejected by compute_inner_face_roi.
+        for bad in [
+            [-0.05, 0.0, 0.5, 0.5],
+            [-0.08, -0.08, -0.01, -0.01],
+            [0.5, 0.5, 1.05, 1.0],
+            [1.01, 1.01, 1.08, 1.08],
+            [0.0, -0.01, 0.5, 0.5],
+            [0.0, 0.0, 0.5, 1.01],
+            [0.5, 0.2, 0.5, 0.8],
+            [0.6, 0.2, 0.4, 0.8],
+            [0.2, 0.8, 0.6, 0.2],
+            [f32::INFINITY, 0.1, 0.5, 0.5],
+            [0.1, 0.1, 0.5, f32::NEG_INFINITY],
+        ] {
+            let mapped = hardware_roi_bbox_for_sensor_crop(bad, sunplus_crop);
+            assert_eq!(
+                mapped, bad,
+                "invalid Sunplus bbox {bad:?} must pass through unchanged"
+            );
+            assert_eq!(
+                ir_roi::compute_inner_face_roi(mapped, max_rect_400),
+                None,
+                "invalid Sunplus bbox {bad:?} must be rejected by compute_inner_face_roi"
+            );
+        }
+
+        let nan_box = [f32::NAN, 0.1, 0.5, 0.5];
+        let mapped_nan = hardware_roi_bbox_for_sensor_crop(nan_box, sunplus_crop);
+        assert!(mapped_nan[0].is_nan());
+        assert_eq!(
+            ir_roi::compute_inner_face_roi(mapped_nan, max_rect_400),
+            None
+        );
+
+        // Realtek and None crops pass sensor_bbox through verbatim (both valid
+        // and invalid inputs).
+        for passthrough_crop in [realtek_ir_crop::IrMetadataCrop::None, realtek_crop] {
+            for sample in [
+                pre_rot_crop_box,
+                [-0.05, 0.0, 0.5, 0.5],
+                [0.6, 0.2, 0.4, 0.8],
+            ] {
+                assert_eq!(
+                    hardware_roi_bbox_for_sensor_crop(sample, passthrough_crop),
+                    sample,
+                    "crop {passthrough_crop:?} must pass {sample:?} through unchanged"
+                );
+            }
+        }
+
+        // Source-shape: IrSession::apply_face_roi routes through
+        // hardware_roi_bbox_for_sensor_crop and guards pending_roi_settle_sensor_bbox
+        // against non-Grey8 and Sunplus center-cropped streams.
+        let lib = include_str!("lib.rs");
+        let ir_session_impl = source_body(lib, "\nimpl IrSession<'_> {");
+        let start = ir_session_impl
+            .find("\n    pub fn apply_face_roi(")
+            .expect("apply_face_roi present");
+        let end = ir_session_impl[start..]
+            .find("\n    }")
+            .expect("apply_face_roi closing brace");
+        let apply_body = &ir_session_impl[start..start + end];
+        assert!(
+            apply_body.contains("hardware_roi_bbox_for_sensor_crop("),
+            "apply_face_roi must use hardware_roi_bbox_for_sensor_crop"
+        );
+        assert!(
+            apply_body.contains("self.dec.pix == IrPixel::Grey8")
+                && apply_body.contains("SunplusCenter400x400To340x340"),
+            "apply_face_roi must gate pending_roi_settle_sensor_bbox on Grey8 and non-Sunplus crop"
+        );
     }
 }
 

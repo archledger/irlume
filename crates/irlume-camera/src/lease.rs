@@ -1251,6 +1251,40 @@ pub(crate) fn should_retry_pair_open_sequentially<R, I>(
 }
 
 #[cfg(test)]
+pub(crate) fn test_lease_for_endpoint(endpoint: &str) -> CameraLease {
+    let authority = Arc::new(LeaseAuthority::default());
+    let id = CameraInstanceId::new("a".repeat(32)).unwrap();
+    let inventory = Arc::new(Mutex::new(CameraInventory::with_instance_ids_for_test(
+        vec![id],
+    )));
+    let observation = crate::inventory::CameraObservation::with_lifecycle_evidence_and_endpoints(
+        crate::contracts::BackendKind::UvcV4l2,
+        crate::contracts::PhysicalCameraId::new("/devices/pci/test-camera", None).unwrap(),
+        crate::contracts::CameraCapabilities::default(),
+        vec!["evidence".into()],
+        vec![endpoint.to_owned()],
+    );
+    inventory
+        .lock()
+        .unwrap()
+        .reconcile(vec![observation])
+        .unwrap();
+    let reference = inventory
+        .lock()
+        .unwrap()
+        .reference_for_endpoints(&[endpoint])
+        .unwrap();
+    CameraLease::acquire(
+        &authority,
+        inventory,
+        vec![reference],
+        CameraOperationKind::Diagnostics,
+        Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use std::{panic::AssertUnwindSafe, time::Duration};
 

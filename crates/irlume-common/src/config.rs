@@ -17,10 +17,10 @@ pub const CONFIG_ROOT: &str = "/etc/irlume";
 pub const SETTINGS_CONF: &str = "settings.conf";
 
 pub use crate::settings::{
-    ParallelStreamStart, ProfileRgbFormat, SettingApplyMode, SettingCategory, SettingDef,
-    SettingKey, SettingObservation, SettingSafety, SettingSection, SettingSource, SettingValueKind,
-    SettingValueKindWire, SettingsFileState, SettingsSnapshot, ALL_SETTINGS, MAX_GRACE_MS,
-    SETTINGS_SNAPSHOT_SCHEMA,
+    ParallelStreamStart, ProfileRgbFormat, RgbBlcPolicy, SettingApplyMode, SettingCategory,
+    SettingDef, SettingKey, SettingObservation, SettingSafety, SettingSection, SettingSource,
+    SettingValueKind, SettingValueKindWire, SettingsFileState, SettingsSnapshot, ALL_SETTINGS,
+    MAX_GRACE_MS, SETTINGS_SNAPSHOT_SCHEMA,
 };
 
 /// The config file that pins the camera pair (`rgb`, `ir`, `rgb_id`, `ir_id`).

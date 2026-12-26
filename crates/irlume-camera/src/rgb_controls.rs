@@ -187,12 +187,16 @@ fn control_value_to_i64(ctrl: &v4l::control::Control) -> Option<i64> {
     }
 }
 
-fn probe_rgb_controls_with(
+fn probe_rgb_controls_filtered_with(
+    include_blc: bool,
     mut query: impl FnMut(u32) -> std::io::Result<RawControlQuery>,
     mut read: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
 ) -> Vec<RgbControlSnapshotEntry> {
     let mut entries = Vec::with_capacity(RGB_SNAPSHOT_CONTROLS.len());
     for spec in RGB_SNAPSHOT_CONTROLS {
+        if !include_blc && spec.id == crate::V4L2_CID_BACKLIGHT_COMPENSATION {
+            continue;
+        }
         let Ok(meta) = query(spec.id) else {
             continue;
         };
@@ -219,6 +223,13 @@ fn probe_rgb_controls_with(
     entries
 }
 
+fn probe_rgb_controls_with(
+    query: impl FnMut(u32) -> std::io::Result<RawControlQuery>,
+    read: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+) -> Vec<RgbControlSnapshotEntry> {
+    probe_rgb_controls_filtered_with(true, query, read)
+}
+
 /// Probe the seven tuned RGB V4L2 controls on an already-opened capture device
 /// using read-only `VIDIOC_QUERY_EXT_CTRL` and `VIDIOC_G_EXT_CTRLS` ioctls.
 ///
@@ -227,6 +238,14 @@ fn probe_rgb_controls_with(
 #[must_use]
 pub fn probe_rgb_controls(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
     probe_rgb_controls_with(
+        |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
+        |id| dev.control(id),
+    )
+}
+
+pub(crate) fn probe_rgb_controls_without_blc(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
+    probe_rgb_controls_filtered_with(
+        false,
         |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
         |id| dev.control(id),
     )
@@ -325,6 +344,9 @@ pub(crate) fn probe_rgb_control_diagnostics(
 ///
 /// Short-circuits immediately when `irlume_common::dbglog::on()` is false so
 /// default-off runs issue zero V4L2 ioctls and perform zero allocations.
+/// When effective BLC policy is `Keep` (including `rgb_blc=0`), excludes
+/// `V4L2_CID_BACKLIGHT_COMPENSATION` so `Keep` issues zero BLC V4L2 ioctls
+/// during RGB sessions even with debug logging enabled.
 pub(crate) fn log_rgb_control_snapshot(cam: &crate::RgbCamera) {
     if !irlume_common::dbglog::on() {
         return;
@@ -332,7 +354,36 @@ pub(crate) fn log_rgb_control_snapshot(cam: &crate::RgbCamera) {
     if cam.lease.require_endpoint(&cam.device).is_err() {
         return;
     }
-    let entries = probe_rgb_controls(&cam.dev);
+    let entries =
+        if crate::effective_rgb_blc_policy() == irlume_common::settings::RgbBlcPolicy::Keep {
+            probe_rgb_controls_without_blc(&cam.dev)
+        } else {
+            probe_rgb_controls(&cam.dev)
+        };
+    let summary = format_rgb_control_snapshot(&entries);
+    irlume_common::dlog!(
+        "{}: rgb controls (pre-tune): {summary}",
+        crate::camera_text(&cam.device)
+    );
+}
+
+/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`
+/// honoring an explicit resolved BLC policy (used by diagnostic captures).
+pub(crate) fn log_rgb_control_snapshot_with_policy(
+    cam: &crate::RgbCamera,
+    policy: irlume_common::settings::RgbBlcPolicy,
+) {
+    if !irlume_common::dbglog::on() {
+        return;
+    }
+    if cam.lease.require_endpoint(&cam.device).is_err() {
+        return;
+    }
+    let entries = if policy == irlume_common::settings::RgbBlcPolicy::Keep {
+        probe_rgb_controls_without_blc(&cam.dev)
+    } else {
+        probe_rgb_controls(&cam.dev)
+    };
     let summary = format_rgb_control_snapshot(&entries);
     irlume_common::dlog!(
         "{}: rgb controls (pre-tune): {summary}",
@@ -752,5 +803,43 @@ mod tests {
             format_rgb_control_snapshot(&entries),
             irlume_common::format_rgb_control_diagnostics(&diagnostics)
         );
+    }
+
+    #[test]
+    fn probe_without_blc_skips_backlight_compensation_completely() {
+        let mut queried = Vec::new();
+        let mut read_ids = Vec::new();
+        let entries = probe_rgb_controls_filtered_with(
+            false,
+            |id| {
+                queried.push(id);
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    2,
+                    1,
+                    1,
+                    0,
+                ))
+            },
+            |id| {
+                read_ids.push(id);
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Integer(1),
+                })
+            },
+        );
+        assert!(
+            !queried.contains(&crate::V4L2_CID_BACKLIGHT_COMPENSATION),
+            "Keep pre-tune snapshot must never query V4L2_CID_BACKLIGHT_COMPENSATION: {queried:?}"
+        );
+        assert!(
+            !read_ids.contains(&crate::V4L2_CID_BACKLIGHT_COMPENSATION),
+            "Keep pre-tune snapshot must never read V4L2_CID_BACKLIGHT_COMPENSATION: {read_ids:?}"
+        );
+        assert_eq!(entries.len(), RGB_SNAPSHOT_CONTROLS.len() - 1);
+        assert!(entries.iter().all(|e| e.key != "blc"));
     }
 }

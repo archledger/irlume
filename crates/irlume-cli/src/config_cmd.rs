@@ -503,7 +503,24 @@ fn run_get(key: SettingKey) -> ExitCode {
             crate::consent::SCOPE
         );
     }
+    if key == SettingKey::RgbBlcPolicy {
+        if let Some(note) = rgb_blc_kill_switch_note(&snapshot) {
+            println!("note        : {note}");
+        }
+    }
     ExitCode::SUCCESS
+}
+
+fn rgb_blc_kill_switch_note(snapshot: &settings::SettingsSnapshot) -> Option<String> {
+    let blc_obs = snapshot.get(SettingKey::RgbBlc)?;
+    if blc_obs.effective_value.as_deref() == Some("0") {
+        Some(format!(
+            "rgb_blc=0 ({}) is active and overrides rgb_blc_policy to 'keep' at capture time.",
+            format_source_label(blc_obs),
+        ))
+    } else {
+        None
+    }
 }
 
 fn run_set(key: SettingKey, raw_value: &str, yes: bool) -> ExitCode {
@@ -941,6 +958,7 @@ fn warn_on_daemon_overrides_or_older_daemon(
     if origin != SettingsOrigin::Daemon {
         return;
     }
+    let mut unrecognized: Vec<&'static str> = Vec::new();
     for &key in keys {
         if let Some(obs) = snapshot.get(key) {
             if obs.env_overridden {
@@ -964,7 +982,19 @@ fn warn_on_daemon_overrides_or_older_daemon(
                     "[config] warning: {detail}. Remove the service drop-in override (`sudo systemctl edit irlumed`) and run `sudo systemctl restart irlumed` for settings.conf to take effect."
                 );
             }
+        } else {
+            unrecognized.push(key.as_str());
         }
+    }
+    if !unrecognized.is_empty() {
+        let target = if unrecognized.len() == 1 {
+            format!("'{}'", unrecognized[0])
+        } else {
+            unrecognized.join(", ")
+        };
+        eprintln!(
+            "[config] warning: running irlumed does not yet recognize {target}; upgrade and restart irlumed (`sudo systemctl restart irlumed`) for saved changes to take effect."
+        );
     }
 }
 
@@ -1114,6 +1144,27 @@ mod tests {
             parse_args(&argv(&["get", "rgb_blc"])).unwrap(),
             ConfigAction::Get {
                 key: SettingKey::RgbBlc,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["get", "rgb_blc_policy"])).unwrap(),
+            ConfigAction::Get {
+                key: SettingKey::RgbBlcPolicy,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["set", "rgb_blc_policy", "zero"])).unwrap(),
+            ConfigAction::Set {
+                key: SettingKey::RgbBlcPolicy,
+                raw_value: "zero".to_owned(),
+                yes: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["reset", "rgb_blc_policy"])).unwrap(),
+            ConfigAction::Reset {
+                target: ResetTarget::Key(SettingKey::RgbBlcPolicy),
+                yes: false,
             }
         );
         assert_eq!(
@@ -1291,6 +1342,47 @@ mod tests {
         assert_eq!(
             format_saved_file_line(&base, SettingsFileState::Readable),
             "(not set in settings.conf)"
+        );
+    }
+
+    #[test]
+    fn rgb_blc_kill_switch_note_reports_active_override_only_when_zero() {
+        use settings::{SettingsSnapshot, SETTINGS_SNAPSHOT_SCHEMA};
+
+        let make_snap =
+            |blc_val: &str, blc_source: SettingSource, env_var: Option<&str>| SettingsSnapshot {
+                schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+                file_state: SettingsFileState::Readable,
+                settings: vec![SettingObservation {
+                    key: SettingKey::RgbBlc.as_str().to_owned(),
+                    source: blc_source,
+                    active_env_var: env_var.map(str::to_owned),
+                    effective_value: Some(blc_val.to_owned()),
+                    env_overridden: env_var.is_some(),
+                    ..SettingObservation::default()
+                }],
+            };
+
+        assert!(rgb_blc_kill_switch_note(&make_snap("1", SettingSource::Default, None)).is_none());
+        let file_note = rgb_blc_kill_switch_note(&make_snap("0", SettingSource::File, None))
+            .expect("rgb_blc=0 from file should surface note");
+        assert!(
+            file_note.contains("rgb_blc=0")
+                && file_note.contains("settings.conf")
+                && file_note.contains("'keep'"),
+            "{file_note}"
+        );
+        let env_note = rgb_blc_kill_switch_note(&make_snap(
+            "0",
+            SettingSource::EnvOverride,
+            Some("IRLUME_RGB_BLC"),
+        ))
+        .expect("rgb_blc=0 from env should surface note");
+        assert!(
+            env_note.contains("rgb_blc=0")
+                && env_note.contains("env: IRLUME_RGB_BLC")
+                && env_note.contains("'keep'"),
+            "{env_note}"
         );
     }
 }

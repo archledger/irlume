@@ -203,6 +203,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Security
 
+- Extend the `#159` hardware safety denylist (`irlume_camera::xu_safety`) to
+  block emitter `SET_CUR` writes to Dell UltraSharp 4K WB7022 (`413c:c015`)
+  Unit 6 firmware-flash (`0x03`, `0x04`, `0x0D`) and `resetUVC()` (`0x01`)
+  selectors while leaving non-matching devices, other units, and safe
+  selectors untouched, extract the pure `#![forbid(unsafe_code)]` ONNX
+  protobuf wire walker into `irlume_common::onnx_proto`, and add `cargo-fuzz`
+  targets, seeds, and CI coverage for `smbios_shutter`, `onnx_proto`, and
+  `camera_profiles` (`#159`, ADR-0023, ADR-0047).
+
 - Enforce a compile-time `#159` vendor UVC Extension Unit and USB DFU
   bootloader safety denylist (`irlume_camera::xu_safety`) across emitter
   override, automatic enable, discovery, recovery, raw test-tool, and `xu_set`

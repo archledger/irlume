@@ -1,0 +1,14 @@
+schema_version = 1
+
+[identity]
+vid = "04f2"
+pid = "b6bf"
+model = "Integrated Camera"
+
+[evidence]
+measured_at_unix = 1789495789
+method = "irlume camera-tune --emit-record"
+artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[capture]
+preferred_rgb_format = "MJPG"

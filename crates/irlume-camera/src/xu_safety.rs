@@ -10,8 +10,9 @@
 //!
 //! This module encodes the static safety boundary derived from clean-room
 //! static analysis of internal laptop UVC controller families (Realtek,
-//! SunplusIT, and Sonix) and external USB webcams (Logitech BRIO, Lenovo 510,
-//! ThinkVision MC60, and HP 430/435/620/625/920/925):
+//! SunplusIT, and Sonix) and external USB webcams (Logitech BRIO, Dell
+//! UltraSharp 4K WB7022, Lenovo 510, ThinkVision MC60, and HP
+//! 430/435/620/625/920/925):
 //!
 //! - **USB DFU bootloader VID:PIDs:** SunplusIT (`1BCF:0B12`,
 //!   `1BCF:0B1D..0B26` excluding `0B1F`) and HP (`03F0:714B`, `03F0:0761`)
@@ -40,6 +41,11 @@
 //!   `0x04` (`TXU_EEPROM_ACCESS`).
 //! - **Logitech BRIO Device Reset XU (`{FFE52D21-8030-4E2C-82D9-F587D00540BD}`):**
 //!   hard-block `SET_CUR` writes to selector `0x11` (hard device reboot).
+//! - **Dell WB7022 (`413c:c015`) Vendor Unit 6 (Chicony):** hard-block
+//!   `SET_CUR` writes to firmware-flash selectors (`0x03`, `0x04`, `0x0D`) and
+//!   the `resetUVC()` selector (`0x01`), keyed by `(vid, pid, unit_id,
+//!   selector)` because the vendor GUID is resolved dynamically by the vendor
+//!   tooling and not embedded statically.
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +56,9 @@ pub const SUNPLUS_USB_VID: u16 = 0x1BCF;
 
 /// USB Vendor ID used by HP webcams and DFU bootloaders.
 pub const HP_USB_VID: u16 = 0x03F0;
+
+/// USB Vendor ID used by Dell webcams.
+pub const DELL_USB_VID: u16 = 0x413C;
 
 /// USB `(VID, PID)` pairs that enumerate in firmware-update DFU bootloader
 /// mode rather than normal UVC camera operation.
@@ -177,6 +186,32 @@ pub const LOGITECH_BRIO_DEVICE_RESET_XU: [u8; 16] = [
 /// Hard device-reboot selectors blocked on [`LOGITECH_BRIO_DEVICE_RESET_XU`].
 pub const LOGITECH_BRIO_DEVICE_RESET_SELECTORS: &[u8] = &[0x11];
 
+/// USB Product ID for the Dell UltraSharp 4K Webcam WB7022 (`413c:c015`).
+pub const DELL_WB7022_USB_PID: u16 = 0xC015;
+
+/// Extension Unit ID (`bUnitID`) of the Chicony vendor control unit on the
+/// Dell WB7022 (`413c:c015`).
+///
+/// The vendor GUID is not embedded in Dell's macOS utility (`cameraFWVersion`
+/// / `libChiconyUVC.a`), so the `#159` denylist matches this unit by
+/// `(vid, pid, unit_id, selector)`.
+pub const DELL_WB7022_VENDOR_UNIT_ID: u8 = 6;
+
+/// Raw firmware-flash selectors (`0x03`, `0x04`, `0x0D`) blocked on
+/// [`DELL_WB7022_VENDOR_UNIT_ID`] for the Dell WB7022 (`413c:c015`).
+///
+/// Selector `0x04` initiates firmware updates (`updateFirmware()`), while
+/// selectors `0x03` (32-byte blocks) and `0x0D` (512-byte blocks) stream raw
+/// firmware image payloads (`writeFWData()`).
+pub const DELL_WB7022_FLASH_SELECTORS: &[u8] = &[0x03, 0x04, 0x0D];
+
+/// Hardware UVC reset selector (`0x01`) blocked on
+/// [`DELL_WB7022_VENDOR_UNIT_ID`] for the Dell WB7022 (`413c:c015`).
+///
+/// Writing `[0xFE, 0xF6, ...]` to selector `0x01` invokes `resetUVC()`,
+/// forcing an immediate UVC reset and USB bus disconnect.
+pub const DELL_WB7022_RESET_SELECTORS: &[u8] = &[0x01];
+
 /// Reason an emitter `SET_CUR` target is refused by the `#159` safety denylist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -205,6 +240,12 @@ pub enum UnsafeXuTarget {
     /// Hard device-reboot selector (`0x11`) on the Logitech BRIO reset XU
     /// (`{FFE52D21-8030-4E2C-82D9-F587D00540BD}`).
     LogitechBrioDeviceResetSelector { selector: u8 },
+    /// Raw firmware-flash selector (`0x03`, `0x04`, `0x0D`) on Dell WB7022
+    /// (`413c:c015`) Extension Unit 6 (Chicony vendor unit).
+    DellWb7022FlashSelector { unit_id: u8, selector: u8 },
+    /// Hardware UVC reset selector (`0x01`, `resetUVC()`) on Dell WB7022
+    /// (`413c:c015`) Extension Unit 6 (Chicony vendor unit).
+    DellWb7022ResetSelector { unit_id: u8, selector: u8 },
     /// The camera's active USB descriptors are malformed, unscoped, or do not
     /// declare `unit_id` on the active VideoControl interface, so the target
     /// unit GUID cannot be verified against the `#159` safety denylist.
@@ -275,6 +316,17 @@ impl std::fmt::Display for UnsafeXuTarget {
                 "Logitech BRIO reset XU {} selector {selector:#04x} forces a hard device reboot; \
                  emitter writes are blocked by the #159 safety denylist",
                 format_guid_le(&LOGITECH_BRIO_DEVICE_RESET_XU)
+            ),
+            Self::DellWb7022FlashSelector { unit_id, selector } => write!(
+                f,
+                "Dell WB7022 (413c:c015) extension unit {unit_id} selector {selector:#04x} writes \
+                 firmware flash; emitter writes are blocked by the #159 safety denylist"
+            ),
+            Self::DellWb7022ResetSelector { unit_id, selector } => write!(
+                f,
+                "Dell WB7022 (413c:c015) extension unit {unit_id} selector {selector:#04x} \
+                 triggers hardware UVC reset (resetUVC); emitter writes are blocked by the #159 \
+                 safety denylist"
             ),
             Self::UnresolvedUnit { unit_id } => write!(
                 f,
@@ -408,27 +460,63 @@ pub const fn check_emitter_write_allowed(
     Ok(())
 }
 
+/// Checks whether issuing an emitter `SET_CUR` write to `(unit_id, selector)`
+/// on USB device `(vid, pid)` is permitted by device-scoped `#159` safety
+/// rules before GUID resolution.
+///
+/// Refuses USB DFU bootloaders ([`DFU_BOOTLOADER_VID_PIDS`]) and blocks
+/// firmware-flash (`0x03`, `0x04`, `0x0D`) and `resetUVC()` (`0x01`)
+/// selectors on Dell WB7022 (`413c:c015`) Extension Unit 6, while leaving
+/// non-matching VID:PIDs, other units, and non-denylisted selectors untouched.
+///
+/// # Errors
+/// Returns [`UnsafeXuTarget::DfuBootloader`] for known USB DFU bootloaders, or
+/// [`UnsafeXuTarget::DellWb7022FlashSelector`] /
+/// [`UnsafeXuTarget::DellWb7022ResetSelector`] for denylisted Dell WB7022
+/// Unit 6 selectors.
+pub const fn check_unit_id_write_allowed(
+    vid: u16,
+    pid: u16,
+    unit_id: u8,
+    selector: u8,
+) -> Result<(), UnsafeXuTarget> {
+    if let Err(err) = check_dfu_device(vid, pid) {
+        return Err(err);
+    }
+    if vid == DELL_USB_VID && pid == DELL_WB7022_USB_PID && unit_id == DELL_WB7022_VENDOR_UNIT_ID {
+        if contains_u8(DELL_WB7022_FLASH_SELECTORS, selector) {
+            return Err(UnsafeXuTarget::DellWb7022FlashSelector { unit_id, selector });
+        }
+        if contains_u8(DELL_WB7022_RESET_SELECTORS, selector) {
+            return Err(UnsafeXuTarget::DellWb7022ResetSelector { unit_id, selector });
+        }
+    }
+    Ok(())
+}
+
 /// Checks whether writing to `(unit_id, selector)` on `id` is permitted by the
 /// `#159` safety denylist.
 ///
-/// Fails closed: refuses USB DFU bootloader IDs unconditionally,
-/// refuses malformed or unscoped USB descriptors (`configuration_value()` is
-/// `None`) and absent `unit_id`s with [`UnsafeXuTarget::UnresolvedUnit`], and
-/// checks every extension unit descriptor matching `unit_id` on `id`'s active
-/// VideoControl interface so duplicate unit IDs cannot shadow a denylisted
-/// vendor unit.
+/// Fails closed: refuses USB DFU bootloader IDs and device-scoped
+/// `(vid, pid, unit_id, selector)` rules (such as Dell WB7022 `413c:c015` Unit
+/// 6 flash/reset selectors) unconditionally, refuses malformed or unscoped USB
+/// descriptors (`configuration_value()` is `None`) and absent `unit_id`s with
+/// [`UnsafeXuTarget::UnresolvedUnit`], and checks every extension unit
+/// descriptor matching `unit_id` on `id`'s active VideoControl interface so
+/// duplicate unit IDs cannot shadow a denylisted vendor unit.
 ///
 /// # Errors
-/// Returns [`UnsafeXuTarget`] when `id` is a DFU bootloader, when `unit_id`
-/// cannot be resolved from `id`'s active USB descriptors, or when any extension
-/// unit matching `unit_id` on the active VideoControl interface is blocked for
-/// `selector`.
+/// Returns [`UnsafeXuTarget`] when `id` is a DFU bootloader, when
+/// `(id.vid, id.pid, unit_id, selector)` matches a device-scoped denylist rule,
+/// when `unit_id` cannot be resolved from `id`'s active USB descriptors, or
+/// when any extension unit matching `unit_id` on the active VideoControl
+/// interface is blocked for `selector`.
 pub fn check_identity_write_allowed(
     id: &CameraIdentity,
     unit_id: u8,
     selector: u8,
 ) -> Result<(), UnsafeXuTarget> {
-    check_dfu_device(id.vid, id.pid)?;
+    check_unit_id_write_allowed(id.vid, id.pid, unit_id, selector)?;
     if id.configuration_value().is_none() {
         return Err(UnsafeXuTarget::UnresolvedUnit { unit_id });
     }
@@ -1126,6 +1214,20 @@ mod tests {
                 ][..],
             ),
             (
+                UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x0D,
+                },
+                &["413c:c015", "unit 6", "0x0d", "flash", "#159"][..],
+            ),
+            (
+                UnsafeXuTarget::DellWb7022ResetSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector: 0x01,
+                },
+                &["413c:c015", "unit 6", "0x01", "resetUVC", "#159"][..],
+            ),
+            (
                 UnsafeXuTarget::UnresolvedUnit { unit_id: 14 },
                 &["unit 14", "active USB descriptors", "#159"][..],
             ),
@@ -1137,5 +1239,188 @@ mod tests {
                 assert!(msg.contains(needle), "{target:?} missing {needle:?}: {msg}");
             }
         }
+    }
+
+    #[test]
+    fn dell_wb7022_unit6_blocks_flash_and_reset_selectors_only() {
+        // Exhaustive check across all 256 selectors on Dell WB7022 Unit 6.
+        for selector in 0u8..=u8::MAX {
+            let expected = match selector {
+                0x03 | 0x04 | 0x0D => Err(UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector,
+                }),
+                0x01 => Err(UnsafeXuTarget::DellWb7022ResetSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector,
+                }),
+                _ => Ok(()),
+            };
+            assert_eq!(
+                check_unit_id_write_allowed(
+                    DELL_USB_VID,
+                    DELL_WB7022_USB_PID,
+                    DELL_WB7022_VENDOR_UNIT_ID,
+                    selector,
+                ),
+                expected,
+                "Dell WB7022 Unit 6 selector {selector:#04x}"
+            );
+        }
+
+        // Negative controls: other units on Dell WB7022 remain unaffected.
+        for unit_id in 0u8..=u8::MAX {
+            if unit_id == DELL_WB7022_VENDOR_UNIT_ID {
+                continue;
+            }
+            for selector in [0x01u8, 0x03, 0x04, 0x0D] {
+                assert_eq!(
+                    check_unit_id_write_allowed(
+                        DELL_USB_VID,
+                        DELL_WB7022_USB_PID,
+                        unit_id,
+                        selector,
+                    ),
+                    Ok(()),
+                    "Dell WB7022 non-matching unit {unit_id} selector {selector:#04x} must pass"
+                );
+            }
+        }
+
+        // Negative controls: non-matching VID:PIDs on Unit 6 remain unaffected.
+        for (vid, pid) in [
+            (DELL_USB_VID, 0xC014),
+            (DELL_USB_VID, 0xC016),
+            (DELL_USB_VID, 0x0000),
+            (0x046D, DELL_WB7022_USB_PID),
+            (0x046D, 0x085E),
+            (0x3277, 0x0059),
+        ] {
+            for selector in [0x01u8, 0x03, 0x04, 0x0D] {
+                assert_eq!(
+                    check_unit_id_write_allowed(vid, pid, DELL_WB7022_VENDOR_UNIT_ID, selector),
+                    Ok(()),
+                    "non-WB7022 {vid:04x}:{pid:04x} Unit 6 selector {selector:#04x} must pass"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dell_wb7022_identity_check_enforces_unit6_rule_with_and_without_descriptors() {
+        const CHICONY_SYNTHETIC_XU: [u8; 16] = [
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0,
+            0xF0, 0x01,
+        ];
+        let mut desc = vec![
+            // Device descriptor (18 B), bNumConfigurations = 1, VID=413C PID=C015
+            18, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x3C, 0x41, 0x15, 0xC0, 0x00, 0x01, 0, 0, 0,
+            1, // Configuration descriptor (9 B), bConfigurationValue = 1
+            9, 0x02, 0, 0, 1, 1, 0, 0x80, 50,
+            // VideoControl Interface 0 descriptor (9 B): class 0x0E, subclass 0x01
+            9, 0x04, 0, 0, 0, 0x0E, 0x01, 0, 0,
+        ];
+        for (unit_id, guid) in [
+            (DELL_WB7022_VENDOR_UNIT_ID, CHICONY_SYNTHETIC_XU),
+            (12u8, MS_CAMERA_CONTROL_XU),
+        ] {
+            let mut xu = Vec::with_capacity(27);
+            xu.push(27); // bLength
+            xu.push(0x24); // CS_INTERFACE
+            xu.push(0x06); // VC_EXTENSION_UNIT
+            xu.push(unit_id); // bUnitID
+            xu.extend_from_slice(&guid);
+            xu.push(4); // bNumControls
+            xu.push(1); // bNrInPins
+            xu.push(1); // baSourceID[0]
+            xu.push(2); // bControlSize
+            xu.extend_from_slice(&[0xFF, 0xFF]); // all selectors advertised
+            xu.push(0); // iExtension
+            desc.extend_from_slice(&xu);
+        }
+
+        let wb7022 = CameraIdentity {
+            descriptors: desc.clone(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: DELL_USB_VID,
+            pid: DELL_WB7022_USB_PID,
+            serial: None,
+            usb_devpath: "/devices/test/dell-wb7022".into(),
+        };
+
+        // Blocked flash and reset selectors on Unit 6.
+        for selector in [0x03u8, 0x04, 0x0D] {
+            assert_eq!(
+                check_identity_write_allowed(&wb7022, DELL_WB7022_VENDOR_UNIT_ID, selector),
+                Err(UnsafeXuTarget::DellWb7022FlashSelector {
+                    unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                    selector,
+                })
+            );
+        }
+        assert_eq!(
+            check_identity_write_allowed(&wb7022, DELL_WB7022_VENDOR_UNIT_ID, 0x01),
+            Err(UnsafeXuTarget::DellWb7022ResetSelector {
+                unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                selector: 0x01,
+            })
+        );
+
+        // Safe selectors on Unit 6 (e.g. 0x02) and MS-XU Unit 12 remain allowed.
+        assert_eq!(
+            check_identity_write_allowed(&wb7022, DELL_WB7022_VENDOR_UNIT_ID, 0x02),
+            Ok(())
+        );
+        assert_eq!(
+            check_identity_write_allowed(&wb7022, 12, MSXU_FACE_AUTHENTICATION),
+            Ok(())
+        );
+        assert_eq!(check_identity_write_allowed(&wb7022, 12, 0x01), Ok(()));
+
+        // Non-matching PID with identical descriptors is unaffected on Unit 6.
+        let other_dell = CameraIdentity {
+            descriptors: desc,
+            active_configuration: 1,
+            interface_number: 0,
+            vid: DELL_USB_VID,
+            pid: 0xC016,
+            serial: None,
+            usb_devpath: "/devices/test/dell-other".into(),
+        };
+        for selector in [0x01u8, 0x03, 0x04, 0x0D] {
+            assert_eq!(
+                check_identity_write_allowed(&other_dell, DELL_WB7022_VENDOR_UNIT_ID, selector),
+                Ok(())
+            );
+        }
+
+        // Even with empty/missing descriptors, WB7022 Unit 6 flash/reset rules
+        // still fire before UnresolvedUnit, while safe selectors fail closed as
+        // UnresolvedUnit.
+        let wb7022_empty = CameraIdentity {
+            descriptors: Vec::new(),
+            ..wb7022
+        };
+        assert_eq!(
+            check_identity_write_allowed(&wb7022_empty, DELL_WB7022_VENDOR_UNIT_ID, 0x03),
+            Err(UnsafeXuTarget::DellWb7022FlashSelector {
+                unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                selector: 0x03,
+            })
+        );
+        assert_eq!(
+            check_identity_write_allowed(&wb7022_empty, DELL_WB7022_VENDOR_UNIT_ID, 0x01),
+            Err(UnsafeXuTarget::DellWb7022ResetSelector {
+                unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+                selector: 0x01,
+            })
+        );
+        assert_eq!(
+            check_identity_write_allowed(&wb7022_empty, DELL_WB7022_VENDOR_UNIT_ID, 0x02),
+            Err(UnsafeXuTarget::UnresolvedUnit {
+                unit_id: DELL_WB7022_VENDOR_UNIT_ID,
+            })
+        );
     }
 }

@@ -364,5 +364,27 @@ mod tests {
             hp_dfu_err.contains("03f0:714b") && hp_dfu_err.contains("#159"),
             "{hp_dfu_err}"
         );
+
+        let dell_wb7022 = irlume_camera::uvc_descriptor::CameraIdentity {
+            descriptors: Vec::new(),
+            active_configuration: 1,
+            interface_number: 0,
+            vid: irlume_camera::xu_safety::DELL_USB_VID,
+            pid: irlume_camera::xu_safety::DELL_WB7022_USB_PID,
+            serial: None,
+            usb_devpath: "/devices/test/dell-wb7022".into(),
+        };
+        for selector in [0x01u8, 0x03, 0x04, 0x0D] {
+            let err = validate_target(
+                &dell_wb7022,
+                irlume_camera::xu_safety::DELL_WB7022_VENDOR_UNIT_ID,
+                selector,
+            )
+            .expect_err("Dell WB7022 Unit 6 flash/reset selector must be refused");
+            assert!(
+                err.contains("413c:c015") && err.contains("#159"),
+                "selector {selector:#04x}: {err}"
+            );
+        }
     }
 }

@@ -307,7 +307,7 @@ impl ParallelStreamStart {
     }
 }
 
-/// Canonical identifier for every registered setting on this build (20 keys).
+/// Canonical identifier for every registered setting on this build (21 keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingKey {
@@ -327,6 +327,8 @@ pub enum SettingKey {
     ProfileRgbFormat,
     /// `ir_face_roi` (`IRLUME_IR_FACE_ROI`).
     IrFaceRoi,
+    /// `ir_face_roi_proactive` (`IRLUME_IR_FACE_ROI_PROACTIVE`).
+    IrFaceRoiProactive,
     /// `ir_zoom_reset` (`IRLUME_IR_ZOOM_RESET`).
     IrZoomReset,
     /// `ir_ambient_subtract` (`IRLUME_IR_AMBIENT_SUBTRACT`).
@@ -354,8 +356,8 @@ pub enum SettingKey {
 }
 
 impl SettingKey {
-    /// All 20 registered settings in canonical display order.
-    pub const ALL: &'static [Self; 20] = &[
+    /// All 21 registered settings in canonical display order.
+    pub const ALL: &'static [Self; 21] = &[
         Self::RgbBlc,
         Self::RgbFixedFramerate,
         Self::RgbAutoExposure,
@@ -364,6 +366,7 @@ impl SettingKey {
         Self::RgbZoomReset,
         Self::ProfileRgbFormat,
         Self::IrFaceRoi,
+        Self::IrFaceRoiProactive,
         Self::IrZoomReset,
         Self::IrAmbientSubtract,
         Self::ForbidExternalCameras,
@@ -444,8 +447,8 @@ const PROFILE_RGB_FORMAT_VALUES: &[&str] = &["auto", "ignore"];
 const PARALLEL_STREAM_START_VALUES: &[&str] = &["auto", "sequential", "parallel"];
 const FACE_SENSOR_POLICY_VALUES: &[&str] = &["dual", "ir-only-experimental"];
 
-/// Complete canonical table of all 20 registered settings, indexed by `SettingKey as usize`.
-pub const ALL_SETTINGS: [SettingDef; 20] = [
+/// Complete canonical table of all 21 registered settings, indexed by `SettingKey as usize`.
+pub const ALL_SETTINGS: [SettingDef; 21] = [
     SettingDef {
         key: SettingKey::RgbBlc,
         name: "rgb_blc",
@@ -540,7 +543,19 @@ pub const ALL_SETTINGS: [SettingDef; 20] = [
         default_value: Some("1"),
         apply_mode: SettingApplyMode::Live,
         safety: SettingSafety::Standard,
-        summary: "Enable reactive washout-only native-IR UVC 1.50 Face-AE ROI on Linux >= 6.15",
+        summary: "Enable native-IR UVC 1.50 Face-AE ROI (proactive Round 1 and reactive washout) on Linux >= 6.15",
+    },
+    SettingDef {
+        key: SettingKey::IrFaceRoiProactive,
+        name: "ir_face_roi_proactive",
+        env_var: Some("IRLUME_IR_FACE_ROI_PROACTIVE"),
+        legacy_env_var: None,
+        category: SettingCategory::CameraIr,
+        value_kind: SettingValueKind::Bool,
+        default_value: Some("1"),
+        apply_mode: SettingApplyMode::Live,
+        safety: SettingSafety::Standard,
+        summary: "Enable proactive Round-1 native-IR UVC 1.50 Face-AE ROI on clean detections (also disabled when ir_face_roi=0)",
     },
     SettingDef {
         key: SettingKey::IrZoomReset,
@@ -927,6 +942,7 @@ fn read_env_raw(key: SettingKey) -> Option<OsString> {
         SettingKey::RgbZoomReset => std::env::var_os("IRLUME_RGB_ZOOM_RESET"),
         SettingKey::ProfileRgbFormat => std::env::var_os("IRLUME_PROFILE_RGB_FORMAT"),
         SettingKey::IrFaceRoi => std::env::var_os("IRLUME_IR_FACE_ROI"),
+        SettingKey::IrFaceRoiProactive => std::env::var_os("IRLUME_IR_FACE_ROI_PROACTIVE"),
         SettingKey::IrZoomReset => std::env::var_os("IRLUME_IR_ZOOM_RESET"),
         SettingKey::IrAmbientSubtract => std::env::var_os("IRLUME_IR_AMBIENT_SUBTRACT"),
         SettingKey::ForbidExternalCameras => std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS"),
@@ -1097,6 +1113,7 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
         | SettingKey::RgbAutoFocus
         | SettingKey::RgbZoomReset
         | SettingKey::IrFaceRoi
+        | SettingKey::IrFaceRoiProactive
         | SettingKey::IrZoomReset
         | SettingKey::ModelCache => {
             let file_val = inspect_bool_file(file, def.name, false);
@@ -1604,6 +1621,14 @@ pub fn ir_face_roi_enabled() -> bool {
     read_default_on_bool(SettingKey::IrFaceRoi)
 }
 
+/// Whether proactive Round-1 native-IR UVC 1.50 Face-AE ROI is enabled
+/// (independent of the master `ir_face_roi` switch; callers combine both).
+/// Precedence: `IRLUME_IR_FACE_ROI_PROACTIVE` > `settings.conf` `ir_face_roi_proactive` > `true`.
+#[must_use]
+pub fn ir_face_roi_proactive_enabled() -> bool {
+    read_default_on_bool(SettingKey::IrFaceRoiProactive)
+}
+
 /// Whether wide-angle `V4L2_CID_ZOOM_ABSOLUTE` reset is enabled for IR sessions.
 /// Precedence: `IRLUME_IR_ZOOM_RESET` > `settings.conf` `ir_zoom_reset` > `true`.
 #[must_use]
@@ -1744,8 +1769,8 @@ mod tests {
 
     #[test]
     fn registry_is_complete_unique_and_excludes_out_of_scope_keys() {
-        assert_eq!(ALL_SETTINGS.len(), 20);
-        assert_eq!(SettingKey::ALL.len(), 20);
+        assert_eq!(ALL_SETTINGS.len(), 21);
+        assert_eq!(SettingKey::ALL.len(), 21);
 
         let mut names = HashSet::new();
         let mut envs = HashSet::new();
@@ -1779,7 +1804,6 @@ mod tests {
 
         // Explicitly out-of-scope or not-yet-landed keys must never be registered.
         for forbidden in [
-            "ir_face_roi_proactive",
             "pad_vit",
             "pad_ir",
             "split_camera_pairs",
@@ -1883,6 +1907,7 @@ mod tests {
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Auto);
         assert!(profile_rgb_format_enabled());
         assert!(ir_face_roi_enabled());
+        assert!(ir_face_roi_proactive_enabled());
         assert!(ir_zoom_reset_enabled());
         assert!(!ir_ambient_subtract_enabled());
         assert!(!ignore_lid_state_enabled());
@@ -1902,6 +1927,7 @@ mod tests {
                 "rgb_zoom_reset=0\n",
                 "profile_rgb_format=ignore\n",
                 "ir_face_roi=0\n",
+                "ir_face_roi_proactive=0\n",
                 "ir_zoom_reset=0\n",
                 "ir_ambient_subtract=1\n",
                 "ignore_lid_state=1\n",
@@ -1921,6 +1947,7 @@ mod tests {
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Ignore);
         assert!(!profile_rgb_format_enabled());
         assert!(!ir_face_roi_enabled());
+        assert!(!ir_face_roi_proactive_enabled());
         assert!(!ir_zoom_reset_enabled());
         assert!(ir_ambient_subtract_enabled());
         assert!(ignore_lid_state_enabled());
@@ -1931,6 +1958,7 @@ mod tests {
         // Env overrides beat settings.conf in every direction.
         std::env::set_var("IRLUME_RGB_BLC", "1");
         std::env::set_var("IRLUME_PROFILE_RGB_FORMAT", "auto");
+        std::env::set_var("IRLUME_IR_FACE_ROI_PROACTIVE", "1");
         std::env::set_var("IRLUME_IR_AMBIENT_SUBTRACT", "0");
         std::env::set_var("IRLUME_IGNORE_LID_STATE", "0");
         std::env::set_var("IRLUME_PARALLEL_STREAM_START", "1");
@@ -1939,6 +1967,22 @@ mod tests {
 
         assert!(rgb_blc_enabled());
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Auto);
+        // `ir_face_roi_proactive_enabled()` and `SettingsSnapshot` report the
+        // key's own value independently of master `ir_face_roi=0` in settings.conf.
+        assert!(!ir_face_roi_enabled());
+        assert!(ir_face_roi_proactive_enabled());
+        let snap = SettingsSnapshot::observe();
+        let proactive_obs = snap.get(SettingKey::IrFaceRoiProactive).unwrap();
+        assert_eq!(proactive_obs.source, SettingSource::EnvOverride);
+        assert_eq!(proactive_obs.effective_value.as_deref(), Some("1"));
+        assert_eq!(proactive_obs.file_value.as_deref(), Some("0"));
+        assert_eq!(
+            snap.get(SettingKey::IrFaceRoi)
+                .unwrap()
+                .effective_value
+                .as_deref(),
+            Some("0")
+        );
         assert!(!ir_ambient_subtract_enabled());
         assert!(!ignore_lid_state_enabled());
         assert_eq!(parallel_stream_start(), ParallelStreamStart::Parallel);
@@ -1962,11 +2006,17 @@ mod tests {
         let dir = temp_config_dir("snapshot");
         let _env = SettingsEnvGuard::clear_all(&dir);
 
-        // Absent file -> all 20 settings at Default.
+        // Absent file -> all 21 settings at Default.
         let empty = SettingsSnapshot::observe();
         assert_eq!(empty.schema_version, SETTINGS_SNAPSHOT_SCHEMA);
         assert_eq!(empty.file_state, SettingsFileState::Absent);
-        assert_eq!(empty.settings.len(), 20);
+        assert_eq!(empty.settings.len(), 21);
+        let proactive_default = empty.get(SettingKey::IrFaceRoiProactive).unwrap();
+        assert_eq!(proactive_default.section, SettingSection::Camera);
+        assert_eq!(proactive_default.category, SettingCategory::CameraIr);
+        assert_eq!(proactive_default.source, SettingSource::Default);
+        assert_eq!(proactive_default.effective_value.as_deref(), Some("1"));
+        assert_eq!(proactive_default.default_value.as_deref(), Some("1"));
         assert_eq!(
             empty.get(SettingKey::GraceMs).unwrap().effective_value,
             None
@@ -2287,14 +2337,52 @@ mod tests {
         assert_eq!(minimal.file_state, SettingsFileState::Absent);
         assert!(minimal.settings.is_empty());
 
-        // Future daemon adding a 21st setting, unknown enum variants, and extra fields.
+        // Registered `ir_face_roi_proactive` round-trips cleanly through JSON.
+        let known = serde_json::json!({
+            "schema_version": SETTINGS_SNAPSHOT_SCHEMA,
+            "file_state": "readable",
+            "settings": [
+                {
+                    "key": "ir_face_roi_proactive",
+                    "section": "camera",
+                    "category": "camera_ir",
+                    "value_kind": "bool",
+                    "apply_mode": "live",
+                    "safety": "standard",
+                    "env_var": "IRLUME_IR_FACE_ROI_PROACTIVE",
+                    "source": "file",
+                    "effective_value": "0",
+                    "file_value": "0",
+                    "default_value": "1",
+                    "env_overridden": false,
+                    "fail_closed": false
+                }
+            ]
+        });
+        let decoded_known: SettingsSnapshot = serde_json::from_value(known).unwrap();
+        let proactive = decoded_known
+            .get(SettingKey::IrFaceRoiProactive)
+            .expect("ir_face_roi_proactive entry");
+        assert_eq!(
+            proactive.setting_key(),
+            Some(SettingKey::IrFaceRoiProactive)
+        );
+        assert_eq!(proactive.section, SettingSection::Camera);
+        assert_eq!(proactive.category, SettingCategory::CameraIr);
+        assert_eq!(proactive.effective_value.as_deref(), Some("0"));
+        assert_eq!(proactive.file_value.as_deref(), Some("0"));
+        let roundtrip: SettingsSnapshot =
+            serde_json::from_str(&serde_json::to_string(&decoded_known).unwrap()).unwrap();
+        assert_eq!(roundtrip, decoded_known);
+
+        // Future daemon adding a 22nd setting, unknown enum variants, and extra fields.
         let future = serde_json::json!({
             "schema_version": 2,
             "file_state": "future_state",
             "future_top_level": true,
             "settings": [
                 {
-                    "key": "ir_face_roi_proactive",
+                    "key": "future_camera_tuning",
                     "section": "future_section",
                     "category": "future_category",
                     "value_kind": "future_kind",
@@ -2310,7 +2398,7 @@ mod tests {
         assert_eq!(decoded.file_state, SettingsFileState::Unknown);
         assert_eq!(decoded.settings.len(), 1);
         let entry = &decoded.settings[0];
-        assert_eq!(entry.key, "ir_face_roi_proactive");
+        assert_eq!(entry.key, "future_camera_tuning");
         assert_eq!(entry.setting_key(), None);
         assert_eq!(entry.section, SettingSection::Unknown);
         assert_eq!(entry.category, SettingCategory::Unknown);

@@ -17,7 +17,7 @@ Global keys stay consistent across every page ([ADR-0030](../architecture/adr/00
 | Key | Action |
 |:--|:--|
 | `0` to `9` | Jump directly to a section (`1` Overview, `2` Faces, `3` Password Wallet, `4` Recovery, `5` Login & Apps, `6` Diagnostics, `7` Cameras, `0` Camera Controls, `8` Preferences, `9` Fingerprint; digits are shown in both the sidebar and `F3`). Hidden sections explain why (missing hardware or technical view off). |
-| `Ctrl+K` | Open **Command Palette** (live-filtered jump across all 20 settings, Camera Controls, V4L2 inspect, section resets, IR-only preflight, daemon restart, and screens). |
+| `Ctrl+K` | Open **Command Palette** (live-filtered jump across all 21 settings, Camera Controls, V4L2 inspect, section resets, IR-only preflight, daemon restart, and screens). |
 | `Tab` / `Shift-Tab`, `←` / `→` | Step between sections. |
 | `F3` | Open **Sections** menu (works on narrow terminals where the sidebar is hidden). |
 | `F6` | Toggle focus between page content and page actions (`Up`/`Down` select, `Enter`/`Space` activate; `PageUp`/`PageDown` scrolls the page while actions are focused, otherwise Activity). |

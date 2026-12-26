@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Register `ir_face_roi_proactive` (`IRLUME_IR_FACE_ROI_PROACTIVE`, default `1`,
+  live apply) in the typed `/etc/irlume/settings.conf` registry (21 keys total),
+  route `irlume-auth` proactive Round-1 Face-AE ROI gating through the shared
+  `IRLUME_IR_FACE_ROI_PROACTIVE` > `settings.conf` > default reader combined
+  with master `ir_face_roi`, and expose it in `irlume config` (CLI and Machine
+  API Contract 1) and TUI **Camera Controls -> IR & Washout** (ADR-0048
+  proactive amendment).
+
 - Add the **Camera Controls** screen (`0`, `--page camera-controls`, `[o]` from
   Cameras) and upgrade **Preferences** (`8`, `--page settings`) in `irlume tui`
   using the shared `irlume-common::settings` registry and background daemon

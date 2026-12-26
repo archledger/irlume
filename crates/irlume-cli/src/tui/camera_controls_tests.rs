@@ -80,18 +80,18 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
         .map(|d| d.key)
         .collect();
     assert_eq!(app.camera_control_keys(), expected_camera_keys);
-    assert_eq!(expected_camera_keys.len(), 13);
+    assert_eq!(expected_camera_keys.len(), 14);
 
     // Forward-compatibility: a future key sent by a newer daemon appears automatically.
     let mut snap = synthetic_settings_snapshot();
     snap.settings.push(SettingObservation {
-        key: "ir_face_roi_proactive".into(),
+        key: "future_ir_tuning".into(),
         section: SettingSection::Camera,
         category: SettingCategory::CameraIr,
         value_kind: SettingValueKindWire::Bool,
         apply_mode: SettingApplyMode::Live,
         safety: SettingSafety::Standard,
-        env_var: Some("IRLUME_IR_FACE_ROI_PROACTIVE".into()),
+        env_var: Some("IRLUME_FUTURE_IR_TUNING".into()),
         source: SettingSource::File,
         effective_value: Some("1".into()),
         default_value: Some("0".into()),
@@ -105,7 +105,8 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
     assert_eq!(app.extra_camera_observations().len(), 1);
     app.cam_ctrl_tab = CameraControlsTab::IrWashout;
     let text = draw_text_at(&app, 140, 38);
-    assert!(text.contains("ir_face_roi_proactive"), "{text}");
+    assert!(text.contains("IR Proactive Round-1 ROI"), "{text}");
+    assert!(text.contains("future_ir_tuning"), "{text}");
 
     // Sidebar lists `0 Camera Controls` alongside `8 Preferences` in Advanced mode,
     // hidden in Simple mode.
@@ -140,7 +141,7 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
 fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
     let mut app = camera_controls_app();
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::All);
-    assert_eq!(app.camera_control_keys().len(), 13);
+    assert_eq!(app.camera_control_keys().len(), 14);
 
     // Keyboard `[f]` cycles All -> RGB Lighting -> IR & Washout -> Hardware Policy -> All.
     app.on_key(KeyCode::Char('f'));
@@ -149,7 +150,7 @@ fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
 
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::IrWashout);
-    assert_eq!(app.camera_control_keys().len(), 3);
+    assert_eq!(app.camera_control_keys().len(), 4);
 
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::HardwarePolicy);
@@ -1488,13 +1489,13 @@ fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
     let mut app = camera_controls_app();
     if let Some(snap) = app.settings_snapshot.as_mut() {
         snap.settings.push(SettingObservation {
-            key: "ir_face_roi_proactive".into(),
+            key: "future_ir_tuning".into(),
             section: SettingSection::Camera,
             category: SettingCategory::CameraIr,
             value_kind: SettingValueKindWire::Bool,
             apply_mode: SettingApplyMode::Live,
             safety: SettingSafety::Standard,
-            env_var: Some("IRLUME_IR_FACE_ROI_PROACTIVE".into()),
+            env_var: Some("IRLUME_FUTURE_IR_TUNING".into()),
             source: SettingSource::File,
             effective_value: Some("1".into()),
             default_value: Some("0".into()),
@@ -1505,25 +1506,25 @@ fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
             fail_closed: false,
         });
     }
-    assert_eq!(app.camera_controls_row_count(), 14);
+    assert_eq!(app.camera_controls_row_count(), 15);
 
     // Jump to last row (`G`) on 80x24 -> selects and scrolls to the extra daemon key.
     app.on_key(KeyCode::Char('G'));
-    assert_eq!(app.cam_ctrl_sel, 13);
+    assert_eq!(app.cam_ctrl_sel, 14);
     assert!(app.selected_setting_key().is_none());
     assert_eq!(
         app.selected_extra_camera_observation()
             .map(|o| o.key.as_str()),
-        Some("ir_face_roi_proactive")
+        Some("future_ir_tuning")
     );
     let text = draw_text_at(&app, 80, 24);
-    assert!(text.contains("ir_face_roi_proactive"), "{text}");
+    assert!(text.contains("future_ir_tuning"), "{text}");
 
     // Pressing Space on the read-only extra key refuses mutation cleanly.
     app.on_key(KeyCode::Char(' '));
     assert!(app.confirm.is_none());
     let toast = app.toasts.back().expect("read-only extra key toast");
-    assert!(toast.message.contains("ir_face_roi_proactive"));
+    assert!(toast.message.contains("future_ir_tuning"));
 }
 
 #[test]
@@ -1683,6 +1684,19 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
         .contains("neutral"));
     assert!(views::settings_controls::setting_safety_note(SettingKey::RgbBlc)
         .contains("min(2, maximum)"));
+    assert!(
+        views::settings_controls::setting_short_desc(SettingKey::IrFaceRoiProactive)
+            .contains("Round-1")
+    );
+    let proactive_note =
+        views::settings_controls::setting_safety_note(SettingKey::IrFaceRoiProactive);
+    assert!(
+        proactive_note.contains("Round-1")
+            && proactive_note.contains("Vote 1")
+            && proactive_note.contains("ir_face_roi=0")
+            && !proactive_note.contains('\u{2014}'),
+        "{proactive_note}"
+    );
     assert!(!views::settings_controls::setting_safety_note(SettingKey::FaceSensorPolicy)
         .contains("[c]"));
     app.open_restart_daemon_confirm();

@@ -10,7 +10,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 - **Privileges:** Commands modifying PAM wiring, SELinux, camera config, or daemon settings require `sudo` (marked in the tables below).
 - **Active local seat for camera commands:** `enroll`, `profiles add-scan`, `identify`, `auth test`, `camera diagnostics`, and the TUI framing guide / recognition test run as your normal user only from the active session on a local seat. From SSH or an inactive session, `irlumed` refuses them (run from the active local session or with `sudo`); if `logind` seat state cannot be read, only root can open cameras. Status, listing, and settings commands are unaffected.
 - **TUI fallback:** `irlume tui` covers enrollment, profiles, PAM wiring, keyring, recovery, and fingerprint interactively.
-- **Machine output:** Commands marked `--json` follow the versioned [Machine API](MACHINE-API.md). Integrations declare their contract with `--contract N` (omitted means `1`; unimplemented versions refuse before running).
+- **Machine output:** Most commands marked `--json` follow the versioned [Machine API](MACHINE-API.md) (`--contract N`, omitted means `1`; unimplemented versions refuse before running). `irlume config list|get --json` instead emits its own versioned `schema_version: 1` settings JSON document ([CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)).
 
 ## Setup and status
 
@@ -25,6 +25,10 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 | `irlume version [--json]` | Print installed version (`--version` / `-V` also work; `--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | Inspect or set the face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores default. `preflight` is camera-free and checks prerequisites only ([EXPERIMENTAL-MODES.md](EXPERIMENTAL-MODES.md)). |
 | `irlume auth consent <status\|required\|hands-free --yes>` | Privileged-prompt consent policy ([ADR-0018](../architecture/adr/0018-owner-opt-in-privileged-consent-waiver.md)): `required` (default) asks for `yes` on `sudo`/polkit; `hands-free --yes` is the root-only opt-out ([SUDO.md](../user/SUDO.md)). |
+| `irlume config list [--section <all\|camera\|settings>] [--json]` | List registered `/etc/irlume/settings.conf` keys with effective values, sources, apply modes, and `IRLUME_*` overrides; queries `irlumed` first (camera-free, non-secret, non-root) and falls back to local observation. `--json` emits a `schema_version: 1` settings JSON document (not the Machine API `--contract N` envelope; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
+| `irlume config get <key> [--json]` | Show detailed provenance, saved file value, built-in default, accepted values, env override, and apply mode for one registered setting (`--json` emits a `schema_version: 1` settings JSON document, not the Machine API `--contract N` envelope; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
+| `sudo irlume config set <key> <value> [--yes]` | Validate, canonicalize, and atomically write one registered setting to `/etc/irlume/settings.conf`. Requires `--yes` for security-impacting changes, shares `auth sensor` safety gates for `face_sensor_policy`, refuses declarative NixOS/read-only symlinks, and warns on active env overrides or required daemon restarts. |
+| `sudo irlume config reset [<key> \| --section <camera\|settings> \| --all] [--yes]` | Atomically remove saved setting line(s) from `/etc/irlume/settings.conf` to restore built-in defaults while preserving `#` comments and unrelated keys (`split_camera_pairs`, `pad_vit`, `pad_ir`). Requires `--yes` for hardening keys and bulk `--section` / `--all` resets. |
 | `irlume auth backend status` | Passive check of configured backend, active engine confirmation, and system LiteRT tier without starting `irlumed` or taking package locks (see [Inference backend](#inference-backend)). |
 | `sudo irlume auth backend preflight litert` | Check capable base package, units, and LiteRT payload on admitted systems (Debian 12 + LightDM, or Arch + Plasma Login / LightDM). Read-only: no cameras, selector writes, or unit changes. |
 | `sudo irlume auth backend set litert --yes` | Select LiteRT machine-wide after preflight. Verify password sign-in and admin recovery first; existing Hybrid enrollments stay stored but cannot authenticate under LiteRT. |
@@ -247,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: ccc7e7109ae9c68595ebc7e1a8b353c63fa280d15cc4c93e5f89b0744b10df33 -->
+<!-- parser option inventory sha256: 967264ea7149b4956713aac183454c4da93d98c847da465a0ec1f574e90ddf46 -->
 
 ```text
 irlume - local face authentication
@@ -363,6 +367,17 @@ SYSTEM INTEGRATION
   auth consent required         require confirmation (default; sudo)
   auth consent hands-free --yes skip the keyword at privileged prompts (sudo;
                         machine-wide opt-in). Login/lock behavior is separate.
+  config list [--section <all|camera|settings>] [--json]
+                        list registered settings.conf keys, effective values,
+                        sources, and env overrides (queries irlumed first)
+  config get <key> [--json]
+                        show one setting's value, source, default, and apply mode
+  config set <key> <value> [--yes]
+                        save one validated setting to settings.conf (sudo;
+                        --yes required for security-impacting changes)
+  config reset [<key> | --section <camera|settings> | --all] [--yes]
+                        remove saved setting(s) from settings.conf to restore
+                        built-in defaults (sudo; --yes for hardening/bulk reset)
   biopolicy <on|off|status>       opt-in operation-class gate: restrict which
                         services a face may satisfy (advanced; password unaffected)
   update [--check|-n]             update via the channel this was installed from

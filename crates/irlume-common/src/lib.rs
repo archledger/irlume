@@ -34,6 +34,7 @@ pub mod pam_service;
 pub mod platform;
 pub mod process;
 pub mod secureboot;
+pub mod settings;
 pub mod split_key;
 pub mod split_publish;
 pub mod split_schema;
@@ -45,6 +46,12 @@ pub mod storage_encryption;
 pub mod tpm_endorsement;
 pub mod tpm_readiness;
 
+pub use settings::{
+    ParallelStreamStart, ProfileRgbFormat, SettingApplyMode, SettingCategory, SettingDef,
+    SettingKey, SettingObservation, SettingSafety, SettingSection, SettingSource, SettingValueKind,
+    SettingValueKindWire, SettingsFileState, SettingsSnapshot, ALL_SETTINGS, MAX_GRACE_MS,
+    SETTINGS_SNAPSHOT_SCHEMA,
+};
 pub use storage_encryption::StorageDirectory;
 
 use serde::{Deserialize, Serialize};
@@ -1041,6 +1048,11 @@ pub enum Request {
     IdentifyFor { user: String },
     /// Camera-free, non-secret machine preferences as observed by the daemon.
     PreferencesStatus,
+    /// Camera-free, non-secret machine settings snapshot covering the typed
+    /// settings registry (saved values, daemon env overrides, and effective
+    /// values). Any local peer may query; no secrets, biometric data, or host
+    /// paths are returned. An older daemon answers `Response::Error("bad request")`.
+    SettingsStatus,
     /// Liveness/alignment self-test (no auth side effects). See PAD self-testing.
     SelfTest { kind: SelfTestKind },
     /// Enumerate the Hello camera pairs for the picker. CAMERA-CLASS: it
@@ -2368,9 +2380,8 @@ impl PreferencesState {
             // The effective restriction: the setting, or the legacy
             // IRLUME_CAMERA_REQUIRE_FIXED=1 gate the camera crate still
             // honours before authentication.
-            forbid_external_cameras: config::forbid_external_cameras_visible().map(|forbid| {
-                forbid || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|v| v == "1")
-            }),
+            forbid_external_cameras: config::forbid_external_cameras_visible()
+                .map(|forbid| forbid || settings::legacy_camera_require_fixed_env()),
         }
     }
 }
@@ -2480,6 +2491,8 @@ pub enum Response {
     BackendStatus(backend_status::BackendStatus),
     /// Reply only to the explicit preferences request; older clients are unchanged.
     PreferencesStatus(PreferencesState),
+    /// Reply only to [`Request::SettingsStatus`]; older clients are unchanged.
+    SettingsStatus(settings::SettingsSnapshot),
     /// The account's attempt record (`LastAttempts`).
     LastAttempts(AttemptRecord),
     /// Camera-free policy observation. Readiness is absent for ordinary status.
@@ -4627,6 +4640,75 @@ mod tests {
         }
         assert!(serde_json::from_str::<OldRequest>(&wire).is_err());
         assert!(serde_json::from_str::<OldRequest>(r#""Identify""#).is_ok());
+    }
+
+    #[test]
+    fn settings_status_wire_format_is_additive_and_unknown_to_an_older_daemon() {
+        let wire = serde_json::to_string(&super::Request::SettingsStatus).unwrap();
+        assert_eq!(wire, r#""SettingsStatus""#);
+        assert!(matches!(
+            serde_json::from_str::<super::Request>(&wire).unwrap(),
+            super::Request::SettingsStatus
+        ));
+        #[derive(serde::Deserialize)]
+        enum OldRequest {
+            PreferencesStatus,
+        }
+        assert!(serde_json::from_str::<OldRequest>(&wire).is_err());
+        assert!(matches!(
+            serde_json::from_str::<OldRequest>(r#""PreferencesStatus""#),
+            Ok(OldRequest::PreferencesStatus)
+        ));
+
+        let snap = super::SettingsSnapshot {
+            schema_version: super::SETTINGS_SNAPSHOT_SCHEMA,
+            file_state: super::SettingsFileState::Absent,
+            settings: vec![super::SettingObservation {
+                key: "rgb_blc".into(),
+                section: super::SettingSection::Camera,
+                category: super::SettingCategory::CameraRgb,
+                value_kind: super::SettingValueKindWire::Bool,
+                apply_mode: super::SettingApplyMode::Live,
+                safety: super::SettingSafety::Standard,
+                env_var: Some("IRLUME_RGB_BLC".into()),
+                active_env_var: None,
+                source: super::SettingSource::Default,
+                effective_value: Some("1".into()),
+                file_value: None,
+                file_invalid: false,
+                default_value: Some("1".into()),
+                env_overridden: false,
+                fail_closed: false,
+            }],
+        };
+        let resp_wire =
+            serde_json::to_string(&super::Response::SettingsStatus(snap.clone())).unwrap();
+        let expected_wire = r#"{"SettingsStatus":{"schema_version":1,"file_state":"absent","settings":[{"key":"rgb_blc","section":"camera","category":"camera_rgb","value_kind":"bool","apply_mode":"live","safety":"standard","env_var":"IRLUME_RGB_BLC","source":"default","effective_value":"1","default_value":"1","env_overridden":false,"fail_closed":false}]}}"#;
+        assert_eq!(resp_wire, expected_wire);
+        let decoded: super::Response = serde_json::from_str(&resp_wire).unwrap();
+        assert!(matches!(decoded, super::Response::SettingsStatus(got) if got == snap));
+
+        // Setting `file_invalid: true` emits the additive field while omitting
+        // `file_value`, and older snapshots without `file_invalid` default false.
+        let mut invalid_snap = snap;
+        invalid_snap.file_state = super::SettingsFileState::Readable;
+        invalid_snap.settings[0].source = super::SettingSource::EnvOverride;
+        invalid_snap.settings[0].active_env_var = Some("IRLUME_RGB_BLC".into());
+        invalid_snap.settings[0].env_overridden = true;
+        invalid_snap.settings[0].file_invalid = true;
+        let invalid_wire =
+            serde_json::to_value(super::Response::SettingsStatus(invalid_snap.clone())).unwrap();
+        assert_eq!(
+            invalid_wire["SettingsStatus"]["settings"][0]["file_invalid"],
+            serde_json::json!(true)
+        );
+        assert!(invalid_wire["SettingsStatus"]["settings"][0]
+            .get("file_value")
+            .is_none());
+        let decoded_invalid: super::Response = serde_json::from_value(invalid_wire).unwrap();
+        assert!(
+            matches!(decoded_invalid, super::Response::SettingsStatus(got) if got == invalid_snap)
+        );
     }
 
     #[test]

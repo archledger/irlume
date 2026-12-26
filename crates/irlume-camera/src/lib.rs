@@ -1279,11 +1279,11 @@ impl Drop for BlcRestore<'_> {
     }
 }
 
-/// Rollback valve: `IRLUME_RGB_BLC=0` leaves `V4L2_CID_BACKLIGHT_COMPENSATION`
-/// untouched during RGB sessions (useful when a camera's backlight
-/// compensation degrades RGB exposure or PAD scores).
+/// Rollback valve: `IRLUME_RGB_BLC=0` (or `rgb_blc=0` in `settings.conf`) leaves
+/// `V4L2_CID_BACKLIGHT_COMPENSATION` untouched during RGB sessions (useful when
+/// a camera's backlight compensation degrades RGB exposure or PAD scores).
 fn rgb_blc_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_BLC"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_blc_enabled()
 }
 
 /// Apply the backlight-compensation tuning and arm its restore, or leave the
@@ -1320,6 +1320,18 @@ fn apply_blc(cam: &RgbCamera) -> Option<BlcRestore<'_>> {
     })
 }
 
+fn disabled_setting_label(key: irlume_common::SettingKey) -> String {
+    if let Some(env) = irlume_common::settings::active_env_var(key) {
+        format!("{env}=0")
+    } else {
+        let off = match key {
+            irlume_common::SettingKey::ProfileRgbFormat => "ignore",
+            _ => "0",
+        };
+        format!("settings.conf {}={off}", key.as_str())
+    }
+}
+
 fn apply_blc_gated(
     enabled: bool,
     lease: &lease::CameraLease,
@@ -1331,8 +1343,9 @@ fn apply_blc_gated(
 ) -> Option<(i64, i64)> {
     if !enabled {
         irlume_common::dlog!(
-            "{}: backlight compensation skipped (IRLUME_RGB_BLC=0)",
-            camera_text(endpoint)
+            "{}: backlight compensation skipped ({})",
+            camera_text(endpoint),
+            disabled_setting_label(irlume_common::SettingKey::RgbBlc),
         );
         return None;
     }
@@ -1408,11 +1421,12 @@ fn apply_blc_with(
     }
 }
 
-/// Rollback valve: `IRLUME_RGB_FIXED_FRAMERATE=0` leaves
-/// `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched (useful in very dim RGB-only
-/// rooms where halving frame rate is preferred over shorter exposure).
+/// Rollback valve: `IRLUME_RGB_FIXED_FRAMERATE=0` (or `rgb_fixed_framerate=0`
+/// in `settings.conf`) leaves `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched
+/// (useful in very dim RGB-only rooms where halving frame rate is preferred
+/// over shorter exposure).
 fn rgb_fixed_framerate_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_FIXED_FRAMERATE"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_fixed_framerate_enabled()
 }
 
 /// Pure write decision for `V4L2_CID_EXPOSURE_AUTO_PRIORITY`: write `false`
@@ -1511,8 +1525,9 @@ impl Drop for ExposurePriorityRestore<'_> {
 fn apply_exposure_auto_priority(cam: &RgbCamera) -> Option<ExposurePriorityRestore<'_>> {
     if !rgb_fixed_framerate_enabled() {
         irlume_common::dlog!(
-            "{}: exposure-auto-priority skipped (IRLUME_RGB_FIXED_FRAMERATE=0)",
-            camera_text(&cam.device)
+            "{}: exposure-auto-priority skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::RgbFixedFramerate),
         );
         return None;
     }
@@ -1587,10 +1602,10 @@ fn apply_exposure_auto_priority_with(
     }
 }
 
-/// Rollback valve: `IRLUME_RGB_ZOOM_RESET=0` leaves `V4L2_CID_ZOOM_ABSOLUTE`
-/// untouched during RGB sessions.
+/// Rollback valve: `IRLUME_RGB_ZOOM_RESET=0` (or `rgb_zoom_reset=0` in
+/// `settings.conf`) leaves `V4L2_CID_ZOOM_ABSOLUTE` untouched during RGB sessions.
 fn rgb_zoom_reset_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_ZOOM_RESET"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_zoom_reset_enabled()
 }
 
 /// Target wide-angle (`minimum`) value for `V4L2_CID_ZOOM_ABSOLUTE` if the
@@ -1740,8 +1755,9 @@ fn set_v4l2_ext_ctrl_int(dev: &v4l::Device, id: u32, value: i64) -> std::io::Res
 fn apply_zoom_reset(cam: &RgbCamera) -> Option<ZoomRestore<'_>> {
     if !rgb_zoom_reset_enabled() {
         irlume_common::dlog!(
-            "{}: zoom_absolute skipped (IRLUME_RGB_ZOOM_RESET=0)",
-            camera_text(&cam.device)
+            "{}: zoom_absolute skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::RgbZoomReset),
         );
         return None;
     }
@@ -1840,22 +1856,23 @@ fn apply_zoom_reset_with(
     }
 }
 
-/// Rollback valve: `IRLUME_RGB_AUTO_EXPOSURE=0` leaves `V4L2_CID_EXPOSURE_AUTO`
-/// untouched during RGB sessions.
+/// Rollback valve: `IRLUME_RGB_AUTO_EXPOSURE=0` (or `rgb_auto_exposure=0` in
+/// `settings.conf`) leaves `V4L2_CID_EXPOSURE_AUTO` untouched during RGB sessions.
 fn rgb_auto_exposure_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_AUTO_EXPOSURE"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_auto_exposure_enabled()
 }
 
-/// Rollback valve: `IRLUME_RGB_ANTIFLICKER=0` leaves
-/// `V4L2_CID_POWER_LINE_FREQUENCY` untouched during RGB sessions.
+/// Rollback valve: `IRLUME_RGB_ANTIFLICKER=0` (or `rgb_antiflicker=0` in
+/// `settings.conf`) leaves `V4L2_CID_POWER_LINE_FREQUENCY` untouched during RGB
+/// sessions.
 fn rgb_antiflicker_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_ANTIFLICKER"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_antiflicker_enabled()
 }
 
-/// Rollback valve: `IRLUME_RGB_AUTO_FOCUS=0` leaves `V4L2_CID_FOCUS_AUTO`
-/// untouched during RGB sessions.
+/// Rollback valve: `IRLUME_RGB_AUTO_FOCUS=0` (or `rgb_auto_focus=0` in
+/// `settings.conf`) leaves `V4L2_CID_FOCUS_AUTO` untouched during RGB sessions.
 fn rgb_auto_focus_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_RGB_AUTO_FOCUS"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::rgb_auto_focus_enabled()
 }
 
 /// Rollback valve: `IRLUME_RGB_AUTO_WB=0` leaves `V4L2_CID_AUTO_WHITE_BALANCE`
@@ -1864,10 +1881,10 @@ fn rgb_auto_wb_enabled() -> bool {
     !matches!(std::env::var("IRLUME_RGB_AUTO_WB"), Ok(v) if v.trim() == "0")
 }
 
-/// Rollback valve: `IRLUME_IR_ZOOM_RESET=0` leaves `V4L2_CID_ZOOM_ABSOLUTE`
-/// untouched during IR sessions.
+/// Rollback valve: `IRLUME_IR_ZOOM_RESET=0` (or `ir_zoom_reset=0` in
+/// `settings.conf`) leaves `V4L2_CID_ZOOM_ABSOLUTE` untouched during IR sessions.
 fn ir_zoom_reset_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_IR_ZOOM_RESET"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::ir_zoom_reset_enabled()
 }
 
 fn exposure_auto_mode_capability_target(
@@ -2225,8 +2242,9 @@ impl Drop for ExposureAutoModeRestore<'_> {
 fn apply_exposure_auto_mode(cam: &RgbCamera) -> Option<ExposureAutoModeRestore<'_>> {
     if !rgb_auto_exposure_enabled() {
         irlume_common::dlog!(
-            "{}: exposure-auto skipped (IRLUME_RGB_AUTO_EXPOSURE=0)",
-            camera_text(&cam.device)
+            "{}: exposure-auto skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::RgbAutoExposure),
         );
         return None;
     }
@@ -2291,8 +2309,9 @@ impl Drop for PowerLineFrequencyRestore<'_> {
 fn apply_power_line_frequency(cam: &RgbCamera) -> Option<PowerLineFrequencyRestore<'_>> {
     if !rgb_antiflicker_enabled() {
         irlume_common::dlog!(
-            "{}: power-line-frequency skipped (IRLUME_RGB_ANTIFLICKER=0)",
-            camera_text(&cam.device)
+            "{}: power-line-frequency skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::RgbAntiflicker),
         );
         return None;
     }
@@ -2514,8 +2533,9 @@ impl Drop for BoolControlRestore<'_> {
 fn apply_focus_auto(cam: &RgbCamera) -> Option<BoolControlRestore<'_>> {
     if !rgb_auto_focus_enabled() {
         irlume_common::dlog!(
-            "{}: focus-auto skipped (IRLUME_RGB_AUTO_FOCUS=0)",
-            camera_text(&cam.device)
+            "{}: focus-auto skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::RgbAutoFocus),
         );
         return None;
     }
@@ -2626,8 +2646,9 @@ impl Drop for IrZoomRestore<'_> {
 fn apply_ir_zoom_reset(cam: &IrCamera) -> Option<IrZoomRestore<'_>> {
     if !ir_zoom_reset_enabled() {
         irlume_common::dlog!(
-            "{}: ir zoom_absolute skipped (IRLUME_IR_ZOOM_RESET=0)",
-            camera_text(&cam.device)
+            "{}: ir zoom_absolute skipped ({})",
+            camera_text(&cam.device),
+            disabled_setting_label(irlume_common::SettingKey::IrZoomReset),
         );
         return None;
     }
@@ -8771,9 +8792,7 @@ pub fn set_forbid_external_cameras(on: bool) {
 /// Whether `verify_pinned` must insist on `removable: fixed`. Env OR policy
 /// switch: one enables a lab machine, the other follows settings.conf live.
 fn require_fixed_camera() -> bool {
-    std::env::var("IRLUME_CAMERA_REQUIRE_FIXED")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    irlume_common::settings::legacy_camera_require_fixed_env()
         || FORBID_EXTERNAL_CAMERAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -12725,6 +12744,17 @@ pub fn usb_streaming_diagnostics(device: &str) -> Option<UsbStreamingDiagnostics
 /// `rgb_device`, without opening `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
 #[must_use]
 pub fn camera_profiles_summary(rgb_device: Option<&str>) -> profiles::CameraProfilesSummary {
+    camera_profiles_summary_with_enabled(rgb_device, profiles::profile_rgb_format_enabled())
+}
+
+/// Same as [`camera_profiles_summary`], taking an explicit
+/// `profile_rgb_format_enabled` observation (for example from `irlumed`'s
+/// `Request::SettingsStatus` snapshot).
+#[must_use]
+pub fn camera_profiles_summary_with_enabled(
+    rgb_device: Option<&str>,
+    profile_rgb_format_enabled: bool,
+) -> profiles::CameraProfilesSummary {
     let selected_rgb = rgb_device.and_then(|device| {
         let (identity, connection) =
             uvc_descriptor::identity_and_connection_for_budget_hint(device).ok()?;
@@ -12742,7 +12772,7 @@ pub fn camera_profiles_summary(rgb_device: Option<&str>) -> profiles::CameraProf
     profiles::summarize_profiles_dir(
         std::path::Path::new(profiles::DEFAULT_PROFILES_DIR),
         selected_rgb,
-        profiles::profile_rgb_format_enabled(),
+        profile_rgb_format_enabled,
     )
 }
 
@@ -13080,9 +13110,9 @@ fn rgb_candidate_walk_with_bandwidth(
     } else {
         if let Some(suppressed) = raw_profile_pref {
             irlume_common::dlog!(
-                "{device}: suppressing profile-preferred RGB format {} ({}=0)",
+                "{device}: suppressing profile-preferred RGB format {} ({})",
                 fourcc_str(&suppressed),
-                profiles::PROFILE_RGB_FORMAT_ENV,
+                disabled_setting_label(irlume_common::SettingKey::ProfileRgbFormat),
             );
         }
         None
@@ -15516,7 +15546,7 @@ impl IrSession<'_> {
                 .unwrap_or(0);
         let paired_saturation =
             paired_saturation_evidence(&frames, &means, &effective_flags, best_i, white_level);
-        let subtract = std::env::var("IRLUME_IR_AMBIENT_SUBTRACT").is_ok_and(|v| v.trim() == "1");
+        let subtract = irlume_common::settings::ir_ambient_subtract_enabled();
         let ambient_partner_frame =
             if should_retain_ambient_partner(irlume_common::dbglog::on(), subtract) {
                 adjacent_dark_partner(&frames, &means, &effective_flags, best_i)
@@ -16560,8 +16590,8 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     let rgb_device = target.rgb_device().to_owned();
     let ir_device = target.ir_device().to_owned();
     let progress = target.rgb_progress();
-    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
-    let order = clamp_pair_startup_order(order, target.is_split_pair(), env_override.as_deref());
+    let parallel_override = irlume_common::settings::parallel_stream_start().as_override_token();
+    let order = clamp_pair_startup_order(order, target.is_split_pair(), parallel_override);
 
     let (fresh_pair, rgb_sound_before, ir_sound_before) = {
         let (rgb, ir, _, _) = target.streams_and_meta();
@@ -16682,7 +16712,7 @@ pub fn establish_pair_rate(
     ir: &mut IrSession<'_>,
 ) -> irlume_common::Result<()> {
     let is_split = rgb.cam.lease.is_split_pair() || ir.cam.lease.is_split_pair();
-    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
+    let parallel_override = irlume_common::settings::parallel_stream_start().as_override_token();
     let blocklisted = is_parallel_startup_blocklisted(&rgb.cam.device, &ir.cam.device);
     let order = resolve_pair_startup_order(
         rgb.cam.usb_endpoint.as_ref(),
@@ -16690,7 +16720,7 @@ pub fn establish_pair_rate(
         is_split,
         rgb.cam.profile_parallel,
         ir.cam.profile_parallel,
-        env_override.as_deref(),
+        parallel_override,
         blocklisted,
     );
     establish_pair_rate_with_order(rgb, ir, order)
@@ -16699,7 +16729,8 @@ pub fn establish_pair_rate(
 /// Establish paired delivered-rate evidence using an explicit
 /// [`PairStartupOrder`].
 ///
-/// Split pairs (ADR-0032) and `IRLUME_PARALLEL_STREAM_START=0` are always
+/// Split pairs (ADR-0032) and `IRLUME_PARALLEL_STREAM_START=0` (or
+/// `parallel_stream_start=sequential` in `settings.conf`) are always
 /// clamped to [`PairStartupOrder::RgbBeforeIr`].
 ///
 /// # Errors
@@ -16713,8 +16744,8 @@ pub fn establish_pair_rate_with_order(
     order: PairStartupOrder,
 ) -> irlume_common::Result<()> {
     let is_split = rgb.cam.lease.is_split_pair() || ir.cam.lease.is_split_pair();
-    let env_override = std::env::var("IRLUME_PARALLEL_STREAM_START").ok();
-    let effective = clamp_pair_startup_order(order, is_split, env_override.as_deref());
+    let parallel_override = irlume_common::settings::parallel_stream_start().as_override_token();
+    let effective = clamp_pair_startup_order(order, is_split, parallel_override);
     let mut pair = LivePairRateTarget { rgb, ir };
     establish_pair_rate_target(&mut pair, effective)
 }
@@ -36426,6 +36457,62 @@ mod tests {
         assert!(!ir_zoom_reset_enabled());
         let _on = EnvGuard::set("IRLUME_IR_ZOOM_RESET", "1");
         assert!(ir_zoom_reset_enabled());
+    }
+
+    #[test]
+    fn camera_control_switches_read_settings_conf_live_with_env_precedence() {
+        let _lock = crate::testenv::env_lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-cam-settings-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = EnvGuard::set("IRLUME_CONFIG_DIR", dir.to_str().unwrap());
+        let _e1 = EnvGuard::unset("IRLUME_RGB_BLC");
+        let _e2 = EnvGuard::unset("IRLUME_RGB_FIXED_FRAMERATE");
+        let _e3 = EnvGuard::unset("IRLUME_RGB_AUTO_EXPOSURE");
+        let _e4 = EnvGuard::unset("IRLUME_RGB_ANTIFLICKER");
+        let _e5 = EnvGuard::unset("IRLUME_RGB_AUTO_FOCUS");
+        let _e6 = EnvGuard::unset("IRLUME_RGB_ZOOM_RESET");
+        let _e7 = EnvGuard::unset("IRLUME_IR_ZOOM_RESET");
+        let _e8 = EnvGuard::unset("IRLUME_PARALLEL_STREAM_START");
+
+        std::fs::write(
+            dir.join("settings.conf"),
+            concat!(
+                "rgb_blc=0\n",
+                "rgb_fixed_framerate=0\n",
+                "rgb_auto_exposure=0\n",
+                "rgb_antiflicker=0\n",
+                "rgb_auto_focus=0\n",
+                "rgb_zoom_reset=0\n",
+                "ir_zoom_reset=0\n",
+                "parallel_stream_start=sequential\n",
+            ),
+        )
+        .unwrap();
+
+        assert!(!rgb_blc_enabled());
+        assert!(!rgb_fixed_framerate_enabled());
+        assert!(!rgb_auto_exposure_enabled());
+        assert!(!rgb_antiflicker_enabled());
+        assert!(!rgb_auto_focus_enabled());
+        assert!(!rgb_zoom_reset_enabled());
+        assert!(!ir_zoom_reset_enabled());
+        assert_eq!(
+            irlume_common::settings::parallel_stream_start().as_override_token(),
+            Some("0")
+        );
+
+        // Env overrides win over settings.conf in both directions.
+        let _on_blc = EnvGuard::set("IRLUME_RGB_BLC", "1");
+        let _on_par = EnvGuard::set("IRLUME_PARALLEL_STREAM_START", "1");
+        assert!(rgb_blc_enabled());
+        assert_eq!(
+            irlume_common::settings::parallel_stream_start().as_override_token(),
+            Some("1")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

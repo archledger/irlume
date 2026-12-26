@@ -94,6 +94,7 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         | Request::LastAttempts { .. }
         | Request::IdentifyFor { .. }
         | Request::PreferencesStatus
+        | Request::SettingsStatus
         | Request::BackendStatus
         | Request::SealedStorage
         | Request::TpmReadiness

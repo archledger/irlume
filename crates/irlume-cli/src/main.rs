@@ -23,6 +23,7 @@ mod backend_systemd;
 mod bitwarden;
 mod camera_diagnostics;
 mod commands;
+mod config_cmd;
 mod consent;
 mod daemon_client;
 mod dev_tools;
@@ -228,6 +229,9 @@ fn main() -> std::process::ExitCode {
         if args.first().map(String::as_str) == Some("split") {
             return split::help();
         }
+        if args.first().map(String::as_str) == Some("config") {
+            return config_cmd::help();
+        }
         return commands::help();
     }
     if let Some(handler) = machine_handler {
@@ -261,6 +265,7 @@ fn main() -> std::process::ExitCode {
         (Some("auth"), Some("backend")) => backend_control::run_backend(&args[2..]),
         (Some("auth"), Some("consent")) => consent::run(&args[2..]),
         (Some("auth"), Some("sensor")) => sensor_policy::run(&args[2..]),
+        (Some("config"), _) => config_cmd::run(&args[1..]),
         (Some("login"), sub) => pamwire::run(sub, &args),
         (Some("logs"), sub) => logs::run(sub, &args),
         // Removed with the third-party/BYOM lane (ADR-0015): one clear line

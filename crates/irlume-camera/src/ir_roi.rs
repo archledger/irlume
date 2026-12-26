@@ -83,11 +83,11 @@ pub enum RoiApplyOutcome {
     CircuitBroken(&'static str),
 }
 
-/// Rollback valve: `IRLUME_IR_FACE_ROI=0` disables washout-only native-IR
-/// Face-AE ROI without affecting normal capture or PAD.
+/// Rollback valve: `IRLUME_IR_FACE_ROI=0` (or `ir_face_roi=0` in `settings.conf`)
+/// disables washout-only native-IR Face-AE ROI without affecting normal capture or PAD.
 #[must_use]
 pub(crate) fn ir_face_roi_enabled() -> bool {
-    !matches!(std::env::var("IRLUME_IR_FACE_ROI"), Ok(v) if v.trim() == "0")
+    irlume_common::settings::ir_face_roi_enabled()
 }
 
 /// Rollback valve: `IRLUME_RGB_ROI_RESET=0` leaves UVC 1.50
@@ -2088,6 +2088,25 @@ mod tests {
         assert!(!ir_face_roi_enabled());
         let _on = EnvGuard::set("IRLUME_IR_FACE_ROI", "1");
         assert!(ir_face_roi_enabled());
+    }
+
+    #[test]
+    fn ir_face_roi_reads_settings_conf_live_with_env_precedence() {
+        let _lock = env_lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-ir-roi-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = EnvGuard::set("IRLUME_CONFIG_DIR", dir.to_str().unwrap());
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+
+        std::fs::write(dir.join("settings.conf"), "ir_face_roi=0\n").unwrap();
+        assert!(!ir_face_roi_enabled());
+
+        let _on = EnvGuard::set("IRLUME_IR_FACE_ROI", "1");
+        assert!(ir_face_roi_enabled());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

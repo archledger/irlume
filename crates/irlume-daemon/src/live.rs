@@ -588,6 +588,7 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
         | Ping
         | Health
         | PreferencesStatus
+        | SettingsStatus
         | BackendStatus
         | SealedStorage
         | TpmReadiness

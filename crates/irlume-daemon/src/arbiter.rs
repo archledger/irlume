@@ -97,6 +97,7 @@ pub fn classify(req: &Request) -> Class {
         Ping
         | Health
         | PreferencesStatus
+        | SettingsStatus
         | BackendStatus
         | SealedStorage
         | LastAttempts { .. }

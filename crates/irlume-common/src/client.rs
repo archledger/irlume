@@ -260,6 +260,68 @@ pub fn request_poll(req: &Request) -> io::Result<Response> {
     request_with_timeouts(req, POLL_CONNECT_TIMEOUT, POLL_RW_TIMEOUT)
 }
 
+/// Provenance of a [`crate::SettingsSnapshot`] returned by [`observe_settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsOrigin {
+    /// Answered by the running `irlumed` over the Unix socket (reflects root-only
+    /// `settings.conf` and daemon-side `IRLUME_*` environment overrides).
+    Daemon,
+    /// Observed locally in this process because `irlumed` could not be reached.
+    LocalDaemonUnavailable,
+    /// Observed locally in this process because the running `irlumed` predates
+    /// `Request::SettingsStatus` (`Response::Error("bad request")`).
+    LocalOlderDaemon,
+}
+
+impl SettingsOrigin {
+    /// Canonical lowercase slug for JSON and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::LocalDaemonUnavailable => "local_daemon_unavailable",
+            Self::LocalOlderDaemon => "local_older_daemon",
+        }
+    }
+
+    /// Human-readable description of where the settings observation came from.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon observed",
+            Self::LocalDaemonUnavailable => "local observation; daemon unavailable",
+            Self::LocalOlderDaemon => {
+                "local observation; running irlumed predates settings status (restart irlumed after upgrade)"
+            }
+        }
+    }
+}
+
+/// Query `irlumed` for its non-secret settings snapshot, falling back cleanly
+/// to local observation when the daemon is unreachable or predates
+/// [`Request::SettingsStatus`].
+#[must_use]
+pub fn observe_settings() -> (crate::SettingsSnapshot, SettingsOrigin) {
+    observe_settings_with(|| request_poll(&Request::SettingsStatus))
+}
+
+fn observe_settings_with(
+    query: impl FnOnce() -> io::Result<Response>,
+) -> (crate::SettingsSnapshot, SettingsOrigin) {
+    match query() {
+        Ok(Response::SettingsStatus(snapshot)) => (snapshot, SettingsOrigin::Daemon),
+        Ok(Response::Error(msg)) if msg == "bad request" => (
+            crate::SettingsSnapshot::observe(),
+            SettingsOrigin::LocalOlderDaemon,
+        ),
+        _ => (
+            crate::SettingsSnapshot::observe(),
+            SettingsOrigin::LocalDaemonUnavailable,
+        ),
+    }
+}
+
 /// Send `req`, allowing `rw_timeout` for the reply (e.g. a longer budget for an
 /// unseal that does a full camera capture + liveness + match first).
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
@@ -2155,5 +2217,46 @@ mod cancellation_tests {
             .take(MAX_RESPONSE_BYTES),
         );
         assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn observe_settings_uses_daemon_and_falls_back_on_older_or_unavailable_daemon() {
+        let daemon_snap = crate::SettingsSnapshot {
+            schema_version: crate::SETTINGS_SNAPSHOT_SCHEMA,
+            file_state: crate::SettingsFileState::Readable,
+            settings: vec![],
+        };
+        let (got, origin) =
+            observe_settings_with(|| Ok(Response::SettingsStatus(daemon_snap.clone())));
+        assert_eq!(origin, SettingsOrigin::Daemon);
+        assert_eq!(got, daemon_snap);
+
+        let _g = crate::testenv::lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-client-settings-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("IRLUME_CONFIG_DIR");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        let (got_old, origin_old) =
+            observe_settings_with(|| Ok(Response::Error("bad request".into())));
+        assert_eq!(origin_old, SettingsOrigin::LocalOlderDaemon);
+        assert_eq!(got_old.settings.len(), crate::ALL_SETTINGS.len());
+
+        let (got_err, origin_err) = observe_settings_with(|| {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "not running",
+            ))
+        });
+        assert_eq!(origin_err, SettingsOrigin::LocalDaemonUnavailable);
+        assert_eq!(got_err.settings.len(), crate::ALL_SETTINGS.len());
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+            None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

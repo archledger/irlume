@@ -11,7 +11,30 @@ use std::process::ExitCode;
 
 pub(crate) const WARNING: &str = "EXPERIMENTAL: IR-only omits RGB and cross-spectrum evidence. It is not qualified for authentication assurance. Missing prerequisites use password fallback; no silent RGB fallback is permitted.";
 
+pub(crate) const READINESS_NOTE: &str = "Readiness is not established. Check `irlume auth sensor preflight`; face may fall back to password. PAM wiring, camera scheduling and consent settings are unchanged.";
+
 pub(crate) const PAIRED_SUPPORT_NOTE: &str = "Paired camera support does not establish experimental IR-only readiness; check `irlume auth sensor preflight`.";
+
+/// Persist `face_sensor_policy` under `settings.conf`'s exclusive lock while
+/// refusing to overwrite an unreadable or malformed policy line. Shared by
+/// `irlume auth sensor` and `irlume config set face_sensor_policy`.
+pub(crate) fn write_policy(selected: Policy) -> std::io::Result<()> {
+    let _lock = config::lock_exclusive("settings.conf")?;
+    if matches!(
+        config::observe_face_sensor_policy(),
+        State::Unreadable | State::Invalid
+    ) {
+        return Err(std::io::Error::other("settings cannot be safely updated"));
+    }
+    config::write_kv(
+        "settings.conf",
+        "face_sensor_policy",
+        match selected {
+            Policy::Dual => "dual",
+            Policy::IrOnlyExperimental => "ir-only-experimental",
+        },
+    )
+}
 
 fn target_issue_message(issue: Option<irlume_common::IrTargetIssue>) -> &'static str {
     use irlume_common::IrTargetIssue as Issue;
@@ -93,29 +116,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("[sensor] changing the machine-wide sensor policy requires root");
         return ExitCode::FAILURE;
     }
-    let update = || -> std::io::Result<()> {
-        let _lock = config::lock_exclusive("settings.conf")?;
-        if matches!(
-            config::observe_face_sensor_policy(),
-            State::Unreadable | State::Invalid
-        ) {
-            return Err(std::io::Error::other("settings cannot be safely updated"));
-        }
-        config::write_kv(
-            "settings.conf",
-            "face_sensor_policy",
-            match selected {
-                Policy::Dual => "dual",
-                Policy::IrOnlyExperimental => "ir-only-experimental",
-            },
-        )
-    };
-    if update().is_err() {
+    if write_policy(selected).is_err() {
         eprintln!("[sensor] could not update settings.conf; inspect unreadable or invalid settings before changing the policy");
         return ExitCode::FAILURE;
     }
     println!("[sensor] saved: {}", state_label(State::Explicit(selected)));
-    println!("Readiness is not established. Check `irlume auth sensor preflight`; face may fall back to password. PAM wiring, camera scheduling and consent settings are unchanged.");
+    println!("{READINESS_NOTE}");
     if selected == Policy::IrOnlyExperimental {
         println!("{WARNING}");
     }

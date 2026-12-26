@@ -9635,3 +9635,475 @@ fn doctor_and_status_report_persistent_debug_tracing() {
     let (_, out, err) = in_namespace(&["status"]);
     assert!(out.contains("debug tracing : ON"), "{out} {err}");
 }
+
+#[test]
+fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
+    use irlume_common::settings::{
+        SettingApplyMode, SettingCategory, SettingKey, SettingObservation, SettingSafety,
+        SettingSection, SettingSource, SettingValueKindWire, SettingsFileState, SettingsSnapshot,
+        ALL_SETTINGS, SETTINGS_SNAPSHOT_SCHEMA,
+    };
+
+    // 1. Daemon answers SettingsStatus even when local settings.conf is unreadable.
+    let sb = Sandbox::new("config-daemon-read");
+    std::fs::create_dir(sb.path("cfg/settings.conf")).unwrap();
+    let mut daemon_settings: Vec<SettingObservation> = ALL_SETTINGS
+        .iter()
+        .map(|def| SettingObservation {
+            key: def.name.to_owned(),
+            section: def.section(),
+            category: def.category,
+            value_kind: def.value_kind.wire_kind(),
+            apply_mode: def.apply_mode,
+            safety: def.safety,
+            env_var: def.env_var.map(str::to_owned),
+            active_env_var: None,
+            source: SettingSource::Default,
+            effective_value: def.default_value.map(str::to_owned),
+            file_value: None,
+            file_invalid: false,
+            default_value: def.default_value.map(str::to_owned),
+            env_overridden: false,
+            fail_closed: false,
+        })
+        .collect();
+    let blc = daemon_settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::RgbBlc.as_str())
+        .unwrap();
+    blc.source = SettingSource::EnvOverride;
+    blc.active_env_var = Some("IRLUME_RGB_BLC".into());
+    blc.effective_value = Some("0".into());
+    blc.file_value = Some("1".into());
+    blc.env_overridden = true;
+
+    let snap = SettingsSnapshot {
+        schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+        file_state: SettingsFileState::Readable,
+        settings: daemon_settings,
+    };
+    let served = snap.clone();
+    let requests = serve(&sock(&sb), move |req| {
+        assert!(matches!(req, Request::SettingsStatus));
+        Response::SettingsStatus(served.clone())
+    });
+
+    let (code, out, err) = run(&mut sb.cmd(&["config", "list", "--json"]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(err.is_empty(), "json mode keeps stderr clean: {err}");
+    let doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(doc["schema_version"], SETTINGS_SNAPSHOT_SCHEMA);
+    assert_eq!(doc["origin"], "daemon");
+    assert_eq!(doc["file_state"], "readable");
+    assert_eq!(doc["section"], "all");
+    assert_eq!(doc["settings"].as_array().unwrap().len(), 20);
+
+    // Filter by --section camera (13 keys) and --section settings (7 keys).
+    let (code, cam_out, err) =
+        run(&mut sb.cmd(&["config", "list", "--section", "camera", "--json"]));
+    assert_eq!(code, 0, "{cam_out} {err}");
+    let cam_doc: serde_json::Value = serde_json::from_str(cam_out.trim()).unwrap();
+    assert_eq!(cam_doc["section"], "camera");
+    assert_eq!(cam_doc["settings"].as_array().unwrap().len(), 13);
+
+    let (code, set_out, err) =
+        run(&mut sb.cmd(&["config", "list", "--section=settings", "--json"]));
+    assert_eq!(code, 0, "{set_out} {err}");
+    let set_doc: serde_json::Value = serde_json::from_str(set_out.trim()).unwrap();
+    assert_eq!(set_doc["section"], "settings");
+    assert_eq!(set_doc["settings"].as_array().unwrap().len(), 7);
+
+    // `config get rgb_blc --json` returns daemon-observed env override.
+    let (code, get_out, err) = run(&mut sb.cmd(&["config", "get", "rgb_blc", "--json"]));
+    assert_eq!(code, 0, "{get_out} {err}");
+    let get_doc: serde_json::Value = serde_json::from_str(get_out.trim()).unwrap();
+    assert_eq!(get_doc["origin"], "daemon");
+    assert_eq!(get_doc["setting"]["key"], "rgb_blc");
+    assert_eq!(get_doc["setting"]["source"], "env_override");
+    assert_eq!(get_doc["setting"]["active_env_var"], "IRLUME_RGB_BLC");
+    assert_eq!(get_doc["setting"]["effective_value"], "0");
+    assert_eq!(get_doc["setting"]["file_value"], "1");
+
+    // Human `config get` shows detailed metadata.
+    let (code, human_get, err) = run(&mut sb.cmd(&["config", "get", "rgb_blc"]));
+    assert_eq!(code, 0, "{human_get} {err}");
+    assert!(
+        human_get.contains("daemon observed") && human_get.contains("IRLUME_RGB_BLC"),
+        "{human_get}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 5);
+
+    // 2. Older daemon returning Error("bad request") falls back to local observation.
+    let sb_old = Sandbox::new("config-older-daemon");
+    std::fs::write(sb_old.path("cfg/settings.conf"), "grace_ms=4500\n").unwrap();
+    let _old_reqs = serve(&sock(&sb_old), |req| {
+        assert!(matches!(req, Request::SettingsStatus));
+        Response::Error("bad request".into())
+    });
+    let (code, out, err) = run(sb_old
+        .cmd(&["config", "get", "grace_ms", "--json"])
+        .env_remove("IRLUME_GRACE_MS"));
+    assert_eq!(code, 0, "{out} {err}");
+    let old_doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(old_doc["origin"], "local_older_daemon");
+    assert_eq!(old_doc["setting"]["source"], "file");
+    assert_eq!(old_doc["setting"]["effective_value"], "4500");
+
+    // Ensure unused imports stay exercised via typed values.
+    assert_eq!(SettingCategory::CameraRgb.section(), SettingSection::Camera);
+    assert_eq!(SettingApplyMode::Live.as_str(), "live");
+    assert_eq!(SettingSafety::Standard, SettingSafety::default());
+    assert_eq!(SettingValueKindWire::Bool, SettingValueKindWire::default());
+}
+
+#[test]
+fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
+    let sb = Sandbox::new("config-writes");
+
+    // Invalid key and invalid value exit 2 without touching settings.conf.
+    for bad in [
+        vec!["config", "get", "not_a_key"],
+        vec!["config", "set", "not_a_key", "1"],
+        vec!["config", "set", "ir_face_roi_proactive", "1"],
+        vec!["config", "set", "rgb_blc", "maybe"],
+        vec!["config", "set", "grace_ms", "60001"],
+        vec!["config", "set", "grace_ms", "-5"],
+        vec!["config", "set", "profile_rgb_format", "false"],
+        vec!["config", "set", "parallel_stream_start", "fast"],
+        vec!["config", "set", "face_sensor_policy", "ir-only"],
+        vec!["config", "reset"],
+        vec!["config", "reset", "rgb_blc", "--all"],
+        vec!["config", "reset", "--section", "all"],
+    ] {
+        let (code, _, _) = run(&mut sb.cmd(&bad));
+        assert_eq!(code, 2, "{bad:?}");
+        assert!(!sb.path("cfg/settings.conf").exists(), "{bad:?}");
+    }
+
+    // Security-impacting changes require --yes (exit 2, no write even as root).
+    for guarded in [
+        vec!["config", "set", "privileged_face_consent", "0"],
+        vec![
+            "config",
+            "set",
+            "face_sensor_policy",
+            "ir-only-experimental",
+        ],
+        vec!["config", "set", "allow_external_split_cameras", "1"],
+        vec!["config", "set", "ignore_lid_state", "1"],
+        vec!["config", "set", "privileged_grouped_pad_evidence", "0"],
+        vec!["config", "set", "forbid_external_cameras", "0"],
+        vec!["config", "set", "enforce_biopolicy", "0"],
+        vec!["config", "reset", "forbid_external_cameras"],
+        vec!["config", "reset", "enforce_biopolicy"],
+        vec!["config", "reset", "--section", "camera"],
+        vec!["config", "reset", "--all"],
+    ] {
+        let (code, _, err) = run(&mut sb.isolated_root_cmd(&guarded, &[]));
+        assert_eq!(code, 2, "{guarded:?}: {err}");
+        assert!(err.contains("--yes"), "{guarded:?}: {err}");
+        assert!(!sb.path("cfg/settings.conf").exists(), "{guarded:?}");
+    }
+
+    // Non-root set prints clear sudo guidance and does not write.
+    if !is_root() {
+        let (code, _, err) = run(&mut sb.cmd(&["config", "set", "rgb_blc", "0"]));
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("sudo irlume config set rgb_blc 0"),
+            "expected sudo hint: {err}"
+        );
+        assert!(!sb.path("cfg/settings.conf").exists());
+    }
+
+    // Root writes: seed comments and unrelated keys, then verify canonical writes,
+    // restart notices, pam_irlume+irlumed note, and comment/key preservation on reset.
+    let seed = "# keep comment\nsplit_camera_pairs=experimental\npad_vit=0\n";
+    std::fs::write(sb.path("cfg/settings.conf"), seed).unwrap();
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "rgb_blc", "off"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved rgb_blc=0"), "{out}");
+    assert!(out.contains("no daemon restart required"), "{out}");
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "model_cache", "0"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("sudo systemctl restart irlumed"),
+        "model_cache must tell operator to restart irlumed: {out}"
+    );
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "ignore_lid_state", "1", "--yes"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("D-Bus monitor") && out.contains("sudo systemctl restart irlumed"),
+        "ignore_lid_state must explain live check + D-Bus monitor restart: {out}"
+    );
+
+    let (code, out, err) = run(&mut sb.isolated_root_cmd(
+        &["config", "set", "privileged_face_consent", "0", "--yes"],
+        &[],
+    ));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("pam_irlume") && out.contains("irlumed"),
+        "privileged_face_consent must retain pam_irlume + irlumed agreement note: {out}"
+    );
+
+    let (code, out, err) = run(&mut sb.isolated_root_cmd(
+        &[
+            "config",
+            "set",
+            "face_sensor_policy",
+            "ir-only-experimental",
+            "--yes",
+        ],
+        &[],
+    ));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("Readiness is not established") && out.contains("EXPERIMENTAL: IR-only"),
+        "face_sensor_policy must enforce sensor_policy readiness/warning notes: {out}"
+    );
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "grace_ms", "8000"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+
+    let saved = std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap();
+    for expected in [
+        "# keep comment",
+        "split_camera_pairs=experimental",
+        "pad_vit=0",
+        "rgb_blc=0",
+        "model_cache=0",
+        "ignore_lid_state=1",
+        "privileged_face_consent=0",
+        "face_sensor_policy=ir-only-experimental",
+        "grace_ms=8000",
+    ] {
+        assert!(
+            saved.contains(expected),
+            "missing {expected:?} in:\n{saved}"
+        );
+    }
+
+    // Reset single key (no --yes needed for grace_ms) and bulk reset with --yes.
+    let (code, out, err) = run(&mut sb.isolated_root_cmd(&["config", "reset", "grace_ms"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("15000") && out.contains("10000"), "{out}");
+    let after_grace = std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap();
+    assert!(!after_grace.contains("grace_ms="), "{after_grace}");
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "reset", "--all", "--yes"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("sudo systemctl restart irlumed"), "{out}");
+    assert!(
+        out.contains("pam_irlume") && out.contains("irlumed"),
+        "bulk reset covering privileged_face_consent must print pam_irlume + irlumed agreement note: {out}"
+    );
+    let after_all = std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap();
+    assert_eq!(
+        after_all, seed,
+        "reset --all must preserve comments and unrelated keys verbatim"
+    );
+
+    // face_sensor_policy gate parity: malformed line refuses both set and reset.
+    let malformed = "face_sensor_policy: ir-only-experimental\nrgb_blc=0\n";
+    std::fs::write(sb.path("cfg/settings.conf"), malformed).unwrap();
+    let (code, _, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "face_sensor_policy", "dual"], &[]));
+    assert_ne!(code, 0, "must refuse malformed face_sensor_policy: {err}");
+    assert_eq!(
+        std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+        malformed
+    );
+    let (code, _, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "reset", "face_sensor_policy"], &[]));
+    assert_ne!(
+        code, 0,
+        "reset must refuse malformed face_sensor_policy: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+        malformed
+    );
+
+    // allow_external_split_cameras strict-key parity: malformed and duplicate
+    // lines must refuse both set and reset without mutating settings.conf.
+    for bad_split in [
+        "allow_external_split_cameras: 1\nrgb_blc=0\n",
+        "allow_external_split_cameras=1\nallow_external_split_cameras=0\n",
+    ] {
+        std::fs::write(sb.path("cfg/settings.conf"), bad_split).unwrap();
+        let (code, _, err) =
+            run(&mut sb
+                .isolated_root_cmd(&["config", "set", "allow_external_split_cameras", "0"], &[]));
+        assert_ne!(
+            code, 0,
+            "set must refuse malformed/duplicate allow_external_split_cameras ({bad_split:?}): {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+            bad_split
+        );
+        let (code, _, err) =
+            run(&mut sb
+                .isolated_root_cmd(&["config", "reset", "allow_external_split_cameras"], &[]));
+        assert_ne!(
+            code, 0,
+            "reset must refuse malformed/duplicate allow_external_split_cameras ({bad_split:?}): {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+            bad_split
+        );
+        let (code, _, err) =
+            run(&mut sb.isolated_root_cmd(&["config", "reset", "--all", "--yes"], &[]));
+        assert_ne!(
+            code, 0,
+            "reset --all must refuse malformed/duplicate allow_external_split_cameras ({bad_split:?}): {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+            bad_split
+        );
+    }
+
+    // config get under active env override still reports invalid or unreadable
+    // settings.conf accurately instead of claiming "(not set in settings.conf)".
+    std::fs::write(sb.path("cfg/settings.conf"), "rgb_blc=not_a_bool\n").unwrap();
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "get", "rgb_blc"], &[])
+        .env("IRLUME_RGB_BLC", "0"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("saved file  : invalid in settings.conf"),
+        "expected invalid file notice under env override: {out}"
+    );
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "get", "rgb_blc", "--json"], &[])
+        .env("IRLUME_RGB_BLC", "0"));
+    assert_eq!(code, 0, "{out} {err}");
+    let get_invalid_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(get_invalid_json["setting"]["source"], "env_override");
+    assert_eq!(get_invalid_json["setting"]["file_invalid"], true);
+    assert!(get_invalid_json["setting"].get("file_value").is_none());
+
+    std::fs::remove_file(sb.path("cfg/settings.conf")).unwrap();
+    std::fs::create_dir(sb.path("cfg/settings.conf")).unwrap();
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "get", "rgb_blc"], &[])
+        .env("IRLUME_RGB_BLC", "0"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("saved file  : unknown (settings.conf unreadable)"),
+        "expected unreadable file notice under env override: {out}"
+    );
+    std::fs::remove_dir(sb.path("cfg/settings.conf")).unwrap();
+
+    // Local env override warning on set.
+    std::fs::write(sb.path("cfg/settings.conf"), "# clean\n").unwrap();
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "set", "rgb_blc", "0"], &[])
+        .env("IRLUME_RGB_BLC", "1"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        err.contains("warning: local environment variable IRLUME_RGB_BLC"),
+        "expected local env warning: {err}"
+    );
+}
+
+#[test]
+fn config_set_refuses_nixos_readonly_symlink_with_declarative_guidance() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sb = Sandbox::new("config-nixos-ro");
+    let os_rel = sb.path("nixos-os-release");
+    std::fs::write(&os_rel, "NAME=NixOS\nID=nixos\n").unwrap();
+    let store_target = sb.path("nix-store-settings.conf");
+    std::fs::write(&store_target, "rgb_blc=1\n").unwrap();
+    std::fs::set_permissions(&store_target, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&store_target, sb.path("cfg/settings.conf")).unwrap();
+
+    let (code, _, err) = run(sb
+        .isolated_root_cmd(&["config", "set", "rgb_blc", "0"], &[])
+        .env("IRLUME_OS_RELEASE", &os_rel));
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("NixOS") && err.contains("environment.etc") && err.contains("NIXOS.md"),
+        "expected declarative NixOS guidance: {err}"
+    );
+    assert_eq!(
+        std::fs::read_link(sb.path("cfg/settings.conf")).unwrap(),
+        store_target
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_target).unwrap(),
+        "rgb_blc=1\n"
+    );
+}
+
+#[test]
+fn config_set_warns_when_running_daemon_env_override_masks_saved_value() {
+    use irlume_common::settings::{
+        SettingKey, SettingObservation, SettingSource, SettingsFileState, SettingsSnapshot,
+        ALL_SETTINGS, SETTINGS_SNAPSHOT_SCHEMA,
+    };
+
+    let sb = Sandbox::new("config-daemon-env-warn");
+    let mut entries: Vec<SettingObservation> = ALL_SETTINGS
+        .iter()
+        .map(|def| SettingObservation {
+            key: def.name.to_owned(),
+            section: def.section(),
+            category: def.category,
+            value_kind: def.value_kind.wire_kind(),
+            apply_mode: def.apply_mode,
+            safety: def.safety,
+            env_var: def.env_var.map(str::to_owned),
+            active_env_var: None,
+            source: SettingSource::Default,
+            effective_value: def.default_value.map(str::to_owned),
+            file_value: None,
+            file_invalid: false,
+            default_value: def.default_value.map(str::to_owned),
+            env_overridden: false,
+            fail_closed: false,
+        })
+        .collect();
+    let blc = entries
+        .iter_mut()
+        .find(|s| s.key == SettingKey::RgbBlc.as_str())
+        .unwrap();
+    blc.source = SettingSource::EnvOverride;
+    blc.active_env_var = Some("IRLUME_RGB_BLC".into());
+    blc.effective_value = Some("1".into());
+    blc.file_value = Some("0".into());
+    blc.env_overridden = true;
+
+    let snap = SettingsSnapshot {
+        schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+        file_state: SettingsFileState::Readable,
+        settings: entries,
+    };
+    let _reqs = serve(&sock(&sb), move |req| {
+        assert!(matches!(req, Request::SettingsStatus));
+        Response::SettingsStatus(snap.clone())
+    });
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["config", "set", "rgb_blc", "0"], &[])
+        .env_remove("IRLUME_RGB_BLC"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        err.contains("running irlumed currently applies")
+            && err.contains("IRLUME_RGB_BLC")
+            && err.contains("sudo systemctl edit irlumed"),
+        "expected daemon env override warning: {err}"
+    );
+}

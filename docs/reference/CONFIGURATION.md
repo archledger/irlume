@@ -8,7 +8,7 @@ Configuration files are root-owned. The `key=value` files allow `#` comments. Se
 
 | File | Purpose | Managed by |
 |---|---|---|
-| `/etc/irlume/settings.conf` | Machine-wide authentication policies (detailed below) | `irlume auth sensor`, `irlume split experimental`, `irlume auth consent`, TUI Settings |
+| `/etc/irlume/settings.conf` | Machine-wide authentication policies and camera tuning (detailed below) | `irlume config`, `irlume auth sensor`, `irlume split experimental`, `irlume auth consent`, TUI Settings |
 | `/etc/irlume/cameras.conf` | Pinned RGB+IR pair (`rgb=`, `ir=`, `rgb_id=`, `ir_id=` as `vid:pid[:serial]`) and split-pair selection keys | `sudo irlume set-cameras`, `sudo irlume split`, TUI Cameras |
 | `/etc/irlume/inference-backend-v1.json` | Machine-wide inference backend and generation; absence selects Hybrid (do not hand-edit; [ADR-0043](../architecture/adr/0043-machine-wide-inference-backend.md)) | `sudo irlume auth backend set` |
 | `/etc/irlume/inference-backend-writer.lock`, `inference-backend-engine.lock` | Root-only (`0600`) locks for backend changes and engine lifetime; never delete a held lock ([ADR-0043](../architecture/adr/0043-machine-wide-inference-backend.md)) | Administrator command and `irlumed` |
@@ -19,17 +19,58 @@ Configuration files are root-owned. The `key=value` files allow `#` comments. Se
 
 ### `/etc/irlume/settings.conf` keys
 
-| Key | Behavior | Default |
-|---|---|---|
-| `face_sensor_policy` | Set `ir-only-experimental` to opt into experimental IR-only login. Absence selects dual RGB+IR; malformed or unreadable values fail closed to password. | dual (absent) |
-| `privileged_face_consent` | Set `0` to waive the literal `yes` confirmation on privileged services (`sudo`, `su`, `doas`, polkit). Unreadable or malformed files keep confirmation enabled. | on (`1`) |
-| `privileged_grouped_pad_evidence` | Allows privileged services to use grouped sequential or managed concurrent PAD collection and the login grace window. Any value other than `1`/`true`/`yes`/`on`, or an unreadable file, reads as off. Explicit `IRLUME_GRACE_MS` overrides the window. | on (since 0.15) |
-| `split_camera_pairs` | Set `experimental` (`sudo irlume split experimental on --yes`) to enable split camera pairs, read once at `irlumed` start. Absent or `off` keeps split pairs disabled silently; any other value, a malformed line, or an unreadable file keeps them disabled with a startup warning. | off |
-| `allow_external_split_cameras` | Set `1` to allow split pairs on cameras not reported as `removable: fixed`. Any non-affirmative value keeps built-in only. | off |
-| `enforce_biopolicy` | Set `1` to opt into operation-class gating. | off |
-| `forbid_external_cameras` | Set `1` to restrict face authentication to cameras the kernel reports as `removable: fixed` (`removable: unknown` fails closed to password). | off |
-| `pad_vit`, `pad_ir` | Set `0` for password-only diagnostics (same as `IRLUME_PAD_VIT=0`, `IRLUME_PAD_IR=0`); disabling a required cue never waives it. | on |
-| `model_cache` | Set `0` to disable the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` and load heavy models in memory (same as `IRLUME_MODEL_CACHE=0`, [ADR-0047](../architecture/adr/0047-host-local-prepacked-onnx-cache.md)). Ignored under LiteRT. | on |
+Precedence for every key that also supports an environment variable is always **`IRLUME_*` environment override > `/etc/irlume/settings.conf` > built-in default**. Keys marked **live** take effect on the next camera open or authentication attempt without restarting `irlumed`.
+
+| Key | Section | Env override | Behavior | Default | Apply |
+|---|---|---|---|---|---|
+| `rgb_blc` | `camera` | `IRLUME_RGB_BLC` | Set `0` to leave `V4L2_CID_BACKLIGHT_COMPENSATION` untouched during RGB sessions. | `1` (on) | live |
+| `rgb_fixed_framerate` | `camera` | `IRLUME_RGB_FIXED_FRAMERATE` | Set `0` to leave `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched during RGB sessions. | `1` (on) | live |
+| `rgb_auto_exposure` | `camera` | `IRLUME_RGB_AUTO_EXPOSURE` | Set `0` to leave `V4L2_CID_EXPOSURE_AUTO` untouched during RGB sessions. | `1` (on) | live |
+| `rgb_antiflicker` | `camera` | `IRLUME_RGB_ANTIFLICKER` | Set `0` to leave `V4L2_CID_POWER_LINE_FREQUENCY` untouched during RGB sessions. | `1` (on) | live |
+| `rgb_auto_focus` | `camera` | `IRLUME_RGB_AUTO_FOCUS` | Set `0` to leave `V4L2_CID_FOCUS_AUTO` untouched during RGB sessions. | `1` (on) | live |
+| `rgb_zoom_reset` | `camera` | `IRLUME_RGB_ZOOM_RESET` | Set `0` to leave `V4L2_CID_ZOOM_ABSOLUTE` untouched during RGB sessions. | `1` (on) | live |
+| `profile_rgb_format` | `camera` | `IRLUME_PROFILE_RGB_FORMAT` | `auto` honors shipped schema-v2 `[capture].preferred_rgb_format` preferences; `ignore` (or `0`) skips them and falls through to automatic USB 2.0 `NV12` / compiled order. | `auto` | live |
+| `ir_face_roi` | `camera` | `IRLUME_IR_FACE_ROI` | Set `0` to disable reactive washout-only native-IR UVC 1.50 Face-AE ROI on Linux `>= 6.15` ([ADR-0048](../architecture/adr/0048-washout-only-ir-face-roi.md)). | `1` (on) | live |
+| `ir_zoom_reset` | `camera` | `IRLUME_IR_ZOOM_RESET` | Set `0` to leave `V4L2_CID_ZOOM_ABSOLUTE` untouched during IR sessions. | `1` (on) | live |
+| `ir_ambient_subtract` | `camera` | `IRLUME_IR_AMBIENT_SUBTRACT` | Set `1` to enable experimental motion-compensated lit-minus-ambient IR subtraction; re-enroll after toggling. | `0` (off) | live |
+| `forbid_external_cameras` | `camera` | `IRLUME_FORBID_EXTERNAL_CAMERAS` (legacy `IRLUME_CAMERA_REQUIRE_FIXED=1`) | Set `1` to restrict face authentication to cameras the kernel reports as `removable: fixed` (`removable: unknown` fails closed to password). | `0` (off) | live |
+| `ignore_lid_state` | `camera` | `IRLUME_IGNORE_LID_STATE` | Set `1` to ignore `systemd-logind` `LidClosed` state (escape hatch for faulty ACPI lid switches). Checked live per request; restart `irlumed` so the persistent D-Bus monitor startup posture matches. | `0` (off) | restart recommended |
+| `parallel_stream_start` | `camera` | `IRLUME_PARALLEL_STREAM_START` | Paired RGB+IR stream activation order: `auto` (distinct endpoints parallel, BRIO IR-first, profile opt-out respected), `sequential` (`0`, forces RGB-first), or `parallel` (`1`, forces parallel with RGB-first fallback on non-split, non-blocklisted pairs). | `auto` | live |
+| `face_sensor_policy` | `settings` | none | Set `ir-only-experimental` to opt into experimental IR-only login. Absence selects `dual`; malformed or unreadable values fail closed to password. | `dual` | live |
+| `privileged_face_consent` | `settings` | `IRLUME_PRIVILEGED_FACE_CONSENT` | Set `0` to waive the literal `yes` confirmation on privileged services (`sudo`, `su`, `doas`, polkit). Both `pam_irlume` and `irlumed` evaluate this policy and must agree. Unreadable or malformed files keep confirmation enabled. | `1` (on) | live |
+| `enforce_biopolicy` | `settings` | `IRLUME_ENFORCE_BIOPOLICY` | Set `1` to opt into operation-class gating. | `0` (off) | live |
+| `privileged_grouped_pad_evidence` | `settings` | `IRLUME_PRIVILEGED_GROUPED_PAD` | Allows privileged services to use grouped sequential or managed concurrent PAD collection and the login grace window. Any value other than `1`/`true`/`yes`/`on`, or an unreadable file, reads as off. Explicit `grace_ms` / `IRLUME_GRACE_MS` overrides the window. | `1` (on, since 0.15) | live |
+| `allow_external_split_cameras` | `settings` | none | Set `1` to allow split pairs on cameras not reported as `removable: fixed`. Any non-affirmative, malformed, or unreadable value keeps built-in only. | `0` (off) | live |
+| `grace_ms` | `settings` | `IRLUME_GRACE_MS` | Explicit authentication admission window override (`0` to `60000` ms; `0` keeps legacy single-attempt behavior). Absent or reset restores per-service defaults (`15000` ms login/lock, `10000` ms privileged). | unset (per-service) | live |
+| `model_cache` | `settings` | `IRLUME_MODEL_CACHE` | Set `0` to disable the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` and load heavy models in memory ([ADR-0047](../architecture/adr/0047-host-local-prepacked-onnx-cache.md)). Ignored under LiteRT. | `1` (on) | restart required |
+| `split_camera_pairs` | unmanaged by `config` | none | Set `experimental` (`sudo irlume split experimental on --yes`) to enable split camera pairs, read once at `irlumed` start. Absent or `off` keeps split pairs disabled silently; any other value, a malformed line, or an unreadable file keeps them disabled with a startup warning. | `off` | restart required |
+| `pad_vit`, `pad_ir` | unmanaged by `config` | `IRLUME_PAD_VIT`, `IRLUME_PAD_IR` | Set `0` for password-only diagnostics; disabling a required cue never waives it. | `1` (on) | restart required |
+
+### Managing settings with `irlume config`
+
+Use `irlume config` to inspect or update any of the 20 registered keys above without hand-editing `/etc/irlume/settings.conf`:
+
+```sh
+irlume config list                                   # all 20 settings (queries irlumed first)
+irlume config list --section camera                  # camera lighting, IR, and hardware policy
+irlume config list --section settings --json         # deterministic single-line JSON output
+irlume config get grace_ms                           # detailed view for one key
+sudo irlume config set rgb_blc 0                     # saves canonical value atomically (0600)
+sudo irlume config set grace_ms 8000                 # bounded integer 0..=60000 ms
+sudo irlume config reset grace_ms                    # removes key to restore per-service default
+sudo irlume config reset --section camera --yes      # removes saved camera keys; preserves comments
+sudo irlume config reset --all --yes                 # removes all 20 registered keys only
+```
+
+Operational rules:
+
+- **Non-root observation:** `list` and `get` query `irlumed` over the Unix socket first (camera-free, non-secret), so ordinary users see root-only `settings.conf` values and daemon-side `IRLUME_*` environment overrides accurately. When `irlumed` is unreachable or predates `SettingsStatus`, the CLI falls back to local observation and records the `origin` (`daemon`, `local_daemon_unavailable`, or `local_older_daemon`).
+- **Security confirmation (`--yes`):** Weakening a security protection or entering an experimental sensor policy (`privileged_face_consent=0`, `face_sensor_policy=ir-only-experimental`, `allow_external_split_cameras=1`, `ignore_lid_state=1`, `privileged_grouped_pad_evidence=0`, `forbid_external_cameras=0`, `enforce_biopolicy=0`), resetting a hardening key (`forbid_external_cameras`, `enforce_biopolicy`), or running a bulk reset (`--section`, `--all`) requires `--yes`.
+- **`face_sensor_policy` parity:** `irlume config set face_sensor_policy ir-only-experimental --yes` executes the same consent, root, lock, and malformed-policy refusal checks as `irlume auth sensor ir-only --yes`.
+- **Override and restart notices:** If a local or daemon-observed `IRLUME_*` environment variable masks a saved key, `set` and `reset` print a warning naming the active variable. Changes to `model_cache` require `sudo systemctl restart irlumed`; changes to `ignore_lid_state` apply live on checks and recommend restarting `irlumed` for the persistent D-Bus monitor.
+- **Declarative systems (NixOS):** If `/etc/irlume/settings.conf` is a symlink into `/nix/store` or a read-only/NixOS-managed path, `set` and `reset` refuse cleanly with declarative-config guidance ([NIXOS.md](../user/NIXOS.md)) instead of failing with raw `EROFS`.
+- **Preservation:** Atomic writes and removals (`set` and `reset`) preserve `#` comments and unrelated keys such as `split_camera_pairs`, `pad_vit`, and `pad_ir`, and refuse to overwrite unreadable files or dangling symlinks.
+- **JSON shape:** `irlume config list --json` emits `{"schema_version":1,"origin":...,"file_state":...,"section":...,"settings":[...]}` and `irlume config get <key> --json` emits `{"schema_version":1,"origin":...,"file_state":...,"setting":{...}}`. Only canonical validated values are emitted; raw unvalidated text, secrets, and host paths are never included.
 
 Legacy keys `third_party_pad` and `third_party_recognizer` are ignored with a startup notice ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)). Head-gesture keys are retired and ignored (see [Head-gesture removal](../architecture/HEAD-GESTURE-REMOVAL.md)).
 
@@ -88,7 +129,7 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 | `IRLUME_ADAPTIVE_IR_FLUSH` | Set `0` to keep the fixed 5-frame IR startup flush on warm amortized probes instead of skipping it after an unparked, drop-free cold full 30-delta fill proved frames `0..=5` meet the IR rate floor ([ADR-0021](../architecture/adr/0021-rate-evidence-amortization.md#amendment-2026-12-24-empirical-zero-transient-ir-startup-flush-on-warm-probes)). Also disabled when `IRLUME_RATE_AMORTIZATION=0`. | on |
 | `IRLUME_PARALLEL_STREAM_START` | Defaults to concurrent RGB and IR stream activation (`ParallelWithRgbFallback`) on non-split UVC pairs with distinct streaming endpoints, and to IR-first `VIDIOC_STREAMON` (`IrBeforeRgbWithFallback`) on fd-bound Logitech BRIO (`046d:085e`) shared VideoControl pairs, with automatic one-shot RGB-first fallback and process-local blocklisting on recoverable UVC startup errors. A first-frame watchdog expiry (`IRLUME_FIRST_FRAME_TIMEOUT_MS`) is not one of them: the request fails without fallback or blocklisting, so a pair that stays silent only when both streams start together can time out again on later requests. Set `0` to force RGB-first startup unconditionally, for example on such an order-sensitive pair (the watchdog stays on; the capture schedule does not change); set `1` to force `ParallelWithRgbFallback` on non-split pairs without distinct USB descriptor context or on BRIO ([ADR-0021](../architecture/adr/0021-rate-evidence-amortization.md#amendment-2026-12-19-default-parallel-pair-startup-for-distinct-streaming-endpoints), [amendment 2026-12-20](../architecture/adr/0021-rate-evidence-amortization.md#amendment-2026-12-20-first-frame-watchdog-expiry-ends-parallel-startup), [amendment 2026-12-23](../architecture/adr/0021-rate-evidence-amortization.md#amendment-2026-12-23-fd-scoped-ir-first-streamon-for-logitech-brio-paired-rate-startup)). | on (distinct UVC pairs; BRIO IR-first) |
 | `IRLUME_USB2_BANDWIDTH_NV12` | Set `0` to disable automatic uncompressed `NV12` preference on unqualified USB 2.0 composite RGB+IR cameras whose passive UVC descriptors show `YUYV + IR` above the conservative `3,072 B/uframe` pair threshold (one High-Speed isochronous endpoint maximum) while `NV12 + IR` fits at their factory intervals (never auto-selects `MJPG` and preserves any existing `ConcurrentQualified` `YUYV` record). | on (unqualified USB 2.0 composite pairs) |
-| `IRLUME_PROFILE_RGB_FORMAT` | Set `0` to ignore shipped ADR-0023 schema v2 `[capture].preferred_rgb_format` preferences from `/usr/share/irlume/cameras.d` and fall through to automatic USB 2.0 `NV12` bandwidth selection and the compiled `[YUYV, NV12, MJPG]` order ([ADR-0045](../architecture/adr/0045-bounded-rgb-mjpg-decode.md#amendment-2026-12-25-profile-rgb-format-rollback-valve-and-doctor-reporting)). Explicit diagnostic `--rgb-format` overrides remain unaffected. Note that `irlume doctor` reads this variable from the invoking shell environment rather than `irlumed`'s systemd unit or drop-in environment. | on |
+| `IRLUME_PROFILE_RGB_FORMAT` | Set `0` to ignore shipped ADR-0023 schema v2 `[capture].preferred_rgb_format` preferences from `/usr/share/irlume/cameras.d` and fall through to automatic USB 2.0 `NV12` bandwidth selection and the compiled `[YUYV, NV12, MJPG]` order ([ADR-0045](../architecture/adr/0045-bounded-rgb-mjpg-decode.md#amendment-2026-12-25-profile-rgb-format-rollback-valve-and-doctor-reporting)). Explicit diagnostic `--rgb-format` overrides remain unaffected. `irlume doctor` checks `IRLUME_PROFILE_RGB_FORMAT` in the invoking shell first and otherwise queries `irlumed`'s observed `profile_rgb_format` setting (covering both daemon env overrides and `/etc/irlume/settings.conf`, with local fallback when `irlumed` is stopped), distinguishing `IRLUME_PROFILE_RGB_FORMAT=0` from `settings.conf profile_rgb_format=ignore`. | on |
 | `IRLUME_RGB_ZOOM_RESET` | Set `0` to leave `V4L2_CID_ZOOM_ABSOLUTE` untouched during RGB sessions (by default, wide-angle reset restores the prior zoom value on session drop). | on |
 | `IRLUME_RGB_ROI_RESET` | Set `0` to leave UVC 1.50 `V4L2_CID_UVC_REGION_OF_INTEREST_*` untouched during RGB sessions on Linux `>= 6.15` (by default, a stale non-default ROI on single-streaming-interface RGB cameras is reset to live post-`STREAMON` `DEF` and restored via pure RAII on session drop; an uncatchable `SIGKILL` leaves factory `DEF`). | on |
 | `IRLUME_IR_ZOOM_RESET` | Set `0` to leave `V4L2_CID_ZOOM_ABSOLUTE` untouched during IR sessions (by default, wide-angle reset restores the prior zoom value on session drop or after privacy-refusal quiescence). | on |

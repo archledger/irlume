@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Shared preference observations for CLI status and the TUI background poll.
-use irlume_common::{PreferencesState, Request, Response};
+//! Shared preference and settings observations for CLI status and TUI polling.
+use irlume_common::client::SettingsOrigin;
+use irlume_common::{PreferencesState, Request, Response, SettingsSnapshot};
+
+pub(crate) fn observed_settings() -> (SettingsSnapshot, SettingsOrigin) {
+    irlume_common::client::observe_settings()
+}
 
 pub(crate) fn daemon_state() -> Option<PreferencesState> {
     match irlume_common::client::request_poll(&Request::PreferencesStatus) {

@@ -618,8 +618,31 @@ pub(crate) fn selected_rgb_usb_streaming_check(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileRgbFormatDisableReason {
+    Env,
+    SettingsConf,
+}
+
+impl ProfileRgbFormatDisableReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Env => "IRLUME_PROFILE_RGB_FORMAT=0",
+            Self::SettingsConf => "settings.conf profile_rgb_format=ignore",
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn format_camera_profiles_summary(
     summary: &irlume_camera::profiles::CameraProfilesSummary,
+) -> (crate::doctor_report::State, String) {
+    format_camera_profiles_summary_with_reason(summary, ProfileRgbFormatDisableReason::Env)
+}
+
+pub(crate) fn format_camera_profiles_summary_with_reason(
+    summary: &irlume_camera::profiles::CameraProfilesSummary,
+    disable_reason: ProfileRgbFormatDisableReason,
 ) -> (crate::doctor_report::State, String) {
     use crate::doctor_report::State;
     use irlume_camera::profiles::SelectedRgbProfilePreference;
@@ -693,9 +716,9 @@ pub(crate) fn format_camera_profiles_summary(
         Some(SelectedRgbProfilePreference::SuppressedByEnv { vid, pid, format }) => {
             parts.push(format!(
                 "RGB format source: profile {vid}:{pid} preference {} suppressed by \
-                 {}=0 (using standard/USB 2.0 order)",
+                 {} (using standard/USB 2.0 order)",
                 format.as_str(),
-                irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+                disable_reason.label(),
             ));
         }
         Some(SelectedRgbProfilePreference::BrioQuirkPreserved { vid, pid, format }) => {
@@ -742,16 +765,16 @@ pub(crate) fn format_camera_profiles_summary(
                 parts.push("RGB format source: default (no matching profile)".to_string());
             } else {
                 parts.push(format!(
-                    "RGB format source: default (no matching profile; {}=0)",
-                    irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+                    "RGB format source: default (no matching profile; {})",
+                    disable_reason.label(),
                 ));
             }
         }
         None => {
             if !summary.profile_rgb_format_enabled {
                 parts.push(format!(
-                    "{}=0 (schema v2 preferred_rgb_format disabled)",
-                    irlume_camera::profiles::PROFILE_RGB_FORMAT_ENV,
+                    "{} (schema v2 preferred_rgb_format disabled)",
+                    disable_reason.label(),
                 ));
             }
         }
@@ -771,13 +794,45 @@ pub(crate) fn format_camera_profiles_line(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn record_camera_profiles_check(
     report: &mut crate::doctor_report::Report,
     summary: &irlume_camera::profiles::CameraProfilesSummary,
 ) {
-    let (state, detail) = format_camera_profiles_summary(summary);
+    record_camera_profiles_check_with_reason(report, summary, ProfileRgbFormatDisableReason::Env);
+}
+
+fn record_camera_profiles_check_with_reason(
+    report: &mut crate::doctor_report::Report,
+    summary: &irlume_camera::profiles::CameraProfilesSummary,
+    disable_reason: ProfileRgbFormatDisableReason,
+) {
+    let (state, detail) = format_camera_profiles_summary_with_reason(summary, disable_reason);
     dout!(report, "{}", format_camera_profiles_line(state, &detail));
     report.check_detail("camera-profiles", state, detail);
+}
+
+fn resolve_profile_rgb_format_for_doctor() -> (bool, ProfileRgbFormatDisableReason) {
+    use irlume_common::settings::{self, SettingKey, SettingSource};
+
+    if settings::active_env_var(SettingKey::ProfileRgbFormat).is_some() {
+        return (
+            settings::profile_rgb_format_enabled(),
+            ProfileRgbFormatDisableReason::Env,
+        );
+    }
+    let (snapshot, _) = crate::preferences::observed_settings();
+    if let Some(obs) = snapshot.get(SettingKey::ProfileRgbFormat) {
+        if obs.effective_value.as_deref() == Some("ignore") {
+            let reason = if obs.source == SettingSource::EnvOverride {
+                ProfileRgbFormatDisableReason::Env
+            } else {
+                ProfileRgbFormatDisableReason::SettingsConf
+            };
+            return (false, reason);
+        }
+    }
+    (true, ProfileRgbFormatDisableReason::Env)
 }
 
 /// Passive summary of shipped `/usr/share/irlume/cameras.d` profiles and any
@@ -789,8 +844,10 @@ pub(crate) fn selected_camera_profiles_check(
     pair: Option<&(String, String)>,
 ) {
     let rgb_node = pair.map(|(rgb, _)| rgb.as_str());
-    let summary = irlume_camera::camera_profiles_summary(rgb_node);
-    record_camera_profiles_check(report, &summary);
+    let (profile_rgb_format_enabled, disable_reason) = resolve_profile_rgb_format_for_doctor();
+    let summary =
+        irlume_camera::camera_profiles_summary_with_enabled(rgb_node, profile_rgb_format_enabled);
+    record_camera_profiles_check_with_reason(report, &summary, disable_reason);
 }
 
 /// One pass over the machine. Prints the human report or stays silent and

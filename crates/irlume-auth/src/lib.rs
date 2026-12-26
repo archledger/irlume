@@ -895,7 +895,7 @@ fn calibrated_geometry_for_pair(
 }
 
 fn ambient_subtract_enabled() -> bool {
-    std::env::var("IRLUME_IR_AMBIENT_SUBTRACT").is_ok_and(|v| v.trim() == "1")
+    irlume_common::settings::ir_ambient_subtract_enabled()
 }
 
 fn should_attempt_motion_compensated_ambient_subtract(
@@ -2215,12 +2215,10 @@ fn grouped_route_possible_from(
         && stored_route
 }
 
-/// The operator's explicit window, when set and within bounds.
+/// The operator's explicit window, when set (via `IRLUME_GRACE_MS` or
+/// `grace_ms` in `settings.conf`) and within bounds.
 fn grace_window_override_ms() -> Option<u64> {
-    std::env::var("IRLUME_GRACE_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v <= MAX_GRACE_OVERRIDE_MS)
+    irlume_common::settings::grace_window_override_ms()
 }
 
 /// Upper bound on `IRLUME_FIRST_FRAME_TIMEOUT_MS` (60 seconds), matching
@@ -9763,10 +9761,7 @@ impl Engine {
             && self.installed_split_key().is_none()
             && overlap_tpm_unseal_enabled();
         let forbid_external = if overlap_base && routes_accounts {
-            irlume_common::PreferencesState::observe()
-                .forbid_external_cameras
-                .unwrap_or(true)
-                || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|value| value == "1")
+            irlume_common::settings::forbid_external_cameras_enabled()
         } else {
             false
         };
@@ -18094,6 +18089,60 @@ mod tests {
         std::env::set_var("IRLUME_GRACE_MS", "-5");
         assert_eq!(grace_window_ms(Some("runuser")), SUDO_GRACE_WINDOW_MS);
         std::env::remove_var("IRLUME_GRACE_MS");
+    }
+
+    #[test]
+    fn grace_ms_and_ambient_subtract_read_settings_conf_live_with_env_precedence() {
+        let _g = env_guard();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-auth-settings-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_grace = std::env::var_os("IRLUME_GRACE_MS");
+        let prev_amb = std::env::var_os("IRLUME_IR_AMBIENT_SUBTRACT");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_GRACE_MS");
+        std::env::remove_var("IRLUME_IR_AMBIENT_SUBTRACT");
+
+        assert_eq!(grace_window_ms(Some("sudo")), SUDO_GRACE_WINDOW_MS);
+        assert_eq!(grace_window_ms(None), GRACE_WINDOW_MS);
+        assert!(!ambient_subtract_enabled());
+
+        std::fs::write(
+            dir.join("settings.conf"),
+            "grace_ms=4200\nir_ambient_subtract=1\n",
+        )
+        .unwrap();
+        assert_eq!(grace_window_ms(Some("sudo")), 4200);
+        assert_eq!(grace_window_ms(None), 4200);
+        assert!(ambient_subtract_enabled());
+
+        // Explicit env overrides beat settings.conf.
+        std::env::set_var("IRLUME_GRACE_MS", "0");
+        std::env::set_var("IRLUME_IR_AMBIENT_SUBTRACT", "0");
+        assert_eq!(grace_window_ms(None), 0);
+        assert!(!ambient_subtract_enabled());
+
+        // Removing grace_ms from settings.conf restores per-service defaults.
+        std::env::remove_var("IRLUME_GRACE_MS");
+        irlume_common::config::remove_kv("settings.conf", "grace_ms").unwrap();
+        assert_eq!(grace_window_ms(Some("sudo")), SUDO_GRACE_WINDOW_MS);
+        assert_eq!(grace_window_ms(None), GRACE_WINDOW_MS);
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+            None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+        }
+        match prev_grace {
+            Some(v) => std::env::set_var("IRLUME_GRACE_MS", v),
+            None => std::env::remove_var("IRLUME_GRACE_MS"),
+        }
+        match prev_amb {
+            Some(v) => std::env::set_var("IRLUME_IR_AMBIENT_SUBTRACT", v),
+            None => std::env::remove_var("IRLUME_IR_AMBIENT_SUBTRACT"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -844,10 +844,7 @@ fn split_external_policy(pair: &irlume_camera::SplitPair) -> irlume_common::Resu
     if !external {
         return Ok(());
     }
-    let forbid = irlume_common::PreferencesState::observe()
-        .forbid_external_cameras
-        .unwrap_or(true)
-        || std::env::var("IRLUME_CAMERA_REQUIRE_FIXED").is_ok_and(|value| value == "1");
+    let forbid = irlume_common::settings::forbid_external_cameras_enabled();
     if forbid {
         return Err(Error::Policy(SPLIT_EXTERNAL_FORBIDDEN.into()));
     }

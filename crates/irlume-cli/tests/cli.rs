@@ -9692,37 +9692,49 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(code, 0, "{out} {err}");
     assert!(err.is_empty(), "json mode keeps stderr clean: {err}");
     let doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    assert_eq!(doc["schema_version"], SETTINGS_SNAPSHOT_SCHEMA);
-    assert_eq!(doc["origin"], "daemon");
-    assert_eq!(doc["file_state"], "readable");
-    assert_eq!(doc["section"], "all");
-    assert_eq!(doc["settings"].as_array().unwrap().len(), 20);
+    assert_eq!(doc["contract_version"], 1);
+    assert_eq!(doc["command"], "config.list");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["origin"], "daemon");
+    assert_eq!(doc["data"]["file_state"], "readable");
+    assert_eq!(doc["data"]["section"], "all");
+    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 20);
 
     // Filter by --section camera (13 keys) and --section settings (7 keys).
     let (code, cam_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section", "camera", "--json"]));
     assert_eq!(code, 0, "{cam_out} {err}");
     let cam_doc: serde_json::Value = serde_json::from_str(cam_out.trim()).unwrap();
-    assert_eq!(cam_doc["section"], "camera");
-    assert_eq!(cam_doc["settings"].as_array().unwrap().len(), 13);
+    assert_eq!(cam_doc["command"], "config.list");
+    assert_eq!(cam_doc["ok"], true);
+    assert_eq!(cam_doc["data"]["section"], "camera");
+    assert_eq!(cam_doc["data"]["settings"].as_array().unwrap().len(), 13);
 
     let (code, set_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section=settings", "--json"]));
     assert_eq!(code, 0, "{set_out} {err}");
     let set_doc: serde_json::Value = serde_json::from_str(set_out.trim()).unwrap();
-    assert_eq!(set_doc["section"], "settings");
-    assert_eq!(set_doc["settings"].as_array().unwrap().len(), 7);
+    assert_eq!(set_doc["command"], "config.list");
+    assert_eq!(set_doc["ok"], true);
+    assert_eq!(set_doc["data"]["section"], "settings");
+    assert_eq!(set_doc["data"]["settings"].as_array().unwrap().len(), 7);
 
     // `config get rgb_blc --json` returns daemon-observed env override.
     let (code, get_out, err) = run(&mut sb.cmd(&["config", "get", "rgb_blc", "--json"]));
     assert_eq!(code, 0, "{get_out} {err}");
     let get_doc: serde_json::Value = serde_json::from_str(get_out.trim()).unwrap();
-    assert_eq!(get_doc["origin"], "daemon");
-    assert_eq!(get_doc["setting"]["key"], "rgb_blc");
-    assert_eq!(get_doc["setting"]["source"], "env_override");
-    assert_eq!(get_doc["setting"]["active_env_var"], "IRLUME_RGB_BLC");
-    assert_eq!(get_doc["setting"]["effective_value"], "0");
-    assert_eq!(get_doc["setting"]["file_value"], "1");
+    assert_eq!(get_doc["contract_version"], 1);
+    assert_eq!(get_doc["command"], "config.get");
+    assert_eq!(get_doc["ok"], true);
+    assert_eq!(get_doc["data"]["origin"], "daemon");
+    assert_eq!(get_doc["data"]["setting"]["key"], "rgb_blc");
+    assert_eq!(get_doc["data"]["setting"]["source"], "env_override");
+    assert_eq!(
+        get_doc["data"]["setting"]["active_env_var"],
+        "IRLUME_RGB_BLC"
+    );
+    assert_eq!(get_doc["data"]["setting"]["effective_value"], "0");
+    assert_eq!(get_doc["data"]["setting"]["file_value"], "1");
 
     // Human `config get` shows detailed metadata.
     let (code, human_get, err) = run(&mut sb.cmd(&["config", "get", "rgb_blc"]));
@@ -9745,9 +9757,12 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
         .env_remove("IRLUME_GRACE_MS"));
     assert_eq!(code, 0, "{out} {err}");
     let old_doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    assert_eq!(old_doc["origin"], "local_older_daemon");
-    assert_eq!(old_doc["setting"]["source"], "file");
-    assert_eq!(old_doc["setting"]["effective_value"], "4500");
+    assert_eq!(old_doc["contract_version"], 1);
+    assert_eq!(old_doc["command"], "config.get");
+    assert_eq!(old_doc["ok"], true);
+    assert_eq!(old_doc["data"]["origin"], "local_older_daemon");
+    assert_eq!(old_doc["data"]["setting"]["source"], "file");
+    assert_eq!(old_doc["data"]["setting"]["effective_value"], "4500");
 
     // Ensure unused imports stay exercised via typed values.
     assert_eq!(SettingCategory::CameraRgb.section(), SettingSection::Camera);
@@ -9990,9 +10005,17 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         .env("IRLUME_RGB_BLC", "0"));
     assert_eq!(code, 0, "{out} {err}");
     let get_invalid_json: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(get_invalid_json["setting"]["source"], "env_override");
-    assert_eq!(get_invalid_json["setting"]["file_invalid"], true);
-    assert!(get_invalid_json["setting"].get("file_value").is_none());
+    assert_eq!(get_invalid_json["contract_version"], 1);
+    assert_eq!(get_invalid_json["command"], "config.get");
+    assert_eq!(get_invalid_json["ok"], true);
+    assert_eq!(
+        get_invalid_json["data"]["setting"]["source"],
+        "env_override"
+    );
+    assert_eq!(get_invalid_json["data"]["setting"]["file_invalid"], true);
+    assert!(get_invalid_json["data"]["setting"]
+        .get("file_value")
+        .is_none());
 
     std::fs::remove_file(sb.path("cfg/settings.conf")).unwrap();
     std::fs::create_dir(sb.path("cfg/settings.conf")).unwrap();
@@ -10006,15 +10029,42 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
     );
     std::fs::remove_dir(sb.path("cfg/settings.conf")).unwrap();
 
-    // Local env override warning on set.
-    std::fs::write(sb.path("cfg/settings.conf"), "# clean\n").unwrap();
-    let (code, out, err) = run(sb
+    // Local process env override refuses both set and reset (single + bulk) without mutating settings.conf.
+    let clean = "# clean\nrgb_blc=1\n";
+    std::fs::write(sb.path("cfg/settings.conf"), clean).unwrap();
+    for argv in [
+        vec!["config", "set", "rgb_blc", "0"],
+        vec!["config", "reset", "rgb_blc"],
+        vec!["config", "reset", "--section", "camera", "--yes"],
+        vec!["config", "reset", "--all", "--yes"],
+    ] {
+        let (code, _, err) = run(sb.isolated_root_cmd(&argv, &[]).env("IRLUME_RGB_BLC", "1"));
+        assert_ne!(code, 0, "local env override must refuse {argv:?}: {err}");
+        assert!(
+            err.contains("IRLUME_RGB_BLC") && err.contains("unset"),
+            "expected local env refusal naming IRLUME_RGB_BLC for {argv:?}: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap(),
+            clean,
+            "settings.conf must stay untouched when local env override refuses {argv:?}"
+        );
+    }
+
+    // Older daemon returning Error("bad request") on set saves the file and notes
+    // that upgrading or restarting irlumed is required for live settings.
+    let sb_old_write = Sandbox::new("config-older-daemon-write");
+    let _old_write_reqs = serve(&sock(&sb_old_write), |req| {
+        assert!(matches!(req, Request::SettingsStatus));
+        Response::Error("bad request".into())
+    });
+    let (code, out, err) = run(sb_old_write
         .isolated_root_cmd(&["config", "set", "rgb_blc", "0"], &[])
-        .env("IRLUME_RGB_BLC", "1"));
+        .env_remove("IRLUME_RGB_BLC"));
     assert_eq!(code, 0, "{out} {err}");
     assert!(
-        err.contains("warning: local environment variable IRLUME_RGB_BLC"),
-        "expected local env warning: {err}"
+        out.contains("predates SettingsStatus") && out.contains("upgrading or restarting irlumed"),
+        "expected older-daemon upgrade/restart notice: {out}"
     );
 }
 

@@ -1310,6 +1310,13 @@ mod tests {
         );
 
         let _forced = LidOverrideGuard::set(LidState::Closed);
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "irlume-daemon-lid-truth-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let _cfg = EnvVarGuard::set("IRLUME_CONFIG_DIR", cfg_dir.to_str().unwrap());
         {
             let _unset = EnvVarGuard::unset("IRLUME_IGNORE_LID_STATE");
             assert_eq!(observe(), LidState::Closed);
@@ -1322,6 +1329,7 @@ mod tests {
             let _ignored = EnvVarGuard::set("IRLUME_IGNORE_LID_STATE", "1");
             assert_eq!(observe(), LidState::OpenOrUnknown);
         }
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
     #[test]
@@ -1927,6 +1935,11 @@ mod tests {
     #[test]
     fn logind_monitor_env_switches_respect_ignore_lid_state_and_rollback() {
         let _env = crate::tests::env_lock();
+        let cfg_dir =
+            std::env::temp_dir().join(format!("irlume-daemon-lid-mon-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let _cfg = EnvVarGuard::set("IRLUME_CONFIG_DIR", cfg_dir.to_str().unwrap());
         {
             let _a = EnvVarGuard::unset("IRLUME_LOGIND_MONITOR");
             let _b = EnvVarGuard::unset("IRLUME_IGNORE_LID_STATE");
@@ -1950,6 +1963,7 @@ mod tests {
                 "IRLUME_IGNORE_LID_STATE=1 must skip persistent D-Bus monitor"
             );
         }
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
     #[test]

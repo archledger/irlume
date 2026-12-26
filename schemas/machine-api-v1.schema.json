@@ -330,6 +330,52 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "command": {
+            "const": "config.list"
+          }
+        },
+        "required": [
+          "ok",
+          "command"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/configListData"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "command": {
+            "const": "config.get"
+          }
+        },
+        "required": [
+          "ok",
+          "command"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/configGetData"
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -2183,6 +2229,177 @@
               "type": "null"
             }
           ]
+        }
+      }
+    },
+    "configOrigin": {
+      "description": "Where the CLI obtained the settings snapshot: directly from irlumed over SettingsStatus, or via local fallback when irlumed is unreachable or predates SettingsStatus.",
+      "enum": [
+        "daemon",
+        "local_daemon_unavailable",
+        "local_older_daemon"
+      ]
+    },
+    "configFileState": {
+      "description": "State of /etc/irlume/settings.conf as observed by the reporting process.",
+      "enum": [
+        "absent",
+        "readable",
+        "unreadable",
+        "unknown"
+      ]
+    },
+    "configSetting": {
+      "description": "Non-secret observation of one registered settings.conf key. Only canonical validated values appear; raw unvalidated strings, secrets, and host paths are never echoed.",
+      "type": "object",
+      "required": [
+        "key",
+        "section",
+        "category",
+        "value_kind",
+        "apply_mode",
+        "safety",
+        "source",
+        "env_overridden",
+        "fail_closed"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "section": {
+          "enum": [
+            "camera",
+            "settings",
+            "unknown"
+          ]
+        },
+        "category": {
+          "enum": [
+            "camera_rgb",
+            "camera_ir",
+            "camera_hardware",
+            "general_security",
+            "performance_cache",
+            "unknown"
+          ]
+        },
+        "value_kind": {
+          "enum": [
+            "bool",
+            "enum",
+            "bounded_u64",
+            "unknown"
+          ]
+        },
+        "apply_mode": {
+          "enum": [
+            "live",
+            "restart_recommended",
+            "restart_required",
+            "unknown"
+          ]
+        },
+        "safety": {
+          "enum": [
+            "standard",
+            "experimental",
+            "security_hardening",
+            "security_impact",
+            "unknown"
+          ]
+        },
+        "env_var": {
+          "description": "Primary IRLUME_* environment override name, when supported by this key.",
+          "type": "string",
+          "minLength": 1
+        },
+        "active_env_var": {
+          "description": "Exact IRLUME_* environment variable currently overriding settings.conf in the reporting process, when active.",
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "enum": [
+            "default",
+            "file",
+            "env_override",
+            "unreadable",
+            "invalid",
+            "unknown"
+          ]
+        },
+        "effective_value": {
+          "description": "Canonical effective value currently in force; omitted when unreadable, fail-closed invalid without a fallback token, or using per-service defaults (grace_ms).",
+          "type": "string"
+        },
+        "file_value": {
+          "description": "Canonical saved value in settings.conf when present and valid; omitted otherwise.",
+          "type": "string"
+        },
+        "file_invalid": {
+          "description": "True when settings.conf contains an invalid or malformed entry for this key, even when an active environment variable masks source; omitted when false.",
+          "type": "boolean"
+        },
+        "default_value": {
+          "description": "Canonical built-in default value; omitted for service-dependent defaults (grace_ms).",
+          "type": "string"
+        },
+        "env_overridden": {
+          "type": "boolean"
+        },
+        "fail_closed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "configListData": {
+      "type": "object",
+      "required": [
+        "origin",
+        "file_state",
+        "section",
+        "settings"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/configOrigin"
+        },
+        "file_state": {
+          "$ref": "#/$defs/configFileState"
+        },
+        "section": {
+          "enum": [
+            "all",
+            "camera",
+            "settings"
+          ]
+        },
+        "settings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/configSetting"
+          }
+        }
+      }
+    },
+    "configGetData": {
+      "type": "object",
+      "required": [
+        "origin",
+        "file_state",
+        "setting"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/configOrigin"
+        },
+        "file_state": {
+          "$ref": "#/$defs/configFileState"
+        },
+        "setting": {
+          "$ref": "#/$defs/configSetting"
         }
       }
     }

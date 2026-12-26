@@ -70,9 +70,16 @@ impl FaceSensorPolicyObservation {
 /// Empty, duplicate and malformed settings are invalid, not the dual default.
 pub fn observe_face_sensor_policy() -> FaceSensorPolicyObservation {
     use FaceSensorPolicyObservation::{DefaultDual, Explicit, Invalid, Unreadable};
-    let text = match std::fs::read_to_string(config_path("settings.conf")) {
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DefaultDual,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                DefaultDual
+            } else {
+                Unreadable
+            };
+        }
         Err(_) => return Unreadable,
     };
     let mut selected = None;
@@ -172,9 +179,16 @@ pub(crate) fn strict_setting<'a>(text: &'a str, key: &str) -> Result<Option<&'a 
 /// latches this reading at startup; a change applies at its next start.
 pub fn observe_split_camera_pairs() -> SplitCameraPairsObservation {
     use SplitCameraPairsObservation::{Default, Experimental, Invalid, Off, Unreadable};
-    let text = match std::fs::read_to_string(config_path("settings.conf")) {
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Default,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                Default
+            } else {
+                Unreadable
+            };
+        }
         Err(_) => return Unreadable,
     };
     match strict_setting(&text, SPLIT_CAMERA_PAIRS_KEY) {
@@ -1411,11 +1425,11 @@ pub fn truthy(v: &str) -> bool {
 /// reports a guessed security state as a fact, which is what this returns None
 /// to prevent.
 pub fn enforce_biopolicy_visible() -> Option<bool> {
-    // Must agree with `settings::enforce_biopolicy_enabled()` and the daemon's
-    // `biopolicy_enforced()`: same truthy set, same `var_os` env override so a
-    // non-UTF-8 override cannot fall through to `settings.conf`.
-    if let Some(v) = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY") {
-        return Some(v.to_str().is_some_and(truthy));
+    // Must agree with `settings::enforce_biopolicy_enabled()` and `SettingsSnapshot`:
+    // non-UTF-8 environment values are ignored so they fall through to
+    // `settings.conf` instead of silently disabling a saved hardening gate.
+    if let Ok(v) = std::env::var("IRLUME_ENFORCE_BIOPOLICY") {
+        return Some(truthy(&v));
     }
     match observe_kv("settings.conf", "enforce_biopolicy") {
         KvObservation::Value(v) => Some(truthy(&v)),
@@ -1431,11 +1445,12 @@ pub fn enforce_biopolicy_visible() -> Option<bool> {
 /// The policy twin of Windows' `ShouldForbidExternalCameras` (hardened after
 /// CVE-2021-34466): with the key set, only cameras the kernel reports as
 /// `removable: fixed` may authenticate. Mirrors [`enforce_biopolicy_visible`]:
-/// same truthy set, same `var_os` env override shape, Absent means the default
-/// (off, external Hello cameras work).
+/// same truthy set, non-UTF-8 env values fall through to `settings.conf` rather
+/// than downgrading saved hardening, and Absent means the default (off,
+/// external Hello cameras work).
 pub fn forbid_external_cameras_visible() -> Option<bool> {
-    if let Some(v) = std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS") {
-        return Some(v.to_str().is_some_and(truthy));
+    if let Ok(v) = std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS") {
+        return Some(truthy(&v));
     }
     match observe_kv("settings.conf", "forbid_external_cameras") {
         KvObservation::Value(v) => Some(truthy(&v)),
@@ -1517,8 +1532,8 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
     // versions. Unlike `observe_kv`, `key=` is a set value that is not an
     // affirmative, and a name that exists without resolving is a policy that
     // cannot be read.
-    let path = config_path("settings.conf");
-    match std::fs::read_to_string(&path) {
+    let path = config_path(SETTINGS_CONF);
+    match read_regular_file(&path) {
         Ok(text) => match scan_kv(&text, "privileged_grouped_pad_evidence") {
             KvLine::Value(v) => truthy(v),
             KvLine::Empty => false,

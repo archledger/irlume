@@ -2376,7 +2376,7 @@ impl PreferencesState {
             privileged_face_consent: config::privileged_face_consent_visible(),
             enforce_biopolicy: config::enforce_biopolicy_visible(),
             consent_overridden: std::env::var_os("IRLUME_PRIVILEGED_FACE_CONSENT").is_some(),
-            biopolicy_overridden: std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some(),
+            biopolicy_overridden: std::env::var("IRLUME_ENFORCE_BIOPOLICY").is_ok(),
             // The effective restriction: the setting, or the legacy
             // IRLUME_CAMERA_REQUIRE_FIXED=1 gate the camera crate still
             // honours before authentication.

@@ -666,6 +666,83 @@ a camera (`--probe` is not available with `--json`). `--since N` or
 | `daemon` | The daemon's share-safe snapshot: uptime, retained history, capture schedule, sanitized camera context (including optional passive `uvc_descriptor` with `bcd_device`, optional `bcd_uvc`, and optional `ms_xu`) and recent share-safe events. Absent when the daemon did not answer. The cameras' `qualification_token` and the capture's `qualification_context` and `runtime_context` are keyed for each document, so values equal in the daemon's snapshot stay equal within one document and two documents carry unrelated values ([ADR-0008](https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-11-12) |
 | `unavailable` | Each section the report could not fill (`daemon`, `camera_context`, `capture_schedule`, `recent_events`, `support_probe`) and why (`daemon_unavailable`, `daemon_restarted`, `no_camera`, `no_ir_pair`, `not_authorized`, `collection_failed`) |
 
+### `irlume config list [--section <all|camera|settings>] --json`
+
+Capability: `config-list-json`. Command: `config.list`.
+
+Camera-free, non-secret observation of registered `/etc/irlume/settings.conf`
+keys. Queries `irlumed` first so non-root callers observe root-only
+`settings.conf` values and daemon-side `IRLUME_*` environment overrides; falls
+back cleanly to local observation when `irlumed` is unreachable or predates
+`SettingsStatus`. `--section` filters rows to `all` (default), `camera`, or
+`settings`. Invalid sections, unknown flags, or unsupported `--contract` values
+return a structured `usage-error` or `unsupported-contract` document with exit
+code `2`.
+
+```json
+{
+  "origin": "daemon",
+  "file_state": "readable",
+  "section": "all",
+  "settings": [
+    {
+      "key": "rgb_blc",
+      "section": "camera",
+      "category": "camera_rgb",
+      "value_kind": "bool",
+      "apply_mode": "live",
+      "safety": "standard",
+      "env_var": "IRLUME_RGB_BLC",
+      "source": "default",
+      "effective_value": "1",
+      "default_value": "1",
+      "env_overridden": false,
+      "fail_closed": false
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `origin` | `daemon` (answered by `irlumed`), `local_daemon_unavailable`, or `local_older_daemon` |
+| `file_state` | State of `/etc/irlume/settings.conf` as observed by the reporting process: `absent`, `readable`, `unreadable`, or `unknown` |
+| `section` | Requested filter (`all`, `camera`, or `settings`) |
+| `settings` | Array of canonical setting observations (`key`, `section`, `category`, `value_kind`, `apply_mode`, `safety`, `source`, `env_overridden`, `fail_closed`, plus optional `env_var`, `active_env_var`, `effective_value`, `file_value`, `file_invalid`, `default_value`). Raw unvalidated text, secrets, and host paths are never echoed. |
+
+### `irlume config get <key> --json`
+
+Capability: `config-get-json`. Command: `config.get`.
+
+Returns one registered setting observation under `data.setting` along with
+`data.origin` and `data.file_state` (same schema as each element of
+`config.list`'s `data.settings`). Unknown keys, missing `<key>`, extra
+arguments, or unsupported `--contract` values return a structured Contract 1
+error with exit code `2`.
+
+```json
+{
+  "origin": "daemon",
+  "file_state": "readable",
+  "setting": {
+    "key": "rgb_blc",
+    "section": "camera",
+    "category": "camera_rgb",
+    "value_kind": "bool",
+    "apply_mode": "live",
+    "safety": "standard",
+    "env_var": "IRLUME_RGB_BLC",
+    "active_env_var": "IRLUME_RGB_BLC",
+    "source": "env_override",
+    "effective_value": "0",
+    "file_value": "1",
+    "default_value": "1",
+    "env_overridden": true,
+    "fail_closed": false
+  }
+}
+```
+
 ### Error codes
 
 | Code | Meaning | `retryable` |

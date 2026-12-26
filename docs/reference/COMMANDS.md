@@ -10,7 +10,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 - **Privileges:** Commands modifying PAM wiring, SELinux, camera config, or daemon settings require `sudo` (marked in the tables below).
 - **Active local seat for camera commands:** `enroll`, `profiles add-scan`, `identify`, `auth test`, `camera diagnostics`, and the TUI framing guide / recognition test run as your normal user only from the active session on a local seat. From SSH or an inactive session, `irlumed` refuses them (run from the active local session or with `sudo`); if `logind` seat state cannot be read, only root can open cameras. Status, listing, and settings commands are unaffected.
 - **TUI fallback:** `irlume tui` covers enrollment, profiles, PAM wiring, keyring, recovery, and fingerprint interactively.
-- **Machine output:** Most commands marked `--json` follow the versioned [Machine API](MACHINE-API.md) (`--contract N`, omitted means `1`; unimplemented versions refuse before running). `irlume config list|get --json` instead emits its own versioned `schema_version: 1` settings JSON document ([CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)).
+- **Machine output:** Commands marked `--json` follow the versioned [Machine API](MACHINE-API.md). Integrations declare their contract with `--contract N` (omitted means `1`; unimplemented versions refuse before running).
 
 ## Setup and status
 
@@ -25,8 +25,8 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 | `irlume version [--json]` | Print installed version (`--version` / `-V` also work; `--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | Inspect or set the face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores default. `preflight` is camera-free and checks prerequisites only ([EXPERIMENTAL-MODES.md](EXPERIMENTAL-MODES.md)). |
 | `irlume auth consent <status\|required\|hands-free --yes>` | Privileged-prompt consent policy ([ADR-0018](../architecture/adr/0018-owner-opt-in-privileged-consent-waiver.md)): `required` (default) asks for `yes` on `sudo`/polkit; `hands-free --yes` is the root-only opt-out ([SUDO.md](../user/SUDO.md)). |
-| `irlume config list [--section <all\|camera\|settings>] [--json]` | List registered `/etc/irlume/settings.conf` keys with effective values, sources, apply modes, and `IRLUME_*` overrides; queries `irlumed` first (camera-free, non-secret, non-root) and falls back to local observation. `--json` emits a `schema_version: 1` settings JSON document (not the Machine API `--contract N` envelope; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
-| `irlume config get <key> [--json]` | Show detailed provenance, saved file value, built-in default, accepted values, env override, and apply mode for one registered setting (`--json` emits a `schema_version: 1` settings JSON document, not the Machine API `--contract N` envelope; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
+| `irlume config list [--section <all\|camera\|settings>] [--json]` | List registered `/etc/irlume/settings.conf` keys with effective values, sources, apply modes, and `IRLUME_*` overrides; queries `irlumed` first (camera-free, non-secret, non-root) and falls back to local observation (`--json` uses [Machine API](MACHINE-API.md), `config-list-json` capability; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
+| `irlume config get <key> [--json]` | Show detailed provenance, saved file value, built-in default, accepted values, env override, and apply mode for one registered setting (`--json` uses [Machine API](MACHINE-API.md), `config-get-json` capability; see [CONFIGURATION.md](CONFIGURATION.md#managing-settings-with-irlume-config)). |
 | `sudo irlume config set <key> <value> [--yes]` | Validate, canonicalize, and atomically write one registered setting to `/etc/irlume/settings.conf`. Requires `--yes` for security-impacting changes, shares `auth sensor` safety gates for `face_sensor_policy`, refuses declarative NixOS/read-only symlinks, and warns on active env overrides or required daemon restarts. |
 | `sudo irlume config reset [<key> \| --section <camera\|settings> \| --all] [--yes]` | Atomically remove saved setting line(s) from `/etc/irlume/settings.conf` to restore built-in defaults while preserving `#` comments and unrelated keys (`split_camera_pairs`, `pad_vit`, `pad_ir`). Requires `--yes` for hardening keys and bulk `--section` / `--all` resets. |
 | `irlume auth backend status` | Passive check of configured backend, active engine confirmation, and system LiteRT tier without starting `irlumed` or taking package locks (see [Inference backend](#inference-backend)). |
@@ -251,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 967264ea7149b4956713aac183454c4da93d98c847da465a0ec1f574e90ddf46 -->
+<!-- parser option inventory sha256: a263c6c25d6441d62debfc5b7224d18857af7c3607e879f3f20df6f5bbef6b34 -->
 
 ```text
 irlume - local face authentication
@@ -389,10 +389,10 @@ SYSTEM INTEGRATION
   version                         print the installed irlume version
 
 MACHINE-READABLE OUTPUT (for desktop integrations; see docs/reference/INTEGRATION.md)
-  --json                on version, status, doctor, support-report, profiles list, models list,
-                        camera census, camera diagnostics, login status, login plan/apply/
-                        verify/rollback: one line of JSON on stdout, stable check ids and error
-                        codes, nothing else printed
+  --json                on version, status, doctor, support-report, config list, config get <key>,
+                        profiles list, models list, camera census, camera diagnostics, login status,
+                        login plan/apply/verify/rollback: one line of JSON on stdout, stable check
+                        ids and error codes, nothing else printed
   auth test --events=jsonl [--guidance | --guidance=detailed] [--user USER]
                         streams one JSON document per line once started;
                         a refusal before streaming is one JSON error document

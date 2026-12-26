@@ -1556,6 +1556,7 @@ mod tests {
     #[test]
     fn profile_rgb_format_enabled_reads_process_env_under_lock() {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = crate::testenv::EnvGuard::unset(PROFILE_RGB_FORMAT_ENV);
         assert!(profile_rgb_format_enabled());
         let _off = crate::testenv::EnvGuard::set(PROFILE_RGB_FORMAT_ENV, "0");

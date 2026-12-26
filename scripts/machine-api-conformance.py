@@ -45,6 +45,8 @@ CAPABILITY_COMMANDS = {
     "camera-census": ["camera", "census", "--json", "--contract", "1"],
     # Read-only: never writes a file or opens a camera (--probe is not --json's).
     "support-report-json": ["support-report", "--json"],
+    "config-list-json": ["config", "list", "--json"],
+    "config-get-json": ["config", "get", "rgb_blc", "--json"],
 }
 
 # Streaming capabilities operate the camera, so invoking them here would need
@@ -394,6 +396,11 @@ def check_engine(results, binary, validate, validate_note):
         # neither may this.
         (["profiles", "--contract", "999", "list", "--json"], "unsupported-contract"),
         (["login", "--contract", "999", "status", "--json"], "unsupported-contract"),
+        (["config", "--contract", "999", "list", "--json"], "unsupported-contract"),
+        (["config", "--contract", "999", "get", "rgb_blc", "--json"], "unsupported-contract"),
+        (["config", "list", "--section", "bogus", "--json"], "usage-error"),
+        (["config", "get", "not_a_real_key", "--json"], "usage-error"),
+        (["config", "get", "--json"], "usage-error"),
     ]
     for argv, expected in negotiation:
         what = f"refusal: irlume {' '.join(argv)} -> {expected}"

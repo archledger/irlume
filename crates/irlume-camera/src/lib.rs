@@ -315,6 +315,32 @@ pub(crate) mod testenv {
             }
         }
     }
+
+    /// RAII empty `IRLUME_CONFIG_DIR` guard so unit tests never read a host's
+    /// `/etc/irlume/settings.conf`.
+    pub(crate) struct EmptyConfigDirGuard {
+        _env: EnvGuard,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for EmptyConfigDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub(crate) fn empty_config_dir() -> EmptyConfigDirGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-camera-empty-cfg-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = EnvGuard::set("IRLUME_CONFIG_DIR", &dir);
+        EmptyConfigDirGuard { _env: env, dir }
+    }
 }
 
 use irlume_common::Error;
@@ -36024,6 +36050,7 @@ mod tests {
     fn rgb_blc_env_switch_honors_zero_rollback() {
         {
             let _lock = crate::testenv::env_lock();
+            let _cfg = crate::testenv::empty_config_dir();
             let _unset = EnvGuard::unset("IRLUME_RGB_BLC");
             assert!(rgb_blc_enabled());
             let _off = EnvGuard::set("IRLUME_RGB_BLC", "0");
@@ -36118,6 +36145,7 @@ mod tests {
     #[test]
     fn rgb_fixed_framerate_env_switch_honors_zero_rollback() {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_RGB_FIXED_FRAMERATE");
         assert!(rgb_fixed_framerate_enabled());
         let _off = EnvGuard::set("IRLUME_RGB_FIXED_FRAMERATE", "0");
@@ -36196,6 +36224,7 @@ mod tests {
     #[test]
     fn rgb_zoom_reset_env_switch_honors_zero_rollback() {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_RGB_ZOOM_RESET");
         assert!(rgb_zoom_reset_enabled());
         let _off = EnvGuard::set("IRLUME_RGB_ZOOM_RESET", "0");
@@ -36360,6 +36389,7 @@ mod tests {
         assert_eq!(exposure_auto_mode_capability_target(&query, |_| true), None);
 
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_RGB_AUTO_EXPOSURE");
         assert!(rgb_auto_exposure_enabled());
         let _off = EnvGuard::set("IRLUME_RGB_AUTO_EXPOSURE", "0");
@@ -36394,6 +36424,7 @@ mod tests {
         );
 
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_RGB_ANTIFLICKER");
         assert!(rgb_antiflicker_enabled());
         let _off = EnvGuard::set("IRLUME_RGB_ANTIFLICKER", "0");
@@ -36437,6 +36468,7 @@ mod tests {
         }
 
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _af_unset = EnvGuard::unset("IRLUME_RGB_AUTO_FOCUS");
         assert!(rgb_auto_focus_enabled());
         let _af_off = EnvGuard::set("IRLUME_RGB_AUTO_FOCUS", "0");
@@ -36451,6 +36483,7 @@ mod tests {
     #[test]
     fn ir_zoom_reset_env_switch_honors_zero_rollback() {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_ZOOM_RESET");
         assert!(ir_zoom_reset_enabled());
         let _off = EnvGuard::set("IRLUME_IR_ZOOM_RESET", "0");
@@ -41891,6 +41924,7 @@ mod tests {
         }
 
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
         let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
         let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);
@@ -42433,6 +42467,7 @@ mod tests {
         }
 
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
         let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
         let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);
@@ -42718,6 +42753,7 @@ mod tests {
             }
         }
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset_amort = EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
         let _unset_retain = EnvGuard::unset("IRLUME_RETAINED_PROBE_BURST");
         let _unset_brio = EnvGuard::unset(brio_ir_reopen::BRIO_IR_REOPEN_WARMUP_ENV);

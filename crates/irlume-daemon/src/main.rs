@@ -24290,10 +24290,15 @@ mod tests {
         assert!(forbid_external_cameras());
         assert!(biopolicy_enforced());
 
-        // Non-UTF-8 env var overrides settings.conf cleanly (does not fall through).
+        // Non-UTF-8 env var must NOT silently downgrade saved settings.conf=1.
         let bad = std::ffi::OsString::from_vec(vec![0xff]);
         std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", &bad);
         std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &bad);
+        assert!(forbid_external_cameras());
+        assert!(biopolicy_enforced());
+        // Explicit UTF-8 "0" still overrides settings.conf=1 cleanly.
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
+        std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "0");
         assert!(!forbid_external_cameras());
         assert!(!biopolicy_enforced());
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");

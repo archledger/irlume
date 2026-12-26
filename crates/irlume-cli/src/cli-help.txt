@@ -133,10 +133,10 @@ SYSTEM INTEGRATION
   version                         print the installed irlume version
 
 MACHINE-READABLE OUTPUT (for desktop integrations; see docs/reference/INTEGRATION.md)
-  --json                on version, status, doctor, support-report, profiles list, models list,
-                        camera census, camera diagnostics, login status, login plan/apply/
-                        verify/rollback: one line of JSON on stdout, stable check ids and error
-                        codes, nothing else printed
+  --json                on version, status, doctor, support-report, config list, config get <key>,
+                        profiles list, models list, camera census, camera diagnostics, login status,
+                        login plan/apply/verify/rollback: one line of JSON on stdout, stable check
+                        ids and error codes, nothing else printed
   auth test --events=jsonl [--guidance | --guidance=detailed] [--user USER]
                         streams one JSON document per line once started;
                         a refusal before streaming is one JSON error document

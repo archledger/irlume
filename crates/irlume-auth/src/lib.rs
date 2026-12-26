@@ -16258,10 +16258,38 @@ mod tests {
         );
     }
 
+    struct EmptyConfigDirGuard {
+        prev: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for EmptyConfigDirGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+                None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn empty_config_dir() -> EmptyConfigDirGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("irlume-auth-empty-cfg-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("IRLUME_CONFIG_DIR");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        EmptyConfigDirGuard { prev, dir }
+    }
+
     #[test]
     fn grace_window_shorter_for_sudo_than_login() {
         // Env override off for this check (guarded: another test sets it).
         let _g = env_guard();
+        let _cfg = empty_config_dir();
         std::env::remove_var("IRLUME_GRACE_MS");
         // The concrete values, so a change to either constant fails here: a
         // concurrent pair spending about 4 s in rate establishment per attempt
@@ -16370,6 +16398,7 @@ mod tests {
     #[test]
     fn privileged_budget_replaces_only_the_default_short_window() {
         let _g = env_guard();
+        let _cfg = empty_config_dir();
         std::env::remove_var("IRLUME_GRACE_MS");
         // Ready for the collector: the default short window is replaced.
         assert_eq!(
@@ -16416,6 +16445,7 @@ mod tests {
     #[test]
     fn every_elevation_and_consent_service_takes_the_short_window() {
         let _g = env_guard();
+        let _cfg = empty_config_dir();
         std::env::remove_var("IRLUME_GRACE_MS");
         use irlume_common::pam_service::{ServiceKind, SERVICES};
         let mut checked = 0;

@@ -2080,6 +2080,7 @@ mod tests {
     #[test]
     fn ir_face_roi_env_switch_honors_zero_rollback() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         assert!(ir_face_roi_enabled());
         let _off = EnvGuard::set("IRLUME_IR_FACE_ROI", "0");
@@ -2112,6 +2113,7 @@ mod tests {
     #[test]
     fn roi_probe_checks_auto_first_and_skips_disabled_eio_endpoint() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("disabled-auto");
         let id = test_identity();
@@ -2142,6 +2144,7 @@ mod tests {
     #[test]
     fn roi_probe_accepts_asus_min_eq_max_without_querying_min() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("asus-no-min");
         let id = test_identity();
@@ -2169,6 +2172,7 @@ mod tests {
     #[test]
     fn roi_commit_atomic_pair_handles_nexigo_stale_auto_0x10_and_confirms_masked() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("nexigo-auto-0x10");
         let id = test_identity();
@@ -2235,6 +2239,7 @@ mod tests {
     #[test]
     fn roi_commit_erange_refreshes_max_once_and_trips_breaker_on_second_erange() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("erange-refresh");
         let id = test_identity();
@@ -2326,6 +2331,7 @@ mod tests {
     #[test]
     fn roi_restore_falls_back_to_def_on_erange_and_respects_426_non_clobber() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("restore-def-426");
         let id = test_identity();
@@ -2413,6 +2419,7 @@ mod tests {
     #[test]
     fn roi_readback_mismatch_immediately_undoes_and_trips_breaker() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("readback-mismatch");
         let id = test_identity();
@@ -2450,6 +2457,7 @@ mod tests {
     #[test]
     fn roi_crash_record_reclaims_displaced_after_sigkill_and_stops_at_max_restore_attempts_3() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("crash-reclaim-max3");
         let id = test_identity();
@@ -2588,6 +2596,7 @@ mod tests {
     #[test]
     fn roi_restore_withheld_when_producer_not_quiescent_or_lease_invalidated() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("quiesce-lease");
         let id = test_identity();
@@ -2637,6 +2646,7 @@ mod tests {
     #[test]
     fn roi_skips_multi_streaming_interface_camera_and_disabled_env() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let dir = temp_store("multi-vs-and-env");
         let id = test_identity();
         let mock = MockRoiTransport::asus_default();
@@ -2680,6 +2690,7 @@ mod tests {
     #[test]
     fn roi_reclaim_orphaned_on_open_restores_without_washout_and_skips_when_dir_empty() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let dir = temp_store("reclaim-on-open");
         let id = test_identity();
@@ -2741,6 +2752,7 @@ mod tests {
     #[test]
     fn roi_readback_mismatch_with_ignored_undo_keeps_stuck_crash_record_for_write1_and_write2() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
 
@@ -2859,6 +2871,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
 
@@ -2973,6 +2986,7 @@ mod tests {
     #[test]
     fn roi_skips_application_when_recovery_store_lock_is_unavailable() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
         let dir = temp_store("unavailable-store");
@@ -3006,6 +3020,7 @@ mod tests {
     #[test]
     fn roi_recovers_interrupted_prepared_records_for_write1_and_write2_and_skips_unreached_set() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
         let mock_ref = MockRoiTransport::asus_default();
@@ -3224,6 +3239,7 @@ mod tests {
     #[test]
     fn roi_restore_rejects_clamped_third_value_and_retains_crash_record() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
         let dir = temp_store("restore-clamped-third");
@@ -3268,6 +3284,7 @@ mod tests {
     #[test]
     fn roi_reclaim_orphaned_on_open_still_runs_when_env_disables_new_roi_writes() {
         let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
         let id = test_identity();
         let dir = temp_store("reclaim-under-rollback-env");

@@ -21,20 +21,19 @@ use irlume_common::settings::{
     SettingSafety, SettingSection, SettingSource, SettingsFileState, ALL_SETTINGS,
     DEFAULT_LOGIN_GRACE_MS, DEFAULT_PRIVILEGED_GRACE_MS,
 };
-use serde::Serialize;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ListSection {
+pub(crate) enum ListSection {
     All,
     Camera,
     Settings,
 }
 
 impl ListSection {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::All => "all",
             Self::Camera => "camera",
@@ -42,7 +41,7 @@ impl ListSection {
         }
     }
 
-    fn matches(self, section: SettingSection) -> bool {
+    pub(crate) fn matches(self, section: SettingSection) -> bool {
         match self {
             Self::All => true,
             Self::Camera => section == SettingSection::Camera,
@@ -62,11 +61,9 @@ enum ResetTarget {
 enum ConfigAction {
     List {
         section: ListSection,
-        json: bool,
     },
     Get {
         key: SettingKey,
-        json: bool,
     },
     Set {
         key: SettingKey,
@@ -77,23 +74,6 @@ enum ConfigAction {
         target: ResetTarget,
         yes: bool,
     },
-}
-
-#[derive(Serialize)]
-struct ConfigListJson {
-    schema_version: u32,
-    origin: SettingsOrigin,
-    file_state: SettingsFileState,
-    section: &'static str,
-    settings: Vec<SettingObservation>,
-}
-
-#[derive(Serialize)]
-struct ConfigGetJson {
-    schema_version: u32,
-    origin: SettingsOrigin,
-    file_state: SettingsFileState,
-    setting: SettingObservation,
 }
 
 pub(crate) fn help() -> ExitCode {
@@ -137,8 +117,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         }
     };
     match action {
-        ConfigAction::List { section, json } => run_list(section, json),
-        ConfigAction::Get { key, json } => run_get(key, json),
+        ConfigAction::List { section } => run_list(section),
+        ConfigAction::Get { key } => run_get(key),
         ConfigAction::Set {
             key,
             raw_value,
@@ -146,6 +126,40 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         } => run_set(key, &raw_value, yes),
         ConfigAction::Reset { target, yes } => run_reset(target, yes),
     }
+}
+
+/// Validate machine-mode `irlume config list [--section <all|camera|settings>] --json`
+/// arguments after `--contract N` has already been negotiated and stripped.
+pub(crate) fn parse_list_machine_args(args: &[String]) -> Result<ListSection, String> {
+    if args.first().map(String::as_str) != Some("config")
+        || args.get(1).map(String::as_str) != Some("list")
+    {
+        return Err(
+            "usage: irlume config list [--section <all|camera|settings>] --json".to_owned(),
+        );
+    }
+    let (section, json) = parse_list_tail(&args[2..])?;
+    if !json {
+        return Err(
+            "usage: irlume config list [--section <all|camera|settings>] --json".to_owned(),
+        );
+    }
+    Ok(section)
+}
+
+/// Validate machine-mode `irlume config get <key> --json` arguments after
+/// `--contract N` has already been negotiated and stripped.
+pub(crate) fn parse_get_machine_args(args: &[String]) -> Result<SettingKey, String> {
+    if args.first().map(String::as_str) != Some("config")
+        || args.get(1).map(String::as_str) != Some("get")
+    {
+        return Err("usage: irlume config get <key> --json".to_owned());
+    }
+    let (key, json) = parse_get_tail(&args[2..])?;
+    if !json {
+        return Err("usage: irlume config get <key> --json".to_owned());
+    }
+    Ok(key)
 }
 
 fn parse_args(args: &[String]) -> Result<ConfigAction, String> {
@@ -167,6 +181,14 @@ fn parse_args(args: &[String]) -> Result<ConfigAction, String> {
 }
 
 fn parse_list_args(args: &[String]) -> Result<ConfigAction, String> {
+    let (section, json) = parse_list_tail(args)?;
+    if json {
+        return Err("`--json` is handled by the machine API entrypoint".to_owned());
+    }
+    Ok(ConfigAction::List { section })
+}
+
+fn parse_list_tail(args: &[String]) -> Result<(ListSection, bool), String> {
     let mut section: Option<ListSection> = None;
     let mut json = false;
     let mut i = 0;
@@ -199,10 +221,7 @@ fn parse_list_args(args: &[String]) -> Result<ConfigAction, String> {
             ));
         }
     }
-    Ok(ConfigAction::List {
-        section: section.unwrap_or(ListSection::All),
-        json,
-    })
+    Ok((section.unwrap_or(ListSection::All), json))
 }
 
 fn parse_list_section(raw: &str) -> Result<ListSection, String> {
@@ -230,6 +249,14 @@ fn parse_reset_section(raw: &str) -> Result<SettingSection, String> {
 }
 
 fn parse_get_args(args: &[String]) -> Result<ConfigAction, String> {
+    let (key, json) = parse_get_tail(args)?;
+    if json {
+        return Err("`--json` is handled by the machine API entrypoint".to_owned());
+    }
+    Ok(ConfigAction::Get { key })
+}
+
+fn parse_get_tail(args: &[String]) -> Result<(SettingKey, bool), String> {
     let mut key_arg: Option<&str> = None;
     let mut json = false;
     for token in args {
@@ -255,7 +282,7 @@ fn parse_get_args(args: &[String]) -> Result<ConfigAction, String> {
         return Err("usage: irlume config get <key> [--json]".to_owned());
     };
     let key = parse_setting_key(raw_key)?;
-    Ok(ConfigAction::Get { key, json })
+    Ok((key, json))
 }
 
 fn parse_set_args(args: &[String]) -> Result<ConfigAction, String> {
@@ -368,33 +395,13 @@ fn keys_in_section(section: SettingSection) -> Vec<SettingKey> {
         .collect()
 }
 
-fn run_list(section: ListSection, json: bool) -> ExitCode {
+fn run_list(section: ListSection) -> ExitCode {
     let (snapshot, origin) = crate::preferences::observed_settings();
     let filtered: Vec<SettingObservation> = snapshot
         .settings
         .into_iter()
         .filter(|obs| section.matches(obs.section))
         .collect();
-
-    if json {
-        let doc = ConfigListJson {
-            schema_version: snapshot.schema_version,
-            origin,
-            file_state: snapshot.file_state,
-            section: section.as_str(),
-            settings: filtered,
-        };
-        match serde_json::to_string(&doc) {
-            Ok(line) => {
-                println!("{line}");
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("[config] failed to serialize settings JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
 
     println!(
         "[config] settings ({}, file: {})",
@@ -444,7 +451,7 @@ fn run_list(section: ListSection, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_get(key: SettingKey, json: bool) -> ExitCode {
+fn run_get(key: SettingKey) -> ExitCode {
     let (snapshot, origin) = crate::preferences::observed_settings();
     let Some(obs) = snapshot.get(key).cloned() else {
         eprintln!(
@@ -453,25 +460,6 @@ fn run_get(key: SettingKey, json: bool) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-
-    if json {
-        let doc = ConfigGetJson {
-            schema_version: snapshot.schema_version,
-            origin,
-            file_state: snapshot.file_state,
-            setting: obs,
-        };
-        match serde_json::to_string(&doc) {
-            Ok(line) => {
-                println!("{line}");
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("[config] failed to serialize setting JSON: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
 
     let def = key.def();
     println!("key         : {}", obs.key);
@@ -538,6 +526,11 @@ fn run_set(key: SettingKey, raw_value: &str, yes: bool) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if let Err(reason) = refuse_on_local_env_overrides(&[key]) {
+        eprintln!("[config] {reason}");
+        return ExitCode::FAILURE;
+    }
+
     let settings_path = config::config_path(SETTINGS_CONF);
     if let Err(reason) = check_settings_writable(&settings_path) {
         eprintln!("[config] {reason}");
@@ -579,7 +572,7 @@ fn run_set(key: SettingKey, raw_value: &str, yes: bool) -> ExitCode {
     println!("[config] saved {}={}", def.name, canonical);
     print_apply_guidance(def.apply_mode, key);
     print_post_set_notes(key, &canonical);
-    warn_on_env_overrides(&[key], Some((key, canonical.as_str())));
+    warn_on_daemon_overrides_or_older_daemon(&[key], Some((key, canonical.as_str())));
     ExitCode::SUCCESS
 }
 
@@ -599,6 +592,11 @@ fn run_reset(target: ResetTarget, yes: bool) -> ExitCode {
         let (warning, cmd_arg) = reset_confirmation_prompt(&target);
         eprintln!("[config] {warning}\nTo accept: sudo irlume config reset {cmd_arg} --yes");
         return ExitCode::from(2);
+    }
+
+    if let Err(reason) = refuse_on_local_env_overrides(&keys) {
+        eprintln!("[config] {reason}");
+        return ExitCode::FAILURE;
     }
 
     let settings_path = config::config_path(SETTINGS_CONF);
@@ -656,8 +654,29 @@ fn run_reset(target: ResetTarget, yes: bool) -> ExitCode {
         );
     }
 
-    warn_on_env_overrides(&keys, None);
+    warn_on_daemon_overrides_or_older_daemon(&keys, None);
     ExitCode::SUCCESS
+}
+
+fn refuse_on_local_env_overrides(keys: &[SettingKey]) -> Result<(), String> {
+    let active: Vec<String> = keys
+        .iter()
+        .filter_map(|&key| {
+            settings::active_env_var(key).map(|env| format!("{env} (overrides '{}')", key.as_str()))
+        })
+        .collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    let (plural, pronoun) = if active.len() == 1 {
+        (" is", "it")
+    } else {
+        ("s are", "them")
+    };
+    Err(format!(
+        "refusing: local environment override{plural} set: {}; unset {pronoun} before changing saved settings.conf. Nothing was changed.",
+        active.join(", "),
+    ))
 }
 
 fn ensure_no_dangling_settings_link() -> std::io::Result<()> {
@@ -906,18 +925,19 @@ fn print_post_set_notes(key: SettingKey, canonical_value: &str) {
     }
 }
 
-fn warn_on_env_overrides(keys: &[SettingKey], saved: Option<(SettingKey, &str)>) {
-    // Local process env check.
-    for &key in keys {
-        if let Some(local_env) = settings::active_env_var(key) {
-            eprintln!(
-                "[config] warning: local environment variable {local_env} is set and overrides '{}' in this process.",
-                key.as_str()
-            );
-        }
-    }
-    // Daemon-observed env check via IPC (catches systemd drop-in Environment= overrides).
+fn warn_on_daemon_overrides_or_older_daemon(
+    keys: &[SettingKey],
+    saved: Option<(SettingKey, &str)>,
+) {
+    // Daemon-observed env check via IPC (catches systemd drop-in Environment= overrides)
+    // and older-daemon honesty when the running daemon predates SettingsStatus.
     let (snapshot, origin) = crate::preferences::observed_settings();
+    if origin == SettingsOrigin::LocalOlderDaemon {
+        println!(
+            "Note: running irlumed predates SettingsStatus; saved changes in settings.conf require upgrading or restarting irlumed to take effect live."
+        );
+        return;
+    }
     if origin != SettingsOrigin::Daemon {
         return;
     }
@@ -1079,29 +1099,28 @@ mod tests {
             parse_args(&argv(&["list"])).unwrap(),
             ConfigAction::List {
                 section: ListSection::All,
-                json: false,
-            }
-        );
-        assert_eq!(
-            parse_args(&argv(&["list", "--section", "camera", "--json"])).unwrap(),
-            ConfigAction::List {
-                section: ListSection::Camera,
-                json: true,
             }
         );
         assert_eq!(
             parse_args(&argv(&["list", "--section=settings"])).unwrap(),
             ConfigAction::List {
                 section: ListSection::Settings,
-                json: false,
             }
         );
         assert_eq!(
-            parse_args(&argv(&["get", "rgb_blc", "--json"])).unwrap(),
+            parse_args(&argv(&["get", "rgb_blc"])).unwrap(),
             ConfigAction::Get {
                 key: SettingKey::RgbBlc,
-                json: true,
             }
+        );
+        assert_eq!(
+            parse_list_machine_args(&argv(&["config", "list", "--section", "camera", "--json"]))
+                .unwrap(),
+            ListSection::Camera
+        );
+        assert_eq!(
+            parse_get_machine_args(&argv(&["config", "get", "rgb_blc", "--json"])).unwrap(),
+            SettingKey::RgbBlc
         );
         assert_eq!(
             parse_args(&argv(&["set", "grace_ms", "8000"])).unwrap(),
@@ -1146,10 +1165,12 @@ mod tests {
             vec!["bogus"],
             vec!["list", "--section"],
             vec!["list", "--section", "bogus"],
+            vec!["list", "--json"],
             vec!["list", "--json", "--json"],
             vec!["list", "--section=camera", "--section=settings"],
             vec!["get"],
             vec!["get", "nonexistent_key"],
+            vec!["get", "rgb_blc", "--json"],
             vec!["get", "rgb_blc", "extra"],
             vec!["set", "rgb_blc"],
             vec!["set", "rgb_blc", "1", "extra"],
@@ -1161,6 +1182,31 @@ mod tests {
             vec!["reset", "--yes", "--yes", "--all"],
         ] {
             assert!(parse_args(&argv(&bad)).is_err(), "{bad:?}");
+        }
+
+        for bad_machine_list in [
+            vec!["config", "list"],
+            vec!["config", "list", "--json", "--json"],
+            vec!["config", "list", "--section", "bogus", "--json"],
+            vec!["config", "list", "--json", "--extra"],
+        ] {
+            assert!(
+                parse_list_machine_args(&argv(&bad_machine_list)).is_err(),
+                "{bad_machine_list:?}"
+            );
+        }
+
+        for bad_machine_get in [
+            vec!["config", "get", "rgb_blc"],
+            vec!["config", "get", "--json"],
+            vec!["config", "get", "unknown_key", "--json"],
+            vec!["config", "get", "rgb_blc", "extra", "--json"],
+            vec!["config", "get", "rgb_blc", "--json", "--json"],
+        ] {
+            assert!(
+                parse_get_machine_args(&argv(&bad_machine_get)).is_err(),
+                "{bad_machine_get:?}"
+            );
         }
     }
 

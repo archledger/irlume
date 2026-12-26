@@ -43,6 +43,8 @@ const CAPABILITIES: &[&str] = &[
     "camera-diagnostics",
     "camera-census",
     "support-report-json",
+    "config-list-json",
+    "config-get-json",
 ];
 
 /// The contract the caller asked for, or the failure to report.
@@ -645,6 +647,106 @@ pub fn camera_census(args: &[String]) -> ExitCode {
             json!({
                 "listing_error": scan.listing_error,
                 "entries": entries,
+            }),
+            contract,
+        ),
+        ExitCode::SUCCESS,
+    )
+}
+
+/// `irlume config list [--section <all|camera|settings>] --json`:
+/// non-secret, camera-free observation of registered `/etc/irlume/settings.conf`
+/// keys in the contract-1 machine envelope. Queries `irlumed` first via
+/// `Request::SettingsStatus` and falls back to local observation when the
+/// daemon is unreachable or predates `SettingsStatus`.
+pub fn config_list(args: &[String]) -> ExitCode {
+    const COMMAND: &str = "config.list";
+    let contract = match negotiate(args) {
+        Contract::Agreed(version) => version,
+        Contract::Malformed => {
+            return emit(
+                &failure(COMMAND, "usage-error", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+        Contract::Unsupported => {
+            return emit(
+                &failure(COMMAND, "unsupported-contract", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+    };
+    let stripped = without_contract(args);
+    let Ok(section) = crate::config_cmd::parse_list_machine_args(&stripped) else {
+        return emit(
+            &failure(COMMAND, "usage-error", false, contract),
+            ExitCode::from(2),
+        );
+    };
+    let (snapshot, origin) = crate::preferences::observed_settings();
+    let settings: Vec<_> = snapshot
+        .settings
+        .into_iter()
+        .filter(|obs| section.matches(obs.section))
+        .collect();
+    emit(
+        &success(
+            COMMAND,
+            json!({
+                "origin": origin,
+                "file_state": snapshot.file_state,
+                "section": section.as_str(),
+                "settings": settings,
+            }),
+            contract,
+        ),
+        ExitCode::SUCCESS,
+    )
+}
+
+/// `irlume config get <key> --json`: detailed non-secret observation of one
+/// registered `/etc/irlume/settings.conf` key in the contract-1 machine
+/// envelope.
+pub fn config_get(args: &[String]) -> ExitCode {
+    const COMMAND: &str = "config.get";
+    let contract = match negotiate(args) {
+        Contract::Agreed(version) => version,
+        Contract::Malformed => {
+            return emit(
+                &failure(COMMAND, "usage-error", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+        Contract::Unsupported => {
+            return emit(
+                &failure(COMMAND, "unsupported-contract", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+    };
+    let stripped = without_contract(args);
+    let Ok(key) = crate::config_cmd::parse_get_machine_args(&stripped) else {
+        return emit(
+            &failure(COMMAND, "usage-error", false, contract),
+            ExitCode::from(2),
+        );
+    };
+    let (snapshot, origin) = crate::preferences::observed_settings();
+    let Some(setting) = snapshot.get(key).cloned() else {
+        let code = if origin == irlume_common::client::SettingsOrigin::Daemon {
+            "protocol-error"
+        } else {
+            "operation-failed"
+        };
+        return emit(&failure(COMMAND, code, false, contract), ExitCode::FAILURE);
+    };
+    emit(
+        &success(
+            COMMAND,
+            json!({
+                "origin": origin,
+                "file_state": snapshot.file_state,
+                "setting": setting,
             }),
             contract,
         ),
@@ -3310,7 +3412,9 @@ mod tests {
                 "models-list-json",
                 "camera-diagnostics",
                 "camera-census",
-                "support-report-json"
+                "support-report-json",
+                "config-list-json",
+                "config-get-json"
             ])
         );
         assert!(document.get("error").is_none());

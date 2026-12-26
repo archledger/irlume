@@ -165,6 +165,24 @@ fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::Exi
         (Some("camera"), Some("census")) if args.iter().any(|a| a == "--json") => {
             machine::camera_census
         }
+        // Human write subcommands (`set`/`reset`) never use Contract 1 `--json`;
+        // presence-based routing for `list`/`get` ensures `--contract N` before
+        // the subcommand still reaches the structured refusal.
+        (Some("config"), Some("set" | "reset")) => return None,
+        (Some("config"), Some("get")) if args.iter().any(|a| a == "--json") => machine::config_get,
+        (Some("config"), Some("list")) if args.iter().any(|a| a == "--json") => {
+            machine::config_list
+        }
+        (Some("config"), _)
+            if args.iter().any(|a| a == "list") && args.iter().any(|a| a == "--json") =>
+        {
+            machine::config_list
+        }
+        (Some("config"), _)
+            if args.iter().any(|a| a == "get") && args.iter().any(|a| a == "--json") =>
+        {
+            machine::config_get
+        }
         (Some("status"), _) if args.iter().any(|a| a == "--json") => machine::status,
         (Some("version"), _) if args.iter().any(|a| a == "--json") => machine::version,
         _ => return None,

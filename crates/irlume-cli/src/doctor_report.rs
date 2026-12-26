@@ -58,12 +58,21 @@ pub struct Check {
     pub detail: Option<String>,
 }
 
+/// A human `dout!` line recorded during [`Report::new_collecting_notes`] with
+/// its position in [`Report::checks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    /// Number of structured checks already pushed when this note was emitted.
+    pub after_checks: usize,
+    pub text: String,
+}
+
 /// Collects check results during a `doctor` run.
 pub struct Report {
     mode: Mode,
     checks: Vec<Check>,
     record_notes: bool,
-    notes: Vec<String>,
+    notes: Vec<Note>,
 }
 
 impl Report {
@@ -97,7 +106,10 @@ impl Report {
 
     pub fn push_note(&mut self, line: String) {
         if self.record_notes {
-            self.notes.push(line);
+            self.notes.push(Note {
+                after_checks: self.checks.len(),
+                text: line,
+            });
         }
     }
 
@@ -140,7 +152,7 @@ impl Report {
         self.checks
     }
 
-    pub fn into_checks_and_notes(self) -> (Vec<Check>, Vec<String>) {
+    pub fn into_checks_and_notes(self) -> (Vec<Check>, Vec<Note>) {
         (self.checks, self.notes)
     }
 

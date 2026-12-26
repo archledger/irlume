@@ -11,7 +11,9 @@
 use super::super::*;
 use super::camera_diag_sheet::draw_sheet_scrollbar;
 use super::{render_sheet_frame, sheet_bounds};
-use crate::doctor_report::{Check as DoctorCheck, Report as DoctorReport, State as DoctorState};
+use crate::doctor_report::{
+    Check as DoctorCheck, Note as DoctorNote, Report as DoctorReport, State as DoctorState,
+};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use std::cell::Cell;
 use std::sync::mpsc;
@@ -89,9 +91,12 @@ impl DoctorCheckRow {
 }
 
 fn is_safe_cli_fix(candidate: &str) -> bool {
-    let has_shell_meta = candidate
-        .chars()
-        .any(|c| matches!(c, '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r'));
+    let has_shell_meta = candidate.chars().any(|c| {
+        matches!(
+            c,
+            '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '(' | ')' | '\'' | '"' | '\\'
+        )
+    });
     !has_shell_meta
         && (candidate.starts_with("irlume ")
             || candidate.starts_with("sudo ")
@@ -121,18 +126,27 @@ pub(in crate::tui) fn extract_fix_command(
             }
             rest = &after[end + 1..];
         }
-        // Also support plain `fix: sudo systemctl restart fprintd` advisories.
+        // Also support plain `fix:`, `clear it:`, `enable it:`, `re-wire with:`,
+        // and `restore the packaged build with:` advisories.
         let lower = text.to_ascii_lowercase();
-        if let Some(pos) = lower.find("fix:") {
-            let after = text[pos + 4..].trim();
-            let candidate = after
-                .split([';', '\n', '\r'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches('.');
-            if is_safe_cli_fix(candidate) {
-                return Some(printable(candidate));
+        for marker in [
+            "fix:",
+            "clear it:",
+            "enable it:",
+            "re-wire with:",
+            "restore the packaged build with:",
+        ] {
+            if let Some(pos) = lower.find(marker) {
+                let after = text[pos + marker.len()..].trim();
+                let candidate = after
+                    .split([';', '\n', '\r', '·'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('.');
+                if is_safe_cli_fix(candidate) {
+                    return Some(printable(candidate));
+                }
             }
         }
     }
@@ -155,51 +169,206 @@ pub(in crate::tui) fn extract_fix_command(
     }
 }
 
-/// Merge structured `doctor` checks with non-check `dout!` warning/error
-/// diagnostic lines (for example stale `fprintd` claims or `pam_faillock`
-/// cohabitation advisories) without duplicating checks that already record
-/// matching detail text.
+fn is_non_diagnostic_note(clean: &str, body_lower: &str, is_warn: bool, is_fail: bool) -> bool {
+    if is_warn || is_fail {
+        return false;
+    }
+    body_lower == "models:"
+        || body_lower.starts_with("summary:")
+        || body_lower.ends_with("is healthy")
+        || (clean.contains('✓')
+            && !body_lower.contains("not set")
+            && !body_lower.contains("missing"))
+}
+
+fn check_matches_pre_note(id: &str, body_lower: &str) -> bool {
+    match id {
+        "polkit-helper-sandbox" => body_lower.contains("polkit helper sandbox"),
+        "pam-faillock" => body_lower.starts_with("pam_faillock ("),
+        "tpm" => body_lower.starts_with("tpm"),
+        "secure-boot" => body_lower.starts_with("secure boot:"),
+        "templates" => body_lower.starts_with("templates ("),
+        "recovery-passphrase" => {
+            body_lower.contains("recovery passphrase") || body_lower.starts_with("templates (")
+        }
+        "camera-groups" => {
+            body_lower.starts_with("camera group") && !body_lower.ends_with("is healthy")
+        }
+        "install-hygiene" => {
+            body_lower.contains("stray file")
+                || body_lower.contains("differs from the packaged")
+                || body_lower.contains("shadows the packaged")
+                || body_lower.starts_with("/usr/")
+                || body_lower.starts_with("/lib/")
+        }
+        _ => false,
+    }
+}
+
+fn is_standalone_advisory_text(body_lower: &str) -> bool {
+    body_lower.contains("fprint") || body_lower.starts_with("bitwarden ")
+}
+
+fn accepts_post_note(id: &str, body_lower: &str) -> bool {
+    match id {
+        "models" => body_lower.contains("not found"),
+        "ir-calibration"
+        | "login-wiring"
+        | "display-manager"
+        | "pam-regeneration-guard"
+        | "camera-nodes" => true,
+        // Known pre-note or note-less checks must never claim a trailing note
+        // (such as a standalone fprintd or Bitwarden advisory).
+        "polkit-helper-sandbox"
+        | "pam-faillock"
+        | "tpm"
+        | "secure-boot"
+        | "templates"
+        | "recovery-passphrase"
+        | "camera-groups"
+        | "install-hygiene"
+        | "keyring-secrets"
+        | "keyring-os-upgrade"
+        | "polkit-app-prompts"
+        | "fingerprint-reader" => false,
+        _ => !is_standalone_advisory_text(body_lower),
+    }
+}
+
+fn attach_detail_to_row(row: &mut DoctorCheckRow, text: &str) {
+    match &mut row.detail {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str(" · ");
+            existing.push_str(text);
+        }
+        _ => {
+            row.detail = Some(text.to_string());
+        }
+    }
+    row.fix_command = extract_fix_command(&row.id, row.detail.as_deref(), row.state);
+}
+
+/// Merge structured `doctor` checks with human `dout!` diagnostic lines:
+/// - Attach explanatory `dout!` lines (even without `⚠`/`✗`, such as
+///   `ir-calibration`, `pam-faillock`, `camera-groups`, `models`, `tpm`,
+///   `secure-boot`, and `recovery-passphrase`) directly onto their adjacent
+///   detail-less `Warn`/`Fail`/`Unknown` check and recompute `fix_command`.
+/// - Surface standalone non-check advisories (such as stale `fprintd` claims,
+///   `pam_faillock` cohabitation warnings, or missing Bitwarden polkit action)
+///   as `diagnostic-advisory` rows without duplicating structured check details.
 pub(in crate::tui) fn rows_from_report(
     checks: Vec<DoctorCheck>,
-    notes: Vec<String>,
+    notes: Vec<DoctorNote>,
 ) -> Vec<DoctorCheckRow> {
+    let structured: Vec<bool> = checks.iter().map(|c| c.detail.is_some()).collect();
     let mut rows: Vec<DoctorCheckRow> = checks
         .into_iter()
         .map(DoctorCheckRow::from_report_check)
         .collect();
-    let existing_details: Vec<String> = rows
+    let structured_details: Vec<String> = rows
         .iter()
-        .filter_map(|r| r.detail.as_deref())
+        .enumerate()
+        .filter(|(idx, _)| structured[*idx])
+        .filter_map(|(_, r)| r.detail.as_deref())
         .map(|d| d.to_ascii_lowercase())
         .collect();
+    let check_count = rows.len();
+    let needs_detail = |idx: usize, rows: &[DoctorCheckRow]| -> bool {
+        idx < check_count
+            && !structured[idx]
+            && matches!(
+                rows[idx].state,
+                DoctorState::Warn | DoctorState::Fail | DoctorState::Unknown
+            )
+    };
     let mut seen_notes: Vec<String> = Vec::new();
-    for raw in notes {
-        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for note in notes {
+        let collapsed: String = note.text.split_whitespace().collect::<Vec<_>>().join(" ");
         let clean = printable(&collapsed);
         let is_fail = clean.contains('✗');
         let is_warn = clean.contains('⚠');
-        if !is_fail && !is_warn {
-            continue;
-        }
         let body = clean
             .trim_start_matches("[doctor]")
             .trim()
-            .trim_start_matches(['⚠', '✗'])
+            .trim_start_matches(['⚠', '✗', '⠿', '·'])
             .trim()
             .to_string();
         if body.is_empty() {
             continue;
         }
         let body_lower = body.to_ascii_lowercase();
+        if is_non_diagnostic_note(&clean, &body_lower, is_warn, is_fail) {
+            continue;
+        }
         if seen_notes.iter().any(|s| s == &body_lower) {
             continue;
         }
-        // Skip `dout!` lines already represented inside a structured check's detail.
+        // Skip `dout!` lines already represented inside an existing structured
+        // check's detail so we never duplicate structured checks as advisories.
         let probe: String = body_lower.chars().take(36).collect();
-        if !probe.is_empty() && existing_details.iter().any(|d| d.contains(&probe)) {
+        let adjacent_structured_dup = |idx: usize| -> bool {
+            if idx >= check_count || !structured[idx] {
+                return false;
+            }
+            let Some(detail) = rows[idx].detail.as_deref() else {
+                return false;
+            };
+            let d_lower = detail.to_ascii_lowercase();
+            (!probe.is_empty() && d_lower.contains(&probe))
+                || (d_lower.len() >= 12 && body_lower.contains(&d_lower))
+                || (rows[idx].id == "login-overrides" && body_lower.starts_with("login override "))
+                || (rows[idx].id == "secure-boot" && body_lower.starts_with("secure boot:"))
+        };
+        let dup_adjacent = note
+            .after_checks
+            .checked_sub(1)
+            .is_some_and(adjacent_structured_dup)
+            || adjacent_structured_dup(note.after_checks);
+        let dup_global = !probe.is_empty() && structured_details.iter().any(|d| d.contains(&probe));
+        if dup_adjacent || dup_global {
             continue;
         }
-        seen_notes.push(body_lower);
+        seen_notes.push(body_lower.clone());
+
+        // 1. Pre-check explanations emitted immediately before `report.check(...)`.
+        let next = note.after_checks;
+        let mut attached = false;
+        if next < check_count
+            && needs_detail(next, &rows)
+            && check_matches_pre_note(&rows[next].id, &body_lower)
+        {
+            attach_detail_to_row(&mut rows[next], &body);
+            attached = true;
+        }
+        // `templates` and `recovery-passphrase` share the single pre-check
+        // `[doctor] templates ({user}): ... · recovery passphrase ...` summary.
+        if next + 1 < check_count
+            && rows[next].id == "templates"
+            && rows[next + 1].id == "recovery-passphrase"
+            && needs_detail(next + 1, &rows)
+            && check_matches_pre_note("recovery-passphrase", &body_lower)
+        {
+            attach_detail_to_row(&mut rows[next + 1], &body);
+            attached = true;
+        }
+        if attached {
+            continue;
+        }
+
+        // 2. Post-check explanations emitted immediately after `report.check(...)`
+        //    (e.g. `ir-calibration`, `login-wiring`, `display-manager`,
+        //    `pam-regeneration-guard`, and missing `models`).
+        if let Some(prev) = note.after_checks.checked_sub(1) {
+            if needs_detail(prev, &rows) && accepts_post_note(&rows[prev].id, &body_lower) {
+                attach_detail_to_row(&mut rows[prev], &body);
+                continue;
+            }
+        }
+
+        // 3. Standalone non-check warning/error/fix advisories.
+        if !is_fail && !is_warn && !body_lower.contains("fix:") {
+            continue;
+        }
         let state = if is_fail {
             DoctorState::Fail
         } else {

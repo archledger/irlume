@@ -201,8 +201,10 @@ pub(in crate::tui) fn format_fps_floor(flr: f64) -> String {
 
 fn role_verdict_label(role: &CameraRoleDiagnostic) -> (&'static str, bool) {
     match role.state.as_str() {
-        "measured" => ("PASS (meets floor)", true),
-        "fail" => ("FAIL (under floor)", false),
+        "measured" if role.evidence.as_ref().is_none_or(|e| e.meets_floor) => {
+            ("PASS (meets floor)", true)
+        }
+        "measured" | "fail" => ("FAIL (under floor)", false),
         "missing" => ("missing", false),
         _ => ("unknown / error", false),
     }
@@ -482,11 +484,14 @@ impl App {
                 );
             }
             CameraDiagState::Ready(report) => {
-                let rgb_ok = report.rgb.state == "measured";
-                let ir_ok = !report.ir.known || report.ir.state == "measured";
+                let rgb_ok = report.rgb.state == "measured"
+                    && report.rgb.evidence.as_ref().is_none_or(|e| e.meets_floor);
+                let ir_measured = report.ir.state == "measured"
+                    && report.ir.evidence.as_ref().is_none_or(|e| e.meets_floor);
+                let ir_ok = !report.ir.known || ir_measured;
                 let (pill, pill_col) = if rgb_ok && ir_ok {
-                    ("● QUALIFIED", theme.ok)
-                } else if rgb_ok || report.ir.state == "measured" {
+                    ("● RATE FLOOR PASSED", theme.ok)
+                } else if rgb_ok || ir_measured {
                     ("⚠ PARTIAL / DEGRADED", theme.warn)
                 } else {
                     ("✕ FAILED", theme.err)

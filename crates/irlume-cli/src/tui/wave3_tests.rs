@@ -514,7 +514,8 @@ fn wave3_camera_diag_sheet_confirm_capture_blocked_running_and_render() {
     };
     app.camera_diag_sheet = Some(CameraDiagSheet::from_report(report));
     let wide = draw_text_at(&app, 120, 36);
-    assert!(wide.contains("QUALIFIED"), "{wide}");
+    assert!(wide.contains("RATE FLOOR PASSED"), "{wide}");
+    assert!(!wide.to_ascii_uppercase().contains("QUALIFIED"), "{wide}");
     assert!(wide.contains("YUYV 1280x720"), "{wide}");
     assert!(wide.contains("GREY 640x360"), "{wide}");
     assert!(wide.contains("145 ms"), "{wide}");
@@ -524,7 +525,11 @@ fn wave3_camera_diag_sheet_confirm_capture_blocked_running_and_render() {
     // Compact stacked layout renders cleanly at 80x24 too.
     let compact = draw_text_at(&app, 80, 24);
     assert!(compact.contains("Camera Diagnostics"), "{compact}");
-    assert!(compact.contains("QUALIFIED"), "{compact}");
+    assert!(compact.contains("RATE FLOOR PASSED"), "{compact}");
+    assert!(
+        !compact.to_ascii_uppercase().contains("QUALIFIED"),
+        "{compact}"
+    );
 }
 
 #[test]
@@ -3290,4 +3295,387 @@ fn wave3_pr1693_r2_support_report_wrapped_header_and_non_utf8_copy_disabled() {
     if let Some(v) = old_sty {
         std::env::set_var("STY", v);
     }
+}
+
+#[test]
+fn wave3_pr1693_r3_camera_diag_does_not_overclaim_qualification() {
+    use irlume_common::{
+        CameraDiagnosticsReport, CameraRoleDiagnostic, CameraStreamRateEvidence,
+    };
+
+    let make_ev = |role: &str, meets_floor: bool| CameraStreamRateEvidence {
+        role: role.into(),
+        requested_num: 1,
+        requested_den: 30,
+        accepted_num: 1,
+        accepted_den: 30,
+        floor_num: 15,
+        floor_den: 1,
+        tolerance_percent: 98,
+        window_count: 10,
+        window_span_us: 333_000,
+        delivered_num: if meets_floor { 30 } else { 10 },
+        delivered_den: 1,
+        meets_floor,
+        sequence_gap: 0,
+        cumulative_drops: 0,
+        clock: "monotonic".into(),
+        source: "end_of_frame".into(),
+        latest_timestamp_us: 1_000_000,
+        stream_epoch: 1,
+        fourcc: Some("YUYV".into()),
+        width: Some(640),
+        height: Some(480),
+        parked_startup_buffers: None,
+        startup_ms: Some(90),
+        ae_warmup_frames: None,
+        ae_warmup_ms: None,
+    };
+
+    let mut app = test_app();
+    app.screen = SC_CAMERAS;
+
+    // 1. Paired RGB+IR rate pass must report rate-floor pass and never claim QUALIFIED.
+    let paired = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(make_ev("rgb", true)),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(make_ev("ir", true)),
+            rgb_controls: None,
+        },
+        skew_us: Some(4_500),
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(paired));
+    let paired_80 = draw_text_at(&app, 80, 24);
+    assert!(paired_80.contains("RATE FLOOR PASSED"), "{paired_80}");
+    assert!(
+        !paired_80.to_ascii_uppercase().contains("QUALIFIED"),
+        "rate diagnostics must never claim capture qualification:\n{paired_80}"
+    );
+
+    // 2. RGB-only run (ir.known = false) must also say RATE FLOOR PASSED and never QUALIFIED.
+    let rgb_only = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(make_ev("rgb", true)),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: false,
+            state: "missing".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "burst".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(rgb_only));
+    let rgb_only_view = draw_text_at(&app, 100, 28);
+    assert!(
+        rgb_only_view.contains("RATE FLOOR PASSED"),
+        "{rgb_only_view}"
+    );
+    assert!(
+        !rgb_only_view.to_ascii_uppercase().contains("QUALIFIED"),
+        "RGB-only rate diagnostics must never claim capture qualification:\n{rgb_only_view}"
+    );
+
+    // 3. Defense-in-depth: if `meets_floor` is false even with state "measured", do not pass.
+    let mismatched = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(make_ev("rgb", false)),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: false,
+            state: "missing".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "burst".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(mismatched));
+    let fail_view = draw_text_at(&app, 100, 28);
+    assert!(
+        !fail_view.contains("RATE FLOOR PASSED"),
+        "unmet floor must not show RATE FLOOR PASSED:\n{fail_view}"
+    );
+    assert!(
+        !fail_view.contains("PASS (meets floor)"),
+        "unmet floor must not show PASS (meets floor) on the role line:\n{fail_view}"
+    );
+    assert!(
+        fail_view.contains("FAIL (under floor)"),
+        "unmet floor must show FAIL (under floor) on the role line:\n{fail_view}"
+    );
+}
+
+#[test]
+fn wave3_pr1693_r3_doctor_sheet_preserves_glyphless_explanations() {
+    use crate::doctor_report::{Report as DoctorReport, State as DoctorState};
+    use sheets::doctor_sheet::rows_from_report;
+
+    let mut report = DoctorReport::new_collecting_notes();
+
+    // Pass/Info checks with glyphless notes must not become noisy warnings.
+    crate::dout!(report, "[doctor] Secure Boot: enabled ✓");
+    report.check("secure-boot", DoctorState::Pass);
+    report.check("ort-dylib-path", DoctorState::Info);
+    crate::dout!(report, "[doctor] ORT_DYLIB_PATH: (unset)");
+
+    // Boundary 1: fingerprint-reader (Pass) + standalone fprintd advisory + pam-faillock (Warn pre-note using ⠿).
+    crate::dout!(report, "[doctor] fingerprint reader: present ✓");
+    report.check("fingerprint-reader", DoctorState::Pass);
+    crate::dout!(
+        report,
+        "  ⚠ the reader is held by a stale fprintd claim (finger prompts will not appear); fix: sudo systemctl restart fprintd"
+    );
+    crate::dout!(
+        report,
+        "  ⠿ pam_faillock (alice): 3 recent failed login(s) recorded. Clear it: faillock --user alice --reset"
+    );
+    report.check("pam-faillock", DoctorState::Warn);
+
+    // Paired pre-note shared by templates (structured Pass) and recovery-passphrase (detail-less Warn).
+    crate::dout!(
+        report,
+        "[doctor] templates (alice): ENCRYPTED ✓ · recovery passphrase not set (run `irlume recovery setup`)"
+    );
+    report.check_detail(
+        "templates",
+        DoctorState::Pass,
+        "template key observation complete",
+    );
+    report.check("recovery-passphrase", DoctorState::Warn);
+
+    // Boundary 2: polkit-helper-sandbox (Pass) + standalone glyphless Bitwarden Fix note + keyring-secrets (Unknown).
+    crate::dout!(report, "[doctor] polkit helper sandbox: OK ✓");
+    report.check("polkit-helper-sandbox", DoctorState::Pass);
+    crate::dout!(
+        report,
+        "[doctor] Bitwarden is installed but its polkit action is not; its biometric unlock\n     falls back to the password. Fix: sudo irlume bitwarden setup --apply"
+    );
+    report.check("keyring-secrets", DoctorState::Unknown);
+
+    // Pre-notes for camera-groups (Warn): skip healthy group, retain stale group.
+    crate::dout!(report, "[doctor] camera group usb-1 is healthy");
+    crate::dout!(
+        report,
+        "[doctor] camera group usb-2: stale (primary changed; re-add the camera)"
+    );
+    report.check("camera-groups", DoctorState::Warn);
+
+    // Real ir-calibration Warn (detail: None) followed by its exact glyphless dout! note.
+    report.check("ir-calibration", DoctorState::Warn);
+    crate::dout!(
+        report,
+        "[doctor] alice's face enrollment predates the per-user IR center/edge floor\n     \
+         (an anti-print check that new IR enrollments fit automatically).\n     \
+         Re-enroll to activate it: the TUI Profiles tab, or `sudo irlume enroll`."
+    );
+
+    // Boundary 3: pam-regeneration-guard (Warn post-note) + install-hygiene (Warn pre-notes).
+    report.check("pam-regeneration-guard", DoctorState::Warn);
+    crate::dout!(
+        report,
+        "[doctor] ⚠ authselect manages this host's PAM stacks, but the irlume-reconcile.path\n     \
+         self-heal watcher is not active; a future regeneration could silently drop\n     \
+         face login. Enable it: sudo systemctl enable --now irlume-reconcile.path"
+    );
+    crate::dout!(
+        report,
+        "[doctor] ⚠ stray file(s) next to the managed irlume files (likely backups):"
+    );
+    crate::dout!(report, "       /usr/bin/irlume.bak");
+    report.check("install-hygiene", DoctorState::Warn);
+
+    let (checks, notes) = report.into_checks_and_notes();
+    let rows = rows_from_report(checks, notes);
+
+    // 1. ir-calibration keeps its full glyphless explanation and extracts `sudo irlume enroll`.
+    let ir_cal = rows
+        .iter()
+        .find(|r| r.id == "ir-calibration")
+        .expect("ir-calibration row present");
+    let ir_detail = ir_cal
+        .detail
+        .as_deref()
+        .expect("ir-calibration must retain glyphless explanation");
+    assert!(
+        ir_detail.contains("predates the per-user IR center/edge floor")
+            && ir_detail.contains("sudo irlume enroll"),
+        "{ir_detail}"
+    );
+    assert_eq!(ir_cal.fix_command.as_deref(), Some("sudo irlume enroll"));
+
+    // 2. pam-faillock gets its own ⠿ explanation and exact reset command, while stale fprintd stays advisory.
+    let faillock = rows
+        .iter()
+        .find(|r| r.id == "pam-faillock")
+        .expect("pam-faillock row present");
+    assert!(
+        faillock
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("3 recent failed login(s)")),
+        "{:?}",
+        faillock.detail
+    );
+    assert_eq!(
+        faillock.fix_command.as_deref(),
+        Some("faillock --user alice --reset")
+    );
+
+    // 3. recovery-passphrase gets its shared pre-note and extracts `irlume recovery setup`.
+    let rec = rows
+        .iter()
+        .find(|r| r.id == "recovery-passphrase")
+        .expect("recovery-passphrase row present");
+    assert!(
+        rec.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("recovery passphrase not set")),
+        "{:?}",
+        rec.detail
+    );
+    assert_eq!(rec.fix_command.as_deref(), Some("irlume recovery setup"));
+
+    // 4. camera-groups skips healthy note and keeps stale group reason.
+    let cg = rows
+        .iter()
+        .find(|r| r.id == "camera-groups")
+        .expect("camera-groups row present");
+    let cg_detail = cg.detail.as_deref().expect("camera-groups detail");
+    assert!(cg_detail.contains("usb-2: stale"), "{cg_detail}");
+    assert!(!cg_detail.contains("usb-1 is healthy"), "{cg_detail}");
+
+    // 5. pam-regeneration-guard and install-hygiene do not cross-contaminate across shared boundary.
+    let guard = rows
+        .iter()
+        .find(|r| r.id == "pam-regeneration-guard")
+        .expect("pam-regeneration-guard row");
+    assert!(
+        guard
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("irlume-reconcile.path") && !d.contains("stray")),
+        "{:?}",
+        guard.detail
+    );
+    assert_eq!(
+        guard.fix_command.as_deref(),
+        Some("sudo systemctl enable --now irlume-reconcile.path")
+    );
+    let hygiene = rows
+        .iter()
+        .find(|r| r.id == "install-hygiene")
+        .expect("install-hygiene row");
+    assert!(
+        hygiene
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("stray file") && d.contains("/usr/bin/irlume.bak")),
+        "{:?}",
+        hygiene.detail
+    );
+
+    // 6. keyring-secrets (Unknown, note-less) must NOT steal the Bitwarden advisory.
+    let ks = rows
+        .iter()
+        .find(|r| r.id == "keyring-secrets")
+        .expect("keyring-secrets row");
+    assert_eq!(ks.detail, None);
+
+    // 7. Only the two genuine standalone advisories (stale fprintd + Bitwarden Fix) become advisory rows.
+    let advisories: Vec<&sheets::doctor_sheet::DoctorCheckRow> = rows
+        .iter()
+        .filter(|r| r.id == "diagnostic-advisory")
+        .collect();
+    assert_eq!(advisories.len(), 2, "{advisories:?}");
+    assert!(advisories
+        .iter()
+        .any(|a| a.fix_command.as_deref() == Some("sudo systemctl restart fprintd")));
+    assert!(advisories
+        .iter()
+        .any(|a| a.fix_command.as_deref() == Some("sudo irlume bitwarden setup --apply")));
+
+    // 8. Rendering DoctorSheet on the ir-calibration row shows the explanation and exact fix.
+    let mut app = test_app();
+    let ir_idx = rows
+        .iter()
+        .position(|r| r.id == "ir-calibration")
+        .expect("ir-calibration index");
+    let mut sheet = DoctorSheet::from_checks("alice", rows);
+    sheet.selected = ir_idx;
+    sheet.expanded = true;
+    app.doctor_sheet = Some(sheet);
+    let view = draw_text_at(&app, 100, 28);
+    assert!(
+        view.contains("predates the per-user IR center/edge floor"),
+        "{view}"
+    );
+    assert!(view.contains("Fix: sudo irlume enroll"), "{view}");
+    assert!(!view.contains("No additional details reported"), "{view}");
+
+    // 9. Multi-overlay `install-hygiene` stops `extract_fix_command` cleanly at
+    //    the `" · "` note delimiter and rejects shell metacharacters like `(` / `"` / `\`.
+    let mut overlay_report = DoctorReport::new_collecting_notes();
+    crate::dout!(
+        overlay_report,
+        "[doctor] ⚠ /usr/bin/irlume differs from the packaged file: a hand-installed build is\n     \
+         overlaying the package, and the next package update will silently replace it.\n     \
+         Restore the packaged build with: sudo dnf reinstall irlume"
+    );
+    crate::dout!(
+        overlay_report,
+        "[doctor] ⚠ /usr/bin/irlumed differs from the packaged file: a hand-installed build is\n     \
+         overlaying the package, and the next package update will silently replace it.\n     \
+         Restore the packaged build with: sudo dnf reinstall irlume"
+    );
+    overlay_report.check("install-hygiene", DoctorState::Warn);
+    let (ov_checks, ov_notes) = overlay_report.into_checks_and_notes();
+    let ov_rows = rows_from_report(ov_checks, ov_notes);
+    let ov_hygiene = ov_rows
+        .iter()
+        .find(|r| r.id == "install-hygiene")
+        .expect("multi-overlay install-hygiene row");
+    assert_eq!(
+        ov_hygiene.fix_command.as_deref(),
+        Some("sudo dnf reinstall irlume")
+    );
+    assert_eq!(
+        sheets::doctor_sheet::extract_fix_command(
+            "install-hygiene",
+            Some("Fix: sudo irlume doctor (injected)"),
+            DoctorState::Warn,
+        ),
+        Some("irlume doctor".into()),
+        "parentheses in candidate fix command must be rejected by is_safe_cli_fix"
+    );
+    assert_eq!(
+        sheets::doctor_sheet::extract_fix_command(
+            "install-hygiene",
+            Some("Fix: sudo irlume \"doctor\""),
+            DoctorState::Warn,
+        ),
+        Some("irlume doctor".into()),
+        "quotes in candidate fix command must be rejected by is_safe_cli_fix"
+    );
 }

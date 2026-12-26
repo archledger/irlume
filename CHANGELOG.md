@@ -32,7 +32,7 @@ All notable changes to irlume are documented here. This project adheres to
     best-effort temporary session control restoration, guarded by active
     capture checks, rendering side-by-side RGB/IR negotiated format, delivered
     FPS gauges, startup/AE warmup, skew, pre-tuning RGB controls, and
-    qualification verdict while keeping `F2` `--concurrent` and
+    rate-floor verdict while keeping `F2` `--concurrent` and
     `--compare-formats` CLI routes), `SupportReportSheet` (Diagnostics `[s]`
     async progress-to-result sheet showing saved `~/...` path, `[y]` copy path,
     and scrollable share-safe preview), and `LogsDrawer` (Diagnostics `[w]`

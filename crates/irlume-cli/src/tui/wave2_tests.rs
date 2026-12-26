@@ -1241,12 +1241,53 @@ fn wave2_review_terminal_modes_env_gating_and_kitty_short_circuit() {
     // In a non-TTY unit test runner, TerminalModes must not enable any escape
     // mode and leave() must cleanly no-op without emitting unexpected disables.
     let mut modes = TerminalModes::enter(true);
+    assert!(!modes.modes_allowed);
     assert!(!modes.bracketed_paste);
     assert!(!modes.focus_change);
     assert!(!modes.mouse_capture);
     assert!(!modes.kitty_keyboard);
+    let mut non_tty_out = Vec::new();
+    modes.sync_mouse_capture_to(&mut non_tty_out, true);
+    assert!(
+        non_tty_out.is_empty() && !modes.mouse_capture,
+        "disallowed/non-TTY modes must never emit mouse escapes on toggle"
+    );
     modes.leave();
     assert!(!modes.active);
+
+    // Simulate resuming from suspend with mouse released (mouse_capture=false),
+    // then recapturing via [M] (sync_mouse_capture_to(true)): leave_to() must
+    // emit DisableMouseCapture so mouse reporting never leaks to the shell.
+    use ratatui::crossterm::Command;
+    let mut enable_seq = String::new();
+    ratatui::crossterm::event::EnableMouseCapture
+        .write_ansi(&mut enable_seq)
+        .unwrap();
+    let mut disable_seq = String::new();
+    ratatui::crossterm::event::DisableMouseCapture
+        .write_ansi(&mut disable_seq)
+        .unwrap();
+
+    let mut tty_modes = TerminalModes {
+        active: true,
+        modes_allowed: true,
+        bracketed_paste: false,
+        focus_change: false,
+        mouse_capture: false,
+        kitty_keyboard: false,
+    };
+    let mut buf = Vec::new();
+    tty_modes.sync_mouse_capture_to(&mut buf, true);
+    assert!(tty_modes.mouse_capture);
+    assert_eq!(buf, enable_seq.as_bytes());
+    buf.clear();
+    tty_modes.leave_to(&mut buf);
+    assert!(!tty_modes.mouse_capture && !tty_modes.active);
+    assert_eq!(
+        buf,
+        disable_seq.as_bytes(),
+        "leave_to must emit DisableMouseCapture after post-suspend mouse recapture"
+    );
 }
 
 #[test]

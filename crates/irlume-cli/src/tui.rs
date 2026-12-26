@@ -403,6 +403,7 @@ pub(super) fn kitty_keyboard_allowed_env(
 /// that were actually enabled.
 pub(super) struct TerminalModes {
     active: bool,
+    modes_allowed: bool,
     bracketed_paste: bool,
     focus_change: bool,
     mouse_capture: bool,
@@ -413,6 +414,7 @@ impl TerminalModes {
     pub(super) fn enter(mouse_capture: bool) -> Self {
         let mut modes = Self {
             active: false,
+            modes_allowed: false,
             bracketed_paste: false,
             focus_change: false,
             mouse_capture: false,
@@ -431,7 +433,9 @@ impl TerminalModes {
             use std::io::IsTerminal;
             std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
         };
-        if interactive_tty && terminal_modes_allowed_env(term.as_deref()) {
+        let allowed = interactive_tty && terminal_modes_allowed_env(term.as_deref());
+        self.modes_allowed = allowed;
+        if allowed {
             let mut out = std::io::stdout();
             if ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableBracketedPaste)
                 .is_ok()
@@ -467,11 +471,44 @@ impl TerminalModes {
         self.active = true;
     }
 
+    /// Synchronize terminal mouse capture with `want_capture` through this
+    /// guard so runtime `[M]` toggles stay tracked for `leave()` / `Drop` and
+    /// never emit mouse escapes on disallowed terminals (`dumb`/`linux`/`vt*`).
+    pub(super) fn sync_mouse_capture(&mut self, want_capture: bool) {
+        let mut out = std::io::stdout();
+        self.sync_mouse_capture_to(&mut out, want_capture);
+    }
+
+    pub(super) fn sync_mouse_capture_to(
+        &mut self,
+        out: &mut impl std::io::Write,
+        want_capture: bool,
+    ) {
+        if !self.active || !self.modes_allowed || self.mouse_capture == want_capture {
+            return;
+        }
+        if want_capture {
+            if ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture)
+                .is_ok()
+            {
+                self.mouse_capture = true;
+            }
+        } else {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            self.mouse_capture = false;
+        }
+    }
+
     pub(super) fn leave(&mut self) {
+        let mut out = std::io::stdout();
+        self.leave_to(&mut out);
+    }
+
+    pub(super) fn leave_to(&mut self, out: &mut impl std::io::Write) {
         if !self.active {
             return;
         }
-        let mut out = std::io::stdout();
         if self.kitty_keyboard {
             let _ = ratatui::crossterm::execute!(
                 out,
@@ -494,6 +531,7 @@ impl TerminalModes {
                 ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableBracketedPaste);
             self.bracketed_paste = false;
         }
+        self.modes_allowed = false;
         self.active = false;
     }
 }

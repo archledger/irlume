@@ -954,6 +954,7 @@ impl App {
                 // and pressing Enter must not approve a hidden confirmation.
                 let size = terminal.size()?;
                 self.on_window_event(input, Rect::new(0, 0, size.width, size.height));
+                modes.sync_mouse_capture(!self.mouse_select);
             }
             // Serve any pending single-instance handoff (navigate-only).
             self.drain_handoff();
@@ -1144,26 +1145,33 @@ impl App {
     }
 
     /// Flip mouse capture so the terminal's native selection (highlight +
-    /// copy) works while released. State survives suspend/resume.
+    /// copy) works while released. State survives suspend/resume, and
+    /// `main_loop` synchronizes the terminal escape sequences through
+    /// `TerminalModes::sync_mouse_capture` so teardown always matches.
     pub(super) fn toggle_mouse(&mut self) {
         self.mouse_select = !self.mouse_select;
-        #[cfg(not(test))]
-        let mut out = std::io::stdout();
-        // Keep terminal escapes out of libtest's result lines.
-        #[cfg(test)]
-        let out = &mut self.mouse_output;
         if self.mouse_select {
             self.pointer = None;
-            let _ =
-                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            #[cfg(test)]
+            {
+                let _ = ratatui::crossterm::execute!(
+                    &mut self.mouse_output,
+                    ratatui::crossterm::event::DisableMouseCapture
+                );
+            }
             self.log(
                 '·',
                 "mouse released: highlight + copy with your terminal as usual; [M] restores wheel scroll",
             );
             self.show_toast("Mouse released for native text copy (M to restore)", false);
         } else {
-            let _ =
-                ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture);
+            #[cfg(test)]
+            {
+                let _ = ratatui::crossterm::execute!(
+                    &mut self.mouse_output,
+                    ratatui::crossterm::event::EnableMouseCapture
+                );
+            }
             self.log('·', "mouse captured: the wheel scrolls the TUI again");
             self.show_toast("Mouse controls restored", false);
         }

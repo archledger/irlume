@@ -3,10 +3,10 @@
 
 //! Per-user TUI display preferences (`$XDG_CONFIG_HOME/irlume/tui.toml`).
 //!
-//! Strictly visual UI preferences (`mode` and `checklist_dismissed`). Never
-//! read by `irlumed`, never holds security policy, credentials, or biometric
-//! data, and fails open to Simple Mode defaults when missing, oversized,
-//! non-regular, or malformed.
+//! Strictly visual UI preferences (`mode`, `checklist_dismissed`, and
+//! `high_contrast`). Never read by `irlumed`, never holds security policy,
+//! credentials, or biometric data, and fails open to Simple Mode defaults when
+//! missing, oversized, non-regular, or malformed.
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
@@ -24,6 +24,8 @@ pub(super) struct UiPrefs {
     pub(super) advanced: bool,
     /// User dismissed the Overview Day-1 guided setup checklist.
     pub(super) checklist_dismissed: bool,
+    /// Force bold/underline high-contrast rendering without hue (ADR-0030 §6).
+    pub(super) high_contrast: bool,
 }
 
 /// Resolve the user's UI preference file path, or `None` when disabled or
@@ -155,6 +157,13 @@ pub(super) fn parse(raw: &str) -> UiPrefs {
                     prefs.checklist_dismissed = false;
                 }
             }
+            "high_contrast" => {
+                if val.eq_ignore_ascii_case("true") {
+                    prefs.high_contrast = true;
+                } else if val.eq_ignore_ascii_case("false") {
+                    prefs.high_contrast = false;
+                }
+            }
             _ => {}
         }
     }
@@ -167,8 +176,9 @@ pub(super) fn format(prefs: UiPrefs) -> String {
     format!(
         "# irlume TUI display preferences (UI only; never read by irlumed).\n\
          mode = \"{mode}\"\n\
-         checklist_dismissed = {}\n",
-        prefs.checklist_dismissed
+         checklist_dismissed = {}\n\
+         high_contrast = {}\n",
+        prefs.checklist_dismissed, prefs.high_contrast
     )
 }
 

@@ -738,6 +738,7 @@ fn run_checks_trusts_daemon_health_over_local_probes() {
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     });
     app.run_checks();
     let find = |label: &str| {
@@ -808,6 +809,7 @@ fn run_checks_flags_version_skew_and_corrupt_enrollment() {
         version: "0.0.1-old".into(),
         apparmor: None,
         split_trust: None,
+        model_cache: None,
     });
     let mut snapshot = live_test_snapshot();
     snapshot.cameras.candidates[0].endpoint_paths =
@@ -868,6 +870,7 @@ fn run_checks_reports_only_the_pad_paths_a_missing_model_disables() {
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     });
 
     app.run_checks();
@@ -902,6 +905,7 @@ fn run_checks_treats_legacy_pad_health_as_unknown() {
         version: "0.11.3-legacy".into(),
         apparmor: None,
         split_trust: None,
+        model_cache: None,
     });
 
     app.run_checks();
@@ -1387,7 +1391,7 @@ fn the_ort_fallback_probe_covers_packaged_installs_and_never_hard_fails() {
         "/opt/irlume/onnxruntime/lib/libonnxruntime.so",
     ] {
         assert!(
-            ORT_FALLBACK_PATHS.contains(&packaged),
+            ort_fallback_paths().any(|candidate| candidate == packaged),
             "fallback probe misses the packaged path {packaged}"
         );
     }

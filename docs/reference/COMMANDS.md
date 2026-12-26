@@ -16,7 +16,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 
 | Command | What it does |
 |---|---|
-| `irlume tui [--page P] [--new]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard). |
+| `irlume tui [--page P] [--new] [--high-contrast]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard; `--high-contrast` uses bold/underlined monochrome focus styling). |
 | `irlume setup` | Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring. |
 | `irlume status [--json]` | Health dashboard covering daemon, enrollment, keyring, preferences, and cameras (`--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume detect` | Script-friendly probe: exit `0` ready, `10` partial, `20` absent. |
@@ -247,7 +247,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 75c21f04928230182c97fb2272b6e32b743ed14c38da872d04276ed707ffc12c -->
+<!-- parser option inventory sha256: ccc7e7109ae9c68595ebc7e1a8b353c63fa280d15cc4c93e5f89b0744b10df33 -->
 
 ```text
 irlume - local face authentication
@@ -255,11 +255,12 @@ irlume - local face authentication
 USAGE: irlume <command> [options]   (default user = $USER; override with --user U)
 
 SETUP & STATUS
-  tui [--user U] [--page P] [--new]
+  tui [--user U] [--page P] [--new] [--high-contrast]
                         guided setup + live dashboard (enroll & configure here);
                         --page starts on a named screen (overview, diagnostics,
                         cameras, faces, wallet, recovery, fingerprint, login,
-                        settings); --new skips the single-instance guard
+                        settings); --new skips the single-instance guard;
+                        --high-contrast uses bold/underline without hue
   setup                 scripted onboarding (enroll, keyring, recovery, wiring)
   status                health dashboard (daemon, enrollment, keyring, cameras)
   detect                script probe; exit 0=ready / 10=partial / 20=absent

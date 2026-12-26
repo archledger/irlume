@@ -363,6 +363,8 @@ impl App {
                         camera_groups,
                         camera_store_error,
                         primary_camera,
+                        ir_ratio_calibrated,
+                        require_eyes_open,
                     } => {
                         // Compared against the generation held before this reply,
                         // not only while a listing is loaded: a backend switch
@@ -395,6 +397,8 @@ impl App {
                         self.camera_groups = camera_groups;
                         self.camera_store_error = camera_store_error;
                         self.primary_camera = primary_camera;
+                        self.ir_ratio_calibrated = Some(ir_ratio_calibrated);
+                        self.require_eyes_open = require_eyes_open;
                         // What was open stays open, by profile name, and
                         // only for the account it was opened on.
                         if let Some((user, expanded)) = self.faces_expanded_parked.take() {
@@ -740,9 +744,7 @@ impl App {
             }
         }
         self.expire_observations(now);
-        if self.active_toast().is_none() {
-            self.toast = None;
-        }
+        self.prune_expired_toasts();
     }
 
     pub(super) fn main_loop(
@@ -1124,8 +1126,8 @@ impl App {
         // Start the toast auto-expiry timer after returning to the alt-screen.
         if self.toast_seq != toast_seq {
             let now = self.now();
-            if let Some((_, at, _)) = self.toast.as_mut() {
-                *at = now;
+            if let Some(last) = self.toasts.back_mut() {
+                last.created_at = now;
             }
         }
     }

@@ -6,9 +6,39 @@
 use super::*;
 
 impl App {
+    /// Bounding rectangle inside the main pane (`body.height - 2`) so elevated
+    /// modals and their drop shadows stay strictly above Session activity and
+    /// the footer.
+    pub(super) fn modal_bounds(&self, area: Rect) -> Rect {
+        let [_, _, body, _, _] = self.frame_rows(area);
+        if body.height >= 4 {
+            Rect::new(
+                area.x,
+                body.y.saturating_add(1),
+                area.width,
+                body.height.saturating_sub(2),
+            )
+            .intersection(area)
+        } else if area.height >= 3 {
+            Rect::new(
+                area.x,
+                area.y.saturating_add(1),
+                area.width,
+                area.height.saturating_sub(2),
+            )
+            .intersection(area)
+        } else {
+            area
+        }
+    }
+
     pub(super) fn more_actions_rect(area: Rect) -> Rect {
-        let width = area.width.saturating_sub(2).min(100);
-        let height = area.height.saturating_sub(2).min(24);
+        let width = area
+            .width
+            .saturating_sub(4)
+            .min(100)
+            .max(20.min(area.width));
+        let height = area.height.clamp(1, 24);
         Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
@@ -19,31 +49,38 @@ impl App {
 
     pub(super) fn draw_more_actions(&self, f: &mut Frame, query: &str, selected: usize) {
         self.click_targets.borrow_mut().clear();
-        let rect = Self::more_actions_rect(f.area());
+        let bounds = self.modal_bounds(f.area());
+        let rect = Self::more_actions_rect(bounds);
         self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
+        let theme = th();
         let close_rect = Self::corner_close_rect(rect);
         let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
             button_hover_style()
         } else {
-            Style::new().fg(th().accent)
+            Style::new().fg(theme.accent)
         };
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" More actions ")
             .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(Style::new().fg(th().accent));
+            .border_style(theme.active_border_style())
+            .shadow(theme.modal_shadow());
+        if theme.uses_surface_elevation() {
+            block = block.style(Style::new().bg(theme.bg_elevated));
+        }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         if let Some(cr) = close_rect {
             self.hit(cr, Click::DialogKey(KeyCode::Esc));
         }
+        let desc_rows = if inner.height >= 11 { 4 } else { 2 };
         let rows = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(2.min(inner.height)),
             Constraint::Min(1),
-            Constraint::Length(4),
+            Constraint::Length(desc_rows.min(inner.height.saturating_sub(3))),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -89,8 +126,12 @@ impl App {
         // Compute visible scroll offset first so hovered inactive rows highlight cleanly.
         let preview_items: Vec<_> = matches.iter().map(|a| ListItem::new(a.label)).collect();
         let list_widget = List::new(preview_items)
-            .highlight_style(selected_style())
-            .highlight_symbol("› ");
+            .highlight_style(list_selection_style())
+            .highlight_symbol(if theme.uses_surface_elevation() {
+                "▎ "
+            } else {
+                "› "
+            });
         f.render_stateful_widget(list_widget, rows[1], &mut state);
         let offset = state.offset();
         let mut hovered_row = None;
@@ -120,23 +161,29 @@ impl App {
             *state2.offset_mut() = offset;
             f.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(selected_style())
-                    .highlight_symbol("› "),
+                    .highlight_style(list_selection_style())
+                    .highlight_symbol(if theme.uses_surface_elevation() {
+                        "▎ "
+                    } else {
+                        "› "
+                    }),
                 rows[1],
                 &mut state2,
             );
         }
         if let Some(action) = matches.get(selected) {
-            f.render_widget(
-                Paragraph::new(format!("\n{}", action.description)).wrap(Wrap { trim: true }),
-                rows[2],
-            );
+            let desc = if desc_rows >= 4 {
+                format!("\n{}", action.description)
+            } else {
+                action.description.to_string()
+            };
+            f.render_widget(Paragraph::new(desc).wrap(Wrap { trim: true }), rows[2]);
         }
     }
 
     pub(super) fn sections_rect(area: Rect) -> Rect {
-        let width = area.width.saturating_sub(2).min(48);
-        let height = area.height.saturating_sub(2).min(16);
+        let width = area.width.saturating_sub(4).min(48).max(20.min(area.width));
+        let height = area.height.clamp(1, 16);
         Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
@@ -147,21 +194,28 @@ impl App {
 
     pub(super) fn draw_sections(&self, f: &mut Frame, selected: usize) {
         self.click_targets.borrow_mut().clear();
-        let rect = Self::sections_rect(f.area());
+        let bounds = self.modal_bounds(f.area());
+        let rect = Self::sections_rect(bounds);
         self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
+        let theme = th();
         let close_rect = Self::corner_close_rect(rect);
         let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
             button_hover_style()
         } else {
-            Style::new().fg(th().accent)
+            Style::new().fg(theme.accent)
         };
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" Choose section ")
             .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
-            .border_style(Style::new().fg(th().accent));
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(theme.active_border_style())
+            .shadow(theme.modal_shadow());
+        if theme.uses_surface_elevation() {
+            block = block.style(Style::new().bg(theme.bg_elevated));
+        }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         if let Some(cr) = close_rect {
@@ -182,10 +236,15 @@ impl App {
             .map(|s| ListItem::new(format_row(s)))
             .collect::<Vec<_>>();
         let mut state = ListState::default().with_selected(Some(selected));
+        let sel_sym = if theme.uses_surface_elevation() {
+            "▎ "
+        } else {
+            "› "
+        };
         f.render_stateful_widget(
             List::new(items)
-                .highlight_style(selected_style())
-                .highlight_symbol("› "),
+                .highlight_style(list_selection_style())
+                .highlight_symbol(sel_sym),
             list,
             &mut state,
         );
@@ -219,8 +278,8 @@ impl App {
             *state2.offset_mut() = offset;
             f.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(selected_style())
-                    .highlight_symbol("› "),
+                    .highlight_style(list_selection_style())
+                    .highlight_symbol(sel_sym),
                 list,
                 &mut state2,
             );
@@ -313,10 +372,11 @@ impl App {
         // SIDEBAR_MIN_COLS (login greeters / TTYs / SSH at 80). Arrows/Tab and
         // sidebar clicks both drive `self.screen`; `body_split` is shared with
         // `on_click` so a click lands on exactly the row the eye sees.
-        if self.is_first_run() {
+        let main_pane = if self.is_first_run() {
             // A not-yet-enrolled user gets a focused front door: one screen, one
             // action, no 12-item sidebar to parse. Tab or [v] leaves it.
             self.draw_firstrun(f, body);
+            body
         } else {
             let (sidebar, content) = self.body_split(body);
             if let Some(sb) = sidebar {
@@ -325,7 +385,8 @@ impl App {
             // `draw_content` already frames each screen in its own titled card,
             // so the content pane needs no extra border here.
             self.draw_content(f, content);
-        }
+            content
+        };
         if activity.height > 0 {
             self.draw_activity(f, activity);
         }
@@ -333,7 +394,7 @@ impl App {
         let has_overlay =
             self.dialog_open() || self.more_actions.is_some() || self.sections.is_some();
         if !has_overlay {
-            self.draw_toast(f, footer);
+            self.draw_toast(f, main_pane);
         }
         if let Some(err) = &self.error {
             self.error_modal(f, err);
@@ -446,12 +507,7 @@ impl App {
 
     /// A red, dismissible error banner centred on screen.
     pub(super) fn error_modal(&self, f: &mut Frame, msg: &str) {
-        self.modal(
-            f,
-            "⚠ Problem",
-            &format!("{msg}\n\n[Esc] dismiss · arrows scroll"),
-            &[("[Esc] Dismiss", KeyCode::Esc)],
-        );
+        self.modal(f, "⚠ Problem", msg, &[("[Esc] Dismiss", KeyCode::Esc)]);
     }
 
     /// A brand-new user (face camera present, nothing enrolled yet, sitting on
@@ -486,7 +542,7 @@ impl App {
                 " F6 controls · wheel to read "
             })
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(th().accent))
+            .border_style(th().active_border_style())
             .padding(ratatui::widgets::Padding::new(
                 hpad,
                 hpad,
@@ -610,7 +666,7 @@ impl App {
     pub(super) fn draw_sidebar(&self, f: &mut Frame, area: Rect) {
         let blk = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().dim());
+            .border_style(th().inactive_border_style());
         let inner = blk.inner(area);
         let offset = self.sidebar_offset(inner.height);
         let overlay_open = self.dialog_open()
@@ -889,7 +945,9 @@ impl App {
                     None => "Checking face authentication and system status.",
                 },
                 SC_REPAIR => "System health, clear explanations, and focused repairs.",
-                SC_CAMERAS => "The cameras your face can sign in with; names are for you, the USB identity is what is checked.",
+                SC_CAMERAS => {
+                    "Cameras for face unlock; USB identity is verified, not the display name."
+                }
                 SC_PROFILES => "Manage enrolled faces and improve recognition over time.",
                 SC_KEYRING => match self.keyring_armed {
                     Some(true) => "Face or fingerprint login can open the password wallet.",
@@ -912,13 +970,16 @@ impl App {
                 _ => "",
             }
         };
-        let line = Line::from(vec![
-            Span::styled(
-                "  ℹ ",
-                Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(text, Style::new().fg(th().accent)),
-        ]);
+        let line = clip_line(
+            Line::from(vec![
+                Span::styled(
+                    "  ℹ ",
+                    Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(text, Style::new().fg(th().accent)),
+            ]),
+            usize::from(area.width),
+        );
         f.render_widget(Paragraph::new(line), area);
     }
 
@@ -957,7 +1018,7 @@ impl App {
         self.page_view.set((screen, Rect::default(), scroll, max));
         let blk = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(th().accent))
+            .border_style(th().active_border_style())
             // Breathing room (whitespace over chrome): content never touches
             // the frame.
             .padding(ratatui::widgets::Padding::new(
@@ -1396,6 +1457,7 @@ impl App {
                     '→' => Style::new().fg(th().accent),
                     '✓' => Style::new().fg(th().ok),
                     '✗' => Style::new().fg(th().err),
+                    '!' | '⚠' => Style::new().fg(th().warn),
                     _ => Style::new().dim(),
                 };
                 Line::styled(self.activity.summary(start + offset, inner.width), gs)
@@ -1555,17 +1617,21 @@ impl App {
         }
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().dim());
+            .border_style(th().inactive_border_style());
         let inner = block.inner(area);
-        let compact = inner.width < 78;
-        let control = |key: &str, label: &str, primary: bool| {
+        let narrow = area.width < SIDEBAR_MIN_COLS;
+        let tight = inner.width < 88;
+        let control = |key: &str, label: &str, primary: bool, compact_gap: bool| {
+            let display = label.trim_end_matches('…');
             Line::from(vec![
                 Span::styled(format!(" {key} "), th().chip),
                 Span::styled(
-                    if compact {
-                        format!("{label} ")
+                    if display.is_empty() {
+                        " ".to_string()
+                    } else if compact_gap {
+                        format!("{display} ")
                     } else {
-                        format!(" {label}  ")
+                        format!(" {display}  ")
                     },
                     if primary {
                         Style::new().bold()
@@ -1577,45 +1643,60 @@ impl App {
         };
         let mut fixed: Vec<(Line<'_>, KeyCode)> = Vec::new();
         let mut controls = Vec::new();
-        let mut used = 0;
+        let mut used = 0usize;
+        let mut optional_f3: Option<(Line<'_>, KeyCode)> = None;
         if self.advanced {
-            let labels = if compact {
-                if inner.width >= 36 {
-                    ["Menu", "Focus", "More", "Help"]
-                } else {
-                    ["", "", "", ""]
-                }
+            if inner.width < 36 {
+                fixed.extend([
+                    (control("F3", "", false, true), KeyCode::F(3)),
+                    (
+                        control("F6", "", self.focused_action().is_some(), true),
+                        KeyCode::F(6),
+                    ),
+                    (control("F2", "", false, true), KeyCode::F(2)),
+                    (control("?", "", false, true), KeyCode::Char('?')),
+                ]);
+            } else if narrow {
+                // Below SIDEBAR_MIN_COLS (e.g. 80x24) there is no sidebar, so
+                // keep compact F3 Menu alongside F6/F2/? while leaving enough
+                // budget (~38 cols at 80w) for the screen's primary CTA.
+                fixed.extend([
+                    (control("F3", "Menu", false, true), KeyCode::F(3)),
+                    (
+                        control("F6", "Focus", self.focused_action().is_some(), true),
+                        KeyCode::F(6),
+                    ),
+                    (control("F2", "More", false, true), KeyCode::F(2)),
+                    (control("?", "Help", false, true), KeyCode::Char('?')),
+                ]);
             } else {
-                ["sections", "controls", "actions", "shortcuts"]
-            };
-            fixed.extend([
-                (control("F3", labels[0], false), KeyCode::F(3)),
-                (
-                    control("F6", labels[1], self.focused_action().is_some()),
-                    KeyCode::F(6),
-                ),
-                (control("F2", labels[2], false), KeyCode::F(2)),
-                (control("?", labels[3], false), KeyCode::Char('?')),
-            ]);
-            // Retain the familiar wide-screen Tab/action placement. On compact
-            // terminals F3 provides direct access to every section in one menu.
-            if !compact {
-                let tab = Line::from(vec![key("Tab"), Span::raw(" sections  ")]);
+                // Sidebar is visible (>= 90 cols): keep Tab sections + F6/F2/?
+                // and prioritize the screen's primary CTA ahead of redundant
+                // F3 sections when space is tight (90..109 cols).
+                let tab = control("Tab", "sections", false, tight);
                 used += tab.width();
                 controls.push((tab, KeyCode::Tab));
+                fixed.extend([
+                    (
+                        control("F6", "controls", self.focused_action().is_some(), tight),
+                        KeyCode::F(6),
+                    ),
+                    (control("F2", "actions", false, tight), KeyCode::F(2)),
+                    (control("?", "shortcuts", false, tight), KeyCode::Char('?')),
+                ]);
+                optional_f3 = Some((control("F3", "sections", false, tight), KeyCode::F(3)));
             }
         } else {
             // Simple Mode keeps a calm, non-duplicative bar: primary CTA +
             // More + Help (and Sections only on narrow terminals without sidebar).
-            let show_sections = area.width < SIDEBAR_MIN_COLS;
-            if show_sections {
+            if narrow {
                 let lbl = if inner.width >= 36 { "Sections" } else { "" };
-                fixed.push((control("F3", lbl, false), KeyCode::F(3)));
+                fixed.push((control("F3", lbl, false, tight), KeyCode::F(3)));
             }
             let more_lbl = if inner.width >= 36 { "More" } else { "" };
             let help_lbl = if inner.width >= 36 { "Help" } else { "" };
-            fixed.push((control("F2", more_lbl, false), KeyCode::F(2)));
-            fixed.push((control("?", help_lbl, false), KeyCode::Char('?')));
+            fixed.push((control("F2", more_lbl, false, tight), KeyCode::F(2)));
+            fixed.push((control("?", help_lbl, false, tight), KeyCode::Char('?')));
         }
         let reserved = fixed.iter().map(|(line, _)| line.width()).sum::<usize>();
         let action_limit = if self.advanced { 2 } else { 1 };
@@ -1629,12 +1710,31 @@ impl App {
             },
             |action| vec![action],
         );
+        let mut inserted_f3 = false;
         for (index, (key, description)) in actions.into_iter().enumerate() {
-            let line = control(key, description, index == 0);
+            let line = control(key, description, index == 0, narrow || tight);
             if used + line.width() + reserved <= usize::from(inner.width) {
                 if let Some(key) = footer_keycode(key) {
                     used += line.width();
                     controls.push((line, key));
+                }
+            }
+            // After the primary CTA lands on wide terminals, include F3 sections
+            // if space remains before pulling in a secondary action.
+            if index == 0 && !inserted_f3 {
+                if let Some((f3_line, f3_key)) = optional_f3.take() {
+                    if used + f3_line.width() + reserved <= usize::from(inner.width) {
+                        used += f3_line.width();
+                        fixed.insert(0, (f3_line, f3_key));
+                        inserted_f3 = true;
+                    }
+                }
+            }
+        }
+        if !inserted_f3 {
+            if let Some((f3_line, f3_key)) = optional_f3.take() {
+                if used + f3_line.width() + reserved <= usize::from(inner.width) {
+                    fixed.insert(0, (f3_line, f3_key));
                 }
             }
         }
@@ -1685,20 +1785,21 @@ impl App {
         buttons: &[(&str, Click)],
     ) {
         self.click_targets.borrow_mut().clear();
-        let area = f.area();
+        let bounds = self.modal_bounds(f.area());
         let dismissible = !self.blocking_modal_open();
         let show_lock_hint = !dismissible && self.dialog_lock_hint;
-        let w = area.width.saturating_sub(4).clamp(20, 72).min(area.width);
+        let w = bounds
+            .width
+            .saturating_sub(4)
+            .clamp(20, 72)
+            .min(bounds.width);
         // Grow the box to fit the wrapped body so a long message never clips,
         // on any terminal width; borders + 1-col horizontal padding = 4 chars.
         let inner = (w as usize).saturating_sub(4).max(1);
         let lines = wrapped_line_count(body, inner) as u16;
-        // `clamp(3, area.height)` PANICS when the frame is shorter than 3 rows
-        // (min > max), taking the whole interface down for anyone whose terminal
-        // is a couple of rows tall (a dragged-narrow window, a small tmux split).
-        // Cap the floor by what the frame actually has, so a tiny frame gets a
-        // cramped box instead of a crash.
-        let max_h = area.height.max(1);
+        // Clamp strictly within `bounds.height` (main_pane.height - 2) so F4,
+        // Help, and confirmations never crash vertically into Session activity.
+        let max_h = bounds.height.max(1);
         let extra_hint = u16::from(show_lock_hint);
         let controls = if buttons.is_empty() {
             extra_hint
@@ -1709,29 +1810,39 @@ impl App {
             .saturating_add(2 + controls)
             .clamp(3.min(max_h), max_h);
         let rect = Rect {
-            x: area.width.saturating_sub(w) / 2,
-            y: area.height.saturating_sub(h) / 2,
+            x: bounds.x.saturating_add(bounds.width.saturating_sub(w) / 2),
+            y: bounds.y.saturating_add(bounds.height.saturating_sub(h) / 2),
             width: w,
             height: h,
         };
         self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
+        let theme = th();
         let close_rect = dismissible.then(|| Self::corner_close_rect(rect)).flatten();
+        let border_style = if title == "⚠ Problem" {
+            if theme.high_contrast {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.err)
+            }
+        } else {
+            theme.active_border_style()
+        };
         let mut blk = Block::bordered()
             .title(format!(" {title} "))
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if title == "⚠ Problem" {
-                th().err
-            } else {
-                th().accent
-            }))
-            .padding(ratatui::widgets::Padding::horizontal(1));
+            .border_style(border_style)
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .shadow(theme.modal_shadow());
+        if theme.uses_surface_elevation() {
+            blk = blk.style(Style::new().bg(theme.bg_elevated));
+        }
         if let Some(cr) = close_rect {
             let close_style = if self.is_hovered(cr) {
                 button_hover_style()
             } else {
-                Style::new().fg(th().accent)
+                Style::new().fg(theme.accent)
             };
             blk = blk.title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned());
         }
@@ -1764,6 +1875,12 @@ impl App {
             f.render_widget(
                 Paragraph::new("Choose a button or press Esc (background clicks locked)")
                     .style(Style::new().fg(th().warn)),
+                hint_rect,
+            );
+        } else if title == "⚠ Problem" && hint_area.height > 0 {
+            let hint_rect = Rect::new(hint_area.x, hint_area.y, hint_area.width, 1);
+            f.render_widget(
+                Paragraph::new("[Esc] dismiss · arrows scroll").style(Style::new().dim()),
                 hint_rect,
             );
         } else if max_scroll > 0 {
@@ -1845,44 +1962,81 @@ impl App {
         }
     }
 
-    /// Floating non-blocking status toast above the bottom-right footer.
-    pub(super) fn draw_toast(&self, f: &mut Frame, footer: Rect) {
-        let Some((msg, is_error)) = self.active_toast() else {
-            return;
-        };
-        let area = f.area();
-        if footer.y == 0 || area.width < 20 {
+    /// Floating non-blocking status toast stack anchored cleanly inside the
+    /// bottom-right interior of `main_pane` (never overlapping Session activity
+    /// or the footer). Up to `MAX_VISIBLE_TOASTS` cards stack upward.
+    pub(super) fn draw_toast(&self, f: &mut Frame, main_pane: Rect) {
+        let toasts = self.visible_toasts();
+        if toasts.is_empty() {
             return;
         }
-        let glyph = if is_error { "✗" } else { "✓" };
-        let max_msg_w = usize::from(area.width.saturating_sub(14)).max(6);
-        let trimmed = clip_columns(&printable(msg), max_msg_w);
-        let text = format!(" {glyph} {trimmed}  [×] ");
-        let w = (Line::raw(&text).width() as u16).min(area.width.saturating_sub(2));
-        let y = footer.y.saturating_sub(1);
-        let x = area.right().saturating_sub(w.saturating_add(1));
-        let rect = Rect::new(x, y, w, 1);
-        let close_rect = Rect::new(rect.right().saturating_sub(5), rect.y, 5.min(rect.width), 1);
-        let base_color = if is_error { th().err } else { th().ok };
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" {glyph} {trimmed} "),
-                Style::new()
-                    .fg(base_color)
-                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            ),
-            Span::styled(
-                " [×] ",
-                if self.is_hovered(close_rect) {
+        let inner = Rect::new(
+            main_pane.x.saturating_add(1),
+            main_pane.y.saturating_add(1),
+            main_pane.width.saturating_sub(2),
+            main_pane.height.saturating_sub(2),
+        );
+        if inner.width < 18 || inner.height == 0 {
+            return;
+        }
+        let theme = th();
+        let max_cards = usize::from(inner.height).min(MAX_VISIBLE_TOASTS);
+        let bottom_y = inner.bottom().saturating_sub(1);
+        let max_card_w = inner.width.min(60);
+        for (slot, toast) in toasts.into_iter().rev().take(max_cards).enumerate() {
+            let (glyph, sev_color) = match toast.kind {
+                ToastKind::Info => ("✓", theme.ok),
+                ToastKind::Warn => ("⚠", theme.warn),
+                ToastKind::Error => ("✗", theme.err),
+            };
+            let max_msg_w = usize::from(max_card_w.saturating_sub(10)).max(6);
+            let trimmed = clip_columns(&printable(&toast.message), max_msg_w);
+            let full_text = format!("▎ {glyph} {trimmed}  [×] ");
+            let w = (Line::raw(&full_text).width() as u16).min(inner.width);
+            let y = bottom_y.saturating_sub(slot as u16);
+            let x = inner.right().saturating_sub(w);
+            let rect = Rect::new(x, y, w, 1);
+            let close_rect =
+                Rect::new(rect.right().saturating_sub(5), rect.y, 5.min(rect.width), 1);
+            let line = if theme.uses_surface_elevation() {
+                let bg = theme.bg_elevated;
+                let close_style = if self.is_hovered(close_rect) {
+                    button_hover_style()
+                } else {
+                    Style::new().fg(theme.muted).bg(bg)
+                };
+                Line::from(vec![
+                    Span::styled("▎", Style::new().fg(sev_color).bg(bg)),
+                    Span::styled(
+                        format!(" {glyph} "),
+                        Style::new()
+                            .fg(sev_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{trimmed} "), Style::new().bg(bg)),
+                    Span::styled(" [×] ", close_style),
+                ])
+            } else {
+                let close_style = if self.is_hovered(close_rect) {
                     button_hover_style()
                 } else {
                     Style::new().add_modifier(Modifier::REVERSED)
-                },
-            ),
-        ]);
-        f.render_widget(Clear, rect);
-        f.render_widget(Paragraph::new(line), rect);
-        self.hit(rect, Click::DismissToast);
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!("▎ {glyph} {trimmed} "),
+                        Style::new()
+                            .fg(sev_color)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    ),
+                    Span::styled(" [×] ", close_style),
+                ])
+            };
+            f.render_widget(Clear, rect);
+            f.render_widget(Paragraph::new(line), rect);
+            self.hit(rect, Click::DismissToast(toast.id));
+        }
     }
 }
 
@@ -2358,13 +2512,20 @@ pub(super) fn enrollment_progress_line(
         return Line::raw(count);
     }
     let filled = (captured.saturating_mul(width) / total.max(1)).min(width);
-    Line::from(vec![
-        Span::styled(
-            format!("[{}{}]", "█".repeat(filled), "░".repeat(width - filled)),
-            Style::new().fg(th().accent),
-        ),
-        Span::raw(format!("  {count}")),
-    ])
+    let empty = width.saturating_sub(filled);
+    let theme = th();
+    let muted_style = Style::new().fg(theme.muted).add_modifier(Modifier::DIM);
+    let filled_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled("[", muted_style)];
+    if filled > 0 {
+        spans.push(Span::styled("━".repeat(filled), filled_style));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("─".repeat(empty), muted_style));
+    }
+    spans.push(Span::styled("]", muted_style));
+    spans.push(Span::raw(format!("  {count}")));
+    Line::from(spans)
 }
 
 pub(super) fn draw_enrollment_panel(

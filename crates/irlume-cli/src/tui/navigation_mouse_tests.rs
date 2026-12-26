@@ -487,7 +487,7 @@ fn profile_ir_guidance_renders_and_mouse_rows_follow_scrolled_heights() {
                     Row::Profile(pi) => format!("● {}", app.profiles[pi].name),
                     Row::PrimaryCamera(_) => "▾ primary camera".into(),
                     Row::Scan(pi, si) => format!("↳ {}", app.profiles[pi].scans[si]),
-                    Row::AddedCamera(..) => "▣ added camera #1".into(),
+                    Row::AddedCamera(..) => "▪ added camera #1".into(),
                 };
                 let row = text.lines().nth(rect.y as usize).unwrap();
                 assert!(
@@ -743,6 +743,8 @@ fn audit_profile_refresh_preserves_the_selected_person_and_scan() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -809,6 +811,8 @@ fn audit_a_selection_parked_while_the_store_was_away_does_not_cross_to_another_b
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -851,6 +855,8 @@ fn audit_a_row_index_does_not_outlive_the_backend_switch() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -875,6 +881,8 @@ fn audit_removed_selection_cannot_silently_target_another_person() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -888,6 +896,8 @@ fn audit_removed_selection_cannot_silently_target_another_person() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();

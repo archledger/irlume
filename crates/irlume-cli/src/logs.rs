@@ -26,12 +26,6 @@ const DROPIN_DIR: &str = "/etc/systemd/system/irlumed.service.d";
 const DROPIN: &str = "/etc/systemd/system/irlumed.service.d/50-irlume-debug.conf";
 const PATTERN: &str = "irlume|pam_kwallet|pam_gnome_keyring|gkr-pam|pam_oo7|oo7-daemon";
 
-/// Whether the debug-logging drop-in is active (the TUI's toggle reads this
-/// to know which way `logs debug` should flip).
-pub(crate) fn debug_active() -> bool {
-    debug_state() == Some(true)
-}
-
 /// Whether the debug-logging drop-in is in place, `None` when this user
 /// cannot tell (its directory is not readable, as under a restrictive umask
 /// or when an administrator made it root-only). doctor and `irlume status`

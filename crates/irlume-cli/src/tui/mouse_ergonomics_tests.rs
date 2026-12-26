@@ -353,10 +353,10 @@ fn toast_shows_dismisses_by_click_and_auto_expires() {
         .click_targets
         .borrow()
         .iter()
-        .find_map(|(rect, click)| matches!(click, Click::DismissToast).then_some(*rect))
+        .find_map(|(rect, click)| matches!(click, Click::DismissToast(_)).then_some(*rect))
         .expect("toast registers DismissToast target");
     app.on_click(toast_rect.x, toast_rect.y, area);
-    assert!(app.toast.is_none());
+    assert!(app.toasts.is_empty());
 
     // Auto-expires once TOAST_DURATION_MS elapses.
     app.show_toast("Refreshed", false);

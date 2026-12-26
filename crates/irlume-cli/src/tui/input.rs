@@ -1190,7 +1190,15 @@ impl App {
                         format!("Enable experimental IR-only? {}", crate::sensor_policy::WARNING),
                         "Enable", ConfirmAct::Sus(Suspend::FaceSensorPolicy(true)),
                     )),
-                    Err(_) => self.log('·', "Sensor policy is unavailable or invalid. Open Repair and inspect the settings before changing it."),
+                    Err(_) => {
+                        let screen = self.screen_title(SC_REPAIR);
+                        self.log(
+                            '·',
+                            format!(
+                                "Sensor policy is unavailable or invalid. Open {screen} and inspect the settings before changing it."
+                            ),
+                        );
+                    }
                 }
             }
             (SC_SETTINGS, KeyCode::Char('c')) => self.prepare_action(actions::Invocation { action: &actions::SENSOR_PREFLIGHT, values: Vec::new() }),
@@ -1230,7 +1238,15 @@ impl App {
                         "Require confirmation at privileged face prompts? This disables hands-free face authentication for those prompts; the password remains available.".into(),
                         "Require", ConfirmAct::Sus(Suspend::PrivilegedConsent(true)),
                     )),
-                    None => self.log('·', "Preferences are unavailable. Open Repair to check the daemon, then refresh; no setting was changed."),
+                    None => {
+                        let screen = self.screen_title(SC_REPAIR);
+                        self.log(
+                            '·',
+                            format!(
+                                "Preferences are unavailable. Open {screen} to check the daemon, then refresh; no setting was changed."
+                            ),
+                        );
+                    }
                 }
             }
             // Biopolicy gate: enabling changes the security posture (restricts
@@ -1241,9 +1257,12 @@ impl App {
                     return;
                 }
                 let Some(on) = self.preference_state().enforce_biopolicy else {
+                    let screen = self.screen_title(SC_REPAIR);
                     self.log(
                         '·',
-                        "Preferences are unavailable. Open Repair to check the daemon, then refresh; no setting was changed.",
+                        format!(
+                            "Preferences are unavailable. Open {screen} to check the daemon, then refresh; no setting was changed."
+                        ),
                     );
                     return;
                 };
@@ -1264,22 +1283,43 @@ impl App {
                 }
             }
             // Daemon debug logging toggle; deny scores land in the journal
-            // while on, so remind the user to turn it back off.
-            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => {
-                let on = crate::logs::debug_active();
-                if !on {
-                    self.log('·', "debug logging writes per-stage detail (incl. scores) to the journal; press [t] again to turn it off when done");
-                }
-                self.confirm = Some((
-                    if on {
+            // while on, so remind the user to turn it back off. Reads cached
+            // off-thread probe state so the UI thread never blocks on fs I/O
+            // and never guesses when the drop-in directory is unreadable.
+            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => match self.probes.debug_tracing {
+                DebugTracingState::Active => {
+                    self.confirm = Some((
                         "Turn off daemon debug logging? This changes the system logging configuration."
-                    } else {
+                            .into(),
+                        "Turn off",
+                        ConfirmAct::Sus(Suspend::LogsDebug(false)),
+                    ));
+                }
+                DebugTracingState::Inactive => {
+                    self.log('·', "debug logging writes per-stage detail (incl. scores) to the journal; press [t] again to turn it off when done");
+                    self.confirm = Some((
                         "Turn on daemon debug logging? Sensitive match and liveness measurements may be written to the system journal. Turn it off when finished."
-                    }.into(),
-                    if on { "Turn off" } else { "Turn on" },
-                    ConfirmAct::Sus(Suspend::LogsDebug(!on)),
-                ));
-            }
+                            .into(),
+                        "Turn on",
+                        ConfirmAct::Sus(Suspend::LogsDebug(true)),
+                    ));
+                }
+                DebugTracingState::Unreadable => {
+                    self.log(
+                        '⚠',
+                        format!(
+                            "Daemon debug logging state could not be read: {}; use `sudo irlume logs debug on|off` or More actions.",
+                            crate::logs::DEBUG_UNKNOWN_DETAIL
+                        ),
+                    );
+                }
+                DebugTracingState::Unprobed => {
+                    self.log(
+                        '·',
+                        "Daemon debug logging state has not finished loading yet; refresh Diagnostics and retry.",
+                    );
+                }
+            },
             (SC_REPAIR, KeyCode::Char('w' | 'a' | 'T' | 'd' | 'D' | 'l' | 't')) => {
                 self.log(
                     '·',
@@ -1869,7 +1909,7 @@ impl App {
             return;
         }
         if self.sections.is_some() && !self.dialog_open() {
-            if Self::sections_rect(area).contains((col, row).into()) {
+            if Self::sections_rect(self.modal_bounds(area)).contains((col, row).into()) {
                 self.on_key(if direction < 0 {
                     KeyCode::Up
                 } else {
@@ -1894,7 +1934,7 @@ impl App {
             return;
         }
         if self.more_actions.is_some() {
-            if Self::more_actions_rect(area).contains((col, row).into()) {
+            if Self::more_actions_rect(self.modal_bounds(area)).contains((col, row).into()) {
                 self.on_key(if direction < 0 {
                     KeyCode::Up
                 } else {
@@ -2059,9 +2099,12 @@ impl App {
             .click_targets
             .borrow()
             .iter()
-            .any(|(r, c)| matches!(c, Click::DismissToast) && r.contains((col, row).into()));
-        if toast_dismiss {
-            self.toast = None;
+            .find_map(|(r, c)| match c {
+                Click::DismissToast(id) if r.contains((col, row).into()) => Some(*id),
+                _ => None,
+            });
+        if let Some(id) = toast_dismiss {
+            self.dismiss_toast(id);
             return;
         }
         // Activity remains usable while a camera/daemon operation owns normal
@@ -2156,8 +2199,8 @@ impl App {
                 | Click::SectionRow(_)
                 | Click::ToggleInputReveal
                 | Click::ScrollDialog(_) => {}
-                Click::DismissToast => {
-                    self.toast = None;
+                Click::DismissToast(id) => {
+                    self.dismiss_toast(id);
                 }
                 Click::SetMode(advanced) => {
                     if self.advanced != advanced || self.advanced_session_override {

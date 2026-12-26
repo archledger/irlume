@@ -121,10 +121,14 @@ impl App {
                     "  Remove IRLUME_PRIVILEGED_FACE_CONSENT before changing this setting.",
                 ));
             } else {
+                let unavailable = format!(
+                    "state unavailable; open {} to check the daemon",
+                    self.screen_title(SC_REPAIR)
+                );
                 let action = match consent {
                     Some(true) => "enable hands-free (asks first)",
                     Some(false) => "restore required confirmation",
-                    None => "state unavailable; open Repair to check the daemon",
+                    None => unavailable.as_str(),
                 };
                 push_page_actions(&mut v, &mut page_actions, &[("p", action)]);
             }
@@ -164,6 +168,10 @@ impl App {
             if state.biopolicy_overridden {
                 v.push(Line::raw(if self.preferences.is_some_and(|state| state.biopolicy_overridden) { "  Daemon environment override controls biopolicy; the saved value has no effect." } else { "  Local environment override; daemon policy may differ. Remove it before changing this setting." }));
             }
+            let bio_unavailable = format!(
+                "state unavailable; open {} to check the daemon",
+                self.screen_title(SC_REPAIR)
+            );
             push_page_actions(
                 &mut v,
                 &mut page_actions,
@@ -172,7 +180,7 @@ impl App {
                     match bio {
                         Some(true) => "turn it off (sudo)",
                         Some(false) => "turn it on (sudo; asks first)",
-                        None => "state unavailable; open Repair to check the daemon",
+                        None => bio_unavailable.as_str(),
                     },
                 )],
             );
@@ -833,15 +841,15 @@ impl App {
         // ---- platform ---------------------------------------------------
         let (sb_present, sb_enabled, sb_setup) = self.probes.secureboot;
         let sb = if !self.probes_landed {
-            ("unknown", th().warn)
+            ("◐", "unknown", th().warn)
         } else if sb_enabled {
-            ("enabled", th().ok)
+            ("●", "enabled", th().ok)
         } else if sb_setup {
-            ("setup mode", th().warn)
+            ("⚠", "setup mode", th().warn)
         } else if sb_present {
-            ("disabled", th().warn)
+            ("⚠", "disabled", th().warn)
         } else {
-            ("n/a", th().warn)
+            ("○", "n/a", th().warn)
         };
         let (tpm_text, tpm_style) = if !self.probes_landed {
             ("◐ TPM unknown", Style::new().fg(th().warn))
@@ -855,7 +863,11 @@ impl App {
             Span::styled("  platform  ", Style::new().dim()),
             Span::styled(tpm_text, tpm_style),
             Span::styled(" · ", Style::new().dim()),
-            Span::styled(format!("Secure Boot {} · ", sb.0), Style::new().fg(sb.1)),
+            Span::styled(
+                format!("{} Secure Boot {}", sb.0, sb.1),
+                Style::new().fg(sb.2),
+            ),
+            Span::styled(" · ", Style::new().dim()),
             Span::styled(self.probes.boot_mode.clone(), Style::new().dim()),
         ]));
         // The seal is pcrlock NV where provisioned, else literal PCR-7 (see

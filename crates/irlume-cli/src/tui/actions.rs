@@ -141,6 +141,15 @@ pub(super) const SELINUX_STATUS: Action = Action {
 pub(super) const SENSOR_PREFLIGHT: Action = Action { label: "Check IR-only readiness", description: "Checks this account's IR-only prerequisites without opening the camera or attempting authentication.", args: &["auth", "sensor", "preflight"], root: false, per_user: true, fields: &[] };
 pub(super) const WALLET_FORGET: Action = Action { label: "Forget wallet secret safely", description: "Removes a sealed login password or KDE wallet key. GNOME token disarm is unavailable; its envelope is retained.", args: &["keyring", "forget"], root: false, per_user: true, fields: &[] };
 pub(super) const WALLET_RESEAL: Action = Action { label: "Reseal wallet secret", description: "Uses the existing seal type to choose the safe recovery path after boot measurements change; may ask for your password privately.", args: &["reseal"], root: false, per_user: true, fields: &[] };
+pub(super) const CLEAR_EYES_OPEN: Action = Action {
+    label: "Clear legacy eyes-open blocker",
+    description:
+        "Clears the retired eyes-open requirement on this account. It cannot be enabled again.",
+    args: &["profiles", "eyes-open", "off"],
+    root: false,
+    per_user: true,
+    fields: &[],
+};
 
 pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Test authentication for this account", description: "Engages the camera. Verifies this account without releasing a password; shows whether this account was recognized. This does not test a system approval dialog.", args: &["auth", "test", "--events=jsonl", "--guidance=detailed"], root: false, per_user: true, fields: &[] },
@@ -148,7 +157,7 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Replace face enrollment", description: "Captures a replacement, then replaces existing profiles and camera binding only after success. Keeps the template key and recovery setup. Requires OS authorization.", args: &["enroll", "--reset"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Add a chosen number of scans", description: "Captures additional scans for an existing profile. Requires OS authorization.", args: &["profiles", "add-scan"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
     Action { label: "Remove scans for a recognizer", description: "Requires OS approval. Deletes that recognizer's scans and calibrations across this account. Empty profiles are deleted; removing the last profile also erases the added cameras' scans and recovery. This cannot be undone.", args: &["profiles", "forget-model"], root: false, per_user: true, fields: &[Field { label: "Recognizer tag: shipped or embed:<sha256> (see profile listing)", flag: None, optional: false }] },
-    Action { label: "Clear legacy eyes-open blocker", description: "Clears the retired eyes-open requirement on this account. It cannot be enabled again.", args: &["profiles", "eyes-open", "off"], root: false, per_user: true, fields: &[] },
+    CLEAR_EYES_OPEN,
     Action { label: "List profiles and recognizer tags", description: "Shows profiles and scans for the selected account, including recognizer ownership.", args: &["profiles", "list"], root: false, per_user: true, fields: &[] },
     Action { label: "List all camera devices", description: "Read-only camera census, including unsupported devices and classification evidence.", args: &["camera", "census"], root: false, per_user: false, fields: &[] },
     Action { label: "Show full capture qualification", description: "Shows the daemon's active schedule, qualification reason and exact camera context.", args: &["camera-mode"], root: false, per_user: false, fields: &[] },
@@ -293,6 +302,9 @@ pub(super) fn auth_test_feedback_from_stream(
                 Some("policy") => {
                     "Face authentication is blocked by policy (check unlock method, retry limit, or restart irlumed after an upgrade)."
                 }
+                Some("declined") => {
+                    "Face authentication was declined before completion. You can retry the test."
+                }
                 Some("not-live") => {
                     "Face authentication did not pass liveness. Look at the camera in clear light and retry."
                 }
@@ -318,6 +330,9 @@ pub(super) fn auth_test_feedback_from_stream(
             }
             Some("deadline-expired") => {
                 "Authentication test timed out before a face was verified. Look at the camera and retry."
+            }
+            Some("startup-timed-out") => {
+                "Camera did not deliver a first frame before startup timed out. Check the camera and retry, or inspect Diagnostics."
             }
             _ => "Authentication test failed. Check Irlume diagnostics for details.",
         });

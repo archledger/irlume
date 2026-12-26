@@ -402,6 +402,24 @@ impl App {
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.activity_history_open;
+
+        // Recommended method color: never style unknown or unconfirmed hardware
+        // green (`th().ok`); pair unknown/unconfirmed states with a `◐` glyph.
+        let rec_text = self.recommended();
+        let rec_unknown = rec_text.starts_with("Hardware availability unknown")
+            || rec_text.contains("availability unconfirmed");
+        let rec_line = if rec_unknown {
+            Line::from(Span::styled(
+                format!("  ◐ {rec_text}"),
+                Style::new().fg(th().warn),
+            ))
+        } else {
+            Line::from(Span::styled(
+                format!("  {rec_text}"),
+                Style::new().fg(th().ok),
+            ))
+        };
+
         let mut lines = Vec::new();
         if let Some(block) = block {
             for (index, text) in block.into_iter().enumerate() {
@@ -519,8 +537,50 @@ impl App {
         if gap_before_status {
             lines.push(Line::raw(""));
         }
-        lines.push(section("Status  (↑↓ select · Enter open)"));
-        for (i, (label, ok, screen)) in rows.into_iter().enumerate() {
+
+        // Reserve bottom rows for the pinned CTA dock whenever the Overview
+        // pane would otherwise clip the primary action (e.g. 80x24 with
+        // expanded Session activity). When all rows fit naturally, keep the
+        // exact top-down flow with zero artificial gap.
+        let cta_tail_rows = usize::from(gap_before_action) + usize::from(method_label) + 2; // recommended value + primary CTA
+        let total_if_all = lines.len() + 1 + rows.len() + cta_tail_rows;
+        let avail_h = usize::from(area.height);
+        let (show_rec_value, visible_hub_count) = if total_if_all <= avail_h {
+            (true, rows.len())
+        } else {
+            // Always reserve at least 1 row for the primary CTA, plus 1 row
+            // for the recommended method when the pane has >= 7 rows.
+            let pinned_cta = if avail_h >= 7 { 2 } else { 1 };
+            let room_for_hub = avail_h.saturating_sub(lines.len() + 1 + pinned_cta);
+            (pinned_cta == 2, room_for_hub.min(rows.len()))
+        };
+        let hub_total = rows.len();
+        let hub_start = if visible_hub_count == 0 || hub_total <= visible_hub_count {
+            0
+        } else {
+            let sel = self.hub_sel.min(hub_total.saturating_sub(1));
+            let ideal = sel.saturating_sub(visible_hub_count.saturating_sub(1));
+            ideal.min(hub_total.saturating_sub(visible_hub_count))
+        };
+        let hub_scrolled = visible_hub_count < hub_total;
+        let status_hdr = if hub_scrolled && visible_hub_count > 0 {
+            format!(
+                "Status  (↑↓ select · {}/{} · Enter open)",
+                self.hub_sel.min(hub_total.saturating_sub(1)) + 1,
+                hub_total
+            )
+        } else {
+            "Status  (↑↓ select · Enter open)".to_string()
+        };
+        if lines.len() + usize::from(show_rec_value) + 1 < avail_h {
+            lines.push(section(&status_hdr));
+        }
+        for (i, (label, ok, screen)) in rows
+            .into_iter()
+            .enumerate()
+            .skip(hub_start)
+            .take(visible_hub_count)
+        {
             let selected = i == self.hub_sel;
             let y = area.y.saturating_add(lines.len() as u16);
             let row_rect = Rect::new(area.x, y, area.width, 1);
@@ -543,20 +603,23 @@ impl App {
                 badge,
             ]));
         }
-        if gap_before_action {
+        if gap_before_action && !hub_scrolled {
             lines.push(Line::raw(""));
         }
         let (key, label) = self.overview_primary();
-        if method_label {
+        if method_label && !hub_scrolled {
             lines.push(Line::from(Span::styled(
                 "  Recommended method",
                 Style::new().dim(),
             )));
         }
-        lines.push(Line::from(Span::styled(
-            format!("  {}", self.recommended()),
-            Style::new().fg(th().ok),
-        )));
+        if show_rec_value {
+            lines.push(rec_line);
+        }
+        // Guarantee the primary CTA fits inside `area` even on short panes.
+        if avail_h > 0 && lines.len() >= avail_h {
+            lines.truncate(avail_h.saturating_sub(1));
+        }
         let action_y = area.y.saturating_add(lines.len() as u16);
         let action_rect = Rect::new(area.x, action_y, area.width, 1);
         let action_hovered = !overlay_open

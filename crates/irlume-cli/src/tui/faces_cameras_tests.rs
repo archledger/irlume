@@ -243,6 +243,8 @@ fn removing_an_added_camera_never_shows_its_id() {
                 camera_groups: Vec::new(),
                 camera_store_error: None,
                 primary_camera: None,
+                ir_ratio_calibrated: false,
+                require_eyes_open: false,
             })
             .unwrap();
             app.poll();
@@ -480,6 +482,8 @@ fn a_reload_keeps_the_selection_on_the_same_kind_of_row() {
         camera_groups: vec![camera_group("Bob", &[("Alice", 3)], None)],
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -537,6 +541,8 @@ fn delete_targets_the_selected_added_camera_after_groups_move() {
             camera_groups: landed,
             camera_store_error: None,
             primary_camera: None,
+            ir_ratio_calibrated: false,
+            require_eyes_open: false,
         })
         .unwrap();
         app.poll();
@@ -656,7 +662,7 @@ fn faces_lists_an_added_camera_whose_profile_is_gone_with_no_profiles() {
     let text = draw_text(&app);
     assert!(
         row_with(&text, "added camera #1")
-            .contains("▣ added camera #1 · profile 'gone' no longer present"),
+            .contains("▪ added camera #1 · profile 'gone' no longer present"),
         "{text}"
     );
     assert!(!text.contains("No face profiles yet"), "{text}");
@@ -1001,6 +1007,8 @@ fn expansion_survives_a_reload_by_profile_name() {
             camera_groups: Vec::new(),
             camera_store_error: None,
             primary_camera: None,
+            ir_ratio_calibrated: false,
+            require_eyes_open: false,
         })
         .unwrap();
         app.poll();
@@ -1601,6 +1609,8 @@ fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
         rgb: "/dev/video40".into(),
         ir: "/dev/video42".into(),
         text: "sequential (source: test)".into(),
+        runtime_context: None,
+        qualification_context: None,
     });
     let now = app.now();
     app.freshness
@@ -1752,6 +1762,8 @@ fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
         rgb: "/dev/video40".into(),
         ir: "/dev/video42".into(),
         text: "sequential (source: test)".into(),
+        runtime_context: None,
+        qualification_context: None,
     });
     let mut changed = live_test_snapshot();
     changed.cameras.revision = changed.cameras.revision.wrapping_add(1);

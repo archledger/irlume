@@ -44,6 +44,16 @@ impl App {
         self.recompute_visible();
     }
 
+    /// Confirmed active inference backend from either Preferences' live
+    /// observation or the off-thread Probes sweep.
+    pub(super) fn active_backend(&self) -> Option<Backend> {
+        self.backend
+            .current(self.now())
+            .ok()
+            .and_then(|snapshot| snapshot.observation.active.map(|selected| selected.backend))
+            .or(self.probes.active_backend)
+    }
+
     /// Build the Repair-tab diagnostics from current state + quick local probes.
     pub(super) fn run_checks(&mut self) {
         let mut v = Vec::new();
@@ -139,27 +149,59 @@ impl App {
             return;
         }
 
-        // ONNX Runtime + Models: the daemon is the ground truth: if it answers
-        // Health it loaded both at startup (it exits otherwise). Static path
-        // probes are only a fallback while the daemon is down; they can't know
-        // the daemon's env (ORT_DYLIB_PATH / IRLUME_*_MODEL of a packaged unit).
+        // Inference runtime + Models: the daemon is the ground truth: if it
+        // answers Health it loaded its configured backend at startup (it exits
+        // otherwise). Never claim ONNX Runtime is loaded when LiteRT is the
+        // confirmed active backend.
         if let Some(h) = self.health.clone() {
-            v.push(mk(
-                "ONNX Runtime",
-                Sev::Ok,
-                "loaded (reported by the daemon)".into(),
-                Fix::None,
-            ));
-            v.push(mk(
-                "Models",
-                Sev::Ok,
-                format!(
-                    "YuNet + AuraFace loaded{}{}",
-                    if h.adapter { " + IR adapter" } else { "" },
-                    if h.mesh { " + FaceMesh" } else { "" }
-                ),
-                Fix::None,
-            ));
+            let active_backend = self.active_backend();
+            if active_backend == Some(Backend::LiteRt) {
+                v.push(mk(
+                    "Inference runtime",
+                    Sev::Ok,
+                    "LiteRT active (reported by the daemon; ONNX Runtime is not used)".into(),
+                    Fix::None,
+                ));
+                v.push(mk(
+                    "Models",
+                    Sev::Ok,
+                    format!(
+                        "LiteRT face models loaded{}{}",
+                        if h.adapter { " + IR adapter" } else { "" },
+                        if h.mesh { " + FaceMesh" } else { "" }
+                    ),
+                    Fix::None,
+                ));
+            } else {
+                v.push(mk(
+                    "ONNX Runtime",
+                    Sev::Ok,
+                    "loaded (reported by the daemon)".into(),
+                    Fix::None,
+                ));
+                v.push(mk(
+                    "Models",
+                    Sev::Ok,
+                    format!(
+                        "YuNet + AuraFace loaded{}{}",
+                        if h.adapter { " + IR adapter" } else { "" },
+                        if h.mesh { " + FaceMesh" } else { "" }
+                    ),
+                    Fix::None,
+                ));
+            }
+            if let Some(cache) = &h.model_cache {
+                let (state, detail) = crate::doctor::format_model_cache_status(cache);
+                let sev = match state {
+                    crate::doctor_report::State::Pass | crate::doctor_report::State::Info => {
+                        Sev::Ok
+                    }
+                    crate::doctor_report::State::Warn => Sev::Warn,
+                    crate::doctor_report::State::Fail => Sev::Fail,
+                    crate::doctor_report::State::Unknown => Sev::Unknown,
+                };
+                v.push(mk("Model cache", sev, detail, Fix::None));
+            }
             let status_name = |status: Option<irlume_common::PadModelStatus>| match status {
                 Some(irlume_common::PadModelStatus::Loaded) => "loaded",
                 Some(irlume_common::PadModelStatus::Disabled) => "disabled",
@@ -233,22 +275,30 @@ impl App {
                 pad_detail,
                 pad_fix,
             ));
-            // The mesh ships as a .tflite (#295) and the packaged unit points
-            // IRLUME_MESH_MODEL at it, so a running daemon reporting the mesh
-            // is the ground truth that the TFLite runtime loaded, the same way
-            // Health answers for ONNX. A daemon running WITHOUT the mesh loses
-            // BlazeFace rescue alignment; authentication uses the primary
-            // detector's five landmarks and remains available.
+            // The mesh ships as a .tflite (#295) and on Hybrid the packaged
+            // unit points IRLUME_MESH_MODEL at it, so a running daemon
+            // reporting the mesh is the ground truth that the TFLite runtime
+            // loaded. Under LiteRT (ADR-0043 §5), IRLUME_MESH_MODEL overrides
+            // are forbidden so never direct users to configure it there.
             v.push(mk(
                 "TFLite runtime",
                 if h.mesh { Sev::Ok } else { Sev::Warn },
                 if h.mesh {
-                    "loaded (the daemon reports FaceMesh, which ships as a .tflite)".into()
+                    if active_backend == Some(Backend::LiteRt) {
+                        "loaded (FaceMesh active under LiteRT)".into()
+                    } else {
+                        "loaded (the daemon reports FaceMesh, which ships as a .tflite)".into()
+                    }
                 } else {
                     "FaceMesh is not loaded: BlazeFace rescue alignment is unavailable".into()
                 },
                 if h.mesh {
                     Fix::None
+                } else if active_backend == Some(Backend::LiteRt) {
+                    Fix::Manual(
+                        "verify the packaged LiteRT model payload and daemon logs, or reinstall the package"
+                            .into(),
+                    )
                 } else {
                     Fix::Manual(
                         "check IRLUME_MESH_MODEL in the irlumed unit, or reinstall the package"
@@ -440,6 +490,50 @@ impl App {
                     Fix::Goto(GotoFix::Enroll)
                 },
             ));
+        }
+        if self.profiles_loaded && enrolled && self.caps.ir_pair {
+            match self.ir_ratio_calibrated {
+                Some(true) => v.push(mk(
+                    "IR calibration",
+                    Sev::Ok,
+                    "per-user IR center/edge floor active".into(),
+                    Fix::None,
+                )),
+                Some(false) => v.push(mk(
+                    "IR calibration",
+                    Sev::Warn,
+                    "enrollment predates the per-user IR center/edge floor (anti-print check); re-enroll to activate it".into(),
+                    Fix::Goto(GotoFix::Enroll),
+                )),
+                None => {}
+            }
+        }
+        if self.require_eyes_open {
+            v.push(mk(
+                "Legacy eyes-open",
+                Sev::Warn,
+                "legacy eyes-open policy blocks face authentication; clear it to restore face unlock".into(),
+                Fix::Action(&actions::CLEAR_EYES_OPEN),
+            ));
+        }
+        match self.probes.debug_tracing {
+            DebugTracingState::Active => {
+                v.push(mk(
+                    "Debug tracing",
+                    Sev::Warn,
+                    crate::logs::DEBUG_ACTIVE_DETAIL.into(),
+                    Fix::Root(RootFix::DisableDebugLogs),
+                ));
+            }
+            DebugTracingState::Unreadable => {
+                v.push(mk(
+                    "Debug tracing",
+                    Sev::Unknown,
+                    crate::logs::DEBUG_UNKNOWN_DETAIL.into(),
+                    Fix::None,
+                ));
+            }
+            DebugTracingState::Inactive | DebugTracingState::Unprobed => {}
         }
 
         // ---- Checks distilled from live cross-distro debugging (2026-07-01):
@@ -712,13 +806,11 @@ impl App {
                 Fix::None,
             )),
             None => {
-                // Older daemon (no field). Fall back to the file heuristic, but
-                // only when AppArmor is actually live this boot.
-                let enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
-                    .map(|s| s.trim() == "Y")
-                    .unwrap_or(false);
-                if enabled {
-                    let profiled = std::path::Path::new("/etc/apparmor.d/usr.bin.irlumed").exists();
+                // Older daemon (no field). Fall back to the off-thread probe
+                // collected in `Probes::gather` (covers both /usr/bin and
+                // /usr/local/bin profiles without sync UI-thread fs I/O).
+                if self.probes.pam_cache.apparmor_enabled {
+                    let profiled = self.probes.pam_cache.apparmor_profiled;
                     v.push(mk(
                         "AppArmor",
                         if profiled { Sev::Ok } else { Sev::Warn },
@@ -937,6 +1029,10 @@ impl App {
                         Suspend::LoginReconcile,
                     ),
                     RootFix::SelinuxLoad => ("sudo irlume selinux load", Suspend::SelinuxLoad),
+                    RootFix::DisableDebugLogs => (
+                        "sudo irlume logs debug off (disables persistent debug logging and restarts irlumed)",
+                        Suspend::LogsDebug(false),
+                    ),
                 };
                 self.confirm = Some((
                     format!("Run this fix? {command}. You'll be asked for your password."),
@@ -972,9 +1068,23 @@ pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool
     } else {
         format!("{:<19} · ", check.label)
     };
+    let theme = th();
+    let lead = if selected && theme.uses_surface_elevation() {
+        "▎"
+    } else {
+        " "
+    };
     let mut spans = vec![
         Span::styled(
-            format!(" {icon} "),
+            lead,
+            if selected && theme.uses_surface_elevation() {
+                Style::new().fg(theme.accent)
+            } else {
+                Style::new()
+            },
+        ),
+        Span::styled(
+            format!("{icon} "),
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
@@ -988,12 +1098,12 @@ pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool
             Style::new().dim(),
         ));
     }
-    spans.push(Span::styled(tag, Style::new().fg(th().accent)));
+    spans.push(Span::styled(tag, Style::new().fg(theme.accent)));
     let mut line = clip_line(Line::from(spans), width);
     if selected {
         let pad = width.saturating_sub(line.width());
         line.spans.push(Span::raw(" ".repeat(pad)));
-        line = line.style(selected_style());
+        line = line.style(list_selection_style());
     }
     line
 }
@@ -1053,18 +1163,20 @@ pub(super) fn repair_details(
     (lines, actions, manual)
 }
 
-/// Where the down-mode fallback probe looks for libonnxruntime.so. The first
-/// two are the packaged bundle locations (keep in step with PACKAGED_ORTS in
-/// crates/irlume-vision/src/lib.rs, the canonical list): the packages export
-/// ORT_DYLIB_PATH only inside the daemon's unit drop-in, so this process's
-/// environment cannot see it and the probe false-failed on every packaged
-/// install until these paths were scanned too.
-pub(super) const ORT_FALLBACK_PATHS: &[&str] = &[
-    "/usr/share/irlume/onnxruntime/lib/libonnxruntime.so",
-    "/opt/irlume/onnxruntime/lib/libonnxruntime.so",
-    "/usr/lib64/libonnxruntime.so",
-    "/usr/lib/libonnxruntime.so",
-];
+/// System library fallbacks scanned after `irlume_common::PACKAGED_ORT_PATHS`
+/// when `ORT_DYLIB_PATH` is unset and the daemon is unreachable.
+const SYSTEM_ORT_FALLBACK_PATHS: &[&str] =
+    &["/usr/lib64/libonnxruntime.so", "/usr/lib/libonnxruntime.so"];
+
+/// Every path the down-mode fallback probe scans for `libonnxruntime.so`:
+/// canonical packaged locations from `irlume_common::PACKAGED_ORT_PATHS`
+/// followed by system library paths.
+pub(super) fn ort_fallback_paths() -> impl Iterator<Item = &'static str> {
+    irlume_common::PACKAGED_ORT_PATHS
+        .iter()
+        .chain(SYSTEM_ORT_FALLBACK_PATHS.iter())
+        .copied()
+}
 
 /// The Repair row for the ONNX fallback probe (daemon down). Not-found is a
 /// Warn, not a Fail: with the daemon down the probe is a guess about an env

@@ -131,6 +131,7 @@ fn corrupt_or_missing_tui_toml_fails_open_to_simple_mode() {
         ui_prefs::UiPrefs {
             advanced: true,
             checklist_dismissed: true,
+            high_contrast: false,
         }
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -151,6 +152,7 @@ fn kcm_handoff_and_fix_goto_open_advanced_session_without_overwriting_saved_simp
         ui_prefs::UiPrefs {
             advanced: false,
             checklist_dismissed: false,
+            high_contrast: false,
         },
     )
     .unwrap();
@@ -386,6 +388,7 @@ fn ui_prefs_hardening_rejects_symlinks_oversized_files_and_directory_paths() {
         ui_prefs::UiPrefs {
             advanced: true,
             checklist_dismissed: false,
+            high_contrast: false,
         },
     )
     .unwrap();

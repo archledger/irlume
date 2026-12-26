@@ -874,6 +874,7 @@ fn cameras_screen_renders_pairs_and_the_no_pair_fallbacks() {
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     });
     let text = draw_text(&app);
     assert!(text.contains("no camera reported by daemon"), "{text}");

@@ -37,24 +37,44 @@ fn camera_layout_fixture() -> App {
 fn camera_layout_marks_clipped_status_and_keeps_the_warning_style() {
     let _guard = dead_socket();
     let app = camera_layout_fixture();
-    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    // At narrow widths (< 60 cols) the 20-cell "◐ privacy unobserved" status
+    // clips with a warning-styled ellipsis.
+    let mut terminal = Terminal::new(TestBackend::new(52, 30)).unwrap();
     terminal
         .draw(|frame| app.draw_cameras(frame, frame.area()))
         .unwrap();
     let text = rendered(&terminal);
     let row = text
         .lines()
-        .find(|line| line.contains("● Synthetic camera"))
+        .find(|line| line.contains("● Synthetic"))
         .unwrap();
     assert!(row.trim_end().ends_with('…'), "{row}");
     assert!(row.contains("privacy"), "{row}");
     let y = text
         .lines()
-        .position(|line| line.contains("● Synthetic camera"))
+        .position(|line| line.contains("● Synthetic"))
         .unwrap() as u16;
-    let cell = &terminal.backend().buffer()[(79, y)];
+    let cell = &terminal.backend().buffer()[(51, y)];
     assert_eq!(cell.symbol(), "…");
     assert_eq!(cell.fg, th().warn);
+
+    // At 62 cols (90x24 full-frame content width) and 80 cols, status is
+    // protected so "◐ privacy unobserved" fits unclipped.
+    for width in [62u16, 80u16] {
+        let mut wide_term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        wide_term
+            .draw(|frame| app.draw_cameras(frame, frame.area()))
+            .unwrap();
+        let wide_text = rendered(&wide_term);
+        let wide_row = wide_text
+            .lines()
+            .find(|line| line.contains("● Synthetic camera"))
+            .unwrap();
+        assert!(
+            wide_row.contains("◐ privacy unobserved"),
+            "width {width} must keep status unclipped: {wide_row}"
+        );
+    }
 }
 
 #[test]
@@ -102,7 +122,7 @@ fn camera_layout_clipping_keeps_selection_and_full_details() {
     let mut app = camera_layout_fixture();
     app.cam_details = true;
     let text = draw_text_at(&app, 100, 40);
-    assert!(text.contains("privacy     unobserved"), "{text}");
+    assert!(text.contains("privacy     ◐ unobserved"), "{text}");
     assert!(app
         .click_targets
         .borrow()

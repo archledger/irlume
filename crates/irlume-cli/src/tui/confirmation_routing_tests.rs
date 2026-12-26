@@ -7,6 +7,7 @@ fn confirmation_app() -> App {
     app.advanced = true;
     app.fp.available = true;
     app.keyring_policy = Some("Tier 2".into());
+    app.probes.debug_tracing = DebugTracingState::Inactive;
     app.preferences = Some(irlume_common::PreferencesState {
         face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::Explicit(
             irlume_common::config::FaceSensorPolicy::IrOnlyExperimental,
@@ -163,7 +164,7 @@ confirms_shortcut!(
     debug_logging_shortcut_confirms,
     SC_REPAIR,
     't',
-    Suspend::LogsDebug(!crate::logs::debug_active())
+    Suspend::LogsDebug(true)
 );
 
 confirms_shortcut!(
@@ -299,6 +300,7 @@ fn parity_keys_route_to_the_right_actions() {
 
     // Repair debug toggle and Done updater.
     app.advanced = true;
+    app.probes.debug_tracing = DebugTracingState::Inactive;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('t'));
     confirm_suspended_action(&mut app);
@@ -598,6 +600,7 @@ fn health_supplies_capabilities_while_the_daemon_is_up() {
         version: "test".into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     };
     let caps = App::caps_from_health(&secure);
     assert!(
@@ -744,6 +747,7 @@ fn wedged_daemon_poll_short_circuits_after_ping() {
         version: "test".into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     });
     let start = std::time::Instant::now();
     app.refresh_light();
@@ -1262,7 +1266,7 @@ fn faces_rows_group_scans_by_camera_role() {
     );
     assert!(
         row_with(&text, "no longer present").contains(
-            "▣ added camera #1 · profile 'gone' no longer present · 2 of 10 scans (capture target)"
+            "▪ added camera #1 · profile 'gone' no longer present · 2 of 10 scans (capture target)"
         ),
         "{text}"
     );

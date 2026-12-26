@@ -211,6 +211,20 @@ impl App {
                 Style::new().fg(th().warn),
             ));
         }
+        if self.require_eyes_open {
+            let facts = vec![
+                "⚠ legacy eyes-open policy blocks face authentication".to_string(),
+                format!(
+                    "clear it from {} or More actions",
+                    self.screen_title(SC_REPAIR)
+                ),
+            ];
+            footer.extend(fact_lines(
+                &facts,
+                usize::from(inner),
+                Style::new().fg(th().warn),
+            ));
+        }
         footer.extend(self.recognition_test_line());
         let area = if footer.is_empty() {
             area
@@ -337,74 +351,95 @@ impl App {
         } else {
             area
         };
-        let width = usize::from(area.width);
-        let utc_offset = |at| self.utc_offset(at);
-        let items: Vec<ListItem> = rows
-            .iter()
-            .enumerate()
-            .map(|(idx, row)| {
-                let selected = idx == self.sel;
-                let lines = self.face_row_lines(*row, width, &utc_offset);
-                let lines = lines
-                    .into_iter()
-                    .map(|line| {
-                        let clipped = clip_line(line, width);
-                        if selected {
-                            Line::from(
+        let theme = th();
+        let build_items = |draw_width: usize| -> (Vec<ListItem<'static>>, Vec<u16>) {
+            let utc_offset = |at| self.utc_offset(at);
+            let mut items: Vec<ListItem> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| {
+                    let selected = idx == self.sel;
+                    let lines = self.face_row_lines(*row, draw_width, &utc_offset);
+                    let lines = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(line_idx, line)| {
+                            let clipped = clip_line(line, draw_width);
+                            if selected && !theme.uses_surface_elevation() {
+                                Line::from(
+                                    clipped
+                                        .spans
+                                        .into_iter()
+                                        .map(|span| Span::raw(span.content))
+                                        .collect::<Vec<_>>(),
+                                )
+                            } else if selected && line_idx == 0 && theme.uses_surface_elevation() {
+                                let mut spans =
+                                    vec![Span::styled("▎", Style::new().fg(theme.accent))];
+                                spans.extend(clipped.spans);
+                                clip_line(Line::from(spans), draw_width)
+                            } else {
                                 clipped
-                                    .spans
-                                    .into_iter()
-                                    .map(|span| Span::raw(span.content))
-                                    .collect::<Vec<_>>(),
-                            )
-                        } else {
-                            clipped
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                ListItem::new(lines)
-            })
-            .collect();
-        // Every row's height, from the items as drawn, for the hit targets.
-        let heights: Vec<u16> = items
-            .iter()
-            .map(|item| u16::try_from(item.height()).unwrap_or(u16::MAX))
-            .collect();
-        // Windows-Hello-style enrollment guidance (selection never reaches
-        // these: `sel` is clamped to the real rows above).
-        let mut items = items;
-        items.push(ListItem::new(Line::raw("")));
-        items.push(ListItem::new(
-            "  One profile per person sharing this Linux account (up to 3).",
-        ));
-        items.push(ListItem::new(
-            "  Each enrolled person can authenticate as this account.",
-        ));
-        // Pre-split like the two lines below: ratatui Lists never wrap a
-        // ListItem, so one long line here was clipped at the terminal edge
-        // and the sentence ended mid-word at every width. 74 columns is the
-        // budget (80-col terminal minus borders and padding).
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  Tips: look different sometimes (glasses, low light)? Add scans with",
-            Style::new().dim(),
-        ))));
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  Improve Recognition; same identity, not a second profile.",
-            Style::new().dim(),
-        ))));
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  Improve after big appearance changes, or where strong sunlight",
-            Style::new().dim(),
-        ))));
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  (high ambient IR) makes recognition unreliable.",
-            Style::new().dim(),
-        ))));
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    ListItem::new(lines)
+                })
+                .collect();
+            // Windows-Hello-style enrollment guidance (selection never reaches
+            // these: `sel` is clamped to the real rows above).
+            items.push(ListItem::new(Line::raw("")));
+            items.push(ListItem::new(
+                "  One profile per person sharing this Linux account (up to 3).",
+            ));
+            items.push(ListItem::new(
+                "  Each enrolled person can authenticate as this account.",
+            ));
+            // Pre-split like the two lines below: ratatui Lists never wrap a
+            // ListItem, so one long line here was clipped at the terminal edge
+            // and the sentence ended mid-word at every width. 74 columns is the
+            // budget (80-col terminal minus borders and padding).
+            items.push(ListItem::new(Line::from(Span::styled(
+                "  Tips: look different sometimes (glasses, low light)? Add scans with",
+                Style::new().dim(),
+            ))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                "  Improve Recognition; same identity, not a second profile.",
+                Style::new().dim(),
+            ))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                "  Improve after big appearance changes, or where strong sunlight",
+                Style::new().dim(),
+            ))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                "  (high ambient IR) makes recognition unreliable.",
+                Style::new().dim(),
+            ))));
+            let all_heights: Vec<u16> = items
+                .iter()
+                .map(|item| u16::try_from(item.height()).unwrap_or(u16::MAX))
+                .collect();
+            (items, all_heights)
+        };
+        let (mut items, mut all_heights) = build_items(usize::from(area.width));
+        let mut total_height: usize = items.iter().map(ListItem::height).sum();
+        let show_scrollbar =
+            total_height > usize::from(area.height) && area.width > 3 && area.height >= 2;
+        let list_area = if show_scrollbar {
+            let narrowed = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+            let rebuilt = build_items(usize::from(narrowed.width));
+            items = rebuilt.0;
+            all_heights = rebuilt.1;
+            total_height = items.iter().map(ListItem::height).sum();
+            narrowed
+        } else {
+            area
+        };
         let mut st =
             ListState::default().with_selected((self.sel < rows.len()).then_some(self.sel));
         f.render_stateful_widget(
-            List::new(items).highlight_style(selected_style()),
-            area,
+            List::new(items).highlight_style(list_selection_style()),
+            list_area,
             &mut st,
         );
         // Hit targets must use the offset chosen by the rendered List. Long
@@ -414,17 +449,58 @@ impl App {
         // scrolled (the state starts at offset 0 each frame) ends at the
         // selected row and leaves the lines under it blank.
         let last = if st.offset() > 0 { st.selected() } else { None };
-        let bottom = area.y.saturating_add(area.height);
-        let mut row_y = area.y;
-        for (i, height) in heights.iter().copied().enumerate().skip(st.offset()) {
+        let bottom = list_area.y.saturating_add(list_area.height);
+        let mut row_y = list_area.y;
+        for (i, height) in all_heights.iter().copied().enumerate().skip(st.offset()) {
             if row_y.saturating_add(height) > bottom || last.is_some_and(|last| i > last) {
                 break;
             }
-            self.hit(
-                Rect::new(area.x, row_y, area.width, height),
-                Click::Select(i),
-            );
+            if i < rows.len() {
+                self.hit(
+                    Rect::new(list_area.x, row_y, list_area.width, height),
+                    Click::Select(i),
+                );
+            }
             row_y = row_y.saturating_add(height);
+        }
+        let drawn_height = row_y.saturating_sub(list_area.y);
+        if show_scrollbar && drawn_height >= 2 {
+            // Compute the exact maximum reachable List offset when selecting
+            // the final selectable row so the thumb reaches the bottom cleanly.
+            // When all selectable rows fit and only trailing guidance overflows,
+            // size the thumb proportionally to total_height vs viewport height.
+            let max_offset = if rows.is_empty() {
+                0
+            } else {
+                let mut used = 0usize;
+                let mut first_fit = rows.len().saturating_sub(1);
+                for idx in (0..rows.len()).rev() {
+                    let h = usize::from(all_heights[idx]);
+                    if used + h > usize::from(list_area.height) {
+                        break;
+                    }
+                    used += h;
+                    first_fit = idx;
+                }
+                first_fit
+            };
+            let mut bar_state = if max_offset > 0 {
+                ScrollbarState::new(max_offset.saturating_add(1))
+                    .position(st.offset().min(max_offset))
+            } else {
+                ScrollbarState::new(total_height)
+                    .viewport_content_length(usize::from(list_area.height))
+                    .position(0)
+            };
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::new().fg(theme.accent))
+                .track_style(Style::new().dim());
+            let bar_area = Rect::new(area.right().saturating_sub(1), list_area.y, 1, drawn_height);
+            f.render_stateful_widget(bar, bar_area, &mut bar_state);
         }
     }
 
@@ -528,7 +604,9 @@ impl App {
             Row::AddedCamera(gi, gpi) => {
                 let group = &self.camera_groups[gi];
                 let entry = &group.profiles[gpi];
-                let mut facts = vec![format!("  ▣ added camera #{}", gi + 1)];
+                // U+25AA (East Asian Neutral) stays strictly single-width on
+                // monospace terminal fonts (unlike U+25A3 which collided with text).
+                let mut facts = vec![format!("  ▪ added camera #{}", gi + 1)];
                 if !self.profiles.iter().any(|p| p.name == entry.profile) {
                     // The name gives way to the status: on a line of its
                     // own the fact always ends in "no longer present".
@@ -591,12 +669,15 @@ impl App {
         let now = self.wall_now();
         let when = attempts::relative_time(now.saturating_sub(age), now, &|at| self.utc_offset(at));
         let text = text.strip_prefix("recognition test ").unwrap_or(text);
+        let (glyph, color) = if *recognized {
+            ("● ", th().ok)
+        } else {
+            ("⚠ ", th().warn)
+        };
         Some(Line::from(vec![
+            Span::styled(glyph, Style::new().fg(color).add_modifier(Modifier::BOLD)),
             Span::raw("Last recognition test: "),
-            Span::styled(
-                printable(text),
-                Style::new().fg(if *recognized { th().ok } else { th().warn }),
-            ),
+            Span::styled(printable(text), Style::new().fg(color)),
             Span::styled(format!(" · {when}"), Style::new().dim()),
         ]))
     }

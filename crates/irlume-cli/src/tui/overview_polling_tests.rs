@@ -987,6 +987,8 @@ fn poll_lands_the_background_profile_list() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();
@@ -1047,6 +1049,8 @@ fn an_observed_empty_profile_list_is_not_reloaded_by_every_light_poll() {
         camera_groups: Vec::new(),
         camera_store_error: None,
         primary_camera: None,
+        ir_ratio_calibrated: false,
+        require_eyes_open: false,
     })
     .unwrap();
     app.poll();

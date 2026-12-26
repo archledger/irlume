@@ -49,6 +49,7 @@ fn visual_fixture(screen: usize) -> App {
         version: "synthetic fixture".into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     });
     app.fp_present = true;
     app.fp = FpInfo {

@@ -13,6 +13,8 @@ pub(super) enum ProfilesOutcome {
         camera_groups: Vec<irlume_common::CameraGroupSummary>,
         camera_store_error: Option<String>,
         primary_camera: Option<irlume_common::PrimaryCameraBinding>,
+        ir_ratio_calibrated: bool,
+        require_eyes_open: bool,
     },
     /// The daemon answered with an error (corrupt enrollment, missing
     /// template key): real state, shown on Repair like the sync path did.
@@ -49,6 +51,20 @@ pub(super) struct PamCache {
 /// sweep due immediately. The UI thread only ever READS the last snapshot;
 /// tests construct one directly, which also makes the Repair checklist
 /// deterministic under test for the first time.
+/// Observed state of the daemon debug-tracing systemd drop-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DebugTracingState {
+    /// Background probe has not run yet.
+    #[default]
+    Unprobed,
+    /// Persistent debug-tracing drop-in is active (`IRLUME_LOG=debug`).
+    Active,
+    /// Persistent debug-tracing drop-in is absent.
+    Inactive,
+    /// Drop-in directory could not be read by this user.
+    Unreadable,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Probes {
     pub(super) runtime_checks: Vec<Check>,
@@ -101,6 +117,13 @@ pub(super) struct Probes {
     /// This release's pending keyring-token upgrade notice, if it is
     /// listed ([`crate::upgrade_notice`]).
     pub(super) token_upgrade_notice: Option<&'static crate::upgrade_notice::TokenUpgradeNotice>,
+    /// Daemon debug tracing drop-in state (`crate::logs::debug_state()`),
+    /// gathered off-thread so Diagnostics can warn or report unreadable
+    /// without blocking the UI.
+    pub(super) debug_tracing: DebugTracingState,
+    /// Confirmed active inference backend from passive daemon status, gathered
+    /// off-thread so Diagnostics never falsely claims ONNX Runtime on LiteRT.
+    pub(super) active_backend: Option<Backend>,
 }
 
 impl Probes {
@@ -116,9 +139,7 @@ impl Probes {
             .ok()
             .filter(|p| std::path::Path::new(p).exists())
             .is_some()
-            || ORT_FALLBACK_PATHS
-                .iter()
-                .any(|p| std::path::Path::new(p).exists());
+            || ort_fallback_paths().any(|p| std::path::Path::new(p).exists());
         v.push(ort_fallback_check(ort));
         v.push(tflite_fallback_check(
             std::env::var(irlume_vision::tflite::TFLITE_LIB_ENV)
@@ -253,6 +274,14 @@ impl Probes {
             ),
             boot_mode: secureboot::detect_boot_mode().as_str().to_string(),
             token_upgrade_notice: crate::upgrade_notice::host_token_upgrade_notice(),
+            debug_tracing: match crate::logs::debug_state() {
+                Some(true) => DebugTracingState::Active,
+                Some(false) => DebugTracingState::Inactive,
+                None => DebugTracingState::Unreadable,
+            },
+            active_backend: crate::backend_control::read_backend_observation()
+                .active
+                .map(|selected| selected.backend),
         }
     }
 }
@@ -327,7 +356,7 @@ impl LightState {
                 version,
                 apparmor,
                 split_trust,
-                model_cache: _,
+                model_cache,
                 capture_blocked,
             }) => {
                 out.capture_blocked = capture_blocked;
@@ -342,6 +371,7 @@ impl LightState {
                     version,
                     apparmor,
                     split_trust,
+                    model_cache,
                 })
             }
             _ => None, // older daemon / daemon down → Repair falls back to local probes
@@ -401,10 +431,29 @@ impl App {
         self.freshness.usable(source, self.now())
     }
 
+    pub(super) fn source_loading(&self, source: Source) -> bool {
+        match source {
+            Source::Live => self.live_load.is_some(),
+            Source::Health | Source::Preferences | Source::Wallet | Source::Recovery => {
+                self.light_load.is_some()
+            }
+            Source::Profiles => self.profiles_load.is_some(),
+            Source::Cameras | Source::CameraPrivacy => self.camera_load.is_some(),
+            Source::Qualification => self.qualification_load.is_some(),
+            Source::Machine | Source::FingerprintReader | Source::Fingerprint => {
+                self.probes_load.is_some()
+            }
+            Source::Apps => self.heavy_load.is_some(),
+            Source::Attempts => self.attempts_load.is_some(),
+        }
+    }
+
     pub(super) fn source_status(&self, source: Source) -> String {
-        self.freshness
-            .observation(source)
-            .describe(self.now(), source.max_age(), false)
+        self.freshness.observation(source).describe(
+            self.now(),
+            source.max_age(),
+            self.source_loading(source),
+        )
     }
 
     #[cfg(test)]
@@ -445,6 +494,8 @@ impl App {
                 self.primary_camera = None;
                 self.camera_groups.clear();
                 self.camera_store_error = None;
+                self.ir_ratio_calibrated = None;
+                self.require_eyes_open = false;
             }
             Source::Cameras => {
                 if (self.pairs_known || !self.pairs.is_empty())
@@ -1416,6 +1467,8 @@ impl App {
                     camera_groups,
                     camera_store_error,
                     primary_camera,
+                    ir_ratio_calibrated,
+                    require_eyes_open,
                     ..
                 }) => ProfilesOutcome::Loaded {
                     backend_generation,
@@ -1423,6 +1476,8 @@ impl App {
                     camera_groups,
                     camera_store_error,
                     primary_camera,
+                    ir_ratio_calibrated,
+                    require_eyes_open,
                 },
                 // A corrupt/unreadable enrollment (or a missing template key
                 // for an encrypted file) surfaces as an Error, not empty;

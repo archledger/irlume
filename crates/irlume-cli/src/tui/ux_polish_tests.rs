@@ -224,7 +224,9 @@ fn faces_has_uniform_selection_clickable_actions_and_no_prose_keys() {
         text.contains("[e] enroll") && text.contains("[a] improve") && text.contains("[n] rename"),
         "Faces should provide explicit clickable action row:\n{text}"
     );
-    // Verify the selected profile row uses a uniform foreground color across non-empty cells.
+    // Verify the selected profile row uses a cohesive highlight (uniform elevated
+    // surface background on TrueColor/256-color, or uniform reversed foreground on
+    // ANSI 16 / NO_COLOR).
     let buf = term.backend().buffer();
     let selected_y = (0..30u16)
         .find(|&y| {
@@ -234,15 +236,27 @@ fn faces_has_uniform_selection_clickable_actions_and_no_prose_keys() {
                 .contains("Synthetic daily profile")
         })
         .expect("selected profile row");
-    let reversed_fgs: std::collections::HashSet<_> = (0..104u16)
-        .filter(|&x| buf[(x, selected_y)].modifier.contains(Modifier::REVERSED))
-        .map(|x| buf[(x, selected_y)].fg)
-        .collect();
-    assert_eq!(
-        reversed_fgs.len(),
-        1,
-        "selected Faces row should have uniform highlight color, got {reversed_fgs:?}"
-    );
+    if th().uses_surface_elevation() {
+        let row_bgs: std::collections::HashSet<_> = (0..104u16)
+            .filter(|&x| buf[(x, selected_y)].bg == th().bg_selected)
+            .map(|x| buf[(x, selected_y)].bg)
+            .collect();
+        assert_eq!(
+            row_bgs.len(),
+            1,
+            "selected Faces row should have uniform bg_selected surface, got {row_bgs:?}"
+        );
+    } else {
+        let reversed_fgs: std::collections::HashSet<_> = (0..104u16)
+            .filter(|&x| buf[(x, selected_y)].modifier.contains(Modifier::REVERSED))
+            .map(|x| buf[(x, selected_y)].fg)
+            .collect();
+        assert_eq!(
+            reversed_fgs.len(),
+            1,
+            "selected Faces row should have uniform highlight color, got {reversed_fgs:?}"
+        );
+    }
     // Clicking [e] enroll in the Faces action row opens the enrollment name prompt.
     let enroll_hit = app
         .click_targets

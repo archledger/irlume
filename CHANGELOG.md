@@ -7,6 +7,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add adaptive TUI theming, modal elevation, and stacked toasts in
+  `irlume tui`: add a startup DA1-fenced OSC 11 background polarity probe
+  with `$COLORFGBG` fallback (skipped under `NO_COLOR=1`, `--high-contrast`,
+  SSH sessions, non-TTY streams, 16-color terminals, and
+  `TERM=dumb`/`linux`/`vt*`) selecting WCAG AA dark or light palettes on
+  TrueColor/256-color terminals while preserving `Color::Reset` under
+  `NO_COLOR=1` and 16-color terminals, add `--high-contrast` and `tui.toml`
+  `high_contrast = true`, upgrade modals with dimmed scrims, overlay drop
+  shadows, and height clamping above `Session activity`, replace single-toast
+  overlays with a three-card stack anchored inside the main pane, add
+  vertical list scrollbars on `Cameras` and `Faces`, and use calm elevated
+  selection surfaces with a `▎` accent bar (ADR-0030).
+
 - Surface strictly additive, share-safe pre-tuning `rgb_controls` snapshots on
   `CameraRoleDiagnostic` in `irlume camera diagnostics` (`--json`,
   `--concurrent`, `--compare-formats`, and compact single-line human output),
@@ -161,6 +174,21 @@ All notable changes to irlume are documented here. This project adheres to
   `0x0E`) unaffected (`#159`).
 
 ### Fixed
+
+- Fix TUI CLI-parity drift and responsive `80x24`/`90x24` rendering in
+  `irlume tui`: handle `startup-timed-out` and `declined` in `auth test`
+  feedback, surface daemon `model-cache`, `ir-calibration`, legacy
+  `require_eyes_open`, off-thread `debug-tracing`, and off-thread AppArmor
+  checks in `Diagnostics` and `Faces`, gate `ONNX Runtime: loaded` when
+  `Backend::LiteRt` is active, reuse `PACKAGED_ORT_PATHS` and `doctor`
+  capture-mode formatting without leaking raw snake_case tokens, pass real
+  in-flight loading state to `source_status`, replace stale `open Repair`
+  labels, render distinct empty vs filled styling on the enrollment progress
+  bar, protect `Cameras` status columns at `90x24`/`80x24` and pin the
+  `Overview` primary CTA at `80x24`, adapt footer keycaps without needless
+  ellipsis, map `⚠` activity entries to `Warning`, replace the ambiguous `▣`
+  added-camera glyph with single-width `▪`, and add non-color status glyphs
+  while removing green styling from unknown hardware states (ADR-0030).
 
 - Allow `irlumed` read-only access to `/usr/share/irlume/cameras.d/` and
   `/usr/share/irlume/cameras.d/*.toml` in both AppArmor profiles

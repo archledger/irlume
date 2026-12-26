@@ -21,6 +21,7 @@ mod launch;
 mod observations;
 mod polling;
 mod render;
+mod theme;
 mod ui_prefs;
 mod views;
 mod workers;
@@ -29,6 +30,7 @@ use diagnostics::*;
 use freshness::{Freshness, RefreshCycle, Source, Worker};
 use observations::*;
 use render::*;
+use theme::{dim_backdrop, th};
 use workers::*;
 
 use crate::backend_control::{BackendObservation, LiteRtEligibility, TierLine};
@@ -49,51 +51,26 @@ use std::time::{Duration, Instant};
 
 use irlume_common::{FramingPosition, PositionReport, ProfileSummary, Request, Response};
 
-/// Semantic foregrounds use the user's ANSI palette on both light and dark
-/// terminals. Leave backgrounds at their terminal defaults; fixed RGB pastels
-/// cannot assume the background is dark. Glyphs and words also carry state.
-struct Theme {
-    accent: Color,
-    blue: Color,
-    ok: Color,
-    err: Color,
-    warn: Color,
-    chip: Style,
-}
-
-fn th() -> &'static Theme {
-    static T: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let monochrome = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let color = |value| if monochrome { Color::Reset } else { value };
-        Theme {
-            accent: color(Color::Cyan),
-            blue: color(Color::Blue),
-            ok: color(Color::Green),
-            err: color(Color::Red),
-            warn: color(Color::Yellow),
-            chip: Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        }
-    })
-}
-
 /// Reverse the terminal's own foreground/background for a visible focus cue.
 fn selected_style() -> Style {
-    Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    th().selected_style()
+}
+
+/// Cohesive row selection style for lists (tinted elevation surface on
+/// TrueColor/256-color terminals with known polarity, BOLD | REVERSED on
+/// monochrome/16-color/high-contrast).
+fn list_selection_style() -> Style {
+    th().list_selection_style()
 }
 
 /// Terminal-native pointer hover highlight for rows, links, and switches.
-/// Uses ANSI foreground + underline/bold rather than fixed RGB backgrounds so
-/// hover reads cleanly on light terminals, dark terminals, and `NO_COLOR`.
 fn hover_style() -> Style {
-    Style::new()
-        .fg(th().accent)
-        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    th().hover_style()
 }
 
 /// Terminal-native pointer hover highlight for buttons and chips.
 fn button_hover_style() -> Style {
-    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED)
+    th().button_hover_style()
 }
 
 /// Fixed 1-9 jump shortcut for each navigable section (ADR-0030 §1.3).
@@ -109,24 +86,6 @@ fn section_digit(screen: usize) -> Option<char> {
         SC_SETTINGS => Some('8'),
         SC_FINGERPRINT => Some('9'),
         _ => None,
-    }
-}
-
-/// Dim rendered cells outside an open modal so the dialog separates visually
-/// without hardcoding a background color (keeps `Color::Reset` on light and
-/// dark terminals alike).
-fn dim_backdrop(f: &mut Frame, modal: Rect) {
-    let area = f.area();
-    let buf = f.buffer_mut();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            if x >= modal.left() && x < modal.right() && y >= modal.top() && y < modal.bottom() {
-                continue;
-            }
-            let cell = &mut buf[(x, y)];
-            cell.modifier.insert(Modifier::DIM);
-            cell.modifier.remove(Modifier::BOLD | Modifier::REVERSED);
-        }
     }
 }
 
@@ -212,6 +171,25 @@ const SIDEBAR_MIN_COLS: u16 = 90;
 const DOUBLE_CLICK_MS: u64 = 500;
 /// Duration a non-blocking status toast stays visible before auto-expiring.
 const TOAST_DURATION_MS: u64 = 3500;
+/// Maximum number of non-blocking toasts stacked inside the main pane corner.
+const MAX_VISIBLE_TOASTS: usize = 3;
+
+/// Visual severity for a floating status toast card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastKind {
+    Info,
+    Warn,
+    Error,
+}
+
+/// One queued non-blocking notification rendered inside the main pane corner.
+#[derive(Clone, Debug)]
+pub(super) struct Toast {
+    pub(super) id: u64,
+    pub(super) message: String,
+    pub(super) created_at: Instant,
+    pub(super) kind: ToastKind,
+}
 
 const MAX_PROFILES: usize = irlume_core::storage::MAX_PROFILES;
 const ENROLL_SCANS: usize = irlume_core::storage::DEFAULT_ENROLL_SCANS;
@@ -266,8 +244,8 @@ enum Click {
     Select(usize),
     /// Toggle masked passphrase visibility inside an active secret prompt.
     ToggleInputReveal,
-    /// Dismiss the floating non-blocking toast banner.
-    DismissToast,
+    /// Dismiss one floating non-blocking toast card by its monotonic id.
+    DismissToast(u64),
     /// Jump the active page scroll position via its rendered scrollbar track.
     ScrollPage(u16),
     /// Jump the active modal scroll position via its rendered scrollbar track.
@@ -453,7 +431,7 @@ enum ConfirmAct {
 type Confirm = (String, &'static str, ConfirmAct);
 
 /// Severity of a Repair-tab diagnostic.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sev {
     Ok,
     Warn,
@@ -524,6 +502,8 @@ enum RootFix {
     LoginEnable,
     FingerprintAdd,
     SelinuxLoad,
+    /// `sudo irlume logs debug off`: disable persistent daemon debug logging.
+    DisableDebugLogs,
 }
 
 impl RootFix {
@@ -537,6 +517,7 @@ impl RootFix {
             RootFix::LoginEnable => "wire login for your method",
             RootFix::FingerprintAdd => "enroll a finger",
             RootFix::SelinuxLoad => "load the SELinux policy",
+            RootFix::DisableDebugLogs => "turn off daemon debug logging",
         }
     }
 }
@@ -608,6 +589,9 @@ struct HealthInfo {
     /// 2026-10-13): `Some(true)` = enabled, `Some(false)` = disabled, `None` =
     /// older daemon. Share-safe read-only status for the Cameras view.
     split_trust: Option<bool>,
+    /// Host-local prepacked ONNX model cache status (ADR-0047).
+    /// `None` when the daemon predates this field or runs `Backend::LiteRt`.
+    model_cache: Option<irlume_common::ModelCacheStatus>,
 }
 
 /// Template-encryption + recovery status (`RecoveryStatus`).
@@ -784,34 +768,53 @@ struct CaptureObservation {
     rgb: String,
     ir: String,
     text: String,
+    runtime_context: Option<String>,
+    qualification_context: Option<String>,
 }
 
-fn gather_capture_qualification() -> Option<CaptureObservation> {
-    let Ok(Response::CaptureModeStatus {
+fn format_capture_qualification(response: Response) -> Option<CaptureObservation> {
+    let Response::CaptureModeStatus {
         mode,
         source,
         qualification_state,
         qualification_reason,
         runtime_degradation,
+        runtime_context,
+        qualification_context,
         rgb,
         ir,
-        ..
-    }) = crate::daemon_poll(&Request::CaptureModeStatus)
+    } = response
     else {
         return None;
     };
-    let mut text = format!("{mode} (source: {source}); qualification: {qualification_state}");
-    if let Some(reason) = qualification_reason {
-        text.push_str(&format!(" ({reason})"));
-    }
-    if let Some(reason) = runtime_degradation {
-        text.push_str(&format!("; degraded: {reason}"));
-    }
+    let report = crate::doctor::capture_mode_report_from_status(
+        &mode,
+        &source,
+        &qualification_state,
+        qualification_reason,
+        runtime_degradation,
+    );
+    let (_, text) = crate::doctor::capture_mode_report_line(&report);
+    let runtime_context = runtime_context
+        .map(|value| printable(&value))
+        .filter(|value| !value.trim().is_empty());
+    let qualification_context = qualification_context
+        .filter(|value| !value.is_null())
+        .map(|value| printable(&value.to_string()))
+        .filter(|value| !value.trim().is_empty());
     Some(CaptureObservation {
         rgb,
         ir: ir.unwrap_or_default(),
         text,
+        runtime_context,
+        qualification_context,
     })
+}
+
+fn gather_capture_qualification() -> Option<CaptureObservation> {
+    crate::daemon_poll(&Request::CaptureModeStatus)
+        .ok()
+        .and_then(format_capture_qualification)
 }
 
 fn receive_finished<T>(receiver: &Option<mpsc::Receiver<T>>) -> Option<Result<T, ()>> {
@@ -1113,6 +1116,13 @@ struct App {
     /// The primary enrollment's camera binding (ADR-0029), for the role
     /// labels on Cameras; `None` from an older daemon or before binding.
     primary_camera: Option<irlume_common::PrimaryCameraBinding>,
+    /// Whether the loaded enrollment carries per-user IR center/edge ratio
+    /// calibration (`Response::Enrollment.ir_ratio_calibrated`). `None` until
+    /// an enrollment reply lands.
+    ir_ratio_calibrated: Option<bool>,
+    /// Whether the legacy eyes-open requirement is still active on this
+    /// account (`Response::Enrollment.require_eyes_open`), blocking face auth.
+    require_eyes_open: bool,
     /// The Cameras details panel is open for the selected pair.
     cam_details: bool,
     /// A keyring re-check was asked for while one was in flight.
@@ -1184,10 +1194,10 @@ struct App {
     dialog_lock_hint: bool,
     /// Temporarily reveals masked secret text in `self.input`; reset on close.
     input_reveal: bool,
-    /// Floating non-blocking status toast: (message, created_at, is_error).
-    toast: Option<(String, Instant, bool)>,
+    /// Floating non-blocking status toast stack (up to `MAX_VISIBLE_TOASTS`).
+    toasts: std::collections::VecDeque<Toast>,
     /// Deferred Simple Mode completion toast held while an overlay (such as F4) blocks toasts.
-    pending_toast: Option<(String, bool)>,
+    pending_toast: Option<(String, ToastKind)>,
     /// Monotonic count of Activity log entries written on this App instance.
     log_seq: u64,
     /// Monotonic count of status toasts raised on this App instance.
@@ -1301,6 +1311,8 @@ struct App {
     advanced_session_override: bool,
     /// User dismissed the Overview Day-1 guided setup checklist.
     checklist_dismissed: bool,
+    /// Saved `high_contrast` value from `tui.toml`, preserved when writing prefs.
+    high_contrast_pref: bool,
     /// Optional path to per-user UI preferences (`tui.toml`); `None` in tests
     /// and under `sudo` without `IRLUME_TUI_CONFIG`.
     ui_prefs_path: Option<std::path::PathBuf>,
@@ -1388,12 +1400,13 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
         ));
     }
     let mut terminal = ratatui::init();
+    let mut app = App::new(crate::user_arg(args));
+    theme::init_runtime_theme(launch.high_contrast || app.high_contrast_pref);
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::event::EnableMouseCapture,
         ratatui::crossterm::event::EnableBracketedPaste
     );
-    let mut app = App::new(crate::user_arg(args));
     if let Some(page) = launch.page {
         // An explicit `--page` targeting an Advanced-only destination (e.g.
         // from KDE System Settings) activates Advanced Mode for this session
@@ -1500,6 +1513,8 @@ impl App {
             camera_groups: Vec::new(),
             camera_store_error: None,
             primary_camera: None,
+            ir_ratio_calibrated: None,
+            require_eyes_open: false,
             cam_details: false,
             keyring_refresh_queued: false,
             keyring_running_generation: 0,
@@ -1533,7 +1548,7 @@ impl App {
             overlay_rect: std::cell::Cell::new(None),
             dialog_lock_hint: false,
             input_reveal: false,
-            toast: None,
+            toasts: std::collections::VecDeque::new(),
             pending_toast: None,
             log_seq: 0,
             toast_seq: 0,
@@ -1593,6 +1608,7 @@ impl App {
             advanced: prefs.advanced,
             advanced_session_override: false,
             checklist_dismissed: prefs.checklist_dismissed,
+            high_contrast_pref: prefs.high_contrast,
             ui_prefs_path,
             profiles_load: None,
             profiles_loaded: false,
@@ -1850,8 +1866,52 @@ impl App {
 
     /// Show a non-blocking status toast that auto-expires after `TOAST_DURATION_MS`.
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.toast = Some((msg.into(), self.now(), is_error));
+        self.show_toast_kind(
+            msg,
+            if is_error {
+                ToastKind::Error
+            } else {
+                ToastKind::Info
+            },
+        );
+    }
+
+    /// Push a typed toast onto the bounded non-blocking notification stack.
+    pub(super) fn show_toast_kind(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.prune_expired_toasts();
         self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toasts.push_back(Toast {
+            id: self.toast_seq,
+            message: msg.into(),
+            created_at: self.now(),
+            kind,
+        });
+        while self.toasts.len() > MAX_VISIBLE_TOASTS {
+            self.toasts.pop_front();
+        }
+    }
+
+    /// Drop toasts whose display window has elapsed.
+    pub(super) fn prune_expired_toasts(&mut self) {
+        let now = self.now();
+        let ttl = Duration::from_millis(TOAST_DURATION_MS);
+        self.toasts
+            .retain(|toast| now.saturating_duration_since(toast.created_at) < ttl);
+    }
+
+    /// Dismiss one toast card by its monotonic id.
+    pub(super) fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.retain(|toast| toast.id != id);
+    }
+
+    /// Currently unexpired toasts in oldest-to-newest order (at most `MAX_VISIBLE_TOASTS`).
+    pub(super) fn visible_toasts(&self) -> Vec<&Toast> {
+        let now = self.now();
+        let ttl = Duration::from_millis(TOAST_DURATION_MS);
+        self.toasts
+            .iter()
+            .filter(|toast| now.saturating_duration_since(toast.created_at) < ttl)
+            .collect()
     }
 
     /// When Simple Mode hides the idle Activity strip, surface user-triggered
@@ -1873,13 +1933,18 @@ impl App {
         let Some((glyph, msg)) = self.activity.last().cloned() else {
             return;
         };
+        let kind = match glyph {
+            '✗' => ToastKind::Error,
+            '!' | '⚠' => ToastKind::Warn,
+            _ => ToastKind::Info,
+        };
         if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
             if self.error.is_none() {
-                self.pending_toast = Some((msg, glyph == '✗'));
+                self.pending_toast = Some((msg, kind));
             }
             return;
         }
-        self.show_toast(msg, glyph == '✗');
+        self.show_toast_kind(msg, kind);
     }
 
     /// Display any deferred Simple Mode toast once blocking overlays close.
@@ -1891,19 +1956,16 @@ impl App {
         if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
             return;
         }
-        if let Some((msg, is_error)) = self.pending_toast.take() {
-            self.show_toast(msg, is_error);
+        if let Some((msg, kind)) = self.pending_toast.take() {
+            self.show_toast_kind(msg, kind);
         }
     }
 
-    /// Return the currently visible toast message if it has not expired.
+    /// Return the newest visible toast message if one has not expired.
+    #[cfg(test)]
     pub(super) fn active_toast(&self) -> Option<(&str, bool)> {
-        let (msg, at, is_error) = self.toast.as_ref()?;
-        if self.now().saturating_duration_since(*at) < Duration::from_millis(TOAST_DURATION_MS) {
-            Some((msg.as_str(), *is_error))
-        } else {
-            None
-        }
+        let toast = self.visible_toasts().into_iter().last()?;
+        Some((toast.message.as_str(), toast.kind == ToastKind::Error))
     }
 
     /// True when the mouse pointer currently rests inside `rect`.
@@ -2057,6 +2119,7 @@ impl App {
             ui_prefs::UiPrefs {
                 advanced: saved_advanced,
                 checklist_dismissed: self.checklist_dismissed,
+                high_contrast: self.high_contrast_pref,
             },
         )
     }
@@ -2096,4 +2159,5 @@ mod tests {
     include!("tui/ux_polish_tests.rs");
     include!("tui/mouse_ergonomics_tests.rs");
     include!("tui/simple_advanced_tests.rs");
+    include!("tui/wave1_tests.rs");
 }

@@ -323,7 +323,7 @@ fn status(icon: char) -> &'static str {
         '→' => "Requested",
         '✓' => "Completed",
         '✗' => "Failed",
-        '!' => "Warning",
+        '!' | '⚠' => "Warning",
         _ => "Info",
     }
 }

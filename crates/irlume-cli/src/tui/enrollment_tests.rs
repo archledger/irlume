@@ -1905,7 +1905,7 @@ fn enrollment_viewfinder_centers_cue_guide_and_progress_in_the_pane() {
         let framing = draw_text_at(&app, w, h);
         let old_cue = locate(&framing, "Center your face in the frame");
         let guide = locate(&framing, "Framing guide");
-        let progress = locate(&framing, "[███████░░░░░░░░░░░░░░░░░]");
+        let progress = locate(&framing, "[━━━━━━━─────────────────]");
         let captured = locate(&framing, "3 of 10 captured");
         let profile = locate(&framing, "Profile 'p'");
         assert_eq!(guide.0, old_cue.0 + 2, "one row between cue and guide");
@@ -1928,7 +1928,7 @@ fn enrollment_viewfinder_centers_cue_guide_and_progress_in_the_pane() {
                 "{w}x{h}: nonblank separator at row {row}: {framing}"
             );
         }
-        let progress_center = locate(&framing, "[███████░░░░░░░░░░░░░░░░░]   3 of 10 captured");
+        let progress_center = locate(&framing, "[━━━━━━━─────────────────]   3 of 10 captured");
         for (_, center) in [old_cue, guide, progress_center, profile] {
             assert!(axis.abs_diff(center) <= 1, "{w}x{h}: {framing}");
         }
@@ -1949,7 +1949,7 @@ fn enrollment_viewfinder_centers_cue_guide_and_progress_in_the_pane() {
         let countdown = draw_text_at(&app, w, h);
         assert_eq!(locate(&countdown, "Hold still · 3").0, old_cue.0);
         assert_eq!(locate(&countdown, "Framing guide"), guide);
-        assert_eq!(locate(&countdown, "[███████░░░░░░░░░░░░░░░░░]"), progress);
+        assert_eq!(locate(&countdown, "[━━━━━━━─────────────────]"), progress);
         app.enroll.as_mut().unwrap().count = None;
     }
 }

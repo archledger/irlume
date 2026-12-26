@@ -27,6 +27,7 @@ fn live_test_health() -> HealthInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         apparmor: None,
         split_trust: Some(false),
+        model_cache: None,
     }
 }
 
@@ -414,7 +415,7 @@ fn live_test_pair() -> irlume_common::CameraPairInfo {
 fn live_test_land_profiles(app: &mut App, profiles: Vec<ProfileSummary>) {
     let (tx, rx) = mpsc::channel();
     app.profiles_load = Some(rx);
-    tx.send(ProfilesOutcome::Loaded { profiles, camera_groups: Vec::new(), camera_store_error: None, primary_camera: None, backend_generation: None }).unwrap();
+    tx.send(ProfilesOutcome::Loaded { profiles, camera_groups: Vec::new(), camera_store_error: None, primary_camera: None, backend_generation: None, ir_ratio_calibrated: false, require_eyes_open: false }).unwrap();
     app.poll();
 }
 

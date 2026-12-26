@@ -59,11 +59,13 @@ pub(crate) struct LaunchOptions {
     pub(crate) page: Option<usize>,
     /// `--new`: skip the single-instance guard entirely.
     pub(crate) new_instance: bool,
+    /// `--high-contrast`: force bold/underline high-contrast rendering without hue.
+    pub(crate) high_contrast: bool,
 }
 
 fn usage() -> String {
     format!(
-        "usage: irlume tui [--user NAME] [--page PAGE] [--new]\n  pages: {}",
+        "usage: irlume tui [--user NAME] [--page PAGE] [--new] [--high-contrast]\n  pages: {}",
         PAGE_NAMES.join(", ")
     )
 }
@@ -113,8 +115,12 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<LaunchOptions, String> {
                 };
                 parsed.page = Some(page);
             }
-            "--new" => {
+            "--new" if inline_value.is_none() => {
                 parsed.new_instance = true;
+                idx += 1;
+            }
+            "--high-contrast" if inline_value.is_none() => {
+                parsed.high_contrast = true;
                 idx += 1;
             }
             _ => return Err(format!("unknown argument '{arg}'\n{}", usage())),
@@ -409,7 +415,8 @@ mod tests {
             parsed,
             LaunchOptions {
                 page: None,
-                new_instance: false
+                new_instance: false,
+                high_contrast: false,
             }
         );
     }
@@ -460,6 +467,9 @@ mod tests {
     fn parse_launch_accepts_new() {
         let parsed = parse_launch(&argv(&["--new"])).expect("--new parses");
         assert!(parsed.new_instance);
+        let parsed = parse_launch(&argv(&["--high-contrast"])).expect("--high-contrast parses");
+        assert!(parsed.high_contrast);
+        assert!(parse_launch(&argv(&["--high-contrast=yes"])).is_err());
     }
 
     #[test]

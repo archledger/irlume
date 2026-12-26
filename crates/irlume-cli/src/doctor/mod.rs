@@ -2073,7 +2073,7 @@ pub(crate) fn report_pam_regeneration_guard(report: &mut crate::doctor_report::R
     }
 }
 
-fn format_model_cache_status(
+pub(crate) fn format_model_cache_status(
     status: &irlume_common::ModelCacheStatus,
 ) -> (crate::doctor_report::State, String) {
     use crate::doctor_report::State;

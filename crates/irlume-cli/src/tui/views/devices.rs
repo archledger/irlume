@@ -127,16 +127,41 @@ impl App {
         lines.push(state_row("enrolled", 12, enrolled));
         let privacy = if p.privacy && self.source_usable(Source::CameraPrivacy) {
             Span::styled(
-                "shutter or switch ON".to_string(),
+                "⚠ shutter or switch ON".to_string(),
                 Style::new().fg(th().err),
             )
         } else if !self.source_usable(Source::CameraPrivacy) {
-            Span::styled("unobserved".to_string(), Style::new().fg(th().warn))
+            Span::styled("◐ unobserved".to_string(), Style::new().fg(th().warn))
         } else {
-            Span::styled("open".to_string(), Style::new().fg(th().ok))
+            Span::styled("● open".to_string(), Style::new().fg(th().ok))
         };
         lines.push(state_row("privacy", 12, privacy));
         lines
+    }
+
+    /// Responsive column widths `(name_w, role_w, kind_w)` for the Cameras
+    /// table. Reserves `>= 20` columns at `90x24` and `>= 16` columns on
+    /// narrower panes for `Status` so `⚠ privacy ON` and `● ready` stay whole
+    /// while long camera names ellipsize first.
+    pub(in crate::tui) fn camera_column_widths(
+        total_width: usize,
+        wide: bool,
+    ) -> (usize, usize, usize) {
+        let avail = total_width.saturating_sub(3); // leading " ● " / "▎● " marker
+        let kind_w = if !wide && total_width >= 86 { 10 } else { 0 };
+        let status_min = if total_width >= 60 { 20 } else { 16 };
+        let budget = avail.saturating_sub(kind_w + status_min);
+        let role_w = if budget >= 49 {
+            22
+        } else if budget >= 38 {
+            19
+        } else if budget >= 30 {
+            16
+        } else {
+            budget / 2
+        };
+        let name_w = budget.saturating_sub(role_w).clamp(8, 27);
+        (name_w, role_w, kind_w)
     }
 
     pub(in crate::tui) fn draw_cameras(&self, f: &mut Frame, area: Rect) {
@@ -179,6 +204,30 @@ impl App {
             Constraint::Min(0),
         ])
         .areas(area);
+
+        // No inner border (whitespace over chrome; the content panel already
+        // frames this). A section header carries what the border title did.
+        let [hdr_area, rows_area] = Layout::vertical([
+            Constraint::Length(u16::from(list_area.height > 1)),
+            Constraint::Min(1),
+        ])
+        .areas(list_area);
+        let show_scrollbar = pairs.len() > usize::from(rows_area.height)
+            && rows_area.width > 3
+            && rows_area.height >= 2;
+        let list_draw_area = if show_scrollbar {
+            Rect::new(
+                rows_area.x,
+                rows_area.y,
+                rows_area.width.saturating_sub(1),
+                rows_area.height,
+            )
+        } else {
+            rows_area
+        };
+        let row_width = usize::from(list_draw_area.width);
+        let (name_w, role_w, kind_w) = Self::camera_column_widths(row_width, wide);
+        let theme = th();
 
         // ---- selectable list of trusted (physical) Hello camera pairs ----
         // No pair ≠ no camera: an RGB-only device still serves the convenience
@@ -223,7 +272,9 @@ impl App {
                 .and_then(|state| state.forbid_external_cameras);
             pairs
                 .iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(idx, p)| {
+                    let selected = idx == self.cam_sel;
                     let active = p.rgb == argb && p.ir == air;
                     let kind = if p.fixed { "built-in" } else { "external" };
                     let priv_on = p.privacy && self.source_usable(Source::CameraPrivacy);
@@ -238,13 +289,22 @@ impl App {
                     let stale = matches!(role, CameraRole::Secondary(index)
                         if self.camera_groups.get(index - 1).is_some_and(|group| group.stale));
                     let no_usable_scans = self.no_usable_scans_for(role);
-                    let line = Line::from(vec![
+                    let lead = if selected && theme.uses_surface_elevation() {
+                        Span::styled("▎", Style::new().fg(theme.accent))
+                    } else {
+                        Span::raw(" ")
+                    };
+                    let mut spans = vec![
+                        lead,
                         Span::styled(
-                            if active { " ● " } else { " ○ " },
-                            Style::new().fg(if active { th().ok } else { Color::Reset }),
+                            if active { "● " } else { "○ " },
+                            Style::new().fg(if active { theme.ok } else { Color::Reset }),
                         ),
                         Span::styled(
-                            fit_columns(&camera_row_name(p), 26),
+                            format!(
+                                "{} ",
+                                fit_columns(&camera_row_name(p), name_w.saturating_sub(1))
+                            ),
                             if active {
                                 Style::new().add_modifier(Modifier::BOLD)
                             } else {
@@ -252,62 +312,48 @@ impl App {
                             },
                         ),
                         Span::styled(
-                            format!("{role_text:<22}"),
+                            format!("{} ", fit_columns(&role_text, role_w.saturating_sub(1))),
                             match role {
                                 CameraRole::Unenrolled | CameraRole::Unknown => Style::new().dim(),
-                                _ => Style::new().fg(th().accent),
+                                _ => Style::new().fg(theme.accent),
                             },
                         ),
-                        // The kind column yields to the details column on
-                        // wide terminals so the status stays visible.
-                        Span::styled(
-                            if wide {
-                                String::new()
-                            } else {
-                                format!("{kind:<10}")
-                            },
-                            Style::new().dim(),
-                        ),
-                        if priv_on {
-                            Span::styled("⚠ privacy ON", Style::new().fg(th().err))
-                        } else if !p.fixed && external_blocked == Some(true) {
-                            // The daemon refuses every non-fixed camera under
-                            // this policy: "ready" would be a false promise.
-                            Span::styled("○ blocked by policy", Style::new().dim())
-                        } else if !p.fixed && external_blocked.is_none() {
-                            Span::styled("◐ policy unobserved", Style::new().fg(th().warn))
-                        } else if matches!(role, CameraRole::Unenrolled) {
-                            // An unenrolled pair cannot sign in: "ready"
-                            // would contradict the refusal it would get.
-                            Span::styled("○ cannot sign in", Style::new().dim())
-                        } else if matches!(role, CameraRole::Unknown) {
-                            Span::styled("◐ role unknown", Style::new().dim())
-                        } else if stale {
-                            Span::styled("⚠ inactive (primary changed)", Style::new().fg(th().warn))
-                        } else if no_usable_scans {
-                            // The enrollment matches this camera but holds no
-                            // template the loaded recognizer can use: the
-                            // daemon refuses before capture, so not "ready".
-                            Span::styled("○ no usable scans", Style::new().dim())
-                        } else if !self.source_usable(Source::CameraPrivacy) {
-                            Span::styled("◐ privacy unobserved", Style::new().fg(th().warn))
-                        } else {
-                            Span::styled("ready", Style::new().fg(th().ok))
-                        },
-                    ]);
-                    ListItem::new(clip_line(line, usize::from(area.width)))
+                    ];
+                    if kind_w > 0 {
+                        spans.push(Span::styled(format!("{kind:<kind_w$}"), Style::new().dim()));
+                    }
+                    spans.push(if priv_on {
+                        Span::styled("⚠ privacy ON", Style::new().fg(theme.err))
+                    } else if !p.fixed && external_blocked == Some(true) {
+                        // The daemon refuses every non-fixed camera under
+                        // this policy: "ready" would be a false promise.
+                        Span::styled("○ blocked by policy", Style::new().dim())
+                    } else if !p.fixed && external_blocked.is_none() {
+                        Span::styled("◐ policy unobserved", Style::new().fg(theme.warn))
+                    } else if matches!(role, CameraRole::Unenrolled) {
+                        // An unenrolled pair cannot sign in: "ready"
+                        // would contradict the refusal it would get.
+                        Span::styled("○ cannot sign in", Style::new().dim())
+                    } else if matches!(role, CameraRole::Unknown) {
+                        Span::styled("◐ role unknown", Style::new().dim())
+                    } else if stale {
+                        Span::styled("⚠ inactive (primary changed)", Style::new().fg(theme.warn))
+                    } else if no_usable_scans {
+                        // The enrollment matches this camera but holds no
+                        // template the loaded recognizer can use: the
+                        // daemon refuses before capture, so not "ready".
+                        Span::styled("○ no usable scans", Style::new().dim())
+                    } else if !self.source_usable(Source::CameraPrivacy) {
+                        Span::styled("◐ privacy unobserved", Style::new().fg(theme.warn))
+                    } else {
+                        Span::styled("● ready", Style::new().fg(theme.ok))
+                    });
+                    ListItem::new(clip_line(Line::from(spans), row_width))
                 })
                 .collect()
         };
         let mut st = ListState::default()
             .with_selected((self.cam_sel < pairs.len()).then_some(self.cam_sel));
-        // No inner border (whitespace over chrome; the content panel already
-        // frames this). A section header carries what the border title did.
-        let [hdr_area, rows_area] = Layout::vertical([
-            Constraint::Length(u16::from(list_area.height > 1)),
-            Constraint::Min(1),
-        ])
-        .areas(list_area);
         f.render_widget(
             Paragraph::new(clip_line(
                 section("Cameras  (● active · ↑↓ select · Enter details · u use)"),
@@ -316,20 +362,33 @@ impl App {
             hdr_area,
         );
         f.render_stateful_widget(
-            List::new(items).highlight_style(selected_style()),
-            rows_area,
+            List::new(items).highlight_style(list_selection_style()),
+            list_draw_area,
             &mut st,
         );
+        if show_scrollbar {
+            let max_pos = pairs.len().saturating_sub(usize::from(rows_area.height));
+            let mut bar_state =
+                ScrollbarState::new(max_pos.saturating_add(1)).position(st.offset().min(max_pos));
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::new().fg(theme.accent))
+                .track_style(Style::new().dim());
+            f.render_stateful_widget(bar, rows_area, &mut bar_state);
+        }
         for i in 0..pairs
             .len()
             .saturating_sub(st.offset())
-            .min(rows_area.height as usize)
+            .min(list_draw_area.height as usize)
         {
             self.hit(
                 Rect::new(
-                    rows_area.x,
-                    rows_area.y.saturating_add(i as u16),
-                    rows_area.width,
+                    list_draw_area.x,
+                    list_draw_area.y.saturating_add(i as u16),
+                    list_draw_area.width,
                     1,
                 ),
                 Click::Select(i + st.offset()),
@@ -419,6 +478,28 @@ impl App {
                     )
                 },
             ]));
+            if configured && !qualification_failed {
+                if let Some(observed) = self
+                    .capture_mode
+                    .as_ref()
+                    .filter(|obs| self.health.is_none() || (obs.rgb == argb && obs.ir == air))
+                {
+                    if let Some(ctx) = &observed.runtime_context {
+                        lines.push(state_row(
+                            "runtime ctx",
+                            12,
+                            Span::styled(ctx.clone(), Style::new().dim()),
+                        ));
+                    }
+                    if let Some(ctx) = &observed.qualification_context {
+                        lines.push(state_row(
+                            "qualify ctx",
+                            12,
+                            Span::styled(ctx.clone(), Style::new().dim()),
+                        ));
+                    }
+                }
+            }
             let mut actions = Vec::new();
             if with_actions {
                 lines.push(Line::raw(""));

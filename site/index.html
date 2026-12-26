@@ -6,11 +6,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>irlume | Windows Hello-class face authentication for Linux in Rust</title>
-  <meta name="description" content="Windows Hello-style local face authentication for Linux in native Rust. Howdy alternative with default-on RGB + IR anti-spoofing, TPM 2.0 sealed templates and GNOME Keyring / KWallet unlock, built-in IR emitter control, and password fallback always ready.">
+  <meta name="description" content="Windows Hello-style Linux face unlock in Rust. Howdy alternative with RGB+IR anti-spoofing, TPM 2.0 keyring unlock, built-in IR emitter, password fallback.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="canonical" href="https://irlume.org/">
+  <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="website">
   <meta property="og:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
   <meta property="og:description" content="Unlock Linux with your face, even in the dark. Native Rust alternative to Howdy with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and password fallback always ready.">
@@ -35,7 +36,29 @@
     "@context": "https://schema.org",
     "@graph": [
       {
+        "@type": "WebSite",
+        "@id": "https://irlume.org/#website",
+        "url": "https://irlume.org/",
+        "name": "irlume",
+        "inLanguage": "en",
+        "publisher": { "@id": "https://irlume.org/#org" }
+      },
+      {
+        "@type": "Organization",
+        "@id": "https://irlume.org/#org",
+        "name": "irlume contributors",
+        "url": "https://irlume.org/",
+        "sameAs": [
+          "https://github.com/archledger/irlume",
+          "https://alternativeto.net/software/irlume/about/",
+          "https://aur.archlinux.org/packages/irlume",
+          "https://copr.fedorainfracloud.org/coprs/archledger/irlume/",
+          "https://launchpad.net/~archledger/+archive/ubuntu/irlume"
+        ]
+      },
+      {
         "@type": "SoftwareApplication",
+        "@id": "https://irlume.org/#software",
         "name": "irlume",
         "applicationCategory": "SecurityApplication",
         "operatingSystem": "Linux (x86-64, systemd, PAM)",
@@ -45,6 +68,13 @@
         "url": "https://irlume.org/",
         "downloadUrl": "https://github.com/archledger/irlume/releases/tag/v0.20.0",
         "codeRepository": "https://github.com/archledger/irlume",
+        "sameAs": [
+          "https://github.com/archledger/irlume",
+          "https://alternativeto.net/software/irlume/about/",
+          "https://aur.archlinux.org/packages/irlume",
+          "https://copr.fedorainfracloud.org/coprs/archledger/irlume/",
+          "https://launchpad.net/~archledger/+archive/ubuntu/irlume"
+        ],
         "description": "Local face and fingerprint authentication for Linux written in Rust, with default-on RGB and IR presentation-attack detection (PAD), TPM 2.0 sealed templates, automatic GNOME Keyring and KDE KWallet unlock, built-in IR emitter control, and always-available password fallback.",
         "offers": {
           "@type": "Offer",
@@ -128,7 +158,7 @@
         <a href="compare/">Compare</a>
         <a href="hardware/">Hardware</a>
         <a href="research/ir-photo-spoofing/">Spoof research</a>
-        <a href="guides/tpm-keyring/">TPM keyring</a>
+        <a href="#guides">Guides</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       </nav>
 
@@ -151,7 +181,7 @@
       <a href="compare/">Compare</a>
       <a href="hardware/">Hardware</a>
       <a href="research/ir-photo-spoofing/">Spoof research</a>
-      <a href="guides/tpm-keyring/">TPM keyring</a>
+      <a href="#guides">Guides</a>
       <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
@@ -721,8 +751,8 @@ irlume tui</code></pre>
         <div class="guides-grid">
           <a class="guide-link-card" href="compare/">
             <span class="guide-link-kind">Comparison</span>
-            <span class="guide-link-title">irlume vs Howdy vs Gaze</span>
-            <span class="guide-link-desc">Side-by-side matrix of runtime, PAD anti-spoofing, TPM keyring unlock, IR emitters, UI, packaging, and honest trade-offs.</span>
+            <span class="guide-link-title">Compare 7 Linux face-auth tools</span>
+            <span class="guide-link-desc">irlume vs Howdy, Gaze, Visage, Biopass, Winky, and authFace across PAD anti-spoofing, TPM keyring unlock, emitters, and trade-offs.</span>
             <span class="guide-link-cta">Read comparison &rarr;</span>
           </a>
 
@@ -746,6 +776,51 @@ irlume tui</code></pre>
             <span class="guide-link-desc">Measured laptops and USB Windows Hello cameras, built-in MS-XU emitter controls, and read-only commands for unlisted hardware.</span>
             <span class="guide-link-cta">Browse hardware &rarr;</span>
           </a>
+        </div>
+
+        <div class="guide-dir-block">
+          <div class="guide-dir-head">
+            <h3 class="guide-dir-title">Distro, desktop, and migration guides</h3>
+            <p class="guide-dir-sub">Step-by-step setup notes backed directly by the repository docs.</p>
+          </div>
+          <ul class="guide-directory">
+            <li>
+              <a href="guides/fedora/">
+                <span class="guide-dir-name">Fedora Linux setup</span>
+                <span class="guide-dir-meta">Copr packages, SELinux policy, KDE KCM, GDM, and Silverblue limits</span>
+              </a>
+            </li>
+            <li>
+              <a href="guides/arch/">
+                <span class="guide-dir-name">Arch Linux setup</span>
+                <span class="guide-dir-meta">AUR irlume and irlume-kcm, onnxruntime-cpu, GPG tags, and AppArmor</span>
+              </a>
+            </li>
+            <li>
+              <a href="guides/ubuntu/">
+                <span class="guide-dir-name">Ubuntu and Debian setup</span>
+                <span class="guide-dir-meta">Ubuntu 26.04 PPA, verified .deb for 22.04/24.04/Debian 12+, Mint, Pop!_OS</span>
+              </a>
+            </li>
+            <li>
+              <a href="guides/nixos/">
+                <span class="guide-dir-name">NixOS flake module</span>
+                <span class="guide-dir-meta">Declarative PAM services, greetd keyring wrapper, and VM testing</span>
+              </a>
+            </li>
+            <li>
+              <a href="guides/desktops/">
+                <span class="guide-dir-name">Desktops, lockers, and Bitwarden</span>
+                <span class="guide-dir-meta">Plasma 6, GNOME/GDM, SDDM, COSMIC, Swaylock, Hyprlock, and polkit</span>
+              </a>
+            </li>
+            <li>
+              <a href="guides/howdy-migration/">
+                <span class="guide-dir-name">Migrating from Howdy</span>
+                <span class="guide-dir-meta">Removing pam_howdy.so and linux-enable-ir-emitter before wiring irlume</span>
+              </a>
+            </li>
+          </ul>
         </div>
       </div>
     </section>

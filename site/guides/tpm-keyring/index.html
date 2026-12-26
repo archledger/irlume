@@ -6,11 +6,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Unlock GNOME Keyring and KWallet with face login and TPM 2.0 | irlume</title>
-  <meta name="description" content="How irlume uses TPM 2.0 sealing to automatically unlock GNOME Keyring, Fedora 45 oo7, and KDE KWallet after face or fingerprint login on Linux without a second password popup.">
+  <meta name="description" content="Use TPM 2.0 sealing in irlume to unlock GNOME Keyring, Fedora 45 oo7, and KDE KWallet automatically after Linux face or fingerprint login.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="canonical" href="https://irlume.org/guides/tpm-keyring/">
+  <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
   <meta property="og:title" content="Unlock GNOME Keyring and KWallet with face login and TPM 2.0">
   <meta property="og:description" content="Stop the second password prompt after Linux face or fingerprint login. Technical guide to irlume's TPM 2.0 wallet sealing, KDE KWallet, GNOME Keyring, oo7, and BIOS resealing.">
@@ -95,7 +96,7 @@
         <a href="../../compare/">Compare</a>
         <a href="../../hardware/">Hardware</a>
         <a href="../../research/ir-photo-spoofing/">Spoof research</a>
-        <a href="./" aria-current="page">TPM keyring</a>
+        <a href="../../#guides" class="nav-section-active">Guides</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       </nav>
 
@@ -114,7 +115,7 @@
       <a href="../../compare/">Compare</a>
       <a href="../../hardware/">Hardware</a>
       <a href="../../research/ir-photo-spoofing/">Spoof research</a>
-      <a href="./" aria-current="page">TPM keyring</a>
+      <a href="../../#guides" class="nav-section-active">Guides</a>
       <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
@@ -221,6 +222,17 @@ irlume keyring status</code></pre>
           <pre class="cmd-pre"><code>journalctl -b -t irlume-gkr-unlock
 irlume diag
 sudo irlume reseal</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../fedora/">Fedora guide</a>
+              <a class="related-guide-link" href="../arch/">Arch Linux guide</a>
+              <a class="related-guide-link" href="../ubuntu/">Ubuntu &amp; Debian guide</a>
+              <a class="related-guide-link" href="../nixos/">NixOS guide</a>
+              <a class="related-guide-link" href="../desktops/">Desktops &amp; Bitwarden</a>
+            </div>
+          </div>
 
           <div class="article-cta-box">
             <div>

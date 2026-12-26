@@ -30,10 +30,13 @@ def copy_minimal_repo(dst: Path) -> None:
     shutil.copy2(ROOT / "docs/assets/irlume-demo.gif", dst / "docs/assets/irlume-demo.gif")
     shutil.copytree(ROOT / "site", dst / "site")
 
-    # Stub every repo doc path referenced by any HTML page under site/ or site/app.js.
+    # Stub every repo doc path referenced by any HTML page, llms.txt, llms-full.txt, or site/app.js.
     repo_refs: set[str] = set(
         check_site.REPO_BLOB_RE.findall((ROOT / "site/app.js").read_text(encoding="utf-8"))
     )
+    for txt_file in (ROOT / "site/llms.txt", ROOT / "site/llms-full.txt"):
+        if txt_file.is_file():
+            repo_refs.update(check_site.REPO_BLOB_RE.findall(txt_file.read_text(encoding="utf-8")))
     for html_file in (ROOT / "site").rglob("*.html"):
         repo_refs.update(check_site.REPO_BLOB_RE.findall(html_file.read_text(encoding="utf-8")))
     for rel in repo_refs:
@@ -52,12 +55,21 @@ class SiteParityTests(unittest.TestCase):
                 "_headers",
                 "robots.txt",
                 "sitemap.xml",
+                "llms.txt",
+                "llms-full.txt",
+                check_site.INDEXNOW_KEY_FILE,
                 "index.html",
                 "404.html",
                 "compare/index.html",
                 "hardware/index.html",
                 "research/ir-photo-spoofing/index.html",
                 "guides/tpm-keyring/index.html",
+                "guides/fedora/index.html",
+                "guides/arch/index.html",
+                "guides/ubuntu/index.html",
+                "guides/nixos/index.html",
+                "guides/desktops/index.html",
+                "guides/howdy-migration/index.html",
                 "favicon.ico",
                 "favicon.svg",
                 "assets/og-card.png",
@@ -401,6 +413,101 @@ class SiteParityTests(unittest.TestCase):
             self.assertTrue(any("og:image:width/height" in e for e in errs), errs)
             self.assertTrue(any("compare/index.html og:image must resolve" in e for e in errs), errs)
             self.assertTrue(any("compare/index.html twitter:image must resolve" in e for e in errs), errs)
+
+    def test_geo_llms_indexnow_sameas_and_meta_description_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+
+            (repo / "site/llms.txt").write_text(
+                (repo / "site/llms.txt")
+                .read_text(encoding="utf-8")
+                .replace(f"v{ver}", "v0.0.0-stale")
+                .replace("https://irlume.org/guides/fedora/", "https://irlume.org/guides/removed/"),
+                encoding="utf-8",
+            )
+            (repo / "site/llms-full.txt").write_text(
+                (repo / "site/llms-full.txt")
+                .read_text(encoding="utf-8")
+                .replace(f"sudo apt install ./irlume_{ver}_amd64.deb", "sudo apt install ./stale.deb"),
+                encoding="utf-8",
+            )
+            (repo / "site" / check_site.INDEXNOW_KEY_FILE).write_text("bad-key\n", encoding="utf-8")
+
+            index_path = repo / "site/index.html"
+            index_path.write_text(
+                index_path.read_text(encoding="utf-8")
+                .replace("https://alternativeto.net/software/irlume/about/", "https://example.invalid/")
+                .replace('<meta property="og:site_name" content="irlume">', ""),
+                encoding="utf-8",
+            )
+            fedora_path = repo / "site/guides/fedora/index.html"
+            fedora_path.write_text(
+                fedora_path.read_text(encoding="utf-8").replace(
+                    '<meta name="description" content="',
+                    '<meta name="description" content="' + ("x" * 170),
+                ),
+                encoding="utf-8",
+            )
+
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("llms.txt missing current version" in e for e in errs), errs)
+            self.assertTrue(any("llms.txt missing canonical page URL: https://irlume.org/guides/fedora/" in e for e in errs), errs)
+            self.assertTrue(any("llms-full.txt missing expected .deb install command" in e for e in errs), errs)
+            self.assertTrue(any(check_site.INDEXNOW_KEY_FILE in e for e in errs), errs)
+            self.assertTrue(any("sameAs missing https://alternativeto.net/software/irlume/about/" in e for e in errs), errs)
+            self.assertTrue(any("og:site_name" in e for e in errs), errs)
+            self.assertTrue(any("guides/fedora/index.html meta description too long" in e for e in errs), errs)
+
+    def test_llms_full_stale_headings_with_current_install_commands_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+            stale = "0.0.0-stale"
+            self.assertNotEqual(ver, stale)
+
+            # Mutate only the two versioned headings in llms-full.txt while keeping
+            # the current install.sh tag and .deb command intact.
+            llms_full = repo / "site/llms-full.txt"
+            llms_full.write_text(
+                llms_full.read_text(encoding="utf-8")
+                .replace(
+                    f"# irlume: Complete Technical Reference (v{ver})",
+                    f"# irlume: Complete Technical Reference (v{stale})",
+                )
+                .replace(
+                    f"## Installation by Linux distribution (v{ver})",
+                    f"## Installation by Linux distribution (v{stale})",
+                ),
+                encoding="utf-8",
+            )
+            # Also mutate only the release declaration in llms.txt while keeping
+            # the current tag present elsewhere in the file.
+            llms_txt = repo / "site/llms.txt"
+            llms_txt.write_text(
+                llms_txt.read_text(encoding="utf-8").replace(
+                    f"Current release: v{ver} ",
+                    f"Current release: v{stale} ",
+                )
+                + f"\n# unrelated mention v{ver}\n",
+                encoding="utf-8",
+            )
+
+            errs = check_site.check_site(repo)
+            self.assertTrue(
+                any("llms.txt missing expected release declaration" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("Complete Technical Reference" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("Installation by Linux distribution" in e for e in errs),
+                errs,
+            )
 
 
 if __name__ == "__main__":

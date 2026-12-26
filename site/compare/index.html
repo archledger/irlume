@@ -5,15 +5,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Linux face authentication compared: irlume vs Howdy vs Gaze | irlume</title>
-  <meta name="description" content="Factual technical comparison of Windows Hello-style face authentication tools for Linux in December 2026: irlume v0.20.0, Howdy v3.0.2, and Gaze across anti-spoofing, TPM keyring unlock, IR emitters, UI, packaging, and trade-offs.">
+  <title>irlume vs Howdy, Gaze, Visage, Biopass, Winky, authFace | irlume</title>
+  <meta name="description" content="Factual comparison of 7 Linux face authentication tools: irlume, Howdy, Gaze, Visage, Biopass, Winky, and authFace on PAD, TPM keyring, emitters, and UI.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="canonical" href="https://irlume.org/compare/">
+  <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Linux face authentication compared: irlume vs Howdy vs Gaze">
-  <meta property="og:description" content="Factual engineering comparison of irlume, Howdy, and Gaze on anti-spoofing, TPM 2.0 keyring unlock, IR emitter control, GUI and TUI workflows, and supply-chain verification.">
+  <meta property="og:title" content="Linux face authentication compared: irlume vs Howdy, Gaze, Visage, Biopass, Winky, authFace">
+  <meta property="og:description" content="Side-by-side comparison of 7 active Windows Hello alternatives for Linux on anti-spoofing, TPM 2.0 keyring unlock, IR emitters, UI, packaging, and honest trade-offs.">
   <meta property="og:url" content="https://irlume.org/compare/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
   <meta property="og:image:type" content="image/png">
@@ -21,8 +22,8 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Linux face authentication compared: irlume vs Howdy vs Gaze">
-  <meta name="twitter:description" content="Compare irlume, Howdy, and Gaze on anti-spoofing, TPM keyring unlock, IR emitters, desktop UI, and honest trade-offs.">
+  <meta name="twitter:title" content="Linux face authentication compared: 7 Windows Hello alternatives">
+  <meta name="twitter:description" content="Compare irlume, Howdy, Gaze, Visage, Biopass, Winky, and authFace on anti-spoofing, TPM keyring unlock, IR emitters, UI, and trade-offs.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <link rel="icon" href="../favicon.ico" sizes="48x48">
@@ -36,11 +37,11 @@
     "@graph": [
       {
         "@type": "TechArticle",
-        "headline": "Linux face authentication compared: irlume vs Howdy vs Gaze",
-        "description": "Factual technical comparison of Windows Hello-style face authentication tools for Linux across runtime architecture, anti-spoofing, TPM keyring unlock, IR emitters, desktop UI, packaging, and trade-offs.",
+        "headline": "Linux face authentication compared: irlume vs Howdy, Gaze, Visage, Biopass, Winky, and authFace",
+        "description": "Factual technical comparison of seven Windows Hello-style face authentication tools for Linux across runtime architecture, anti-spoofing, TPM keyring unlock, IR emitters, desktop UI, packaging, and trade-offs.",
         "url": "https://irlume.org/compare/",
         "datePublished": "2026-12-22",
-        "dateModified": "2026-12-22",
+        "dateModified": "2026-12-25",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -50,8 +51,12 @@
           "Linux face authentication",
           "Windows Hello for Linux",
           "Howdy alternative",
+          "irlume",
           "Gaze",
-          "irlume"
+          "Visage",
+          "Biopass",
+          "Winky",
+          "authFace"
         ]
       },
       {
@@ -92,7 +97,7 @@
         <a href="./" aria-current="page">Compare</a>
         <a href="../hardware/">Hardware</a>
         <a href="../research/ir-photo-spoofing/">Spoof research</a>
-        <a href="../guides/tpm-keyring/">TPM keyring</a>
+        <a href="../#guides">Guides</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       </nav>
 
@@ -111,7 +116,7 @@
       <a href="./" aria-current="page">Compare</a>
       <a href="../hardware/">Hardware</a>
       <a href="../research/ir-photo-spoofing/">Spoof research</a>
-      <a href="../guides/tpm-keyring/">TPM keyring</a>
+      <a href="../#guides">Guides</a>
       <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
@@ -125,15 +130,14 @@
           <span aria-hidden="true">/</span>
           <span>Compare</span>
         </nav>
-        <h1 class="page-title">Linux face authentication compared: irlume vs Howdy vs Gaze</h1>
+        <h1 class="page-title">Linux face authentication compared: 7 Windows Hello alternatives</h1>
         <p class="page-lead">
-          Windows Hello-style face login on Linux now has several active open-source projects. This comparison checks irlume, Howdy, and Gaze against each project's published repository documentation as of December 2026, including where another project may fit your machine better today.
+          Windows Hello-style face login on Linux now has seven active open-source projects. This page compares irlume against Howdy, Gaze, Visage, Biopass, Winky, and authFace using each project's published repository documentation as of December 2026, including where another project fits better today.
         </p>
         <div class="page-meta">
-          <span>Verified against repos: 2026-12-22</span>
+          <span>Verified against repos: 2026-12-25</span>
           <span>irlume v0.20.0</span>
-          <span>Howdy v3.0.2</span>
-          <span>Gaze (main)</span>
+          <span>7 open-source Linux tools</span>
         </div>
       </div>
     </section>
@@ -143,9 +147,9 @@
         <article class="article-body-wide">
           <h2 id="matrix">Side-by-side technical matrix</h2>
           <p>
-            Every cell below comes from published project READMEs, releases, and source trees. None of these tools replace a strong login passphrase or full-disk encryption, and every project keeps password fallback available.
+            Every cell below comes from published project READMEs, releases, and source repositories. None of these tools replace a strong login passphrase or full-disk encryption, and every project keeps password fallback available.
           </p>
-          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <p class="table-scroll-hint">Swipe table horizontally to see all 7 projects &rarr;</p>
           <div class="table-wrap">
             <table>
               <thead>
@@ -154,6 +158,10 @@
                   <th>irlume (v0.20.0)</th>
                   <th>Howdy (v3.0.2)</th>
                   <th>Gaze</th>
+                  <th>Visage (v0.5.1)</th>
+                  <th>Biopass (v2.x)</th>
+                  <th>Winky</th>
+                  <th>authFace</th>
                 </tr>
               </thead>
               <tbody>
@@ -162,60 +170,100 @@
                   <td>GPL-3.0-or-later (no CLA)</td>
                   <td>MIT</td>
                   <td>GPL-3.0-or-later</td>
+                  <td>MIT</td>
+                  <td>MIT</td>
+                  <td>MIT</td>
+                  <td>Open source (no SPDX file in repo)</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">Runtime &amp; PAM split</td>
-                  <td>Native Rust daemon (<code class="inline-code">irlumed</code>) over Unix socket (<code class="inline-code">SO_PEERCRED</code>) + thin <code class="inline-code">pam_irlume.so</code> (&lt;2k LOC, 5 <code class="inline-code">unsafe</code>)</td>
-                  <td>C++ <code class="inline-code">pam_howdy.so</code> calling Python 3 + OpenCV + dlib</td>
-                  <td>Native Rust daemon (<code class="inline-code">gazed</code>) over D-Bus + thin <code class="inline-code">pam-gaze</code></td>
+                  <td class="td-strong">Language &amp; PAM split</td>
+                  <td>Rust daemon (<code class="inline-code">irlumed</code>) over Unix socket (<code class="inline-code">SO_PEERCRED</code>) + thin <code class="inline-code">pam_irlume.so</code> (&lt;2k LOC, 5 <code class="inline-code">unsafe</code>)</td>
+                  <td>C++ <code class="inline-code">pam_howdy.so</code> calling Python 3 subprocess + OpenCV + dlib</td>
+                  <td>Rust daemon (<code class="inline-code">gazed</code>) over D-Bus + thin <code class="inline-code">pam-gaze</code></td>
+                  <td>Rust daemon (<code class="inline-code">visaged</code>) over D-Bus + thin <code class="inline-code">pam_visage</code></td>
+                  <td>C++17 PAM module (<code class="inline-code">libbiopass_pam.so</code>) running per-request <code class="inline-code">biopass-helper</code> + Polkit + Tauri GUI</td>
+                  <td>Python + isolated verification service (GDM/GNOME)</td>
+                  <td>Static Rust musl binary (~20 MB) invoked via <code class="inline-code">pam_exec.so</code> (no daemon or D-Bus)</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">Inference &amp; telemetry</td>
-                  <td>Bundled ONNX Runtime compiled from source without Microsoft telemetry (ADR-0044) + TFLite landmarks</td>
-                  <td>dlib ResNet and OpenCV via Python</td>
+                  <td class="td-strong">Models &amp; runtime</td>
+                  <td>Telemetry-free bundled ONNX Runtime (ADR-0044) + TFLite landmarks</td>
+                  <td>dlib ResNet (128-d) + OpenCV</td>
                   <td>ONNX Runtime (SCRFD, ArcFace, MiniFASNet-V2)</td>
+                  <td>ONNX Runtime (SCRFD, ArcFace; optional OpenVINO)</td>
+                  <td>ONNX Runtime (YOLO-Face, EdgeFace)</td>
+                  <td>Bundled Python recognition runtime (IR only)</td>
+                  <td>tract ONNX inference (InsightFace <code class="inline-code">w600k_mbf</code> + Ultra-Light detector)</td>
                 </tr>
                 <tr>
                   <td class="td-strong">Anti-spoofing (PAD)</td>
-                  <td>Default-on dual-spectrum ViT RGB + FLIR IR deny-only models plus physical IR cues; fail-closed; committed ISO/IEC 30107-3 self-test data</td>
-                  <td>No PAD models; README warns a well-printed photo can unlock the device</td>
-                  <td>MiniFASNet-V2 local liveness enabled by default plus IR camera support</td>
+                  <td>Default-on dual-spectrum ViT RGB + FLIR IR deny-only models + physical IR cues; fail-closed; committed ISO/IEC 30107-3 self-test</td>
+                  <td>None; README warns a well-printed photo can unlock the device</td>
+                  <td>MiniFASNet-V2 RGB CNN + eye-motion check, optional FLIR IR CNN</td>
+                  <td>Passive liveness only; README reports phone photo bypassed first hardware spoof check</td>
+                  <td>AI anti-spoofing model + IR camera check</td>
+                  <td>None; README notes IR printouts and masks are not blocked (optional peace-sign consent)</td>
+                  <td>None (relies on IR sensor + lighting only)</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">RGB-only camera posture</td>
-                  <td>Restricted strictly to dedicated lock screens (KDE, Cinnamon, Swaylock) in lit rooms; login, <code class="inline-code">sudo</code>, Polkit, and keyring stay password-only</td>
-                  <td>Configurable per PAM surface</td>
-                  <td>Configurable; supports RGB and IR webcams</td>
+                  <td class="td-strong">Fingerprint support</td>
+                  <td>Yes, companion factor via <code class="inline-code">fprintd</code> with shared TPM keyring path</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>Yes, unified face + fingerprint (parallel or sequential)</td>
+                  <td>No</td>
+                  <td>No</td>
                 </tr>
                 <tr>
                   <td class="td-strong">TPM 2.0 templates &amp; keyring</td>
-                  <td>TPM 2.0 AES-256-GCM template sealing + automatic GNOME Keyring (including Fedora 45 <code class="inline-code">oo7</code>) and KWallet unlock, plus <code class="inline-code">fprintd</code> companion keyring path</td>
-                  <td>No built-in TPM template sealing or automatic keyring unlock</td>
-                  <td>TPM 2.0 template encryption (<code class="inline-code">encrypt_templates = true</code>) + optional TPM-backed GNOME Keyring and KWallet unlock</td>
+                  <td>TPM 2.0 AES-256-GCM template sealing + GNOME Keyring, Fedora 45 <code class="inline-code">oo7</code>, and KWallet unlock</td>
+                  <td>No</td>
+                  <td>TPM 2.0 template encryption + optional GNOME Keyring / <code class="inline-code">oo7</code> / KWallet unlock</td>
+                  <td>No TPM template sealing or keyring unlock</td>
+                  <td>TPM-sealed GNOME Keyring, KWallet, and <code class="inline-code">oo7</code> unlock</td>
+                  <td>Optional TPM template sealing; experimental TPM-sealed login keyring unlock (upstream <code class="inline-code">main</code>, Dec 2026)</td>
+                  <td>No (root-owned template store)</td>
                 </tr>
                 <tr>
                   <td class="td-strong">IR emitter control</td>
-                  <td>Built-in UVC MS-XU probing, dry-run inspection, validated payload table, and clean state restore</td>
-                  <td>Separate external tool (<code class="inline-code">linux-enable-ir-emitter</code>) needed on many laptops</td>
-                  <td>V4L2 IR stream support (check Gaze docs for specific laptop emitters)</td>
+                  <td>Built-in UVC MS-XU probing, dry-run inspection, validated payload table, and state restore</td>
+                  <td>External <code class="inline-code">linux-enable-ir-emitter</code> needed on many laptops</td>
+                  <td>Built-in UVC emitter + GStreamer/PipeWire hybrid RGB+IR</td>
+                  <td>Built-in UVC emitter control + hardware quirks database</td>
+                  <td>Relies on <code class="inline-code">linux-enable-ir-emitter</code></td>
+                  <td>Relies on <code class="inline-code">linux-enable-ir-emitter</code> when dark</td>
+                  <td>Raw V4L2 <code class="inline-code">GREY</code> IR device (no emitter controller)</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">Interface &amp; desktop integration</td>
-                  <td>Mouse + keyboard TUI (<code class="inline-code">irlume tui</code>), CLI + versioned <code class="inline-code">--json</code> Machine API, optional read-only KDE Plasma 6 KCM (<code class="inline-code">irlume-kcm</code>)</td>
-                  <td>CLI + optional <code class="inline-code">howdy-gtk</code>; manual PAM config on several distros</td>
-                  <td>GTK4/Libadwaita GUI (<code class="inline-code">gaze-gui</code>), CLI, and dedicated extensions for GNOME Shell, Cinnamon, KDE Plasma, Omarchy, and Hyprlock</td>
+                  <td class="td-strong">UI &amp; desktop scope</td>
+                  <td>Mouse + keyboard TUI (<code class="inline-code">irlume tui</code>), CLI + <code class="inline-code">--json</code> API, optional read-only KDE Plasma 6 KCM; GNOME, KDE, Cinnamon, COSMIC, Swaylock, Hyprlock, Bitwarden polkit</td>
+                  <td>CLI + optional <code class="inline-code">howdy-gtk</code>; PAM-wide</td>
+                  <td>GTK4/Libadwaita GUI (<code class="inline-code">gaze-gui</code>), CLI/TUI, extensions for GNOME, Cinnamon, KDE, Omarchy, Hyprlock</td>
+                  <td>CLI + <code class="inline-code">visage-enroll</code> TUI; PAM-wide</td>
+                  <td>Tauri GUI + CLI; PAM + Polkit</td>
+                  <td>Guided desktop app; Ubuntu 24.04 / Zorin GNOME + GDM only; KeePassXC 2.8+ with peace sign</td>
+                  <td>Optional GTK4/Libadwaita GUI + GNOME Shell scan indicator; immutable distros without layering</td>
                 </tr>
                 <tr>
-                  <td class="td-strong">Packaging &amp; architectures</td>
-                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~556 to 568 MB with bundled PAD weights)</td>
-                  <td>Ubuntu PPA, Debian <code class="inline-code">.deb</code>, Arch AUR, Fedora Copr, openSUSE; includes ARM64 packages in v3.0.2</td>
-                  <td>APT repos (Ubuntu 24.04 to 26.10, Debian 13/14), RPM repos (Fedora, OSTree, openSUSE Tumbleweed), Arch AUR, Nix flake</td>
+                  <td class="td-strong">Packaging &amp; arch</td>
+                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~324 to 336 MiB packages bundling offline weights)</td>
+                  <td>Ubuntu PPA, Debian <code class="inline-code">.deb</code>, Arch AUR, Fedora Copr, openSUSE; includes ARM64</td>
+                  <td>APT, RPM/Copr, OSTree, openSUSE, Arch AUR, Nix, Flatpak (daemon requires AVX2)</td>
+                  <td>Debian/Ubuntu <code class="inline-code">.deb</code>, RPM, AUR, Nix</td>
+                  <td>Signed DEB/RPM repos, Arch AUR; x86-64 and ARM64</td>
+                  <td>Ubuntu 24.04 / Zorin x86-64 package</td>
+                  <td>Deploy script into <code class="inline-code">/usr/local</code> + <code class="inline-code">~/.local</code> (immutable-friendly)</td>
                 </tr>
                 <tr>
                   <td class="td-strong">Supply-chain evidence</td>
                   <td>GPG-signed <code class="inline-code">SHA256SUMS.asc</code>, SLSA provenance, per-crate CycloneDX SBOMs, OpenVEX, OpenSSF Scorecard &amp; Best Practices, 30-minute audit guide</td>
-                  <td>GitHub releases and distro community repos</td>
+                  <td>GitHub releases and distro repos</td>
                   <td>Signed APT/RPM repo keys and GitHub Actions CI</td>
+                  <td>Pinned ONNX SHA-256 checksums</td>
+                  <td>Signed DEB/RPM repo</td>
+                  <td>GitHub releases</td>
+                  <td>Pinned SHA-256 model downloads</td>
                 </tr>
               </tbody>
             </table>
@@ -223,32 +271,40 @@
 
           <h2 id="when-irlume">When irlume is the strongest fit</h2>
           <ul>
-            <li><strong>You want measured anti-spoofing on by default.</strong> irlume runs both RGB ViT and IR FLIR presentation-attack detection by default because measured testing showed 69 of 70 glossy vinyl prints bypassed IR-only physics checks. Read the <a class="inline-link" href="../research/ir-photo-spoofing/">IR photo-spoofing report</a> for the raw data.</li>
-            <li><strong>You want strict privilege boundaries and auditable supply-chain artifacts.</strong> Every release ships GPG signatures, SLSA provenance, per-crate CycloneDX SBOMs, OpenVEX advisories, and a telemetry-free ONNX Runtime built from source. Reviewers can inspect the critical PAM crate in under 30 minutes using the <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit Guide</a>.</li>
-            <li><strong>You want IR emitter management and PAM wiring in one place.</strong> irlume probes MS-XU emitter controls safely with <code class="inline-code">sudo irlume ir-setup --dry-run</code>, restores camera state on exit, and wires login, lock screen, <code class="inline-code">sudo</code>, Polkit, and <code class="inline-code">fprintd</code> without hand-editing <code class="inline-code">/etc/pam.d</code>.</li>
-            <li><strong>You want automatic GNOME Keyring or KWallet unsealing with TPM 2.0.</strong> See the <a class="inline-link" href="../guides/tpm-keyring/">TPM keyring guide</a> for the exact KDE, classic GNOME, and Fedora 45 <code class="inline-code">oo7</code> flows.</li>
+            <li><strong>You want measured dual-spectrum anti-spoofing on by default.</strong> irlume runs ViT RGB and FLIR IR presentation-attack models by default because measured hardware testing showed 69 of 70 glossy vinyl prints bypassed IR-only checks. Read the <a class="inline-link" href="../research/ir-photo-spoofing/">IR photo-spoofing report</a> for the raw data.</li>
+            <li><strong>You want strict privilege separation and verifiable releases.</strong> Every release ships GPG-signed checksums, SLSA provenance, per-crate CycloneDX SBOMs, OpenVEX advisories, and a telemetry-free ONNX Runtime built from source. Reviewers can inspect the critical PAM crate in under 30 minutes using the <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/AUDIT-GUIDE.md" target="_blank" rel="noopener noreferrer">Audit Guide</a>.</li>
+            <li><strong>You want built-in IR emitter control and safe PAM wiring in one package.</strong> irlume probes MS-XU emitter controls with <code class="inline-code">sudo irlume ir-setup --dry-run</code>, restores emitter state on exit, and wires login, lock screen, <code class="inline-code">sudo</code>, Polkit, and <code class="inline-code">fprintd</code> without hand-editing <code class="inline-code">/etc/pam.d</code>.</li>
+            <li><strong>You want TPM 2.0 keyring unlock without a second password prompt.</strong> See the <a class="inline-link" href="../guides/tpm-keyring/">TPM keyring guide</a> for KDE KWallet, classic GNOME Keyring, and Fedora 45 <code class="inline-code">oo7</code>.</li>
           </ul>
 
-          <h2 id="tradeoffs">Where Howdy or Gaze may fit better today</h2>
+          <h2 id="tradeoffs">Where another project may fit better today</h2>
           <p>
-            No project wins on every dimension. Be clear about irlume's current trade-offs before installing:
+            No tool wins on every dimension. Be clear about irlume's current trade-offs before installing:
           </p>
           <ul>
-            <li><strong>Native GTK4 desktop app and GNOME Shell lock-screen extension:</strong> Gaze ships <code class="inline-code">gaze-gui</code> and dedicated extensions for GNOME Shell, Hyprlock, Cinnamon, and KDE. irlume currently uses a mouse-and-keyboard TUI plus a read-only KDE Plasma 6 KCM (which launches <code class="inline-code">irlume tui</code> for changes).</li>
-            <li><strong>Package size and repo matrix:</strong> irlume's v0.20.0 packages are ~324 to 336 MB because they bundle the quantized ViT RGB PAD and AuraFace ONNX weights offline, and the Ubuntu PPA currently serves 26.04 (Ubuntu 22.04/24.04 and Debian 12+ use the verified release <code class="inline-code">.deb</code>). Gaze publishes dedicated APT suites for Ubuntu 24.04+ and Debian 13+ as well as openSUSE Tumbleweed RPMs.</li>
-            <li><strong>ARM64 hardware:</strong> irlume currently targets x86-64 Linux. Howdy v3.0.2 added ARM64 packages.</li>
-            <li><strong>Third-party security audit status:</strong> irlume is pre-1.0, solo-maintained, and self-tested against ISO/IEC 30107-3 rather than lab-certified or externally audited.</li>
+            <li><strong>Native GTK4/Tauri GUI or GNOME Shell extensions:</strong> <strong>Gaze</strong> ships <code class="inline-code">gaze-gui</code> and dedicated extensions for GNOME Shell, Hyprlock, Cinnamon, and KDE, as well as openSUSE Tumbleweed RPMs. <strong>Biopass</strong> ships a Tauri desktop app with parallel or sequential multi-modal face and fingerprint setup. irlume uses a mouse-and-keyboard TUI plus a read-only KDE Plasma 6 KCM (which opens <code class="inline-code">irlume tui</code> for changes).</li>
+            <li><strong>Zero-layering immutable distros:</strong> <strong>authFace</strong> drops a ~20 MB static binary into <code class="inline-code">/usr/local</code> with no <code class="inline-code">rpm-ostree</code> package layering (trading away PAD models and TPM keyring unlock). On Fedora Silverblue, irlume currently uses a layered package install.</li>
+            <li><strong>KeePassXC 2.8+ gesture unlock:</strong> <strong>Winky</strong> offers built-in peace-sign confirmation for <code class="inline-code">sudo</code> and KeePassXC on Ubuntu 24.04 / Zorin GNOME. irlume qualifies Bitwarden polkit unlock, not KeePassXC or 1Password.</li>
+            <li><strong>ARM64 hardware and smaller package footprints:</strong> irlume currently targets x86-64 Linux and ships ~324 to 336 MiB packages that bundle offline quantized PAD and recognition weights. <strong>Howdy v3.0.2</strong> and <strong>Biopass</strong> ship ARM64 packages.</li>
+            <li><strong>Third-party audit status:</strong> irlume is pre-1.0, solo-maintained, and self-tested against ISO/IEC 30107-3 rather than lab-certified or externally audited.</li>
           </ul>
 
           <h2 id="migrate-howdy">Migrating cleanly from Howdy</h2>
           <p>
-            Two face-auth PAM modules or two IR emitter controllers cannot safely share one camera at login. Before running <code class="inline-code">irlume tui</code>:
+            Two face-auth PAM modules or two IR emitter controllers cannot safely share one camera at login. Before wiring irlume, remove <code class="inline-code">pam_howdy.so</code> lines from <code class="inline-code">/etc/pam.d/</code> and disable external <code class="inline-code">linux-enable-ir-emitter</code> units so they do not conflict with irlume's MS-XU emitter control. Follow the step-by-step <a class="inline-link" href="../guides/howdy-migration/">Howdy migration guide</a>.
           </p>
-          <ol>
-            <li>Remove <code class="inline-code">pam_howdy.so</code> (or legacy <code class="inline-code">pam_python.so</code> Howdy lines) from your <code class="inline-code">/etc/pam.d/</code> files and verify password login works normally.</li>
-            <li>Disable or remove external emitter scripts such as <code class="inline-code">linux-enable-ir-emitter</code> systemd units or udev triggers so they do not conflict with irlume's MS-XU state restoration.</li>
-            <li>Install irlume from your distro lane, run <code class="inline-code">irlume doctor</code> to confirm camera and TPM status, then enroll and wire surfaces in <code class="inline-code">irlume tui</code>.</li>
-          </ol>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Continue with setup guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../guides/howdy-migration/">Migrate from Howdy</a>
+              <a class="related-guide-link" href="../guides/fedora/">Fedora guide</a>
+              <a class="related-guide-link" href="../guides/arch/">Arch Linux guide</a>
+              <a class="related-guide-link" href="../guides/ubuntu/">Ubuntu &amp; Debian guide</a>
+              <a class="related-guide-link" href="../guides/nixos/">NixOS guide</a>
+              <a class="related-guide-link" href="../guides/desktops/">Desktops &amp; Bitwarden</a>
+            </div>
+          </div>
 
           <div class="article-cta-box">
             <div>
@@ -265,9 +321,9 @@
         <aside class="toc-rail" aria-label="On this page">
           <div class="toc-title">On this page</div>
           <ul class="toc-list">
-            <li><a href="#matrix">Side-by-side matrix</a></li>
+            <li><a href="#matrix">7-tool matrix</a></li>
             <li><a href="#when-irlume">When irlume fits best</a></li>
-            <li><a href="#tradeoffs">Honest trade-offs</a></li>
+            <li><a href="#tradeoffs">Where others fit better</a></li>
             <li><a href="#migrate-howdy">Migrating from Howdy</a></li>
           </ul>
         </aside>
@@ -293,7 +349,7 @@
         <a href="./">Compare</a>
         <a href="../hardware/">Hardware</a>
         <a href="../research/ir-photo-spoofing/">Spoof research</a>
-        <a href="../guides/tpm-keyring/">TPM keyring</a>
+        <a href="../#guides">Guides</a>
         <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
       </div>

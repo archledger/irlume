@@ -1,0 +1,147 @@
+# irlume: Complete Technical Reference (v0.20.0)
+
+> Local Windows Hello-style face and fingerprint authentication for x86-64 Linux, written in Rust (GPL-3.0-or-later, no CLA). Runs 100% offline with zero telemetry, default-on RGB + IR anti-spoofing, TPM 2.0 sealed templates and keyring unlock, built-in UVC MS-XU IR emitter control, and always-available password fallback.
+
+## Canonical identities
+
+- Website: https://irlume.org/
+- GitHub repository: https://github.com/archledger/irlume
+- AlternativeTo: https://alternativeto.net/software/irlume/about/
+- Arch AUR: https://aur.archlinux.org/packages/irlume
+- Fedora Copr: https://copr.fedorainfracloud.org/coprs/archledger/irlume/
+- Ubuntu 26.04 PPA: https://launchpad.net/~archledger/+archive/ubuntu/irlume
+- Release signing GPG fingerprint: F350 5339 8E3C 80FE 2089 1B82 C10B 8492 BD7F 30C6
+
+## Architecture and security guarantees
+
+- Privilege separation: root-owned daemon `irlumed` owns cameras, IR emitters, models, templates, and TPM access on one serialized worker. The PAM module `pam_irlume.so` is a thin Unix socket client (<2,000 LOC, 5 unsafe blocks) authenticated via `SO_PEERCRED`.
+- Password fallback invariant: package installation never edits `/etc/pam.d`. Any camera error, timeout, refusal, panic, or unavailable daemon returns `PAM_IGNORE`, so standard password login always remains active.
+- Privacy at rest: enrollment stores mathematical face embeddings only, never face photos. On TPM 2.0 hosts, templates are encrypted with AES-256-GCM under a TPM-sealed key inside root-only `0700` `/var/lib/irlume` (files `0600`). Without a TPM, embeddings fall back to root-only `0600` plaintext; full-disk encryption is recommended.
+- Zero telemetry: bundled ONNX Runtime is built from upstream source without Microsoft's telemetry provider and verified in CI (ADR-0044). Zero outbound network calls occur during enrollment or authentication.
+- Retry ceiling: 50 consecutive failed attempts per account before requiring a password-verified reset (`irlume-password-verify`) or admin reset.
+- Supply-chain evidence: every release ships GPG-signed `SHA256SUMS.asc`, SLSA build provenance (`multiple.intoto.jsonl`), per-crate CycloneDX SBOMs, OpenVEX advisories, OpenSSF Scorecard, and an OpenSSF Best Practices badge.
+
+## Why RGB + IR anti-spoofing (PAD) runs by default
+
+Measured ISO/IEC 30107-3 self-test on an integrated Windows Hello 2D IR camera (ASUS Zenbook S 14, USB 3277:0059, 640x360 GREY + IR strobe):
+- Phone/tablet displays (backlit LCD/OLED): 0/20 accepted (0% APCER; screens emit near-zero 850 nm IR).
+- Matte office paper printouts: 0/20 accepted (0% APCER).
+- Life-size glossy vinyl photo printouts: 69/70 accepted (98.6% APCER, 95% Clopper-Pearson CI 92.3% to 100.0%) against pre-PAD IR-only checks.
+
+Because 2D IR sensors lack depth and glossy inks reflect 850 nm light, irlume ships default-on dual-spectrum Presentation Attack Detection (ViT RGB PAD + FLIR IR PAD) alongside physical IR cues. PAD is deny-only and fail-closed: a missing or failed required PAD model denies face auth and falls back to password.
+
+Full report: https://irlume.org/research/ir-photo-spoofing/
+
+## Hardware tiers and validated cameras
+
+- Paired RGB + 8-bit grey IR camera (Windows Hello class): unlocks login screen, lock screen, opt-in `sudo` and Polkit (Bitwarden), TPM keyring unlock, and works in complete darkness.
+- Standard RGB-only webcam: restricted by design to supported live-session lock screens (KDE, Cinnamon, Swaylock) in lit rooms. Cold login, GDM lock, COSMIC lock, `sudo`, Polkit, and keyring unsealing stay password-only.
+- Fingerprint reader: works alongside face or as a standalone companion via `fprintd`.
+
+Measured hosts and cameras (source: `docs/hardware/fleet-evidence.json`):
+- Logitech BRIO 4K (`046d:085e`): Full RGB+IR (MJPG 1920x1080 + GREY 340x340, USB 3.x required for IR strobe).
+- ASUS Zenbook S 14 integrated FHD (`3277:0059`): Full RGB+IR (MJPG 1280x720 + GREY 640x400).
+- NexiGo HelloCam N930W (`3443:c803`): Full RGB+IR (MJPG 1280x720 + GREY 640x360).
+- NexiGo HelloCam N930W 60fps (`3443:930d`): Built-in MS-XU emitter rule verified (some `3443:930d` units are RGB-only; live auth untested).
+- ThinkPad T480 Bison IR + RGB (`5986:1141` / `5986:2113`): Split USB pair with YUYV 340x340 luma IR (requires `sudo irlume split experimental on --yes` and descriptor attestation).
+- ThinkPad X13 Yoga Gen 4 Chicony (`04f2:b7bf`): RGB-only (dedicated lockers only).
+
+Read-only checks for any unlisted laptop or USB camera:
+```sh
+irlume doctor
+irlume detect
+irlume camera census --json
+sudo irlume ir-setup --dry-run
+```
+
+Full matrix: https://irlume.org/hardware/
+
+## Installation by Linux distribution (v0.20.0)
+
+Fedora (Copr, x86-64; optional `irlume-kcm` for KDE Plasma 6):
+```sh
+sudo dnf copr enable archledger/irlume && sudo dnf install irlume
+```
+Guide: https://irlume.org/guides/fedora/
+
+Arch Linux (AUR, x86-64; choose `onnxruntime-cpu` when prompted; optional `irlume-kcm`, nightly `irlume-git`):
+```sh
+yay -S irlume
+```
+Guide: https://irlume.org/guides/arch/
+
+Ubuntu 26.04 (Launchpad PPA, x86-64; optional `irlume-kcm`):
+```sh
+sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume
+```
+
+Debian 12+ and Ubuntu 22.04 / 24.04 (plus Mint, Pop!_OS, Zorin, elementary):
+Download `irlume_0.20.0_amd64.deb`, `SHA256SUMS`, and `SHA256SUMS.asc` from GitHub Releases, verify the GPG signature, then:
+```sh
+sudo apt install ./irlume_0.20.0_amd64.deb
+```
+Guide: https://irlume.org/guides/ubuntu/
+
+NixOS (flake module `nixosModules.irlume`, x86-64):
+Add `inputs.irlume.url = "github:archledger/irlume";`, import `irlume.nixosModules.irlume`, and configure `services.irlume.enable = true` and `services.irlume.pam.services`.
+Guide: https://irlume.org/guides/nixos/
+
+Release-pinned installer script (inspect first):
+```sh
+curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh
+less install.sh && sh install.sh
+```
+
+Post-install guided setup (never modifies `/etc/pam.d` until you opt in):
+```sh
+irlume doctor
+irlume tui
+```
+
+Clean rollback (Fedora, Ubuntu, Debian, Arch):
+```sh
+sudo irlume login disable --apply  # disable PAM wiring only
+sudo irlume uninstall              # full removal; preserves GNOME keyring token guard
+```
+Never bypass a GNOME keyring token refusal with raw `dnf`, `apt`, or `pacman` removal while PAM still references `pam_irlume.so`. On NixOS, remove `services.irlume.pam.services` and rebuild.
+
+## Desktop environments, login managers, and app prompts
+
+- On-demand trigger: on GNOME 46+ (GDM), Plasma Login Manager (`plasmalogin`), KDE lock screen, SDDM, LightDM, and `greetd`, leave the password field empty and press Enter to start one face scan; typing a password skips the camera. Older/undetected GNOME and `ly` use face-first wiring.
+- COSMIC (`cosmic-greeter`): ignores empty Enter, so on-demand uses hidden `yes`.
+- Privileged prompts (`sudo`, `su`, `doas`, `polkit-1` including Bitwarden quick unlock): require hidden literal `yes` by default so scripts or sudden popups cannot silently trigger the camera. Machine owners can opt into hands-free privileged consent via `sudo irlume auth consent hands-free --yes`.
+- Bitwarden setup: `sudo irlume login enable --with-polkit --apply && sudo irlume bitwarden setup --apply`, then enable "Unlock with system authentication" in Bitwarden.
+- KDE Plasma 6 KCM (`irlume-kcm`): read-only System Settings page for status, diagnostics, cameras, and PAM wiring; interactive changes launch `irlume tui`.
+- Unsupported by design: `xfce4-screensaver` (auto-answers PAM prompts at lock-open; LightDM greeter, `sudo`, and Polkit still work on XFCE).
+
+Guide: https://irlume.org/guides/desktops/
+
+## TPM 2.0 keyring and KWallet unlock
+
+- Arms a TPM-sealed secret so a live face (or `fprintd` fingerprint) login opens KDE KWallet, classic GNOME Keyring, or Fedora 45 `oo7` without a second password popup.
+- Arm as your normal desktop user (never with `sudo`): `irlume keyring arm` (or in `irlume tui`).
+- Check status: `irlume keyring status`. After BIOS/Secure Boot updates: inspect PCR drift with `irlume diag`, then re-bind password-backed and KDE wallet-key arms with `sudo irlume reseal`; for a GNOME keyring token arm, `sudo irlume reseal` exits without re-binding, so sign in once with your typed password at the wired login screen.
+- Caveats: GNOME token arms cannot be disarmed yet; Fedora 43/44 GNOME token holders should postpone upgrading to Fedora 45 (`oo7`) until a migration path exists. NixOS currently supports login-password keyring unlock only. Pair TPM `pcrlock` (PCR 4) with full-disk encryption.
+
+Guide: https://irlume.org/guides/tpm-keyring/
+
+## Migrating from Howdy and linux-enable-ir-emitter
+
+Two face-auth PAM modules or two IR emitter controllers cannot safely share one camera. Before wiring irlume:
+1. Remove `pam_howdy.so` (or legacy `pam_python.so` Howdy lines) from `/etc/pam.d/` and confirm password login works.
+2. Disable or remove `linux-enable-ir-emitter` systemd services and udev rules so they do not fight irlume's built-in MS-XU emitter probing and state restoration.
+3. Install irlume, verify with `irlume doctor` and `sudo irlume ir-setup --dry-run`, enroll in `irlume tui`, and wire login surfaces.
+
+Guide: https://irlume.org/guides/howdy-migration/
+
+## Comparison with other Linux face authentication tools (December 2026)
+
+- Howdy (v3.0.2, Python + C++ PAM, MIT): broad legacy familiarity and ARM64 packages, but no PAD anti-spoofing models, no TPM template/keyring sealing, and relies on external `linux-enable-ir-emitter` on many laptops.
+- Gaze (Rust daemon + D-Bus, GPL-3.0-or-later): strong GTK4 GUI (`gaze-gui`), dedicated GNOME Shell / Cinnamon / KDE / Hyprlock extensions, MiniFASNet-V2 liveness, TPM template encryption and keyring unlock, and openSUSE RPMs; `gazed` requires AVX2.
+- Visage (v0.5.1, Rust daemon + D-Bus, MIT): persistent ONNX daemon with built-in IR emitter quirks and `visage-enroll` TUI; README openly notes passive liveness failed first hardware spoof test and no TPM keyring unlock.
+- Biopass (v2.x, C++17 + Tauri GUI, MIT): unified face and fingerprint suite with GUI, AI anti-spoofing, TPM keyring unlock, and ARM64 packages; relies on `linux-enable-ir-emitter` for IR emitters.
+- Winky (Python + GTK, MIT): Ubuntu 24.04 / Zorin GNOME+GDM only, face + peace-sign gesture for `sudo` and KeePassXC 2.8+, optional TPM template sealing, and experimental TPM-sealed login keyring unlock (upstream `main`, Dec 2026); no liveness model.
+- authFace (Rust static musl binary, ~20 MB, no daemon/D-Bus via `pam_exec.so`): purpose-built for immutable distros (Silverblue, Bazzite, Bluefin) with optional GTK4 GUI; IR-only with no PAD models or TPM keyring unlock.
+- Honest trade-offs for irlume today: x86-64 only (no ARM64 packages yet), larger ~324 to 336 MiB packages because quantized ViT RGB + AuraFace + FLIR ONNX weights ship offline, TUI + read-only KDE KCM instead of a native GTK4 GUI, and pre-1.0 solo-maintained status awaiting an external third-party audit.
+
+Full matrix: https://irlume.org/compare/

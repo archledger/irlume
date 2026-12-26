@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Migrating from Howdy and linux-enable-ir-emitter to irlume | irlume</title>
+  <meta name="description" content="Switch cleanly from Howdy and linux-enable-ir-emitter to irlume: remove pam_howdy.so, prevent IR emitter conflicts, and add RGB+IR PAD and TPM keyring unlock.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/guides/howdy-migration/">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Migrating from Howdy and linux-enable-ir-emitter to irlume">
+  <meta property="og:description" content="Step-by-step checklist for replacing Howdy and linux-enable-ir-emitter with irlume's native Rust daemon, built-in MS-XU emitter control, and default-on PAD.">
+  <meta property="og:url" content="https://irlume.org/guides/howdy-migration/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Migrating from Howdy to irlume">
+  <meta name="twitter:description" content="Cleanly remove pam_howdy.so and linux-enable-ir-emitter before enabling irlume on Fedora, Arch, Ubuntu, or Debian.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../../favicon.svg">
+  <link rel="stylesheet" href="../../style.css">
+  <noscript><link rel="stylesheet" href="../../noscript.css"></noscript>
+  <script src="../../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "HowTo",
+        "name": "Migrate cleanly from Howdy and linux-enable-ir-emitter to irlume",
+        "description": "Remove pam_howdy.so PAM lines and external IR emitter scripts, install irlume, verify IR emitter control safely with --dry-run, and enroll in irlume tui.",
+        "url": "https://irlume.org/guides/howdy-migration/",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Remove Howdy PAM rules",
+            "text": "Remove pam_howdy.so or pam_python.so Howdy lines from /etc/pam.d/ and verify standard password authentication works."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Disable external IR emitter scripts",
+            "text": "Disable or remove linux-enable-ir-emitter systemd units and udev triggers so they do not conflict with irlume's built-in MS-XU emitter control."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Install irlume and inspect hardware",
+            "text": "Install irlume from your distro channel, run irlume doctor and sudo irlume ir-setup --dry-run, then enroll and wire surfaces in irlume tui."
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Migrating from Howdy", "item": "https://irlume.org/guides/howdy-migration/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../../#install">Install</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides" class="nav-section-active">Guides</a>
+        <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../../#install">Install</a>
+      <a href="../../compare/">Compare</a>
+      <a href="../../hardware/">Hardware</a>
+      <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+      <a href="../../#guides" class="nav-section-active">Guides</a>
+      <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Migrating from Howdy</span>
+        </nav>
+        <h1 class="page-title">Migrating cleanly from Howdy and linux-enable-ir-emitter</h1>
+        <p class="page-lead">
+          Two face-auth PAM modules or two IR emitter controllers cannot safely share one camera. Follow this order to remove Howdy and external emitter scripts cleanly before wiring irlume.
+        </p>
+        <div class="page-meta">
+          <span>Replaces: pam_howdy.so + linux-enable-ir-emitter</span>
+          <span>Zero Python/dlib deps</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="why">Why you must remove both before wiring irlume</h2>
+          <p>
+            Leaving <code class="inline-code">pam_howdy.so</code> active beside <code class="inline-code">pam_irlume.so</code> causes both modules to race for the same V4L2 camera nodes during login. Likewise, leaving <code class="inline-code">linux-enable-ir-emitter</code> systemd services or udev triggers enabled can overwrite UVC extension unit (MS-XU) registers that <code class="inline-code">irlumed</code> probes and restores around each capture.
+          </p>
+
+          <h2 id="steps">Step-by-step migration checklist</h2>
+          <ol>
+            <li><strong>Inspect existing Howdy PAM lines:</strong> search <code class="inline-code">/etc/pam.d/</code> for any <code class="inline-code">pam_howdy.so</code> or legacy <code class="inline-code">pam_python.so</code> Howdy entries and remove them (keeping a root terminal open until you verify <code class="inline-code">sudo</code> works with your password).</li>
+            <li><strong>Disable <code class="inline-code">linux-enable-ir-emitter</code>:</strong> disable its systemd services and remove any custom udev rules or boot scripts that send raw UVC XU payloads to your IR camera.</li>
+            <li><strong>Install irlume for your distro:</strong> use the <a class="inline-link" href="../fedora/">Fedora Copr</a>, <a class="inline-link" href="../arch/">Arch AUR</a>, <a class="inline-link" href="../ubuntu/">Ubuntu/Debian</a>, or <a class="inline-link" href="../nixos/">NixOS</a> guide. Package install never edits <code class="inline-code">/etc/pam.d</code>.</li>
+            <li><strong>Inspect your camera and IR emitter safely (read-only):</strong></li>
+          </ol>
+          <pre class="cmd-pre"><code>grep -rn "howdy" /etc/pam.d/
+irlume doctor
+sudo irlume ir-setup --dry-run</code></pre>
+          <p>
+            Once <code class="inline-code">irlume doctor</code> reports your paired RGB and IR streams ready, launch <code class="inline-code">irlume tui</code> to enroll your face (10 scans, stored as encrypted embeddings on TPM 2.0 hosts), arm automatic keyring unlock if desired, and wire login surfaces.
+          </p>
+
+          <h2 id="differences">What changes after switching from Howdy</h2>
+          <ul>
+            <li><strong>No Python, OpenCV, or dlib stack:</strong> irlume runs as a warm native Rust daemon (<code class="inline-code">irlumed</code>) over a Unix socket instead of spawning Python on every auth attempt.</li>
+            <li><strong>Default-on RGB + IR anti-spoofing:</strong> Howdy warns that a printed photo can unlock your device, and irlume's own <a class="inline-link" href="../../research/ir-photo-spoofing/">ISO/IEC 30107-3 self-test</a> showed 69 of 70 glossy vinyl prints bypassed IR-only checks. irlume runs ViT RGB and FLIR IR PAD models by default and fails closed to password.</li>
+            <li><strong>Built-in IR emitter control:</strong> irlume includes validated MS-XU emitter controls for supported cameras and safe <code class="inline-code">--dry-run</code> probing for unlisted hardware, restoring emitter state when authentication finishes.</li>
+            <li><strong>Automatic keyring unlock:</strong> With TPM 2.0, face login unlocks GNOME Keyring or KDE KWallet instead of leaving your wallet locked behind a second prompt.</li>
+            <li><strong>On-demand consent:</strong> Press Enter on an empty login password box to scan (or type <code class="inline-code">yes</code> at <code class="inline-code">sudo</code>); typing your password skips the camera.</li>
+          </ul>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../../compare/">Compare 7 Linux tools</a>
+              <a class="related-guide-link" href="../../research/ir-photo-spoofing/">IR photo-spoofing study</a>
+              <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
+              <a class="related-guide-link" href="../tpm-keyring/">TPM keyring unlock</a>
+            </div>
+          </div>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Ready to install on your distribution?</strong>
+              <p>Choose your native package channel and verify your hardware with <code class="inline-code">irlume doctor</code>.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="../../#install" class="btn-primary">Choose your distro</a>
+              <a href="../../hardware/" class="btn-secondary">Check validated cameras</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#why">Avoid camera conflicts</a></li>
+            <li><a href="#steps">Migration checklist</a></li>
+            <li><a href="#differences">What changes vs Howdy</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../../">Home</a>
+        <a href="../../compare/">Compare</a>
+        <a href="../../hardware/">Hardware</a>
+        <a href="../../research/ir-photo-spoofing/">Spoof research</a>
+        <a href="../../#guides">Guides</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../app.js" defer></script>
+</body>
+</html>

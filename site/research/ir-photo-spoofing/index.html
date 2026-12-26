@@ -6,11 +6,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Why 69 of 70 glossy prints bypassed IR-only Linux face unlock | irlume</title>
-  <meta name="description" content="Measured ISO/IEC 30107-3 self-test data showing why 2D infrared cameras alone fail glossy photo attacks on Linux (69/70 accepted, 98.6% APCER) and how irlume's default-on ViT RGB and FLIR IR PAD pair blocks them.">
+  <meta name="description" content="ISO/IEC 30107-3 self-test data showing why 2D IR cameras alone failed glossy print attacks (69/70 accepted) and how ViT RGB + FLIR IR PAD blocks them.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="canonical" href="https://irlume.org/research/ir-photo-spoofing/">
+  <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
   <meta property="og:title" content="Why 69 of 70 glossy prints bypassed IR-only Linux face unlock">
   <meta property="og:description" content="Self-test measurements on a Windows Hello 2D IR laptop camera: screens and matte paper failed 0/20, glossy vinyl passed 69/70, and dual-spectrum RGB + IR PAD stopped it.">
@@ -91,7 +92,7 @@
         <a href="../../compare/">Compare</a>
         <a href="../../hardware/">Hardware</a>
         <a href="./" aria-current="page">Spoof research</a>
-        <a href="../../guides/tpm-keyring/">TPM keyring</a>
+        <a href="../../#guides">Guides</a>
         <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       </nav>
 
@@ -110,7 +111,7 @@
       <a href="../../compare/">Compare</a>
       <a href="../../hardware/">Hardware</a>
       <a href="./" aria-current="page">Spoof research</a>
-      <a href="../../guides/tpm-keyring/">TPM keyring</a>
+      <a href="../../#guides">Guides</a>
       <a href="https://github.com/archledger/irlume/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
       <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
     </nav>
@@ -263,6 +264,16 @@ LOG=pad-$(git rev-parse --short HEAD).jsonl
 irlume padcapture --species bonafide     --kind bonafide --det "$DET" --out "$LOG" --n 10
 irlume padcapture --species print_banner --kind attack   --det "$DET" --out "$LOG" --n 50
 irlume padreport  --in "$LOG"</code></pre>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related guides</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../../compare/">Compare 7 Linux tools</a>
+              <a class="related-guide-link" href="../../guides/howdy-migration/">Migrate from Howdy</a>
+              <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
+              <a class="related-guide-link" href="../../guides/tpm-keyring/">TPM keyring unlock</a>
+            </div>
+          </div>
 
           <div class="article-cta-box">
             <div>

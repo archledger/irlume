@@ -88,6 +88,7 @@ fn camera_diagnostics_for_target(
         known: true,
         state: state.into(),
         evidence: None,
+        rgb_controls: None,
     };
     match selected {
         Target::Standing => {
@@ -314,6 +315,29 @@ mod tests {
                 matches!(err, Error::CameraUnavailable(_)),
                 "compare-formats must fail explicitly on unmeasured split target, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn camera_diagnostics_for_target_omits_rgb_controls_on_unmeasured_split_targets() {
+        let control = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress());
+        let opts = CameraDiagnosticsOptions::default();
+        for (target, expected_state) in [
+            (Target::NotConnected(None), "missing"),
+            (Target::Unverified, "unknown"),
+        ] {
+            let report = camera_diagnostics_for_target(
+                target,
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &opts,
+                &control,
+            )
+            .expect("unmeasured split target returns a report");
+            assert_eq!(report.rgb.state, expected_state);
+            assert_eq!(report.ir.state, expected_state);
+            assert!(report.rgb.rgb_controls.is_none());
+            assert!(report.ir.rgb_controls.is_none());
         }
     }
 }

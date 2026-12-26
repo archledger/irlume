@@ -12,8 +12,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
-
 /// V4L2 control classification captured in a read-only RGB control snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RgbControlKind {
@@ -40,6 +38,17 @@ impl RgbControlKind {
             raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
             | raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER_MENU => Self::Menu,
             other => Self::Other(other),
+        }
+    }
+
+    /// Return the share-safe symbolic Machine API label for this control type.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Boolean => "boolean",
+            Self::Menu => "menu",
+            Self::Other(_) => "other",
         }
     }
 }
@@ -227,7 +236,7 @@ pub fn probe_rgb_controls(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
 ///
 /// Advisory UI/notification flags (`UPDATE`, `SLIDER`, `VOLATILE`) are
 /// preserved on [`RgbControlSnapshotEntry::flags`] but omitted from compact
-/// summaries so ordinary UVC controls stay quiet.
+/// summaries and wire diagnostics so ordinary UVC controls stay quiet.
 const SNAPSHOT_FLAG_LABELS: [(u32, &str); 6] = [
     (v4l::v4l_sys::V4L2_CTRL_FLAG_DISABLED, "disabled"),
     (v4l::v4l_sys::V4L2_CTRL_FLAG_GRABBED, "grabbed"),
@@ -236,6 +245,53 @@ const SNAPSHOT_FLAG_LABELS: [(u32, &str); 6] = [
     (v4l::v4l_sys::V4L2_CTRL_FLAG_WRITE_ONLY, "wo"),
     (v4l::v4l_sys::V4L2_CTRL_FLAG_HAS_PAYLOAD, "payload"),
 ];
+
+fn snapshot_flag_labels(flags: u32) -> impl Iterator<Item = &'static str> {
+    SNAPSHOT_FLAG_LABELS
+        .into_iter()
+        .filter_map(move |(bit, label)| (flags & bit != 0).then_some(label))
+}
+
+impl RgbControlSnapshotEntry {
+    /// Convert this snapshot entry into a share-safe Machine API wire record.
+    ///
+    /// Advisory UI/notification flags are stripped; only the symbolic flag
+    /// names in `SNAPSHOT_FLAG_LABELS`, static control keys/kinds, and numeric
+    /// values/bounds are retained.
+    #[must_use]
+    pub fn to_diagnostic(&self) -> irlume_common::RgbControlDiagnostic {
+        irlume_common::RgbControlDiagnostic {
+            key: self.key.to_owned(),
+            kind: self.kind.as_str().to_owned(),
+            current: self.current,
+            default: self.default,
+            minimum: self.minimum,
+            maximum: self.maximum,
+            step: self.step,
+            flags: snapshot_flag_labels(self.flags)
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+impl From<&RgbControlSnapshotEntry> for irlume_common::RgbControlDiagnostic {
+    fn from(entry: &RgbControlSnapshotEntry) -> Self {
+        entry.to_diagnostic()
+    }
+}
+
+/// Convert read-only RGB control snapshot entries into share-safe Machine API
+/// wire diagnostics.
+#[must_use]
+pub fn rgb_control_diagnostics(
+    entries: &[RgbControlSnapshotEntry],
+) -> Vec<irlume_common::RgbControlDiagnostic> {
+    entries
+        .iter()
+        .map(RgbControlSnapshotEntry::to_diagnostic)
+        .collect()
+}
 
 /// Format a read-only RGB control snapshot into a compact, share-safe summary.
 ///
@@ -246,44 +302,23 @@ pub fn format_rgb_control_snapshot(entries: &[RgbControlSnapshotEntry]) -> Strin
     if entries.is_empty() {
         return String::from("none");
     }
-    let mut out = String::with_capacity(entries.len().saturating_mul(28));
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        out.push_str(entry.key);
-        out.push('=');
-        match entry.current {
-            Some(val) => {
-                let _ = write!(out, "{val}");
-            }
-            None => out.push('?'),
-        }
-        let _ = write!(out, "(def={}", entry.default);
-        let show_range = entry.minimum < entry.maximum
-            || (matches!(entry.kind, RgbControlKind::Integer | RgbControlKind::Menu)
-                && entry.minimum <= entry.maximum);
-        if show_range {
-            let _ = write!(out, ",{}..={}", entry.minimum, entry.maximum);
-        }
-        if entry.kind == RgbControlKind::Integer && entry.step > 1 {
-            let _ = write!(out, ",step={}", entry.step);
-        }
-        let mut wrote_flag = false;
-        for (bit, label) in SNAPSHOT_FLAG_LABELS {
-            if entry.flags & bit != 0 {
-                if !wrote_flag {
-                    out.push_str(",flags=");
-                    wrote_flag = true;
-                } else {
-                    out.push('|');
-                }
-                out.push_str(label);
-            }
-        }
-        out.push(')');
-    }
-    out
+    let diagnostics = rgb_control_diagnostics(entries);
+    irlume_common::format_rgb_control_diagnostics(&diagnostics)
+}
+
+/// Probe the seven tuned RGB V4L2 controls on an already-opened
+/// [`crate::RgbCamera`] for diagnostics reporting, verifying its lease endpoint
+/// first.
+///
+/// Performs strictly read-only `VIDIOC_QUERY_EXT_CTRL` and
+/// `VIDIOC_G_EXT_CTRLS` ioctls and zero control writes. Returns `None` if the
+/// camera's lease no longer covers its endpoint.
+pub(crate) fn probe_rgb_control_diagnostics(
+    cam: &crate::RgbCamera,
+) -> Option<Vec<irlume_common::RgbControlDiagnostic>> {
+    cam.lease.require_endpoint(&cam.device).ok()?;
+    let entries = probe_rgb_controls(&cam.dev);
+    Some(rgb_control_diagnostics(&entries))
 }
 
 /// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`.
@@ -620,6 +655,102 @@ mod tests {
         assert_eq!(
             RgbControlKind::from_v4l2_type(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BUTTON),
             RgbControlKind::Other(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BUTTON)
+        );
+        assert_eq!(RgbControlKind::Integer.as_str(), "integer");
+        assert_eq!(RgbControlKind::Boolean.as_str(), "boolean");
+        assert_eq!(RgbControlKind::Menu.as_str(), "menu");
+        assert_eq!(RgbControlKind::Other(99).as_str(), "other");
+    }
+
+    #[test]
+    fn snapshot_to_diagnostic_conversion_strips_advisory_flags_and_matches_formatter() {
+        let entries = vec![
+            RgbControlSnapshotEntry {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                key: "blc",
+                kind: RgbControlKind::Integer,
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: raw::V4L2_CTRL_FLAG_SLIDER
+                    | raw::V4L2_CTRL_FLAG_UPDATE
+                    | raw::V4L2_CTRL_FLAG_VOLATILE,
+            },
+            RgbControlSnapshotEntry {
+                id: crate::V4L2_CID_FOCUS_AUTO,
+                key: "af",
+                kind: RgbControlKind::Boolean,
+                current: None,
+                default: 1,
+                minimum: 0,
+                maximum: 1,
+                step: 1,
+                flags: raw::V4L2_CTRL_FLAG_DISABLED
+                    | raw::V4L2_CTRL_FLAG_GRABBED
+                    | raw::V4L2_CTRL_FLAG_READ_ONLY
+                    | raw::V4L2_CTRL_FLAG_INACTIVE
+                    | raw::V4L2_CTRL_FLAG_WRITE_ONLY
+                    | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD
+                    | raw::V4L2_CTRL_FLAG_UPDATE,
+            },
+            RgbControlSnapshotEntry {
+                id: crate::V4L2_CID_ZOOM_ABSOLUTE,
+                key: "zoom",
+                kind: RgbControlKind::Other(raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BUTTON),
+                current: None,
+                default: 0,
+                minimum: 0,
+                maximum: 0,
+                step: 0,
+                flags: 0,
+            },
+        ];
+
+        let diagnostics = rgb_control_diagnostics(&entries);
+        assert_eq!(diagnostics.len(), 3);
+        assert_eq!(
+            diagnostics[0],
+            irlume_common::RgbControlDiagnostic {
+                key: "blc".into(),
+                kind: "integer".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            }
+        );
+        assert_eq!(
+            diagnostics[1],
+            irlume_common::RgbControlDiagnostic {
+                key: "af".into(),
+                kind: "boolean".into(),
+                current: None,
+                default: 1,
+                minimum: 0,
+                maximum: 1,
+                step: 1,
+                flags: vec![
+                    "disabled".into(),
+                    "grabbed".into(),
+                    "ro".into(),
+                    "inactive".into(),
+                    "wo".into(),
+                    "payload".into(),
+                ],
+            }
+        );
+        assert_eq!(diagnostics[2].kind, "other");
+        assert_eq!(
+            irlume_common::RgbControlDiagnostic::from(&entries[0]),
+            diagnostics[0]
+        );
+        assert_eq!(
+            format_rgb_control_snapshot(&entries),
+            irlume_common::format_rgb_control_diagnostics(&diagnostics)
         );
     }
 }

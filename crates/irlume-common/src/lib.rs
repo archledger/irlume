@@ -3056,9 +3056,113 @@ pub struct CameraStreamRateEvidence {
     pub ae_warmup_ms: Option<u64>,
 }
 
+/// Share-safe read-only pre-tuning snapshot of one tuned RGB V4L2 control.
+///
+/// Contains only static symbolic control identifiers, types, flag names, and
+/// numeric values or bounds (never device paths, driver strings, or serial
+/// numbers; ADR-0008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgbControlDiagnostic {
+    /// Short share-safe control key (`"blc"`, `"ae"`, `"ae_prio"`, `"plf"`,
+    /// `"awb"`, `"af"`, or `"zoom"`).
+    pub key: String,
+    /// Symbolic V4L2 control type (`"integer"`, `"boolean"`, `"menu"`, or
+    /// `"other"`).
+    pub kind: String,
+    /// Pre-tuning control value (`0`/`1` for booleans), or `None` when
+    /// unreadable (for example disabled, write-only, or failed read).
+    #[serde(default)]
+    pub current: Option<i64>,
+    /// Driver-advertised default value (`v4l2_query_ext_ctrl.default_value`).
+    pub default: i64,
+    /// Inclusive lower bound (`v4l2_query_ext_ctrl.minimum`).
+    pub minimum: i64,
+    /// Inclusive upper bound (`v4l2_query_ext_ctrl.maximum`).
+    pub maximum: i64,
+    /// Step size (`v4l2_query_ext_ctrl.step`).
+    pub step: u64,
+    /// Symbolic write-blocking or diagnostic V4L2 control flags
+    /// (`"disabled"`, `"grabbed"`, `"ro"`, `"inactive"`, `"wo"`, `"payload"`);
+    /// omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
+/// Format share-safe [`RgbControlDiagnostic`] entries into a single compact
+/// summary line (for example
+/// `blc=1(def=1,0..=2) ae=3(def=3,0..=3) ae_prio=1(def=0,0..=1)`).
+///
+/// Constrains each `key` and `flags` token to at most 32 safe ASCII identifier
+/// characters (`[A-Za-z0-9_-]`), falling back to `"?"` for an empty sanitized
+/// key and skipping empty sanitized flags, so untrusted or malformed wire
+/// payloads cannot inject terminal escapes, newlines, bidi overrides, or
+/// delimiters into human output or logs.
+///
+/// Returns `"none"` when `controls` is empty.
+#[must_use]
+pub fn format_rgb_control_diagnostics(controls: &[RgbControlDiagnostic]) -> String {
+    use std::fmt::Write as _;
+
+    const MAX_TOKEN_LEN: usize = 32;
+
+    fn safe_token_chars(raw: &str) -> impl Iterator<Item = char> + '_ {
+        raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(MAX_TOKEN_LEN)
+    }
+
+    if controls.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::with_capacity(controls.len().saturating_mul(28));
+    for (idx, entry) in controls.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let key_start = out.len();
+        out.extend(safe_token_chars(&entry.key));
+        if out.len() == key_start {
+            out.push('?');
+        }
+        out.push('=');
+        match entry.current {
+            Some(val) => {
+                let _ = write!(out, "{val}");
+            }
+            None => out.push('?'),
+        }
+        let _ = write!(out, "(def={}", entry.default);
+        let show_range = entry.minimum < entry.maximum
+            || (matches!(entry.kind.as_str(), "integer" | "menu")
+                && entry.minimum <= entry.maximum);
+        if show_range {
+            let _ = write!(out, ",{}..={}", entry.minimum, entry.maximum);
+        }
+        if entry.kind == "integer" && entry.step > 1 {
+            let _ = write!(out, ",step={}", entry.step);
+        }
+        let mut wrote_flag = false;
+        for flag in &entry.flags {
+            let mut sanitized = safe_token_chars(flag).peekable();
+            if sanitized.peek().is_none() {
+                continue;
+            }
+            if !wrote_flag {
+                out.push_str(",flags=");
+                wrote_flag = true;
+            } else {
+                out.push('|');
+            }
+            out.extend(sanitized);
+        }
+        out.push(')');
+    }
+    out
+}
+
 /// One role's diagnostic result: whether it is known, its state, and the exact
 /// rate evidence when a measurement exists.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CameraRoleDiagnostic {
     /// Whether this role is present on the machine at all.
     pub known: bool,
@@ -3068,6 +3172,11 @@ pub struct CameraRoleDiagnostic {
     /// Exact evidence, present for `measured` and `fail`, absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub evidence: Option<CameraStreamRateEvidence>,
+    /// Read-only pre-tuning snapshot of the tuned RGB V4L2 controls probed
+    /// before session control writes (RGB only; omitted for IR, when RGB could
+    /// not be opened or probed, or by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb_controls: Option<Vec<RgbControlDiagnostic>>,
 }
 
 /// Whether the IR image node's MS-XU metadata sibling was discoverable during
@@ -4683,6 +4792,7 @@ mod tests {
             known: true,
             state: "measured".to_string(),
             evidence: None,
+            rgb_controls: None,
         };
         let report = CameraDiagnosticsReport {
             rgb: role.clone(),
@@ -6457,6 +6567,7 @@ mod live_status_request_tests {
             known: false,
             state: "missing".into(),
             evidence: None,
+            rgb_controls: None,
         };
         let single = CameraDiagnosticsReport {
             rgb: missing.clone(),
@@ -6559,5 +6670,183 @@ mod live_status_request_tests {
         let back: CameraIlluminationState =
             serde_json::from_value(encoded).expect("decode populated");
         assert_eq!(back, populated);
+    }
+
+    #[test]
+    fn camera_role_diagnostic_rgb_controls_round_trip_omit_when_absent_and_format() {
+        use super::{format_rgb_control_diagnostics, CameraRoleDiagnostic, RgbControlDiagnostic};
+
+        // Older daemon JSON omitting rgb_controls deserializes to None and
+        // re-serializes without emitting rgb_controls.
+        let legacy = serde_json::json!({
+            "known": true,
+            "state": "measured",
+        });
+        let decoded: CameraRoleDiagnostic =
+            serde_json::from_value(legacy).expect("legacy role diagnostic decodes");
+        assert_eq!(decoded.rgb_controls, None);
+        let reencoded = serde_json::to_value(&decoded).expect("re-serialize legacy role");
+        assert!(reencoded.get("rgb_controls").is_none(), "{reencoded}");
+
+        // Empty slice formats as "none" and Some(vec![]) serializes as [].
+        assert_eq!(format_rgb_control_diagnostics(&[]), "none");
+        let empty_probed = CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: None,
+            rgb_controls: Some(Vec::new()),
+        };
+        let empty_val = serde_json::to_value(&empty_probed).expect("serialize empty probed");
+        assert_eq!(empty_val["rgb_controls"], serde_json::json!([]));
+
+        let controls = vec![
+            RgbControlDiagnostic {
+                key: "blc".into(),
+                kind: "integer".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "ae".into(),
+                kind: "menu".into(),
+                current: Some(3),
+                default: 3,
+                minimum: 0,
+                maximum: 3,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "ae_prio".into(),
+                kind: "boolean".into(),
+                current: Some(1),
+                default: 0,
+                minimum: 0,
+                maximum: 1,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "awb".into(),
+                kind: "boolean".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 0,
+                step: 0,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "af".into(),
+                kind: "boolean".into(),
+                current: None,
+                default: 1,
+                minimum: 0,
+                maximum: 1,
+                step: 1,
+                flags: vec!["disabled".into(), "grabbed".into()],
+            },
+            RgbControlDiagnostic {
+                key: "zoom".into(),
+                kind: "integer".into(),
+                current: Some(200),
+                default: 100,
+                minimum: 100,
+                maximum: 500,
+                step: 10,
+                flags: vec!["grabbed".into()],
+            },
+        ];
+
+        let role = CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: None,
+            rgb_controls: Some(controls.clone()),
+        };
+        let encoded = serde_json::to_value(&role).expect("serialize populated role");
+        // Empty flags must be omitted from JSON; non-empty flags preserved.
+        assert!(
+            encoded["rgb_controls"][0].get("flags").is_none(),
+            "{}",
+            encoded["rgb_controls"][0]
+        );
+        assert_eq!(
+            encoded["rgb_controls"][4]["current"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            encoded["rgb_controls"][4]["flags"],
+            serde_json::json!(["disabled", "grabbed"])
+        );
+        let round_trip: CameraRoleDiagnostic =
+            serde_json::from_value(encoded).expect("round-trip populated role");
+        assert_eq!(round_trip, role);
+
+        assert_eq!(
+            format_rgb_control_diagnostics(&controls),
+            "blc=1(def=1,0..=2) ae=3(def=3,0..=3) ae_prio=1(def=0,0..=1) awb=1(def=1) af=?(def=1,0..=1,flags=disabled|grabbed) zoom=200(def=100,100..=500,step=10,flags=grabbed)"
+        );
+
+        // Boundary hardening: strip control chars, ANSI escapes, newlines, bidi
+        // overrides, and delimiters; cap tokens at 32 chars; fall back to "?"
+        // for empty sanitized keys; omit empty sanitized flags; handle negative
+        // values, degenerate minimum > maximum, and u64::MAX step.
+        let long_key = "k".repeat(48);
+        let long_flag = "f".repeat(48);
+        let hostile_and_edge = vec![
+            RgbControlDiagnostic {
+                key: "\x1b[31mblc\r\n\u{2028}\u{202e}=|".into(),
+                kind: "integer".into(),
+                current: Some(-5),
+                default: -10,
+                minimum: -100,
+                maximum: 100,
+                step: 1,
+                flags: vec![
+                    "\x1b\r\n\u{2028}\u{202e}=|".into(),
+                    "\x1b[31mro\r\n|=bad\u{202e}".into(),
+                    long_flag,
+                ],
+            },
+            RgbControlDiagnostic {
+                key: "\x1b\r\n\u{2028}\u{202e}=| ".into(),
+                kind: "integer".into(),
+                current: Some(5),
+                default: 4,
+                minimum: 10,
+                maximum: 2,
+                step: 1,
+                flags: vec!["\x1b\r\n=|".into()],
+            },
+            RgbControlDiagnostic {
+                key: long_key,
+                kind: "integer".into(),
+                current: Some(1),
+                default: 0,
+                minimum: 0,
+                maximum: 10,
+                step: u64::MAX,
+                flags: Vec::new(),
+            },
+        ];
+        let sanitized = format_rgb_control_diagnostics(&hostile_and_edge);
+        let expected = format!(
+            "31mblc=-5(def=-10,-100..=100,flags=31mrobad|{}) ?=5(def=4) {}=1(def=0,0..=10,step={})",
+            "f".repeat(32),
+            "k".repeat(32),
+            u64::MAX,
+        );
+        assert_eq!(sanitized, expected);
+        assert!(
+            sanitized
+                .chars()
+                .all(|c| c.is_ascii() && !c.is_ascii_control()),
+            "sanitized summary must be single-line printable ASCII: {sanitized:?}"
+        );
     }
 }

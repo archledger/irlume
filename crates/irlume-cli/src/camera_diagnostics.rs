@@ -265,6 +265,13 @@ fn write_pass_lines(
     illumination: Option<&CameraIlluminationState>,
 ) {
     let _ = writeln!(out, "{indent}{}", format_role_line("RGB", rgb));
+    if let Some(controls) = rgb.rgb_controls.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(
+            out,
+            "{indent}RGB controls (pre-tune): {}",
+            irlume_common::format_rgb_control_diagnostics(controls)
+        );
+    }
     let _ = writeln!(out, "{indent}{}", format_role_line("IR", ir));
     let _ = writeln!(out, "{indent}{}", format_skew_line(skew_us, rgb, ir));
     if let Some(illum) = illumination {
@@ -676,11 +683,13 @@ mod tests {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(rgb_ev.clone()),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev.clone()),
+                rgb_controls: None,
             },
             skew_us: Some(14_200),
             capture_strategy: "concurrent".into(),
@@ -728,11 +737,13 @@ mod tests {
                 known: true,
                 state: "fail".into(),
                 evidence: Some(older_ev),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: false,
                 state: "missing".into(),
                 evidence: None,
+                rgb_controls: None,
             },
             skew_us: None,
             capture_strategy: "burst".into(),
@@ -766,11 +777,13 @@ mod tests {
                     false,
                     None,
                 )),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev.clone()),
+                rgb_controls: None,
             },
             skew_us: Some(14_200),
             capture_strategy: "concurrent".into(),
@@ -789,11 +802,13 @@ mod tests {
                     true,
                     None,
                 )),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev),
+                rgb_controls: None,
             },
             skew_us: Some(9_500),
             capture_strategy: "concurrent".into(),
@@ -833,6 +848,7 @@ mod tests {
                     false,
                     None,
                 )),
+                rgb_controls: None,
             },
             skew_us: Some(5_000),
             capture_strategy: "burst".into(),
@@ -868,11 +884,13 @@ mod tests {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(rgb_ev.clone()),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev.clone()),
+                rgb_controls: None,
             },
             skew_us: Some(10_000),
             capture_strategy: "burst".into(),
@@ -956,11 +974,13 @@ mod tests {
                 known: true,
                 state: "fail".into(),
                 evidence: Some(yuyv_ev),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev.clone()),
+                rgb_controls: None,
             },
             skew_us: Some(14_200),
             capture_strategy: "concurrent".into(),
@@ -972,11 +992,13 @@ mod tests {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(mjpg_ev),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: true,
                 state: "measured".into(),
                 evidence: Some(ir_ev),
+                rgb_controls: None,
             },
             skew_us: Some(9_500),
             capture_strategy: "concurrent".into(),
@@ -1031,11 +1053,13 @@ mod tests {
                     true,
                     None,
                 )),
+                rgb_controls: None,
             },
             ir: CameraRoleDiagnostic {
                 known: false,
                 state: "missing".into(),
                 evidence: None,
+                rgb_controls: None,
             },
             skew_us: None,
             capture_strategy: "burst".into(),
@@ -1045,6 +1069,167 @@ mod tests {
         let legacy_rendered = render_human(&legacy);
         assert!(!legacy_rendered.contains("startup"), "{legacy_rendered}");
         assert!(!legacy_rendered.contains("warmup"), "{legacy_rendered}");
+    }
+
+    #[test]
+    fn render_human_includes_rgb_controls_only_when_present_and_non_empty() {
+        use irlume_common::RgbControlDiagnostic;
+
+        let rgb_ev = sample_evidence("rgb", Some("YUYV"), Some((640, 480)), (30, 1), true, None);
+        let ir_ev = sample_evidence("ir", Some("GREY"), Some((640, 360)), (15, 1), true, None);
+        let sample_controls = vec![
+            RgbControlDiagnostic {
+                key: "blc".into(),
+                kind: "integer".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "ae".into(),
+                kind: "menu".into(),
+                current: Some(3),
+                default: 3,
+                minimum: 0,
+                maximum: 3,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "ae_prio".into(),
+                kind: "boolean".into(),
+                current: Some(1),
+                default: 0,
+                minimum: 0,
+                maximum: 1,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "plf".into(),
+                kind: "menu".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 2,
+                step: 1,
+                flags: Vec::new(),
+            },
+            RgbControlDiagnostic {
+                key: "awb".into(),
+                kind: "boolean".into(),
+                current: Some(1),
+                default: 1,
+                minimum: 0,
+                maximum: 0,
+                step: 0,
+                flags: Vec::new(),
+            },
+        ];
+
+        let with_controls = CameraDiagnosticsReport {
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(rgb_ev.clone()),
+                rgb_controls: Some(sample_controls.clone()),
+            },
+            ir: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(ir_ev.clone()),
+                rgb_controls: None,
+            },
+            skew_us: Some(10_000),
+            capture_strategy: "burst".into(),
+            illumination: None,
+            comparisons: Vec::new(),
+        };
+        let rendered = render_human(&with_controls);
+        assert!(
+            rendered.contains(
+                "  RGB controls (pre-tune): blc=1(def=1,0..=2) ae=3(def=3,0..=3) ae_prio=1(def=0,0..=1) plf=1(def=1,0..=2) awb=1(def=1)\n"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("/dev/video"));
+        assert!(!rendered.contains('\u{2014}'));
+
+        // Empty probed list and None must both omit the RGB controls line.
+        for empty_case in [None, Some(Vec::new())] {
+            let report = CameraDiagnosticsReport {
+                rgb: CameraRoleDiagnostic {
+                    rgb_controls: empty_case,
+                    ..with_controls.rgb.clone()
+                },
+                ..with_controls.clone()
+            };
+            let plain = render_human(&report);
+            assert!(!plain.contains("RGB controls (pre-tune):"), "{plain}");
+        }
+
+        // Multi-format comparison surfaces RGB controls per pass.
+        let pass_mjpg_controls = vec![RgbControlDiagnostic {
+            key: "af".into(),
+            kind: "boolean".into(),
+            current: None,
+            default: 1,
+            minimum: 0,
+            maximum: 1,
+            step: 1,
+            flags: vec!["disabled".into(), "grabbed".into()],
+        }];
+        let pass1 = CameraFormatDiagnostic {
+            rgb_format: "YUYV".into(),
+            rgb: with_controls.rgb.clone(),
+            ir: with_controls.ir.clone(),
+            skew_us: Some(10_000),
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+        };
+        let pass2 = CameraFormatDiagnostic {
+            rgb_format: "MJPG".into(),
+            rgb: CameraRoleDiagnostic {
+                known: true,
+                state: "measured".into(),
+                evidence: Some(sample_evidence(
+                    "rgb",
+                    Some("MJPG"),
+                    Some((640, 480)),
+                    (30, 1),
+                    true,
+                    None,
+                )),
+                rgb_controls: Some(pass_mjpg_controls),
+            },
+            ir: with_controls.ir.clone(),
+            skew_us: Some(8_000),
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+        };
+        let compare = CameraDiagnosticsReport {
+            rgb: pass1.rgb.clone(),
+            ir: pass1.ir.clone(),
+            skew_us: pass1.skew_us,
+            capture_strategy: "concurrent".into(),
+            illumination: None,
+            comparisons: vec![pass1, pass2],
+        };
+        let cmp_rendered = render_human(&compare);
+        assert!(
+            cmp_rendered.contains(
+                "  RGB controls (pre-tune): blc=1(def=1,0..=2) ae=3(def=3,0..=3) ae_prio=1(def=0,0..=1) plf=1(def=1,0..=2) awb=1(def=1)\n"
+            ),
+            "{cmp_rendered}"
+        );
+        assert!(
+            cmp_rendered
+                .contains("  RGB controls (pre-tune): af=?(def=1,0..=1,flags=disabled|grabbed)\n"),
+            "{cmp_rendered}"
+        );
     }
 
     #[test]

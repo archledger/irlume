@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Surface strictly additive, share-safe pre-tuning `rgb_controls` snapshots on
+  `CameraRoleDiagnostic` in `irlume camera diagnostics` (`--json`,
+  `--concurrent`, `--compare-formats`, and compact single-line human output),
+  probing the seven tuned RGB V4L2 controls read-only before session control
+  writes and updating `schemas/machine-api-v1.schema.json`,
+  `docs/reference/MACHINE-API.md`, and `docs/reference/SCHEMAS.md` (#1672).
+
 - Add Realtek `340x374` to `340x340` native 8-bit greyscale IR trailing
   metadata-row stripping for fd-verified
   `0bda:{5690,5691,5694,5696,58c7,58c8,58f3}` cameras

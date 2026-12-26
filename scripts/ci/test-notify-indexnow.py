@@ -448,13 +448,13 @@ class NotifyIndexNowTests(unittest.TestCase):
             live_mock.assert_not_called()
             submit_mock.assert_not_called()
 
-    def test_workflow_passes_commit_sha_on_push_and_least_privilege_permissions(self) -> None:
+    def test_workflow_passes_commit_sha_and_least_privilege_permissions(self) -> None:
         workflow = (MOD.ROOT / ".github/workflows/indexnow.yml").read_text(encoding="utf-8")
         self.assertIn("permissions: {}", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("checks: read", workflow)
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
-        self.assertIn('if [ "$GITHUB_EVENT_NAME" = "push" ]; then', workflow)
         self.assertIn('--github-repo "$GITHUB_REPOSITORY"', workflow)
         self.assertIn('--commit-sha "$GITHUB_SHA"', workflow)
 

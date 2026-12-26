@@ -9,9 +9,11 @@ Summary:        Face authentication for Linux
 
 # Main RPM bundles irlume (GPL-3.0-or-later), statically linked Rust crates
 # (Apache-2.0, BSD-3-Clause, ISC, MIT, Zlib), ONNX Runtime and TFLite C
-# runtimes (Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, MIT, MPL-2.0;
-# Ooura fft2d notice ships in THIRD-PARTY-NOTICES), and models (Apache-2.0, MIT).
-License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND MPL-2.0 AND Zlib
+# runtimes (Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, MIT, MPL-2.0,
+# plus Ooura fft2d mapped to LicenseRef-Fedora-UltraPermissive per Fedora
+# Allowed Licenses with full notice in THIRD-PARTY-NOTICES), and models
+# (Apache-2.0, MIT).
+License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND LicenseRef-Fedora-UltraPermissive AND MIT AND MPL-2.0 AND Zlib
 URL:            https://irlume.org/
 # Packit fills VCS source from the signed tag.
 Source0:        %{repo_url}/archive/v%{version}/%{name}-%{version}.tar.gz

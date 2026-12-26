@@ -1456,8 +1456,75 @@ def read_text_checked(rel):
         return None
 
 def strip_nix_comments(text):
-    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return re.sub(r"#[^\n]*", "", no_block)
+    """Strip Nix `#` and `/* ... */` comments outside double-quoted and `''...''` strings."""
+    out = []
+    i = 0
+    n = len(text)
+    in_dq = False
+    in_indented = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_dq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_indented:
+            if ch == "'" and nxt == "'":
+                third = text[i + 2] if i + 2 < n else ""
+                if third in ("'", "$"):
+                    out.append(text[i : i + 3])
+                    i += 3
+                    continue
+                if third == "\\" and i + 3 < n:
+                    out.append(text[i : i + 4])
+                    i += 4
+                    continue
+                out.append("''")
+                in_indented = False
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+        elif ch == "'" and nxt == "'":
+            in_indented = True
+            out.append("''")
+            i += 2
+        elif ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+# Self-check: globs like `${models}/*.onnx` inside Nix indented/quoted strings
+# must not trigger block-comment stripping when a real `/* ... */` appears later.
+assert "license = lib.licenses.gpl3Plus;" in strip_nix_comments(
+    "installPhase = ''\n  cp ${models}/*.onnx $out/\n  # not a comment\n'';\n"
+    "/* real comment */\n"
+    "meta = { license = lib.licenses.gpl3Plus; };\n"
+)
+assert "lib.licenses.gpl3Only" not in strip_nix_comments(
+    "/* license = lib.licenses.gpl3Only; */\n"
+    "# license = lib.licenses.gpl3Only;\n"
+    's = "/* not comment */";\n'
+    "meta = { license = lib.licenses.gpl3Plus; };\n"
+)
 
 for nix_rel in ("nix/package.nix", "nix/package-kcm.nix"):
     raw_nix = read_text_checked(nix_rel)
@@ -1494,6 +1561,7 @@ if spec_text is not None:
         "BSD-3-Clause",
         "BSL-1.0",
         "ISC",
+        "LicenseRef-Fedora-UltraPermissive",
         "MIT",
         "MPL-2.0",
         "Zlib",

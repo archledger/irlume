@@ -420,8 +420,9 @@ All notable changes to irlume are documented here. This project adheres to
 
 - Align Fedora and Nix packaging license metadata with shipped components:
   declare the Fedora SPDX conjunction (`GPL-3.0-or-later AND Apache-2.0 AND
-  BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND MPL-2.0 AND
-  Zlib`) on the main RPM in `packaging/fedora/irlume.spec`, set explicit
+  BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND
+  LicenseRef-Fedora-UltraPermissive AND MIT AND MPL-2.0 AND Zlib`) on the
+  main RPM in `packaging/fedora/irlume.spec`, set explicit
   `License: GPL-3.0-or-later` on the `irlume-selinux` and `irlume-kcm`
   subpackages, mark bundled TFLite notices (`LICENSE.tensorflow`,
   `THIRD-PARTY-NOTICES`) with `%license`, change `nix/package.nix` from

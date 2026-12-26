@@ -67,16 +67,14 @@ pub(crate) struct FreshPairRoiBudget<'a> {
     pub(crate) preempt_on_stop: bool,
 }
 
-/// Rollback valve: `IRLUME_IR_FACE_ROI_PROACTIVE=0` disables proactive Round-1
+/// Rollback valve: `IRLUME_IR_FACE_ROI_PROACTIVE=0` (or
+/// `ir_face_roi_proactive=0` in `settings.conf`) disables proactive Round-1
 /// native-IR Face-AE ROI while keeping reactive washout-only ROI active.
-/// `IRLUME_IR_FACE_ROI=0` disables all native-IR Face-AE ROI, including
-/// proactive (ADR-0048 amendment 2026-12-25).
+/// `IRLUME_IR_FACE_ROI=0` (or `ir_face_roi=0` in `settings.conf`) disables all
+/// native-IR Face-AE ROI, including proactive (ADR-0048 amendment 2026-12-25).
 pub(crate) fn ir_face_roi_proactive_enabled() -> bool {
     irlume_camera::ir_roi::ir_face_roi_enabled()
-        && !matches!(
-            std::env::var("IRLUME_IR_FACE_ROI_PROACTIVE"),
-            Ok(v) if v.trim() == "0"
-        )
+        && irlume_common::settings::ir_face_roi_proactive_enabled()
 }
 
 fn pad_execution_failed(evidence: PadEvidence) -> bool {
@@ -298,7 +296,7 @@ pub(crate) struct IrWashoutRoiSession {
 
 impl IrWashoutRoiSession {
     /// Whether this session may issue a single fire-and-forget proactive
-    /// Round-1 ROI write (enabled via env, 0 writes so far, never previously
+    /// Round-1 ROI write (enabled via settings/env, 0 writes so far, never previously
     /// attempted proactively, and no session circuit breaker tripped).
     pub(crate) fn should_apply_proactive(&self) -> bool {
         ir_face_roi_proactive_enabled()
@@ -776,6 +774,81 @@ mod tests {
             // Master IRLUME_IR_FACE_ROI=0 disables proactive even when proactive=1.
             let _m0 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
             assert!(!ir_face_roi_proactive_enabled());
+        }
+    }
+
+    #[test]
+    fn ir_proactive_roi_reads_settings_conf_live_with_env_and_master_precedence() {
+        let _guard = crate::tests::env_guard();
+        let _cfg = crate::tests::empty_config_dir();
+        let cfg_dir = std::path::PathBuf::from(
+            std::env::var_os("IRLUME_CONFIG_DIR").expect("empty_config_dir sets IRLUME_CONFIG_DIR"),
+        );
+        let settings_path = cfg_dir.join("settings.conf");
+        let _m = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+        let _p = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+        let face = valid_ir_face();
+
+        // Built-in defaults enable both reactive washout and proactive Round-1 ROI.
+        assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
+        assert!(ir_face_roi_proactive_enabled());
+        assert!(ir_proactive_roi_candidate(&base_proactive_inputs(&face)).is_some());
+        assert!(ir_washout_roi_candidate(&base_washout_inputs(&face)).is_some());
+
+        // settings.conf `ir_face_roi_proactive=0` disables proactive while keeping
+        // reactive washout-only ROI active.
+        std::fs::write(&settings_path, "ir_face_roi_proactive=0\n").unwrap();
+        assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
+        assert!(!ir_face_roi_proactive_enabled());
+        assert_eq!(
+            ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
+            None
+        );
+        assert!(ir_washout_roi_candidate(&base_washout_inputs(&face)).is_some());
+        assert!(!IrWashoutRoiSession::default().should_apply_proactive());
+
+        // IRLUME_IR_FACE_ROI_PROACTIVE=1 overrides settings.conf `ir_face_roi_proactive=0`.
+        {
+            let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
+            assert!(ir_face_roi_proactive_enabled());
+            assert!(ir_proactive_roi_candidate(&base_proactive_inputs(&face)).is_some());
+        }
+
+        // Master `ir_face_roi=0` in settings.conf disables both reactive and proactive,
+        // even when `ir_face_roi_proactive=1` in settings.conf or env.
+        std::fs::write(&settings_path, "ir_face_roi=0\nir_face_roi_proactive=1\n").unwrap();
+        assert!(!irlume_camera::ir_roi::ir_face_roi_enabled());
+        assert!(!ir_face_roi_proactive_enabled());
+        assert!(irlume_common::settings::ir_face_roi_proactive_enabled());
+        assert_eq!(
+            ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
+            None
+        );
+        {
+            let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
+            assert!(!irlume_camera::ir_roi::ir_face_roi_enabled());
+            assert!(!ir_face_roi_proactive_enabled());
+        }
+        {
+            let _m1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("1"));
+            assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
+            assert!(ir_face_roi_proactive_enabled());
+        }
+
+        // Master `IRLUME_IR_FACE_ROI=0` in env disables both even when settings.conf
+        // enables both and `IRLUME_IR_FACE_ROI_PROACTIVE=1`.
+        std::fs::write(&settings_path, "ir_face_roi=1\nir_face_roi_proactive=1\n").unwrap();
+        assert!(irlume_camera::ir_roi::ir_face_roi_enabled());
+        assert!(ir_face_roi_proactive_enabled());
+        {
+            let _m0 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
+            let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
+            assert!(!irlume_camera::ir_roi::ir_face_roi_enabled());
+            assert!(!ir_face_roi_proactive_enabled());
+            assert_eq!(
+                ir_proactive_roi_candidate(&base_proactive_inputs(&face)),
+                None
+            );
         }
     }
 

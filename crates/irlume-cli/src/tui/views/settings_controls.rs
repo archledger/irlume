@@ -63,6 +63,7 @@ pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
         SettingKey::RgbZoomReset => "RGB Zoom Reset",
         SettingKey::ProfileRgbFormat => "RGB Format Profiling",
         SettingKey::IrFaceRoi => "IR Face ROI Exposure",
+        SettingKey::IrFaceRoiProactive => "IR Proactive Round-1 ROI",
         SettingKey::IrZoomReset => "IR Zoom Reset",
         SettingKey::IrAmbientSubtract => "IR Ambient Subtraction",
         SettingKey::ForbidExternalCameras => "Forbid External Cameras",
@@ -90,6 +91,9 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
         SettingKey::RgbZoomReset => "Reset RGB digital zoom to 1x before capturing frames",
         SettingKey::ProfileRgbFormat => "Pick fastest decodable RGB format or ignore saved profile",
         SettingKey::IrFaceRoi => "Meter IR exposure around the detected face region",
+        SettingKey::IrFaceRoiProactive => {
+            "Send fire-and-forget Round-1 IR Face-AE ROI on clean detections"
+        }
         SettingKey::IrZoomReset => "Reset IR digital zoom to 1x before capturing frames",
         SettingKey::IrAmbientSubtract => {
             "Subtract ambient IR frame (experimental; re-enroll after change)"
@@ -123,6 +127,9 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
     match key {
         SettingKey::RgbBlc => {
             "When ON (default), raises V4L2 backlight compensation up to min(2, maximum) during RGB capture and restores it on close. When OFF, leaves backlight compensation untouched. Takes effect live."
+        }
+        SettingKey::IrFaceRoiProactive => {
+            "Issues a fire-and-forget Round-1 IR Face-AE ROI write on clean detections to prevent Round-2 AE overshoot while preserving Vote 1 with zero settle drain. Also disabled when ir_face_roi=0. Takes effect live."
         }
         SettingKey::IrAmbientSubtract => {
             "Experimental: changes IR frames seen by the matcher; re-enroll your face profile after toggling."

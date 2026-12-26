@@ -2410,17 +2410,18 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
             .env("IRLUME_CONFIG_DIR", &cfg_dir)
             .env_remove("IRLUME_RGB_BLC")
             .env_remove("IRLUME_GRACE_MS")
+            .env_remove("IRLUME_IR_FACE_ROI_PROACTIVE")
             .output()
             .expect("run irlume")
     };
 
     // 1. `config list --json` (default contract 1) and explicit `--contract 1` + `--section`.
     for (argv, expected_section, expected_len) in [
-        (vec!["config", "list", "--json"], "all", 20usize),
+        (vec!["config", "list", "--json"], "all", 21usize),
         (
             vec!["config", "list", "--json", "--contract", "1"],
             "all",
-            20usize,
+            21usize,
         ),
         (
             vec![
@@ -2433,7 +2434,7 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
                 "1",
             ],
             "camera",
-            13usize,
+            14usize,
         ),
         (
             vec![
@@ -2499,6 +2500,30 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
         assert_eq!(doc["data"]["setting"]["source"], "file");
         assert_eq!(doc["data"]["setting"]["effective_value"], "0");
     }
+
+    let proactive_out = run_machine(&["config", "get", "ir_face_roi_proactive", "--json"]);
+    assert!(
+        proactive_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&proactive_out.stderr)
+    );
+    assert!(proactive_out.stderr.is_empty());
+    let proactive_doc: Value = serde_json::from_slice(&proactive_out.stdout).expect("valid JSON");
+    assert_eq!(proactive_doc["command"], "config.get");
+    assert_eq!(proactive_doc["ok"], true);
+    assert_eq!(
+        proactive_doc["data"]["setting"]["key"],
+        "ir_face_roi_proactive"
+    );
+    assert_eq!(proactive_doc["data"]["setting"]["section"], "camera");
+    assert_eq!(proactive_doc["data"]["setting"]["category"], "camera_ir");
+    assert_eq!(
+        proactive_doc["data"]["setting"]["env_var"],
+        "IRLUME_IR_FACE_ROI_PROACTIVE"
+    );
+    assert_eq!(proactive_doc["data"]["setting"]["source"], "default");
+    assert_eq!(proactive_doc["data"]["setting"]["effective_value"], "1");
+    assert_eq!(proactive_doc["data"]["setting"]["default_value"], "1");
 
     // 3. Unsupported contracts and invalid usage emit structured Contract 1 errors with empty stderr.
     for (argv, expected_cmd, expected_code) in [

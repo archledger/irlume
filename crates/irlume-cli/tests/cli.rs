@@ -9698,9 +9698,9 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(doc["data"]["origin"], "daemon");
     assert_eq!(doc["data"]["file_state"], "readable");
     assert_eq!(doc["data"]["section"], "all");
-    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 20);
+    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 21);
 
-    // Filter by --section camera (13 keys) and --section settings (7 keys).
+    // Filter by --section camera (14 keys) and --section settings (7 keys).
     let (code, cam_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section", "camera", "--json"]));
     assert_eq!(code, 0, "{cam_out} {err}");
@@ -9708,7 +9708,11 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(cam_doc["command"], "config.list");
     assert_eq!(cam_doc["ok"], true);
     assert_eq!(cam_doc["data"]["section"], "camera");
-    assert_eq!(cam_doc["data"]["settings"].as_array().unwrap().len(), 13);
+    let cam_settings = cam_doc["data"]["settings"].as_array().unwrap();
+    assert_eq!(cam_settings.len(), 14);
+    assert!(cam_settings
+        .iter()
+        .any(|s| s["key"] == "ir_face_roi_proactive" && s["category"] == "camera_ir"));
 
     let (code, set_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section=settings", "--json"]));
@@ -9779,7 +9783,7 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
     for bad in [
         vec!["config", "get", "not_a_key"],
         vec!["config", "set", "not_a_key", "1"],
-        vec!["config", "set", "ir_face_roi_proactive", "1"],
+        vec!["config", "set", "split_camera_pairs", "experimental"],
         vec!["config", "set", "rgb_blc", "maybe"],
         vec!["config", "set", "grace_ms", "60001"],
         vec!["config", "set", "grace_ms", "-5"],
@@ -9843,6 +9847,12 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
     assert!(out.contains("no daemon restart required"), "{out}");
 
     let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "ir_face_roi_proactive", "0"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved ir_face_roi_proactive=0"), "{out}");
+    assert!(out.contains("no daemon restart required"), "{out}");
+
+    let (code, out, err) =
         run(&mut sb.isolated_root_cmd(&["config", "set", "model_cache", "0"], &[]));
     assert_eq!(code, 0, "{out} {err}");
     assert!(
@@ -9894,6 +9904,7 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         "split_camera_pairs=experimental",
         "pad_vit=0",
         "rgb_blc=0",
+        "ir_face_roi_proactive=0",
         "model_cache=0",
         "ignore_lid_state=1",
         "privileged_face_consent=0",

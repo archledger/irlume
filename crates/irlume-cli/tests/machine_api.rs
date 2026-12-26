@@ -2409,6 +2409,7 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
             .env("IRLUME_SOCKET", root.join("no-daemon.sock"))
             .env("IRLUME_CONFIG_DIR", &cfg_dir)
             .env_remove("IRLUME_RGB_BLC")
+            .env_remove("IRLUME_RGB_BLC_POLICY")
             .env_remove("IRLUME_GRACE_MS")
             .env_remove("IRLUME_IR_FACE_ROI_PROACTIVE")
             .output()
@@ -2417,11 +2418,11 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
 
     // 1. `config list --json` (default contract 1) and explicit `--contract 1` + `--section`.
     for (argv, expected_section, expected_len) in [
-        (vec!["config", "list", "--json"], "all", 21usize),
+        (vec!["config", "list", "--json"], "all", 22usize),
         (
             vec!["config", "list", "--json", "--contract", "1"],
             "all",
-            21usize,
+            22usize,
         ),
         (
             vec![
@@ -2434,7 +2435,7 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
                 "1",
             ],
             "camera",
-            14usize,
+            15usize,
         ),
         (
             vec![
@@ -2523,6 +2524,29 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
     );
     assert_eq!(proactive_doc["data"]["setting"]["source"], "default");
     assert_eq!(proactive_doc["data"]["setting"]["effective_value"], "1");
+
+    let blc_policy_out = run_machine(&["config", "get", "rgb_blc_policy", "--json"]);
+    assert!(
+        blc_policy_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&blc_policy_out.stderr)
+    );
+    assert!(blc_policy_out.stderr.is_empty());
+    let blc_policy_doc: Value = serde_json::from_slice(&blc_policy_out.stdout).expect("valid JSON");
+    assert_eq!(blc_policy_doc["command"], "config.get");
+    assert_eq!(blc_policy_doc["ok"], true);
+    assert_eq!(blc_policy_doc["data"]["setting"]["key"], "rgb_blc_policy");
+    assert_eq!(blc_policy_doc["data"]["setting"]["section"], "camera");
+    assert_eq!(blc_policy_doc["data"]["setting"]["category"], "camera_rgb");
+    assert_eq!(blc_policy_doc["data"]["setting"]["value_kind"], "enum");
+    assert_eq!(
+        blc_policy_doc["data"]["setting"]["env_var"],
+        "IRLUME_RGB_BLC_POLICY"
+    );
+    assert_eq!(blc_policy_doc["data"]["setting"]["source"], "default");
+    assert_eq!(blc_policy_doc["data"]["setting"]["effective_value"], "auto");
+    assert_eq!(blc_policy_doc["data"]["setting"]["default_value"], "auto");
+    assert_eq!(blc_policy_doc["data"]["setting"]["fail_closed"], false);
     assert_eq!(proactive_doc["data"]["setting"]["default_value"], "1");
 
     // 3. Unsupported contracts and invalid usage emit structured Contract 1 errors with empty stderr.

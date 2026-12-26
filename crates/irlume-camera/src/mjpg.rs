@@ -788,7 +788,7 @@ pub fn mjpg_to_luma(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct BitWriter<'a> {
@@ -832,7 +832,7 @@ mod tests {
     /// tables. Setting `include_dht = false` yields a UVC-style DHT-less frame;
     /// `include_avi1 = true` adds an `APP0 AVI1\0` marker; `include_eoi = false`
     /// omits the trailing `0xFF 0xD9`.
-    fn build_uniform_8x8_jpeg(
+    pub(crate) fn build_uniform_8x8_jpeg(
         width: u16,
         height: u16,
         include_dht: bool,

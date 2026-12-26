@@ -7,6 +7,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Register `rgb_blc_policy` (`IRLUME_RGB_BLC_POLICY`, enum
+  `auto | boost | keep | zero`, default `auto`, live apply) in the typed
+  `/etc/irlume/settings.conf` registry (22 keys total) while keeping `rgb_blc`
+  (`IRLUME_RGB_BLC`, bool `1`/`0`) unchanged in Machine API Contract 1 as the
+  hard kill switch (`rgb_blc=0` forces `keep` with zero V4L2 BLC ioctls),
+  rejecting `off` (and `0`/`1`) on `rgb_blc_policy` so `rgb_blc=off` can never
+  invert between `keep` and `zero`, exposing the `[ Auto | Boost | Keep | Zero ]`
+  segmented control in TUI **Camera Controls -> RGB Lighting**, adding a
+  mutation-gated closed-loop RGB BLC settle tracker (`RgbBlcSettleTracker`:
+  `0 ms` overhead when hardware is untouched; inspects the last 3 `AE_WARMUP`
+  frames and drains up to 6 extra frames / `300 ms` cap when still ramping),
+  and adding backwards-compatible `--single-stream`, `--warmup <N>`, and
+  `--blc <auto|boost|keep|zero>` diagnostic flags with pre-/post-`STREAMON`
+  BLC read-back and per-frame center-crop luma, contrast, and 3x3 Laplacian
+  sharpness metrics to `rgb_burst_dump` (#1672).
+
 - Upgrade `irlume tui` with wide master-detail Inspector panes, zero-jank in-TUI
   sheets, a 2x-resolution viewfinder, in-TUI auth coaching, fuzzy Command
   Palette, and guided enrollment stepper:
@@ -316,6 +332,14 @@ All notable changes to irlume are documented here. This project adheres to
   schema 7 and older subscribers (ADR-0008, ADR-0048 §8).
 
 ### Changed
+
+- Change default RGB backlight compensation tuning (`rgb_blc_policy=auto`) to
+  boost `V4L2_CID_BACKLIGHT_COMPENSATION` up to `min(2, maximum)` only on
+  cameras whose valid hardware `GET_DEF` is `0`, leaving cameras with valid
+  hardware `GET_DEF >= 1` (or out-of-range `GET_DEF` such as `0xDFFF`)
+  untouched to prevent `1 -> 2` AE overshoot and per-session RAII settle churn,
+  while guarding `rgb_blc_policy=zero` on `minimum == 0` with existing RAII
+  `BlcRestore` restore-on-drop semantics (#1672).
 
 - Retain the freshest validated post-AE-warmup RGB tail during the ADR-0048
   Face-AE ROI settle drain (`drain_pair_for_roi_settle`) via

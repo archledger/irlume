@@ -80,7 +80,7 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
         .map(|d| d.key)
         .collect();
     assert_eq!(app.camera_control_keys(), expected_camera_keys);
-    assert_eq!(expected_camera_keys.len(), 14);
+    assert_eq!(expected_camera_keys.len(), 15);
 
     // Forward-compatibility: a future key sent by a newer daemon appears automatically.
     let mut snap = synthetic_settings_snapshot();
@@ -141,12 +141,12 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
 fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
     let mut app = camera_controls_app();
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::All);
-    assert_eq!(app.camera_control_keys().len(), 14);
+    assert_eq!(app.camera_control_keys().len(), 15);
 
     // Keyboard `[f]` cycles All -> RGB Lighting -> IR & Washout -> Hardware Policy -> All.
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::RgbLighting);
-    assert_eq!(app.camera_control_keys().len(), 7);
+    assert_eq!(app.camera_control_keys().len(), 8);
 
     app.on_key(KeyCode::Char('f'));
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::IrWashout);
@@ -205,6 +205,69 @@ fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation(
             if value == "0"
     ));
     app.confirm = None;
+
+    // Direct click on segmented control option (`zero` on `rgb_blc_policy`).
+    let zero_rect = target_rect(&app, |c| {
+        matches!(c, Click::SettingSet(SettingKey::RgbBlcPolicy, "zero"))
+    })
+    .expect("rgb_blc_policy zero segment hitbox");
+    app.on_click(zero_rect.x, zero_rect.y, area);
+    assert!(matches!(
+        &app.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key: SettingKey::RgbBlcPolicy, value, needs_yes: false })))
+            if value == "zero"
+    ));
+    app.confirm = None;
+
+    // Verify `[ Auto | Boost | Keep | Zero ]` renders and Space cycles through all 4 variants.
+    let rendered_cc = rendered(&term);
+    assert!(
+        rendered_cc.contains("[ Auto | Boost | Keep | Zero ]"),
+        "Camera Controls must render segmented rgb_blc_policy control:\n{rendered_cc}"
+    );
+    app.cam_ctrl_sel = 1; // rgb_blc_policy
+    for (current, expected_next) in [
+        ("auto", "boost"),
+        ("boost", "keep"),
+        ("keep", "zero"),
+        ("zero", "auto"),
+    ] {
+        if let Some(snap) = app.settings_snapshot.as_mut() {
+            if let Some(obs) = snap
+                .settings
+                .iter_mut()
+                .find(|o| o.key == "rgb_blc_policy")
+            {
+                obs.effective_value = Some(current.to_owned());
+            }
+        }
+        assert_eq!(
+            app.setting_next_value(SettingKey::RgbBlcPolicy).as_deref(),
+            Some(expected_next),
+            "rgb_blc_policy cycle from {current}"
+        );
+        app.confirm = None;
+        app.on_key(KeyCode::Char(' '));
+        assert!(
+            matches!(
+                &app.confirm,
+                Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key: SettingKey::RgbBlcPolicy, value, needs_yes: false })))
+                    if value == expected_next
+            ),
+            "Space on rgb_blc_policy={current} must propose {expected_next}"
+        );
+    }
+    app.confirm = None;
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap
+            .settings
+            .iter_mut()
+            .find(|o| o.key == "rgb_blc_policy")
+        {
+            obs.effective_value = Some("auto".to_owned());
+        }
+    }
+    app.cam_ctrl_sel = 0;
 
     // Direct click on segmented control option (`Ignore` on `profile_rgb_format`).
     let ignore_rect = target_rect(&app, |c| {
@@ -1506,11 +1569,11 @@ fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
             fail_closed: false,
         });
     }
-    assert_eq!(app.camera_controls_row_count(), 15);
+    assert_eq!(app.camera_controls_row_count(), 16);
 
     // Jump to last row (`G`) on 80x24 -> selects and scrolls to the extra daemon key.
     app.on_key(KeyCode::Char('G'));
-    assert_eq!(app.cam_ctrl_sel, 14);
+    assert_eq!(app.cam_ctrl_sel, 15);
     assert!(app.selected_setting_key().is_none());
     assert_eq!(
         app.selected_extra_camera_observation()
@@ -1679,11 +1742,22 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
     assert!(views::settings_controls::setting_safety_note(SettingKey::GraceMs)
         .contains("15000 ms login/lock, 10000 ms sudo/polkit"));
     assert!(views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
-        .contains("Raise V4L2 backlight compensation"));
+        .contains("kill switch"));
+    assert!(views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
+        .contains("backlight compensation"));
     assert!(!views::settings_controls::setting_short_desc(SettingKey::RgbBlc)
         .contains("neutral"));
     assert!(views::settings_controls::setting_safety_note(SettingKey::RgbBlc)
         .contains("min(2, maximum)"));
+    let blc_policy_note =
+        views::settings_controls::setting_safety_note(SettingKey::RgbBlcPolicy);
+    assert!(
+        blc_policy_note.contains("RAII restore")
+            && blc_policy_note.contains("two-sided PAD")
+            && blc_policy_note.contains("rgb_blc=0")
+            && !blc_policy_note.contains('\u{2014}'),
+        "{blc_policy_note}"
+    );
     assert!(
         views::settings_controls::setting_short_desc(SettingKey::IrFaceRoiProactive)
             .contains("Round-1")
@@ -1769,6 +1843,7 @@ fn unobserved_settings_stay_unknown_and_refuse_toggle_until_snapshot_arrives() {
 
     for key in [
         SettingKey::RgbBlc,
+        SettingKey::RgbBlcPolicy,
         SettingKey::ProfileRgbFormat,
         SettingKey::ParallelStreamStart,
         SettingKey::GraceMs,
@@ -2169,7 +2244,7 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
     app.screen = SC_CAMERA_CONTROLS;
     app.on_key(KeyCode::Char('G'));
     assert_eq!(app.cam_ctrl_sel, app.camera_control_keys().len());
-    assert_eq!(app.cam_ctrl_sel, 14);
+    assert_eq!(app.cam_ctrl_sel, 15);
     assert!(app.selected_setting_key().is_none());
     if let Some(snap) = app.settings_snapshot.as_mut() {
         snap.settings.retain(|o| o.key != "future_cam_key");
@@ -2296,7 +2371,9 @@ fn compact_inspector_enter_wraps_full_rgb_blc_safety_note_at_80x24_and_90x24() {
         assert!(
             text.contains("min(2,")
                 && text.contains("maximum)")
-                && text.contains("restores it on close")
+                && text.contains("rgb_blc_policy")
+                && text.contains("kill")
+                && text.contains("switch")
                 && text.contains("untouched")
                 && text.contains("Takes")
                 && text.contains("effect live."),

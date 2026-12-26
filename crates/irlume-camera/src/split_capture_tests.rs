@@ -614,6 +614,7 @@ fn rgb_backlight_write_rechecks_the_lease_after_the_capability_query() {
     let (guard, expected) = fixture();
     let operation = acquire(&expected);
     let restore = crate::apply_blc_with(
+        irlume_common::settings::RgbBlcPolicy::Auto,
         operation.lease(),
         RGB,
         -1,
@@ -635,38 +636,45 @@ fn rgb_backlight_write_rechecks_the_lease_after_the_capability_query() {
 
 #[test]
 fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
-    let (disabled, enabled) = {
+    use irlume_common::settings::RgbBlcPolicy;
+
+    let (disabled_policy, enabled_policy) = {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
+        let _unset_pol = crate::testenv::EnvGuard::unset("IRLUME_RGB_BLC_POLICY");
         let disabled = {
             let _off = crate::testenv::EnvGuard::set("IRLUME_RGB_BLC", "0");
-            crate::rgb_blc_enabled()
+            crate::effective_rgb_blc_policy()
         };
         let enabled = {
             let _unset = crate::testenv::EnvGuard::unset("IRLUME_RGB_BLC");
-            crate::rgb_blc_enabled()
+            crate::effective_rgb_blc_policy()
         };
         (disabled, enabled)
     };
-    assert!(!disabled);
-    assert!(enabled);
+    assert_eq!(disabled_policy, RgbBlcPolicy::Keep);
+    assert_eq!(enabled_policy, RgbBlcPolicy::Auto);
 
     let (guard, expected) = fixture();
     let operation = acquire(&expected);
     let skipped = crate::apply_blc_gated(
-        disabled,
+        disabled_policy,
+        crate::BlcKeepReason::ConfigResolved,
         operation.lease(),
         RGB,
         -1,
-        || panic!("IRLUME_RGB_BLC=0 must not read backlight compensation"),
-        || panic!("IRLUME_RGB_BLC=0 must not query backlight capability"),
-        |_| panic!("IRLUME_RGB_BLC=0 must not write backlight compensation"),
+        || panic!("IRLUME_RGB_BLC=0 / keep must not read backlight compensation"),
+        || panic!("IRLUME_RGB_BLC=0 / keep must not query backlight capability"),
+        |_| panic!("IRLUME_RGB_BLC=0 / keep must not write backlight compensation"),
     );
     assert!(skipped.is_none());
 
+    // Auto on def == 0 camera boosts 0 -> 1.
     let current = Cell::new(0_i64);
     let writes = std::cell::RefCell::new(Vec::new());
     let applied = crate::apply_blc_gated(
-        enabled,
+        enabled_policy,
+        crate::BlcKeepReason::ConfigResolved,
         operation.lease(),
         RGB,
         -1,
@@ -686,8 +694,65 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     assert_eq!(applied, Some((1, 0)));
     assert_eq!(*writes.borrow(), [1]);
 
+    // Auto on def >= 1 camera (T480 0..=2 def=1) leaves hardware untouched with zero reads/writes.
+    let mut def1_cap = backlight_capability(2);
+    def1_cap.default_value = 1;
+    let kept_def = crate::apply_blc_gated(
+        RgbBlcPolicy::Auto,
+        crate::BlcKeepReason::ConfigResolved,
+        operation.lease(),
+        RGB,
+        -1,
+        || panic!("policy=auto on def>=1 must not read BLC"),
+        || Ok(def1_cap),
+        |_| panic!("policy=auto on def>=1 must not write BLC"),
+    );
+    assert!(kept_def.is_none());
+
+    // Zero on def=1 camera (0..=2 min=0) writes 0 and arms (target=0, displaced=1).
+    let zero_cur = Cell::new(1_i64);
+    let zero_writes = std::cell::RefCell::new(Vec::new());
+    let zeroed = crate::apply_blc_gated(
+        RgbBlcPolicy::Zero,
+        crate::BlcKeepReason::ConfigResolved,
+        operation.lease(),
+        RGB,
+        -1,
+        || {
+            Ok(v4l::control::Control {
+                id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                value: v4l::control::Value::Integer(zero_cur.get()),
+            })
+        },
+        || Ok(def1_cap),
+        |value| {
+            zero_writes.borrow_mut().push(value);
+            zero_cur.set(value);
+            Ok(())
+        },
+    );
+    assert_eq!(zeroed, Some((0, 1)));
+    assert_eq!(*zero_writes.borrow(), [0]);
+
+    // Zero on min=36 outlier skips safely with zero writes.
+    let mut min36_cap = backlight_capability(160);
+    min36_cap.minimum = 36;
+    min36_cap.default_value = 54;
+    let skipped_min36 = crate::apply_blc_gated(
+        RgbBlcPolicy::Zero,
+        crate::BlcKeepReason::ConfigResolved,
+        operation.lease(),
+        RGB,
+        -1,
+        || panic!("policy=zero on min>0 must not read BLC"),
+        || Ok(min36_cap),
+        |_| panic!("policy=zero on min>0 must not write BLC"),
+    );
+    assert!(skipped_min36.is_none());
+
     // Already at target: leaves control untouched with zero writes.
     let already = crate::apply_blc_with(
+        RgbBlcPolicy::Auto,
         operation.lease(),
         RGB,
         -1,
@@ -706,6 +771,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
     let reads = Cell::new(0usize);
     let write_attempts = Cell::new(0usize);
     let failed = crate::apply_blc_with(
+        RgbBlcPolicy::Auto,
         operation.lease(),
         RGB,
         -1,
@@ -802,6 +868,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
         Err(std::io::Error::from_raw_os_error(libc::EIO)),
     ] {
         let restore = crate::apply_blc_with(
+            irlume_common::settings::RgbBlcPolicy::Auto,
             operation.lease(),
             "/dev/null",
             dev.handle().fd(),
@@ -819,6 +886,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
     let current = Cell::new(0_i64);
     let writes = std::cell::RefCell::new(Vec::new());
     let binary_guard = crate::apply_blc_with(
+        irlume_common::settings::RgbBlcPolicy::Auto,
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),
@@ -841,6 +909,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
     current.set(0);
     writes.borrow_mut().clear();
     let unchanged_guard = crate::apply_blc_with(
+        irlume_common::settings::RgbBlcPolicy::Auto,
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),
@@ -865,6 +934,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
     let reads = Cell::new(0);
     writes.borrow_mut().clear();
     let restore = crate::apply_blc_with(
+        irlume_common::settings::RgbBlcPolicy::Auto,
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),

@@ -25,6 +25,13 @@ const GRACE_SEGMENTS: [(&str, &str); 5] = [
     ("30s", "30000"),
 ];
 
+const RGB_BLC_POLICY_SEGMENTS: [(&str, &str); 4] = [
+    ("Auto", "auto"),
+    ("Boost", "boost"),
+    ("Keep", "keep"),
+    ("Zero", "zero"),
+];
+
 const PROFILE_RGB_SEGMENTS: [(&str, &str); 2] = [("Auto", "auto"), ("Ignore", "ignore")];
 
 const PARALLEL_START_SEGMENTS: [(&str, &str); 3] = [
@@ -56,6 +63,7 @@ struct SettingRowDraw {
 pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
     match key {
         SettingKey::RgbBlc => "RGB Backlight Compensation",
+        SettingKey::RgbBlcPolicy => "RGB Backlight Policy",
         SettingKey::RgbFixedFramerate => "RGB Fixed Framerate",
         SettingKey::RgbAutoExposure => "RGB Auto Exposure",
         SettingKey::RgbAntiflicker => "RGB Anti-Flicker",
@@ -82,7 +90,10 @@ pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
 pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
     match key {
         SettingKey::RgbBlc => {
-            "Raise V4L2 backlight compensation during RGB capture (restored on close)"
+            "Master kill switch for V4L2 backlight compensation (OFF forces keep)"
+        }
+        SettingKey::RgbBlcPolicy => {
+            "BLC policy when rgb_blc=1: auto (def=0 only), boost, keep, or zero"
         }
         SettingKey::RgbFixedFramerate => "Disable dynamic framerate drops that dim RGB exposure",
         SettingKey::RgbAutoExposure => "Allow automatic exposure adaptation during RGB capture",
@@ -126,7 +137,10 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
 pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
     match key {
         SettingKey::RgbBlc => {
-            "When ON (default), raises V4L2 backlight compensation up to min(2, maximum) during RGB capture and restores it on close. When OFF, leaves backlight compensation untouched. Takes effect live."
+            "When ON (default), follows rgb_blc_policy (auto boosts def=0 up to min(2, maximum), leaves def>=1 untouched) and restores on close. When OFF, kill switch forcing keep (untouched). Takes effect live."
+        }
+        SettingKey::RgbBlcPolicy => {
+            "Controls V4L2 backlight compensation when rgb_blc=1: auto boosts only def=0 cameras (leaves def>=1 untouched), boost forces min(2, maximum), keep skips all BLC ioctls, and zero disables hardware BLC (writes 0 when minimum=0) with RAII restore on close. Using zero as a permanent override requires two-sided PAD verification (genuine plus print/screen attacks). Overridden to keep when rgb_blc=0. Takes effect live."
         }
         SettingKey::IrFaceRoiProactive => {
             "Issues a fire-and-forget Round-1 IR Face-AE ROI write on clean detections to prevent Round-2 AE overshoot while preserving Vote 1 with zero settle drain. Also disabled when ir_face_roi=0. Takes effect live."
@@ -169,6 +183,7 @@ pub(in crate::tui) fn setting_segments(
     key: SettingKey,
 ) -> Option<&'static [(&'static str, &'static str)]> {
     match key {
+        SettingKey::RgbBlcPolicy => Some(&RGB_BLC_POLICY_SEGMENTS),
         SettingKey::ProfileRgbFormat => Some(&PROFILE_RGB_SEGMENTS),
         SettingKey::ParallelStreamStart => Some(&PARALLEL_START_SEGMENTS),
         SettingKey::FaceSensorPolicy => Some(&FACE_SENSOR_SEGMENTS),

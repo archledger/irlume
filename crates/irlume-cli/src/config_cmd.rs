@@ -1117,6 +1117,27 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&argv(&["get", "rgb_blc_policy"])).unwrap(),
+            ConfigAction::Get {
+                key: SettingKey::RgbBlcPolicy,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["set", "rgb_blc_policy", "zero"])).unwrap(),
+            ConfigAction::Set {
+                key: SettingKey::RgbBlcPolicy,
+                raw_value: "zero".to_owned(),
+                yes: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&argv(&["reset", "rgb_blc_policy"])).unwrap(),
+            ConfigAction::Reset {
+                target: ResetTarget::Key(SettingKey::RgbBlcPolicy),
+                yes: false,
+            }
+        );
+        assert_eq!(
             parse_list_machine_args(&argv(&["config", "list", "--section", "camera", "--json"]))
                 .unwrap(),
             ListSection::Camera

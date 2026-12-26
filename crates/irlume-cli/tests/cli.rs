@@ -9698,9 +9698,9 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(doc["data"]["origin"], "daemon");
     assert_eq!(doc["data"]["file_state"], "readable");
     assert_eq!(doc["data"]["section"], "all");
-    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 21);
+    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 22);
 
-    // Filter by --section camera (14 keys) and --section settings (7 keys).
+    // Filter by --section camera (15 keys) and --section settings (7 keys).
     let (code, cam_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section", "camera", "--json"]));
     assert_eq!(code, 0, "{cam_out} {err}");
@@ -9709,7 +9709,10 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(cam_doc["ok"], true);
     assert_eq!(cam_doc["data"]["section"], "camera");
     let cam_settings = cam_doc["data"]["settings"].as_array().unwrap();
-    assert_eq!(cam_settings.len(), 14);
+    assert_eq!(cam_settings.len(), 15);
+    assert!(cam_settings
+        .iter()
+        .any(|s| s["key"] == "rgb_blc_policy" && s["category"] == "camera_rgb"));
     assert!(cam_settings
         .iter()
         .any(|s| s["key"] == "ir_face_roi_proactive" && s["category"] == "camera_ir"));
@@ -9785,6 +9788,9 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         vec!["config", "set", "not_a_key", "1"],
         vec!["config", "set", "split_camera_pairs", "experimental"],
         vec!["config", "set", "rgb_blc", "maybe"],
+        vec!["config", "set", "rgb_blc_policy", "off"],
+        vec!["config", "set", "rgb_blc_policy", "0"],
+        vec!["config", "set", "rgb_blc_policy", "1"],
         vec!["config", "set", "grace_ms", "60001"],
         vec!["config", "set", "grace_ms", "-5"],
         vec!["config", "set", "profile_rgb_format", "false"],
@@ -9847,6 +9853,36 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
     assert!(out.contains("no daemon restart required"), "{out}");
 
     let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "rgb_blc_policy", "zero"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved rgb_blc_policy=zero"), "{out}");
+    assert!(out.contains("no daemon restart required"), "{out}");
+
+    let (code, get_pol_out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "get", "rgb_blc_policy", "--json"], &[]));
+    assert_eq!(code, 0, "{get_pol_out} {err}");
+    let pol_doc: serde_json::Value = serde_json::from_str(get_pol_out.trim()).unwrap();
+    assert_eq!(pol_doc["data"]["setting"]["key"], "rgb_blc_policy");
+    assert_eq!(pol_doc["data"]["setting"]["value_kind"], "enum");
+    assert_eq!(pol_doc["data"]["setting"]["source"], "file");
+    assert_eq!(pol_doc["data"]["setting"]["effective_value"], "zero");
+    assert_eq!(pol_doc["data"]["setting"]["default_value"], "auto");
+
+    let (code, reset_pol_out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "reset", "rgb_blc_policy"], &[]));
+    assert_eq!(code, 0, "{reset_pol_out} {err}");
+    let after_reset_pol = std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap();
+    assert!(
+        !after_reset_pol.contains("rgb_blc_policy="),
+        "{after_reset_pol}"
+    );
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "rgb_blc_policy", "keep"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved rgb_blc_policy=keep"), "{out}");
+
+    let (code, out, err) =
         run(&mut sb.isolated_root_cmd(&["config", "set", "ir_face_roi_proactive", "0"], &[]));
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("saved ir_face_roi_proactive=0"), "{out}");
@@ -9904,6 +9940,7 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         "split_camera_pairs=experimental",
         "pad_vit=0",
         "rgb_blc=0",
+        "rgb_blc_policy=keep",
         "ir_face_roi_proactive=0",
         "model_cache=0",
         "ignore_lid_state=1",

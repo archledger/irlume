@@ -2168,7 +2168,8 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
     // 1. Camera Controls: select trailing extra row, then remove it -> clamps to last compiled key.
     app.screen = SC_CAMERA_CONTROLS;
     app.on_key(KeyCode::Char('G'));
-    assert_eq!(app.cam_ctrl_sel, 13);
+    assert_eq!(app.cam_ctrl_sel, app.camera_control_keys().len());
+    assert_eq!(app.cam_ctrl_sel, 14);
     assert!(app.selected_setting_key().is_none());
     if let Some(snap) = app.settings_snapshot.as_mut() {
         snap.settings.retain(|o| o.key != "future_cam_key");

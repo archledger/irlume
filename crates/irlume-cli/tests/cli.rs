@@ -9698,9 +9698,9 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(doc["data"]["origin"], "daemon");
     assert_eq!(doc["data"]["file_state"], "readable");
     assert_eq!(doc["data"]["section"], "all");
-    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 22);
+    assert_eq!(doc["data"]["settings"].as_array().unwrap().len(), 23);
 
-    // Filter by --section camera (15 keys) and --section settings (7 keys).
+    // Filter by --section camera (16 keys) and --section settings (7 keys).
     let (code, cam_out, err) =
         run(&mut sb.cmd(&["config", "list", "--section", "camera", "--json"]));
     assert_eq!(code, 0, "{cam_out} {err}");
@@ -9709,10 +9709,13 @@ fn config_list_and_get_query_daemon_first_and_fall_back_on_older_daemon() {
     assert_eq!(cam_doc["ok"], true);
     assert_eq!(cam_doc["data"]["section"], "camera");
     let cam_settings = cam_doc["data"]["settings"].as_array().unwrap();
-    assert_eq!(cam_settings.len(), 15);
+    assert_eq!(cam_settings.len(), 16);
     assert!(cam_settings
         .iter()
         .any(|s| s["key"] == "rgb_blc_policy" && s["category"] == "camera_rgb"));
+    assert!(cam_settings
+        .iter()
+        .any(|s| s["key"] == "profile_rgb_blc" && s["category"] == "camera_rgb"));
     assert!(cam_settings
         .iter()
         .any(|s| s["key"] == "ir_face_roi_proactive" && s["category"] == "camera_ir"));
@@ -9794,6 +9797,8 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         vec!["config", "set", "grace_ms", "60001"],
         vec!["config", "set", "grace_ms", "-5"],
         vec!["config", "set", "profile_rgb_format", "false"],
+        vec!["config", "set", "profile_rgb_blc", "false"],
+        vec!["config", "set", "profile_rgb_blc", "off"],
         vec!["config", "set", "parallel_stream_start", "fast"],
         vec!["config", "set", "face_sensor_policy", "ir-only"],
         vec!["config", "reset"],
@@ -9883,6 +9888,36 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
     assert!(out.contains("saved rgb_blc_policy=keep"), "{out}");
 
     let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "profile_rgb_blc", "0"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved profile_rgb_blc=ignore"), "{out}");
+    assert!(out.contains("no daemon restart required"), "{out}");
+
+    let (code, get_pblc_out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "get", "profile_rgb_blc", "--json"], &[]));
+    assert_eq!(code, 0, "{get_pblc_out} {err}");
+    let pblc_doc: serde_json::Value = serde_json::from_str(get_pblc_out.trim()).unwrap();
+    assert_eq!(pblc_doc["data"]["setting"]["key"], "profile_rgb_blc");
+    assert_eq!(pblc_doc["data"]["setting"]["value_kind"], "enum");
+    assert_eq!(pblc_doc["data"]["setting"]["source"], "file");
+    assert_eq!(pblc_doc["data"]["setting"]["effective_value"], "ignore");
+    assert_eq!(pblc_doc["data"]["setting"]["default_value"], "auto");
+
+    let (code, reset_pblc_out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "reset", "profile_rgb_blc"], &[]));
+    assert_eq!(code, 0, "{reset_pblc_out} {err}");
+    let after_reset_pblc = std::fs::read_to_string(sb.path("cfg/settings.conf")).unwrap();
+    assert!(
+        !after_reset_pblc.contains("profile_rgb_blc="),
+        "{after_reset_pblc}"
+    );
+
+    let (code, out, err) =
+        run(&mut sb.isolated_root_cmd(&["config", "set", "profile_rgb_blc", "ignore"], &[]));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("saved profile_rgb_blc=ignore"), "{out}");
+
+    let (code, out, err) =
         run(&mut sb.isolated_root_cmd(&["config", "set", "ir_face_roi_proactive", "0"], &[]));
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("saved ir_face_roi_proactive=0"), "{out}");
@@ -9941,6 +9976,7 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         "pad_vit=0",
         "rgb_blc=0",
         "rgb_blc_policy=keep",
+        "profile_rgb_blc=ignore",
         "ir_face_roi_proactive=0",
         "model_cache=0",
         "ignore_lid_state=1",

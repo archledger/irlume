@@ -338,6 +338,34 @@ impl ProfileRgbFormat {
     }
 }
 
+/// Behavior of shipped schema-v3 `[capture].preferred_rgb_blc` preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProfileRgbBlc {
+    /// Honor shipped schema-v3 `[capture].preferred_rgb_blc` preferences (default).
+    #[default]
+    Auto,
+    /// Ignore shipped profile RGB BLC preferences and fall through to compiled `auto`.
+    Ignore,
+}
+
+impl ProfileRgbBlc {
+    /// Canonical config string (`"auto"` or `"ignore"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    /// Whether shipped schema-v3 `[capture].preferred_rgb_blc` preferences are enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Startup activation ordering policy for paired RGB+IR UVC sessions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -375,7 +403,7 @@ impl ParallelStreamStart {
     }
 }
 
-/// Canonical identifier for every registered setting on this build (22 keys).
+/// Canonical identifier for every registered setting on this build (23 keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingKey {
@@ -395,6 +423,8 @@ pub enum SettingKey {
     RgbZoomReset,
     /// `profile_rgb_format` (`IRLUME_PROFILE_RGB_FORMAT`).
     ProfileRgbFormat,
+    /// `profile_rgb_blc` (`IRLUME_PROFILE_RGB_BLC`).
+    ProfileRgbBlc,
     /// `ir_face_roi` (`IRLUME_IR_FACE_ROI`).
     IrFaceRoi,
     /// `ir_face_roi_proactive` (`IRLUME_IR_FACE_ROI_PROACTIVE`).
@@ -426,8 +456,8 @@ pub enum SettingKey {
 }
 
 impl SettingKey {
-    /// All 22 registered settings in canonical display order.
-    pub const ALL: &'static [Self; 22] = &[
+    /// All 23 registered settings in canonical display order.
+    pub const ALL: &'static [Self; 23] = &[
         Self::RgbBlc,
         Self::RgbBlcPolicy,
         Self::RgbFixedFramerate,
@@ -436,6 +466,7 @@ impl SettingKey {
         Self::RgbAutoFocus,
         Self::RgbZoomReset,
         Self::ProfileRgbFormat,
+        Self::ProfileRgbBlc,
         Self::IrFaceRoi,
         Self::IrFaceRoiProactive,
         Self::IrZoomReset,
@@ -519,8 +550,8 @@ const PROFILE_RGB_FORMAT_VALUES: &[&str] = &["auto", "ignore"];
 const PARALLEL_STREAM_START_VALUES: &[&str] = &["auto", "sequential", "parallel"];
 const FACE_SENSOR_POLICY_VALUES: &[&str] = &["dual", "ir-only-experimental"];
 
-/// Complete canonical table of all 22 registered settings, indexed by `SettingKey as usize`.
-pub const ALL_SETTINGS: [SettingDef; 22] = [
+/// Complete canonical table of all 23 registered settings, indexed by `SettingKey as usize`.
+pub const ALL_SETTINGS: [SettingDef; 23] = [
     SettingDef {
         key: SettingKey::RgbBlc,
         name: "rgb_blc",
@@ -616,6 +647,18 @@ pub const ALL_SETTINGS: [SettingDef; 22] = [
         apply_mode: SettingApplyMode::Live,
         safety: SettingSafety::Standard,
         summary: "Honor (auto) or ignore (ignore) shipped schema-v2 camera RGB format preferences",
+    },
+    SettingDef {
+        key: SettingKey::ProfileRgbBlc,
+        name: "profile_rgb_blc",
+        env_var: Some("IRLUME_PROFILE_RGB_BLC"),
+        legacy_env_var: None,
+        category: SettingCategory::CameraRgb,
+        value_kind: SettingValueKind::Enum(PROFILE_RGB_FORMAT_VALUES),
+        default_value: Some("auto"),
+        apply_mode: SettingApplyMode::Live,
+        safety: SettingSafety::Standard,
+        summary: "Honor (auto) or ignore (ignore) shipped schema-v3 camera RGB BLC preferences",
     },
     SettingDef {
         key: SettingKey::IrFaceRoi,
@@ -819,6 +862,10 @@ impl SettingDef {
                 Some(v) => Ok(v.as_str().to_owned()),
                 None => Err("expected one of: auto, ignore (or 1, 0)".to_owned()),
             },
+            SettingKey::ProfileRgbBlc => match parse_profile_rgb_blc_strict(trimmed) {
+                Some(v) => Ok(v.as_str().to_owned()),
+                None => Err("expected one of: auto, ignore (or 1, 0)".to_owned()),
+            },
             SettingKey::ParallelStreamStart => match parse_parallel_stream_start_strict(trimmed) {
                 Some(v) => Ok(v.as_str().to_owned()),
                 None => Err("expected one of: auto, sequential, parallel (or 0, 1)".to_owned()),
@@ -851,7 +898,9 @@ impl SettingDef {
     pub const fn accepted_values_hint(&self) -> &'static str {
         match self.key {
             SettingKey::RgbBlcPolicy => "auto | boost | keep | zero",
-            SettingKey::ProfileRgbFormat => "auto | ignore (also accepts 1 | 0)",
+            SettingKey::ProfileRgbFormat | SettingKey::ProfileRgbBlc => {
+                "auto | ignore (also accepts 1 | 0)"
+            }
             SettingKey::ParallelStreamStart => "auto | sequential | parallel (also accepts 0 | 1)",
             SettingKey::FaceSensorPolicy => "dual | ir-only-experimental",
             SettingKey::GraceMs => "integer 0..=60000 (milliseconds)",
@@ -1037,6 +1086,7 @@ fn read_env_raw(key: SettingKey) -> Option<OsString> {
         SettingKey::RgbAutoFocus => std::env::var_os("IRLUME_RGB_AUTO_FOCUS"),
         SettingKey::RgbZoomReset => std::env::var_os("IRLUME_RGB_ZOOM_RESET"),
         SettingKey::ProfileRgbFormat => std::env::var_os("IRLUME_PROFILE_RGB_FORMAT"),
+        SettingKey::ProfileRgbBlc => std::env::var_os("IRLUME_PROFILE_RGB_BLC"),
         SettingKey::IrFaceRoi => std::env::var_os("IRLUME_IR_FACE_ROI"),
         SettingKey::IrFaceRoiProactive => std::env::var_os("IRLUME_IR_FACE_ROI_PROACTIVE"),
         SettingKey::IrZoomReset => std::env::var_os("IRLUME_IR_ZOOM_RESET"),
@@ -1095,6 +1145,21 @@ fn parse_profile_rgb_format_runtime(raw: &str) -> ProfileRgbFormat {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "ignore" => ProfileRgbFormat::Ignore,
         _ => ProfileRgbFormat::Auto,
+    }
+}
+
+fn parse_profile_rgb_blc_strict(raw: &str) -> Option<ProfileRgbBlc> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "1" => Some(ProfileRgbBlc::Auto),
+        "ignore" | "0" => Some(ProfileRgbBlc::Ignore),
+        _ => None,
+    }
+}
+
+fn parse_profile_rgb_blc_runtime(raw: &str) -> ProfileRgbBlc {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "ignore" => ProfileRgbBlc::Ignore,
+        _ => ProfileRgbBlc::Auto,
     }
 }
 
@@ -1436,6 +1501,50 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
             }
         }
 
+        // Profile RGB BLC rollback valve enum (auto | ignore).
+        SettingKey::ProfileRgbBlc => {
+            let file_val = match file {
+                FileSnapshot::Absent => ParsedFileValue::Absent,
+                FileSnapshot::Unreadable => ParsedFileValue::Unreadable,
+                FileSnapshot::Readable(text) => match config::scan_kv(text, def.name) {
+                    KvLine::Absent | KvLine::Empty => ParsedFileValue::Absent,
+                    KvLine::Value(v) => match parse_profile_rgb_blc_strict(v) {
+                        Some(parsed) => ParsedFileValue::Valid(parsed.as_str().to_owned()),
+                        None => ParsedFileValue::Invalid,
+                    },
+                },
+            };
+            obs.file_value = file_val.as_valid();
+            obs.file_invalid = file_val.is_invalid();
+            if let Some(raw) = read_env_raw(key) {
+                obs.env_overridden = true;
+                obs.active_env_var = def.env_var.map(str::to_owned);
+                obs.source = SettingSource::EnvOverride;
+                let resolved = raw
+                    .to_str()
+                    .map_or(ProfileRgbBlc::Auto, parse_profile_rgb_blc_runtime);
+                obs.effective_value = Some(resolved.as_str().to_owned());
+            } else {
+                match file_val {
+                    ParsedFileValue::Valid(v) => {
+                        obs.source = SettingSource::File;
+                        obs.effective_value = Some(v);
+                    }
+                    ParsedFileValue::Absent => {
+                        obs.source = SettingSource::Default;
+                        obs.effective_value = Some(ProfileRgbBlc::Auto.as_str().to_owned());
+                    }
+                    ParsedFileValue::Invalid => {
+                        obs.source = SettingSource::Invalid;
+                        obs.effective_value = Some(ProfileRgbBlc::Auto.as_str().to_owned());
+                    }
+                    ParsedFileValue::Unreadable => {
+                        obs.source = SettingSource::Unreadable;
+                    }
+                }
+            }
+        }
+
         // Parallel stream start enum (auto | sequential | parallel).
         SettingKey::ParallelStreamStart => {
             let file_val = match file {
@@ -1722,87 +1831,214 @@ pub fn rgb_blc_policy() -> RgbBlcPolicy {
     }
 }
 
-fn effective_rgb_blc_policy_from_parts(
-    env_blc: Option<&std::ffi::OsStr>,
-    env_policy: Option<&std::ffi::OsStr>,
-    file: &FileSnapshot,
-    profile_override: Option<RgbBlcPolicy>,
-) -> RgbBlcPolicy {
-    // 1. Master kill switch: IRLUME_RGB_BLC > settings.conf rgb_blc > true.
-    let blc_enabled = match env_blc {
-        Some(raw) => !raw.to_str().is_some_and(config::falsy),
-        None => match file {
-            FileSnapshot::Readable(text) => {
-                match config::scan_kv(text, SettingKey::RgbBlc.as_str()) {
-                    KvLine::Value(v) => !config::falsy(v),
-                    KvLine::Absent | KvLine::Empty => true,
-                }
-            }
-            FileSnapshot::Absent | FileSnapshot::Unreadable => true,
-        },
-    };
-    if !blc_enabled {
-        return RgbBlcPolicy::Keep;
+/// Winning provenance tier for [`effective_rgb_blc_policy_with_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbBlcPolicySource {
+    /// Master kill switch from `IRLUME_RGB_BLC=0`.
+    KillSwitchEnv,
+    /// Master kill switch from `settings.conf` `rgb_blc=0`.
+    KillSwitchSettingsConf,
+    /// Explicit `IRLUME_RGB_BLC_POLICY` environment override (invalid values resolve to `Auto`).
+    PolicyEnv,
+    /// Explicit valid `settings.conf` `rgb_blc_policy`.
+    PolicySettingsConf,
+    /// Shipped `cameras.d` schema-v3 `[capture].preferred_rgb_blc` preference.
+    CameraProfile,
+    /// Matched `cameras.d` schema-v3 preference suppressed at Tier 4 by `IRLUME_PROFILE_RGB_BLC=0`.
+    ProfileSuppressedEnvZero,
+    /// Matched `cameras.d` schema-v3 preference suppressed at Tier 4 by `IRLUME_PROFILE_RGB_BLC=ignore`.
+    ProfileSuppressedEnvIgnore,
+    /// Matched `cameras.d` schema-v3 preference suppressed at Tier 4 by `settings.conf` `profile_rgb_blc=ignore`.
+    ProfileSuppressedSettingsConf,
+    /// Built-in compiled `auto` default.
+    CompiledDefault,
+}
+
+impl RgbBlcPolicySource {
+    /// Label for a Tier-4 rollback-valve suppression, or `None` when Tier 4
+    /// was not suppressed (either a higher tier won, the profile applied, or
+    /// no profile preference was supplied).
+    #[must_use]
+    pub const fn profile_suppression_label(self) -> Option<&'static str> {
+        match self {
+            Self::ProfileSuppressedEnvZero => Some("IRLUME_PROFILE_RGB_BLC=0"),
+            Self::ProfileSuppressedEnvIgnore => Some("IRLUME_PROFILE_RGB_BLC=ignore"),
+            Self::ProfileSuppressedSettingsConf => Some("settings.conf profile_rgb_blc=ignore"),
+            Self::KillSwitchEnv
+            | Self::KillSwitchSettingsConf
+            | Self::PolicyEnv
+            | Self::PolicySettingsConf
+            | Self::CameraProfile
+            | Self::CompiledDefault => None,
+        }
     }
 
-    // 2. Explicit IRLUME_RGB_BLC_POLICY env override (invalid falls back safely to Auto).
+    /// Honest provenance label when the effective policy resolved to [`RgbBlcPolicy::Keep`].
+    #[must_use]
+    pub const fn keep_reason_label(self) -> &'static str {
+        match self {
+            Self::KillSwitchEnv => "IRLUME_RGB_BLC=0",
+            Self::KillSwitchSettingsConf => "settings.conf rgb_blc=0",
+            Self::PolicyEnv => "IRLUME_RGB_BLC_POLICY=keep",
+            Self::PolicySettingsConf => "settings.conf rgb_blc_policy=keep",
+            Self::CameraProfile => "cameras.d profile preferred_rgb_blc=keep",
+            Self::ProfileSuppressedEnvZero
+            | Self::ProfileSuppressedEnvIgnore
+            | Self::ProfileSuppressedSettingsConf
+            | Self::CompiledDefault => "policy=keep",
+        }
+    }
+}
+
+fn effective_rgb_blc_policy_with_source_from_parts(
+    env_blc: Option<&std::ffi::OsStr>,
+    env_policy: Option<&std::ffi::OsStr>,
+    env_profile_blc: Option<&std::ffi::OsStr>,
+    file: &FileSnapshot,
+    profile_override: Option<RgbBlcPolicy>,
+) -> (RgbBlcPolicy, RgbBlcPolicySource) {
+    // Tier 1: master kill switch (`IRLUME_RGB_BLC` > `settings.conf rgb_blc`).
+    match env_blc {
+        Some(raw) => {
+            if raw.to_str().is_some_and(config::falsy) {
+                return (RgbBlcPolicy::Keep, RgbBlcPolicySource::KillSwitchEnv);
+            }
+        }
+        None => {
+            if let FileSnapshot::Readable(text) = file {
+                if let KvLine::Value(v) = config::scan_kv(text, SettingKey::RgbBlc.as_str()) {
+                    if config::falsy(v) {
+                        return (
+                            RgbBlcPolicy::Keep,
+                            RgbBlcPolicySource::KillSwitchSettingsConf,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 2: explicit `IRLUME_RGB_BLC_POLICY` environment override.
     if let Some(raw) = env_policy {
-        return raw
+        let policy = raw
             .to_str()
             .and_then(RgbBlcPolicy::parse)
             .unwrap_or_else(|| {
                 crate::dlog!("ignoring invalid IRLUME_RGB_BLC_POLICY; using auto");
                 RgbBlcPolicy::Auto
             });
+        return (policy, RgbBlcPolicySource::PolicyEnv);
     }
 
-    // 3. Explicit valid settings.conf rgb_blc_policy from the SAME file snapshot.
+    // Tier 3: explicit valid `settings.conf` `rgb_blc_policy` from the SAME snapshot.
     if let FileSnapshot::Readable(text) = file {
         if let KvLine::Value(v) = config::scan_kv(text, SettingKey::RgbBlcPolicy.as_str()) {
             if let Some(policy) = RgbBlcPolicy::parse(v) {
-                return policy;
+                return (policy, RgbBlcPolicySource::PolicySettingsConf);
             }
             crate::dlog!("ignoring invalid settings.conf rgb_blc_policy; using fallback policy");
         }
     }
 
-    // 4 & 5. Profile override, else compiled default Auto.
-    profile_override.unwrap_or(RgbBlcPolicy::Auto)
+    // Tier 4: matched `cameras.d` schema-v3 preference gated by `profile_rgb_blc`.
+    // Reached ONLY when Tiers 1-3 did not match.
+    if let Some(policy) = profile_override {
+        if let Some(raw) = env_profile_blc {
+            if let Some(s) = raw.to_str() {
+                let trimmed = s.trim();
+                if trimmed == "0" {
+                    return (
+                        RgbBlcPolicy::Auto,
+                        RgbBlcPolicySource::ProfileSuppressedEnvZero,
+                    );
+                }
+                if trimmed.eq_ignore_ascii_case("ignore") {
+                    return (
+                        RgbBlcPolicy::Auto,
+                        RgbBlcPolicySource::ProfileSuppressedEnvIgnore,
+                    );
+                }
+            }
+            return (policy, RgbBlcPolicySource::CameraProfile);
+        }
+        if let FileSnapshot::Readable(text) = file {
+            if let KvLine::Value(v) = config::scan_kv(text, SettingKey::ProfileRgbBlc.as_str()) {
+                if parse_profile_rgb_blc_runtime(v) == ProfileRgbBlc::Ignore {
+                    return (
+                        RgbBlcPolicy::Auto,
+                        RgbBlcPolicySource::ProfileSuppressedSettingsConf,
+                    );
+                }
+            }
+        }
+        return (policy, RgbBlcPolicySource::CameraProfile);
+    }
+
+    // Tier 5: compiled default.
+    (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
 }
 
-/// Effective `V4L2_CID_BACKLIGHT_COMPENSATION` policy for an RGB capture session.
-///
-/// Reads `settings.conf` at most once into a single snapshot so `rgb_blc` and
-/// `rgb_blc_policy` are always evaluated consistently without a two-open race.
+/// Effective `V4L2_CID_BACKLIGHT_COMPENSATION` policy and its winning
+/// precedence tier for an RGB capture session, evaluated against at most one
+/// snapshot of `settings.conf` so `rgb_blc`, `rgb_blc_policy`, and
+/// `profile_rgb_blc` never race across separate opens.
 ///
 /// Precedence:
-/// 1. `!rgb_blc_enabled()` (`IRLUME_RGB_BLC=0` or `settings.conf rgb_blc=0`) -> [`RgbBlcPolicy::Keep`].
-/// 2. Explicit `IRLUME_RGB_BLC_POLICY` env override (invalid values fall back safely to [`RgbBlcPolicy::Auto`]).
-/// 3. Explicit valid `settings.conf` `rgb_blc_policy`.
-/// 4. `profile_override` (shipped `cameras.d` schema-v3 profile preference).
-/// 5. Built-in default -> [`RgbBlcPolicy::Auto`].
+/// 1. `rgb_blc=0` kill switch (`IRLUME_RGB_BLC` > `settings.conf rgb_blc`) -> `Keep` (`KillSwitchEnv` / `KillSwitchSettingsConf`).
+/// 2. Explicit `IRLUME_RGB_BLC_POLICY` env override (invalid values fall back safely to `Auto`, `PolicyEnv`).
+/// 3. Explicit valid `settings.conf` `rgb_blc_policy` (`PolicySettingsConf`).
+/// 4. `profile_override` (shipped `cameras.d` schema-v3 profile preference), gated by
+///    `profile_rgb_blc` (`IRLUME_PROFILE_RGB_BLC` > `settings.conf profile_rgb_blc` > `auto`):
+///    evaluated only when Tiers 1-3 did not match (`CameraProfile`, or `Auto` with
+///    `ProfileSuppressedEnvZero` / `ProfileSuppressedEnvIgnore` / `ProfileSuppressedSettingsConf`).
+/// 5. Built-in default -> `Auto` (`CompiledDefault`).
 #[must_use]
-pub fn effective_rgb_blc_policy(profile_override: Option<RgbBlcPolicy>) -> RgbBlcPolicy {
+pub fn effective_rgb_blc_policy_with_source(
+    profile_override: Option<RgbBlcPolicy>,
+) -> (RgbBlcPolicy, RgbBlcPolicySource) {
     let env_blc = read_env_raw(SettingKey::RgbBlc);
     if env_blc
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(config::falsy)
     {
-        return RgbBlcPolicy::Keep;
+        return (RgbBlcPolicy::Keep, RgbBlcPolicySource::KillSwitchEnv);
     }
     let env_policy = read_env_raw(SettingKey::RgbBlcPolicy);
+    let env_profile_blc = if env_policy.is_none() && profile_override.is_some() {
+        read_env_raw(SettingKey::ProfileRgbBlc)
+    } else {
+        None
+    };
     let file = if env_blc.is_none() || env_policy.is_none() {
         read_settings_snapshot()
     } else {
         FileSnapshot::Absent
     };
-    effective_rgb_blc_policy_from_parts(
+    effective_rgb_blc_policy_with_source_from_parts(
         env_blc.as_deref(),
         env_policy.as_deref(),
+        env_profile_blc.as_deref(),
         &file,
         profile_override,
     )
+}
+
+/// Effective `V4L2_CID_BACKLIGHT_COMPENSATION` policy for an RGB capture session.
+///
+/// Reads `settings.conf` at most once into a single snapshot so `rgb_blc`,
+/// `rgb_blc_policy`, and `profile_rgb_blc` are always evaluated consistently
+/// without a multi-open race.
+///
+/// Precedence:
+/// 1. `!rgb_blc_enabled()` (`IRLUME_RGB_BLC=0` or `settings.conf rgb_blc=0`) -> [`RgbBlcPolicy::Keep`].
+/// 2. Explicit `IRLUME_RGB_BLC_POLICY` env override (invalid values fall back safely to [`RgbBlcPolicy::Auto`]).
+/// 3. Explicit valid `settings.conf` `rgb_blc_policy`.
+/// 4. `profile_override` (shipped `cameras.d` schema-v3 profile preference when `profile_rgb_blc=auto`).
+/// 5. Built-in default -> [`RgbBlcPolicy::Auto`].
+#[must_use]
+pub fn effective_rgb_blc_policy(profile_override: Option<RgbBlcPolicy>) -> RgbBlcPolicy {
+    effective_rgb_blc_policy_with_source(profile_override).0
 }
 
 /// Whether `V4L2_CID_EXPOSURE_AUTO_PRIORITY` fixed-framerate tuning is enabled.
@@ -1859,6 +2095,27 @@ pub fn profile_rgb_format() -> ProfileRgbFormat {
 #[must_use]
 pub fn profile_rgb_format_enabled() -> bool {
     profile_rgb_format().is_enabled()
+}
+
+/// Effective policy for shipped schema-v3 `[capture].preferred_rgb_blc` preferences.
+/// Precedence: `IRLUME_PROFILE_RGB_BLC` > `settings.conf` `profile_rgb_blc` > `Auto`.
+#[must_use]
+pub fn profile_rgb_blc() -> ProfileRgbBlc {
+    if let Some(raw) = read_env_raw(SettingKey::ProfileRgbBlc) {
+        return raw
+            .to_str()
+            .map_or(ProfileRgbBlc::Auto, parse_profile_rgb_blc_runtime);
+    }
+    match config::observe_kv(SETTINGS_CONF, SettingKey::ProfileRgbBlc.as_str()) {
+        config::KvObservation::Value(v) => parse_profile_rgb_blc_runtime(&v),
+        config::KvObservation::Absent | config::KvObservation::Unknown(_) => ProfileRgbBlc::Auto,
+    }
+}
+
+/// Whether shipped schema-v3 `[capture].preferred_rgb_blc` preferences are enabled.
+#[must_use]
+pub fn profile_rgb_blc_enabled() -> bool {
+    profile_rgb_blc().is_enabled()
 }
 
 /// Whether washout-only native-IR UVC 1.50 Face-AE ROI is enabled.
@@ -2016,8 +2273,8 @@ mod tests {
 
     #[test]
     fn registry_is_complete_unique_and_excludes_out_of_scope_keys() {
-        assert_eq!(ALL_SETTINGS.len(), 22);
-        assert_eq!(SettingKey::ALL.len(), 22);
+        assert_eq!(ALL_SETTINGS.len(), 23);
+        assert_eq!(SettingKey::ALL.len(), 23);
 
         let mut names = HashSet::new();
         let mut envs = HashSet::new();
@@ -2089,6 +2346,26 @@ mod tests {
         assert_eq!(fmt.validate_and_canonicalize("0").as_deref(), Ok("ignore"));
         assert!(fmt.validate_and_canonicalize("false").is_err());
 
+        let blc_prof = SettingKey::ProfileRgbBlc.def();
+        assert_eq!(
+            blc_prof.validate_and_canonicalize("auto").as_deref(),
+            Ok("auto")
+        );
+        assert_eq!(
+            blc_prof.validate_and_canonicalize("1").as_deref(),
+            Ok("auto")
+        );
+        assert_eq!(
+            blc_prof.validate_and_canonicalize("ignore").as_deref(),
+            Ok("ignore")
+        );
+        assert_eq!(
+            blc_prof.validate_and_canonicalize("0").as_deref(),
+            Ok("ignore")
+        );
+        assert!(blc_prof.validate_and_canonicalize("false").is_err());
+        assert!(blc_prof.validate_and_canonicalize("off").is_err());
+
         let par = SettingKey::ParallelStreamStart.def();
         assert_eq!(par.validate_and_canonicalize("auto").as_deref(), Ok("auto"));
         assert_eq!(
@@ -2153,6 +2430,8 @@ mod tests {
         assert!(rgb_zoom_reset_enabled());
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Auto);
         assert!(profile_rgb_format_enabled());
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
+        assert!(profile_rgb_blc_enabled());
         assert!(ir_face_roi_enabled());
         assert!(ir_face_roi_proactive_enabled());
         assert!(ir_zoom_reset_enabled());
@@ -2173,6 +2452,7 @@ mod tests {
                 "rgb_auto_focus=0\n",
                 "rgb_zoom_reset=0\n",
                 "profile_rgb_format=ignore\n",
+                "profile_rgb_blc=ignore\n",
                 "ir_face_roi=0\n",
                 "ir_face_roi_proactive=0\n",
                 "ir_zoom_reset=0\n",
@@ -2193,6 +2473,8 @@ mod tests {
         assert!(!rgb_zoom_reset_enabled());
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Ignore);
         assert!(!profile_rgb_format_enabled());
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Ignore);
+        assert!(!profile_rgb_blc_enabled());
         assert!(!ir_face_roi_enabled());
         assert!(!ir_face_roi_proactive_enabled());
         assert!(!ir_zoom_reset_enabled());
@@ -2205,6 +2487,7 @@ mod tests {
         // Env overrides beat settings.conf in every direction.
         std::env::set_var("IRLUME_RGB_BLC", "1");
         std::env::set_var("IRLUME_PROFILE_RGB_FORMAT", "auto");
+        std::env::set_var("IRLUME_PROFILE_RGB_BLC", "auto");
         std::env::set_var("IRLUME_IR_FACE_ROI_PROACTIVE", "1");
         std::env::set_var("IRLUME_IR_AMBIENT_SUBTRACT", "0");
         std::env::set_var("IRLUME_IGNORE_LID_STATE", "0");
@@ -2214,6 +2497,7 @@ mod tests {
 
         assert!(rgb_blc_enabled());
         assert_eq!(profile_rgb_format(), ProfileRgbFormat::Auto);
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
         // `ir_face_roi_proactive_enabled()` and `SettingsSnapshot` report the
         // key's own value independently of master `ir_face_roi=0` in settings.conf.
         assert!(!ir_face_roi_enabled());
@@ -2253,11 +2537,11 @@ mod tests {
         let dir = temp_config_dir("snapshot");
         let _env = SettingsEnvGuard::clear_all(&dir);
 
-        // Absent file -> all 22 settings at Default.
+        // Absent file -> all 23 settings at Default.
         let empty = SettingsSnapshot::observe();
         assert_eq!(empty.schema_version, SETTINGS_SNAPSHOT_SCHEMA);
         assert_eq!(empty.file_state, SettingsFileState::Absent);
-        assert_eq!(empty.settings.len(), 22);
+        assert_eq!(empty.settings.len(), 23);
         let proactive_default = empty.get(SettingKey::IrFaceRoiProactive).unwrap();
         assert_eq!(proactive_default.section, SettingSection::Camera);
         assert_eq!(proactive_default.category, SettingCategory::CameraIr);
@@ -2622,7 +2906,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&decoded_known).unwrap()).unwrap();
         assert_eq!(roundtrip, decoded_known);
 
-        // Future daemon adding a 23rd setting, unknown enum variants, and extra fields.
+        // Future daemon adding a 24th setting, unknown enum variants, and extra fields.
         let future = serde_json::json!({
             "schema_version": 2,
             "file_state": "future_state",
@@ -2915,8 +3199,16 @@ mod tests {
         assert_eq!(rgb_blc_policy(), RgbBlcPolicy::Auto);
         assert_eq!(effective_rgb_blc_policy(None), RgbBlcPolicy::Auto);
         assert_eq!(
+            effective_rgb_blc_policy_with_source(None),
+            (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
+        );
+        assert_eq!(
             effective_rgb_blc_policy(Some(RgbBlcPolicy::Zero)),
             RgbBlcPolicy::Zero
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Zero)),
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::CameraProfile)
         );
         let unread = SettingsSnapshot::observe();
         let unread_pol = unread.get(SettingKey::RgbBlcPolicy).unwrap();
@@ -2935,89 +3227,385 @@ mod tests {
         // kill switch wins unless IRLUME_RGB_BLC=1 overrides rgb_blc in env.
         let both_disabled = FileSnapshot::Readable("rgb_blc=0\nrgb_blc_policy=zero\n".to_owned());
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
                 None,
                 None,
                 &both_disabled,
                 Some(RgbBlcPolicy::Boost)
             ),
-            RgbBlcPolicy::Keep
+            (
+                RgbBlcPolicy::Keep,
+                RgbBlcPolicySource::KillSwitchSettingsConf
+            )
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
                 Some(OsStr::new("1")),
                 None,
+                None,
                 &both_disabled,
                 Some(RgbBlcPolicy::Boost)
             ),
-            RgbBlcPolicy::Zero
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::PolicySettingsConf)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
                 Some(OsStr::new("1")),
                 Some(OsStr::new("boost")),
+                None,
                 &both_disabled,
                 Some(RgbBlcPolicy::Zero)
             ),
-            RgbBlcPolicy::Boost
+            (RgbBlcPolicy::Boost, RgbBlcPolicySource::PolicyEnv)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
                 Some(OsStr::new("0")),
                 Some(OsStr::new("zero")),
+                None,
                 &FileSnapshot::Readable("rgb_blc=1\nrgb_blc_policy=boost\n".to_owned()),
                 Some(RgbBlcPolicy::Boost)
             ),
-            RgbBlcPolicy::Keep
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::KillSwitchEnv)
         );
 
         // Invalid settings.conf rgb_blc_policy falls through to profile_override / Auto.
         let invalid_policy = FileSnapshot::Readable("rgb_blc=1\nrgb_blc_policy=off\n".to_owned());
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
                 None,
                 None,
                 &invalid_policy,
                 Some(RgbBlcPolicy::Zero)
             ),
-            RgbBlcPolicy::Zero
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::CameraProfile)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(None, None, &invalid_policy, None),
-            RgbBlcPolicy::Auto
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
+                None,
+                None,
+                &invalid_policy,
+                None
+            ),
+            (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
+        );
+
+        // Tier-4 profile_rgb_blc=ignore in the same snapshot suppresses profile override
+        // unless IRLUME_PROFILE_RGB_BLC=auto overrides it in env.
+        let profile_ignored = FileSnapshot::Readable("profile_rgb_blc=ignore\n".to_owned());
+        assert_eq!(
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
+                None,
+                None,
+                &profile_ignored,
+                Some(RgbBlcPolicy::Zero)
+            ),
+            (
+                RgbBlcPolicy::Auto,
+                RgbBlcPolicySource::ProfileSuppressedSettingsConf
+            )
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
+                None,
+                Some(OsStr::new("auto")),
+                &profile_ignored,
+                Some(RgbBlcPolicy::Zero)
+            ),
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::CameraProfile)
         );
 
         // Unreadable file falls back safely to profile_override / Auto (and respects env overrides).
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
                 None,
                 None,
                 &FileSnapshot::Unreadable,
                 Some(RgbBlcPolicy::Zero)
             ),
-            RgbBlcPolicy::Zero
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::CameraProfile)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(None, None, &FileSnapshot::Unreadable, None),
-            RgbBlcPolicy::Auto
+            effective_rgb_blc_policy_with_source_from_parts(
+                None,
+                None,
+                None,
+                &FileSnapshot::Unreadable,
+                None
+            ),
+            (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
                 None,
                 Some(OsStr::new("zero")),
+                None,
                 &FileSnapshot::Unreadable,
                 None
             ),
-            RgbBlcPolicy::Zero
+            (RgbBlcPolicy::Zero, RgbBlcPolicySource::PolicyEnv)
         );
         assert_eq!(
-            effective_rgb_blc_policy_from_parts(
+            effective_rgb_blc_policy_with_source_from_parts(
                 Some(OsStr::new("0")),
                 Some(OsStr::new("zero")),
+                None,
                 &FileSnapshot::Unreadable,
                 None
             ),
-            RgbBlcPolicy::Keep
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::KillSwitchEnv)
         );
+    }
+
+    #[test]
+    fn profile_rgb_blc_validation_precedence_and_unreadable_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let _g = testenv::lock();
+        let dir = temp_config_dir("profile-rgb-blc");
+        let _env = SettingsEnvGuard::clear_all(&dir);
+
+        let def = SettingKey::ProfileRgbBlc.def();
+        assert_eq!(def.name, "profile_rgb_blc");
+        assert_eq!(def.env_var, Some("IRLUME_PROFILE_RGB_BLC"));
+        assert_eq!(def.section(), SettingSection::Camera);
+        assert_eq!(def.category, SettingCategory::CameraRgb);
+        assert_eq!(def.value_kind.wire_kind(), SettingValueKindWire::Enum);
+        assert_eq!(def.default_value, Some("auto"));
+        assert_eq!(def.apply_mode, SettingApplyMode::Live);
+        assert_eq!(def.safety, SettingSafety::Standard);
+        assert!(!def.requires_confirmation_for_set("ignore"));
+        assert!(!def.requires_confirmation_for_reset());
+
+        for (raw, expected) in [
+            ("auto", "auto"),
+            (" AUTO ", "auto"),
+            ("1", "auto"),
+            ("ignore", "ignore"),
+            (" IGNORE ", "ignore"),
+            ("0", "ignore"),
+        ] {
+            assert_eq!(
+                def.validate_and_canonicalize(raw).as_deref(),
+                Ok(expected),
+                "{raw:?}"
+            );
+        }
+        for rejected in ["", "off", "on", "true", "false", "keep", "zero", "2"] {
+            assert!(
+                def.validate_and_canonicalize(rejected).is_err(),
+                "{rejected:?}"
+            );
+        }
+
+        // Default when absent -> Auto (enabled).
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
+        assert!(profile_rgb_blc_enabled());
+
+        // settings.conf profile_rgb_blc=ignore disables; invalid falls back to Auto with Invalid source.
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_blc=ignore\n").unwrap();
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Ignore);
+        assert!(!profile_rgb_blc_enabled());
+        let file_snap = SettingsSnapshot::observe();
+        let file_obs = file_snap.get(SettingKey::ProfileRgbBlc).unwrap();
+        assert_eq!(file_obs.source, SettingSource::File);
+        assert_eq!(file_obs.effective_value.as_deref(), Some("ignore"));
+        assert_eq!(file_obs.file_value.as_deref(), Some("ignore"));
+        assert!(!file_obs.fail_closed);
+
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_blc=bogus\n").unwrap();
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
+        assert!(profile_rgb_blc_enabled());
+        let invalid_snap = SettingsSnapshot::observe();
+        let invalid_obs = invalid_snap.get(SettingKey::ProfileRgbBlc).unwrap();
+        assert_eq!(invalid_obs.source, SettingSource::Invalid);
+        assert!(invalid_obs.file_invalid);
+        assert!(!invalid_obs.fail_closed);
+        assert_eq!(invalid_obs.effective_value.as_deref(), Some("auto"));
+
+        // Env precedence: IRLUME_PROFILE_RGB_BLC=0 / ignore disables; auto / 1 / false / non-UTF-8 enable.
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_blc=auto\n").unwrap();
+        for disable_val in ["0", " 0 ", "ignore", "IGNORE", " Ignore "] {
+            std::env::set_var("IRLUME_PROFILE_RGB_BLC", disable_val);
+            assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Ignore, "{disable_val:?}");
+            assert!(!profile_rgb_blc_enabled(), "{disable_val:?}");
+            let snap = SettingsSnapshot::observe();
+            let obs = snap.get(SettingKey::ProfileRgbBlc).unwrap();
+            assert_eq!(obs.source, SettingSource::EnvOverride);
+            assert_eq!(
+                obs.active_env_var.as_deref(),
+                Some("IRLUME_PROFILE_RGB_BLC")
+            );
+            assert_eq!(obs.effective_value.as_deref(), Some("ignore"));
+            assert!(!obs.fail_closed);
+        }
+
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_blc=ignore\n").unwrap();
+        for enable_val in ["auto", "1", "false", ""] {
+            std::env::set_var("IRLUME_PROFILE_RGB_BLC", enable_val);
+            assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto, "{enable_val:?}");
+            assert!(profile_rgb_blc_enabled(), "{enable_val:?}");
+        }
+        std::env::set_var("IRLUME_PROFILE_RGB_BLC", OsString::from_vec(vec![0xff]));
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
+        assert!(profile_rgb_blc_enabled());
+
+        // Unreadable settings.conf (directory in its place) under testenv::lock().
+        std::env::remove_var("IRLUME_PROFILE_RGB_BLC");
+        std::fs::remove_file(dir.join("settings.conf")).unwrap();
+        std::fs::create_dir(dir.join("settings.conf")).unwrap();
+        assert_eq!(profile_rgb_blc(), ProfileRgbBlc::Auto);
+        assert!(profile_rgb_blc_enabled());
+        let unread = SettingsSnapshot::observe();
+        let unread_obs = unread.get(SettingKey::ProfileRgbBlc).unwrap();
+        assert_eq!(unread_obs.source, SettingSource::Unreadable);
+        assert_eq!(unread_obs.effective_value, None);
+        assert!(!unread_obs.fail_closed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_rgb_blc_policy_single_snapshot_five_tier_provenance_and_suppression() {
+        let _g = testenv::lock();
+        let dir = temp_config_dir("blc-single-snapshot-provenance");
+        let _env = SettingsEnvGuard::clear_all(&dir);
+
+        // Tier 5: compiled default when no profile and no config.
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(None),
+            (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
+        );
+        assert_eq!(
+            RgbBlcPolicySource::CompiledDefault.profile_suppression_label(),
+            None
+        );
+        assert_eq!(
+            RgbBlcPolicySource::CompiledDefault.keep_reason_label(),
+            "policy=keep"
+        );
+
+        // Tier 4 active: cameras.d v3 profile applies with CameraProfile provenance.
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Keep)),
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::CameraProfile)
+        );
+        assert_eq!(
+            RgbBlcPolicySource::CameraProfile.keep_reason_label(),
+            "cameras.d profile preferred_rgb_blc=keep"
+        );
+        assert_eq!(
+            RgbBlcPolicySource::CameraProfile.profile_suppression_label(),
+            None
+        );
+
+        // Tier 4 suppressed by settings.conf profile_rgb_blc=ignore (only when profile is Some).
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_blc=ignore\n").unwrap();
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Zero)),
+            (
+                RgbBlcPolicy::Auto,
+                RgbBlcPolicySource::ProfileSuppressedSettingsConf
+            )
+        );
+        assert_eq!(
+            RgbBlcPolicySource::ProfileSuppressedSettingsConf.profile_suppression_label(),
+            Some("settings.conf profile_rgb_blc=ignore")
+        );
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(None),
+            (RgbBlcPolicy::Auto, RgbBlcPolicySource::CompiledDefault)
+        );
+
+        // Tier 4 suppressed by IRLUME_PROFILE_RGB_BLC=0 vs =ignore preserves exact token label.
+        std::env::set_var("IRLUME_PROFILE_RGB_BLC", "0");
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Boost)),
+            (
+                RgbBlcPolicy::Auto,
+                RgbBlcPolicySource::ProfileSuppressedEnvZero
+            )
+        );
+        assert_eq!(
+            RgbBlcPolicySource::ProfileSuppressedEnvZero.profile_suppression_label(),
+            Some("IRLUME_PROFILE_RGB_BLC=0")
+        );
+        std::env::set_var("IRLUME_PROFILE_RGB_BLC", "IGNORE");
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Boost)),
+            (
+                RgbBlcPolicy::Auto,
+                RgbBlcPolicySource::ProfileSuppressedEnvIgnore
+            )
+        );
+        assert_eq!(
+            RgbBlcPolicySource::ProfileSuppressedEnvIgnore.profile_suppression_label(),
+            Some("IRLUME_PROFILE_RGB_BLC=ignore")
+        );
+
+        // Tier 3 (settings.conf rgb_blc_policy) wins BEFORE Tier 4 -> never reports Tier-4 suppression.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "rgb_blc_policy=keep\nprofile_rgb_blc=ignore\n",
+        )
+        .unwrap();
+        let (pol, src) = effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Zero));
+        assert_eq!(
+            (pol, src),
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::PolicySettingsConf)
+        );
+        assert_eq!(src.profile_suppression_label(), None);
+        assert_eq!(src.keep_reason_label(), "settings.conf rgb_blc_policy=keep");
+
+        // Tier 2 (IRLUME_RGB_BLC_POLICY) wins BEFORE Tier 4 -> never reports Tier-4 suppression.
+        std::env::set_var("IRLUME_RGB_BLC_POLICY", "keep");
+        let (pol, src) = effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Zero));
+        assert_eq!(
+            (pol, src),
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::PolicyEnv)
+        );
+        assert_eq!(src.profile_suppression_label(), None);
+        assert_eq!(src.keep_reason_label(), "IRLUME_RGB_BLC_POLICY=keep");
+
+        // Tier 1 (settings.conf rgb_blc=0) wins over env policy and Tier 4.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "rgb_blc=0\nrgb_blc_policy=zero\nprofile_rgb_blc=ignore\n",
+        )
+        .unwrap();
+        let (pol, src) = effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Boost));
+        assert_eq!(
+            (pol, src),
+            (
+                RgbBlcPolicy::Keep,
+                RgbBlcPolicySource::KillSwitchSettingsConf
+            )
+        );
+        assert_eq!(src.profile_suppression_label(), None);
+        assert_eq!(src.keep_reason_label(), "settings.conf rgb_blc=0");
+
+        // Tier 1 env override (IRLUME_RGB_BLC=1) re-enables past settings.conf rgb_blc=0;
+        // IRLUME_RGB_BLC=0 beats everything with KillSwitchEnv provenance.
+        std::env::set_var("IRLUME_RGB_BLC", "1");
+        assert_eq!(
+            effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Boost)),
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::PolicyEnv)
+        );
+        std::env::set_var("IRLUME_RGB_BLC", "0");
+        let (pol, src) = effective_rgb_blc_policy_with_source(Some(RgbBlcPolicy::Boost));
+        assert_eq!(
+            (pol, src),
+            (RgbBlcPolicy::Keep, RgbBlcPolicySource::KillSwitchEnv)
+        );
+        assert_eq!(src.profile_suppression_label(), None);
+        assert_eq!(src.keep_reason_label(), "IRLUME_RGB_BLC=0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

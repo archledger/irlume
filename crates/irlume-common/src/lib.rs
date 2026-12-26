@@ -48,10 +48,10 @@ pub mod tpm_endorsement;
 pub mod tpm_readiness;
 
 pub use settings::{
-    ParallelStreamStart, ProfileRgbFormat, RgbBlcPolicy, SettingApplyMode, SettingCategory,
-    SettingDef, SettingKey, SettingObservation, SettingSafety, SettingSection, SettingSource,
-    SettingValueKind, SettingValueKindWire, SettingsFileState, SettingsSnapshot, ALL_SETTINGS,
-    MAX_GRACE_MS, SETTINGS_SNAPSHOT_SCHEMA,
+    ParallelStreamStart, ProfileRgbBlc, ProfileRgbFormat, RgbBlcPolicy, RgbBlcPolicySource,
+    SettingApplyMode, SettingCategory, SettingDef, SettingKey, SettingObservation, SettingSafety,
+    SettingSection, SettingSource, SettingValueKind, SettingValueKindWire, SettingsFileState,
+    SettingsSnapshot, ALL_SETTINGS, MAX_GRACE_MS, SETTINGS_SNAPSHOT_SCHEMA,
 };
 pub use storage_encryption::StorageDirectory;
 

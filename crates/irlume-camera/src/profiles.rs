@@ -2,8 +2,9 @@
 // Copyright the irlume contributors.
 
 //! Loader for shipped per-camera-model profiles (ADR-0023): read-only data
-//! under `cameras.d/`, strictly parsed, supporting evidence-only schema v1 and
-//! optional capture preferences in schema v2 (ADR-0045 Phase 2).
+//! under `cameras.d/`, strictly parsed, supporting evidence-only schema v1,
+//! optional capture format/startup preferences in schema v2 (ADR-0045 Phase 2),
+//! and optional RGB backlight-compensation policy preferences in schema v3.
 //!
 //! A profile is an OPTIONAL capture preference document. Nothing here
 //! creates, extends, or substitutes a capture qualification, influences
@@ -12,7 +13,10 @@
 //! Schema v1 carries identity and evidence only (zero executable tuning
 //! fields). Schema v2 adds an optional `[capture]` block for per-camera RGB
 //! format preference and parallel stream activation opt-in, always subject to
-//! runtime fallback, ADR-0007 qualification, and delivered-rate floors.
+//! runtime fallback, ADR-0007 qualification, and delivered-rate floors. Schema
+//! v3 adds optional `[capture].preferred_rgb_blc` (`"boost" | "keep" | "zero"`)
+//! gated by ADR-0023 §8 evidence and suppressible via `profile_rgb_blc=ignore`
+//! / `IRLUME_PROFILE_RGB_BLC=0`, `rgb_blc=0`, or explicit `rgb_blc_policy`.
 //!
 //! Strictness is the contract: unknown keys at any level, unknown values,
 //! noncanonical filenames, identity/filename disagreement, duplicate
@@ -33,6 +37,10 @@ pub const PROFILE_SCHEMA_VERSION_V1: u32 = 1;
 /// ADR-0045 Phase 2).
 pub const PROFILE_SCHEMA_VERSION_V2: u32 = 2;
 
+/// Schema version 3: adds optional `[capture].preferred_rgb_blc` per-camera RGB
+/// backlight-compensation policy preference (ADR-0023).
+pub const PROFILE_SCHEMA_VERSION_V3: u32 = 3;
+
 /// Legacy alias for schema version 1 kept for callers that predate schema v2.
 pub const PROFILE_SCHEMA_VERSION: u32 = PROFILE_SCHEMA_VERSION_V1;
 
@@ -43,6 +51,10 @@ pub const DEFAULT_PROFILES_DIR: &str = "/usr/share/irlume/cameras.d";
 /// `[capture].preferred_rgb_format` preferences when set to `"0"`
 /// (ADR-0045 Phase 2).
 pub const PROFILE_RGB_FORMAT_ENV: &str = "IRLUME_PROFILE_RGB_FORMAT";
+
+/// Rollback environment variable disabling schema v3
+/// `[capture].preferred_rgb_blc` preferences when set to `"0"` or `"ignore"`.
+pub const PROFILE_RGB_BLC_ENV: &str = "IRLUME_PROFILE_RGB_BLC";
 
 /// Pure predicate deciding whether schema v2 `[capture].preferred_rgb_format`
 /// is enabled given an optional environment variable value.
@@ -61,6 +73,25 @@ pub fn profile_rgb_format_enabled() -> bool {
     irlume_common::settings::profile_rgb_format_enabled()
 }
 
+/// Pure predicate deciding whether schema v3 `[capture].preferred_rgb_blc`
+/// is enabled given an optional environment variable value.
+///
+/// Enabled by default (when unset or set to any value other than `"0"` or
+/// ASCII case-insensitive `"ignore"` after trimming whitespace).
+#[must_use]
+pub fn profile_rgb_blc_enabled_from_env(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("ignore"))
+}
+
+/// Whether schema v3 `[capture].preferred_rgb_blc` is enabled
+/// (`IRLUME_PROFILE_RGB_BLC` > `settings.conf` `profile_rgb_blc` > `auto`).
+#[must_use]
+pub fn profile_rgb_blc_enabled() -> bool {
+    irlume_common::settings::profile_rgb_blc_enabled()
+}
+
 /// Upper bound on one profile file.
 pub const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 
@@ -77,6 +108,9 @@ static RUNTIME_PROFILES: OnceLock<Vec<CameraProfile>> = OnceLock::new();
 pub struct IgnoredProfile {
     pub path: PathBuf,
     pub reason: String,
+    /// True when ignored only because `schema_version` exceeds the highest
+    /// schema version supported by this build (ADR-0023 §1 future data).
+    pub future_schema: bool,
 }
 
 /// Optional preferred RGB pixel format declared by a schema v2 profile
@@ -147,20 +181,69 @@ impl BusSpeedScope {
     }
 }
 
-/// Optional capture preference block allowed only in `schema_version = 2`.
+/// Optional preferred RGB backlight-compensation policy declared by a schema
+/// v3 profile (ADR-0023).
+///
+/// Accepts only explicit lowercase symbolic values (`"boost"`, `"keep"`, or
+/// `"zero"`). `"auto"` is omitted to forbid no-op profile entries, and `"off"`,
+/// `"0"`, `"1"`, and raw integers are rejected so the polarity between `keep`
+/// (leave hardware untouched) and `zero` (write hardware `0`) is never
+/// ambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreferredRgbBlc {
+    Boost,
+    Keep,
+    Zero,
+}
+
+impl PreferredRgbBlc {
+    /// Canonical lowercase policy label (`"boost"`, `"keep"`, or `"zero"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Boost => "boost",
+            Self::Keep => "keep",
+            Self::Zero => "zero",
+        }
+    }
+
+    /// Convert into [`irlume_common::RgbBlcPolicy`] (strictly `Boost`, `Keep`,
+    /// or `Zero`; never `Auto`).
+    #[must_use]
+    pub const fn to_policy(self) -> irlume_common::RgbBlcPolicy {
+        match self {
+            Self::Boost => irlume_common::RgbBlcPolicy::Boost,
+            Self::Keep => irlume_common::RgbBlcPolicy::Keep,
+            Self::Zero => irlume_common::RgbBlcPolicy::Zero,
+        }
+    }
+}
+
+impl From<PreferredRgbBlc> for irlume_common::RgbBlcPolicy {
+    fn from(value: PreferredRgbBlc) -> Self {
+        value.to_policy()
+    }
+}
+
+/// Optional capture preference block allowed in `schema_version = 2` and `3`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileCapturePreferences {
-    /// Optional preferred RGB pixel format (ADR-0045 Phase 2).
+    /// Optional preferred RGB pixel format (ADR-0045 Phase 2, schema v2+).
     #[serde(default)]
     pub preferred_rgb_format: Option<PreferredRgbFormat>,
     /// Optional USB bus speed scope for `preferred_rgb_format`. Rejected if
     /// specified without `preferred_rgb_format`.
     #[serde(default)]
     pub preferred_rgb_bus_speed: Option<BusSpeedScope>,
-    /// Optional opt-in for parallel RGB+IR stream activation.
+    /// Optional opt-in for parallel RGB+IR stream activation (schema v2+).
     #[serde(default)]
     pub parallel_stream_start: Option<bool>,
+    /// Optional preferred RGB backlight-compensation policy (schema v3 only;
+    /// rejected in schema v1 and v2).
+    #[serde(default)]
+    pub preferred_rgb_blc: Option<PreferredRgbBlc>,
 }
 
 /// Effective optional capture preferences resolved for one camera identity and
@@ -169,9 +252,19 @@ pub struct ProfileCapturePreferences {
 pub struct ResolvedCapturePreferences {
     pub preferred_rgb_format: Option<[u8; 4]>,
     pub parallel_stream_start: Option<bool>,
+    pub preferred_rgb_blc: Option<irlume_common::RgbBlcPolicy>,
 }
 
-/// One loaded profile: identity, evidence provenance, and (in schema v2)
+impl ResolvedCapturePreferences {
+    /// Resolved schema v3 `[capture].preferred_rgb_blc` policy, strictly
+    /// `Boost`, `Keep`, or `Zero` (never `Auto`).
+    #[must_use]
+    pub const fn preferred_rgb_blc(&self) -> Option<irlume_common::RgbBlcPolicy> {
+        self.preferred_rgb_blc
+    }
+}
+
+/// One loaded profile: identity, evidence provenance, and (in schema v2/v3)
 /// optional capture preferences.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +274,36 @@ pub struct CameraProfile {
     pub evidence: ProfileEvidence,
     #[serde(default)]
     pub capture: Option<ProfileCapturePreferences>,
+}
+
+impl CameraProfile {
+    /// Resolved schema v2+ `[capture].preferred_rgb_format` fourcc matching
+    /// `speed_millimbps`, or `None` when absent or outside `preferred_rgb_bus_speed`.
+    #[must_use]
+    pub fn preferred_rgb_format(&self, speed_millimbps: u64) -> Option<[u8; 4]> {
+        if self.schema_version < PROFILE_SCHEMA_VERSION_V2 {
+            return None;
+        }
+        let capture = self.capture.as_ref()?;
+        capture.preferred_rgb_format.and_then(|fmt| {
+            let scope = capture.preferred_rgb_bus_speed.unwrap_or_default();
+            scope.matches(speed_millimbps).then_some(fmt.fourcc())
+        })
+    }
+
+    /// Resolved schema v3 `[capture].preferred_rgb_blc` policy, strictly
+    /// `Boost`, `Keep`, or `Zero` (never `Auto`), or `None` for schema v1/v2
+    /// profiles or schema v3 profiles that omit `preferred_rgb_blc`.
+    #[must_use]
+    pub fn preferred_rgb_blc(&self) -> Option<irlume_common::RgbBlcPolicy> {
+        if self.schema_version < PROFILE_SCHEMA_VERSION_V3 {
+            return None;
+        }
+        self.capture
+            .as_ref()
+            .and_then(|capture| capture.preferred_rgb_blc)
+            .map(PreferredRgbBlc::to_policy)
+    }
 }
 
 /// The camera a profile describes. `vid`/`pid` are lowercase hex, four
@@ -346,6 +469,7 @@ pub fn load_dir(dir: &Path) -> Result<LoadedProfiles, LoadError> {
             .map(|(path, refusal)| IgnoredProfile {
                 path,
                 reason: refusal.reason,
+                future_schema: refusal.future_schema,
             })
             .collect(),
     })
@@ -383,20 +507,20 @@ fn parse_profile_body(
         )));
     }
     // Parse into a generic TOML table first so syntax/duplicate-key errors
-    // still fail as malformed while valid future `schema_version > 2` profiles
+    // still fail as malformed while valid future `schema_version > 3` profiles
     // carrying new fields/tables are recognized before strict
     // `#[serde(deny_unknown_fields)]` deserialization (ADR-0023 §1).
     let table: toml::Table = toml::from_str(text)
         .map_err(|error| ProfileParseError::malformed(format!("rejected: {error}")))?;
     if let Some(toml::Value::Integer(version)) = table.get("schema_version") {
-        if *version > i64::from(PROFILE_SCHEMA_VERSION_V2) {
+        if *version > i64::from(PROFILE_SCHEMA_VERSION_V3) {
             return Err(ProfileParseError::future_schema(format!(
-                "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})"
+                "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1}, {PROFILE_SCHEMA_VERSION_V2}, or {PROFILE_SCHEMA_VERSION_V3})"
             )));
         }
         if *version <= 0 {
             return Err(ProfileParseError::malformed(format!(
-                "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})"
+                "unsupported schema_version {version} (loader supports {PROFILE_SCHEMA_VERSION_V1}, {PROFILE_SCHEMA_VERSION_V2}, or {PROFILE_SCHEMA_VERSION_V3})"
             )));
         }
     }
@@ -404,19 +528,25 @@ fn parse_profile_body(
         .map_err(|error| ProfileParseError::malformed(format!("rejected: {error}")))?;
     if !matches!(
         profile.schema_version,
-        PROFILE_SCHEMA_VERSION_V1 | PROFILE_SCHEMA_VERSION_V2
+        PROFILE_SCHEMA_VERSION_V1 | PROFILE_SCHEMA_VERSION_V2 | PROFILE_SCHEMA_VERSION_V3
     ) {
         return Err(ProfileParseError::malformed(format!(
-            "unsupported schema_version {} (loader supports {PROFILE_SCHEMA_VERSION_V1} or {PROFILE_SCHEMA_VERSION_V2})",
+            "unsupported schema_version {} (loader supports {PROFILE_SCHEMA_VERSION_V1}, {PROFILE_SCHEMA_VERSION_V2}, or {PROFILE_SCHEMA_VERSION_V3})",
             profile.schema_version
         )));
     }
     if profile.schema_version == PROFILE_SCHEMA_VERSION_V1 && profile.capture.is_some() {
         return Err(ProfileParseError::malformed(
-            "[capture] section is only allowed in schema_version 2",
+            "[capture] section is only allowed in schema_version 2 or 3",
         ));
     }
     if let Some(capture) = profile.capture.as_ref() {
+        if profile.schema_version < PROFILE_SCHEMA_VERSION_V3 && capture.preferred_rgb_blc.is_some()
+        {
+            return Err(ProfileParseError::malformed(
+                "preferred_rgb_blc is only allowed in schema_version 3",
+            ));
+        }
         if capture.preferred_rgb_bus_speed.is_some() && capture.preferred_rgb_format.is_none() {
             return Err(ProfileParseError::malformed(
                 "preferred_rgb_bus_speed requires preferred_rgb_format",
@@ -460,7 +590,7 @@ fn parse_profile_body(
 /// canonical `<vid>-<pid>.toml` `file_name` without performing filesystem I/O.
 ///
 /// Enforces the canonical filename grammar, [`MAX_PROFILE_BYTES`] size ceiling,
-/// future-schema detection (`schema_version > 2`), strict schema v1/v2
+/// future-schema detection (`schema_version > 3`), strict schema v1/v2/v3
 /// deserialization (`#[serde(deny_unknown_fields)]`), field length bounds,
 /// identity/filename agreement, and 64-hex `artifact_sha256` validation.
 ///
@@ -479,7 +609,7 @@ pub fn parse_profile_str(file_name: &str, text: &str) -> Result<CameraProfile, P
 /// file is a regular non-symlink file within the trusted tree with sane
 /// size and no group/world-write permission bits, TOML syntax parses and
 /// `schema_version` is checked before strict schema deserialization (so a
-/// valid future `schema_version > 2` file carrying new fields is ignored as
+/// valid future `schema_version > 3` file carrying new fields is ignored as
 /// future data per ADR-0023 §1), supported versions deserialize with no
 /// unknown keys at any level, field bounds hold, and the identity agrees
 /// with the filename.
@@ -555,12 +685,13 @@ pub fn runtime_profiles() -> &'static [CameraProfile] {
     runtime_profiles_in(&RUNTIME_PROFILES, Path::new(DEFAULT_PROFILES_DIR))
 }
 
-/// Resolves optional schema v2 capture preferences for `(vid, pid)` at USB
+/// Resolves optional schema v2/v3 capture preferences for `(vid, pid)` at USB
 /// link speed `speed_millimbps` from `profiles`.
 ///
 /// Unknown devices, schema v1 profiles, profiles without `[capture]`, and
 /// `preferred_rgb_format` entries whose `preferred_rgb_bus_speed` does not
-/// match `speed_millimbps` return default (`None`) preferences.
+/// match `speed_millimbps` return default (`None`) preferences. Schema v3
+/// `[capture].preferred_rgb_blc` is resolved independently of USB link speed.
 #[must_use]
 pub fn resolve_capture_preferences(
     profiles: &[CameraProfile],
@@ -582,13 +713,12 @@ pub fn resolve_capture_preferences(
     let Some(capture) = profile.capture.as_ref() else {
         return ResolvedCapturePreferences::default();
     };
-    let preferred_rgb_format = capture.preferred_rgb_format.and_then(|fmt| {
-        let scope = capture.preferred_rgb_bus_speed.unwrap_or_default();
-        scope.matches(speed_millimbps).then_some(fmt.fourcc())
-    });
+    let preferred_rgb_format = profile.preferred_rgb_format(speed_millimbps);
+    let preferred_rgb_blc = profile.preferred_rgb_blc();
     ResolvedCapturePreferences {
         preferred_rgb_format,
         parallel_stream_start: capture.parallel_stream_start,
+        preferred_rgb_blc,
     }
 }
 
@@ -668,6 +798,36 @@ pub enum SelectedRgbProfilePreference {
     },
 }
 
+/// How loaded `cameras.d` profiles apply to the selected RGB camera's
+/// backlight-compensation policy (ADR-0023 schema v3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectedRgbBlcProfilePreference {
+    /// No loaded profile matches the selected RGB camera's `vid:pid`.
+    NoMatchingProfile,
+    /// A matching profile loaded, but it declares no `preferred_rgb_blc`
+    /// (schema v1/v2, or schema v3 without `preferred_rgb_blc`).
+    NoRgbBlcPreference {
+        vid: String,
+        pid: String,
+        schema_version: u32,
+    },
+    /// A matching schema v3 profile declares `preferred_rgb_blc`, but the
+    /// `profile_rgb_blc` rollback valve suppresses it.
+    SuppressedByRollbackValve {
+        vid: String,
+        pid: String,
+        policy: PreferredRgbBlc,
+    },
+    /// A matching schema v3 profile's `preferred_rgb_blc` is eligible at the
+    /// profile layer (higher-precedence `rgb_blc=0` or explicit `rgb_blc_policy`
+    /// overrides are evaluated by the caller/doctor).
+    Active {
+        vid: String,
+        pid: String,
+        policy: PreferredRgbBlc,
+    },
+}
+
 /// Passive read-only summary of a `cameras.d` directory and its effect on the
 /// selected RGB camera (ADR-0023 §8, ADR-0045 Phase 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,24 +836,35 @@ pub struct CameraProfilesSummary {
     pub v1_count: usize,
     /// Number of valid loaded schema v2 (capture-preference) profiles.
     pub v2_count: usize,
+    /// Number of valid loaded schema v3 (capture-preference + RGB BLC) profiles.
+    pub v3_count: usize,
     /// Per-file refusals from `cameras.d`.
     pub ignored: Vec<IgnoredProfileSummary>,
     /// Structural error reading `cameras.d` (distinct from a missing directory,
     /// which yields zero loaded profiles and `None`).
     pub load_error: Option<String>,
-    /// Whether `IRLUME_PROFILE_RGB_FORMAT` permits schema v2
+    /// Whether `profile_rgb_format` permits schema v2+
     /// `[capture].preferred_rgb_format`.
     pub profile_rgb_format_enabled: bool,
-    /// How loaded profiles apply to the selected RGB camera, or `None` when no
-    /// USB RGB camera identity was available.
+    /// Schema version (`1`, `2`, or `3`) of the loaded profile matching the
+    /// selected RGB camera, or `None` when no camera or profile matched.
+    pub selected_schema_version: Option<u32>,
+    /// How loaded profiles apply to the selected RGB camera's pixel format, or
+    /// `None` when no USB RGB camera identity was available.
     pub selected_rgb: Option<SelectedRgbProfilePreference>,
+    /// Whether `profile_rgb_blc` permits schema v3
+    /// `[capture].preferred_rgb_blc`.
+    pub profile_rgb_blc_enabled: bool,
+    /// How loaded profiles apply to the selected RGB camera's BLC policy, or
+    /// `None` when no USB RGB camera identity was available.
+    pub selected_rgb_blc: Option<SelectedRgbBlcProfilePreference>,
 }
 
 impl CameraProfilesSummary {
-    /// Total number of valid loaded profiles (v1 + v2).
+    /// Total number of valid loaded profiles (v1 + v2 + v3).
     #[must_use]
     pub const fn total_loaded(&self) -> usize {
-        self.v1_count + self.v2_count
+        self.v1_count + self.v2_count + self.v3_count
     }
 
     /// Number of ignored files rejected as malformed or invalid (excluding
@@ -704,14 +875,27 @@ impl CameraProfilesSummary {
     }
 }
 
-/// Passively summarize `dir` and any schema v2 RGB format preference applying
-/// to `selected_rgb` without mutating process-wide state or opening
-/// `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
+/// Passively summarize `dir` and any schema v2/v3 RGB preferences applying to
+/// `selected_rgb` without mutating process-wide state or opening `/dev/video*`
+/// (ADR-0023 §8, ADR-0045 Phase 2), assuming `profile_rgb_blc_enabled = true`.
 #[must_use]
 pub fn summarize_profiles_dir(
     dir: &Path,
     selected_rgb: Option<SelectedRgbIdentity>,
     profile_rgb_format_enabled: bool,
+) -> CameraProfilesSummary {
+    summarize_profiles_dir_with_controls(dir, selected_rgb, profile_rgb_format_enabled, true)
+}
+
+/// Passively summarize `dir` and any schema v2 RGB format and schema v3 RGB
+/// BLC preferences applying to `selected_rgb` without mutating process-wide
+/// state or opening `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
+#[must_use]
+pub fn summarize_profiles_dir_with_controls(
+    dir: &Path,
+    selected_rgb: Option<SelectedRgbIdentity>,
+    profile_rgb_format_enabled: bool,
+    profile_rgb_blc_enabled: bool,
 ) -> CameraProfilesSummary {
     let LoadedDirWithRefusals {
         profiles,
@@ -722,10 +906,14 @@ pub fn summarize_profiles_dir(
             return CameraProfilesSummary {
                 v1_count: 0,
                 v2_count: 0,
+                v3_count: 0,
                 ignored: Vec::new(),
                 load_error: Some(error.to_string()),
                 profile_rgb_format_enabled,
+                selected_schema_version: None,
                 selected_rgb: None,
+                profile_rgb_blc_enabled,
+                selected_rgb_blc: None,
             };
         }
     };
@@ -737,6 +925,10 @@ pub fn summarize_profiles_dir(
     let v2_count = profiles
         .iter()
         .filter(|p| p.schema_version == PROFILE_SCHEMA_VERSION_V2)
+        .count();
+    let v3_count = profiles
+        .iter()
+        .filter(|p| p.schema_version == PROFILE_SCHEMA_VERSION_V3)
         .count();
     let ignored = refusals
         .into_iter()
@@ -753,73 +945,118 @@ pub fn summarize_profiles_dir(
         })
         .collect();
 
-    let selected_rgb = selected_rgb.map(|sel| {
-        let vid_hex = format!("{:04x}", sel.vid);
-        let pid_hex = format!("{:04x}", sel.pid);
-        let Some(profile) = profiles
-            .iter()
-            .find(|p| p.identity.vid == vid_hex && p.identity.pid == pid_hex)
-        else {
-            return SelectedRgbProfilePreference::NoMatchingProfile;
-        };
-        let preferred_format = if profile.schema_version >= PROFILE_SCHEMA_VERSION_V2 {
-            profile
-                .capture
-                .as_ref()
-                .and_then(|capture| capture.preferred_rgb_format)
-        } else {
-            None
-        };
-        let Some(format) = preferred_format else {
-            return SelectedRgbProfilePreference::NoRgbFormatPreference {
-                vid: vid_hex,
-                pid: pid_hex,
-                schema_version: profile.schema_version,
+    let (selected_schema_version, selected_rgb_pref, selected_rgb_blc) = match selected_rgb {
+        None => (None, None, None),
+        Some(sel) => {
+            let vid_hex = format!("{:04x}", sel.vid);
+            let pid_hex = format!("{:04x}", sel.pid);
+            let matched = profiles
+                .iter()
+                .find(|p| p.identity.vid == vid_hex && p.identity.pid == pid_hex);
+            let schema_version = matched.map(|p| p.schema_version);
+            let format_pref = match matched {
+                None => SelectedRgbProfilePreference::NoMatchingProfile,
+                Some(profile) => {
+                    let preferred_format = if profile.schema_version >= PROFILE_SCHEMA_VERSION_V2 {
+                        profile
+                            .capture
+                            .as_ref()
+                            .and_then(|capture| capture.preferred_rgb_format)
+                    } else {
+                        None
+                    };
+                    match preferred_format {
+                        None => SelectedRgbProfilePreference::NoRgbFormatPreference {
+                            vid: vid_hex.clone(),
+                            pid: pid_hex.clone(),
+                            schema_version: profile.schema_version,
+                        },
+                        Some(format) if sel.brio_concurrent_quirk => {
+                            SelectedRgbProfilePreference::BrioQuirkPreserved {
+                                vid: vid_hex.clone(),
+                                pid: pid_hex.clone(),
+                                format,
+                            }
+                        }
+                        Some(format) => {
+                            let scope = profile
+                                .capture
+                                .as_ref()
+                                .and_then(|capture| capture.preferred_rgb_bus_speed)
+                                .unwrap_or_default();
+                            if !scope.matches(sel.speed_millimbps) {
+                                SelectedRgbProfilePreference::BusSpeedMismatch {
+                                    vid: vid_hex.clone(),
+                                    pid: pid_hex.clone(),
+                                    format,
+                                    scope,
+                                    speed_millimbps: sel.speed_millimbps,
+                                }
+                            } else if !profile_rgb_format_enabled {
+                                SelectedRgbProfilePreference::SuppressedByEnv {
+                                    vid: vid_hex.clone(),
+                                    pid: pid_hex.clone(),
+                                    format,
+                                }
+                            } else {
+                                SelectedRgbProfilePreference::Active {
+                                    vid: vid_hex.clone(),
+                                    pid: pid_hex.clone(),
+                                    format,
+                                    scope,
+                                }
+                            }
+                        }
+                    }
+                }
             };
-        };
-        if sel.brio_concurrent_quirk {
-            return SelectedRgbProfilePreference::BrioQuirkPreserved {
-                vid: vid_hex,
-                pid: pid_hex,
-                format,
+            let blc_pref = match matched {
+                None => SelectedRgbBlcProfilePreference::NoMatchingProfile,
+                Some(profile) => {
+                    let preferred_blc = if profile.schema_version >= PROFILE_SCHEMA_VERSION_V3 {
+                        profile
+                            .capture
+                            .as_ref()
+                            .and_then(|capture| capture.preferred_rgb_blc)
+                    } else {
+                        None
+                    };
+                    match preferred_blc {
+                        None => SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
+                            vid: vid_hex,
+                            pid: pid_hex,
+                            schema_version: profile.schema_version,
+                        },
+                        Some(policy) if !profile_rgb_blc_enabled => {
+                            SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+                                vid: vid_hex,
+                                pid: pid_hex,
+                                policy,
+                            }
+                        }
+                        Some(policy) => SelectedRgbBlcProfilePreference::Active {
+                            vid: vid_hex,
+                            pid: pid_hex,
+                            policy,
+                        },
+                    }
+                }
             };
+            (schema_version, Some(format_pref), Some(blc_pref))
         }
-        let scope = profile
-            .capture
-            .as_ref()
-            .and_then(|capture| capture.preferred_rgb_bus_speed)
-            .unwrap_or_default();
-        if !scope.matches(sel.speed_millimbps) {
-            return SelectedRgbProfilePreference::BusSpeedMismatch {
-                vid: vid_hex,
-                pid: pid_hex,
-                format,
-                scope,
-                speed_millimbps: sel.speed_millimbps,
-            };
-        }
-        if !profile_rgb_format_enabled {
-            return SelectedRgbProfilePreference::SuppressedByEnv {
-                vid: vid_hex,
-                pid: pid_hex,
-                format,
-            };
-        }
-        SelectedRgbProfilePreference::Active {
-            vid: vid_hex,
-            pid: pid_hex,
-            format,
-            scope,
-        }
-    });
+    };
 
     CameraProfilesSummary {
         v1_count,
         v2_count,
+        v3_count,
         ignored,
         load_error: None,
         profile_rgb_format_enabled,
-        selected_rgb,
+        selected_schema_version,
+        selected_rgb: selected_rgb_pref,
+        profile_rgb_blc_enabled,
+        selected_rgb_blc,
     }
 }
 
@@ -983,7 +1220,7 @@ mod tests {
         assert!(loaded.ignored[0].reason.contains("artifact_sha256"));
         let _ = std::fs::remove_dir_all(&d1);
 
-        for bad_version in [0u32, 3u32] {
+        for bad_version in [0u32, 4u32] {
             let d2 = dir();
             write(
                 &d2,
@@ -1004,6 +1241,10 @@ mod tests {
                     .contains("unsupported schema_version"),
                 "unexpected reason for schema_version {bad_version}: {}",
                 loaded.ignored[0].reason
+            );
+            assert_eq!(
+                loaded.ignored[0].future_schema,
+                bad_version > PROFILE_SCHEMA_VERSION_V3
             );
             let _ = std::fs::remove_dir_all(&d2);
         }
@@ -1089,6 +1330,7 @@ mod tests {
                 preferred_rgb_format: Some(PreferredRgbFormat::Mjpg),
                 preferred_rgb_bus_speed: Some(BusSpeedScope::Usb2),
                 parallel_stream_start: Some(true),
+                preferred_rgb_blc: None,
             })
         );
         let p3 = loaded
@@ -1125,6 +1367,11 @@ mod tests {
                 "unknown bus speed value",
                 "[capture]\npreferred_rgb_format = \"MJPG\"\npreferred_rgb_bus_speed = \"usb4\"\n",
                 "rejected",
+            ),
+            (
+                "preferred_rgb_blc in schema v2",
+                "[capture]\npreferred_rgb_blc = \"zero\"\n",
+                "schema_version 3",
             ),
         ] {
             let d = dir();
@@ -1191,6 +1438,7 @@ mod tests {
             ResolvedCapturePreferences {
                 preferred_rgb_format: Some(*b"MJPG"),
                 parallel_stream_start: Some(true),
+                preferred_rgb_blc: None,
             }
         );
         assert_eq!(
@@ -1198,6 +1446,7 @@ mod tests {
             ResolvedCapturePreferences {
                 preferred_rgb_format: None,
                 parallel_stream_start: Some(true),
+                preferred_rgb_blc: None,
             }
         );
         assert_eq!(
@@ -1205,6 +1454,7 @@ mod tests {
             ResolvedCapturePreferences {
                 preferred_rgb_format: None,
                 parallel_stream_start: Some(true),
+                preferred_rgb_blc: None,
             }
         );
         // usb3 matches 5_000_000 and skips 480_000.
@@ -1213,6 +1463,7 @@ mod tests {
             ResolvedCapturePreferences {
                 preferred_rgb_format: Some(*b"NV12"),
                 parallel_stream_start: None,
+                preferred_rgb_blc: None,
             }
         );
         assert_eq!(
@@ -1316,11 +1567,11 @@ mod tests {
                 "[capture]\npreferred_rgb_format = \"MJPG\"\npreferred_rgb_bus_speed = \"any\"\n",
             ),
         );
-        // Future schema version 3: ignored as future data, not malformed.
+        // Future schema version 4: ignored as future data, not malformed.
         write(
             &d,
             "2222-3333.toml",
-            &valid_body("2222", "3333").replace("schema_version = 1", "schema_version = 3"),
+            &valid_body("2222", "3333").replace("schema_version = 1", "schema_version = 4"),
         );
         // Schema version 0 and noncanonical filename: malformed refusals.
         write(
@@ -1478,13 +1729,13 @@ mod tests {
     #[test]
     fn future_schema_version_with_new_fields_stays_future_data_while_broken_toml_is_malformed() {
         let d_future = dir();
-        // Realistic future schema v3 file carrying new top-level keys, new
+        // Realistic future schema v4 file carrying new top-level keys, new
         // [capture] keys, new enum values, and a brand-new section.
         write(
             &d_future,
             "04f2-b6bf.toml",
             &format!(
-                "schema_version = 3\n\
+                "schema_version = 4\n\
                  future_top_level_flag = true\n\
                  [identity]\n\
                  vid = \"04f2\"\n\
@@ -1497,7 +1748,7 @@ mod tests {
                  [capture]\n\
                  preferred_rgb_format = \"H264\"\n\
                  future_capture_knob = 42\n\
-                 [future_v3_section]\n\
+                 [future_v4_section]\n\
                  enabled = true\n",
                 "b".repeat(64)
             ),
@@ -1510,18 +1761,18 @@ mod tests {
         assert!(
             future_summary.ignored[0]
                 .reason
-                .contains("unsupported schema_version 3"),
+                .contains("unsupported schema_version 4"),
             "unexpected reason: {}",
             future_summary.ignored[0].reason
         );
         let _ = std::fs::remove_dir_all(&d_future);
 
-        // Broken TOML syntax claiming schema_version = 3 must stay malformed.
+        // Broken TOML syntax claiming schema_version = 4 must stay malformed.
         let d_broken = dir();
         write(
             &d_broken,
             "04f2-b6bf.toml",
-            "schema_version = 3\nbroken = [unterminated\n",
+            "schema_version = 4\nbroken = [unterminated\n",
         );
         let broken_summary = summarize_profiles_dir(&d_broken, None, true);
         assert_eq!(broken_summary.total_loaded(), 0);
@@ -1666,19 +1917,31 @@ mod tests {
                 preferred_rgb_format: Some(PreferredRgbFormat::Mjpg),
                 preferred_rgb_bus_speed: Some(BusSpeedScope::Usb2),
                 parallel_stream_start: Some(true),
+                preferred_rgb_blc: None,
             })
+        );
+
+        let v3_text = format!(
+            "{}[capture]\npreferred_rgb_blc = \"zero\"\n",
+            valid_body("5986", "2113").replace("schema_version = 1", "schema_version = 3")
+        );
+        let v3 = parse_profile_str("5986-2113.toml", &v3_text).expect("valid v3 profile");
+        assert_eq!(v3.schema_version, PROFILE_SCHEMA_VERSION_V3);
+        assert_eq!(
+            v3.preferred_rgb_blc(),
+            Some(irlume_common::RgbBlcPolicy::Zero)
         );
 
         let future_text = format!(
             "{}future_flag = true\n",
-            valid_body("04f2", "b6bf").replace("schema_version = 1", "schema_version = 3")
+            valid_body("04f2", "b6bf").replace("schema_version = 1", "schema_version = 4")
         );
         let future_err =
-            parse_profile_str("04f2-b6bf.toml", &future_text).expect_err("v3 must be refused");
+            parse_profile_str("04f2-b6bf.toml", &future_text).expect_err("v4 must be refused");
         assert!(future_err.future_schema);
         assert!(future_err
             .to_string()
-            .contains("unsupported schema_version 3"));
+            .contains("unsupported schema_version 4"));
 
         let oversized = "a".repeat((MAX_PROFILE_BYTES as usize) + 1);
         let size_err =
@@ -1706,5 +1969,238 @@ mod tests {
         let deep_err =
             parse_profile_str("04f2-b6bf.toml", &deep).expect_err("deep nesting must fail");
         assert!(!deep_err.future_schema);
+    }
+
+    #[test]
+    fn schema_v3_preferred_rgb_blc_accepts_symbolic_values_and_enforces_strict_gates() {
+        use irlume_common::RgbBlcPolicy;
+
+        let v3_base = |vid: &str, pid: &str| {
+            valid_body(vid, pid).replace("schema_version = 1", "schema_version = 3")
+        };
+
+        // Valid explicit symbolic values: boost, keep, zero (plus optional v2 fields).
+        for (raw, expected_enum, expected_policy) in [
+            ("boost", PreferredRgbBlc::Boost, RgbBlcPolicy::Boost),
+            ("keep", PreferredRgbBlc::Keep, RgbBlcPolicy::Keep),
+            ("zero", PreferredRgbBlc::Zero, RgbBlcPolicy::Zero),
+        ] {
+            let text = format!(
+                "{}[capture]\npreferred_rgb_format = \"MJPG\"\npreferred_rgb_bus_speed = \"usb2\"\npreferred_rgb_blc = \"{raw}\"\n",
+                v3_base("04f2", "b6bf")
+            );
+            let profile = parse_profile_str("04f2-b6bf.toml", &text)
+                .unwrap_or_else(|e| panic!("v3 {raw} must parse: {e}"));
+            assert_eq!(profile.schema_version, PROFILE_SCHEMA_VERSION_V3);
+            assert_eq!(
+                profile.capture.as_ref().and_then(|c| c.preferred_rgb_blc),
+                Some(expected_enum)
+            );
+            assert_eq!(expected_enum.as_str(), raw);
+            assert_eq!(RgbBlcPolicy::from(expected_enum), expected_policy);
+            assert_eq!(profile.preferred_rgb_blc(), Some(expected_policy));
+            assert_eq!(profile.preferred_rgb_format(480_000), Some(*b"MJPG"));
+
+            // preferred_rgb_blc resolves regardless of USB link speed.
+            for speed in [0u64, 480_000, 5_000_000] {
+                let resolved =
+                    resolve_capture_preferences(&[profile.clone()], 0x04f2, 0xb6bf, speed);
+                assert_eq!(resolved.preferred_rgb_blc(), Some(expected_policy));
+            }
+        }
+
+        // Schema v3 without [capture] or without preferred_rgb_blc loads cleanly with None.
+        let v3_bare = parse_profile_str("04f2-b6bf.toml", &v3_base("04f2", "b6bf"))
+            .expect("v3 without [capture] must parse");
+        assert_eq!(v3_bare.preferred_rgb_blc(), None);
+
+        // Reject ambiguous, no-op, boolean, integer, wrong-case, and unknown values/fields.
+        for (label, capture_block) in [
+            ("off", "[capture]\npreferred_rgb_blc = \"off\"\n"),
+            ("auto", "[capture]\npreferred_rgb_blc = \"auto\"\n"),
+            ("string zero", "[capture]\npreferred_rgb_blc = \"0\"\n"),
+            ("string one", "[capture]\npreferred_rgb_blc = \"1\"\n"),
+            ("raw int 0", "[capture]\npreferred_rgb_blc = 0\n"),
+            ("raw int 1", "[capture]\npreferred_rgb_blc = 1\n"),
+            ("bool false", "[capture]\npreferred_rgb_blc = false\n"),
+            ("uppercase", "[capture]\npreferred_rgb_blc = \"ZERO\"\n"),
+            (
+                "arbitrary string",
+                "[capture]\npreferred_rgb_blc = \"disable\"\n",
+            ),
+            (
+                "unknown key in v3 capture",
+                "[capture]\npreferred_rgb_blc = \"zero\"\nextra_key = 1\n",
+            ),
+            (
+                "unknown top-level key in v3",
+                "extra_top = true\n[capture]\npreferred_rgb_blc = \"zero\"\n",
+            ),
+        ] {
+            let err = parse_profile_str(
+                "04f2-b6bf.toml",
+                &format!("{}{capture_block}", v3_base("04f2", "b6bf")),
+            )
+            .expect_err(&format!("{label} must be rejected"));
+            assert!(!err.future_schema, "{label} must be malformed, not future");
+        }
+
+        // Reject preferred_rgb_blc in schema v1 and schema v2.
+        for ver in [1u32, 2u32] {
+            let doc = format!(
+                "{}[capture]\npreferred_rgb_blc = \"zero\"\n",
+                valid_body("04f2", "b6bf")
+                    .replace("schema_version = 1", &format!("schema_version = {ver}"))
+            );
+            let err = parse_profile_str("04f2-b6bf.toml", &doc)
+                .expect_err(&format!("v{ver} must reject preferred_rgb_blc"));
+            assert!(!err.future_schema);
+        }
+
+        // Enforce ADR-0023 §8 evidence gating on schema v3 preferred_rgb_blc.
+        let missing_evidence = "schema_version = 3\n\
+            [identity]\nvid = \"04f2\"\npid = \"b6bf\"\nmodel = \"Test\"\n\
+            [capture]\npreferred_rgb_blc = \"zero\"\n";
+        assert!(
+            !parse_profile_str("04f2-b6bf.toml", missing_evidence)
+                .expect_err("missing [evidence] must fail")
+                .future_schema
+        );
+
+        for bad_sha in [
+            "".to_string(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            format!("{}z", "a".repeat(63)),
+        ] {
+            let doc = format!(
+                "{}[capture]\npreferred_rgb_blc = \"zero\"\n",
+                v3_base("04f2", "b6bf").replace(&"a".repeat(64), &bad_sha)
+            );
+            let err = parse_profile_str("04f2-b6bf.toml", &doc)
+                .expect_err(&format!("bad sha256 {bad_sha:?} must fail"));
+            assert!(!err.future_schema);
+        }
+    }
+
+    #[test]
+    fn summarize_profiles_dir_with_controls_reports_v3_counts_and_blc_suppression() {
+        let d = dir();
+        let v3 = format!(
+            "{}[capture]\npreferred_rgb_format = \"MJPG\"\npreferred_rgb_bus_speed = \"usb2\"\npreferred_rgb_blc = \"zero\"\n",
+            valid_body("5986", "2113").replace("schema_version = 1", "schema_version = 3")
+        );
+        write(&d, "5986-2113.toml", &v3);
+        write(
+            &d,
+            "04f2-b6bf.toml",
+            &valid_body("04f2", "b6bf").replace("schema_version = 1", "schema_version = 2"),
+        );
+
+        let sel = SelectedRgbIdentity {
+            vid: 0x5986,
+            pid: 0x2113,
+            speed_millimbps: 480_000,
+            brio_concurrent_quirk: false,
+        };
+        let active = summarize_profiles_dir_with_controls(&d, Some(sel), true, true);
+        assert_eq!(active.v1_count, 0);
+        assert_eq!(active.v2_count, 1);
+        assert_eq!(active.v3_count, 1);
+        assert_eq!(active.total_loaded(), 2);
+        assert_eq!(
+            active.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V3)
+        );
+        assert!(active.profile_rgb_blc_enabled);
+        assert_eq!(
+            active.selected_rgb_blc,
+            Some(SelectedRgbBlcProfilePreference::Active {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                policy: PreferredRgbBlc::Zero,
+            })
+        );
+
+        let suppressed = summarize_profiles_dir_with_controls(&d, Some(sel), true, false);
+        assert_eq!(
+            suppressed.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V3)
+        );
+        assert!(!suppressed.profile_rgb_blc_enabled);
+        assert_eq!(
+            suppressed.selected_rgb_blc,
+            Some(SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                policy: PreferredRgbBlc::Zero,
+            })
+        );
+
+        // Matched v2 profile reports NoRgbBlcPreference and selected_schema_version == Some(2).
+        let v2_sel = SelectedRgbIdentity {
+            vid: 0x04f2,
+            pid: 0xb6bf,
+            speed_millimbps: 480_000,
+            brio_concurrent_quirk: false,
+        };
+        let v2_summary = summarize_profiles_dir_with_controls(&d, Some(v2_sel), true, true);
+        assert_eq!(
+            v2_summary.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V2)
+        );
+        assert_eq!(
+            v2_summary.selected_rgb_blc,
+            Some(SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
+                vid: "04f2".into(),
+                pid: "b6bf".into(),
+                schema_version: PROFILE_SCHEMA_VERSION_V2,
+            })
+        );
+
+        // No camera or unmatched camera yields selected_schema_version == None.
+        let none_summary = summarize_profiles_dir_with_controls(&d, None, true, true);
+        assert_eq!(none_summary.selected_schema_version, None);
+        let unmatched_sel = SelectedRgbIdentity {
+            vid: 0x9999,
+            pid: 0x8888,
+            speed_millimbps: 480_000,
+            brio_concurrent_quirk: false,
+        };
+        let unmatched = summarize_profiles_dir_with_controls(&d, Some(unmatched_sel), true, true);
+        assert_eq!(unmatched.selected_schema_version, None);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn profile_rgb_blc_env_and_settings_conf_rollback_valve_work_under_lock() {
+        assert!(profile_rgb_blc_enabled_from_env(None));
+        assert!(profile_rgb_blc_enabled_from_env(Some("")));
+        assert!(profile_rgb_blc_enabled_from_env(Some("1")));
+        assert!(profile_rgb_blc_enabled_from_env(Some("auto")));
+        assert!(profile_rgb_blc_enabled_from_env(Some("false")));
+        assert!(!profile_rgb_blc_enabled_from_env(Some("0")));
+        assert!(!profile_rgb_blc_enabled_from_env(Some(" 0 \n")));
+        assert!(!profile_rgb_blc_enabled_from_env(Some("ignore")));
+        assert!(!profile_rgb_blc_enabled_from_env(Some(" IGNORE ")));
+
+        let _lock = crate::testenv::env_lock();
+        let cfg = crate::testenv::empty_config_dir();
+        let _unset = crate::testenv::EnvGuard::unset(PROFILE_RGB_BLC_ENV);
+        assert!(profile_rgb_blc_enabled());
+
+        std::fs::write(cfg.path().join("settings.conf"), "profile_rgb_blc=ignore\n").unwrap();
+        assert!(!profile_rgb_blc_enabled());
+
+        let _env_auto = crate::testenv::EnvGuard::set(PROFILE_RGB_BLC_ENV, "auto");
+        assert!(profile_rgb_blc_enabled());
+
+        let _env_zero = crate::testenv::EnvGuard::set(PROFILE_RGB_BLC_ENV, "0");
+        assert!(!profile_rgb_blc_enabled());
+
+        let _env_ignore = crate::testenv::EnvGuard::set(PROFILE_RGB_BLC_ENV, "ignore");
+        assert!(!profile_rgb_blc_enabled());
     }
 }

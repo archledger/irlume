@@ -282,13 +282,16 @@ impl Probes {
                 || std::path::Path::new("/etc/apparmor.d/usr.local.bin.irlumed").exists(),
             handoffs: crate::pamwire::keyring_handoff_warnings(),
         };
-        let (profile_rgb_enabled, disable_reason) =
-            crate::doctor::resolve_profile_rgb_format_for_doctor();
-        let profiles_summary =
-            irlume_camera::camera_profiles_summary_with_enabled(rgb_dev, profile_rgb_enabled);
-        let camera_profiles = Some(crate::doctor::format_camera_profiles_summary_with_reason(
+        let (profile_rgb_enabled, profile_rgb_blc_enabled, profile_ctx) =
+            crate::doctor::resolve_camera_profiles_for_doctor();
+        let profiles_summary = irlume_camera::camera_profiles_summary_with_controls(
+            rgb_dev,
+            profile_rgb_enabled,
+            profile_rgb_blc_enabled,
+        );
+        let camera_profiles = Some(crate::doctor::format_camera_profiles_summary_with_context(
             &profiles_summary,
-            disable_reason,
+            profile_ctx,
         ));
         let smbios_shutter = irlume_camera::smbios_camera_shutter();
         let mipi_advisories = Self::passive_mipi_advisories();

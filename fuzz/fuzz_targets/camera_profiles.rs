@@ -1,7 +1,7 @@
 #![no_main]
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
-//! The strict schema v1/v2 camera profile TOML parser
+//! The strict schema v1/v2/v3 camera profile TOML parser
 //! (`crates/irlume-camera/src/profiles.rs`, ADR-0023, ADR-0045 Phase 2).
 //!
 //! `irlumed` loads camera profiles at startup as root. Arbitrary UTF-8 inputs
@@ -12,6 +12,7 @@
 use irlume_camera::profiles::{
     parse_profile_str, resolve_capture_preferences, ResolvedCapturePreferences, MAX_PROFILE_BYTES,
     MAX_STRING_BYTES, PROFILE_SCHEMA_VERSION_V1, PROFILE_SCHEMA_VERSION_V2,
+    PROFILE_SCHEMA_VERSION_V3,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -25,7 +26,7 @@ fn check_parse(file_name: &str, text: &str) {
             assert!(text.len() as u64 <= MAX_PROFILE_BYTES);
             assert!(matches!(
                 profile.schema_version,
-                PROFILE_SCHEMA_VERSION_V1 | PROFILE_SCHEMA_VERSION_V2
+                PROFILE_SCHEMA_VERSION_V1 | PROFILE_SCHEMA_VERSION_V2 | PROFILE_SCHEMA_VERSION_V3
             ));
             assert_eq!(
                 file_name,
@@ -50,6 +51,9 @@ fn check_parse(file_name: &str, text: &str) {
                 assert!(profile.capture.is_none());
             }
             if let Some(capture) = profile.capture.as_ref() {
+                if profile.schema_version < PROFILE_SCHEMA_VERSION_V3 {
+                    assert!(capture.preferred_rgb_blc.is_none());
+                }
                 if capture.preferred_rgb_bus_speed.is_some() {
                     assert!(capture.preferred_rgb_format.is_some());
                 }
@@ -69,6 +73,13 @@ fn check_parse(file_name: &str, text: &str) {
                 if profiles[0].schema_version == PROFILE_SCHEMA_VERSION_V1 {
                     assert_eq!(resolved, ResolvedCapturePreferences::default());
                 }
+                assert_ne!(
+                    resolved.preferred_rgb_blc(),
+                    Some(irlume_common::RgbBlcPolicy::Auto)
+                );
+                if profiles[0].schema_version < PROFILE_SCHEMA_VERSION_V3 {
+                    assert!(resolved.preferred_rgb_blc().is_none());
+                }
             }
         }
         Err(err) => {
@@ -85,7 +96,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    // Canonical filename path: drives TOML parsing, schema v1/v2 validation,
+    // Canonical filename path: drives TOML parsing, schema v1/v2/v3 validation,
     // future-schema detection, field bounds, and preference resolution.
     check_parse("04f2-b6bf.toml", text);
 

@@ -633,19 +633,94 @@ impl ProfileRgbFormatDisableReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileRgbBlcDisableReason {
+    EnvZero,
+    EnvIgnore,
+    DaemonEnvOverride,
+    SettingsConf,
+    UnsupportedByRunningDaemon,
+    UnverifiedUnreadableSettings,
+}
+
+impl ProfileRgbBlcDisableReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::EnvZero => "IRLUME_PROFILE_RGB_BLC=0",
+            Self::EnvIgnore => "IRLUME_PROFILE_RGB_BLC=ignore",
+            Self::DaemonEnvOverride => "IRLUME_PROFILE_RGB_BLC=0/ignore",
+            Self::SettingsConf => "settings.conf profile_rgb_blc=ignore",
+            Self::UnsupportedByRunningDaemon => {
+                "not applied by running irlumed (older daemon ignores schema v3 profiles)"
+            }
+            Self::UnverifiedUnreadableSettings => {
+                "policy state unverified (settings.conf unreadable)"
+            }
+        }
+    }
+}
+
+/// Higher-precedence RGB BLC overrides (`rgb_blc=0` kill switch or explicit
+/// `rgb_blc_policy` in env or `settings.conf`) or unverified unreadable
+/// settings that prevent asserting a matched `cameras.d` schema-v3
+/// `[capture].preferred_rgb_blc` preference applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProfileRgbBlcPrecedenceOverride {
+    #[default]
+    None,
+    KillSwitchEnv,
+    KillSwitchSettingsConf,
+    PolicyEnv(irlume_common::RgbBlcPolicy),
+    PolicySettingsConf(irlume_common::RgbBlcPolicy),
+    UnverifiedUnreadableSettings,
+}
+
+/// Observed runtime context used by `doctor` and TUI Diagnostics to attribute
+/// `cameras.d` RGB format and RGB BLC profile suppression accurately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CameraProfilesDoctorContext {
+    pub(crate) format_disable_reason: ProfileRgbFormatDisableReason,
+    pub(crate) blc_disable_reason: ProfileRgbBlcDisableReason,
+    pub(crate) blc_override: ProfileRgbBlcPrecedenceOverride,
+}
+
+impl Default for CameraProfilesDoctorContext {
+    fn default() -> Self {
+        Self {
+            format_disable_reason: ProfileRgbFormatDisableReason::Env,
+            blc_disable_reason: ProfileRgbBlcDisableReason::EnvZero,
+            blc_override: ProfileRgbBlcPrecedenceOverride::None,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn format_camera_profiles_summary(
     summary: &irlume_camera::profiles::CameraProfilesSummary,
 ) -> (crate::doctor_report::State, String) {
-    format_camera_profiles_summary_with_reason(summary, ProfileRgbFormatDisableReason::Env)
+    format_camera_profiles_summary_with_context(summary, CameraProfilesDoctorContext::default())
 }
 
+#[cfg(test)]
 pub(crate) fn format_camera_profiles_summary_with_reason(
     summary: &irlume_camera::profiles::CameraProfilesSummary,
     disable_reason: ProfileRgbFormatDisableReason,
 ) -> (crate::doctor_report::State, String) {
+    format_camera_profiles_summary_with_context(
+        summary,
+        CameraProfilesDoctorContext {
+            format_disable_reason: disable_reason,
+            ..CameraProfilesDoctorContext::default()
+        },
+    )
+}
+
+pub(crate) fn format_camera_profiles_summary_with_context(
+    summary: &irlume_camera::profiles::CameraProfilesSummary,
+    ctx: CameraProfilesDoctorContext,
+) -> (crate::doctor_report::State, String) {
     use crate::doctor_report::State;
-    use irlume_camera::profiles::SelectedRgbProfilePreference;
+    use irlume_camera::profiles::{SelectedRgbBlcProfilePreference, SelectedRgbProfilePreference};
 
     if let Some(error) = &summary.load_error {
         return (
@@ -669,10 +744,11 @@ pub(crate) fn format_camera_profiles_summary_with_reason(
         parts.push("0 loaded".to_string());
     } else {
         parts.push(format!(
-            "{} loaded ({} v1, {} v2)",
+            "{} loaded ({} v1, {} v2, {} v3)",
             summary.total_loaded(),
             summary.v1_count,
             summary.v2_count,
+            summary.v3_count,
         ));
     }
 
@@ -702,7 +778,47 @@ pub(crate) fn format_camera_profiles_summary_with_reason(
         parts.push(ignored_part);
     }
 
+    // An older running daemon predating `profile_rgb_blc` rejects the entire
+    // schema-v3 TOML file (not just `preferred_rgb_blc`), so never attribute
+    // `preferred_rgb_format` from a schema-v3+ file as active on it. Schema v2
+    // profiles remain active when `profile_rgb_format` is enabled.
+    let older_daemon_v3_version =
+        if ctx.blc_disable_reason == ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon {
+            summary.selected_schema_version.filter(|&v| v >= 3)
+        } else {
+            None
+        };
+
     match &summary.selected_rgb {
+        Some(
+            SelectedRgbProfilePreference::Active {
+                vid, pid, format, ..
+            }
+            | SelectedRgbProfilePreference::SuppressedByEnv { vid, pid, format }
+            | SelectedRgbProfilePreference::BrioQuirkPreserved { vid, pid, format }
+            | SelectedRgbProfilePreference::BusSpeedMismatch {
+                vid, pid, format, ..
+            },
+        ) if older_daemon_v3_version.is_some() => {
+            let ver = older_daemon_v3_version.unwrap_or(3);
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} v{ver} preference {} {}",
+                format.as_str(),
+                ctx.blc_disable_reason.label(),
+            ));
+        }
+        Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
+            vid,
+            pid,
+            schema_version,
+        }) if ctx.blc_disable_reason == ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon
+            && *schema_version >= 3 =>
+        {
+            parts.push(format!(
+                "RGB format source: default (profile {vid}:{pid} v{schema_version} {})",
+                ctx.blc_disable_reason.label(),
+            ));
+        }
         Some(SelectedRgbProfilePreference::Active {
             vid,
             pid,
@@ -718,7 +834,7 @@ pub(crate) fn format_camera_profiles_summary_with_reason(
                 "RGB format source: profile {vid}:{pid} preference {} suppressed by \
                  {} (using standard/USB 2.0 order)",
                 format.as_str(),
-                disable_reason.label(),
+                ctx.format_disable_reason.label(),
             ));
         }
         Some(SelectedRgbProfilePreference::BrioQuirkPreserved { vid, pid, format }) => {
@@ -766,7 +882,7 @@ pub(crate) fn format_camera_profiles_summary_with_reason(
             } else {
                 parts.push(format!(
                     "RGB format source: default (no matching profile; {})",
-                    disable_reason.label(),
+                    ctx.format_disable_reason.label(),
                 ));
             }
         }
@@ -774,8 +890,119 @@ pub(crate) fn format_camera_profiles_summary_with_reason(
             if !summary.profile_rgb_format_enabled {
                 parts.push(format!(
                     "{} (schema v2 preferred_rgb_format disabled)",
-                    disable_reason.label(),
+                    ctx.format_disable_reason.label(),
                 ));
+            }
+        }
+    }
+
+    match &summary.selected_rgb_blc {
+        Some(SelectedRgbBlcProfilePreference::Active { vid, pid, policy })
+        | Some(SelectedRgbBlcProfilePreference::SuppressedByRollbackValve { vid, pid, policy }) => {
+            match ctx.blc_override {
+                ProfileRgbBlcPrecedenceOverride::KillSwitchEnv => parts.push(format!(
+                    "RGB BLC source: profile {vid}:{pid} preference {} suppressed by \
+                     IRLUME_RGB_BLC=0 (using keep)",
+                    policy.as_str(),
+                )),
+                ProfileRgbBlcPrecedenceOverride::KillSwitchSettingsConf => parts.push(format!(
+                    "RGB BLC source: profile {vid}:{pid} preference {} suppressed by \
+                     settings.conf rgb_blc=0 (using keep)",
+                    policy.as_str(),
+                )),
+                ProfileRgbBlcPrecedenceOverride::PolicyEnv(effective) => parts.push(format!(
+                    "RGB BLC source: profile {vid}:{pid} preference {} suppressed by \
+                     IRLUME_RGB_BLC_POLICY={}",
+                    policy.as_str(),
+                    effective.as_str(),
+                )),
+                ProfileRgbBlcPrecedenceOverride::PolicySettingsConf(effective) => {
+                    parts.push(format!(
+                        "RGB BLC source: profile {vid}:{pid} preference {} suppressed by \
+                         settings.conf rgb_blc_policy={}",
+                        policy.as_str(),
+                        effective.as_str(),
+                    ));
+                }
+                ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings => {
+                    parts.push(format!(
+                        "RGB BLC source: profile {vid}:{pid} preference {} unverified \
+                         (settings.conf unreadable; cannot determine effective BLC policy)",
+                        policy.as_str(),
+                    ));
+                }
+                ProfileRgbBlcPrecedenceOverride::None => {
+                    if !summary.profile_rgb_blc_enabled
+                        || matches!(
+                            summary.selected_rgb_blc,
+                            Some(SelectedRgbBlcProfilePreference::SuppressedByRollbackValve { .. })
+                        )
+                    {
+                        match ctx.blc_disable_reason {
+                            ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon => {
+                                parts.push(format!(
+                                    "RGB BLC source: profile {vid}:{pid} preference {} {}",
+                                    policy.as_str(),
+                                    ctx.blc_disable_reason.label(),
+                                ));
+                            }
+                            ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings => {
+                                parts.push(format!(
+                                    "RGB BLC source: profile {vid}:{pid} preference {} unverified \
+                                     (settings.conf unreadable; cannot determine effective BLC policy)",
+                                    policy.as_str(),
+                                ));
+                            }
+                            ProfileRgbBlcDisableReason::EnvZero
+                            | ProfileRgbBlcDisableReason::EnvIgnore
+                            | ProfileRgbBlcDisableReason::DaemonEnvOverride
+                            | ProfileRgbBlcDisableReason::SettingsConf => {
+                                parts.push(format!(
+                                    "RGB BLC source: profile {vid}:{pid} preference {} suppressed by \
+                                     {} (using compiled auto)",
+                                    policy.as_str(),
+                                    ctx.blc_disable_reason.label(),
+                                ));
+                            }
+                        }
+                    } else {
+                        parts.push(format!(
+                            "RGB BLC source: profile {vid}:{pid} prefers {}",
+                            policy.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+        Some(SelectedRgbBlcProfilePreference::NoRgbBlcPreference { .. })
+        | Some(SelectedRgbBlcProfilePreference::NoMatchingProfile)
+        | None => {
+            if !summary.profile_rgb_blc_enabled {
+                match ctx.blc_disable_reason {
+                    ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon => {
+                        parts.push(
+                            "running irlumed predates profile_rgb_blc (older daemon ignores \
+                             schema v3 profiles)"
+                                .to_string(),
+                        );
+                    }
+                    ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings => {
+                        parts.push(
+                            "schema v3 preferred_rgb_blc status unverified (settings.conf \
+                             unreadable)"
+                                .to_string(),
+                        );
+                    }
+                    ProfileRgbBlcDisableReason::EnvZero
+                    | ProfileRgbBlcDisableReason::EnvIgnore
+                    | ProfileRgbBlcDisableReason::DaemonEnvOverride
+                    | ProfileRgbBlcDisableReason::SettingsConf => {
+                        parts.push(format!(
+                            "{} (schema v3 preferred_rgb_blc disabled)",
+                            ctx.blc_disable_reason.label(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -799,55 +1026,226 @@ pub(crate) fn record_camera_profiles_check(
     report: &mut crate::doctor_report::Report,
     summary: &irlume_camera::profiles::CameraProfilesSummary,
 ) {
-    record_camera_profiles_check_with_reason(report, summary, ProfileRgbFormatDisableReason::Env);
+    record_camera_profiles_check_with_context(
+        report,
+        summary,
+        CameraProfilesDoctorContext::default(),
+    );
 }
 
-fn record_camera_profiles_check_with_reason(
+fn record_camera_profiles_check_with_context(
     report: &mut crate::doctor_report::Report,
     summary: &irlume_camera::profiles::CameraProfilesSummary,
-    disable_reason: ProfileRgbFormatDisableReason,
+    ctx: CameraProfilesDoctorContext,
 ) {
-    let (state, detail) = format_camera_profiles_summary_with_reason(summary, disable_reason);
+    let (state, detail) = format_camera_profiles_summary_with_context(summary, ctx);
     dout!(report, "{}", format_camera_profiles_line(state, &detail));
     report.check_detail("camera-profiles", state, detail);
 }
 
-pub(crate) fn resolve_profile_rgb_format_for_doctor() -> (bool, ProfileRgbFormatDisableReason) {
-    use irlume_common::settings::{self, SettingKey, SettingSource};
+pub(crate) fn resolve_camera_profiles_from_snapshot(
+    snapshot: &irlume_common::SettingsSnapshot,
+    origin: irlume_common::client::SettingsOrigin,
+) -> (bool, bool, CameraProfilesDoctorContext) {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{
+        self, RgbBlcPolicy, SettingKey, SettingSource, SettingsFileState,
+    };
 
-    if settings::active_env_var(SettingKey::ProfileRgbFormat).is_some() {
-        return (
-            settings::profile_rgb_format_enabled(),
-            ProfileRgbFormatDisableReason::Env,
-        );
-    }
-    let (snapshot, _) = crate::preferences::observed_settings();
-    if let Some(obs) = snapshot.get(SettingKey::ProfileRgbFormat) {
-        if obs.effective_value.as_deref() == Some("ignore") {
-            let reason = if obs.source == SettingSource::EnvOverride {
-                ProfileRgbFormatDisableReason::Env
+    // When `irlumed` answered `SettingsStatus`, its observed snapshot is
+    // authoritative: invoking-shell environment variables must never mask the
+    // running daemon's systemd drop-in or `settings.conf` state. Fall back to
+    // local shell overrides only when `irlumed` is unavailable or older.
+    let use_local_env = origin != SettingsOrigin::Daemon;
+    let file_unreadable = matches!(
+        snapshot.file_state,
+        SettingsFileState::Unreadable | SettingsFileState::Unknown
+    );
+
+    let (profile_rgb_format_enabled, format_disable_reason) =
+        if use_local_env && settings::active_env_var(SettingKey::ProfileRgbFormat).is_some() {
+            (
+                settings::profile_rgb_format_enabled(),
+                ProfileRgbFormatDisableReason::Env,
+            )
+        } else if let Some(obs) = snapshot.get(SettingKey::ProfileRgbFormat) {
+            if obs.effective_value.as_deref() == Some("ignore") {
+                let reason = if obs.source == SettingSource::EnvOverride {
+                    ProfileRgbFormatDisableReason::Env
+                } else {
+                    ProfileRgbFormatDisableReason::SettingsConf
+                };
+                (false, reason)
             } else {
-                ProfileRgbFormatDisableReason::SettingsConf
-            };
-            return (false, reason);
-        }
+                (true, ProfileRgbFormatDisableReason::Env)
+            }
+        } else {
+            (true, ProfileRgbFormatDisableReason::Env)
+        };
+
+    let local_blc_env = if use_local_env {
+        std::env::var_os("IRLUME_PROFILE_RGB_BLC")
+    } else {
+        None
+    };
+    let (profile_rgb_blc_enabled, blc_disable_reason) =
+        if origin == SettingsOrigin::LocalOlderDaemon {
+            (
+                false,
+                ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon,
+            )
+        } else if let Some(raw) = local_blc_env {
+            if let Some(trimmed) = raw.to_str().map(str::trim) {
+                if trimmed == "0" {
+                    (false, ProfileRgbBlcDisableReason::EnvZero)
+                } else if trimmed.eq_ignore_ascii_case("ignore") {
+                    (false, ProfileRgbBlcDisableReason::EnvIgnore)
+                } else {
+                    (true, ProfileRgbBlcDisableReason::EnvZero)
+                }
+            } else {
+                (true, ProfileRgbBlcDisableReason::EnvZero)
+            }
+        } else if let Some(obs) = snapshot.get(SettingKey::ProfileRgbBlc) {
+            if matches!(
+                obs.source,
+                SettingSource::Unreadable | SettingSource::Unknown
+            ) {
+                (
+                    false,
+                    ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings,
+                )
+            } else if obs.effective_value.as_deref() == Some("ignore") {
+                let reason = if obs.source == SettingSource::EnvOverride {
+                    if origin == SettingsOrigin::Daemon {
+                        ProfileRgbBlcDisableReason::DaemonEnvOverride
+                    } else {
+                        ProfileRgbBlcDisableReason::EnvIgnore
+                    }
+                } else {
+                    ProfileRgbBlcDisableReason::SettingsConf
+                };
+                (false, reason)
+            } else {
+                (true, ProfileRgbBlcDisableReason::EnvZero)
+            }
+        } else if origin == SettingsOrigin::Daemon {
+            // A running daemon answering `SettingsStatus` without a
+            // `profile_rgb_blc` entry predates schema v3 BLC profiles.
+            (
+                false,
+                ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon,
+            )
+        } else if file_unreadable {
+            (
+                false,
+                ProfileRgbBlcDisableReason::UnverifiedUnreadableSettings,
+            )
+        } else {
+            (true, ProfileRgbBlcDisableReason::EnvZero)
+        };
+
+    enum Tier1State {
+        Enabled,
+        KillSwitch(ProfileRgbBlcPrecedenceOverride),
+        Unverified,
     }
-    (true, ProfileRgbFormatDisableReason::Env)
+
+    let tier1 = if use_local_env && settings::active_env_var(SettingKey::RgbBlc).is_some() {
+        if !settings::rgb_blc_enabled() {
+            Tier1State::KillSwitch(ProfileRgbBlcPrecedenceOverride::KillSwitchEnv)
+        } else {
+            Tier1State::Enabled
+        }
+    } else if let Some(obs) = snapshot.get(SettingKey::RgbBlc) {
+        if matches!(
+            obs.source,
+            SettingSource::Unreadable | SettingSource::Unknown
+        ) {
+            Tier1State::Unverified
+        } else if obs.effective_value.as_deref() == Some("0") {
+            Tier1State::KillSwitch(if obs.source == SettingSource::EnvOverride {
+                ProfileRgbBlcPrecedenceOverride::KillSwitchEnv
+            } else {
+                ProfileRgbBlcPrecedenceOverride::KillSwitchSettingsConf
+            })
+        } else {
+            Tier1State::Enabled
+        }
+    } else if file_unreadable {
+        Tier1State::Unverified
+    } else {
+        Tier1State::Enabled
+    };
+
+    let blc_override = match tier1 {
+        Tier1State::KillSwitch(kill) => kill,
+        Tier1State::Unverified => ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings,
+        Tier1State::Enabled => {
+            if use_local_env && settings::active_env_var(SettingKey::RgbBlcPolicy).is_some() {
+                ProfileRgbBlcPrecedenceOverride::PolicyEnv(settings::rgb_blc_policy())
+            } else if let Some(obs) = snapshot.get(SettingKey::RgbBlcPolicy) {
+                match obs.source {
+                    SettingSource::EnvOverride => ProfileRgbBlcPrecedenceOverride::PolicyEnv(
+                        obs.effective_value
+                            .as_deref()
+                            .and_then(RgbBlcPolicy::parse)
+                            .unwrap_or(RgbBlcPolicy::Auto),
+                    ),
+                    SettingSource::File => obs
+                        .effective_value
+                        .as_deref()
+                        .and_then(RgbBlcPolicy::parse)
+                        .map_or(
+                            ProfileRgbBlcPrecedenceOverride::None,
+                            ProfileRgbBlcPrecedenceOverride::PolicySettingsConf,
+                        ),
+                    SettingSource::Unreadable | SettingSource::Unknown => {
+                        ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings
+                    }
+                    _ => ProfileRgbBlcPrecedenceOverride::None,
+                }
+            } else if file_unreadable {
+                ProfileRgbBlcPrecedenceOverride::UnverifiedUnreadableSettings
+            } else {
+                ProfileRgbBlcPrecedenceOverride::None
+            }
+        }
+    };
+
+    (
+        profile_rgb_format_enabled,
+        profile_rgb_blc_enabled,
+        CameraProfilesDoctorContext {
+            format_disable_reason,
+            blc_disable_reason,
+            blc_override,
+        },
+    )
+}
+
+pub(crate) fn resolve_camera_profiles_for_doctor() -> (bool, bool, CameraProfilesDoctorContext) {
+    let (snapshot, origin) = crate::preferences::observed_settings();
+    resolve_camera_profiles_from_snapshot(&snapshot, origin)
 }
 
 /// Passive summary of shipped `/usr/share/irlume/cameras.d` profiles and any
-/// matching schema v2 RGB format preference for the selected RGB node. Always
-/// emits `camera-profiles` without opening `/dev/video*` (ADR-0023 §8,
-/// ADR-0045 Phase 2).
+/// matching schema v2 RGB format and schema v3 RGB BLC preferences for the
+/// selected RGB node. Always emits `camera-profiles` without opening
+/// `/dev/video*` (ADR-0023 §8, ADR-0045 Phase 2).
 pub(crate) fn selected_camera_profiles_check(
     report: &mut crate::doctor_report::Report,
     pair: Option<&(String, String)>,
 ) {
     let rgb_node = pair.map(|(rgb, _)| rgb.as_str());
-    let (profile_rgb_format_enabled, disable_reason) = resolve_profile_rgb_format_for_doctor();
-    let summary =
-        irlume_camera::camera_profiles_summary_with_enabled(rgb_node, profile_rgb_format_enabled);
-    record_camera_profiles_check_with_reason(report, &summary, disable_reason);
+    let (profile_rgb_format_enabled, profile_rgb_blc_enabled, ctx) =
+        resolve_camera_profiles_for_doctor();
+    let summary = irlume_camera::camera_profiles_summary_with_controls(
+        rgb_node,
+        profile_rgb_format_enabled,
+        profile_rgb_blc_enabled,
+    );
+    record_camera_profiles_check_with_context(report, &summary, ctx);
 }
 
 /// One pass over the machine. Prints the human report or stays silent and

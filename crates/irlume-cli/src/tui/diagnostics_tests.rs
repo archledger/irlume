@@ -1494,3 +1494,62 @@ fn the_daemon_row_names_the_socket_actually_probed() {
         d.detail
     );
 }
+
+#[test]
+fn camera_profiles_row_stays_ok_on_future_schema_info_and_warns_on_malformed() {
+    use irlume_camera::profiles::{CameraProfilesSummary, IgnoredProfileSummary};
+
+    let mut app = test_app();
+    let future_only = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        v3_count: 1,
+        ignored: vec![IgnoredProfileSummary {
+            file_name: "1234-5678.toml".into(),
+            reason: "unsupported schema_version 4 (loader supports 1, 2, or 3)".into(),
+            future_schema: true,
+        }],
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_schema_version: None,
+        selected_rgb: None,
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
+    };
+    app.probes.camera_profiles = Some(crate::doctor::format_camera_profiles_summary(&future_only));
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "Camera profiles")
+        .expect("Camera profiles row for future-schema Info");
+    assert_eq!(row.sev, Sev::Ok, "future schema_version must stay Sev::Ok");
+    assert!(matches!(row.fix, Fix::None), "Info row must offer Fix::None");
+    assert!(
+        row.detail.contains("1234-5678.toml") && row.detail.contains("1 v3"),
+        "{}",
+        row.detail
+    );
+
+    let malformed = CameraProfilesSummary {
+        ignored: vec![IgnoredProfileSummary {
+            file_name: "bad.toml".into(),
+            reason: "unknown field `bogus`".into(),
+            future_schema: false,
+        }],
+        ..future_only
+    };
+    app.probes.camera_profiles = Some(crate::doctor::format_camera_profiles_summary(&malformed));
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "Camera profiles")
+        .expect("Camera profiles row for malformed Warn");
+    assert_eq!(row.sev, Sev::Warn, "malformed profile must switch to Sev::Warn");
+    assert!(
+        matches!(&row.fix, Fix::Manual(msg) if msg.contains("/usr/share/irlume/cameras.d") && msg.contains("irlume doctor")),
+        "malformed profile must carry manual remediation"
+    );
+    assert!(row.detail.contains("bad.toml"), "{}", row.detail);
+}

@@ -150,6 +150,13 @@ impl DualStreamBrightnessTracker {
         self.ir.clear();
     }
 
+    /// Clear only the raw IR brightness window after a proactive Round-1 IR
+    /// Face-AE ROI write so pre-ROI IR samples do not mix with post-ROI IR
+    /// exposure while preserving untouched RGB observations.
+    pub(crate) fn clear_ir(&mut self) {
+        self.ir.clear();
+    }
+
     /// Maximum population sigma across streams that hold at least
     /// [`FACE_BRIGHTNESS_MIN_SAMPLES`] observations.
     #[must_use]
@@ -251,6 +258,53 @@ mod tests {
         tracker.clear();
         assert_eq!(tracker.max_sigma(), None);
         assert!(!tracker.is_oscillating());
+    }
+
+    #[test]
+    fn dual_stream_tracker_clear_ir_drops_ir_samples_while_preserving_rgb_oscillation() {
+        // 1. Pre-ROI IR oscillation is cleared by clear_ir() while steady RGB
+        //    observations remain intact and do not falsely trigger oscillation.
+        let mut ir_spike = DualStreamBrightnessTracker::default();
+        for (rgb, ir) in [(120.0, 245.0), (122.0, 110.0), (121.0, 112.0)] {
+            ir_spike.observe(SampleFaceBrightness {
+                rgb: Some(rgb),
+                raw_ir: Some(ir),
+            });
+        }
+        assert!(ir_spike.is_oscillating());
+        ir_spike.clear_ir();
+        assert_eq!(ir_spike.ir.len(), 0);
+        assert_eq!(ir_spike.rgb.len(), 3);
+        assert_eq!(ir_spike.ir.population_sigma(), None);
+        assert!(ir_spike.rgb.population_sigma().is_some());
+        assert!(!ir_spike.is_oscillating());
+
+        // Subsequent steady post-ROI IR samples accumulate from zero without
+        // mixing with the cleared pre-ROI 245.0 spike.
+        for ir in [114.0, 116.0] {
+            ir_spike.observe(SampleFaceBrightness {
+                rgb: None,
+                raw_ir: Some(ir),
+            });
+        }
+        assert_eq!(ir_spike.ir.len(), 2);
+        assert_eq!(ir_spike.ir.population_sigma(), None);
+        assert!(!ir_spike.is_oscillating());
+
+        // 2. Oscillating RGB samples remain oscillating after clear_ir().
+        let mut rgb_osc = DualStreamBrightnessTracker::default();
+        for (rgb, ir) in [(80.0, 90.0), (150.0, 170.0), (230.0, 250.0)] {
+            rgb_osc.observe(SampleFaceBrightness {
+                rgb: Some(rgb),
+                raw_ir: Some(ir),
+            });
+        }
+        let rgb_sigma_before = rgb_osc.rgb.population_sigma().expect("rgb sigma");
+        rgb_osc.clear_ir();
+        assert_eq!(rgb_osc.ir.len(), 0);
+        assert_eq!(rgb_osc.rgb.len(), 3);
+        assert_eq!(rgb_osc.max_sigma(), Some(rgb_sigma_before));
+        assert!(rgb_osc.is_oscillating());
     }
 
     #[test]

@@ -2353,9 +2353,17 @@ mod tests {
         use irlume_common::diagnostics::{IrFaceRoiTraceOutcome, TraceStage};
         let roi_event = TraceEventKind::IrFaceRoi {
             outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: false,
             settle_ir_frames: Some(24),
             settle_lit_frames: Some(12),
             settle_rgb_frames: Some(9),
+        };
+        let proactive_roi_event = TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: true,
+            settle_ir_frames: None,
+            settle_lit_frames: None,
+            settle_rgb_frames: None,
         };
         let settle_event = TraceEventKind::StageTiming {
             stage: TraceStage::IrFaceRoiSettle,
@@ -2370,6 +2378,7 @@ mod tests {
         let op8 = state8.begin(OperationClass::Authentication);
         op8.emit_trace(settle_event.clone());
         op8.emit_trace(roi_event.clone());
+        op8.emit_trace(proactive_roi_event.clone());
         let mut records8: Vec<_> = sub8.receiver.try_iter().collect();
         records8.extend(sub8.finish(CategoricalOutcome::Completed));
         assert!(records8
@@ -2377,6 +2386,7 @@ mod tests {
             .all(|r| r.trace_schema == CURRENT_TRACE_SCHEMA_VERSION));
         assert_eq!(records8[1].event, settle_event);
         assert_eq!(records8[2].event, roi_event);
+        assert_eq!(records8[3].event, proactive_roi_event);
 
         // Schema 7 omits both before backpressure: zero drops, sequence contiguous.
         let state7 = DiagnosticState::default();
@@ -2386,6 +2396,7 @@ mod tests {
         let op7 = state7.begin(OperationClass::Authentication);
         op7.emit_trace(settle_event.clone());
         op7.emit_trace(roi_event.clone());
+        op7.emit_trace(proactive_roi_event.clone());
         let mut records7: Vec<_> = sub7.receiver.try_iter().collect();
         records7.extend(sub7.finish(CategoricalOutcome::Completed));
         assert!(records7

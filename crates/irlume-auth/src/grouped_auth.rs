@@ -889,6 +889,7 @@ impl Engine {
                                 rgb_pad_score,
                                 ir_to_rgb_registration: registration.clone(),
                                 tracked_ir_roi: None,
+                                allow_proactive_ir_roi: false,
                                 diagnostics,
                             },
                         )
@@ -967,6 +968,7 @@ impl Engine {
                             assessment,
                             identity: (),
                             ir_washout_roi: None,
+                            ir_proactive_roi: None,
                         })
                     },
                     |_, evidence| Ok(evidence.assessment),
@@ -1024,6 +1026,7 @@ impl Engine {
                                 rgb_pad_score: None,
                                 ir_to_rgb_registration: registration.clone(),
                                 tracked_ir_roi: None,
+                                allow_proactive_ir_roi: false,
                                 diagnostics,
                             },
                         )

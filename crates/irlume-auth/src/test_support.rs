@@ -454,6 +454,7 @@ pub fn managed_pair(
                         assessment: a,
                         identity: (rgb.is_some().then(marker), ir.is_some().then(marker)),
                         ir_washout_roi: None,
+                        ir_proactive_roi: None,
                     };
                     let prepared = engine
                         .prepare_pair_authentication_with(evidence, |_, mut e| {

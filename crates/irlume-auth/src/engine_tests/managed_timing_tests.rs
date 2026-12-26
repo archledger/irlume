@@ -406,6 +406,7 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
         events[1],
         TraceEventKind::IrFaceRoi {
             outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: false,
             settle_ir_frames: Some(24),
             settle_lit_frames: Some(12),
             settle_rgb_frames: Some(9),
@@ -414,6 +415,35 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
     for event in &events {
         assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
         assert!(!event.supports_schema(V7_TRACE_SCHEMA_VERSION));
+    }
+
+    // Proactive Round-1 helper emits proactive=true with zero settle counts and no IrFaceRoiSettle stage.
+    for (given, expected) in [
+        (RoiApplyOutcome::Applied, IrFaceRoiTraceOutcome::Applied),
+        (RoiApplyOutcome::Disabled, IrFaceRoiTraceOutcome::Disabled),
+        (
+            RoiApplyOutcome::Unsupported,
+            IrFaceRoiTraceOutcome::Unsupported,
+        ),
+        (RoiApplyOutcome::Rejected, IrFaceRoiTraceOutcome::Rejected),
+        (RoiApplyOutcome::Contended, IrFaceRoiTraceOutcome::Contended),
+        (
+            RoiApplyOutcome::CircuitBroken("eio"),
+            IrFaceRoiTraceOutcome::CircuitBroken,
+        ),
+    ] {
+        let sink = TimingSink::default();
+        crate::emit_ir_face_roi_proactive(&sink, given);
+        assert_eq!(
+            sink.events(),
+            vec![TraceEventKind::IrFaceRoi {
+                outcome: expected,
+                proactive: true,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            }]
+        );
     }
 
     // Applied with settle errors propagates each error unchanged and still emits
@@ -441,6 +471,7 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
             events[1],
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: None,
                 settle_lit_frames: None,
                 settle_rgb_frames: None,
@@ -470,6 +501,7 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
         events[1],
         TraceEventKind::IrFaceRoi {
             outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: false,
             settle_ir_frames: None,
             settle_lit_frames: None,
             settle_rgb_frames: None,
@@ -502,6 +534,7 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
                 sink.events(),
                 vec![TraceEventKind::IrFaceRoi {
                     outcome: expected,
+                    proactive: false,
                     settle_ir_frames: None,
                     settle_lit_frames: None,
                     settle_rgb_frames: None,
@@ -528,7 +561,11 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
     assert!(fresh_roi.contains("emit_ir_face_roi(diagnostics, outcome, None)"));
 
     let managed = include_str!("../managed_pad.rs");
-    let managed_roi = managed
+    let managed_attempt = managed
+        .split_once("    fn managed_concurrent_attempt<'c, 'd>(")
+        .expect("managed_concurrent_attempt exists")
+        .1;
+    let managed_roi = managed_attempt
         .split_once("let outcome = ir.apply_face_roi(washout.norm_bbox);")
         .expect("managed apply_face_roi")
         .1
@@ -537,4 +574,43 @@ fn ir_face_roi_trace_helpers_emit_schema_8_stage_and_outcomes() {
         .0;
     assert!(managed_roi.contains("trace_ir_face_roi_settle(diagnostics,"));
     assert!(managed_roi.contains("emit_ir_face_roi(diagnostics, outcome, None)"));
+
+    // Proactive Round-1 arm issues only apply_face_roi + proactive trace event
+    // with zero settle drain and zero vote/probe/speculative/tracked-ROI clears.
+    let proactive_arm = managed_attempt
+        .split_once("IrRoiHookRequest::ProactiveApply(cand) => {")
+        .expect("proactive arm")
+        .1
+        .split_once("IrRoiHookRequest::ReactiveApplyAndSettle")
+        .expect("reactive arm follows proactive arm")
+        .0;
+    assert!(proactive_arm.contains("ir.apply_face_roi(cand.norm_bbox)"));
+    assert!(proactive_arm.contains("emit_ir_face_roi_proactive(diagnostics, outcome)"));
+    assert!(!proactive_arm.contains("drain_pair_for_roi_settle"));
+    assert!(!proactive_arm.contains("clear_retained_probe_frames"));
+    assert!(!proactive_arm.contains("vit_scores.clear"));
+    assert!(!proactive_arm.contains("tracked_roi.clear"));
+    assert!(!proactive_arm.contains("speculative_candidate"));
+
+    // Post-proactive same-box settle refreshes settle bbox and drains without a
+    // redundant second apply_face_roi write.
+    let settle_existing_arm = managed_attempt
+        .split_once("IrRoiHookRequest::ReactiveSettleExisting {")
+        .expect("settle existing arm")
+        .1
+        .split_once("Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)")
+        .expect("settle existing return")
+        .0;
+    assert!(!settle_existing_arm.contains("apply_face_roi("));
+    assert!(settle_existing_arm.contains("ir.refresh_pending_roi_settle_bbox(washout.norm_bbox)"));
+    assert!(settle_existing_arm.contains("trace_ir_face_roi_settle(diagnostics,"));
+    assert!(settle_existing_arm.contains("drain_pair_for_roi_settle(rgb, ir, settle_deadline)"));
+
+    // Fresh-pair callers (enroll and one-shot authenticate_once) stay strictly
+    // washout-only and never consume ir_proactive_roi.
+    let fresh_body = fresh
+        .split_once("\n    fn assess_full_with_operation(")
+        .expect("assess_full_with_operation follows assess_with_fresh_pair_finish")
+        .0;
+    assert!(!fresh_body.contains("ir_proactive_roi"));
 }

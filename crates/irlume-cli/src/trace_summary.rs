@@ -385,6 +385,7 @@ impl RoleStreamTracker {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IrFaceRoiSummaryEntry {
     outcome: IrFaceRoiTraceOutcome,
+    proactive: bool,
     settle_frames: Option<(u32, u32, u32)>,
     count: u64,
 }
@@ -534,6 +535,7 @@ impl OperationAccumulator {
             }
             TraceEventKind::IrFaceRoi {
                 outcome,
+                proactive,
                 settle_ir_frames,
                 settle_lit_frames,
                 settle_rgb_frames,
@@ -543,13 +545,17 @@ impl OperationAccumulator {
                     .zip(*settle_rgb_frames)
                     .map(|((ir, lit), rgb)| (ir, lit, rgb));
                 if let Some(last) = self.ir_face_roi.last_mut() {
-                    if last.outcome == *outcome && last.settle_frames == settle_frames {
+                    if last.outcome == *outcome
+                        && last.proactive == *proactive
+                        && last.settle_frames == settle_frames
+                    {
                         last.count = last.count.saturating_add(1);
                         return;
                     }
                 }
                 self.ir_face_roi.push(IrFaceRoiSummaryEntry {
                     outcome: *outcome,
+                    proactive: *proactive,
                     settle_frames,
                     count: 1,
                 });
@@ -837,6 +843,9 @@ fn render_operation(
                 let base = match entry.settle_frames {
                     Some((ir, lit, rgb)) => {
                         format!("{:?} ({lit}/{ir} lit/ir, {rgb} rgb settled)", entry.outcome)
+                    }
+                    None if entry.proactive => {
+                        format!("{:?} (proactive)", entry.outcome)
                     }
                     None if entry.outcome == IrFaceRoiTraceOutcome::Applied => {
                         "Applied (settle incomplete)".to_owned()
@@ -2524,6 +2533,7 @@ mod tests {
                 OperationClass::Enrollment,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
                     settle_ir_frames: Some(10),
                     settle_lit_frames: Some(6),
                     settle_rgb_frames: Some(4),
@@ -2576,6 +2586,7 @@ mod tests {
                 OperationClass::Authentication,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Rejected,
+                    proactive: false,
                     settle_ir_frames: None,
                     settle_lit_frames: None,
                     settle_rgb_frames: None,
@@ -3104,6 +3115,7 @@ mod tests {
                 OperationClass::Authentication,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
                     settle_ir_frames: Some(24),
                     settle_lit_frames: Some(12),
                     settle_rgb_frames: Some(9),
@@ -3118,6 +3130,7 @@ mod tests {
                 OperationClass::Authentication,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Rejected,
+                    proactive: false,
                     settle_ir_frames: None,
                     settle_lit_frames: None,
                     settle_rgb_frames: None,
@@ -3132,6 +3145,7 @@ mod tests {
                 OperationClass::Authentication,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Rejected,
+                    proactive: false,
                     settle_ir_frames: None,
                     settle_lit_frames: None,
                     settle_rgb_frames: None,
@@ -3146,6 +3160,7 @@ mod tests {
                 OperationClass::Authentication,
                 TraceEventKind::IrFaceRoi {
                     outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
                     settle_ir_frames: None,
                     settle_lit_frames: None,
                     settle_rgb_frames: None,
@@ -3221,6 +3236,158 @@ mod tests {
                 "  ir-face-roi: Applied (12/24 lit/ir, 9 rgb settled), Rejected x2, Applied (settle incomplete)\n"
             ),
             "{out_dropped}"
+        );
+    }
+
+    #[test]
+    fn summary_renders_proactive_ir_face_roi_distinct_from_incomplete_reactive_settle() {
+        let ctrl = [0x00; 16];
+        let op1 = [0x66; 16];
+        let op2 = [0x77; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            // Operation 1: healthy proactive Round-1 Applied (no settle drain),
+            // followed by a reactive interrupted settle on a later attempt to
+            // confirm they never merge or confuse labels.
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                500_000,
+                op1,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: true,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                600_000,
+                op1,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            // Operation 2: proactive Unsupported + proactive Applied followed by
+            // reactive settle completion AND reactive interrupted settle.
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                1_000_000,
+                op2,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Unsupported,
+                    proactive: true,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                1_100_000,
+                op2,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: true,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                1_200_000,
+                op2,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: Some(14),
+                    settle_lit_frames: Some(7),
+                    settle_rgb_frames: Some(5),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                1_300_000,
+                op2,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                1_350_000,
+                op2,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Failed,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                8,
+                1_400_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            out.contains("  ir-face-roi: Applied (proactive)\n"),
+            "proactive Applied must never render as settle incomplete: {out}"
+        );
+        assert!(
+            out.contains(
+                "  ir-face-roi: Unsupported (proactive), Applied (proactive), Applied (7/14 lit/ir, 5 rgb settled), Applied (settle incomplete)\n"
+            ),
+            "reactive interrupted settles must still render as settle incomplete: {out}"
         );
     }
 }

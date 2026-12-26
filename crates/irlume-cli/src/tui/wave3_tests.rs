@@ -550,7 +550,7 @@ fn wave3_support_report_sheet_spinner_preview_and_copy() {
 
     app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
         display_path: "~/irlume-support-20261226.txt".into(),
-        copy_path: "/home/alice/irlume-support-20261226.txt".into(),
+        copy_path: Some("/home/alice/irlume-support-20261226.txt".into()),
         notice: "Support report written to ~/irlume-support-20261226.txt".into(),
         after_report: String::new(),
         durability_warning: None,
@@ -1056,7 +1056,7 @@ fn wave3_all_sheets_clamp_strictly_inside_modal_bounds_with_shadow_at_80x24_and_
             app.support_report_sheet =
                 Some(SupportReportSheet::from_outcome(SupportReportOutcome {
                     display_path: "~/report.txt".into(),
-                    copy_path: "/home/alice/report.txt".into(),
+                    copy_path: Some("/home/alice/report.txt".into()),
                     notice: "saved".into(),
                     after_report: String::new(),
                     durability_warning: None,
@@ -1416,7 +1416,7 @@ fn wave3_review_high4_and_med14_support_report_durability_warning_and_bg_detach(
     // 1. Durability warning renders inside SupportReportSheet (no raw eprintln!).
     app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
         display_path: "~/report.txt".into(),
-        copy_path: "/home/alice/report.txt".into(),
+        copy_path: Some("/home/alice/report.txt".into()),
         notice: "Support report written to ~/report.txt".into(),
         after_report: String::new(),
         durability_warning: Some("parent directory fsync unsupported".into()),
@@ -1440,7 +1440,7 @@ fn wave3_review_high4_and_med14_support_report_durability_warning_and_bg_detach(
 
     tx.send(Ok(SupportReportOutcome {
         display_path: "~/bg-report.txt".into(),
-        copy_path: "/home/alice/bg-report.txt".into(),
+        copy_path: Some("/home/alice/bg-report.txt".into()),
         notice: "Support report written to ~/bg-report.txt".into(),
         after_report: String::new(),
         durability_warning: Some("tmpfs dir sync skipped".into()),
@@ -2744,7 +2744,7 @@ fn wave3_pr1693_group_d_cam_diag_doctor_notes_bg_scroll_support_toctou_and_globa
     });
     app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
         display_path: "~/root-report.txt".into(),
-        copy_path: "/root/root-report.txt".into(),
+        copy_path: Some("/root/root-report.txt".into()),
         notice: "saved".into(),
         after_report: after_root,
         durability_warning: None,
@@ -2815,7 +2815,7 @@ fn wave3_pr1693_group_d_cam_diag_doctor_notes_bg_scroll_support_toctou_and_globa
         ("SupportReportSheet", |a| {
             a.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
                 display_path: "~/r.txt".into(),
-                copy_path: "/home/alice/r.txt".into(),
+                copy_path: Some("/home/alice/r.txt".into()),
                 notice: "saved".into(),
                 after_report: String::new(),
                 durability_warning: None,
@@ -2850,4 +2850,444 @@ fn wave3_pr1693_group_d_cam_diag_doctor_notes_bg_scroll_support_toctou_and_globa
     lf.on_key(KeyCode::Char('q'));
     assert!(!lf.quit);
     assert_eq!(lf.logs_drawer.as_ref().unwrap().filter_query, "q");
+}
+
+#[test]
+fn wave3_pr1693_r2_pam_plan_fp_reader_probe_and_cached_nixos() {
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_PAM;
+    app.is_nixos = false;
+    let now = app.now();
+    app.daemon_up = true;
+    app.health = Some(HealthInfo {
+        tier: "none".into(),
+        rgb_dev: None,
+        ir_dev: None,
+        mesh: false,
+        adapter: false,
+        rgb_pad: None,
+        ir_pad: None,
+        version: "test".into(),
+        apparmor: None,
+        split_trust: None,
+        model_cache: None,
+    });
+    app.mark_fixture_observations_fresh(now);
+    assert!(app.pam_plan_observations_usable());
+
+    // 1. When fprintd probe times out (`fp_present: None`), Source::Machine stays
+    //    usable while Source::FingerprintReader becomes unusable: PAM plan must NOT run.
+    let timed_out_probes = Probes {
+        fp_present: None,
+        fp: FpInfo {
+            available: false,
+            method: "auto".into(),
+            ..FpInfo::default()
+        },
+        ..Probes::default()
+    };
+    let (tx_to, rx_to) = mpsc::channel();
+    app.freshness.cycle_mut(Worker::Machine).begin();
+    app.probes_load = Some(rx_to);
+    tx_to.send(timed_out_probes).unwrap();
+    app.poll();
+    assert!(app.source_usable(Source::Machine));
+    assert!(!app.source_usable(Source::FingerprintReader));
+    assert!(!app.fp_known);
+    assert!(
+        !app.pam_plan_observations_usable(),
+        "timed-out fingerprint reader probe must block definite PAM plan preview"
+    );
+    app.refresh_pam_plan();
+    assert!(app.pam_plan_load.is_none());
+
+    // 2. When a fresh fingerprint reader probe lands (`fp_present: Some(true)`),
+    //    Source::FingerprintReader becomes usable again and PAM plan dispatches.
+    let ok_probes = Probes {
+        fp_present: Some(true),
+        fp: FpInfo {
+            available: true,
+            method: "fingerprint".into(),
+            ..FpInfo::default()
+        },
+        ..Probes::default()
+    };
+    let (tx_ok, rx_ok) = mpsc::channel();
+    app.freshness.cycle_mut(Worker::Machine).begin();
+    app.probes_load = Some(rx_ok);
+    tx_ok.send(ok_probes).unwrap();
+    app.poll();
+    assert!(app.source_usable(Source::FingerprintReader));
+    assert!(app.fp_known);
+    assert!(app.pam_plan_observations_usable());
+    app.refresh_pam_plan();
+    assert!(app.pam_plan_load.is_some());
+    drain_loads(&mut app);
+
+    // 3. Cached `app.is_nixos` flag controls NixOS exception without reading
+    //    `/etc/os-release` during render.
+    let mut nix_app = test_app();
+    nix_app.daemon_up = false;
+    nix_app.health = None;
+    nix_app.is_nixos = false;
+    assert!(!nix_app.pam_plan_observations_usable());
+    nix_app.is_nixos = true;
+    assert!(nix_app.pam_plan_observations_usable());
+}
+
+#[test]
+fn wave3_pr1693_r2_inspector_geometry_cleared_on_shrink_to_narrow() {
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    app.probes_landed = true;
+    app.repair = (0..18)
+        .map(|i| Check {
+            label: format!("Check {i}"),
+            sev: if i == 0 { Sev::Fail } else { Sev::Ok },
+            detail: if i == 0 {
+                "Long diagnostic detail text ".repeat(14)
+            } else {
+                format!("Check {i} detail ok")
+            },
+            fix: Fix::None,
+        })
+        .collect();
+    app.repair_sel = 0;
+
+    // 1. Wide render (120x24): Diagnostics splits with overflowing InspectorPane.
+    let wide = Rect::new(0, 0, 120, 24);
+    let mut term_wide = Terminal::new(TestBackend::new(wide.width, wide.height)).unwrap();
+    term_wide.draw(|f| app.draw(f)).unwrap();
+    let (insp_sc, former_bounds, _, insp_max) = app.inspector_view.get();
+    assert_eq!(insp_sc, SC_REPAIR);
+    assert!(insp_max > 0, "inspector must overflow at 120x24");
+    assert!(former_bounds.width > 0 && former_bounds.height > 0);
+
+    // 2. Shrink terminal to 110x24 (below wide Diagnostics split threshold):
+    //    Inspector is not rendered, so inspector_view geometry MUST be cleared.
+    let narrow = Rect::new(0, 0, 110, 24);
+    let mut term_narrow = Terminal::new(TestBackend::new(narrow.width, narrow.height)).unwrap();
+    term_narrow.draw(|f| app.draw(f)).unwrap();
+    let (cleared_sc, cleared_rect, _, cleared_max) = app.inspector_view.get();
+    assert_eq!(cleared_sc, usize::MAX);
+    assert_eq!(cleared_rect, Rect::default());
+    assert_eq!(cleared_max, 0);
+
+    // 3. Mouse wheel over coordinates that previously fell inside the Inspector
+    //    must scroll the full-width Diagnostics page instead of being swallowed.
+    let (page_sc, page_bounds, before_scroll, page_max) = app.page_view.get();
+    assert_eq!(page_sc, SC_REPAIR);
+    assert!(page_max > 0, "Diagnostics page must overflow at 110x24");
+    assert_eq!(before_scroll, 0);
+    let wheel_x = former_bounds
+        .x
+        .clamp(page_bounds.x, page_bounds.right().saturating_sub(1));
+    let wheel_y = former_bounds
+        .y
+        .clamp(page_bounds.y, page_bounds.bottom().saturating_sub(1));
+    app.on_scroll(wheel_x, wheel_y, narrow, 1);
+    let (_, _, after_scroll, _) = app.page_view.get();
+    assert!(
+        after_scroll > before_scroll,
+        "wheel over former inspector coords must scroll Diagnostics page (before={before_scroll}, after={after_scroll})"
+    );
+}
+
+#[test]
+fn wave3_pr1693_r2_auth_operational_causes_and_session_lock_exclusion() {
+    use crate::machine::{SessionGuard, SessionRefusal};
+    use irlume_common::{OutcomeCause, Response};
+    use sheets::auth_test_sheet::{
+        outcome_from_reply, outcome_from_session_refusal, AuthTestState, AuthTestVerdict,
+    };
+
+    // 1. Operational AuthResult causes map to Incomplete, Cancelled -> Cancelled,
+    //    and assessment/policy causes -> Refused.
+    let make_deny = |cause: Option<OutcomeCause>| Response::AuthResult {
+        granted: false,
+        score: 0.0,
+        live: false,
+        reason: String::new(),
+        refused_by_policy: matches!(cause, Some(OutcomeCause::Policy)),
+        declined_by_gesture: false,
+        situation: String::new(),
+        cause,
+        tier: None,
+    };
+    for op_cause in [
+        OutcomeCause::Configuration,
+        OutcomeCause::DaemonStarting,
+        OutcomeCause::CameraUnavailable,
+        OutcomeCause::CameraInUse,
+        OutcomeCause::SetupUnavailable,
+        OutcomeCause::CaptureBlocked,
+        OutcomeCause::StartupTimedOut,
+        OutcomeCause::TimedOut,
+        OutcomeCause::PrivacyShutter,
+        OutcomeCause::LidClosed,
+        OutcomeCause::NotEnrolledOnThisCamera,
+        OutcomeCause::MethodNotAvailable,
+    ] {
+        let out = outcome_from_reply(Ok(make_deny(Some(op_cause))), 250);
+        assert_eq!(
+            out.verdict,
+            AuthTestVerdict::Incomplete,
+            "{op_cause:?} must map to Incomplete, not Refused"
+        );
+    }
+    assert_eq!(
+        outcome_from_reply(Ok(make_deny(Some(OutcomeCause::Cancelled))), 100).verdict,
+        AuthTestVerdict::Cancelled
+    );
+    for refused_cause in [
+        Some(OutcomeCause::NoFace),
+        Some(OutcomeCause::LivenessRefused),
+        Some(OutcomeCause::BelowThreshold),
+        Some(OutcomeCause::Policy),
+        Some(OutcomeCause::RetryThrottled),
+        Some(OutcomeCause::Other),
+        Some(OutcomeCause::Unknown),
+        None,
+    ] {
+        let out = outcome_from_reply(Ok(make_deny(refused_cause)), 250);
+        assert_eq!(
+            out.verdict,
+            AuthTestVerdict::Refused,
+            "{refused_cause:?} must stay Refused"
+        );
+    }
+
+    // 2. SessionRefusal maps cleanly to Incomplete with actionable guidance.
+    let busy = outcome_from_session_refusal(SessionRefusal::Busy);
+    assert_eq!(busy.verdict, AuthTestVerdict::Incomplete);
+    assert!(busy.reason.contains("already active"), "{}", busy.reason);
+    let unavail = outcome_from_session_refusal(SessionRefusal::Unavailable);
+    assert_eq!(unavail.verdict, AuthTestVerdict::Incomplete);
+    assert!(unavail.reason.contains("session lock"), "{}", unavail.reason);
+
+    // 3. Holding the real per-user SessionGuard in a private XDG_RUNTIME_DIR
+    //    causes AuthTestSheet::spawn to return Incomplete (busy) and release on drop.
+    let _sock = dead_socket();
+    let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-wave3-session-lock-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::env::set_var("XDG_RUNTIME_DIR", &dir);
+
+    let guard = SessionGuard::acquire().expect("sandbox runtime dir acquires session lock");
+    let mut sheet = AuthTestSheet::spawn("alice".into(), Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut finished = None;
+    while finished.is_none() && Instant::now() < deadline {
+        finished = sheet.poll();
+        if finished.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let outcome = finished.expect("busy AuthTestSheet must finish promptly");
+    assert_eq!(outcome.verdict, AuthTestVerdict::Incomplete);
+    assert!(
+        outcome.reason.contains("already active"),
+        "expected session-busy reason, got: {}",
+        outcome.reason
+    );
+    assert!(matches!(sheet.state, AuthTestState::Done(_)));
+
+    // Dropping the external guard frees the lock cleanly.
+    drop(guard);
+    assert!(
+        SessionGuard::acquire().is_ok(),
+        "session lock must be available again after holder drops"
+    );
+
+    match old_xdg {
+        Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+        None => std::env::remove_var("XDG_RUNTIME_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave3_pr1693_r2_logs_drawer_positional_match_redaction() {
+    use sheets::logs_drawer::{redact_biometric_measurements, LogEntry};
+
+    // Real emitted templates from crates/irlume-auth/src/lib.rs.
+    let biometric_cases = [
+        (
+            "irlumed: match(rgb): best 0.812 vs thr 0.550 (8 scans, best profile 'alice')",
+            &["0.812", "0.550"][..],
+            &["8 scans", "best profile 'alice'"][..],
+        ),
+        (
+            "irlumed: match(rgb): 0.812 >= thr 0.550 DEFERRED (sequential-schedule pair; IR-identity arms only, ADR-0014)",
+            &["0.812", "0.550"][..],
+            &["DEFERRED", "ADR-0014"][..],
+        ),
+        (
+            "irlumed: match(ir-fallback): 0.741 vs thr 0.620 (adapter=true)",
+            &["0.741", "0.620"][..],
+            &["adapter=true"][..],
+        ),
+        (
+            "irlumed: match(ir-centroid): 0.790 vs thr 0.600",
+            &["0.790", "0.600"][..],
+            &["match(ir-centroid):"][..],
+        ),
+        (
+            "irlumed: match(ir/dark): best 0.784 vs thr 0.650 (6 scans, adapter=false, calib_centroid=Some(0.791))",
+            &["0.784", "0.650", "0.791"][..],
+            &["6 scans", "adapter=false"][..],
+        ),
+        (
+            "irlumed: match(ir/dark centroid): 0.791 vs thr 0.610",
+            &["0.791", "0.610"][..],
+            &["match(ir/dark centroid):"][..],
+        ),
+        (
+            "irlumed: gate(per-user IR center/edge floor): live 1.18 vs floor 1.35",
+            &["1.18", "1.35"][..],
+            &["gate(per-user IR center/edge floor):"][..],
+        ),
+        (
+            "irlumed: face auth 'alice': granted=true live=true score=0.842 (match: alice (ir-fallback, dim light; rgb 0.42<0.55))",
+            &["0.842", "0.42", "0.55"][..],
+            &["granted=true", "live=true"][..],
+        ),
+        (
+            "irlumed: pad-ir: dark path p_fake 0.721 >= 0.50; denying",
+            &["0.721", "0.50"][..],
+            &["denying"][..],
+        ),
+    ];
+
+    for (raw, forbidden, preserved) in biometric_cases {
+        let entry = LogEntry::parse(raw);
+        assert!(
+            entry.text.contains("[redacted]"),
+            "expected [redacted] in {:?}",
+            entry.text
+        );
+        for leak in forbidden {
+            assert!(
+                !entry.text.contains(leak),
+                "biometric value {leak:?} survived in {:?}",
+                entry.text
+            );
+        }
+        for keep in preserved {
+            assert!(
+                entry.text.contains(keep),
+                "non-biometric token {keep:?} was clobbered in {:?}",
+                entry.text
+            );
+        }
+    }
+
+    // Ordinary timing and frame-rate diagnostics stay intact.
+    let timing = "irlumed: verify 'alice' total 450ms; delivered 30.0 fps (12ms startup, floor 15.0 fps)";
+    assert_eq!(redact_biometric_measurements(timing), timing);
+}
+
+#[test]
+fn wave3_pr1693_r2_support_report_wrapped_header_and_non_utf8_copy_disabled() {
+    use sheets::support_report_sheet::{exact_copyable_path, SupportReportOutcome};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // 1. At 80x24 with a 74-char saved path AND durability warning, wrapped header
+    //    measurement ensures BOTH full path tail and durability warning stay visible
+    //    while preview remains scrollable.
+    let mut app = test_app();
+    let long_path = "~/very-long-workspace-subdir/nested-reports/irlume-support-20261226-123456-TAIL99.txt";
+    let preview_lines: Vec<String> = (1..=30)
+        .map(|i| format!("report preview line {i:02}"))
+        .collect();
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: long_path.into(),
+        copy_path: Some(format!("/home/alice/{}", &long_path[2..])),
+        notice: "saved".into(),
+        after_report: String::new(),
+        durability_warning: Some("parent directory fsync unsupported on tmpfs".into()),
+        preview_lines,
+    }));
+    let view_80 = draw_text_at(&app, 80, 24);
+    assert!(
+        view_80.contains("TAIL99.txt"),
+        "wrapped long Saved path must not be clipped at 80x24:\n{view_80}"
+    );
+    assert!(
+        view_80.contains("Durability warning:") && view_80.contains("tmpfs"),
+        "durability warning must remain visible below wrapped Saved path at 80x24:\n{view_80}"
+    );
+    assert!(
+        app.support_report_sheet.as_ref().unwrap().max_scroll.get() > 0,
+        "preview body must remain scrollable at 80x24"
+    );
+
+    // 2. Non-UTF-8 Unix path returns None from exact_copyable_path, disables [y]
+    //    Copy path in footer, and never emits lossy OSC 52 bytes.
+    let raw_non_utf8 = OsString::from_vec(b"/tmp/irlume-\xff-support.txt".to_vec());
+    let non_utf8_path = std::path::PathBuf::from(raw_non_utf8);
+    assert_eq!(exact_copyable_path(&non_utf8_path), None);
+    assert_eq!(
+        exact_copyable_path(std::path::Path::new("/tmp/ok-report.txt")).as_deref(),
+        Some("/tmp/ok-report.txt")
+    );
+
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_term = std::env::var_os("TERM");
+    let old_tmux = std::env::var_os("TMUX");
+    let old_sty = std::env::var_os("STY");
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "/tmp/irlume-\u{FFFD}-support.txt".into(),
+        copy_path: exact_copyable_path(&non_utf8_path),
+        notice: "saved".into(),
+        after_report: String::new(),
+        durability_warning: None,
+        preview_lines: vec!["ok".into()],
+    }));
+    let non_utf8_view = draw_text_at(&app, 90, 26);
+    assert!(
+        non_utf8_view.contains("Copy path unavailable (non-UTF-8)"),
+        "{non_utf8_view}"
+    );
+    assert!(
+        !non_utf8_view.contains("[y] Copy path"),
+        "non-UTF-8 path must not show active Copy path button:\n{non_utf8_view}"
+    );
+    assert!(
+        target_rect(&app, |c| matches!(c, Click::SupportReportCopyPath)).is_none(),
+        "non-UTF-8 path must not register clickable SupportReportCopyPath target"
+    );
+    app.clipboard_output.clear();
+    app.on_key(KeyCode::Char('y'));
+    assert!(
+        app.clipboard_output.is_empty(),
+        "pressing 'y' on non-UTF-8 path must emit zero OSC 52 bytes"
+    );
+
+    match old_term {
+        Some(v) => std::env::set_var("TERM", v),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(v) = old_tmux {
+        std::env::set_var("TMUX", v);
+    }
+    if let Some(v) = old_sty {
+        std::env::set_var("STY", v);
+    }
 }

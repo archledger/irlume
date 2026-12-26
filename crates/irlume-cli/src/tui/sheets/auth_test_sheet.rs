@@ -18,7 +18,8 @@
 
 use super::super::*;
 use super::{render_sheet_frame, sheet_bounds};
-use irlume_common::{AuthGuidance, OperationErrorCode, Response};
+use crate::machine::{SessionGuard, SessionRefusal};
+use irlume_common::{AuthGuidance, OperationErrorCode, OutcomeCause, Response};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -108,6 +109,17 @@ impl AuthTestSheet {
         let _ = std::thread::Builder::new()
             .name("tui-auth-test".into())
             .spawn(move || {
+                // Honor the same per-user session exclusion lock as `machine::auth_test`
+                // so concurrent TUI/KCM/CLI auth tests never collide on the camera.
+                // Dropping `_session` on return or unwind releases the flock cleanly.
+                let _session = match SessionGuard::acquire() {
+                    Ok(guard) => guard,
+                    Err(refusal) => {
+                        let _ =
+                            tx.send(AuthTestMsg::Finished(outcome_from_session_refusal(refusal)));
+                        return;
+                    }
+                };
                 let started = Instant::now();
                 let tx_hint = tx.clone();
                 let reply = irlume_common::client::verify_with_detailed_guidance_cancellable(
@@ -184,6 +196,25 @@ impl AuthTestSheet {
     }
 }
 
+/// Convert a per-user session lock refusal into an honest `Incomplete` outcome
+/// without ever reporting `"Not recognized"`.
+pub(in crate::tui) fn outcome_from_session_refusal(refusal: SessionRefusal) -> AuthTestOutcome {
+    let reason = match refusal {
+        SessionRefusal::Busy => {
+            "Another authentication test or session is already active for this user. Wait for it to finish and retry."
+        }
+        SessionRefusal::Unavailable => {
+            "Could not acquire the per-user session lock; check runtime directory permissions."
+        }
+    };
+    AuthTestOutcome {
+        verdict: AuthTestVerdict::Incomplete,
+        tier: None,
+        reason: reason.into(),
+        elapsed_ms: 0,
+    }
+}
+
 /// Convert a daemon verification reply into a plain-word [`AuthTestOutcome`].
 /// Explicitly discards `score` and never surfaces numeric thresholds or raw
 /// matcher telemetry (ADR-0030 §5).
@@ -223,17 +254,44 @@ pub(in crate::tui) fn outcome_from_reply(
             cause,
             ..
         }) => {
+            let verdict = match cause {
+                Some(OutcomeCause::Cancelled) => AuthTestVerdict::Cancelled,
+                Some(
+                    OutcomeCause::Configuration
+                    | OutcomeCause::DaemonStarting
+                    | OutcomeCause::CameraUnavailable
+                    | OutcomeCause::CameraInUse
+                    | OutcomeCause::SetupUnavailable
+                    | OutcomeCause::CaptureBlocked
+                    | OutcomeCause::StartupTimedOut
+                    | OutcomeCause::TimedOut
+                    | OutcomeCause::PrivacyShutter
+                    | OutcomeCause::LidClosed
+                    | OutcomeCause::NotEnrolledOnThisCamera
+                    | OutcomeCause::MethodNotAvailable,
+                ) => AuthTestVerdict::Incomplete,
+                Some(
+                    OutcomeCause::NoFace
+                    | OutcomeCause::LivenessRefused
+                    | OutcomeCause::BelowThreshold
+                    | OutcomeCause::Policy
+                    | OutcomeCause::RetryThrottled
+                    | OutcomeCause::Other
+                    | OutcomeCause::Unknown,
+                )
+                | None => AuthTestVerdict::Refused,
+            };
             let reason = if cause.is_some() {
                 attempts::cause_phrase(cause)
             } else if refused_by_policy {
-                attempts::cause_phrase(Some(irlume_common::OutcomeCause::Policy))
+                attempts::cause_phrase(Some(OutcomeCause::Policy))
             } else if declined_by_gesture {
                 "declined by gesture"
             } else {
-                attempts::cause_phrase(Some(irlume_common::OutcomeCause::BelowThreshold))
+                attempts::cause_phrase(Some(OutcomeCause::BelowThreshold))
             };
             AuthTestOutcome {
-                verdict: AuthTestVerdict::Refused,
+                verdict,
                 tier: None,
                 reason: reason.into(),
                 elapsed_ms,

@@ -347,13 +347,18 @@ impl App {
                         self.freshness
                             .observation_mut(Source::Fingerprint)
                             .record(probes.fp_enrollment_observed, now);
+                        let prev_fp_present = self.probes.fp_present;
                         let prev_fp_avail = self.fp.available;
                         let prev_fp_method = self.fp.method.clone();
                         let prev_pam_rows = self.pam_cache.rows.clone();
                         self.probes = probes;
                         self.probes_landed = true;
                         self.recompute_checks();
-                        if self.fp.available != prev_fp_avail
+                        if self.probes.fp_present.is_none() {
+                            self.fp_known = false;
+                        }
+                        if self.probes.fp_present != prev_fp_present
+                            || self.fp.available != prev_fp_avail
                             || self.fp.method != prev_fp_method
                             || self.pam_cache.rows != prev_pam_rows
                         {

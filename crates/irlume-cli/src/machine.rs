@@ -2229,7 +2229,7 @@ fn valid_transaction_args(args: &[String], sub: &str, allow_apply: bool) -> Opti
 /// the kernel when the holder exits for any reason, including a crash or a
 /// kill, so a panel that dies mid-capture cannot leave a user unable to start
 /// another session.
-struct SessionGuard {
+pub(crate) struct SessionGuard {
     id: String,
     // Held for its Drop, which closes the descriptor and releases the lock.
     _file: std::fs::File,
@@ -2241,7 +2241,8 @@ struct SessionGuard {
 /// will finish, so retrying is right, while a runtime directory that cannot be
 /// written will not fix itself and retrying is a spin. Reporting both as
 /// `session-busy` told a consumer to keep trying against a permission error.
-enum SessionRefusal {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionRefusal {
     /// Another session for this user holds the lock.
     Busy,
     /// No directory qualifies for the lock, or the lock could not be created,
@@ -2259,7 +2260,7 @@ pub(crate) const SESSION_LOCK_NAME: &str = "machine-session.lock";
 pub(crate) const ROOT_SESSION_DIR: &str = "/run/irlume";
 
 impl SessionGuard {
-    fn acquire() -> std::result::Result<Self, SessionRefusal> {
+    pub(crate) fn acquire() -> std::result::Result<Self, SessionRefusal> {
         // The effective uid owns what this process creates, so it is the one
         // the directory and the lock are checked against.
         // SAFETY: geteuid cannot fail and touches no memory.
@@ -2270,7 +2271,7 @@ impl SessionGuard {
 
     /// [`Self::acquire`] with the runtime directory, the caller's uid and the
     /// fallback directory passed in, so tests can use a sandbox for each.
-    fn acquire_in(
+    pub(crate) fn acquire_in(
         runtime_dir: Option<&std::path::Path>,
         uid: u32,
         fallback: Option<&std::path::Path>,

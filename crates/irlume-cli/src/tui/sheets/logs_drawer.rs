@@ -151,7 +151,9 @@ const BIOMETRIC_KEY_PREFIXES: &[&str] = &[
     "ir_center_edge_ratio",
     "center_edge_ratio",
     "vit_pad_threshold",
+    "calibrated floor",
     "rgb_pad_p_fake",
+    "calib_centroid",
     "ir_pad_p_fake",
     "liveness_score",
     "embedding_sim",
@@ -159,6 +161,7 @@ const BIOMETRIC_KEY_PREFIXES: &[&str] = &[
     "fused_score",
     "score_floor",
     "ratio_floor",
+    "center/edge",
     "best_score",
     "raw_score",
     "rgb_score",
@@ -172,6 +175,7 @@ const BIOMETRIC_KEY_PREFIXES: &[&str] = &[
     "min_score",
     "threshold",
     "distance",
+    "centroid",
     "p_spoof",
     "rgb_pad",
     "ir_pad",
@@ -183,9 +187,14 @@ const BIOMETRIC_KEY_PREFIXES: &[&str] = &[
     "margin",
     "thresh",
     "score",
+    "floor",
+    "glint",
     "prob",
     "conf",
     "dist",
+    "best",
+    "live",
+    "thr",
     "sim",
     "gap",
 ];
@@ -295,41 +304,48 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
+    let mut just_redacted = false;
 
     while i < input.len() {
         let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
 
         if at_boundary {
-            // 1. Named biometric keys (`score=0.842`, `p_spoof 0.042`, `ir_pad_p_fake=Some(0.031)`, etc.).
+            // 1. Named biometric keys (`score=0.842`, `p_spoof 0.042`,
+            //    `best 0.812`, `thr 0.550`, `calib_centroid=Some(0.791)`,
+            //    `live 1.18 vs floor 1.35`, `ir_pad_p_fake=Some(0.031)`, etc.).
             let mut matched_named = false;
             for key in BIOMETRIC_KEY_PREFIXES {
                 if lower[i..].starts_with(key) {
                     let after_key = i + key.len();
                     let next = bytes.get(after_key).copied();
-                    let val_start = match next {
+                    let (val_start, is_space_sep) = match next {
                         Some(b'=' | b':') => {
                             let mut p = after_key + 1;
                             while bytes.get(p).is_some_and(|&b| b == b' ' || b == b'\t') {
                                 p += 1;
                             }
-                            Some(p)
+                            (Some(p), false)
                         }
                         Some(b' ' | b'\t') => {
                             let mut p = after_key;
                             while bytes.get(p).is_some_and(|&b| b == b' ' || b == b'\t') {
                                 p += 1;
                             }
-                            Some(p)
+                            (Some(p), true)
                         }
-                        _ => None,
+                        _ => (None, false),
                     };
                     if let Some(vs) = val_start {
                         if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
-                            out.push_str(&input[i..vs]);
-                            out.push_str("[redacted]");
-                            i = vs + vlen;
-                            matched_named = true;
-                            break;
+                            let after_val = lower[vs + vlen..].trim_start_matches([' ', '\t']);
+                            if !is_space_sep || !is_non_biometric_unit(after_val) {
+                                out.push_str(&input[i..vs]);
+                                out.push_str("[redacted]");
+                                i = vs + vlen;
+                                just_redacted = true;
+                                matched_named = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -338,18 +354,44 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
                 continue;
             }
 
-            // 2. Short probability key `p=0.912` / `p=Some(0.12)`.
+            // 2. Positional match header values: `match(ir-fallback): 0.741 vs thr 0.620`,
+            //    `match(ir-centroid): 0.790 vs thr 0.600`, `match(rgb): 0.812 >= thr 0.550`,
+            //    `match(ir/dark centroid): 0.791 vs thr 0.610`.
+            if lower[i..].starts_with("match(") {
+                if let Some(rel_close) = lower[i + 6..].find("):") {
+                    if rel_close <= 48 {
+                        let mut vs = i + 6 + rel_close + 2;
+                        while bytes.get(vs).is_some_and(|&b| b == b' ' || b == b'\t') {
+                            vs += 1;
+                        }
+                        if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
+                            let after_val = lower[vs + vlen..].trim_start_matches([' ', '\t']);
+                            if !is_non_biometric_unit(after_val) {
+                                out.push_str(&input[i..vs]);
+                                out.push_str("[redacted]");
+                                i = vs + vlen;
+                                just_redacted = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Short probability key `p=0.912` / `p=Some(0.12)`.
             if lower[i..].starts_with("p=") {
                 let vs = i + 2;
                 if let Some(vlen) = biometric_value_len(&lower[vs..], false) {
                     out.push_str(&input[i..vs]);
                     out.push_str("[redacted]");
                     i = vs + vlen;
+                    just_redacted = true;
                     continue;
                 }
             }
 
-            // 3. Inline sensor score pairs like `(rgb 0.871 bright 120 / ir 0.803 bright 140)`.
+            // 4. Inline sensor score pairs like `(rgb 0.871 bright 120 / ir 0.803 bright 140)`
+            //    and `(ir-fallback, dim light; rgb 0.42<0.55)`.
             let sensor_key_len = if lower[i..].starts_with("rgb") {
                 Some(3)
             } else if lower[i..].starts_with("ir") {
@@ -368,17 +410,22 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
                         vs += 1;
                     }
                     if let Some(vlen) = biometric_value_len(&lower[vs..], true) {
-                        out.push_str(&input[i..vs]);
-                        out.push_str("[redacted]");
-                        i = vs + vlen;
-                        continue;
+                        let after_val = lower[vs + vlen..].trim_start_matches([' ', '\t']);
+                        if !is_non_biometric_unit(after_val) {
+                            out.push_str(&input[i..vs]);
+                            out.push_str("[redacted]");
+                            i = vs + vlen;
+                            just_redacted = true;
+                            continue;
+                        }
                     }
                 }
             }
         }
 
-        // 4. Comparison threshold expressions (`median >= 0.55`, `ratio < 1.15`).
-        let cmp_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        // 5. Comparison threshold expressions (`median >= 0.55`, `ratio < 1.15`,
+        //    and compact `rgb 0.42<0.55` immediately after a redacted score).
+        let cmp_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || just_redacted;
         if cmp_boundary {
             let op_len = if lower[i..].starts_with(">=") || lower[i..].starts_with("<=") {
                 Some(2)
@@ -399,6 +446,7 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
                         out.push_str(&input[i..vs]);
                         out.push_str("[redacted]");
                         i = vs + vlen;
+                        just_redacted = true;
                         continue;
                     }
                 }
@@ -409,6 +457,7 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
         let ch = input[i..].chars().next().unwrap_or(' ');
         out.push(ch);
         i += ch.len_utf8();
+        just_redacted = false;
     }
 
     out

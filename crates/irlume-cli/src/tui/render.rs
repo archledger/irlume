@@ -450,6 +450,9 @@ impl App {
         self.setting_row_hits.borrow_mut().clear();
         self.page_row_hits.borrow_mut().clear();
         self.overlay_rect.set(None);
+        // Clear inspector hit geometry every frame so shrinking out of a wide
+        // split never leaves stale inspector bounds intercepting page scroll.
+        self.inspector_view.set((usize::MAX, Rect::default(), 0, 0));
         if self.activity_history_open && !self.dialog_open() {
             self.draw_activity_history(f);
             return;

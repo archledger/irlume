@@ -1893,6 +1893,8 @@ struct App {
     /// Off-thread read-only PAM plan preview for wide Login & Apps Inspector.
     pam_plan: Option<crate::pamwire::PamPlanPreview>,
     pam_plan_load: Option<mpsc::Receiver<crate::pamwire::PamPlanPreview>>,
+    /// Cached once at startup so rendering never reads `/etc/os-release` per frame.
+    is_nixos: bool,
     /// Active Wave 3 in-TUI elevated sheets & drawers.
     doctor_sheet: Option<DoctorSheet>,
     /// Detached background passive-doctor collector when `DoctorSheet` is
@@ -2267,6 +2269,7 @@ impl App {
             inspector_view: std::cell::Cell::new((usize::MAX, Rect::default(), 0, 0)),
             pam_plan: None,
             pam_plan_load: None,
+            is_nixos: crate::nixos::host_is_nixos(),
             doctor_sheet: None,
             doctor_sheet_bg: None,
             camera_diag_sheet: None,

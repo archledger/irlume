@@ -604,7 +604,10 @@ impl App {
                 self.pam_cache = PamCache::default();
             }
             Source::FingerprintReader => {
-                self.fp_known = false;
+                if self.fp_known {
+                    self.fp_known = false;
+                    self.freshness.cycle_mut(Worker::PamPlan).invalidate();
+                }
             }
             Source::Fingerprint => {
                 self.fp.enrolled.clear();
@@ -1826,14 +1829,19 @@ impl App {
     /// preview a truthful PAM wiring plan without guessing `false` capabilities
     /// (which would preview removing existing PAM lines while unobserved).
     pub(super) fn pam_plan_observations_usable(&self) -> bool {
-        if crate::nixos::host_is_nixos() {
+        if self.is_nixos {
             return true;
         }
         if !self.daemon_up
             || self.health.is_none()
             || !self.source_usable(Source::Machine)
             || !self.source_usable(Source::Health)
+            || !self.source_usable(Source::FingerprintReader)
+            || !self.fp_known
         {
+            return false;
+        }
+        if self.probes_landed && self.probes.fp_present.is_none() {
             return false;
         }
         if self.capture_blocked() {
@@ -1849,9 +1857,10 @@ impl App {
 
     /// Off-thread read-only PAM login wiring plan preview
     /// (`pamwire::preview_plan_with_wants`). Driven strictly by TUI-observed
-    /// capabilities (`self.caps`, `self.fp.available`, `self.probes.method`) so
-    /// it never consults process-global `OnceLock` `WANTS`/`CAPS` or opens
-    /// `/dev/video*` nodes, and never runs on the UI render thread.
+    /// capabilities (`self.caps`, observed `probes.fp_present`, and observed
+    /// `probes.fp.method`) so it never consults process-global `OnceLock`
+    /// `WANTS`/`CAPS`, never opens `/dev/video*` nodes, and never runs on the
+    /// UI render thread.
     pub(super) fn refresh_pam_plan(&mut self) {
         if self.pam_plan_load.is_some() {
             return;
@@ -1863,13 +1872,23 @@ impl App {
             return;
         }
         self.freshness.cycle_mut(Worker::PamPlan).begin();
-        let method = self.fp.method.as_str();
+        let (fp_available, method) = if self.probes_landed {
+            (
+                self.probes.fp_present == Some(true),
+                self.probes.fp.method.as_str(),
+            )
+        } else {
+            (
+                self.fp_present && self.fp.available,
+                self.fp.method.as_str(),
+            )
+        };
         let is_fp_method = method.eq_ignore_ascii_case("fingerprint");
         let is_face_method = method.eq_ignore_ascii_case("face");
         let wants = crate::pamwire::Wants {
             face_login: self.caps.ir_pair && !is_fp_method,
             face_lock: self.caps.rgb && !is_fp_method,
-            fp_keyring: self.fp.available && !is_face_method,
+            fp_keyring: fp_available && !is_face_method,
         };
         let with_sudo = self.pam_cache.rows.iter().any(|(label, present, wired)| {
             *present && *wired && label.eq_ignore_ascii_case("sudo")

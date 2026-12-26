@@ -20,7 +20,10 @@ const MAX_PREVIEW_LINES: usize = 400;
 
 pub(in crate::tui) struct SupportReportOutcome {
     pub display_path: String,
-    pub copy_path: String,
+    /// Exact UTF-8 path suitable for OSC 52 clipboard copy, or `None` when the
+    /// filesystem path contains non-UTF-8 bytes (or control characters) so copy
+    /// never emits a lossy replacement path.
+    pub copy_path: Option<String>,
     pub notice: String,
     pub after_report: String,
     pub durability_warning: Option<String>,
@@ -121,6 +124,17 @@ impl SupportReportSheet {
     }
 }
 
+/// Return the exact UTF-8 string of `path` only when it contains valid UTF-8
+/// and no control characters, returning `None` for non-UTF-8 Unix paths so
+/// OSC 52 clipboard copy never writes a lossy replacement-character path.
+pub(in crate::tui) fn exact_copyable_path(path: &std::path::Path) -> Option<String> {
+    let utf8 = path.to_str()?;
+    if utf8.chars().any(char::is_control) {
+        return None;
+    }
+    Some(utf8.to_owned())
+}
+
 /// Off-thread execution of `support_report::create_read_only_default()`,
 /// building the share-safe preview directly from the committed report bytes so
 /// the preview can never diverge via a pathname reopen (zero TOCTOU).
@@ -136,7 +150,7 @@ fn generate_read_only_report_off_thread() -> Result<SupportReportOutcome, String
     let preview_lines = preview_lines_from_text(&created.committed_text);
     Ok(SupportReportOutcome {
         display_path: printable(&display_path),
-        copy_path: printable(&absolute.display().to_string()),
+        copy_path: exact_copyable_path(&absolute),
         notice: printable(&logged),
         after_report,
         durability_warning: created.durability_warning.map(|w| printable(&w)),
@@ -232,15 +246,24 @@ impl App {
                 }
             }
             KeyCode::Char('y') => {
-                let copy_target = self
+                let ready_copy = self
                     .support_report_sheet
                     .as_ref()
                     .and_then(|s| match &s.state {
                         SupportReportState::Ready(out) => Some(out.copy_path.clone()),
                         _ => None,
                     });
-                if let Some(path) = copy_target {
-                    self.copy_text_osc52("report path", &path, true);
+                match ready_copy {
+                    Some(Some(path)) => {
+                        self.copy_text_osc52("report path", &path, true);
+                    }
+                    Some(None) => {
+                        self.show_toast(
+                            "Copy path unavailable for non-UTF-8 path; copy from terminal or inspect saved path",
+                            false,
+                        );
+                    }
+                    None => {}
                 }
             }
             _ => {}
@@ -321,11 +344,6 @@ impl App {
                 );
             }
             SupportReportState::Ready(out) => {
-                let has_warn = out.durability_warning.is_some();
-                let hdr_h = if has_warn { 3 } else { 2 };
-                let [hdr_area, preview_area] =
-                    Layout::vertical([Constraint::Length(hdr_h), Constraint::Min(2)])
-                        .areas(body_area);
                 let mut hdr_lines = vec![
                     Line::from(vec![
                         Span::styled(
@@ -345,15 +363,30 @@ impl App {
                         Style::new().fg(theme.warn),
                     )));
                 }
-                f.render_widget(
-                    Paragraph::new(hdr_lines).wrap(Wrap { trim: false }),
-                    hdr_area,
-                );
+                let hdr_para = Paragraph::new(hdr_lines.clone()).wrap(Wrap { trim: false });
+                let measured_hdr_h =
+                    u16::try_from(hdr_para.line_count(body_area.width.max(1))).unwrap_or(u16::MAX);
+                // Measure exact wrapped header height so a long saved path plus
+                // durability warning never clip at 80x24; on ultra-short panes
+                // fold the header into the scrollable preview body instead.
+                let pin_header = measured_hdr_h <= body_area.height.saturating_sub(3);
+                let [hdr_area, preview_area] = Layout::vertical([
+                    Constraint::Length(if pin_header { measured_hdr_h } else { 0 }),
+                    Constraint::Min(2),
+                ])
+                .areas(body_area);
+                if pin_header {
+                    f.render_widget(hdr_para, hdr_area);
+                }
 
                 // Place account-scope & where-to-report guidance (`after_support_report`)
                 // inside the scrollable area above the committed report preview so long
                 // notices (e.g. root/older-daemon scope) are never clipped at 80x24.
                 let mut scroll_lines: Vec<Line<'static>> = Vec::new();
+                if !pin_header {
+                    scroll_lines.extend(hdr_lines);
+                    scroll_lines.push(Line::raw(""));
+                }
                 if !out.after_report.trim().is_empty() {
                     for line in out.after_report.trim().lines() {
                         let style = if line.starts_with("This report was made")
@@ -399,21 +432,28 @@ impl App {
                     );
                 }
 
-                // Footer with clickable copy path action.
-                let copy_btn = "[y] Copy path";
-                let copy_w = u16::try_from(copy_btn.len()).unwrap_or(13);
-                let copy_rect =
-                    Rect::new(footer_row.x, footer_row.y, copy_w.min(footer_row.width), 1);
-                let copy_style = if self.is_hovered(copy_rect) {
-                    button_hover_style()
+                // Footer with clickable copy path action (disabled for non-UTF-8 paths).
+                let tail = if out.copy_path.is_some() {
+                    let copy_btn = "[y] Copy path";
+                    let copy_w = u16::try_from(copy_btn.len()).unwrap_or(13);
+                    let copy_rect =
+                        Rect::new(footer_row.x, footer_row.y, copy_w.min(footer_row.width), 1);
+                    let copy_style = if self.is_hovered(copy_rect) {
+                        button_hover_style()
+                    } else {
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    };
+                    self.hit(copy_rect, Click::SupportReportCopyPath);
+                    Line::from(vec![
+                        Span::styled(copy_btn, copy_style),
+                        Span::styled("   ↑↓ scroll · Esc close", theme.muted_style()),
+                    ])
                 } else {
-                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    Line::from(vec![
+                        Span::styled("Copy path unavailable (non-UTF-8)", theme.muted_style()),
+                        Span::styled("   ↑↓ scroll · Esc close", theme.muted_style()),
+                    ])
                 };
-                self.hit(copy_rect, Click::SupportReportCopyPath);
-                let tail = Line::from(vec![
-                    Span::styled(copy_btn, copy_style),
-                    Span::styled("   ↑↓ scroll · Esc close", theme.muted_style()),
-                ]);
                 f.render_widget(
                     Paragraph::new(clip_line(tail, usize::from(footer_row.width))),
                     footer_row,

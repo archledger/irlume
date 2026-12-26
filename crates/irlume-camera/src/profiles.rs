@@ -846,6 +846,9 @@ pub struct CameraProfilesSummary {
     /// Whether `profile_rgb_format` permits schema v2+
     /// `[capture].preferred_rgb_format`.
     pub profile_rgb_format_enabled: bool,
+    /// Schema version (`1`, `2`, or `3`) of the loaded profile matching the
+    /// selected RGB camera, or `None` when no camera or profile matched.
+    pub selected_schema_version: Option<u32>,
     /// How loaded profiles apply to the selected RGB camera's pixel format, or
     /// `None` when no USB RGB camera identity was available.
     pub selected_rgb: Option<SelectedRgbProfilePreference>,
@@ -907,6 +910,7 @@ pub fn summarize_profiles_dir_with_controls(
                 ignored: Vec::new(),
                 load_error: Some(error.to_string()),
                 profile_rgb_format_enabled,
+                selected_schema_version: None,
                 selected_rgb: None,
                 profile_rgb_blc_enabled,
                 selected_rgb_blc: None,
@@ -941,14 +945,15 @@ pub fn summarize_profiles_dir_with_controls(
         })
         .collect();
 
-    let (selected_rgb_pref, selected_rgb_blc) = match selected_rgb {
-        None => (None, None),
+    let (selected_schema_version, selected_rgb_pref, selected_rgb_blc) = match selected_rgb {
+        None => (None, None, None),
         Some(sel) => {
             let vid_hex = format!("{:04x}", sel.vid);
             let pid_hex = format!("{:04x}", sel.pid);
             let matched = profiles
                 .iter()
                 .find(|p| p.identity.vid == vid_hex && p.identity.pid == pid_hex);
+            let schema_version = matched.map(|p| p.schema_version);
             let format_pref = match matched {
                 None => SelectedRgbProfilePreference::NoMatchingProfile,
                 Some(profile) => {
@@ -1037,7 +1042,7 @@ pub fn summarize_profiles_dir_with_controls(
                     }
                 }
             };
-            (Some(format_pref), Some(blc_pref))
+            (schema_version, Some(format_pref), Some(blc_pref))
         }
     };
 
@@ -1048,6 +1053,7 @@ pub fn summarize_profiles_dir_with_controls(
         ignored,
         load_error: None,
         profile_rgb_format_enabled,
+        selected_schema_version,
         selected_rgb: selected_rgb_pref,
         profile_rgb_blc_enabled,
         selected_rgb_blc,
@@ -2103,6 +2109,10 @@ mod tests {
         assert_eq!(active.v2_count, 1);
         assert_eq!(active.v3_count, 1);
         assert_eq!(active.total_loaded(), 2);
+        assert_eq!(
+            active.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V3)
+        );
         assert!(active.profile_rgb_blc_enabled);
         assert_eq!(
             active.selected_rgb_blc,
@@ -2114,6 +2124,10 @@ mod tests {
         );
 
         let suppressed = summarize_profiles_dir_with_controls(&d, Some(sel), true, false);
+        assert_eq!(
+            suppressed.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V3)
+        );
         assert!(!suppressed.profile_rgb_blc_enabled);
         assert_eq!(
             suppressed.selected_rgb_blc,
@@ -2124,7 +2138,7 @@ mod tests {
             })
         );
 
-        // Matched v2 profile reports NoRgbBlcPreference.
+        // Matched v2 profile reports NoRgbBlcPreference and selected_schema_version == Some(2).
         let v2_sel = SelectedRgbIdentity {
             vid: 0x04f2,
             pid: 0xb6bf,
@@ -2133,6 +2147,10 @@ mod tests {
         };
         let v2_summary = summarize_profiles_dir_with_controls(&d, Some(v2_sel), true, true);
         assert_eq!(
+            v2_summary.selected_schema_version,
+            Some(PROFILE_SCHEMA_VERSION_V2)
+        );
+        assert_eq!(
             v2_summary.selected_rgb_blc,
             Some(SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
                 vid: "04f2".into(),
@@ -2140,6 +2158,18 @@ mod tests {
                 schema_version: PROFILE_SCHEMA_VERSION_V2,
             })
         );
+
+        // No camera or unmatched camera yields selected_schema_version == None.
+        let none_summary = summarize_profiles_dir_with_controls(&d, None, true, true);
+        assert_eq!(none_summary.selected_schema_version, None);
+        let unmatched_sel = SelectedRgbIdentity {
+            vid: 0x9999,
+            pid: 0x8888,
+            speed_millimbps: 480_000,
+            brio_concurrent_quirk: false,
+        };
+        let unmatched = summarize_profiles_dir_with_controls(&d, Some(unmatched_sel), true, true);
+        assert_eq!(unmatched.selected_schema_version, None);
 
         let _ = std::fs::remove_dir_all(&d);
     }

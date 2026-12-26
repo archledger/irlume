@@ -778,7 +778,47 @@ pub(crate) fn format_camera_profiles_summary_with_context(
         parts.push(ignored_part);
     }
 
+    // An older running daemon predating `profile_rgb_blc` rejects the entire
+    // schema-v3 TOML file (not just `preferred_rgb_blc`), so never attribute
+    // `preferred_rgb_format` from a schema-v3+ file as active on it. Schema v2
+    // profiles remain active when `profile_rgb_format` is enabled.
+    let older_daemon_v3_version =
+        if ctx.blc_disable_reason == ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon {
+            summary.selected_schema_version.filter(|&v| v >= 3)
+        } else {
+            None
+        };
+
     match &summary.selected_rgb {
+        Some(
+            SelectedRgbProfilePreference::Active {
+                vid, pid, format, ..
+            }
+            | SelectedRgbProfilePreference::SuppressedByEnv { vid, pid, format }
+            | SelectedRgbProfilePreference::BrioQuirkPreserved { vid, pid, format }
+            | SelectedRgbProfilePreference::BusSpeedMismatch {
+                vid, pid, format, ..
+            },
+        ) if older_daemon_v3_version.is_some() => {
+            let ver = older_daemon_v3_version.unwrap_or(3);
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} v{ver} preference {} {}",
+                format.as_str(),
+                ctx.blc_disable_reason.label(),
+            ));
+        }
+        Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
+            vid,
+            pid,
+            schema_version,
+        }) if ctx.blc_disable_reason == ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon
+            && *schema_version >= 3 =>
+        {
+            parts.push(format!(
+                "RGB format source: default (profile {vid}:{pid} v{schema_version} {})",
+                ctx.blc_disable_reason.label(),
+            ));
+        }
         Some(SelectedRgbProfilePreference::Active {
             vid,
             pid,
@@ -942,7 +982,7 @@ pub(crate) fn format_camera_profiles_summary_with_context(
                     ProfileRgbBlcDisableReason::UnsupportedByRunningDaemon => {
                         parts.push(
                             "running irlumed predates profile_rgb_blc (older daemon ignores \
-                             schema v3 preferred_rgb_blc)"
+                             schema v3 profiles)"
                                 .to_string(),
                         );
                     }

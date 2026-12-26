@@ -2210,6 +2210,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         ignored: Vec::new(),
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: None,
         selected_rgb: None,
         profile_rgb_blc_enabled: true,
         selected_rgb_blc: None,
@@ -2227,6 +2228,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         ignored: Vec::new(),
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: Some(2),
         selected_rgb: Some(SelectedRgbProfilePreference::Active {
             vid: "04f2".into(),
             pid: "b6bf".into(),
@@ -2283,6 +2285,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         v1_count: 0,
         v2_count: 1,
         v3_count: 1,
+        selected_schema_version: Some(3),
         selected_rgb: Some(SelectedRgbProfilePreference::NoRgbFormatPreference {
             vid: "5986".into(),
             pid: "2113".into(),
@@ -2569,6 +2572,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         ],
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: None,
         selected_rgb: None,
         profile_rgb_blc_enabled: true,
         selected_rgb_blc: None,
@@ -2612,6 +2616,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         }],
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: None,
         selected_rgb: None,
         profile_rgb_blc_enabled: true,
         selected_rgb_blc: None,
@@ -2635,6 +2640,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         }],
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: None,
         selected_rgb: None,
         profile_rgb_blc_enabled: true,
         selected_rgb_blc: None,
@@ -2886,6 +2892,7 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
         ignored: Vec::new(),
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: Some(3),
         selected_rgb: None,
         profile_rgb_blc_enabled: false,
         selected_rgb_blc: Some(
@@ -2938,6 +2945,105 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
         "{detail}"
     );
     assert!(!detail.contains("prefers zero"), "{detail}");
+
+    // 2d. Older running daemon ignores the ENTIRE schema-v3 TOML file (including
+    //     `preferred_rgb_format`), whereas schema-v2 `preferred_rgb_format` stays active!
+    let (fmt_on_older, blc_on_older, ctx_older_daemon) =
+        resolve_camera_profiles_from_snapshot(&snap_older_daemon, SettingsOrigin::Daemon);
+    assert!(fmt_on_older && !blc_on_older);
+    let (_, blc_on_local_older, ctx_local_older) =
+        resolve_camera_profiles_from_snapshot(&snap_default, SettingsOrigin::LocalOlderDaemon);
+    assert!(!blc_on_local_older);
+
+    let v3_with_format_and_blc = irlume_camera::profiles::CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 0,
+        v3_count: 1,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_schema_version: Some(3),
+        selected_rgb: Some(
+            irlume_camera::profiles::SelectedRgbProfilePreference::Active {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                format: irlume_camera::profiles::PreferredRgbFormat::Mjpg,
+                scope: irlume_camera::profiles::BusSpeedScope::Usb2,
+            },
+        ),
+        profile_rgb_blc_enabled: false,
+        selected_rgb_blc: Some(
+            irlume_camera::profiles::SelectedRgbBlcProfilePreference::SuppressedByRollbackValve {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                policy: irlume_camera::profiles::PreferredRgbBlc::Zero,
+            },
+        ),
+    };
+    let v3_format_only = irlume_camera::profiles::CameraProfilesSummary {
+        selected_rgb_blc: Some(
+            irlume_camera::profiles::SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
+                vid: "5986".into(),
+                pid: "2113".into(),
+                schema_version: 3,
+            },
+        ),
+        ..v3_with_format_and_blc.clone()
+    };
+    for ctx_old_case in [ctx_older_daemon, ctx_local_older] {
+        for summary_v3 in [&v3_with_format_and_blc, &v3_format_only] {
+            let (_, detail) = crate::doctor::format_camera_profiles_summary_with_context(
+                summary_v3,
+                ctx_old_case,
+            );
+            assert!(
+                detail.contains(
+                    "RGB format source: profile 5986:2113 v3 preference MJPG not applied by running irlumed (older daemon ignores schema v3 profiles)"
+                ),
+                "schema v3 preferred_rgb_format must not be reported active on older daemon: {detail}"
+            );
+            assert!(
+                !detail.contains("prefers MJPG"),
+                "older daemon must never claim schema v3 prefers MJPG: {detail}"
+            );
+        }
+    }
+
+    // Matching schema-v2 profile declaring preferred_rgb_format MUST still report active
+    // against the same older daemon (which supports schema v2 profile_rgb_format).
+    let v2_with_format = irlume_camera::profiles::CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 1,
+        v3_count: 0,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: true,
+        selected_schema_version: Some(2),
+        selected_rgb: Some(
+            irlume_camera::profiles::SelectedRgbProfilePreference::Active {
+                vid: "04f2".into(),
+                pid: "b6bf".into(),
+                format: irlume_camera::profiles::PreferredRgbFormat::Mjpg,
+                scope: irlume_camera::profiles::BusSpeedScope::Usb2,
+            },
+        ),
+        profile_rgb_blc_enabled: false,
+        selected_rgb_blc: Some(
+            irlume_camera::profiles::SelectedRgbBlcProfilePreference::NoRgbBlcPreference {
+                vid: "04f2".into(),
+                pid: "b6bf".into(),
+                schema_version: 2,
+            },
+        ),
+    };
+    let (_, detail_v2) = crate::doctor::format_camera_profiles_summary_with_context(
+        &v2_with_format,
+        ctx_older_daemon,
+    );
+    assert!(
+        detail_v2.contains("RGB format source: profile 04f2:b6bf prefers MJPG (bus: usb2)"),
+        "schema v2 preferred_rgb_format must stay active on older daemon supporting profile_rgb_format: {detail_v2}"
+    );
 
     // 3. Explicit settings.conf rgb_blc_policy=auto preempts profile BLC; invalid does not.
     let snap_file_auto = SettingsSnapshot {

@@ -1511,6 +1511,7 @@ fn camera_profiles_row_stays_ok_on_future_schema_info_and_warns_on_malformed() {
         }],
         load_error: None,
         profile_rgb_format_enabled: true,
+        selected_schema_version: None,
         selected_rgb: None,
         profile_rgb_blc_enabled: true,
         selected_rgb_blc: None,

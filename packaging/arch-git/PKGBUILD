@@ -8,7 +8,7 @@ pkgver=0.20.0
 pkgrel=1
 pkgdesc="Face authentication for Linux: IR cameras, consent-gated, photo-spoofing resistant, TPM-sealed, password always works (nightly: builds main)"
 arch=('x86_64')
-url="https://github.com/archledger/irlume"
+url="https://irlume.org/"
 license=('GPL-3.0-or-later')
 # Arch ships onnxruntime 1.24+ but SPLIT into onnxruntime-cpu / -cuda / -rocm,
 # each Provides=onnxruntime. Depend on the virtual 'onnxruntime' so any variant

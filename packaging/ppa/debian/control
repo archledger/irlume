@@ -21,7 +21,7 @@ Build-Depends: debhelper-compat (= 13),
                libkf6coreaddons-dev,
                libkf6kio-dev
 Standards-Version: 4.6.2
-Homepage: https://github.com/archledger/irlume
+Homepage: https://irlume.org/
 Vcs-Git: https://github.com/archledger/irlume.git
 Vcs-Browser: https://github.com/archledger/irlume
 Rules-Requires-Root: no

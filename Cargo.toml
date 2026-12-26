@@ -27,6 +27,8 @@ version = "0.20.0"
 edition = "2021"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
+homepage = "https://irlume.org/"
+repository = "https://github.com/archledger/irlume"
 
 # Documentation lints for a crate that authenticates people. All three are
 # `allow` in stock clippy, so the coding standard requiring documented panics,

@@ -18,7 +18,7 @@ description: |
   + privileged daemon with face detection, recognition and liveness models.
   Face authentication has a persistent retry limit; password login remains available.
 vendor: irlume
-homepage: https://github.com/archledger/irlume
+homepage: https://irlume.org/
 license: GPL-3.0-or-later
 
 depends:

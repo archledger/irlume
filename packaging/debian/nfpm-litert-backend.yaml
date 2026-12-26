@@ -13,7 +13,7 @@ maintainer: Wisbendji Fimerlus <archledger236@gmail.com>
 description: |
   Optional CPU-only LiteRT v1 runtime and models for a matching Irlume base.
   Installing the payload does not select the backend or change PAM or units.
-homepage: https://github.com/archledger/irlume
+homepage: https://irlume.org/
 depends:
   - irlume (= ${IRLUME_LITERT_PACKAGE_VERSION})
   - ${IRLUME_LITERT_CAPABILITY}

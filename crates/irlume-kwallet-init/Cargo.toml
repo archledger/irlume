@@ -3,6 +3,8 @@ name = "irlume-kwallet-init"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "irlume-kwallet-init"

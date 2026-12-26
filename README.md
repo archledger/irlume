@@ -20,7 +20,7 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13671/badge)](https://www.bestpractices.dev/projects/13671)
 [![AI-assisted](https://img.shields.io/badge/AI--assisted-human--directed-7c5cbf)](docs/user/FAQ.md#is-this-ai-generated)
 
-**[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[Verify](docs/security/VERIFY.md)** · **[FAQ](docs/user/FAQ.md)** · **[Discussions](https://github.com/archledger/irlume/discussions)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
+**[Website](https://irlume.org/)** · **[Compare](https://irlume.org/compare/)** · **[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[Verify](docs/security/VERIFY.md)** · **[FAQ](docs/user/FAQ.md)** · **[Discussions](https://github.com/archledger/irlume/discussions)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
 
 <br>
 
@@ -39,7 +39,8 @@ to Advanced Mode Diagnostics, and <code>F2</code> More actions. See
 
 > [!IMPORTANT]
 > **Anti-spoofing models stay on by default because infrared alone does not
-> block printed photos** (69 of 70 passed IR-only liveness in measured tests).
+> block printed photos** (69 of 70 passed IR-only liveness in
+> [measured tests](https://irlume.org/research/ir-photo-spoofing/)).
 > To stop photo and screen attacks, irlume runs RGB and IR presentation-attack
 > models (ViT RGB and FLIR IR, per authentication route) and checks their
 > SHA-256 manifest at startup (logging a warning on mismatch by default; set
@@ -150,8 +151,14 @@ package availability and the optional NixOS configuration.
 
 ## Documentation
 
-The [documentation index](docs/README.md) lists user guides, reference
-material, security documentation, and architecture decisions.
+The project website at [irlume.org](https://irlume.org/) publishes quick-reference
+pages for [comparing Linux face authentication tools](https://irlume.org/compare/),
+[validated IR cameras and emitters](https://irlume.org/hardware/),
+[IR photo-spoofing measurements](https://irlume.org/research/ir-photo-spoofing/),
+and [TPM 2.0 keyring unlock](https://irlume.org/guides/tpm-keyring/).
+
+The [documentation index](docs/README.md) lists all repository user guides,
+reference material, security documentation, and architecture decisions.
 See [Contributing](.github/CONTRIBUTING.md) for project guidelines.
 
 ## Status

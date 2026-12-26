@@ -19,7 +19,7 @@ All notable changes to irlume are documented here. This project adheres to
   `SettleExisting` + `refresh_pending_roi_settle_bbox` when within deadband
   or re-aiming Write #2 when shifted), and add additive schema-8
   `proactive: true` rendering (`Applied (proactive)`) in `irlume trace
-  summary` (ADR-0048, #1399).
+  summary` (ADR-0048 §1, §7, §8 proactive amendment, #1399).
 
 - Add a single typed `/etc/irlume/settings.conf` registry
   (`irlume-common::settings`) covering the 20 shipped camera-control,

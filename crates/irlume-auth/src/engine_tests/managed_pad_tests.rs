@@ -4750,6 +4750,192 @@ fn managed_concurrent_proactive_clear_ir_prevents_pre_roi_spike_from_triggering_
         );
     }
 
+    // 3. Retained pre-write IR frame selected on Round 2 (240.0) immediately
+    //    after proactive Applied followed by steady settled post-ROI samples
+    //    (110.0, 112.0) must NOT repopulate the IR window and trigger a
+    //    spurious AE retry on Round 4 Uncertain.
+    {
+        engine.vit_scores.clear();
+        let clock = std::cell::Cell::new(start);
+        let mut idx = 0usize;
+        let mut ae_resets = 0usize;
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut (),
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx += 1;
+                    clock.set(clock.get() + Duration::from_millis(150));
+                    match idx {
+                        1 => {
+                            let mut ev = visible_pair_sample(engine, 1, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(130.0);
+                            ev.assessment.raw_ir_face_brightness = Some(245.0);
+                            let res = engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)?;
+                            if let Some(slot) = proactive_roi {
+                                *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                    norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                    ir_saturated_frac: 0.01,
+                                    raw_ir_face_brightness: 245.0,
+                                });
+                            }
+                            Ok(res)
+                        }
+                        2 => {
+                            let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(131.0);
+                            ev.assessment.raw_ir_face_brightness = Some(240.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        3 => {
+                            let mut ev = visible_pair_sample(engine, 3, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(132.0);
+                            ev.assessment.raw_ir_face_brightness = Some(110.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        4 => {
+                            let mut a = materialize_synthetic_pair(visible_pair_sample(
+                                engine, 4, 0.15, false,
+                            ));
+                            a.verdict = Verdict::Uncertain;
+                            a.raw_rgb_face_brightness = Some(131.0);
+                            a.raw_ir_face_brightness = Some(112.0);
+                            Ok(PreparedPairAuthentication::PresenceRefused {
+                                assessment: Box::new(a),
+                                kind: OutcomeKind::Uncertain,
+                                ir_washout_roi: None,
+                            })
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, _, req, _| {
+                    assert!(matches!(
+                        req,
+                        managed_pad::IrRoiHookRequest::ProactiveApply(_)
+                    ));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                },
+                |_, _| ae_resets += 1,
+                &(),
+                || clock.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("retained Round-2 pre-write IR reading must not cause spurious AE retry");
+        assert_eq!(
+            ae_resets, 0,
+            "Round-2 retained pre-write IR reading must be excluded from post-ROI brightness window"
+        );
+    }
+
+    // 4. Genuine post-ROI IR oscillation across Rounds 3..5 STILL triggers the
+    //    bounded AE oscillation retry after the excluded Round-2 sample.
+    {
+        engine.vit_scores.clear();
+        let clock = std::cell::Cell::new(start);
+        let mut idx = 0usize;
+        let mut ae_resets = 0usize;
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut (),
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx += 1;
+                    clock.set(clock.get() + Duration::from_millis(150));
+                    match idx {
+                        1 => {
+                            let mut ev = visible_pair_sample(engine, 1, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(130.0);
+                            ev.assessment.raw_ir_face_brightness = Some(245.0);
+                            let res = engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)?;
+                            if let Some(slot) = proactive_roi {
+                                *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                    norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                    ir_saturated_frac: 0.01,
+                                    raw_ir_face_brightness: 245.0,
+                                });
+                            }
+                            Ok(res)
+                        }
+                        2 => {
+                            let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(131.0);
+                            ev.assessment.raw_ir_face_brightness = Some(240.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        3 => {
+                            let mut ev = visible_pair_sample(engine, 3, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(131.0);
+                            ev.assessment.raw_ir_face_brightness = Some(110.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        4 => {
+                            let mut ev = visible_pair_sample(engine, 4, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(131.0);
+                            ev.assessment.raw_ir_face_brightness = Some(220.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        5 => {
+                            let mut a = materialize_synthetic_pair(visible_pair_sample(
+                                engine, 5, 0.15, false,
+                            ));
+                            a.verdict = Verdict::Uncertain;
+                            a.raw_rgb_face_brightness = Some(131.0);
+                            a.raw_ir_face_brightness = Some(115.0);
+                            Ok(PreparedPairAuthentication::PresenceRefused {
+                                assessment: Box::new(a),
+                                kind: OutcomeKind::Uncertain,
+                                ir_washout_roi: None,
+                            })
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, _, req, _| {
+                    assert!(matches!(
+                        req,
+                        managed_pad::IrRoiHookRequest::ProactiveApply(_)
+                    ));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                },
+                |_, _| ae_resets += 1,
+                &(),
+                || clock.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("genuine post-ROI IR oscillation across Rounds 3..5 should trigger retry");
+        assert_eq!(
+            ae_resets, 1,
+            "genuine post-ROI IR oscillation across Rounds 3..5 must still trigger bounded AE retry"
+        );
+    }
+
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();
 }

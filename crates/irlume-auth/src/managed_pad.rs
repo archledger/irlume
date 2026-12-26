@@ -1156,6 +1156,7 @@ impl Engine {
         let mut state = CollectionState::new(self);
         let mut roi_session = ir_washout_roi::IrWashoutRoiSession::default();
         let mut brightness_tracker = ae_convergence::DualStreamBrightnessTracker::default();
+        let mut skip_next_ir_brightness = false;
         let mut pending_samples = 0usize;
         let mut presence_retries = 0usize;
         let mut costliest_sample = std::time::Duration::ZERO;
@@ -1177,7 +1178,7 @@ impl Engine {
             )?;
             let sample_cost = now().saturating_duration_since(sample_started);
             costliest_sample = costliest_sample.max(sample_cost);
-            let sample_brightness = match &prepared {
+            let mut sample_brightness = match &prepared {
                 PreparedPairAuthentication::Ready(assessment)
                 | PreparedPairAuthentication::PresenceRefused { assessment, .. } => {
                     let _ = state.engine.last_sample_brightness.take();
@@ -1189,6 +1190,9 @@ impl Engine {
                     .take()
                     .unwrap_or_default(),
             };
+            if std::mem::take(&mut skip_next_ir_brightness) {
+                sample_brightness.raw_ir = None;
+            }
             brightness_tracker.observe(sample_brightness);
             state.engine.check_request_cancelled()?;
             let expired = now() >= deadline
@@ -1269,8 +1273,13 @@ impl Engine {
                         if roi_session.record_proactive_outcome(proactive_cand, outcome, applied_at)
                         {
                             // Pre-ROI raw IR brightness belongs to the old
-                            // exposure; keep RGB brightness and Vote 1 intact.
+                            // exposure; also exclude the immediate next
+                            // sample's raw IR reading because proactive apply
+                            // preserves retained pre-write frames (and the
+                            // first post-write burst may still be transitioning)
+                            // while keeping Vote 2 PAD and RGB history intact.
                             brightness_tracker.clear_ir();
+                            skip_next_ir_brightness = true;
                         }
                         state.engine.check_request_cancelled()?;
                         if applied_at >= deadline

@@ -55,14 +55,27 @@ class SiteParityTests(unittest.TestCase):
                 "_headers",
                 "robots.txt",
                 "sitemap.xml",
+                "feed.xml",
+                ".well-known/security.txt",
                 "llms.txt",
                 "llms-full.txt",
                 check_site.INDEXNOW_KEY_FILE,
                 "index.html",
                 "404.html",
+                "docs/index.html",
+                "reference/index.html",
+                "troubleshooting/index.html",
+                "faq/index.html",
+                "security/index.html",
+                "privacy/index.html",
+                "releases/index.html",
                 "compare/index.html",
                 "hardware/index.html",
+                "research/index.html",
                 "research/ir-photo-spoofing/index.html",
+                "research/telemetry-free-onnxruntime/index.html",
+                "research/uvc-ir-emitters/index.html",
+                "research/tpm-sealing-and-fde/index.html",
                 "guides/tpm-keyring/index.html",
                 "guides/fedora/index.html",
                 "guides/arch/index.html",
@@ -70,6 +83,8 @@ class SiteParityTests(unittest.TestCase):
                 "guides/nixos/index.html",
                 "guides/desktops/index.html",
                 "guides/howdy-migration/index.html",
+                "search-index.js",
+                "search.js",
                 "favicon.ico",
                 "favicon.svg",
                 "assets/og-card.png",
@@ -88,7 +103,7 @@ class SiteParityTests(unittest.TestCase):
             # Repo root, parent ancestor, site/, docs/, existing non-empty subdirs,
             # files, and symlinks must be refused untouched.
             scripts_dir = repo / "scripts"
-            scripts_dir.mkdir()
+            scripts_dir.mkdir(exist_ok=True)
             kept_script = scripts_dir / "keep.py"
             kept_script.write_text("# keep\n", encoding="utf-8")
             existing_file = Path(tmp) / "not-a-dir.txt"
@@ -324,7 +339,7 @@ class SiteParityTests(unittest.TestCase):
             html_path = repo / "site/compare/index.html"
             html_path.write_text(
                 html_path.read_text(encoding="utf-8")
-                .replace("docs/README.md", "docs/DOES_NOT_EXIST.md")
+                .replace("docs/security/AUDIT-GUIDE.md", "docs/DOES_NOT_EXIST.md")
                 .replace('href="../hardware/"', 'href="../ghost-page/"')
                 + "<!-- \u2014 -->",
                 encoding="utf-8",
@@ -508,6 +523,53 @@ class SiteParityTests(unittest.TestCase):
                 any("Installation by Linux distribution" in e for e in errs),
                 errs,
             )
+
+    def test_wave2_feed_security_txt_and_search_index_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            copy_minimal_repo(repo)
+            ver = check_site.workspace_version(repo)
+
+            (repo / "site/feed.xml").write_text(
+                (repo / "site/feed.xml")
+                .read_text(encoding="utf-8")
+                .replace(f"v{ver}", "v0.0.0-stale"),
+                encoding="utf-8",
+            )
+            (repo / "site/.well-known/security.txt").write_text(
+                "Contact: mailto:test@example.com\n"
+                "Expires: 2020-01-01T00:00:00Z\n"
+                "Canonical: https://example.invalid/.well-known/security.txt\n"
+                "Policy: https://example.invalid/security/\n",
+                encoding="utf-8",
+            )
+            (repo / "site/search-index.js").write_text(
+                (repo / "site/search-index.js")
+                .read_text(encoding="utf-8")
+                .replace('url: "/privacy/"', 'url: "/ghost/"'),
+                encoding="utf-8",
+            )
+            (repo / "site/search.js").write_text(
+                (repo / "site/search.js").read_text(encoding="utf-8")
+                + "\ndocument.body.style.display = 'none';\n",
+                encoding="utf-8",
+            )
+            (repo / "site/releases/index.html").write_text(
+                (repo / "site/releases/index.html")
+                .read_text(encoding="utf-8")
+                .replace(f'id="v{ver}"', 'id="v0.0.0-old"'),
+                encoding="utf-8",
+            )
+
+            errs = check_site.check_site(repo)
+            self.assertTrue(any("feed.xml missing release entry" in e for e in errs), errs)
+            self.assertTrue(any("security.txt Expires is in the past" in e for e in errs), errs)
+            self.assertTrue(any("security.txt Canonical must be" in e for e in errs), errs)
+            self.assertTrue(any("security.txt Policy must be" in e for e in errs), errs)
+            self.assertTrue(any("search-index.js missing canonical page(s): https://irlume.org/privacy/" in e for e in errs), errs)
+            self.assertTrue(any("search-index.js contains unknown page(s): https://irlume.org/ghost/" in e for e in errs), errs)
+            self.assertTrue(any("site/search.js mutates element.style" in e for e in errs), errs)
+            self.assertTrue(any('releases/index.html missing release anchor id="v' in e for e in errs), errs)
 
 
 if __name__ == "__main__":

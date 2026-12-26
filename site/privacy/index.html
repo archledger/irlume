@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy &amp; zero-telemetry architecture | irlume</title>
+  <meta name="description" content="How irlume protects biometric privacy: zero photos stored, 512-D embeddings sealed under TPM 2.0, telemetry-free ONNX Runtime, and zero-cookie website CSP.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/privacy/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Privacy &amp; zero-telemetry architecture | irlume">
+  <meta property="og:description" content="Zero photos on disk, TPM-sealed AES-256-GCM embeddings, telemetry-free ONNX Runtime 1.32.0, share-safe diagnostics, and a zero-tracker static website.">
+  <meta property="og:url" content="https://irlume.org/privacy/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Privacy &amp; zero-telemetry architecture | irlume">
+  <meta name="twitter:description" content="Zero raw photos stored, zero runtime telemetry (ADR-0044), share-safe diagnostic traces, and zero cookies or trackers on irlume.org.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <noscript><link rel="stylesheet" href="../noscript.css"></noscript>
+  <script src="../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebPage",
+        "name": "Privacy and zero-telemetry architecture",
+        "description": "How irlume handles local biometric embeddings, eliminates ONNX Runtime telemetry (ADR-0044), bounds diagnostics, and runs irlume.org without cookies or analytics.",
+        "url": "https://irlume.org/privacy/",
+        "isPartOf": { "@id": "https://irlume.org/#website" }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Privacy", "item": "https://irlume.org/privacy/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../#install">Install</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../releases/">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../#install">Install</a>
+      <a href="../docs/">Docs</a>
+      <a href="../compare/">Compare</a>
+      <a href="../hardware/">Hardware</a>
+      <a href="../security/">Security</a>
+      <a href="../releases/">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Privacy</span>
+        </nav>
+        <h1 class="page-title">Privacy &amp; zero-telemetry architecture</h1>
+        <p class="page-lead">
+          Your face never leaves your machine, no raw camera images are written to disk, and neither the daemon, the bundled ML runtime, nor this website sends telemetry or analytics.
+        </p>
+        <div class="page-meta">
+          <span>Sources: SECURITY_AT_REST.md, ADR-0044, site/_headers</span>
+          <span>Zero cloud sync, zero cookies</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <article class="article-body">
+          <h2 id="on-device">What irlume stores (and never stores)</h2>
+          <p>
+            irlume stores only <strong>L2-normalized 512-D face embeddings</strong> (AuraFace vectors), IR embeddings, non-biometric capture timestamps (used for TUI coverage ranges), and liveness calibration scalars. No JPEG, PNG, or raw camera frame ever touches disk in either the primary store (<code class="inline-code">/var/lib/irlume/&lt;user&gt;.json</code>) or secondary multi-camera stores (<code class="inline-code">/var/lib/irlume/cameras/&lt;user&gt;.json</code>).
+          </p>
+          <ul>
+            <li><strong>No core dumps:</strong> <code class="inline-code">irlumed.service</code> sets <code class="inline-code">LimitCORE=0</code> and clears the kernel dumpable flag at startup so crashes never write frames, embeddings, or decrypted templates to core files.</li>
+            <li><strong>No cloud sync:</strong> Enrollments stay strictly local to one machine and one numeric account UID.</li>
+            <li><strong>Swap caveat:</strong> Secret keys are locked in memory and wiped via <code class="inline-code">zeroize</code> on drop, but the kernel may page ordinary daemon memory to swap; encrypted swap (or no swap) keeps transient frames off disk.</li>
+          </ul>
+
+          <h2 id="at-rest">How biometric records are protected at rest</h2>
+          <p>
+            On TPM 2.0 hosts, enrollments and migrated secondary camera stores are encrypted with <strong>AES-256-GCM</strong> (fresh 96-bit nonce per write) under a random 32-byte template key sealed to the TPM Storage Root Key under a PCR policy (Tier 2 <code class="inline-code">systemd-pcrlock</code> or Tier 3 literal PCR 7). Files are <code class="inline-code">0600 root:root</code> inside a <code class="inline-code">0700</code> state directory.
+          </p>
+          <p>
+            <strong>Honest caveats:</strong> On machines without a TPM, embeddings stay root-only <code class="inline-code">0600</code> plaintext. Even with a TPM, the seal binds the boot chain rather than an unencrypted root filesystem, so passphrase or PIN full-disk encryption is required to protect against offline physical tampering (see <a class="inline-link" href="../research/tpm-sealing-and-fde/">TPM sealing and FDE</a>). Verify your own on-disk ciphertext anytime:
+          </p>
+          <pre class="cmd-pre"><code>sudo stat -c '%a %U:%G' "/var/lib/irlume/$USER.json"
+sudo head -c 200 "/var/lib/irlume/$USER.json"
+# Or inspect every enrolled user record inside a privileged shell:
+sudo sh -c 'stat -c "%a %U:%G %n" /var/lib/irlume/*.json'</code></pre>
+
+          <h2 id="zero-telemetry">Zero telemetry in the daemon and ML runtime</h2>
+          <ul>
+            <li><strong>No network calls in authentication:</strong> <code class="inline-code">irlumed.service</code> is isolated from outbound networking and never calls home.</li>
+            <li><strong>Telemetry-free ONNX Runtime (<a class="inline-link" href="../research/telemetry-free-onnxruntime/">ADR-0044</a>):</strong> Microsoft's official Linux ONNX Runtime binaries enable the 1DS telemetry provider by default since 1.29. irlume blocks telemetry at two layers: first, <code class="inline-code">irlume</code> and <code class="inline-code">irlumed</code> set <code class="inline-code">ORT_DISABLE_TELEMETRY=1</code> as the first statement of <code class="inline-code">main</code> and commit the runtime environment with telemetry disabled (protecting Arch system libraries and custom <code class="inline-code">ORT_DYLIB_PATH</code> too); second, Debian, Ubuntu, Fedora, and Nix packages bundle irlume's own ONNX Runtime 1.32.0 build compiled with <code class="inline-code">--no_telemetry</code> and gated in CI to prove zero imports of 22 socket functions.</li>
+            <li><strong>User-initiated updates only:</strong> <code class="inline-code">irlume</code> never phones home for version checks unless you explicitly run <code class="inline-code">irlume update</code> or use your distro package manager.</li>
+          </ul>
+
+          <h2 id="diagnostics">Privacy-bounded diagnostics and traces</h2>
+          <p>
+            Troubleshooting tools are designed so you can ask for help without exposing biometric material:
+          </p>
+          <ul>
+            <li><strong><code class="inline-code">irlume support-report</code>:</strong> Read-only and camera-free by default; writes a mode-<code class="inline-code">0600</code> local file (refusing NFS/SMB mounts) with no frames, embeddings, or passwords.</li>
+            <li><strong><code class="inline-code">irlume trace summary</code>:</strong> Structurally share-safe offline renderer that reports timings, camera contracts, and refusal categories while omitting every decision score, threshold, metric name, verdict, and raw operation ID.</li>
+            <li><strong>Pixel-free TUI framing guide:</strong> The enrollment framing guide inside <code class="inline-code">irlume tui</code> draws a mirrored position marker from bounding-box coordinates only; raw webcam images never cross the daemon socket to the CLI or TUI.</li>
+          </ul>
+
+          <h2 id="website">Privacy policy for https://irlume.org/</h2>
+          <p>
+            This static documentation site follows the same zero-tracking rules:
+          </p>
+          <ul>
+            <li><strong>Zero cookies, analytics, ads, or third-party requests:</strong> Every stylesheet, script, and image loads from <code class="inline-code">'self'</code> under a strict <code class="inline-code">default-src 'none'</code> Content Security Policy enforced in both HTML meta tags and HTTP headers (<code class="inline-code">site/_headers</code>), tested on every pull request by <code class="inline-code">scripts/ci/check-site.py</code>.</li>
+            <li><strong>Zero-telemetry search:</strong> Typing in the documentation search box on <a class="inline-link" href="../docs/">/docs/</a> filters a static local JavaScript index in your browser without sending keystrokes or search requests over the network (note that opening a bookmarked <code class="inline-code">?q=...</code> deep link still includes that query string in the initial static page request before <code class="inline-code">search.js</code> runs).</li>
+            <li><strong>Local theme storage only:</strong> Clicking the Night IR / Optical Paper button saves a single string (<code class="inline-code">irlume-theme</code>) in your browser's <code class="inline-code">localStorage</code>; nothing leaves your browser.</li>
+            <li><strong>Strict browser headers:</strong> Serves <code class="inline-code">Referrer-Policy: no-referrer</code>, <code class="inline-code">X-Frame-Options: DENY</code>, <code class="inline-code">X-Content-Type-Options: nosniff</code>, and <code class="inline-code">Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()</code>.</li>
+            <li><strong>Static edge hosting:</strong> Hosted on Cloudflare Pages, which processes standard transport metadata (such as IP address) needed to deliver HTTPS responses.</li>
+          </ul>
+
+          <div class="related-guides">
+            <div class="related-guides-title">Related pages</div>
+            <div class="related-guides-list">
+              <a class="related-guide-link" href="../security/">Security &amp; 30-min audit</a>
+              <a class="related-guide-link" href="../research/telemetry-free-onnxruntime/">Telemetry-free ORT study</a>
+              <a class="related-guide-link" href="../research/tpm-sealing-and-fde/">TPM sealing &amp; FDE</a>
+              <a class="related-guide-link" href="../troubleshooting/">Troubleshooting</a>
+            </div>
+          </div>
+        </article>
+
+        <aside class="toc-rail" aria-label="On this page">
+          <div class="toc-title">On this page</div>
+          <ul class="toc-list">
+            <li><a href="#on-device">What is stored</a></li>
+            <li><a href="#at-rest">Encryption at rest</a></li>
+            <li><a href="#zero-telemetry">Zero runtime telemetry</a></li>
+            <li><a href="#diagnostics">Share-safe diagnostics</a></li>
+            <li><a href="#website">irlume.org site privacy</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="./">Privacy</a>
+        <a href="../troubleshooting/">Troubleshooting</a>
+        <a href="../faq/">FAQ</a>
+        <a href="../research/">Research</a>
+        <a href="../releases/">Releases</a>
+        <a href="../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

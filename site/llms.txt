@@ -6,17 +6,28 @@ Current release: v0.20.0 (x86-64 Linux, systemd, PAM).
 Canonical site: https://irlume.org/
 Source code: https://github.com/archledger/irlume
 AlternativeTo: https://alternativeto.net/software/irlume/about/
+Atom feed: https://irlume.org/feed.xml
+Security contact (RFC 9116): https://irlume.org/.well-known/security.txt
 
 ## Core pages
 
 - [Home and quickstart](https://irlume.org/): Overview, hardware tier matrix, local architecture, distro install commands, and FAQ.
+- [Documentation hub and local search](https://irlume.org/docs/): Central on-site index and zero-telemetry search across all pages.
 - [Linux face authentication comparison](https://irlume.org/compare/): Factual technical matrix comparing irlume, Howdy, Gaze, Visage, Biopass, Winky, and authFace, plus honest trade-offs.
 - [Validated Linux IR cameras and emitters](https://irlume.org/hardware/): Measured laptops and USB Windows Hello cameras, built-in MS-XU emitter table, and read-only checks for unlisted hardware.
-- [IR photo-spoofing study](https://irlume.org/research/ir-photo-spoofing/): ISO/IEC 30107-3 self-test data explaining why 69 of 70 glossy prints bypassed IR-only unlock and why ViT RGB plus FLIR IR PAD runs by default.
+- [Security model and 30-minute audit](https://irlume.org/security/): Component risk tiers, unsafe Rust inventory, 5-step critical-path audit tour, GPG + SLSA release verification, and disclosure timelines.
+- [Privacy and zero-telemetry posture](https://irlume.org/privacy/): Embeddings-only storage, ADR-0044 telemetry-free ONNX Runtime, share-safe diagnostics, and zero-cookie website CSP.
+- [Releases and changelog](https://irlume.org/releases/): Tagged release highlights from v0.20.0 through v0.16.0 with Atom feed and checksum links.
+
+## Reference, troubleshooting, and FAQ
+
+- [CLI and configuration reference](https://irlume.org/reference/): Common subcommands (with link to full COMMANDS.md), TUI shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* env overrides, PAD routes, and polkit actions.
+- [Troubleshooting playbook](https://irlume.org/troubleshooting/): 30-second health check, blocked capture recovery, PAM triggers, keyring unseal, retry resets, AppArmor polkit denials, uvcvideo quirks, fprintd, and share-safe bug reports.
+- [Frequently asked questions](https://irlume.org/faq/): Direct answers on Windows Hello parity, Howdy differences, adaptive enrollment (ADR-0017), RGB-only limits, AI-assisted posture, glasses, password changes, and unlock speed.
 
 ## Setup and migration guides
 
-- [Fedora setup guide](https://irlume.org/guides/fedora/): Copr install, SELinux policy, KDE Plasma 6 KCM, GDM, Fedora 45 oo7 note, and Silverblue status.
+- [Fedora setup guide](https://irlume.org/guides/fedora/): Copr install, SELinux policy, KDE Plasma 6 KCM, GDM, Fedora 45 oo7 note, Silverblue status, and sudo irlume uninstall.
 - [Arch Linux setup guide](https://irlume.org/guides/arch/): AUR packages (irlume, irlume-kcm, irlume-git), onnxruntime-cpu selection, GPG tag verification, and PAM self-heal.
 - [Ubuntu and Debian setup guide](https://irlume.org/guides/ubuntu/): Ubuntu 26.04 PPA, verified universal .deb for Debian 12+ and Ubuntu 22.04/24.04/Mint/Pop!_OS, and GDM/Cinnamon notes.
 - [NixOS setup guide](https://irlume.org/guides/nixos/): Declarative flake module (nixosModules.irlume), PAM service profiles, greetd keyring wrapper, and login-password keyring rules.
@@ -24,9 +35,17 @@ AlternativeTo: https://alternativeto.net/software/irlume/about/
 - [TPM 2.0 keyring and KWallet unlock](https://irlume.org/guides/tpm-keyring/): Automatic GNOME Keyring, Fedora 45 oo7, and KDE KWallet unlock after face or fingerprint login, plus BIOS resealing.
 - [Migrating from Howdy and linux-enable-ir-emitter](https://irlume.org/guides/howdy-migration/): Removing pam_howdy.so and external emitter scripts cleanly and switching to built-in MS-XU emitter control and default-on PAD.
 
+## Engineering research
+
+- [Research hub](https://irlume.org/research/): Index of all hardware-measured security and systems write-ups.
+- [IR photo-spoofing study](https://irlume.org/research/ir-photo-spoofing/): ISO/IEC 30107-3 self-test data explaining why 69 of 70 glossy prints bypassed IR-only unlock and why ViT RGB plus FLIR IR PAD runs by default.
+- [Telemetry-free ONNX Runtime](https://irlume.org/research/telemetry-free-onnxruntime/): ADR-0044 design removing Microsoft's default-on 1DS telemetry provider with automated ELF socket-import gates.
+- [Safe UVC MS-XU IR emitters](https://irlume.org/research/uvc-ir-emitters/): How MS-XU selector 0x06 controls 850 nm LEDs safely using descriptor checks, a compile-time #159 DFU/SPI-flash denylist, and journaled undo.
+- [TPM 2.0 sealing, /dev/tpm0 latency, and FDE](https://irlume.org/research/tpm-sealing-and-fde/): Cross-machine disk-theft test, why TPM sealing requires passphrase/PIN FDE, and cutting TPM unseal time from 1,470 ms to 82 ms.
+
 ## Complete reference
 
-- [Full plain-text reference](https://irlume.org/llms-full.txt): Single-file technical reference with install commands, architecture, measured PAD data, hardware IDs, and comparison facts.
+- [Full plain-text reference](https://irlume.org/llms-full.txt): Single-file technical reference with install commands, architecture, measured PAD data, hardware IDs, troubleshooting, security verification, and comparison facts.
 
 ## Repository documentation
 

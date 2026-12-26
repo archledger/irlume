@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright the irlume contributors. -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Releases &amp; changelog | irlume</title>
+  <meta name="description" content="irlume Linux face authentication release notes from v0.20.0 to v0.16.0: quantized ViT PAD, prepacked ONNX cache, telemetry-free ORT, and Atom feed.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e1116">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="canonical" href="https://irlume.org/releases/">
+  <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
+  <meta property="og:site_name" content="irlume">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Releases &amp; changelog | irlume">
+  <meta property="og:description" content="Tagged irlume releases with GPG signatures, SLSA provenance, CycloneDX SBOMs, and Atom feed subscription.">
+  <meta property="og:url" content="https://irlume.org/releases/">
+  <meta property="og:image" content="https://irlume.org/assets/og-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Releases &amp; changelog | irlume">
+  <meta name="twitter:description" content="Release history for irlume (v0.20.0 through v0.16.0), verification links, and Atom feed.">
+  <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
+  <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
+  <link rel="icon" href="../favicon.ico" sizes="48x48">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="stylesheet" href="../style.css">
+  <noscript><link rel="stylesheet" href="../noscript.css"></noscript>
+  <script src="../theme-init.js"></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "CollectionPage",
+        "name": "irlume releases and changelog",
+        "description": "Tagged release highlights for irlume from v0.20.0 to v0.16.0 with GPG signatures, SLSA provenance, and Atom feed.",
+        "url": "https://irlume.org/releases/",
+        "isPartOf": { "@id": "https://irlume.org/#website" }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "irlume", "item": "https://irlume.org/" },
+          { "@type": "ListItem", "position": 2, "name": "Releases", "item": "https://irlume.org/releases/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="../" class="brand" aria-label="irlume home">
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs>
+            <clipPath id="brand-r"><rect x="32" y="0" width="32" height="64"/></clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.10" stroke="currentColor" stroke-width="2.5"/>
+          <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+          <g clip-path="url(#brand-r)">
+            <circle cx="32" cy="32" r="18" fill="none" stroke="var(--ir)" stroke-width="3.2"/>
+            <circle cx="32" cy="32" r="10.5" fill="none" stroke="var(--ir)" stroke-width="2.2" opacity="0.65"/>
+            <circle cx="32" cy="32" r="4" fill="var(--ir)"/>
+          </g>
+        </svg>
+        <span>irlume</span>
+        <span class="version-chip tabular">v0.20.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../#install">Install</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="./" aria-current="page">Releases</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" type="button" class="btn-secondary btn-sm js-only" aria-pressed="true" aria-label="Switch to Optical Paper light theme">
+          <span id="theme-icon" aria-hidden="true">&#9728;</span>
+          <span id="theme-label" class="desktop-only">Optical Paper</span>
+        </button>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm desktop-only">GitHub</a>
+        <button id="menu-toggle" type="button" class="btn-secondary btn-sm mobile-only js-only" aria-expanded="false" aria-controls="mobile-nav">Menu</button>
+      </div>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-drawer" aria-label="Mobile">
+      <a href="../#install">Install</a>
+      <a href="../docs/">Docs</a>
+      <a href="../compare/">Compare</a>
+      <a href="../hardware/">Hardware</a>
+      <a href="../security/">Security</a>
+      <a href="./" aria-current="page">Releases</a>
+      <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="wrap">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="../">irlume</a>
+          <span aria-hidden="true">/</span>
+          <span>Releases</span>
+        </nav>
+        <h1 class="page-title">Releases &amp; changelog</h1>
+        <p class="page-lead">
+          Every tagged release ships GPG-signed <code class="inline-code">SHA256SUMS.asc</code>, SLSA provenance (<code class="inline-code">multiple.intoto.jsonl</code> via GitHub Artifact Attestations on releases after <code class="inline-code">v0.16.0</code>, and <code class="inline-code">slsa-github-generator</code> / <code class="inline-code">slsa-verifier</code> on <code class="inline-code">v0.16.0</code> and earlier; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">VERIFY.md</a>), CycloneDX 1.3 SBOMs, and OpenVEX advisories. Subscribe via <a class="inline-link" href="../feed.xml">Atom feed (/feed.xml)</a> or inspect <a class="inline-link" href="../security/#verify">release verification steps</a>.
+        </p>
+        <div class="page-meta">
+          <span>Latest: v0.20.0 (2026-12-24)</span>
+          <span>Source: CHANGELOG.md</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap article-layout">
+        <div class="article-body">
+          <article id="v0.20.0" class="release-entry release-latest">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.20.0</span> <span class="tier-badge is-ok">Latest</span></h2>
+              <time class="release-date mono" datetime="2026-12-24">2026-12-24</time>
+            </div>
+            <p>
+              Major footprint and latency release pinning the immutable <code class="inline-code">models-v2</code> weights alongside sequential teardown and IR startup optimizations.
+            </p>
+            <ul>
+              <li><strong>Quantized ViT RGB PAD (<code class="inline-code">models-v2</code>):</strong> Replaces FP32 <code class="inline-code">liveness_vit.onnx</code> (327.53 MiB) with selective post-GELU-exempt quantized <code class="inline-code">hybrid_qint8_60_nbits8_12fc2</code> (85.81 MiB, -73.8% model size, 1.39-1.78x faster CPU inference, bit-exact across AVX2 and AVX-VNNI on ONNX Runtime 1.32.0).</li>
+              <li><strong>Deferred sequential IR teardown:</strong> Delivers the final grouped sequential auth grant before USB <code class="inline-code">STREAMOFF</code> teardown, removing 1.3 to 1.6 s of post-capture wait on sequential-only cameras such as NexiGo N930W while preserving RGB-before-IR release and error containment.</li>
+              <li><strong>Adaptive warm IR startup flush:</strong> Skips the fixed 5-frame IR startup flush on warm amortized probes once a clean cold 30-delta fill proves frames <code class="inline-code">0..=5</code> clear the rate floor (<code class="inline-code">IRLUME_ADAPTIVE_IR_FLUSH=0</code> rollback).</li>
+              <li><strong>Prepacked cache hardening:</strong> Rejects non-finite ViT PAD logits and runs a synthetic self-test before promoting prepacked <code class="inline-code">MatMulNBits</code> caches on ONNX Runtime &gt;= 1.32.0.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">v0.20.0 assets &amp; checksums on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.19.1" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.19.1</span></h2>
+              <time class="release-date mono" datetime="2026-12-23">2026-12-23</time>
+            </div>
+            <ul>
+              <li><strong>Logitech BRIO IR-first startup:</strong> Starts IR <code class="inline-code">VIDIOC_STREAMON</code> before RGB on fd-bound Logitech BRIO (<code class="inline-code">046d:085e</code>) pairs so RGB's ~850 ms startup overlaps IR sensor settle without startup buffer parks.</li>
+              <li><strong>Pipelined RGB-only PAD &amp; overlapped TPM unseal:</strong> Overlaps RGB detection and ViT PAD across Samples 1-4 while capturing Samples 2-5, and extends background TPM unseal to standing RGB-only hosts.</li>
+              <li><strong>Slow-startup IR amortization fix:</strong> Persists ADR-0021 rate amortization after slow-startup IR rechecks on cameras such as NexiGo N930W (<code class="inline-code">3443:c803</code>).</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.19.1" target="_blank" rel="noopener noreferrer">v0.19.1 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.19.0" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.19.0</span></h2>
+              <time class="release-date mono" datetime="2026-12-22">2026-12-22</time>
+            </div>
+            <ul>
+              <li><strong><code class="inline-code">pamlume</code> migration:</strong> Moves <code class="inline-code">irlume-pam</code> to the maintained <code class="inline-code">archledger/pamlume</code> Linux-PAM interface with <code class="inline-code">DF_1_NODELETE</code> linking and zero transitive dependencies.</li>
+              <li><strong>UVC 1.50 washout IR Face-AE ROI (ADR-0048):</strong> Recovers overexposed IR faces on Linux 6.15+ using RAII + crash-recoverable V4L2 compound ROI controls (<code class="inline-code">IRLUME_IR_FACE_ROI=0</code> rollback).</li>
+              <li><strong>Overlapped TPM unseal &amp; tracked-ROI YuNet:</strong> Overlaps TPM 2.0 template-key unseal across camera startup, accelerates Votes 2-4 YuNet via dynamic-shape ROI ONNX inference, and adds generational <code class="inline-code">enroll --improve --refresh</code> scan budgets.</li>
+              <li><strong>Static <code class="inline-code">irlume.org</code> launch:</strong> Ships the zero-dependency static website with strict <code class="inline-code">'self'</code>-only CSP and CI parity gates.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.19.0" target="_blank" rel="noopener noreferrer">v0.19.0 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.18.0" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.18.0</span></h2>
+              <time class="release-date mono" datetime="2026-12-17">2026-12-17</time>
+            </div>
+            <ul>
+              <li><strong>Prepacked ONNX cache (ADR-0047):</strong> Zero-TOCTOU host-local prepacked cache under <code class="inline-code">/var/cache/irlume</code> with opportunistic <code class="inline-code">fs-verity</code> integrity and automatic cleanup on uninstall.</li>
+              <li><strong>Closed-lid docking &amp; ghost-IR detection:</strong> Reads systemd-logind <code class="inline-code">LidClosed</code> state to skip built-in cameras automatically when docked, and passively detects unmapped Microsoft IR format GUIDs in <code class="inline-code">camera census</code>.</li>
+              <li><strong>Share-safe <code class="inline-code">trace summary</code> &amp; guided <code class="inline-code">enroll --improve</code>:</strong> Offline trace summary omitting all biometric scores/IDs, pose/lighting coverage coaching, and <code class="inline-code">camera diagnostics --concurrent --compare-formats</code>.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.18.0" target="_blank" rel="noopener noreferrer">v0.18.0 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.17.1" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.17.1</span></h2>
+              <time class="release-date mono" datetime="2026-12-11">2026-12-11</time>
+            </div>
+            <ul>
+              <li><strong>Telemetry-free bundled ONNX Runtime 1.32.0 (<a class="inline-link" href="../research/telemetry-free-onnxruntime/">ADR-0044</a>):</strong> Built from unmodified upstream source with <code class="inline-code">--no_telemetry</code> and ELF symbol/socket-import CI gates, plus unconditional <code class="inline-code">ORT_DISABLE_TELEMETRY=1</code> across all programs.</li>
+              <li><strong>Logitech BRIO USB 3 concurrent capture:</strong> Requests <code class="inline-code">YUYV 800x600</code> over USB 3 so BRIO qualifies concurrent RGB+IR capture.</li>
+              <li><strong>Clean container Arch builds:</strong> Builds Arch release packages in digest-pinned containers with <code class="inline-code">--remap-path-prefix</code> so zero <code class="inline-code">/home/</code> builder paths appear in binaries or <code class="inline-code">.BUILDINFO</code>.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.17.1" target="_blank" rel="noopener noreferrer">v0.17.1 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.17.0" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.17.0</span></h2>
+              <time class="release-date mono" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <ul>
+              <li><strong>Live pixel-free TUI framing guide:</strong> Adds mirrored position and distance coaching during enrollment without sending camera frames or facial landmarks over IPC.</li>
+              <li><strong>Opt-in LiteRT backend foundations (ADR-0043):</strong> Stages machine-wide inference backend admission checks and TUI Preferences controls while keeping Hybrid ONNX + TFLite default.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.16.0" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.16.0</span></h2>
+              <time class="release-date mono" datetime="2026-11-11">2026-11-11</time>
+            </div>
+            <ul>
+              <li><strong>CPU-only inference simplification:</strong> Removes unused experimental GPU and NPU inference lanes (ADR-0038, ADR-0039) and tightens AppArmor and systemd units.</li>
+              <li><strong>NexiGo N930W 60fps built-in emitter:</strong> Adds the hardware-evidenced built-in MS-XU unit 4 selector <code class="inline-code">0x06</code> entry for <code class="inline-code">3443:930d</code>.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0 release on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <div class="article-cta-box">
+            <div>
+              <strong>Want every commit-level detail or older tags?</strong>
+              <p>Read the complete CHANGELOG.md or subscribe to the Atom feed.</p>
+            </div>
+            <div class="article-cta-actions">
+              <a href="https://github.com/archledger/irlume/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="btn-primary">Full CHANGELOG.md</a>
+              <a href="../feed.xml" class="btn-secondary">Subscribe via Atom</a>
+            </div>
+          </div>
+        </div>
+
+        <aside class="toc-rail" aria-label="Releases">
+          <div class="toc-title">Tagged releases</div>
+          <ul class="toc-list">
+            <li><a href="#v0.20.0">v0.20.0 (2026-12-24)</a></li>
+            <li><a href="#v0.19.1">v0.19.1 (2026-12-23)</a></li>
+            <li><a href="#v0.19.0">v0.19.0 (2026-12-22)</a></li>
+            <li><a href="#v0.18.0">v0.18.0 (2026-12-17)</a></li>
+            <li><a href="#v0.17.1">v0.17.1 (2026-12-11)</a></li>
+            <li><a href="#v0.17.0">v0.17.0 (2026-12-08)</a></li>
+            <li><a href="#v0.16.0">v0.16.0 (2026-11-11)</a></li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>
+        <div class="footer-brand">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="24" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="3"/>
+            <path d="M 32 14 A 18 18 0 0 0 32 50 Z" fill="currentColor"/>
+            <circle cx="38" cy="32" r="6" fill="var(--ir)"/>
+          </svg>
+          <span>irlume</span>
+        </div>
+        <p class="footer-copy">GPL-3.0-or-later, no CLA. Windows Hello is a Microsoft trademark; irlume is independent. Your face stays yours.</p>
+      </div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="../docs/">Docs</a>
+        <a href="../compare/">Compare</a>
+        <a href="../hardware/">Hardware</a>
+        <a href="../security/">Security</a>
+        <a href="../privacy/">Privacy</a>
+        <a href="../troubleshooting/">Troubleshooting</a>
+        <a href="../faq/">FAQ</a>
+        <a href="../research/">Research</a>
+        <a href="./">Releases</a>
+        <a href="../feed.xml">Atom feed</a>
+        <a href="https://github.com/archledger/irlume" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-sponsor" href="https://github.com/sponsors/archledger" target="_blank" rel="noopener noreferrer">Sponsor</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>

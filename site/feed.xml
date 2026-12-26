@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>https://irlume.org/feed.xml</id>
+  <title>irlume releases and security research</title>
+  <subtitle>Tagged Linux releases and hardware-measured security write-ups for irlume, local Rust face authentication for Linux.</subtitle>
+  <link href="https://irlume.org/feed.xml" rel="self" type="application/atom+xml"/>
+  <link href="https://irlume.org/releases/" rel="alternate" type="text/html"/>
+  <updated>2026-12-25T18:00:00Z</updated>
+  <author>
+    <name>irlume contributors</name>
+    <uri>https://irlume.org/</uri>
+  </author>
+  <rights>GPL-3.0-or-later</rights>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.20.0</id>
+    <title>irlume v0.20.0: quantized ViT PAD (-73.8% size), deferred sequential IR teardown, and adaptive IR startup flush</title>
+    <link href="https://irlume.org/releases/#v0.20.0" rel="alternate" type="text/html"/>
+    <updated>2026-12-24T00:00:00Z</updated>
+    <published>2026-12-24T00:00:00Z</published>
+    <summary>Ships selective post-GELU-exempt quantized liveness_vit.onnx in models-v2 (85.81 MiB, 1.39-1.78x faster CPU inference), delivers final grouped sequential grants before IR STREAMOFF teardown (cutting 1.3-1.6 s on sequential cameras), adds adaptive warm IR startup flush, and hardens prepacked MatMulNBits cache validation on ONNX Runtime 1.32.0.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.19.1</id>
+    <title>irlume v0.19.1: IR-first BRIO stream startup, overlapped RGB-only TPM unseal, and pipelined RGB PAD</title>
+    <link href="https://irlume.org/releases/#v0.19.1" rel="alternate" type="text/html"/>
+    <updated>2026-12-23T00:00:00Z</updated>
+    <published>2026-12-23T00:00:00Z</published>
+    <summary>Starts Logitech BRIO IR before RGB to overlap ~850 ms STREAMON with IR settle, pipelines per-sample RGB detection and ViT PAD during RGB-only batch capture, extends overlapped TPM unseal to standing RGB-only hosts, and fixes ADR-0021 amortization after slow-startup IR rechecks on NexiGo N930W.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.19.0</id>
+    <title>irlume v0.19.0: pamlume migration, UVC 1.50 washout Face-AE ROI, tracked-ROI YuNet, and overlapped TPM unseal</title>
+    <link href="https://irlume.org/releases/#v0.19.0" rel="alternate" type="text/html"/>
+    <updated>2026-12-22T00:00:00Z</updated>
+    <published>2026-12-22T00:00:00Z</published>
+    <summary>Migrates irlume-pam to archledger/pamlume with DF_1_NODELETE, adds ADR-0048 washout-only UVC 1.50 IR Face-AE ROI on Linux 6.15+, overlaps background TPM 2.0 unseal across camera startup, accelerates Votes 2-4 YuNet via tracked-ROI dynamic-shape ONNX, adds generational --refresh scan budgets, and introduces the static irlume.org site.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.18.0</id>
+    <title>irlume v0.18.0: prepacked ONNX model cache, closed-lid docking, share-safe trace summary, and live coaching</title>
+    <link href="https://irlume.org/releases/#v0.18.0" rel="alternate" type="text/html"/>
+    <updated>2026-12-17T00:00:00Z</updated>
+    <published>2026-12-17T00:00:00Z</published>
+    <summary>Introduces the zero-TOCTOU host-local prepacked ONNX cache under /var/cache/irlume (ADR-0047), closed-lid docking camera selection via systemd-logind, share-safe offline irlume trace summary, guided irlume enroll --improve coverage buckets, ghost-IR census detection, and concurrent --compare-formats camera diagnostics.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.17.1</id>
+    <title>irlume v0.17.1: telemetry-free bundled ONNX Runtime 1.32.0 and clean container Arch builds</title>
+    <link href="https://irlume.org/releases/#v0.17.1" rel="alternate" type="text/html"/>
+    <updated>2026-12-11T00:00:00Z</updated>
+    <published>2026-12-11T00:00:00Z</published>
+    <summary>Ships irlume's own telemetry-free ONNX Runtime 1.32.0 build with automated ELF socket-import gating (ADR-0044), enables concurrent USB 3 YUYV 800x600 capture on Logitech BRIO 4K, and moves Arch release packaging into digest-pinned clean containers without embedded /home/ paths.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.17.0</id>
+    <title>irlume v0.17.0: live pixel-free TUI framing guide and opt-in LiteRT backend foundations</title>
+    <link href="https://irlume.org/releases/#v0.17.0" rel="alternate" type="text/html"/>
+    <updated>2026-12-08T00:00:00Z</updated>
+    <published>2026-12-08T00:00:00Z</published>
+    <summary>Adds the live pixel-free TUI enrollment framing guide with directional coaching and stages machine-wide opt-in LiteRT inference backend admission and TUI Preferences controls (ADR-0043).</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.16.0</id>
+    <title>irlume v0.16.0: CPU-only inference streamlining and NexiGo N930W 60fps built-in emitter</title>
+    <link href="https://irlume.org/releases/#v0.16.0" rel="alternate" type="text/html"/>
+    <updated>2026-11-11T00:00:00Z</updated>
+    <published>2026-11-11T00:00:00Z</published>
+    <summary>Standardizes on CPU inference by removing unused GPU and NPU experimental lanes (ADR-0038, ADR-0039) and adds the hardware-evidenced built-in MS-XU emitter entry for NexiGo HelloCam N930W 60fps (3443:930d).</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/research/telemetry-free-onnxruntime/</id>
+    <title>Research: Building a telemetry-free ONNX Runtime for Linux authentication</title>
+    <link href="https://irlume.org/research/telemetry-free-onnxruntime/" rel="alternate" type="text/html"/>
+    <updated>2026-12-25T18:00:00Z</updated>
+    <published>2026-12-25T18:00:00Z</published>
+    <summary>Why Microsoft's official Linux ONNX Runtime binaries enable 1DS telemetry since 1.29, how irlume suppresses it in every runtime loaded, and how build-time ELF symbol gates prove zero socket imports in bundled ONNX Runtime 1.32.0 (ADR-0044).</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/research/uvc-ir-emitters/</id>
+    <title>Research: Safe UVC MS-XU infrared emitter control on Linux without bricking cameras</title>
+    <link href="https://irlume.org/research/uvc-ir-emitters/" rel="alternate" type="text/html"/>
+    <updated>2026-12-25T18:00:00Z</updated>
+    <published>2026-12-25T18:00:00Z</published>
+    <summary>How Windows Hello IR cameras control 850 nm LEDs over Microsoft's Camera Control UVC Extension Unit, why blind probing damaged hardware (#159), and how irlume combines descriptor validation, a compile-time DFU/SPI-flash denylist, and journaled crash recovery.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/research/tpm-sealing-and-fde/</id>
+    <title>Research: TPM 2.0 biometric template sealing, raw /dev/tpm0 latency, and the FDE boundary</title>
+    <link href="https://irlume.org/research/tpm-sealing-and-fde/" rel="alternate" type="text/html"/>
+    <updated>2026-12-25T18:00:00Z</updated>
+    <published>2026-12-25T18:00:00Z</published>
+    <summary>Cross-machine TPM disk-theft test results, why TPM seals bind the boot chain rather than an unencrypted rootfs, and how ADR-0025 and ADR-0026 cut TPM unseal latency from 1,470 ms to 82 ms.</summary>
+  </entry>
+
+  <entry>
+    <id>https://irlume.org/research/ir-photo-spoofing/</id>
+    <title>Research: Why 69 of 70 glossy prints bypassed IR-only Linux face unlock</title>
+    <link href="https://irlume.org/research/ir-photo-spoofing/" rel="alternate" type="text/html"/>
+    <updated>2026-12-22T00:00:00Z</updated>
+    <published>2026-12-22T00:00:00Z</published>
+    <summary>ISO/IEC 30107-3 self-test measurements on a Windows Hello 2D IR laptop camera showing 0/20 screens and matte paper, 69/70 glossy vinyl bypasses without PAD, and how default-on ViT RGB and FLIR IR PAD models close the gap.</summary>
+  </entry>
+</feed>

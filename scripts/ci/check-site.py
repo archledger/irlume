@@ -33,6 +33,7 @@ verifies every referenced asset and internal link is present.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
 from pathlib import Path, PurePosixPath
@@ -59,14 +60,27 @@ REQUIRED_SITE_FILES = (
     "_headers",
     "robots.txt",
     "sitemap.xml",
+    "feed.xml",
+    ".well-known/security.txt",
     "llms.txt",
     "llms-full.txt",
     INDEXNOW_KEY_FILE,
     "index.html",
     "404.html",
+    "docs/index.html",
+    "reference/index.html",
+    "troubleshooting/index.html",
+    "faq/index.html",
+    "security/index.html",
+    "privacy/index.html",
+    "releases/index.html",
     "compare/index.html",
     "hardware/index.html",
+    "research/index.html",
     "research/ir-photo-spoofing/index.html",
+    "research/telemetry-free-onnxruntime/index.html",
+    "research/uvc-ir-emitters/index.html",
+    "research/tpm-sealing-and-fde/index.html",
     "guides/tpm-keyring/index.html",
     "guides/fedora/index.html",
     "guides/arch/index.html",
@@ -78,10 +92,14 @@ REQUIRED_SITE_FILES = (
     "noscript.css",
     "theme-init.js",
     "app.js",
+    "search-index.js",
+    "search.js",
     "favicon.ico",
     "favicon.svg",
     OG_CARD_REL,
 )
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+SEARCH_URL_RE = re.compile(r"""\burl:\s*["']([^"']+)["']""")
 CANONICAL_PREFIX = "https://irlume.org/"
 REPO_BLOB_RE = re.compile(
     r"https://github\.com/archledger/irlume/blob/main/([A-Za-z0-9._/\-]+)"
@@ -228,8 +246,16 @@ class _SiteHtmlAuditor(HTMLParser):
         elif tag_l == "link":
             rel_tokens = {tok.lower() for tok in attr_map.get("rel", "").split()}
             href = attr_map.get("href", "").strip()
+            link_type = attr_map.get("type", "").strip().lower()
             if "canonical" in rel_tokens and href:
                 self.canonical_hrefs.append(href)
+            if "alternate" in rel_tokens and link_type == "application/atom+xml":
+                if href and _is_external_or_unsafe_url(href):
+                    self.errors.append(
+                        f'{self.page_label} <link rel="alternate" type="application/atom+xml"> must be local: {href}'
+                    )
+                elif href:
+                    self.local_files.add(href)
             if rel_tokens & {"stylesheet", "icon", "preload", "modulepreload", "manifest"}:
                 if href and _is_external_or_unsafe_url(href):
                     self.errors.append(
@@ -549,6 +575,95 @@ def _check_geo_and_indexnow(
     return errors
 
 
+def _check_feed_security_and_search(
+    site: Path,
+    version: str,
+    indexable_canonicals: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    tag = f"v{version}"
+
+    # Atom feed validation
+    feed_text = (site / "feed.xml").read_text(encoding="utf-8")
+    try:
+        feed_tree = ET.fromstring(feed_text)
+    except ET.ParseError as exc:
+        errors.append(f"site/feed.xml is not valid XML: {exc}")
+    else:
+        if feed_tree.tag != "{http://www.w3.org/2005/Atom}feed":
+            errors.append("site/feed.xml root element must be Atom <feed>")
+        entries = feed_tree.findall("atom:entry", ATOM_NS)
+        if not entries:
+            errors.append("site/feed.xml must contain at least one <entry>")
+        entry_titles = [(e.findtext("atom:title", default="", namespaces=ATOM_NS) or "") for e in entries]
+        if not any(tag in t for t in entry_titles):
+            errors.append(f"site/feed.xml missing release entry for {tag}")
+        for idx, entry in enumerate(entries, 1):
+            for field in ("atom:id", "atom:title", "atom:updated"):
+                if not (entry.findtext(field, default="", namespaces=ATOM_NS) or "").strip():
+                    errors.append(f"site/feed.xml entry #{idx} missing {field}")
+            link_el = entry.find("atom:link", ATOM_NS)
+            href = (link_el.get("href") if link_el is not None else "") or ""
+            if not href.startswith(CANONICAL_PREFIX):
+                errors.append(f"site/feed.xml entry #{idx} link must start with {CANONICAL_PREFIX} (got {href!r})")
+
+    # RFC 9116 security.txt validation
+    sec_text = (site / ".well-known/security.txt").read_text(encoding="utf-8")
+    sec_fields: dict[str, list[str]] = {}
+    for raw_line in sec_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        sec_fields.setdefault(k.strip().lower(), []).append(v.strip())
+    if not sec_fields.get("contact"):
+        errors.append("site/.well-known/security.txt missing Contact field")
+    expected_canonical = f"{CANONICAL_PREFIX}.well-known/security.txt"
+    if sec_fields.get("canonical") != [expected_canonical]:
+        errors.append(
+            f"site/.well-known/security.txt Canonical must be {expected_canonical!r} "
+            f"(got {sec_fields.get('canonical')!r})"
+        )
+    if sec_fields.get("policy") != [f"{CANONICAL_PREFIX}security/"]:
+        errors.append(
+            f"site/.well-known/security.txt Policy must be '{CANONICAL_PREFIX}security/' "
+            f"(got {sec_fields.get('policy')!r})"
+        )
+    expires_vals = sec_fields.get("expires", [])
+    if len(expires_vals) != 1:
+        errors.append("site/.well-known/security.txt must declare exactly one Expires field")
+    else:
+        try:
+            exp_dt = datetime.fromisoformat(expires_vals[0].replace("Z", "+00:00"))
+        except ValueError:
+            errors.append(f"site/.well-known/security.txt invalid Expires timestamp: {expires_vals[0]!r}")
+        else:
+            if exp_dt.tzinfo is None:
+                errors.append("site/.well-known/security.txt Expires must include timezone (e.g. Z)")
+            elif exp_dt <= datetime.now(timezone.utc):
+                errors.append(f"site/.well-known/security.txt Expires is in the past: {expires_vals[0]!r}")
+
+    # Zero-telemetry static search index parity with every indexable canonical page
+    search_index_text = (site / "search-index.js").read_text(encoding="utf-8")
+    indexed_canonicals = {
+        f"{CANONICAL_PREFIX}{raw.lstrip('/')}" for raw in SEARCH_URL_RE.findall(search_index_text)
+    }
+    if indexed_canonicals != indexable_canonicals:
+        missing = sorted(indexable_canonicals - indexed_canonicals)
+        extra = sorted(indexed_canonicals - indexable_canonicals)
+        if missing:
+            errors.append(f"site/search-index.js missing canonical page(s): {', '.join(missing)}")
+        if extra:
+            errors.append(f"site/search-index.js contains unknown page(s): {', '.join(extra)}")
+
+    # Releases page version parity
+    releases_html = (site / "releases/index.html").read_text(encoding="utf-8")
+    if f'id="{tag}"' not in releases_html:
+        errors.append(f"site/releases/index.html missing release anchor id=\"{tag}\"")
+
+    return errors
+
+
 def _check_local_target_exists(
     site: Path,
     root: Path,
@@ -786,25 +901,28 @@ def check_site(root: Path = ROOT) -> list[str]:
         if err:
             errors.append(err)
 
-    if ".style." in app_js or ".style[" in app_js:
-        errors.append("site/app.js mutates element.style directly (use CSS classes for strict CSP)")
-
-    if "github.com/archledger/irlume/wiki" in app_js:
-        errors.append("site/app.js links to turned-off GitHub Wiki")
-    for rel_doc in sorted(set(REPO_BLOB_RE.findall(app_js))):
-        if not (root / rel_doc).exists():
-            errors.append(f"site/app.js links to missing repo path: {rel_doc}")
+    for js_path in sorted(site.rglob("*.js")):
+        js_rel = f"site/{js_path.relative_to(site).as_posix()}"
+        js_text = js_path.read_text(encoding="utf-8")
+        if ".style." in js_text or ".style[" in js_text:
+            errors.append(f"{js_rel} mutates element.style directly (use CSS classes for strict CSP)")
+        if "github.com/archledger/irlume/wiki" in js_text:
+            errors.append(f"{js_rel} links to turned-off GitHub Wiki")
+        for rel_doc in sorted(set(REPO_BLOB_RE.findall(js_text))):
+            if not (root / rel_doc).exists():
+                errors.append(f"{js_rel} links to missing repo path: {rel_doc}")
 
     # 5. CSS external-resource check
     for css_name, css_text in (("site/style.css", style_css), ("site/noscript.css", noscript_css)):
         if CSS_EXTERNAL_RE.search(css_text):
             errors.append(f"{css_name} contains an external @import or url()")
 
-    # 6. Binary assets, Cloudflare Pages _headers, robots.txt, sitemap.xml, GEO, and IndexNow parity
+    # 6. Binary assets, Cloudflare Pages _headers, robots.txt, sitemap.xml, GEO, IndexNow, feed, security.txt, search parity
     errors.extend(_check_binary_assets(site))
     errors.extend(_check_headers_file(site))
     errors.extend(_check_robots_and_sitemap(site, indexable_canonicals))
     errors.extend(_check_geo_and_indexnow(site, root, version, indexable_canonicals))
+    errors.extend(_check_feed_security_and_search(site, version, indexable_canonicals))
 
     # 7. Writing hygiene: zero Unicode em dashes across all text files under site/
     text_exts = {".html", ".js", ".css", ".txt", ".xml"}

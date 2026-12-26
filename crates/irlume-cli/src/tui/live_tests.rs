@@ -522,7 +522,7 @@ fn live_freshness_profile_timer_is_visible_idle_and_completion_bounded() {
     assert!(!app.profiles_refresh_due(now + Duration::from_secs(29), true));
     assert!(app.profiles_refresh_due(now + Duration::from_secs(30), true));
     assert!(!app.profiles_refresh_due(now + Duration::from_secs(30), false));
-    for screen in [SC_WELCOME, SC_REPAIR, SC_DONE] {
+    for screen in [SC_WELCOME, SC_REPAIR] {
         app.screen = screen;
         assert!(app.profiles_refresh_due(now + Duration::from_secs(61), true));
     }
@@ -728,30 +728,6 @@ fn live_freshness_starting_and_unknown_replies_are_not_described_as_no_response(
         assert!(text.contains("daemon responded"), "{text}");
         assert!(!text.contains("service is not responding"), "{text}");
     }
-}
-
-#[test]
-fn live_freshness_done_cannot_claim_all_set_after_live_expiry() {
-    let mut app = live_test_app();
-    app.screen = SC_DONE;
-    app.profiles_loaded = true;
-    app.profiles = vec![profile("Alice", &["a"])];
-    app.probes_landed = true;
-    app.probes.login_wired = true;
-    assert_eq!(app.daemon_ready_observed(), Some(true));
-    let current = draw_text(&app);
-    assert!(current.contains("not an authentication-readiness check"));
-    assert!(row_with(&current, "daemon            ").contains("● yes"));
-    app.clock_override = Some(app.now() + Duration::from_secs(5));
-    app.expire_observations(app.now());
-    app.screen = SC_DONE;
-    let text = draw_text(&app);
-    assert!(!text.contains("All set"), "{text}");
-    assert_eq!(app.daemon_ready_observed(), None);
-    assert!(
-        row_with(&text, "daemon            ").contains("◐ unknown"),
-        "{text}"
-    );
 }
 
 #[test]

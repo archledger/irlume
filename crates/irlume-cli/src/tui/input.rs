@@ -16,35 +16,125 @@ impl App {
     }
 
     pub(super) fn on_key(&mut self, code: KeyCode) {
+        self.on_key_event(code, KeyModifiers::NONE);
+    }
+
+    pub(super) fn on_key_event(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let log_seq = self.log_seq;
         let toast_seq = self.toast_seq;
-        self.on_key_inner(code);
+        self.on_key_inner(code, modifiers);
         self.surface_hidden_activity_feedback(log_seq, toast_seq);
         self.flush_pending_toast();
     }
 
-    fn on_key_inner(&mut self, code: KeyCode) {
+    /// Open a confirmation dialog when quitting while a foreground daemon task
+    /// or guided enrollment is active (ADR-0030 / TUI reference).
+    pub(super) fn request_quit(&mut self) {
+        if self.enroll.is_some() {
+            self.confirm = Some((
+                "Guided enrollment is currently in progress. Quit the TUI now?\n\n\
+                 Leaving stops this guided capture session; any scans already accepted by the daemon remain saved."
+                    .into(),
+                "Quit",
+                ConfirmAct::Quit,
+            ));
+        } else if self.daemon_task_running() {
+            self.confirm = Some((
+                "A daemon task is currently running. Quit the TUI now?\n\n\
+                 Leaving closes only this window; the daemon task continues running in the background."
+                    .into(),
+                "Quit",
+                ConfirmAct::Quit,
+            ));
+        } else {
+            self.quit = true;
+        }
+    }
+
+    fn on_key_inner(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         // A key between two clicks ends a double click and clears pointer hover.
         self.repair_click = None;
         self.action_click = None;
+        self.split_divider_click = None;
         self.pointer = None;
         self.dialog_lock_hint = false;
+
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        let shift = modifiers.contains(KeyModifiers::SHIFT);
+
         if matches!(code, KeyCode::Enter | KeyCode::Esc)
+            && !ctrl
+            && !alt
             && self.enrollment_result_is_exposed()
             && self.enrollment_result.take().is_some()
         {
             return;
         }
+
+        // Quit-while-running confirmation must stay answerable even while an
+        // enrollment or foreground daemon operation is active behind it.
+        if matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) {
+            match code {
+                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
+                    self.confirm = None;
+                    if let Some(e) = &self.enroll {
+                        e.stop.store(true, Ordering::Relaxed);
+                    }
+                    self.quit = true;
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
+                    self.confirm = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Global Ctrl+K Command Palette toggle (when no blocking modal or active
+        // daemon/enrollment flow owns the screen).
+        if ctrl
+            && !alt
+            && matches!(code, KeyCode::Char('k' | 'K'))
+            && !self.blocking_modal_open()
+            && !self.daemon_task_running()
+            && self.enroll.is_none()
+        {
+            self.more_actions = None;
+            self.sections = None;
+            self.page_context_menu = None;
+            self.toggle_command_palette();
+            if let Some(pal) = &self.palette {
+                self.palette_cursor.set(TextCursor::end_of(&pal.query));
+            }
+            return;
+        }
+
+        // Global Ctrl+Q quit shortcut (respects running-op confirmation and
+        // never bypasses a safety-locked modal).
+        if ctrl && !alt && matches!(code, KeyCode::Char('q' | 'Q')) {
+            if !self.blocking_modal_open() {
+                self.request_quit();
+            }
+            return;
+        }
+
         // A long dialog owns its reading keys. They never dismiss/approve the
         // dialog or scroll the Activity behind it. Text-entry keeps its keys.
         if self.input.is_none() && self.dialog_open() {
             let (bounds, max) = self.dialog_view.get();
-            let step = match code {
-                KeyCode::Up => Some(-1),
-                KeyCode::Down => Some(1),
-                KeyCode::PageUp => Some(-i32::from(bounds.height.saturating_sub(4).max(1))),
-                KeyCode::PageDown => Some(i32::from(bounds.height.saturating_sub(4).max(1))),
-                _ => None,
+            let step = if !ctrl && !alt {
+                match code {
+                    KeyCode::Up => Some(-1),
+                    KeyCode::Down => Some(1),
+                    KeyCode::PageUp => Some(-i32::from(bounds.height.saturating_sub(4).max(1))),
+                    KeyCode::PageDown => Some(i32::from(bounds.height.saturating_sub(4).max(1))),
+                    KeyCode::Home if max > 0 => Some(-i32::from(max)),
+                    KeyCode::End if max > 0 => Some(i32::from(max)),
+                    _ => None,
+                }
+            } else {
+                None
             };
             if let Some(step) = step.filter(|_| max > 0 || self.error.is_none()) {
                 self.dialog_scroll.set(
@@ -60,6 +150,8 @@ impl App {
                 KeyCode::Down => {
                     self.sections = Some((selected + 1).min(self.visible.len().saturating_sub(1)))
                 }
+                KeyCode::Home => self.sections = Some(0),
+                KeyCode::End => self.sections = Some(self.visible.len().saturating_sub(1)),
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     self.sections = None;
                     if let Some(&screen) = self.visible.get(selected) {
@@ -89,69 +181,99 @@ impl App {
             && self.more_actions.is_none()
             && self.palette.is_none()
             && self.context_menu.is_none()
+            && self.page_context_menu.is_none()
         {
             self.show_live = true;
             return;
         }
         if self.activity_history_open && !self.dialog_open() {
+            if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) {
+                self.activity_history_open = false;
+                return;
+            }
             match code {
-                KeyCode::Esc | KeyCode::Char('L') => self.activity_history_open = false,
-                key => self.activity.scroll(key),
+                KeyCode::Esc | KeyCode::Char('L') if !ctrl && !alt => {
+                    self.activity_history_open = false
+                }
+                key if !ctrl && !alt => self.activity.scroll(key),
+                _ => {}
             }
             return;
         }
         if let Some((query, selected)) = self.more_actions.as_mut() {
+            let matches_len = actions::matching(query).len();
+            let page_step = self.more_actions_page_h.get().max(1);
+            let mut cursor = self.more_actions_cursor.get();
             match code {
-                KeyCode::Esc | KeyCode::F(2) => self.more_actions = None,
-                KeyCode::Char(c) if !c.is_control() && query.len() < 128 => {
-                    query.push(c);
+                KeyCode::Esc | KeyCode::F(2) if !ctrl && !alt => {
+                    self.more_actions = None;
+                    self.more_actions_scroll.set(0);
+                    return;
+                }
+                KeyCode::Up if !ctrl && !alt => {
+                    *selected = selected.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down if !ctrl && !alt => {
+                    *selected = (*selected + 1).min(matches_len.saturating_sub(1));
+                    return;
+                }
+                KeyCode::PageUp if !ctrl && !alt => {
+                    *selected = selected.saturating_sub(page_step);
+                    return;
+                }
+                KeyCode::PageDown if !ctrl && !alt => {
+                    *selected = selected
+                        .saturating_add(page_step)
+                        .min(matches_len.saturating_sub(1));
+                    return;
+                }
+                KeyCode::Home
+                    if !ctrl && !alt && (query.is_empty() || cursor.byte_pos(query) == 0) =>
+                {
                     *selected = 0;
+                    return;
                 }
-                KeyCode::Backspace => {
-                    query.pop();
-                    *selected = 0;
+                KeyCode::End
+                    if !ctrl
+                        && !alt
+                        && (query.is_empty() || cursor.byte_pos(query) == query.len()) =>
+                {
+                    *selected = matches_len.saturating_sub(1);
+                    return;
                 }
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => {
-                    *selected =
-                        (*selected + 1).min(actions::matching(query).len().saturating_sub(1));
-                }
-                KeyCode::Enter => {
-                    if let Some(action) = actions::matching(query).get(*selected).copied() {
+                KeyCode::Enter if !ctrl && !alt => {
+                    let chosen = actions::matching(query).get(*selected).copied();
+                    if let Some(action) = chosen {
                         self.more_actions = None;
+                        self.more_actions_scroll.set(0);
                         self.prepare_action(actions::Invocation {
                             action,
                             values: Vec::new(),
                         });
                     }
+                    return;
                 }
-                _ => {}
+                _ => {
+                    let outcome = cursor.handle_key(query, code, modifiers, 128);
+                    self.more_actions_cursor.set(cursor);
+                    if outcome == widgets::text_input::EditOutcome::Changed {
+                        *selected = 0;
+                        self.more_actions_scroll.set(0);
+                    }
+                }
             }
             return;
         }
         if self.palette.is_some() && !self.dialog_open() {
             match code {
-                KeyCode::Esc => self.palette = None,
-                KeyCode::Char(c) if !c.is_control() => {
-                    if let Some(pal) = self.palette.as_mut() {
-                        if pal.query.len() < 128 {
-                            pal.query.push(c);
-                            pal.selected = 0;
-                        }
-                    }
-                }
-                KeyCode::Backspace => {
-                    if let Some(pal) = self.palette.as_mut() {
-                        pal.query.pop();
-                        pal.selected = 0;
-                    }
-                }
-                KeyCode::Up => {
+                KeyCode::Esc if !ctrl && !alt => self.palette = None,
+                KeyCode::Up if !ctrl && !alt => {
                     if let Some(pal) = self.palette.as_mut() {
                         pal.selected = pal.selected.saturating_sub(1);
                     }
                 }
-                KeyCode::Down => {
+                KeyCode::Down if !ctrl && !alt => {
                     let count = self
                         .palette
                         .as_ref()
@@ -160,7 +282,21 @@ impl App {
                         pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
                     }
                 }
-                KeyCode::Enter => {
+                KeyCode::PageUp if !ctrl && !alt => {
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected = pal.selected.saturating_sub(6);
+                    }
+                }
+                KeyCode::PageDown if !ctrl && !alt => {
+                    let count = self
+                        .palette
+                        .as_ref()
+                        .map_or(0, |p| self.palette_entries(&p.query).len());
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected = pal.selected.saturating_add(6).min(count.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter if !ctrl && !alt => {
                     let chosen = self.palette.as_ref().and_then(|p| {
                         let entries = self.palette_entries(&p.query);
                         entries
@@ -171,7 +307,16 @@ impl App {
                         self.execute_palette_action(action);
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(pal) = self.palette.as_mut() {
+                        let mut cursor = self.palette_cursor.get();
+                        let outcome = cursor.handle_key(&mut pal.query, code, modifiers, 128);
+                        self.palette_cursor.set(cursor);
+                        if outcome == widgets::text_input::EditOutcome::Changed {
+                            pal.selected = 0;
+                        }
+                    }
+                }
             }
             return;
         }
@@ -197,12 +342,36 @@ impl App {
             }
             return;
         }
+        if self.page_context_menu.is_some() && !self.dialog_open() {
+            let count = self.page_context_menu.as_ref().map_or(0, |m| m.items.len());
+            match code {
+                KeyCode::Esc => self.page_context_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(menu) = self.page_context_menu.as_mut() {
+                        menu.selected = menu.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(menu) = self.page_context_menu.as_mut() {
+                        menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(selected) = self.page_context_menu.as_ref().map(|m| m.selected) {
+                        self.execute_page_context_menu_item(selected);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // Explicit page focus owns page reading. Without it, keep Activity's
         // established PgUp/PgDn contract, including during a running operation.
         if self.focused_action().is_some()
             && !self.dialog_open()
             && self.op.is_none()
             && self.enroll.is_none()
+            && !self.filter_bar_editing()
         {
             let (screen, bounds, scroll, max) = self.page_view.get();
             if screen == self.screen && bounds.height > 0 {
@@ -222,30 +391,37 @@ impl App {
         // mid-enroll and mid-op, when lines stream fastest, is exactly when
         // the user wants to read back. Handled before the state gates below
         // so those can't swallow it.
-        if self.input.is_none() {
-            match code {
-                KeyCode::Char('L') if !self.dialog_open() => {
-                    self.activity_history_open = true;
-                    self.activity.follow();
-                    return;
-                }
-                KeyCode::Char('A') => {
-                    self.activity_open = !self.activity_open;
-                    if !self.activity_open {
-                        self.act_scroll = 0;
+        if self.input.is_none() && !self.filter_bar_editing() {
+            if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) && !self.dialog_open() {
+                self.activity_history_open = true;
+                self.activity.follow();
+                return;
+            }
+            if !ctrl && !alt {
+                match code {
+                    KeyCode::Char('L') if !self.dialog_open() => {
+                        self.activity_history_open = true;
+                        self.activity.follow();
+                        return;
                     }
-                    return;
+                    KeyCode::Char('A') => {
+                        self.activity_open = !self.activity_open;
+                        if !self.activity_open {
+                            self.act_scroll = 0;
+                        }
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        self.activity_open = true;
+                        self.act_scroll = (self.act_scroll + 3).min(self.act_max());
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        self.act_scroll = self.act_scroll.saturating_sub(3);
+                        return;
+                    }
+                    _ => {}
                 }
-                KeyCode::PageUp => {
-                    self.activity_open = true;
-                    self.act_scroll = (self.act_scroll + 3).min(self.act_max());
-                    return;
-                }
-                KeyCode::PageDown => {
-                    self.act_scroll = self.act_scroll.saturating_sub(3);
-                    return;
-                }
-                _ => {}
             }
         }
         if self
@@ -279,9 +455,9 @@ impl App {
             }
             return;
         }
-        // Guided enroll: only Esc (cancel).
+        // Guided enroll: Esc cancels immediately; q asks for quit confirmation.
         if let Some(e) = &self.enroll {
-            if matches!(code, KeyCode::Esc) {
+            if matches!(code, KeyCode::Esc) && !ctrl && !alt {
                 e.stop.store(true, Ordering::Relaxed);
                 self.enrollment_result = Some(e.result_view("Cancellation requested"));
                 self.enroll = None;
@@ -289,53 +465,49 @@ impl App {
                     '·',
                     "enrollment cancellation requested; refreshing saved profiles",
                 );
-                // The daemon may already hold what the cancelled run created:
-                // scan 1 creates the profile before any of the later scans, so
-                // stopping after it leaves a real profile the cached list has
-                // never seen. Without this the screen shows no profile at all,
-                // and the user's reasonable next move is to enroll again on top
-                // of it. Async, so the cancel stays instant.
                 self.refresh_profiles();
+            } else if matches!(code, KeyCode::Char('q')) && !ctrl && !alt {
+                self.request_quit();
             }
             return;
         }
         if self.daemon_task_running() {
             // An op (Identify / IR self-test / V4L2 inspect) otherwise eats every
             // key until the worker returns, up to the daemon budget. Keep a quit
-            // escape hatch so a stalled probe can never trap the user; the worker
-            // result is harmlessly dropped when we exit.
-            // q remains the one escape hatch (ADR-0030 §1.2: Esc never
-            // quits); Esc says so instead of ending the session.
-            if code == KeyCode::Char('q') {
-                self.quit = true;
-            } else if code == KeyCode::Esc {
+            // escape hatch behind confirmation so a stalled probe can never trap
+            // the user while clarifying that the daemon task keeps running.
+            if code == KeyCode::Char('q') && !ctrl && !alt {
+                self.request_quit();
+            } else if code == KeyCode::Esc && !ctrl && !alt {
                 self.log('·', "a task is running; q quits, other keys wait for it");
             }
             return;
         }
         if let Some((_, buf, pending)) = self.input.as_mut() {
             match code {
-                KeyCode::Esc => {
+                KeyCode::Esc if !ctrl && !alt => {
                     // Wipe a half-typed password/passphrase on cancel.
                     if pending.masked() {
                         use zeroize::Zeroize;
                         buf.zeroize();
                     }
                     self.input_reveal = false;
+                    self.input_cursor.set(TextCursor::default());
                     self.input = None;
                 }
-                KeyCode::Tab if pending.masked() => {
+                KeyCode::Tab if !ctrl && !alt && pending.masked() => {
                     self.input_reveal = !self.input_reveal;
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !ctrl && !alt => {
                     self.input_reveal = false;
+                    self.input_cursor.set(TextCursor::default());
                     self.submit_input();
                 }
-                KeyCode::Backspace => {
-                    buf.pop();
+                _ => {
+                    let mut cursor = self.input_cursor.get();
+                    let _ = cursor.handle_key(buf, code, modifiers, 512);
+                    self.input_cursor.set(cursor);
                 }
-                KeyCode::Char(c) => buf.push(c),
-                _ => {}
             }
             return;
         }
@@ -344,25 +516,59 @@ impl App {
         // keypress can't confirm OR cancel a destructive action.
         if self.confirm.is_some() {
             match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    let (_, _, act) = self.confirm.take().unwrap();
-                    if matches!(&act, ConfirmAct::Sus(Suspend::SetCameras(..)))
-                        && !self
-                            .camera_confirmation
-                            .as_ref()
-                            .is_some_and(|choice| self.camera_choice_current(choice))
+                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
+                    let Some((_, _, act)) = self.confirm.take() else {
+                        return;
+                    };
+                    if matches!(
+                        &act,
+                        ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
+                    ) && !self
+                        .camera_confirmation
+                        .as_ref()
+                        .is_some_and(|choice| self.camera_choice_current(choice))
                     {
                         self.camera_confirmation = None;
                         self.set_error("Current camera connection could not be confirmed. Select the camera again.");
                         return;
                     }
                     self.camera_confirmation = None;
+                    if self.capture_blocked()
+                        && matches!(
+                            &act,
+                            ConfirmAct::Sus(Suspend::EnrollAddCamera(..))
+                                | ConfirmAct::ImproveProfile { .. }
+                                | ConfirmAct::TestRecognition
+                        )
+                    {
+                        self.set_error(crate::CAPTURE_BLOCKED);
+                        return;
+                    }
                     match act {
+                        ConfirmAct::Quit => {
+                            if let Some(e) = &self.enroll {
+                                e.stop.store(true, Ordering::Relaxed);
+                            }
+                            self.quit = true;
+                        }
                         // Async so the UI keeps animating; poll() logs the
                         // result (✓/error banner) and refreshes. map_confirm
                         // handles the Ok acks and PasswordForgotten.
                         // Its replies name the group by id, which never shows.
                         ConfirmAct::Daemon(req) => {
+                            let is_refresh_scan = matches!(
+                                &req,
+                                Request::RefreshScan { .. }
+                                    | Request::BackendProfileMutation {
+                                        mutation:
+                                            irlume_common::BackendProfileMutation::RefreshScan { .. },
+                                        ..
+                                    }
+                            );
+                            if is_refresh_scan && self.capture_blocked() {
+                                self.set_error(crate::CAPTURE_BLOCKED);
+                                return;
+                            }
                             let group = match &req {
                                 Request::RemoveCameraGroup { group, .. }
                                 | Request::BackendProfileMutation {
@@ -382,6 +588,13 @@ impl App {
                                     req,
                                     move |resp| map_camera_removed(resp, &group),
                                 );
+                            } else if is_refresh_scan {
+                                self.start_async_observed(
+                                    "Refresh Scans",
+                                    OpTag::Generic,
+                                    req,
+                                    map_refresh_scan,
+                                );
                             } else {
                                 self.start_async_observed(
                                     "(confirmed)",
@@ -400,9 +613,22 @@ impl App {
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
                         ConfirmAct::CameraQualification => self.refresh_qualification(),
                         ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
+                        ConfirmAct::ImproveProfile {
+                            profile,
+                            generation,
+                        } => {
+                            if generation != self.profile_generation {
+                                self.set_error(
+                                    "The face store changed while the confirmation was open. Refresh Faces and try again.",
+                                );
+                            } else {
+                                self.start_enroll(Some(profile));
+                            }
+                        }
+                        ConfirmAct::TestRecognition => self.test_recognition(),
                     }
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
                     self.confirm = None;
                     self.camera_confirmation = None;
                     self.resume_enroll = None;
@@ -417,13 +643,15 @@ impl App {
         // stray keypress can't silently cancel the enroll.
         if self.enroll_merge.is_some() {
             match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    let mc = self.enroll_merge.take().unwrap();
-                    self.confirm_enroll_merge(mc);
+                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
+                    if let Some(mc) = self.enroll_merge.take() {
+                        self.confirm_enroll_merge(mc);
+                    }
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    let mc = self.enroll_merge.take().unwrap();
-                    self.cancel_enroll_merge(mc);
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
+                    if let Some(mc) = self.enroll_merge.take() {
+                        self.cancel_enroll_merge(mc);
+                    }
                 }
                 _ => {} // ignore stray keys; the modal stays up
             }
@@ -432,17 +660,98 @@ impl App {
         if self.show_help {
             // Any of the closers dismisses; other keys are ignored so the
             // overlay can't trigger actions the user can't see.
-            if matches!(code, KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q')) {
+            if !ctrl
+                && !alt
+                && matches!(code, KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q'))
+            {
                 self.show_help = false;
             }
             return;
         }
+        // Active inline `/` / `Ctrl+F` filter bar editing mode: typing edits
+        // the filter query, Up/Down move through filtered matches live, Enter
+        // exits typing while keeping the filter active, Esc clears and closes.
+        if self.filter_bar_editing() {
+            match code {
+                KeyCode::Esc if !ctrl && !alt => {
+                    self.clear_filter_bar();
+                    return;
+                }
+                KeyCode::Enter if !ctrl && !alt => {
+                    if let Some(fb) = self.filter_bar.as_mut() {
+                        if fb.input.is_empty() {
+                            self.filter_bar = None;
+                        } else {
+                            fb.editing = false;
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Up if !ctrl && !alt => {
+                    self.move_sel(-1);
+                    return;
+                }
+                KeyCode::Down if !ctrl && !alt => {
+                    self.move_sel(1);
+                    return;
+                }
+                _ => {
+                    let changed = if let Some(fb) = self.filter_bar.as_mut() {
+                        fb.input.handle_key(code, modifiers)
+                            == widgets::text_input::EditOutcome::Changed
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.clamp_selection_to_filter();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Modifier-aware desktop shortcuts when no modal/editor owns keys.
+        if ctrl && !alt {
+            match code {
+                KeyCode::Char('f' | 'F') => self.open_filter_bar(),
+                KeyCode::Char('r' | 'R') => self.on_action(KeyCode::Char('r')),
+                _ => {}
+            }
+            return;
+        }
+        if alt && !ctrl {
+            match code {
+                KeyCode::Left => self.navigate_back(),
+                KeyCode::Right => self.navigate_forward(),
+                KeyCode::Enter => self.open_context_menu_for_selection(),
+                _ => {}
+            }
+            return;
+        }
+        if (shift && code == KeyCode::F(10)) || (!ctrl && !alt && code == KeyCode::Menu) {
+            self.open_context_menu_for_selection();
+            return;
+        }
+        if shift && code == KeyCode::Tab {
+            self.step(-1);
+            return;
+        }
+
         match code {
-            // 'q' is the ONLY global quit. Esc deliberately does not quit:
+            // 'q' is the ONLY plain global quit. Esc deliberately does not quit:
             // users press it reflexively to "back out", and at 0.11.0rc1 it
             // silently exited the whole TUI (verified on two hosts). Esc with
             // nothing to close lands on Overview instead — a harmless "back".
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_quit(),
+            // Clear an active inline filter bar before closing inline panels or going home.
+            KeyCode::Esc
+                if self
+                    .filter_bar
+                    .as_ref()
+                    .is_some_and(|fb| fb.screen == self.screen) =>
+            {
+                self.clear_filter_bar();
+            }
             // The Cameras details panel is "something open": Esc closes it
             // instead of going home (ADR-0029).
             KeyCode::Esc if self.screen == SC_CAMERAS && self.cam_details => {
@@ -462,8 +771,13 @@ impl App {
                 self.settings_details_expanded = false;
             }
             KeyCode::Esc => self.go_home(),
+            KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::F(2) => self.more_actions = Some((String::new(), 0)),
+            KeyCode::F(2) => {
+                self.more_actions = Some((String::new(), 0));
+                self.more_actions_cursor.set(TextCursor::default());
+                self.more_actions_scroll.set(0);
+            }
             KeyCode::F(3) => {
                 self.sections = Some(
                     self.visible
@@ -549,6 +863,9 @@ impl App {
                 self.on_action(code);
                 if self.input.is_some() {
                     self.input_profile_generation = self.profile_generation;
+                    if let Some((_, buf, _)) = &self.input {
+                        self.input_cursor.set(TextCursor::end_of(buf));
+                    }
                 }
                 if let (Some(generation), Some((_, _, ConfirmAct::Daemon(req)))) =
                     (self.profile_generation, self.confirm.as_mut())
@@ -627,14 +944,31 @@ impl App {
     }
 
     /// Land on a screen, from Tab/arrows OR a sidebar click, and run the same
-    /// per-screen refresh the step-walk did.
+    /// per-screen refresh the step-walk did. Records back-history for `Alt+Left`.
     pub(super) fn enter_screen(&mut self, screen: usize) {
+        self.enter_screen_impl(screen, true);
+    }
+
+    fn enter_screen_impl(&mut self, screen: usize, record_history: bool) {
         if Self::is_advanced_only_screen(screen) && !self.advanced {
             self.enable_session_advanced();
         }
+        if record_history && self.screen != screen {
+            if self.nav_back.last().copied() != Some(self.screen) {
+                self.nav_back.push(self.screen);
+                if self.nav_back.len() > NAV_HISTORY_MAX {
+                    self.nav_back.remove(0);
+                }
+            }
+            self.nav_forward.clear();
+        }
         self.enrollment_result = None;
         self.context_menu = None;
+        self.page_context_menu = None;
         self.palette = None;
+        self.filter_bar = None;
+        self.filter_bar_scroll.set(0);
+        self.active_drag = None;
         self.screen = screen;
         self.sel = 0;
         // Fast diagnostics on entering Repair/Fingerprint (no slow profile
@@ -673,6 +1007,309 @@ impl App {
         }
     }
 
+    /// Navigate backward in screen history (`Alt+Left`), skipping hidden screens.
+    pub(super) fn navigate_back(&mut self) {
+        while let Some(target) = self.nav_back.pop() {
+            if target != self.screen && self.visible.contains(&target) {
+                let current = self.screen;
+                if self.nav_forward.last().copied() != Some(current) {
+                    self.nav_forward.push(current);
+                    if self.nav_forward.len() > NAV_HISTORY_MAX {
+                        self.nav_forward.remove(0);
+                    }
+                }
+                self.enter_screen_impl(target, false);
+                return;
+            }
+        }
+    }
+
+    /// Navigate forward in screen history (`Alt+Right`), skipping hidden screens.
+    pub(super) fn navigate_forward(&mut self) {
+        while let Some(target) = self.nav_forward.pop() {
+            if target != self.screen && self.visible.contains(&target) {
+                let current = self.screen;
+                if self.nav_back.last().copied() != Some(current) {
+                    self.nav_back.push(current);
+                    if self.nav_back.len() > NAV_HISTORY_MAX {
+                        self.nav_back.remove(0);
+                    }
+                }
+                self.enter_screen_impl(target, false);
+                return;
+            }
+        }
+    }
+
+    /// True for screens that support the inline `/` / `Ctrl+F` filter bar.
+    pub(super) fn is_filterable_screen(screen: usize) -> bool {
+        matches!(
+            screen,
+            SC_REPAIR | SC_CAMERAS | SC_PROFILES | SC_CAMERA_CONTROLS | SC_SETTINGS
+        )
+    }
+
+    /// True while keystrokes are actively editing the inline `/` filter bar.
+    pub(super) fn filter_bar_editing(&self) -> bool {
+        self.filter_bar
+            .as_ref()
+            .is_some_and(|fb| fb.screen == self.screen && fb.editing)
+    }
+
+    /// Active non-empty inline filter query for the current screen.
+    pub(super) fn active_filter_query(&self) -> Option<&str> {
+        self.filter_bar
+            .as_ref()
+            .filter(|fb| fb.screen == self.screen && !fb.input.is_empty())
+            .map(|fb| fb.input.value())
+    }
+
+    /// Case-insensitive multi-word substring match shared by inline filters.
+    pub(super) fn filter_matches(query: &str, haystack: &str) -> bool {
+        let lower = haystack.to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| lower.contains(&word.to_lowercase()))
+    }
+
+    /// Open or focus the inline `/` / `Ctrl+F` filter bar on supported screens.
+    pub(super) fn open_filter_bar(&mut self) {
+        if !Self::is_filterable_screen(self.screen) {
+            self.log(
+                '·',
+                "filter (/) is available on Diagnostics, Cameras, Faces, Camera Controls, and Preferences",
+            );
+            return;
+        }
+        self.action_focus = None;
+        if let Some(fb) = self.filter_bar.as_mut() {
+            if fb.screen == self.screen {
+                fb.editing = true;
+                return;
+            }
+        }
+        self.filter_bar = Some(FilterBarState {
+            screen: self.screen,
+            editing: true,
+            input: TextInput::new(),
+        });
+        self.filter_bar_scroll.set(0);
+    }
+
+    /// Clear and dismiss the inline filter bar, restoring selection from an
+    /// empty-filter sentinel back to the first row when items exist.
+    pub(super) fn clear_filter_bar(&mut self) {
+        if let Some(mut fb) = self.filter_bar.take() {
+            fb.input.clear();
+        }
+        self.filter_bar_scroll.set(0);
+        match self.screen {
+            SC_REPAIR if self.repair_sel >= self.repair.len() && !self.repair.is_empty() => {
+                self.repair_sel = 0;
+                self.repair_reveal.set(true);
+            }
+            SC_CAMERAS if self.cam_sel >= self.pairs.len() && !self.pairs.is_empty() => {
+                self.cam_sel = 0;
+            }
+            SC_PROFILES => {
+                let len = self.rows().len();
+                if self.sel >= len && len > 0 {
+                    self.sel = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Matching underlying indices into `self.repair` under the active filter.
+    pub(super) fn filtered_repair_indices(&self) -> Vec<usize> {
+        let Some(query) = self
+            .active_filter_query()
+            .filter(|_| self.screen == SC_REPAIR)
+        else {
+            return (0..self.repair.len()).collect();
+        };
+        self.repair
+            .iter()
+            .enumerate()
+            .filter(|(_, check)| {
+                Self::filter_matches(query, &format!("{} {}", check.label, check.detail))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Matching underlying indices into `self.pairs` under the active filter.
+    pub(super) fn filtered_camera_indices(&self) -> Vec<usize> {
+        let Some(query) = self
+            .active_filter_query()
+            .filter(|_| self.screen == SC_CAMERAS)
+        else {
+            return (0..self.pairs.len()).collect();
+        };
+        self.pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                let role = self.camera_role(p).label();
+                let hay = format!("{} {} {} {role}", camera_row_name(p), p.rgb, p.ir);
+                Self::filter_matches(query, &hay)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Matching underlying indices into `self.rows()` on Faces under the active filter.
+    pub(super) fn filtered_face_row_indices(&self) -> Vec<usize> {
+        let rows = self.rows();
+        let Some(query) = self
+            .active_filter_query()
+            .filter(|_| self.screen == SC_PROFILES)
+        else {
+            return (0..rows.len()).collect();
+        };
+        rows.iter()
+            .enumerate()
+            .filter(|(_, &row)| {
+                let hay = match row {
+                    Row::Profile(pi) => self.profiles[pi].name.clone(),
+                    Row::PrimaryCamera(pi) => {
+                        format!("{} primary camera", self.profiles[pi].name)
+                    }
+                    Row::Scan(pi, si) => {
+                        format!("{} {}", self.profiles[pi].name, self.profiles[pi].scans[si])
+                    }
+                    Row::AddedCamera(gi, gpi) => format!(
+                        "added camera #{} {}",
+                        gi + 1,
+                        self.camera_groups[gi].profiles[gpi].profile
+                    ),
+                };
+                Self::filter_matches(query, &hay)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// `(shown, total)` item counts for the inline filter bar badge.
+    pub(super) fn filter_match_counts(&self) -> (usize, usize) {
+        match self.screen {
+            SC_REPAIR => (self.filtered_repair_indices().len(), self.repair.len()),
+            SC_CAMERAS => (self.filtered_camera_indices().len(), self.pairs.len()),
+            SC_PROFILES => (self.filtered_face_row_indices().len(), self.rows().len()),
+            SC_CAMERA_CONTROLS => {
+                let shown = self.camera_controls_row_count();
+                let total = irlume_common::settings::ALL_SETTINGS
+                    .iter()
+                    .filter(|def| {
+                        def.section() == irlume_common::settings::SettingSection::Camera
+                            && self.cam_ctrl_tab.matches(def.category)
+                    })
+                    .count()
+                    + self.settings_snapshot.as_ref().map_or(0, |snap| {
+                        snap.settings
+                            .iter()
+                            .filter(|obs| {
+                                obs.section == irlume_common::settings::SettingSection::Camera
+                                    && obs.setting_key().is_none()
+                                    && (self.cam_ctrl_tab == CameraControlsTab::All
+                                        || self.cam_ctrl_tab.matches(obs.category))
+                            })
+                            .count()
+                    });
+                (shown, total)
+            }
+            SC_SETTINGS => {
+                let shown = self.settings_section_row_count();
+                let total = irlume_common::settings::ALL_SETTINGS
+                    .iter()
+                    .filter(|def| {
+                        def.section() == irlume_common::settings::SettingSection::Settings
+                            && self.settings_tab.matches(def.category)
+                    })
+                    .count()
+                    + self.settings_snapshot.as_ref().map_or(0, |snap| {
+                        snap.settings
+                            .iter()
+                            .filter(|obs| {
+                                obs.section == irlume_common::settings::SettingSection::Settings
+                                    && obs.setting_key().is_none()
+                                    && (self.settings_tab == SettingsControlsTab::All
+                                        || self.settings_tab.matches(obs.category))
+                            })
+                            .count()
+                    });
+                (shown, total)
+            }
+            _ => (0, 0),
+        }
+    }
+
+    /// Step one position through filtered `visible` indices without wrapping
+    /// (used by mouse wheel scrolling). Returns `None` when `visible` is empty.
+    fn step_in_visible(visible: &[usize], current: usize, direction: i32) -> Option<usize> {
+        if visible.is_empty() {
+            return None;
+        }
+        let pos = visible.iter().position(|&idx| idx == current);
+        let next = match pos {
+            Some(p) if direction < 0 => p.saturating_sub(1),
+            Some(p) => p.saturating_add(1).min(visible.len().saturating_sub(1)),
+            None if direction < 0 => visible.len().saturating_sub(1),
+            None => 0,
+        };
+        Some(visible[next])
+    }
+
+    /// Keep the active selection pointing to a visible row after the inline
+    /// filter query or backing list changes, parking at the unselected sentinel
+    /// when zero rows match so hidden rows can never be targeted.
+    pub(super) fn clamp_selection_to_filter(&mut self) {
+        match self.screen {
+            SC_REPAIR => {
+                let visible = self.filtered_repair_indices();
+                if !visible.contains(&self.repair_sel) {
+                    self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                }
+                self.repair_reveal.set(true);
+            }
+            SC_CAMERAS => {
+                let visible = self.filtered_camera_indices();
+                if !visible.contains(&self.cam_sel) {
+                    self.cam_sel = visible.first().copied().unwrap_or(self.pairs.len());
+                }
+            }
+            SC_PROFILES => {
+                let visible = self.filtered_face_row_indices();
+                if !visible.contains(&self.sel) {
+                    self.sel = visible
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| self.rows().len());
+                }
+            }
+            SC_CAMERA_CONTROLS => {
+                let len = self.camera_controls_row_count();
+                self.cam_ctrl_sel = if len == 0 {
+                    0
+                } else {
+                    self.cam_ctrl_sel.min(len.saturating_sub(1))
+                };
+                self.cam_ctrl_scroll.set(0);
+            }
+            SC_SETTINGS => {
+                let len = self.settings_section_row_count();
+                self.settings_sel = if len == 0 {
+                    0
+                } else {
+                    self.settings_sel.min(len.saturating_sub(1))
+                };
+                self.settings_reveal.set(true);
+            }
+            _ => {}
+        }
+    }
+
     /// Move the current page's selection; pages without a selectable list
     /// are left alone (the Faces selection is not theirs to move).
     pub(super) fn move_sel(&mut self, d: i32) {
@@ -681,6 +1318,34 @@ impl App {
             self.repair_reveal.set(true);
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
+        }
+        // When an inline filter is active on Diagnostics, Cameras, or Faces,
+        // step through the visible filtered underlying indices directly.
+        if self.active_filter_query().is_some()
+            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        {
+            let visible = match self.screen {
+                SC_REPAIR => self.filtered_repair_indices(),
+                SC_CAMERAS => self.filtered_camera_indices(),
+                _ => self.filtered_face_row_indices(),
+            };
+            if visible.is_empty() {
+                return;
+            }
+            let cur = match self.screen {
+                SC_REPAIR => &mut self.repair_sel,
+                SC_CAMERAS => &mut self.cam_sel,
+                _ => &mut self.sel,
+            };
+            let n = visible.len() as i32;
+            let pos = visible.iter().position(|&idx| idx == *cur);
+            let next_pos = match pos {
+                Some(p) => (((p as i32 + d) % n + n) % n) as usize,
+                None if d < 0 => visible.len().saturating_sub(1),
+                None => 0,
+            };
+            *cur = visible[next_pos];
+            return;
         }
         let len = match self.screen {
             SC_REPAIR => self.repair.len(),
@@ -746,6 +1411,29 @@ impl App {
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
         }
+        if self.active_filter_query().is_some()
+            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        {
+            let visible = match self.screen {
+                SC_REPAIR => self.filtered_repair_indices(),
+                SC_CAMERAS => self.filtered_camera_indices(),
+                _ => self.filtered_face_row_indices(),
+            };
+            let target = if last {
+                visible.last()
+            } else {
+                visible.first()
+            }
+            .copied();
+            if let Some(target) = target {
+                match self.screen {
+                    SC_REPAIR => self.repair_sel = target,
+                    SC_CAMERAS => self.cam_sel = target,
+                    _ => self.sel = target,
+                }
+            }
+            return;
+        }
         let len = match self.screen {
             SC_REPAIR => self.repair.len(),
             SC_CAMERAS => self.pairs.len(),
@@ -771,10 +1459,10 @@ impl App {
             && matches!(
                 (self.screen, code),
                 (_, KeyCode::Char('i'))
-                    | (SC_CAMERAS, KeyCode::Char('t' | 's'))
+                    | (SC_CAMERAS, KeyCode::Char('t' | 's' | 'a'))
                     | (SC_REPAIR, KeyCode::Char('l'))
                     | (SC_WELCOME | SC_PROFILES, KeyCode::Char('e'))
-                    | (SC_PROFILES, KeyCode::Char('a'))
+                    | (SC_PROFILES, KeyCode::Char('a' | 'R'))
             )
         {
             self.set_error(crate::CAPTURE_BLOCKED);
@@ -788,8 +1476,8 @@ impl App {
                 }
             }
             (SC_WELCOME, KeyCode::Char('d')) => self.enter_screen(SC_REPAIR),
-            // Welcome / Done: refresh the whole snapshot.
-            (SC_WELCOME, KeyCode::Char('r')) | (SC_DONE, KeyCode::Char('r')) => {
+            // Overview: refresh the whole snapshot.
+            (SC_WELCOME, KeyCode::Char('r')) => {
                 self.log('·', "refreshing status…");
                 self.refresh();
             }
@@ -900,7 +1588,9 @@ impl App {
             // (ADR-0029); it never changes state, so a stray Enter costs
             // nothing. Switching is [u], confirmed as before.
             (SC_CAMERAS, KeyCode::Enter) => {
-                if self.pairs.get(self.cam_sel).is_some() {
+                let visible = self.active_filter_query().is_none()
+                    || self.filtered_camera_indices().contains(&self.cam_sel);
+                if visible && self.pairs.get(self.cam_sel).is_some() {
                     self.cam_details = !self.cam_details;
                 } else {
                     self.log(
@@ -910,6 +1600,12 @@ impl App {
                 }
             }
             (SC_CAMERAS, KeyCode::Char('u')) => {
+                if self.active_filter_query().is_some()
+                    && !self.filtered_camera_indices().contains(&self.cam_sel)
+                {
+                    self.log('·', "no matching camera pair is selected to switch to");
+                    return;
+                }
                 // Use the cached pairs (clone the selected one so self stays
                 // free for the log/suspend below).
                 match self.pairs.get(self.cam_sel).cloned() {
@@ -956,7 +1652,9 @@ impl App {
             // §1.1, §1.7): its full diagnosis and its fix's action row. It
             // never runs the fix; that is `f`, with its confirmation.
             (SC_REPAIR, KeyCode::Enter) => {
-                if self.repair.get(self.repair_sel).is_some() {
+                let visible = self.active_filter_query().is_none()
+                    || self.filtered_repair_indices().contains(&self.repair_sel);
+                if visible && self.repair.get(self.repair_sel).is_some() {
                     self.repair_expanded = !self.repair_expanded;
                     self.repair_reveal.set(true);
                 } else {
@@ -1087,6 +1785,7 @@ impl App {
                 Request::SetupIrEmitter { dry_run: true },
                 map_ok,
             ),
+            (SC_CAMERAS, KeyCode::Char('a')) => self.begin_add_secondary_camera(),
             (SC_CAMERAS, KeyCode::Char('o')) => self.enter_screen(SC_CAMERA_CONTROLS),
             // Camera Controls.
             (SC_CAMERA_CONTROLS, KeyCode::Char('f')) => {
@@ -1122,6 +1821,7 @@ impl App {
                 Some(p) => self.start_enroll(Some(p)),
                 None => self.log('·', "select a profile first (↑↓), then [a] to add scans"),
             },
+            (SC_PROFILES, KeyCode::Char('R')) => self.begin_refresh_scans(),
             (SC_PROFILES, KeyCode::Char('n')) => self.begin_rename(),
             (SC_PROFILES, KeyCode::Char('d')) => self.begin_delete(),
             (SC_PROFILES, KeyCode::Enter) => self.toggle_face_group(),
@@ -1242,11 +1942,8 @@ impl App {
                 self.trigger_simple_recovery_action();
             }
             // Login wiring (PAM): [w] wires the login stack (root, suspends to
-            // sudo) from either the wiring tab or the Done dashboard; the last
-            // setup mile must not require leaving the TUI for a manual command.
-            (SC_WELCOME, KeyCode::Char('w'))
-            | (SC_PAM, KeyCode::Char('w'))
-            | (SC_DONE, KeyCode::Char('w')) => {
+            // sudo) from Overview or Login & Apps.
+            (SC_WELCOME, KeyCode::Char('w')) | (SC_PAM, KeyCode::Char('w')) => {
                 self.log('→', "sudo irlume login enable --apply: updates wiring for the current method");
                 self.confirm = Some((
                     "Connect the current authentication method where supported?\n\
@@ -1503,13 +2200,6 @@ impl App {
                     "Update", ConfirmAct::Sus(Suspend::Update),
                 ));
             }
-            (SC_DONE, KeyCode::Char('u')) => {
-                self.log('→', "irlume update: checks the release feed and updates via the channel this install came from");
-                self.confirm = Some((
-                    "Check for and install an Irlume update? This uses the network and may change installed packages. The CLI retains its own update checks.".into(),
-                    "Update", ConfirmAct::Sus(Suspend::Update),
-                ));
-            }
             _ => {}
         }
     }
@@ -1590,6 +2280,12 @@ impl App {
     /// profile, its added cameras included. An added camera whose profile
     /// is no longer listed belongs to none.
     pub(super) fn sel_profile(&self) -> Option<String> {
+        if self.screen == SC_PROFILES
+            && self.active_filter_query().is_some()
+            && !self.filtered_face_row_indices().contains(&self.sel)
+        {
+            return None;
+        }
         match self.rows().get(self.sel)? {
             Row::Profile(pi) | Row::PrimaryCamera(pi) | Row::Scan(pi, _) => {
                 Some(self.profiles[*pi].name.clone())
@@ -1609,6 +2305,12 @@ impl App {
     /// opens to the scans it holds, as its primary camera row does; every
     /// other row says why it opens nothing, since Enter is advertised here.
     pub(super) fn toggle_face_group(&mut self) {
+        if self.active_filter_query().is_some()
+            && !self.filtered_face_row_indices().contains(&self.sel)
+        {
+            self.log('·', "no matching profile is selected");
+            return;
+        }
         match self.rows().get(self.sel).copied() {
             Some(Row::Profile(pi) | Row::PrimaryCamera(pi)) => {
                 let name = self.profiles[pi].name.clone();
@@ -1626,6 +2328,12 @@ impl App {
     }
 
     pub(super) fn begin_rename(&mut self) {
+        if self.active_filter_query().is_some()
+            && !self.filtered_face_row_indices().contains(&self.sel)
+        {
+            self.log('·', "no matching profile or scan is selected to rename");
+            return;
+        }
         match self.rows().get(self.sel).copied() {
             Some(Row::Profile(pi)) => {
                 let name = self.profiles[pi].name.clone();
@@ -1657,7 +2365,127 @@ impl App {
         }
     }
 
+    /// Confirmed generational scan refresh (`Request::RefreshScan`) on Faces.
+    /// Captures fresh scans and prunes the oldest scans when a profile is at
+    /// the 30-scan limit (ADR-0030: always asks first before engaging camera).
+    pub(super) fn begin_refresh_scans(&mut self) {
+        if self.capture_blocked() {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
+        let Some(profile_name) = self.sel_profile() else {
+            self.log(
+                '·',
+                "select a profile first (↑↓), then [R] to refresh its oldest scans",
+            );
+            return;
+        };
+        let scan_count = self
+            .profiles
+            .iter()
+            .find(|p| p.name == profile_name)
+            .map_or(0, |p| p.scans.len());
+        let cap_note = if scan_count >= MAX_SCANS_PER_PROFILE {
+            format!(
+                "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit ({scan_count} scans)."
+            )
+        } else {
+            format!(
+                "Profile '{profile_name}' currently holds {scan_count} / {MAX_SCANS_PER_PROFILE} scans."
+            )
+        };
+        self.confirm = Some((
+            format!(
+                "Refresh oldest scans for '{profile_name}'?\n\n\
+                 {cap_note} This engages the camera to capture up to {ADD_SCANS} fresh scans and prunes the oldest scans when full. OS approval is required for non-root users.\n\n\
+                 After replacing scans, keep using an irlumed build that supports --refresh for future profile edits."
+            ),
+            "Refresh scans",
+            ConfirmAct::Daemon(Request::RefreshScan {
+                user: self.user.clone(),
+                profile: profile_name,
+                scans: Some(ADD_SCANS),
+                report_enrollment: true,
+            }),
+        ));
+    }
+
+    /// Confirmed secondary camera pair enrollment (`irlume enroll --add-camera`)
+    /// from the Cameras screen. Always requires explicit confirmation and a
+    /// current live camera choice before suspending to interactive capture.
+    pub(super) fn begin_add_secondary_camera(&mut self) {
+        if self.capture_blocked() {
+            self.set_error(crate::CAPTURE_BLOCKED);
+            return;
+        }
+        if self.active_filter_query().is_some()
+            && !self.filtered_camera_indices().contains(&self.cam_sel)
+        {
+            self.log('·', "no matching camera pair is selected to add");
+            return;
+        }
+        let Some(p) = self.pairs.get(self.cam_sel).cloned() else {
+            self.log(
+                '·',
+                "select a paired camera first (↑↓), then [a] to add it as a secondary camera",
+            );
+            return;
+        };
+        if self.enrolled_known() == Some(false) {
+            self.log(
+                '·',
+                "enroll a primary face profile on Faces before adding a secondary camera",
+            );
+            return;
+        }
+        let role = self.camera_role(&p);
+        if role == CameraRole::Primary {
+            self.log(
+                '·',
+                "this pair is already your primary enrolled camera; select a different pair to add a secondary camera",
+            );
+            return;
+        }
+        let Some(choice) = self.camera_choice(&p.rgb, &p.ir) else {
+            self.set_error("Current camera connection is unavailable; wait for the live inventory and inspect the camera again.");
+            return;
+        };
+        let enroll_choice = irlume_common::live_camera::EnrollmentCameraChoice {
+            rgb: p.rgb.clone(),
+            ir: p.ir.clone(),
+            expected: irlume_common::live_camera::CameraSelection {
+                supervisor_id: choice.supervisor.clone(),
+                candidate: choice.candidate.clone(),
+            },
+        };
+        let status_note = match role {
+            CameraRole::Secondary(n) => format!(
+                "This pair is already added as secondary camera #{n}; running --add-camera refreshes its enrollment."
+            ),
+            _ => "This pair is not yet enrolled as a secondary camera.".into(),
+        };
+        self.camera_confirmation = Some(choice);
+        self.confirm = Some((
+            format!(
+                "Enroll {} ({} + {}) as a secondary camera for {}?\n\n\
+                 {status_note} This engages the camera, measures an unmeasured pair if needed, and requests OS approval. Your primary camera enrollment is unchanged.",
+                camera_row_name(&p),
+                p.rgb,
+                p.ir,
+                self.user
+            ),
+            "Add camera",
+            ConfirmAct::Sus(Suspend::EnrollAddCamera(enroll_choice)),
+        ));
+    }
+
     pub(super) fn begin_delete(&mut self) {
+        if self.active_filter_query().is_some()
+            && !self.filtered_face_row_indices().contains(&self.sel)
+        {
+            self.log('·', "no matching profile or scan is selected to delete");
+            return;
+        }
         match self.rows().get(self.sel).copied() {
             Some(Row::Profile(pi)) => {
                 let p = self.profiles[pi].name.clone();
@@ -2016,34 +2844,38 @@ impl App {
     }
 
     /// Handle bracketed paste (`Event::Paste`) into active text fields while
-    /// respecting overlay/flow priority, stripping control characters, and
+    /// respecting overlay/flow priority, stripping control/bidi characters, and
     /// bounding length.
     pub(super) fn on_paste(&mut self, text: &str) {
         if self.error.is_some() {
             return;
         }
         if self.input.is_some() {
+            const INPUT_MAX_BYTES: usize = 512;
             self.pointer = None;
             self.dialog_lock_hint = false;
-            let added = text.chars().filter(|c| !c.is_control()).count();
-            let current = self
-                .input
-                .as_ref()
-                .map_or(0, |(_, buf, _)| buf.chars().count());
-            if current.saturating_add(added) > 512 {
-                self.set_error(
-                    "pasted text exceeds the 512-character input limit; input unchanged",
-                );
+            let added_bytes: usize = text
+                .chars()
+                .filter(|&c| !widgets::text_input::is_disallowed_input_char(c))
+                .map(char::len_utf8)
+                .sum();
+            let current_bytes = self.input.as_ref().map_or(0, |(_, buf, _)| buf.len());
+            if current_bytes.saturating_add(added_bytes) > INPUT_MAX_BYTES {
+                self.set_error("pasted text exceeds the 512-byte input limit; input unchanged");
                 return;
             }
             if let Some((_, buf, _)) = self.input.as_mut() {
-                buf.extend(text.chars().filter(|c| !c.is_control()));
+                let mut cursor = self.input_cursor.get();
+                let _ = cursor.paste(buf, text, INPUT_MAX_BYTES);
+                self.input_cursor.set(cursor);
             }
             return;
         }
         if self.dialog_open()
             || self.activity_history_open
             || self.sections.is_some()
+            || self.context_menu.is_some()
+            || self.page_context_menu.is_some()
             || self.enroll.is_some()
             || self.daemon_task_running()
         {
@@ -2051,35 +2883,36 @@ impl App {
         }
         if let Some(pal) = self.palette.as_mut() {
             self.pointer = None;
-            let mut changed = false;
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if pal.query.len() + c.len_utf8() > 128 {
-                    break;
-                }
-                pal.query.push(c);
-                changed = true;
-            }
-            if changed {
+            let mut cursor = self.palette_cursor.get();
+            if cursor.paste(&mut pal.query, text, 128) {
                 pal.selected = 0;
+            }
+            self.palette_cursor.set(cursor);
+            return;
+        }
+        if let Some((query, selected)) = self.more_actions.as_mut() {
+            self.pointer = None;
+            let mut cursor = self.more_actions_cursor.get();
+            let query_changed = cursor.paste(query, text, 128);
+            if query_changed {
+                *selected = 0;
+                self.more_actions_scroll.set(0);
+            }
+            self.more_actions_cursor.set(cursor);
+            if query_changed {
+                self.action_click = None;
             }
             return;
         }
-        let mut query_changed = false;
-        if let Some((query, selected)) = self.more_actions.as_mut() {
+        if self.filter_bar_editing() {
             self.pointer = None;
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if query.len() + c.len_utf8() > 128 {
-                    break;
-                }
-                query.push(c);
-                query_changed = true;
+            let changed = self
+                .filter_bar
+                .as_mut()
+                .is_some_and(|fb| fb.input.paste(text));
+            if changed {
+                self.clamp_selection_to_filter();
             }
-            if query_changed {
-                *selected = 0;
-            }
-        }
-        if query_changed {
-            self.action_click = None;
         }
     }
 
@@ -2141,7 +2974,7 @@ impl App {
             }
             return;
         }
-        if self.context_menu.is_some() {
+        if self.context_menu.is_some() || self.page_context_menu.is_some() {
             return;
         }
         let [_, _, body, activity, _] = self.frame_rows(area);
@@ -2174,6 +3007,23 @@ impl App {
         }
         // Diagnostics' rows are inside its page view, so the wheel reads
         // that page rather than moving its selection.
+        match self.screen {
+            SC_PROFILES if self.active_filter_query().is_some() => {
+                let visible = self.filtered_face_row_indices();
+                if let Some(next) = Self::step_in_visible(&visible, self.sel, direction) {
+                    self.sel = next;
+                }
+                return;
+            }
+            SC_CAMERAS if self.active_filter_query().is_some() => {
+                let visible = self.filtered_camera_indices();
+                if let Some(next) = Self::step_in_visible(&visible, self.cam_sel, direction) {
+                    self.cam_sel = next;
+                }
+                return;
+            }
+            _ => {}
+        }
         let (selected, len) = match self.screen {
             SC_PROFILES => {
                 let len = self.rows().len();
@@ -2198,6 +3048,521 @@ impl App {
         .min(len.saturating_sub(1));
     }
 
+    /// Begin a left-button drag on a scrollbar track or wide split divider, or
+    /// fall through to an ordinary click.
+    pub(super) fn on_mouse_down(&mut self, col: u16, row: u16, area: Rect) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        let drag_hit = self
+            .drag_regions
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains((col, row).into()))
+            .map(|(_, target)| *target);
+        if let Some(target) = drag_hit {
+            match target {
+                DragTarget::SplitDivider { .. } => {
+                    let is_double = self.split_divider_click.take().is_some_and(|(x, y, at)| {
+                        x.abs_diff(col) <= 1
+                            && y.abs_diff(row) <= 1
+                            && self.now().saturating_duration_since(at)
+                                <= Duration::from_millis(DOUBLE_CLICK_MS)
+                    });
+                    if is_double {
+                        self.split_ratio_pct = None;
+                        let _ = self.persist_ui_prefs();
+                        self.active_drag = None;
+                        self.show_toast("Split pane reset to default width", false);
+                        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+                        self.flush_pending_toast();
+                        return;
+                    }
+                    self.split_divider_click = Some((col, row, self.now()));
+                    self.active_drag = Some(target);
+                    return;
+                }
+                DragTarget::PageScrollbar { .. } | DragTarget::ModalScrollbar { .. } => {
+                    self.active_drag = Some(target);
+                    self.apply_drag_position(target, col, row);
+                    self.surface_hidden_activity_feedback(log_seq, toast_seq);
+                    self.flush_pending_toast();
+                    return;
+                }
+            }
+        }
+        self.active_drag = None;
+        self.on_click(col, row, area);
+    }
+
+    /// Continue an active scrollbar or split-divider drag gesture.
+    pub(super) fn on_mouse_drag(&mut self, col: u16, row: u16, _area: Rect) {
+        if let Some(target) = self.active_drag {
+            self.apply_drag_position(target, col, row);
+        }
+    }
+
+    /// Complete an active drag gesture, persisting split-pane ratio changes.
+    pub(super) fn on_mouse_up(&mut self, _col: u16, _row: u16, _area: Rect) {
+        if let Some(target) = self.active_drag.take() {
+            if matches!(target, DragTarget::SplitDivider { .. }) {
+                let _ = self.persist_ui_prefs();
+            }
+        }
+    }
+
+    fn apply_drag_position(&mut self, target: DragTarget, col: u16, row: u16) {
+        match target {
+            DragTarget::PageScrollbar { kind, track, max }
+            | DragTarget::ModalScrollbar { kind, track, max } => {
+                if max == 0 || track.height == 0 {
+                    return;
+                }
+                let clamped_row = row.clamp(track.y, track.bottom().saturating_sub(1));
+                let rel = usize::from(clamped_row.saturating_sub(track.y));
+                let span = usize::from(track.height.saturating_sub(1));
+                let pos = rel
+                    .saturating_mul(max)
+                    .checked_div(span)
+                    .unwrap_or(0)
+                    .min(max);
+                match kind {
+                    ScrollbarKind::Page => {
+                        let (screen, bounds, _, page_max) = self.page_view.get();
+                        if screen == self.screen && page_max > 0 {
+                            let next = u16::try_from(pos).unwrap_or(u16::MAX).min(page_max);
+                            self.page_view.set((screen, bounds, next, page_max));
+                            self.action_reveal.set(false);
+                        }
+                    }
+                    ScrollbarKind::Dialog => {
+                        let (_, dialog_max) = self.dialog_view.get();
+                        let next = u16::try_from(pos).unwrap_or(u16::MAX).min(dialog_max);
+                        self.dialog_scroll.set(next);
+                        self.dialog_lock_hint = false;
+                    }
+                    ScrollbarKind::MoreActions => {
+                        if let Some((query, selected)) = self.more_actions.as_mut() {
+                            let len = actions::matching(query).len();
+                            if len > 0 {
+                                let page_h = self.more_actions_page_h.get().max(1);
+                                let max_off = len.saturating_sub(page_h);
+                                let off = pos.min(max_off);
+                                self.more_actions_scroll.set(off);
+                                *selected = off.min(len.saturating_sub(1));
+                            }
+                        }
+                    }
+                    ScrollbarKind::ActivityHistory => {
+                        self.activity.scroll_to(pos);
+                    }
+                    ScrollbarKind::CameraControls => {
+                        let total = self.camera_controls_row_count();
+                        if total > 0 {
+                            self.cam_ctrl_scroll.set(pos.min(max));
+                            self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                        }
+                    }
+                    ScrollbarKind::CamerasList => {
+                        let visible = self.filtered_camera_indices();
+                        if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
+                            self.cam_sel = real;
+                        }
+                    }
+                    ScrollbarKind::FacesList => {
+                        let visible = self.filtered_face_row_indices();
+                        if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
+                            self.sel = real;
+                        }
+                    }
+                }
+            }
+            DragTarget::SplitDivider { container, .. } => {
+                if container.width < 20 {
+                    return;
+                }
+                let rel = col.saturating_sub(container.x);
+                let pct = ((u32::from(rel) * 100) / u32::from(container.width)).clamp(
+                    u32::from(ui_prefs::SPLIT_RATIO_MIN_PCT),
+                    u32::from(ui_prefs::SPLIT_RATIO_MAX_PCT),
+                ) as u8;
+                self.split_ratio_pct = Some(pct);
+            }
+        }
+    }
+
+    /// Place cursor in an inline text field from a left click inside its rect.
+    fn handle_text_field_click(
+        &mut self,
+        kind: TextFieldKind,
+        origin_x: u16,
+        scroll_cols: usize,
+        col: u16,
+    ) {
+        let rel_col = usize::from(col.saturating_sub(origin_x));
+        match kind {
+            TextFieldKind::ModalInput => {
+                if let Some((_, buf, pending)) = &self.input {
+                    let masked = pending.masked() && !self.input_reveal;
+                    let mut cursor = self.input_cursor.get();
+                    cursor.click_to_place(buf, masked, scroll_cols, rel_col);
+                    self.input_cursor.set(cursor);
+                }
+            }
+            TextFieldKind::MoreActions => {
+                if let Some((query, _)) = &self.more_actions {
+                    let mut cursor = self.more_actions_cursor.get();
+                    cursor.click_to_place(query, false, scroll_cols, rel_col);
+                    self.more_actions_cursor.set(cursor);
+                }
+            }
+            TextFieldKind::Palette => {
+                if let Some(pal) = &self.palette {
+                    let mut cursor = self.palette_cursor.get();
+                    cursor.click_to_place(&pal.query, false, scroll_cols, rel_col);
+                    self.palette_cursor.set(cursor);
+                }
+            }
+            TextFieldKind::FilterBar => {
+                if let Some(fb) = self.filter_bar.as_mut() {
+                    fb.editing = true;
+                    fb.input.click_to_place(scroll_cols, rel_col);
+                }
+            }
+        }
+    }
+
+    /// Open a keyboard-triggered (`Shift+F10`) context popover for the active
+    /// screen's selected item.
+    pub(super) fn open_context_menu_for_selection(&mut self) {
+        if self.dialog_open()
+            || self.palette.is_some()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open
+            || self.enroll.is_some()
+            || self.daemon_task_running()
+        {
+            return;
+        }
+        let anchor = self
+            .window_area
+            .get()
+            .map_or((12, 8), |a| (a.x + a.width / 3, a.y + a.height / 3));
+        match self.screen {
+            SC_CAMERA_CONTROLS | SC_SETTINGS => {
+                if let Some(key) = self.selected_setting_key() {
+                    self.action_focus = None;
+                    if let Some(fb) = self.filter_bar.as_mut() {
+                        fb.editing = false;
+                    }
+                    self.page_context_menu = None;
+                    self.context_menu = Some(ContextMenuState {
+                        key,
+                        anchor_x: anchor.0,
+                        anchor_y: anchor.1,
+                        selected: 0,
+                    });
+                }
+            }
+            SC_PROFILES => {
+                if self.filtered_face_row_indices().contains(&self.sel) {
+                    self.open_page_context_menu(PageRowHit::FaceRow(self.sel), anchor.0, anchor.1);
+                }
+            }
+            SC_CAMERAS => {
+                if self.filtered_camera_indices().contains(&self.cam_sel) {
+                    self.open_page_context_menu(
+                        PageRowHit::CameraPair(self.cam_sel),
+                        anchor.0,
+                        anchor.1,
+                    );
+                }
+            }
+            SC_REPAIR => {
+                if self.filtered_repair_indices().contains(&self.repair_sel) {
+                    self.open_page_context_menu(
+                        PageRowHit::DiagnosticCheck(self.repair_sel),
+                        anchor.0,
+                        anchor.1,
+                    );
+                }
+            }
+            SC_PAM => {
+                self.open_page_context_menu(PageRowHit::LoginService, anchor.0, anchor.1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Right-click fallback for non-settings pages (Faces, Cameras, Diagnostics,
+    /// Login & Apps).
+    pub(super) fn on_page_right_click(&mut self, col: u16, row: u16) {
+        let hit = self
+            .page_row_hits
+            .borrow()
+            .iter()
+            .find(|(rect, _)| rect.contains((col, row).into()))
+            .map(|&(_, hit)| hit);
+        let Some(hit) = hit else {
+            self.page_context_menu = None;
+            return;
+        };
+        self.open_page_context_menu(hit, col, row);
+    }
+
+    /// Build and open an elevated [`PageContextMenu`] anchored near `(anchor_x, anchor_y)`.
+    /// Every mutating, root, or camera-opening entry delegates to its existing
+    /// confirmation/input route and never mutates directly.
+    pub(super) fn open_page_context_menu(&mut self, hit: PageRowHit, anchor_x: u16, anchor_y: u16) {
+        self.context_menu = None;
+        self.action_focus = None;
+        if let Some(fb) = self.filter_bar.as_mut() {
+            fb.editing = false;
+        }
+        let quoted_user = crate::enroll_cmd::shell_single_quote(&self.user);
+        let menu = match hit {
+            PageRowHit::FaceRow(idx) => {
+                let rows = self.rows();
+                let Some(&row_kind) = rows.get(idx) else {
+                    return;
+                };
+                self.sel = idx;
+                match row_kind {
+                    Row::Profile(pi) | Row::PrimaryCamera(pi) => {
+                        let name = self.profiles[pi].name.clone();
+                        let full = self.profiles[pi].scans.len() >= MAX_SCANS_PER_PROFILE;
+                        let mut items = vec![
+                            PageContextMenuItem::details("Show or Hide Scans"),
+                            PageContextMenuItem::confirm_improve(
+                                name.clone(),
+                                self.profile_generation,
+                            ),
+                            PageContextMenuItem::key(
+                                if full {
+                                    "Refresh Oldest Scans (at 30-scan cap)…"
+                                } else {
+                                    "Refresh Oldest Scans…"
+                                },
+                                "R",
+                                'R',
+                            ),
+                            PageContextMenuItem::confirm_test_rgb(),
+                        ];
+                        if matches!(row_kind, Row::Profile(_)) {
+                            items.push(PageContextMenuItem::key("Rename Profile…", "n", 'n'));
+                            items.push(PageContextMenuItem::key("Delete Profile…", "d", 'd'));
+                        }
+                        items.push(PageContextMenuItem::copy_cli(format!(
+                            "irlume profiles list --user {quoted_user}"
+                        )));
+                        PageContextMenu {
+                            title: format!("Face: {name}"),
+                            anchor_x,
+                            anchor_y,
+                            selected: 0,
+                            items,
+                        }
+                    }
+                    Row::Scan(pi, si) => {
+                        let scan = self.profiles[pi].scans[si].clone();
+                        PageContextMenu {
+                            title: format!("Scan: {scan}"),
+                            anchor_x,
+                            anchor_y,
+                            selected: 0,
+                            items: vec![
+                                PageContextMenuItem::key("Rename Scan…", "n", 'n'),
+                                PageContextMenuItem::key("Delete Scan…", "d", 'd'),
+                                PageContextMenuItem::copy_cli(format!(
+                                    "irlume profiles list --user {quoted_user}"
+                                )),
+                            ],
+                        }
+                    }
+                    Row::AddedCamera(gi, _) => PageContextMenu {
+                        title: format!("Added camera #{}", gi + 1),
+                        anchor_x,
+                        anchor_y,
+                        selected: 0,
+                        items: vec![
+                            PageContextMenuItem::key("Remove Added Camera…", "d", 'd'),
+                            PageContextMenuItem::copy_cli(format!(
+                                "irlume profiles list --user {quoted_user}"
+                            )),
+                        ],
+                    },
+                }
+            }
+            PageRowHit::CameraPair(idx) => {
+                let Some(pair) = self.pairs.get(idx).cloned() else {
+                    return;
+                };
+                self.cam_sel = idx;
+                let role = self.camera_role(&pair);
+                let mut items = vec![
+                    PageContextMenuItem::details("Camera Details"),
+                    PageContextMenuItem::key("Use This Camera Pair…", "u", 'u'),
+                ];
+                if role != CameraRole::Primary {
+                    items.push(PageContextMenuItem::key(
+                        "Add as Secondary Camera…",
+                        "a",
+                        'a',
+                    ));
+                }
+                items.push(PageContextMenuItem::key("Tune Capture Mode…", "t", 't'));
+                items.push(PageContextMenuItem::key("Inspect Qualification…", "c", 'c'));
+                items.push(PageContextMenuItem::copy_cli(format!(
+                    "sudo irlume set-cameras {} {}",
+                    crate::enroll_cmd::shell_single_quote(&pair.rgb),
+                    crate::enroll_cmd::shell_single_quote(&pair.ir),
+                )));
+                PageContextMenu {
+                    title: camera_row_name(&pair),
+                    anchor_x,
+                    anchor_y,
+                    selected: 0,
+                    items,
+                }
+            }
+            PageRowHit::DiagnosticCheck(idx) => {
+                let Some(check) = self.repair.get(idx).cloned() else {
+                    return;
+                };
+                self.repair_sel = idx;
+                self.repair_reveal.set(true);
+                let mut items = vec![PageContextMenuItem::details("Show or Hide Details")];
+                if !matches!(check.fix, Fix::None) {
+                    items.push(PageContextMenuItem::key("Fix Selected Issue…", "f", 'f'));
+                }
+                items.push(PageContextMenuItem::key("Recheck Diagnostics", "r", 'r'));
+                items.push(PageContextMenuItem::key("Create Support Report…", "s", 's'));
+                if self.advanced {
+                    items.push(PageContextMenuItem::key("Record 60s Trace…", "T", 'T'));
+                }
+                items.push(PageContextMenuItem::copy_cli(format!(
+                    "irlume doctor --user {quoted_user}"
+                )));
+                PageContextMenu {
+                    title: check.label,
+                    anchor_x,
+                    anchor_y,
+                    selected: 0,
+                    items,
+                }
+            }
+            PageRowHit::LoginService => {
+                let mut items = vec![
+                    PageContextMenuItem::key("Connect Login…", "w", 'w'),
+                    PageContextMenuItem::key("Configure Sudo…", "u", 'u'),
+                    PageContextMenuItem::key("Configure App Prompts…", "p", 'p'),
+                    PageContextMenuItem::key("Show Login Status", "s", 's'),
+                    PageContextMenuItem::key("Disconnect Login…", "x", 'x'),
+                    PageContextMenuItem::copy_cli("irlume login status"),
+                ];
+                if self.bitwarden_setup_needed() {
+                    items.insert(
+                        3,
+                        PageContextMenuItem::key("Configure Bitwarden…", "b", 'b'),
+                    );
+                }
+                PageContextMenu {
+                    title: "Login & Apps".into(),
+                    anchor_x,
+                    anchor_y,
+                    selected: 0,
+                    items,
+                }
+            }
+        };
+        self.page_context_menu = Some(menu);
+    }
+
+    /// Execute one selected item from [`Self::page_context_menu`].
+    pub(super) fn execute_page_context_menu_item(&mut self, index: usize) {
+        let Some(menu) = self.page_context_menu.take() else {
+            return;
+        };
+        let Some(item) = menu.items.get(index) else {
+            return;
+        };
+        self.action_focus = None;
+        if let Some(fb) = self.filter_bar.as_mut() {
+            fb.editing = false;
+        }
+        match &item.action {
+            PageContextAction::TriggerKey(ch) => self.on_key(KeyCode::Char(*ch)),
+            PageContextAction::OpenDetails => self.on_key(KeyCode::Enter),
+            PageContextAction::ConfirmImproveProfile {
+                profile,
+                generation,
+            } => {
+                if *generation != self.profile_generation {
+                    self.set_error(
+                        "The face store changed while the menu was open. Refresh Faces and try again.",
+                    );
+                    return;
+                }
+                if self.capture_blocked() {
+                    self.set_error(crate::CAPTURE_BLOCKED);
+                    return;
+                }
+                self.confirm = Some((
+                    format!(
+                        "Add scans to improve recognition for '{profile}'?\n\n\
+                         This engages the camera to capture up to {ADD_SCANS} additional scans for this profile. OS approval is required for non-root users."
+                    ),
+                    "Add scans",
+                    ConfirmAct::ImproveProfile {
+                        profile: profile.clone(),
+                        generation: *generation,
+                    },
+                ));
+            }
+            PageContextAction::ConfirmTestRecognition => {
+                if self.capture_blocked() {
+                    self.set_error(crate::CAPTURE_BLOCKED);
+                    return;
+                }
+                if !self.caps.rgb {
+                    self.log('·', "current camera availability is unconfirmed; inspect Cameras or Diagnostics before face enrollment/identify");
+                    return;
+                }
+                if self.profiles_loaded && self.profiles.is_empty() {
+                    self.log('·', "enroll a face first; there is nothing to recognize");
+                    return;
+                }
+                self.confirm = Some((
+                    format!(
+                        "Test RGB face recognition for '{}'?\n\n\
+                         This opens the camera for one RGB recognition check without unlocking anything.",
+                        self.user
+                    ),
+                    "Test",
+                    ConfirmAct::TestRecognition,
+                ));
+            }
+            PageContextAction::CopyCliCommand(cmd) => self.copy_cli_command_osc52(cmd),
+        }
+    }
+
+    /// Copy a share-safe CLI command via gated OSC 52 with Activity/toast fallback.
+    pub(super) fn copy_cli_command_osc52(&mut self, command: &str) {
+        let emitted = widgets::context_menu::copy_via_osc52(command);
+        #[cfg(test)]
+        if let Some(ref seq) = emitted {
+            self.clipboard_output.extend_from_slice(seq.as_bytes());
+        }
+        if emitted.is_some() {
+            self.log('✓', format!("copied CLI command: {command}"));
+            self.show_toast("Copied CLI command to clipboard", false);
+        } else {
+            self.log('·', format!("CLI command: {command}"));
+            self.show_toast(format!("CLI: {command}"), false);
+        }
+    }
+
     /// Map a mouse click (or touchscreen tap, delivered as the same left-click)
     /// to an action: a sidebar row jumps to that screen, a footer chip or the
     /// first-run button replays its key. Clicks while a modal/flow owns the
@@ -2214,31 +3579,27 @@ impl App {
         let last_click = self.repair_click.take();
         let last_action_click = self.action_click.take();
         if self.activity_history_open && !self.dialog_open() {
-            let key = self
+            let hit = self
                 .click_targets
                 .borrow()
                 .iter()
-                .find_map(|(rect, click)| {
-                    if rect.contains((col, row).into()) {
-                        if let Click::DialogKey(key) = click {
-                            return Some(*key);
-                        }
-                    }
-                    None
-                });
-            if let Some(key) = key {
-                self.on_key(key);
+                .find_map(|(rect, click)| rect.contains((col, row).into()).then_some(*click));
+            match hit {
+                Some(Click::DialogKey(key)) => self.on_key(key),
+                Some(Click::ScrollActivityHistory(pos)) => self.activity.scroll_to(pos),
+                _ => {}
             }
             return;
         }
         // Only the top overlay registers targets; safety-locked modals never
         // dismiss or act behind the backdrop, while non-destructive overlays
-        // (`?`, `F2`, `F3`, `F4`) dismiss cleanly on outside backdrop click.
+        // (`?`, `F2`, `F3`, `F4`, `Ctrl+K`, context menus) dismiss cleanly on outside click.
         if self.dialog_open()
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.palette.is_some()
             || self.context_menu.is_some()
+            || self.page_context_menu.is_some()
         {
             let target = self
                 .click_targets
@@ -2249,6 +3610,14 @@ impl App {
                 Some(Click::DialogKey(key)) => {
                     self.dialog_lock_hint = false;
                     self.on_key(key);
+                }
+                Some(Click::TextField {
+                    kind,
+                    origin_x,
+                    scroll_cols,
+                }) => {
+                    self.dialog_lock_hint = false;
+                    self.handle_text_field_click(kind, origin_x, scroll_cols, col);
                 }
                 Some(Click::PaletteRow(index)) if !self.dialog_open() => {
                     let chosen = self.palette.as_ref().and_then(|p| {
@@ -2263,6 +3632,9 @@ impl App {
                 Some(Click::ContextMenuItem(index)) if !self.dialog_open() => {
                     self.execute_context_menu_item(index);
                 }
+                Some(Click::PageContextMenuItem(index)) if !self.dialog_open() => {
+                    self.execute_page_context_menu_item(index);
+                }
                 Some(Click::ToggleInputReveal) => {
                     if self.input.as_ref().is_some_and(|(_, _, p)| p.masked()) {
                         self.input_reveal = !self.input_reveal;
@@ -2273,6 +3645,17 @@ impl App {
                     let (_, max) = self.dialog_view.get();
                     self.dialog_scroll.set(pos.min(max));
                     self.dialog_lock_hint = false;
+                }
+                Some(Click::ScrollMoreActions(pos)) if self.more_actions.is_some() => {
+                    if let Some((query, selected)) = self.more_actions.as_mut() {
+                        let len = actions::matching(query).len();
+                        if len > 0 {
+                            let page_h = self.more_actions_page_h.get().max(1);
+                            let off = pos.min(len.saturating_sub(page_h));
+                            self.more_actions_scroll.set(off);
+                            *selected = off.min(len.saturating_sub(1));
+                        }
+                    }
                 }
                 Some(Click::ActionRow(index)) => {
                     let is_double_click = last_action_click.is_some_and(|(prev, at)| {
@@ -2422,8 +3805,28 @@ impl App {
                 | Click::SectionRow(_)
                 | Click::PaletteRow(_)
                 | Click::ContextMenuItem(_)
+                | Click::PageContextMenuItem(_)
                 | Click::ToggleInputReveal
-                | Click::ScrollDialog(_) => {}
+                | Click::ScrollDialog(_)
+                | Click::ScrollMoreActions(_)
+                | Click::ScrollActivityHistory(_) => {}
+                Click::ScrollCameraControls(pos) => {
+                    let total = self.camera_controls_row_count();
+                    if total > 0 {
+                        self.cam_ctrl_scroll.set(pos);
+                        self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                    }
+                }
+                Click::TextField {
+                    kind,
+                    origin_x,
+                    scroll_cols,
+                } => {
+                    self.handle_text_field_click(kind, origin_x, scroll_cols, col);
+                }
+                Click::ClearFilter => {
+                    self.clear_filter_bar();
+                }
                 Click::CameraTab(tab) => {
                     self.cam_ctrl_tab = tab;
                     self.cam_ctrl_sel = 0;
@@ -2699,6 +4102,7 @@ impl App {
             SC_CAMERAS => &[
                 ("enter", "Camera Details"),
                 ("u", "Use This Camera…"),
+                ("a", "Add Secondary Camera…"),
                 ("r", "Refresh Cameras"),
                 ("c", "Inspect Qualification"),
                 ("s", "Set Up Emitter…"),
@@ -2726,6 +4130,7 @@ impl App {
             SC_PROFILES => &[
                 ("e", "Enroll Face…"),
                 ("a", "Improve Recognition"),
+                ("R", "Refresh Scans…"),
                 ("n", "Rename…"),
                 ("d", "Delete…"),
                 ("i", "Test Recognition (RGB)"),
@@ -2887,21 +4292,6 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            // [w] only while wiring is OBSERVED missing: the body hides its
-            // [w] line on a wired box, and a footer still offering it invites
-            // a needless `sudo irlume login enable --apply` re-run. Unknown
-            // state (no sweep yet) advertises nothing either way.
-            SC_DONE => {
-                if self.login_wired_known() == Some(false) {
-                    &[
-                        ("w", "Connect Login…"),
-                        ("u", "Update…"),
-                        ("r", "Refresh Status"),
-                    ]
-                } else {
-                    &[("u", "Update…"), ("r", "Refresh Status")]
-                }
-            }
             _ => &[("r", "Refresh Status")],
         }
     }
@@ -2910,7 +4300,35 @@ impl App {
     /// of the CURRENT screen (tier two of the disclosure ladder).
     pub(super) fn help_body(&self) -> String {
         let mut b = String::from(
-            "Global\n               i  Test RGB recognition for this account\n          Ctrl+K  Command Palette (jump to settings, controls, or screens)\n              F2  Search more actions, including\n                  Test authentication for this account\n              F4  current daemon, camera inventory and observation age\n              F3  choose a section (click or arrows + Enter)\n              F6  focus page actions / return to page selection\n          ↑↓ + Enter/Space  choose and activate a focused action\n  Tab / \u{2190}\u{2192}  switch section       \u{2191}\u{2193} / j k  select (pages with a list)\n            0-9  section: 1 Overview 2 Faces 3 Wallet 4 Recovery 5 Login 6 Diagnostics 7 Cameras 0 Camera Controls 8 Preferences 9 Fingerprint\n            g / G  first / last row (pages with a list)\n               v  show/hide technical tools\n               r  refresh this page\n               A  expand/collapse activity history\n               L  full session history and wrapped details\n         PgUp/Dn  read page with F6 focus; otherwise Activity\n               h  Overview              q  quit\n     click / R-click  rows, toggles, segments, and setting context menu\n        Dialogs  ↑↓ / PgUp/Dn scroll long messages\n               M  release mouse (highlight/copy)\n\nThis screen\n",
+            "Global\n\
+             \x20              i  Test RGB recognition (F2: Test authentication)\n\
+             \x20         Ctrl+K  Command Palette (settings, controls, screens)\n\
+             \x20     / / Ctrl+F  Filter current list (Esc clears filter)\n\
+             \x20             F2  More actions (PgUp/Dn, Home/End, search)\n\
+             \x20             F4  Daemon, camera inventory and observation age\n\
+             \x20             F3  Choose a section (click or arrows + Enter)\n\
+             \x20             F6  Focus page actions / return to page list\n\
+             \x20      Shift+F10  Open context menu (also Alt+Enter / Menu)\n\
+             \x20 ↑↓ + Enter/Spc  Choose and activate a focused action\n\
+             \x20Tab / Shift+Tab  Switch section forward / backward (or ←→)\n\
+             \x20  Alt+← / Alt+→  Back / forward in navigation history\n\
+             \x20            0-9  Jump to section:\n\
+             \x20                   1 Overview  2 Faces  3 Wallet  4 Recovery\n\
+             \x20                   5 Login  6 Diagnostics  7 Cameras\n\
+             \x20                   8 Preferences  9 Fingerprint  0 Controls\n\
+             \x20          g / G  First / last row (pages with a list)\n\
+             \x20              v  Show / hide technical tools\n\
+             \x20     Ctrl+R / r  refresh this page\n\
+             \x20              A  Expand / collapse activity panel\n\
+             Shift+L / Ctrl+L  Full session history and wrapped details\n\
+             \x20    PgUp / PgDn  Read page with F6 focus; otherwise Activity\n\
+             \x20     Home / End  Oldest / newest Activity (or modal top/end)\n\
+             \x20            Esc  dismiss overlay, filter, or panel (never quits)\n\
+             \x20              h  Overview        q / Ctrl+Q  Quit\n\
+             \x20Click / R-click  Rows, toggles, scrollbars, split divider, menus\n\
+             \x20        Dialogs  ↑↓ / PgUp/Dn / Home/End scroll long text\n\
+             \x20              M  Release mouse (highlight / copy)\n\n\
+             This screen\n",
         );
         for (k, d) in self.screen_actions() {
             b.push_str(&format!("  {k:<7} {d}\n"));

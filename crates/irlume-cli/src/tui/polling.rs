@@ -79,6 +79,9 @@ impl App {
                             .unwrap_or(self.pairs.len()),
                         Some(_) => self.pairs.len(),
                     };
+                    if self.screen == super::SC_CAMERAS && self.active_filter_query().is_some() {
+                        self.clamp_selection_to_filter();
+                    }
                 } else {
                     self.clear_source(Source::Cameras);
                     if result.is_err() {

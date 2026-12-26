@@ -24,6 +24,7 @@ mod render;
 mod theme;
 mod ui_prefs;
 mod views;
+mod widgets;
 mod workers;
 use attempts::AttemptsReply;
 use diagnostics::*;
@@ -31,12 +32,13 @@ use freshness::{Freshness, RefreshCycle, Source, Worker};
 use observations::*;
 use render::*;
 use theme::{dim_backdrop, th};
+use widgets::{PageContextAction, PageContextMenu, PageContextMenuItem, TextCursor, TextInput};
 use workers::*;
 
 use crate::backend_control::{BackendObservation, LiteRtEligibility, TierLine};
 use irlume_common::backend::{Backend, SelectionError};
 use irlume_common::backend_platform::Tier;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -124,7 +126,7 @@ fn window_fits(area: Rect) -> bool {
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SCREENS: [&str; 11] = [
+const SCREENS: [&str; 10] = [
     "Overview",
     "Diagnostics",
     "Cameras",
@@ -134,7 +136,6 @@ const SCREENS: [&str; 11] = [
     "Fingerprint",
     "Login & Apps",
     "Preferences",
-    "Setup Status",
     "Camera Controls",
 ];
 // Screen indices (keep in sync with SCREENS).
@@ -147,8 +148,7 @@ const SC_RECOVERY: usize = 5;
 const SC_FINGERPRINT: usize = 6;
 const SC_PAM: usize = 7;
 const SC_SETTINGS: usize = 8;
-const SC_DONE: usize = 9;
-const SC_CAMERA_CONTROLS: usize = 10;
+const SC_CAMERA_CONTROLS: usize = 9;
 /// User-facing navigation order. Group headings in the sidebar use this same
 /// order, so Tab never walks a different information architecture than the eye.
 const NAV_ORDER: [usize; 10] = [
@@ -196,9 +196,13 @@ pub(super) struct Toast {
 }
 
 const MAX_PROFILES: usize = irlume_core::storage::MAX_PROFILES;
+const MAX_SCANS_PER_PROFILE: usize = irlume_core::storage::MAX_SCANS_PER_PROFILE;
 const ENROLL_SCANS: usize = irlume_core::storage::DEFAULT_ENROLL_SCANS;
 /// Scans captured per improve-recognition round (add to an existing profile).
 const ADD_SCANS: usize = irlume_core::storage::IMPROVE_SCANS;
+/// Maximum entries kept in each direction of the `Alt+Left`/`Alt+Right`
+/// navigation history stack.
+const NAV_HISTORY_MAX: usize = 32;
 const GOOD_STREAK: u32 = 3;
 /// Consecutive framing-guide misses (10s budget each) before enrollment gives
 /// up and says the camera never answered. Three misses is ~30s of a daemon
@@ -217,11 +221,15 @@ const ATTEMPTS_REFRESH_SECS: u64 = 15;
 /// Reply budget for `LastAttempts`: the daemon may wait up to 2 s for its
 /// record writer before it reads, beyond the 1.5 s status-poll budget.
 const ATTEMPTS_BUDGET_SECS: u64 = 4;
-/// Post-suspend daemon wait: up to `DAEMON_WAIT_TRIES` polls spaced
-/// `DAEMON_WAIT_POLL_MS` ms apart (10 s total), covering irlumed's ONNX model
-/// load before it binds its socket.
-const DAEMON_WAIT_TRIES: u32 = 40;
-const DAEMON_WAIT_POLL_MS: u64 = 250;
+/// Non-blocking post-suspend daemon reconnect budget (10 s total, probed
+/// off-thread every 250 ms) covering irlumed's model load before socket bind.
+const RECONNECT_TIMEOUT_MS: u64 = 10_000;
+const RECONNECT_POLL_MS: u64 = 250;
+/// Active-only event-loop tick timing: ~66 ms while animating/loading/dragging,
+/// relaxed 150 ms under reduced motion, and 250 ms when idle so CPU stays low.
+const TICK_ACTIVE_MS: u64 = 66;
+const TICK_REDUCE_MOTION_MS: u64 = 150;
+const TICK_IDLE_MS: u64 = 250;
 const CAPTURED_SCAN_LOG_PREFIX: &str = "captured scan ";
 /// One line of the sidebar rail. `sidebar_rows` builds the list, `draw_sidebar`
 /// renders it, and `on_click` maps a clicked inner row back to its `Nav(screen)`
@@ -274,8 +282,264 @@ enum Click {
     ResetSection(irlume_common::settings::SettingSection),
     /// Execute a Command Palette row (`Ctrl+K`).
     PaletteRow(usize),
-    /// Execute a Right-Click Context Menu action item.
+    /// Execute a Right-Click Context Menu action item (settings rows).
     ContextMenuItem(usize),
+    /// Execute a Page Right-Click / `Shift+F10` Context Menu item.
+    PageContextMenuItem(usize),
+    /// Jump the `F2` More actions list scroll offset via its scrollbar track.
+    ScrollMoreActions(usize),
+    /// Jump the full-height Session history scroll offset via its scrollbar track.
+    ScrollActivityHistory(usize),
+    /// Jump the Camera Controls list scroll offset via its scrollbar track.
+    ScrollCameraControls(usize),
+    /// Click inside an inline text field to place the cursor at the clicked column.
+    TextField {
+        kind: TextFieldKind,
+        origin_x: u16,
+        scroll_cols: usize,
+    },
+    /// Clear and close the active inline `/` / `Ctrl+F` filter bar.
+    ClearFilter,
+}
+
+/// Identifies which inline text input field owns a click-to-place target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextFieldKind {
+    ModalInput,
+    MoreActions,
+    Palette,
+    FilterBar,
+}
+
+/// Identifies which scrollable region a scrollbar drag controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollbarKind {
+    Page,
+    Dialog,
+    MoreActions,
+    ActivityHistory,
+    CameraControls,
+    CamerasList,
+    FacesList,
+}
+
+/// Active left-button drag target for scrollbars and master-detail split dividers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragTarget {
+    PageScrollbar {
+        kind: ScrollbarKind,
+        track: Rect,
+        max: usize,
+    },
+    ModalScrollbar {
+        kind: ScrollbarKind,
+        track: Rect,
+        max: usize,
+    },
+    SplitDivider {
+        container: Rect,
+        default_pct: u8,
+    },
+}
+
+/// Row hitbox for right-click context menu targeting on Faces, Cameras,
+/// Diagnostics, and Login & Apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageRowHit {
+    FaceRow(usize),
+    CameraPair(usize),
+    DiagnosticCheck(usize),
+    LoginService,
+}
+
+/// Active inline `/` / `Ctrl+F` list filter state on filterable screens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct FilterBarState {
+    pub(in crate::tui) screen: usize,
+    pub(in crate::tui) editing: bool,
+    pub(in crate::tui) input: TextInput,
+}
+
+/// Gate interactive terminal mode escapes (mouse capture, bracketed paste,
+/// focus events, Kitty keyboard) so `dumb`, Linux VT (`linux`), and `vt*`
+/// terminals never receive unsupported escape sequences.
+pub(super) fn terminal_modes_allowed_env(term: Option<&str>) -> bool {
+    let Some(t) = term else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    !(lower.is_empty() || lower == "dumb" || lower == "linux" || lower.starts_with("vt"))
+}
+
+/// Environment eligibility check for Kitty keyboard enhancement, run BEFORE
+/// probing `supports_keyboard_enhancement()` so `dumb`/`linux`/`vt*` and
+/// multiplexers (`TMUX`/`STY`) are never probed.
+pub(super) fn kitty_keyboard_env_eligible(
+    term: Option<&str>,
+    tmux: Option<&str>,
+    sty: Option<&str>,
+) -> bool {
+    if tmux.is_some_and(|v| !v.is_empty()) || sty.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    terminal_modes_allowed_env(term)
+}
+
+/// Gate Kitty keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) behind
+/// terminal support plus TTY/multiplexer/VT safety checks.
+#[cfg(test)]
+pub(super) fn kitty_keyboard_allowed_env(
+    term: Option<&str>,
+    tmux: Option<&str>,
+    sty: Option<&str>,
+    supported: bool,
+) -> bool {
+    supported && kitty_keyboard_env_eligible(term, tmux, sty)
+}
+
+/// RAII guard for interactive terminal protocol modes (mouse capture,
+/// bracketed paste, focus change notifications, and guarded Kitty keyboard
+/// enhancement). Tracks each mode individually so teardown only disables modes
+/// that were actually enabled.
+pub(super) struct TerminalModes {
+    active: bool,
+    modes_allowed: bool,
+    bracketed_paste: bool,
+    focus_change: bool,
+    mouse_capture: bool,
+    kitty_keyboard: bool,
+}
+
+impl TerminalModes {
+    pub(super) fn enter(mouse_capture: bool) -> Self {
+        let mut modes = Self {
+            active: false,
+            modes_allowed: false,
+            bracketed_paste: false,
+            focus_change: false,
+            mouse_capture: false,
+            kitty_keyboard: false,
+        };
+        modes.resume(mouse_capture);
+        modes
+    }
+
+    pub(super) fn resume(&mut self, mouse_capture: bool) {
+        if self.active {
+            return;
+        }
+        let term = std::env::var("TERM").ok();
+        let interactive_tty = {
+            use std::io::IsTerminal;
+            std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+        };
+        let allowed = interactive_tty && terminal_modes_allowed_env(term.as_deref());
+        self.modes_allowed = allowed;
+        if allowed {
+            let mut out = std::io::stdout();
+            if ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableBracketedPaste)
+                .is_ok()
+            {
+                self.bracketed_paste = true;
+            }
+            if ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableFocusChange)
+                .is_ok()
+            {
+                self.focus_change = true;
+            }
+            if mouse_capture
+                && ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture)
+                    .is_ok()
+            {
+                self.mouse_capture = true;
+            }
+            let tmux = std::env::var("TMUX").ok();
+            let sty = std::env::var("STY").ok();
+            if kitty_keyboard_env_eligible(term.as_deref(), tmux.as_deref(), sty.as_deref())
+                && ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+                && ratatui::crossterm::execute!(
+                    out,
+                    ratatui::crossterm::event::PushKeyboardEnhancementFlags(
+                        ratatui::crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+                    )
+                )
+                .is_ok()
+            {
+                self.kitty_keyboard = true;
+            }
+        }
+        self.active = true;
+    }
+
+    /// Synchronize terminal mouse capture with `want_capture` through this
+    /// guard so runtime `[M]` toggles stay tracked for `leave()` / `Drop` and
+    /// never emit mouse escapes on disallowed terminals (`dumb`/`linux`/`vt*`).
+    pub(super) fn sync_mouse_capture(&mut self, want_capture: bool) {
+        let mut out = std::io::stdout();
+        self.sync_mouse_capture_to(&mut out, want_capture);
+    }
+
+    pub(super) fn sync_mouse_capture_to(
+        &mut self,
+        out: &mut impl std::io::Write,
+        want_capture: bool,
+    ) {
+        if !self.active || !self.modes_allowed || self.mouse_capture == want_capture {
+            return;
+        }
+        if want_capture {
+            if ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture)
+                .is_ok()
+            {
+                self.mouse_capture = true;
+            }
+        } else {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            self.mouse_capture = false;
+        }
+    }
+
+    pub(super) fn leave(&mut self) {
+        let mut out = std::io::stdout();
+        self.leave_to(&mut out);
+    }
+
+    pub(super) fn leave_to(&mut self, out: &mut impl std::io::Write) {
+        if !self.active {
+            return;
+        }
+        if self.kitty_keyboard {
+            let _ = ratatui::crossterm::execute!(
+                out,
+                ratatui::crossterm::event::PopKeyboardEnhancementFlags
+            );
+            self.kitty_keyboard = false;
+        }
+        if self.focus_change {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableFocusChange);
+            self.focus_change = false;
+        }
+        if self.mouse_capture {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            self.mouse_capture = false;
+        }
+        if self.bracketed_paste {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableBracketedPaste);
+            self.bracketed_paste = false;
+        }
+        self.modes_allowed = false;
+        self.active = false;
+    }
+}
+
+impl Drop for TerminalModes {
+    fn drop(&mut self) {
+        self.leave();
+    }
 }
 
 /// Category filter sub-tabs on the Camera Controls screen.
@@ -608,6 +872,8 @@ enum Suspend {
         target: ConfigResetTarget,
         needs_yes: bool,
     },
+    /// Enroll a verified secondary camera pair via `irlume enroll --add-camera --camera-choice`.
+    EnrollAddCamera(irlume_common::live_camera::EnrollmentCameraChoice),
 }
 
 /// What a y/n confirm modal executes on `[y]`: a daemon request (async, the
@@ -618,6 +884,16 @@ enum ConfirmAct {
     Sus(Suspend),
     CameraQualification,
     InspectV4l2,
+    /// Confirmed camera-opening scan improvement for an existing face profile,
+    /// bound to the `profile_generation` observed when the menu opened.
+    ImproveProfile {
+        profile: String,
+        generation: Option<[u8; 16]>,
+    },
+    /// Confirmed RGB face recognition test from a context menu.
+    TestRecognition,
+    /// Confirm leaving the TUI while a daemon task or guided enrollment is active.
+    Quit,
 }
 
 /// A y/n confirm with a SPECIFIC verb on the affirmative (GNOME HIG: "Label
@@ -1524,8 +1800,43 @@ struct App {
     palette: Option<CommandPaletteState>,
     /// Active floating right-click context menu over a setting row.
     context_menu: Option<ContextMenuState>,
+    /// Active floating right-click / `Shift+F10` context menu on Faces,
+    /// Cameras, Diagnostics, or Login & Apps.
+    page_context_menu: Option<PageContextMenu>,
     /// Rendered setting-row hitboxes for right-click context menu targeting.
     setting_row_hits: std::cell::RefCell<Vec<(Rect, irlume_common::settings::SettingKey, usize)>>,
+    /// Rendered row hitboxes for right-click context menus on non-settings pages.
+    page_row_hits: std::cell::RefCell<Vec<(Rect, PageRowHit)>>,
+    /// Back and forward navigation history stacks (`Alt+Left` / `Alt+Right`, bounded).
+    nav_back: Vec<usize>,
+    nav_forward: Vec<usize>,
+    /// Terminal window focus state from `Event::FocusGained` / `Event::FocusLost`.
+    window_focused: bool,
+    /// Non-blocking post-suspend daemon reconnect state (replaces blocking sleep).
+    reconnect_deadline: Option<Instant>,
+    reconnect_next_probe: Option<Instant>,
+    reconnect_load: Option<mpsc::Receiver<bool>>,
+    /// Persisted wide master-detail split ratio percentage (`35..=70`), `None` = default.
+    split_ratio_pct: Option<u8>,
+    /// Last click on a split divider for double-click reset to default.
+    split_divider_click: Option<(u16, u16, Instant)>,
+    /// Active left-button drag gesture (scrollbar or split divider).
+    active_drag: Option<DragTarget>,
+    /// Interactive drag tracks recorded each frame (scrollbars + split dividers).
+    drag_regions: std::cell::RefCell<Vec<(Rect, DragTarget)>>,
+    /// Cursor and horizontal scroll state for modal text entry (`self.input`).
+    input_cursor: std::cell::Cell<TextCursor>,
+    /// Cursor and horizontal scroll state for `F2` More actions search.
+    more_actions_cursor: std::cell::Cell<TextCursor>,
+    /// Current scroll offset and visible page height of `F2` More actions list.
+    more_actions_scroll: std::cell::Cell<usize>,
+    more_actions_page_h: std::cell::Cell<usize>,
+    /// Cursor and horizontal scroll state for `Ctrl+K` Command Palette search.
+    palette_cursor: std::cell::Cell<TextCursor>,
+    /// Inline `/` / `Ctrl+F` filter bar active on filterable screens.
+    filter_bar: Option<FilterBarState>,
+    /// Horizontal scroll column offset for the inline filter bar.
+    filter_bar_scroll: std::cell::Cell<usize>,
     #[cfg(test)]
     clipboard_output: Vec<u8>,
     /// Activity panel scroll offset (lines up from the bottom; 0 = follow newest).
@@ -1639,14 +1950,23 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
             "irlume tui needs an interactive terminal (TTY). Run it directly in a terminal.",
         ));
     }
+    let handoff_listener = match guard {
+        Some(guard) => {
+            let listener = guard.listener().try_clone()?;
+            // The guard must outlive the terminal session: its flock IS the
+            // single-instance property, so it is intentionally never dropped
+            // (the kernel releases both the flock and the abstract socket when
+            // the process exits).
+            std::mem::forget(guard);
+            Some(listener)
+        }
+        None => None,
+    };
     let mut terminal = ratatui::init();
     let mut app = App::new(crate::user_arg(args));
+    app.handoff_listener = handoff_listener;
     theme::init_runtime_theme(launch.high_contrast || app.high_contrast_pref);
-    let _ = ratatui::crossterm::execute!(
-        std::io::stdout(),
-        ratatui::crossterm::event::EnableMouseCapture,
-        ratatui::crossterm::event::EnableBracketedPaste
-    );
+    let mut modes = TerminalModes::enter(!app.mouse_select);
     if let Some(page) = launch.page {
         // An explicit `--page` targeting an Advanced-only destination (e.g.
         // from KDE System Settings) activates Advanced Mode for this session
@@ -1660,22 +1980,10 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
         let start = app.screen;
         app.launch_destination = Some((start, page));
     }
-    if let Some(guard) = guard {
-        app.handoff_listener = Some(guard.listener().try_clone()?);
-        // The guard must outlive the terminal session: its flock IS the
-        // single-instance property, so it is intentionally never dropped
-        // (the kernel releases both the flock and the abstract socket when
-        // the process exits).
-        std::mem::forget(guard);
-    }
     app.log('·', format!("irlume: managing '{}' (live)", app.user));
     app.refresh();
-    let res = app.main_loop(&mut terminal);
-    let _ = ratatui::crossterm::execute!(
-        std::io::stdout(),
-        ratatui::crossterm::event::DisableMouseCapture,
-        ratatui::crossterm::event::DisableBracketedPaste
-    );
+    let res = app.main_loop(&mut terminal, &mut modes);
+    modes.leave();
     ratatui::restore();
     res
 }
@@ -1851,7 +2159,26 @@ impl App {
             v4l2_inspect_load: None,
             palette: None,
             context_menu: None,
+            page_context_menu: None,
             setting_row_hits: std::cell::RefCell::new(Vec::new()),
+            page_row_hits: std::cell::RefCell::new(Vec::new()),
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            window_focused: true,
+            reconnect_deadline: None,
+            reconnect_next_probe: None,
+            reconnect_load: None,
+            split_ratio_pct: prefs.split_ratio_pct,
+            split_divider_click: None,
+            active_drag: None,
+            drag_regions: std::cell::RefCell::new(Vec::new()),
+            input_cursor: std::cell::Cell::new(TextCursor::default()),
+            more_actions_cursor: std::cell::Cell::new(TextCursor::default()),
+            more_actions_scroll: std::cell::Cell::new(0),
+            more_actions_page_h: std::cell::Cell::new(8),
+            palette_cursor: std::cell::Cell::new(TextCursor::default()),
+            filter_bar: None,
+            filter_bar_scroll: std::cell::Cell::new(0),
             #[cfg(test)]
             clipboard_output: Vec::new(),
             backend: BackendPreferences::default(),
@@ -1891,9 +2218,8 @@ impl App {
     /// User-facing destinations in the same stable order as the sidebar.
     /// Hardware-inapplicable views stay absent, while Diagnostics remains in
     /// place as its checks change so fixing a problem never makes the current
-    /// destination disappear underneath the user. The legacy Setup Status view
-    /// is rendered by tests for compatibility but no longer lives in navigation;
-    /// Overview owns completion and next-step guidance.
+    /// destination disappear underneath the user. Overview owns completion and
+    /// next-step guidance.
     fn compute_visible(
         caps: &irlume_camera::Caps,
         state: VisibilityInputs,
@@ -2055,7 +2381,8 @@ impl App {
     }
 
     fn log(&mut self, g: char, m: impl Into<String>) {
-        self.activity.push(g, m.into());
+        let now = self.now();
+        self.activity.push_at_instant(g, m.into(), now);
         self.log_seq = self.log_seq.wrapping_add(1);
         // If the user has scrolled up to read history, hold their view in place
         // as new lines arrive (instead of yanking them to the bottom).
@@ -2274,6 +2601,7 @@ impl App {
                 || self.sections.is_some()
                 || self.palette.is_some()
                 || self.context_menu.is_some()
+                || self.page_context_menu.is_some()
                 || self.live_overlay_visible())
     }
 
@@ -2416,6 +2744,7 @@ impl App {
                 advanced: saved_advanced,
                 checklist_dismissed: self.checklist_dismissed,
                 high_contrast: self.high_contrast_pref,
+                split_ratio_pct: self.split_ratio_pct,
             },
         )
     }
@@ -2456,5 +2785,6 @@ mod tests {
     include!("tui/mouse_ergonomics_tests.rs");
     include!("tui/simple_advanced_tests.rs");
     include!("tui/wave1_tests.rs");
+    include!("tui/wave2_tests.rs");
     include!("tui/camera_controls_tests.rs");
 }

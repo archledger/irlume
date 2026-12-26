@@ -1137,7 +1137,6 @@ fn page_actions_explicit_rows_cover_other_pages_without_launching_operations() {
             ],
         ),
         (SC_SETTINGS, vec![("[p]", 'p'), ("[b]", 'b')]),
-        (SC_DONE, vec![("[r] refresh", 'r'), ("[q] quit", 'q')]),
         (SC_KEYRING, vec![("[p] refresh pcrlock", 'p')]),
     ] {
         let mut app = test_app();

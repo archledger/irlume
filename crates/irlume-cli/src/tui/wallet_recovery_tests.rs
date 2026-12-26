@@ -136,9 +136,9 @@ fn login_wiring_keys_suspend_to_the_right_flows() {
     app.suspend = None;
     app.on_key(KeyCode::Char('s'));
     assert!(matches!(app.suspend, Some(Suspend::LoginStatus)));
-    // The Done dashboard offers the same last-mile wire.
+    // Overview offers the same last-mile wire.
     let mut app = test_app();
-    app.screen = SC_DONE;
+    app.screen = SC_WELCOME;
     app.on_key(KeyCode::Char('w'));
     confirm_suspended_action(&mut app);
     assert!(matches!(app.suspend, Some(Suspend::LoginEnable)));
@@ -1000,44 +1000,6 @@ fn pam_screen_describes_what_each_tier_actually_does() {
 }
 
 #[test]
-fn done_screen_status_line_matches_setup_state() {
-    let mut app = test_app();
-    app.screen = SC_DONE;
-    let text = draw_text(&app);
-    assert!(text.contains("Setup dashboard"));
-    assert!(
-        row_with(&text, "daemon            ").contains("unknown"),
-        "unobserved readiness must be explicit: {text}"
-    );
-    assert!(text.contains("not an authentication-readiness check"));
-    app.apply_live_snapshot(live_test_snapshot(), app.now());
-    app.screen = SC_DONE;
-    app.daemon_up = true;
-    app.caps = irlume_camera::Caps {
-        ir_pair: false,
-        rgb: true,
-    };
-    assert!(row_with(&draw_text(&app), "enrollment").contains("profile list not read"));
-    app.profiles_loaded = true; // explicitly observed empty enrollment
-    let now = app.now();
-    app.freshness
-        .observation_mut(Source::Profiles)
-        .record(true, now);
-    let text = draw_text(&app);
-    assert!(
-        row_with(&text, "enrollment").contains("none"),
-        "an observed empty enrollment stays distinct from an unread list"
-    );
-    app.caps = irlume_camera::Caps {
-        ir_pair: false,
-        rgb: false,
-    };
-    let text = draw_text(&app);
-    assert!(text.contains("not an authentication-readiness check"));
-    assert!(!text.contains("All set."));
-}
-
-#[test]
 fn enroll_screen_renders_progress_countdown_and_guidance() {
     let mut app = test_app();
     let (_tx, mut enroll) = fake_enroll(1, 4);
@@ -1276,15 +1238,19 @@ fn push_action_row_keeps_actions_whole_and_targets_each_by_column() {
     assert!(wide.height >= 2, "{wide:?}");
     assert_eq!(key_at(&app, 11, 0), None);
     assert_eq!(key_at(&app, 12, 0), None);
-    // Drawn one cell narrower, the shared row wraps: no column target.
+    // Drawn one cell narrower, the shared row wraps: each action stays
+    // clickable on its exact wrapped cells and the gap between them stays empty.
     let (mut wrapped, mut wrapped_targets) = (Vec::new(), Vec::new());
     push_action_row(&mut wrapped, &mut wrapped_targets, &items, 22);
     let app = test_app();
     let mut term = Terminal::new(TestBackend::new(21, 6)).unwrap();
     term.draw(|f| app.draw_page_paragraph(f, f.area(), wrapped, &wrapped_targets, None))
         .unwrap();
-    assert_eq!(target_rect(&app, key('a')), None);
-    assert_eq!(target_rect(&app, key('b')), None);
+    assert_eq!(target_rect(&app, key('a')), Some(Rect::new(2, 0, 9, 1)));
+    assert_eq!(key_at(&app, 11, 0), None);
+    assert_eq!(key_at(&app, 12, 0), None);
+    assert_eq!(key_at(&app, 13, 0), Some(KeyCode::Char('b')));
+    assert_eq!(key_at(&app, 0, 1), Some(KeyCode::Char('b')));
     assert!(target_rect(&app, key('c')).is_some());
 }
 
@@ -1947,25 +1913,4 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     app.on_key(KeyCode::Enter);
     assert_eq!(app.screen, SC_REPAIR);
     drain_loads(&mut app);
-}
-
-#[test]
-fn done_biopolicy_row_uses_the_shared_tri_state_reader() {
-    // Same rule the CLI `status` fix established (commit 156417f): the
-    // daemon's truthy set and its env override decide what displays, not
-    // a bare settings.conf read that shows "enforce_biopolicy=yes" as no.
-    let _g = crate::testenv::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let old = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
-    std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "yes");
-    let mut app = test_app();
-    app.preferences = Some(irlume_common::PreferencesState::observe());
-    app.screen = SC_DONE;
-    let text = draw_text(&app);
-    match old {
-        Some(v) => std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", v),
-        None => std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY"),
-    }
-    assert!(row_with(&text, "biopolicy").contains("● yes"), "{text}");
 }

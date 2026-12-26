@@ -24,6 +24,8 @@ fn inert_workers(app: &mut App) {
     app.attempts_load = Some(r);
     let (_t, r) = mpsc::channel();
     app.settings_load = Some(r);
+    let (_t, r) = mpsc::channel();
+    app.reconnect_load = Some(r);
 }
 
 fn app_with_user(user: &str) -> App {
@@ -165,7 +167,26 @@ fn test_app() -> App {
         v4l2_inspect_load: None,
         palette: None,
         context_menu: None,
+        page_context_menu: None,
         setting_row_hits: std::cell::RefCell::new(Vec::new()),
+        page_row_hits: std::cell::RefCell::new(Vec::new()),
+        nav_back: Vec::new(),
+        nav_forward: Vec::new(),
+        window_focused: true,
+        reconnect_deadline: None,
+        reconnect_next_probe: None,
+        reconnect_load: None,
+        split_ratio_pct: None,
+        split_divider_click: None,
+        active_drag: None,
+        drag_regions: std::cell::RefCell::new(Vec::new()),
+        input_cursor: std::cell::Cell::new(TextCursor::default()),
+        more_actions_cursor: std::cell::Cell::new(TextCursor::default()),
+        more_actions_scroll: std::cell::Cell::new(0),
+        more_actions_page_h: std::cell::Cell::new(8),
+        palette_cursor: std::cell::Cell::new(TextCursor::default()),
+        filter_bar: None,
+        filter_bar_scroll: std::cell::Cell::new(0),
         clipboard_output: Vec::new(),
         act_scroll: 0,
         activity_open: false,
@@ -336,7 +357,8 @@ fn drain_loads(app: &mut App) {
         || app.keyring_load.is_some()
         || app.attempts_load.is_some()
         || app.settings_load.is_some()
-        || app.v4l2_inspect_load.is_some())
+        || app.v4l2_inspect_load.is_some()
+        || app.reconnect_load.is_some())
         && std::time::Instant::now() < deadline
     {
         app.poll();
@@ -353,7 +375,8 @@ fn drain_loads(app: &mut App) {
             && app.keyring_load.is_none()
             && app.attempts_load.is_none()
             && app.settings_load.is_none()
-            && app.v4l2_inspect_load.is_none(),
+            && app.v4l2_inspect_load.is_none()
+            && app.reconnect_load.is_none(),
         "background loads must finish before releasing the test socket"
     );
 }

@@ -226,12 +226,28 @@ pub(in crate::tui) fn encode_base64(input: &[u8]) -> String {
 }
 
 impl App {
-    /// Dynamic list of `SettingSection::Camera` keys matching the active sub-tab.
+    /// Dynamic list of `SettingSection::Camera` keys matching the active sub-tab
+    /// and any inline `/` / `Ctrl+F` filter query.
     pub(in crate::tui) fn camera_control_keys(&self) -> Vec<SettingKey> {
+        let filter = (self.screen == SC_CAMERA_CONTROLS)
+            .then(|| self.active_filter_query())
+            .flatten();
         ALL_SETTINGS
             .iter()
             .filter(|def| {
-                def.section() == SettingSection::Camera && self.cam_ctrl_tab.matches(def.category)
+                def.section() == SettingSection::Camera
+                    && self.cam_ctrl_tab.matches(def.category)
+                    && filter.is_none_or(|q| {
+                        Self::filter_matches(
+                            q,
+                            &format!(
+                                "{} {} {}",
+                                setting_label(def.key),
+                                def.key.as_str(),
+                                setting_short_desc(def.key)
+                            ),
+                        )
+                    })
             })
             .map(|def| def.key)
             .collect()
@@ -243,6 +259,9 @@ impl App {
         let Some(snapshot) = self.settings_snapshot.as_ref() else {
             return Vec::new();
         };
+        let filter = (self.screen == SC_CAMERA_CONTROLS)
+            .then(|| self.active_filter_query())
+            .flatten();
         snapshot
             .settings
             .iter()
@@ -251,6 +270,7 @@ impl App {
                     && obs.setting_key().is_none()
                     && (self.cam_ctrl_tab == CameraControlsTab::All
                         || self.cam_ctrl_tab.matches(obs.category))
+                    && filter.is_none_or(|q| Self::filter_matches(q, &obs.key))
             })
             .collect()
     }
@@ -288,12 +308,28 @@ impl App {
             .flatten()
     }
 
-    /// Dynamic list of `SettingSection::Settings` keys matching the active sub-tab.
+    /// Dynamic list of `SettingSection::Settings` keys matching the active sub-tab
+    /// and any inline `/` / `Ctrl+F` filter query.
     pub(in crate::tui) fn settings_section_keys(&self) -> Vec<SettingKey> {
+        let filter = (self.screen == SC_SETTINGS)
+            .then(|| self.active_filter_query())
+            .flatten();
         ALL_SETTINGS
             .iter()
             .filter(|def| {
-                def.section() == SettingSection::Settings && self.settings_tab.matches(def.category)
+                def.section() == SettingSection::Settings
+                    && self.settings_tab.matches(def.category)
+                    && filter.is_none_or(|q| {
+                        Self::filter_matches(
+                            q,
+                            &format!(
+                                "{} {} {}",
+                                setting_label(def.key),
+                                def.key.as_str(),
+                                setting_short_desc(def.key)
+                            ),
+                        )
+                    })
             })
             .map(|def| def.key)
             .collect()
@@ -305,6 +341,9 @@ impl App {
         let Some(snapshot) = self.settings_snapshot.as_ref() else {
             return Vec::new();
         };
+        let filter = (self.screen == SC_SETTINGS)
+            .then(|| self.active_filter_query())
+            .flatten();
         snapshot
             .settings
             .iter()
@@ -313,6 +352,7 @@ impl App {
                     && obs.setting_key().is_none()
                     && (self.settings_tab == SettingsControlsTab::All
                         || self.settings_tab.matches(obs.category))
+                    && filter.is_none_or(|q| Self::filter_matches(q, &obs.key))
             })
             .collect()
     }
@@ -1067,21 +1107,6 @@ impl App {
         lines.join("\n")
     }
 
-    /// Whether the current terminal environment safely supports raw OSC 52
-    /// clipboard writes (skipping `dumb`, Linux VT consoles `linux`/`vt*`,
-    /// unset `TERM`, and terminal multiplexers `TMUX`/`STY` that swallow or
-    /// require passthrough framing).
-    pub(in crate::tui) fn osc52_supported_env(term: Option<&str>, in_multiplexer: bool) -> bool {
-        if in_multiplexer {
-            return false;
-        }
-        let Some(term) = term.map(str::trim).filter(|t| !t.is_empty()) else {
-            return false;
-        };
-        let lower = term.to_ascii_lowercase();
-        !(lower == "dumb" || lower == "linux" || lower.starts_with("vt"))
-    }
-
     /// Copy the exact `sudo irlume config ...` CLI command for `key` to the
     /// clipboard via OSC 52 when supported (skipped on `dumb`, `linux`, `vt*`,
     /// `TMUX`/`STY`, or non-TTY), returning whether OSC 52 was written and
@@ -1090,29 +1115,12 @@ impl App {
         let obs = self.setting_observation(key);
         let next = self.setting_next_value(key);
         let cmd = Self::setting_cli_command_for_obs(key, &obs, next.as_deref());
-        let encoded = encode_base64(cmd.as_bytes());
-        let osc52 = format!("\x1b]52;c;{encoded}\x07");
-        let term = std::env::var("TERM").ok();
-        let in_mux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("STY").is_some_and(|v| !v.is_empty());
-        let env_supported = Self::osc52_supported_env(term.as_deref(), in_mux);
+        let emitted = widgets::context_menu::copy_via_osc52(&cmd);
         #[cfg(test)]
-        let copied = if env_supported {
-            self.clipboard_output.extend_from_slice(osc52.as_bytes());
-            true
-        } else {
-            false
-        };
-        #[cfg(not(test))]
-        let copied = {
-            use std::io::{IsTerminal, Write};
-            if env_supported && std::io::stdout().is_terminal() {
-                let mut out = std::io::stdout();
-                out.write_all(osc52.as_bytes()).is_ok() && out.flush().is_ok()
-            } else {
-                false
-            }
-        };
+        if let Some(ref seq) = emitted {
+            self.clipboard_output.extend_from_slice(seq.as_bytes());
+        }
+        let copied = emitted.is_some();
         if copied {
             self.log('·', format!("copied CLI command: {cmd}"));
             self.show_toast(format!("Copied: {cmd}"), false);
@@ -1293,6 +1301,9 @@ impl App {
                     self.show_toast_kind(msg, ToastKind::Warn);
                     return;
                 }
+                // Switch screen first so any active inline filter bar is
+                // cleared before resolving the target setting index.
+                self.enter_screen(target_screen);
                 if target_screen == SC_CAMERA_CONTROLS {
                     self.cam_ctrl_tab = CameraControlsTab::All;
                     let idx = self
@@ -1311,7 +1322,6 @@ impl App {
                     self.settings_sel = idx;
                     self.settings_reveal.set(true);
                 }
-                self.enter_screen(target_screen);
             }
             PaletteAction::InspectV4l2 => {
                 if !self.advanced {
@@ -1416,8 +1426,10 @@ impl App {
             .map(|&(_, key, idx)| (key, idx));
         let Some((key, idx)) = hit else {
             self.context_menu = None;
+            self.on_page_right_click(col, row);
             return;
         };
+        self.page_context_menu = None;
         match self.screen {
             SC_CAMERA_CONTROLS => self.cam_ctrl_sel = idx,
             SC_SETTINGS => self.settings_sel = idx,
@@ -1494,12 +1506,10 @@ impl App {
         }
 
         // Responsive wide split: >= 120 total cols yields inner content >= 90 cols.
-        let wide = main_area.width >= 90;
         let inspector_w: u16 = if main_area.width >= 106 { 42 } else { 38 };
-        let (list_pane, inspector_pane, compact_strip) = if wide {
-            let [left, right] =
-                Layout::horizontal([Constraint::Fill(1), Constraint::Length(inspector_w)])
-                    .areas(main_area);
+        let (list_pane, inspector_pane, compact_strip) = if let (left, Some(right)) =
+            self.wide_split_layout(main_area, 90, inspector_w)
+        {
             (left, Some(right), None)
         } else {
             let strip_h = if self.cam_ctrl_details_expanded {
@@ -1540,6 +1550,15 @@ impl App {
         self.cam_ctrl_scroll.set(offset);
 
         let mut cursor_y = list_draw_area.y;
+        if total_rows == 0 && self.active_filter_query().is_some() && list_draw_area.height > 0 {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  No settings match the active filter (press Esc to clear).",
+                    theme.muted_style(),
+                ))),
+                Rect::new(list_draw_area.x, cursor_y, list_draw_area.width, 1),
+            );
+        }
         for row_idx in offset..total_rows {
             if cursor_y >= list_draw_area.bottom() {
                 break;
@@ -1643,6 +1662,12 @@ impl App {
         }
 
         if show_scrollbar {
+            let track = Rect::new(
+                list_pane.right().saturating_sub(1),
+                list_pane.y,
+                1,
+                list_pane.height,
+            );
             let mut bar_state = ScrollbarState::new(max_scroll.saturating_add(1)).position(offset);
             let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
@@ -1652,6 +1677,26 @@ impl App {
                 .thumb_style(Style::new().fg(theme.accent))
                 .track_style(theme.muted_style());
             f.render_stateful_widget(bar, list_pane, &mut bar_state);
+            self.register_drag(
+                track,
+                DragTarget::PageScrollbar {
+                    kind: ScrollbarKind::CameraControls,
+                    track,
+                    max: max_scroll,
+                },
+            );
+            let h = track.height;
+            for r in 0..h {
+                let target = if h <= 1 {
+                    0
+                } else {
+                    (usize::from(r).saturating_mul(max_scroll)) / usize::from(h - 1)
+                };
+                self.hit(
+                    Rect::new(track.x, track.y + r, 1, 1),
+                    Click::ScrollCameraControls(target),
+                );
+            }
         }
 
         if let Some(insp) = inspector_pane {
@@ -2091,9 +2136,14 @@ impl App {
         }
         let theme = th();
         let muted = theme.muted_style();
+        let divider_style = if self.split_divider_style(area) != Style::default() {
+            self.split_divider_style(area)
+        } else {
+            theme.inactive_border_style()
+        };
         let blk = Block::new()
             .borders(ratatui::widgets::Borders::LEFT)
-            .border_style(theme.inactive_border_style())
+            .border_style(divider_style)
             .padding(ratatui::widgets::Padding::left(1));
         let inner = blk.inner(area);
         f.render_widget(blk, area);
@@ -2558,7 +2608,6 @@ impl App {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let wide = area.width >= 90;
         let inspector_w: u16 = if area.width >= 106 {
             42
         } else if area.width >= 98 {
@@ -2566,14 +2615,8 @@ impl App {
         } else {
             30
         };
-        let (main_area, inspector_area) = if wide {
-            let [left, right] =
-                Layout::horizontal([Constraint::Fill(1), Constraint::Length(inspector_w)])
-                    .areas(area);
-            (left, Some(right))
-        } else {
-            (area, None)
-        };
+        let (main_area, inspector_area) = self.wide_split_layout(area, 90, inspector_w);
+        let wide = inspector_area.is_some();
 
         let keys = self.settings_section_keys();
         let extra_obs = self.extra_settings_observations();
@@ -2680,7 +2723,18 @@ impl App {
                 lines.len()
             };
 
-        if show_general {
+        let filter_q = self.active_filter_query();
+        let show_fsp =
+            show_general && (filter_q.is_none() || keys.contains(&SettingKey::FaceSensorPolicy));
+        let show_backend = show_perf
+            && filter_q
+                .is_none_or(|q| Self::filter_matches(q, "inference backend onnx litert hybrid"));
+        let show_consent = show_general
+            && (filter_q.is_none() || keys.contains(&SettingKey::PrivilegedFaceConsent));
+        let show_biopolicy =
+            show_general && (filter_q.is_none() || keys.contains(&SettingKey::EnforceBiopolicy));
+
+        if show_fsp {
             lines.push(section("Face sensor policy"));
             let ir_only = state.face_sensor_policy.resolve().ok().map(|policy| {
                 policy == irlume_common::config::FaceSensorPolicy::IrOnlyExperimental
@@ -2745,11 +2799,11 @@ impl App {
 
         // Inference backend stays in position on `All` and `Performance & Cache` so
         // 80x24 tests see Configured/Active/LiteRT without scrolling.
-        if show_perf {
+        if show_backend {
             self.push_backend_preferences(&mut lines, &mut page_actions);
         }
 
-        if show_general {
+        if show_consent {
             lines.push(Line::raw(""));
             lines.push(section("Face authentication at privileged prompts"));
             let sel_con = selected_key == Some(SettingKey::PrivilegedFaceConsent);
@@ -2810,7 +2864,9 @@ impl App {
                 };
                 push_page_actions(&mut lines, &mut page_actions, &[("p", action)]);
             }
+        }
 
+        if show_biopolicy {
             lines.push(Line::raw(""));
             lines.push(section("Biopolicy operation-class gate"));
             let sel_bio = selected_key == Some(SettingKey::EnforceBiopolicy);
@@ -3003,14 +3059,27 @@ impl App {
                 }
                 row_key_lines.push((row, end_line, None, idx));
             }
+        } else if filter_q.is_some()
+            && !show_fsp
+            && !show_backend
+            && !show_consent
+            && !show_biopolicy
+        {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  No preferences match the active filter (press Esc to clear).",
+                muted,
+            )));
         }
 
-        lines.push(Line::raw(""));
-        lines.push(section("Match thresholds (read-only)"));
-        lines.push(Line::from(Span::styled(
-            "  Calibrated per modality (RGB/IR), auto-scaled by enrolled scan count.",
-            muted,
-        )));
+        if filter_q.is_none() {
+            lines.push(Line::raw(""));
+            lines.push(section("Match thresholds (read-only)"));
+            lines.push(Line::from(Span::styled(
+                "  Calibrated per modality (RGB/IR), auto-scaled by enrolled scan count.",
+                muted,
+            )));
+        }
 
         let reveal = if self.settings_reveal.replace(false) {
             row_key_lines
@@ -3162,6 +3231,7 @@ impl App {
             return;
         };
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
         let width = bounds
             .width
@@ -3209,13 +3279,46 @@ impl App {
             Constraint::Length(1.min(inner.height.saturating_sub(2))),
         ])
         .split(inner);
+        let prefix = "Search: ";
+        let prefix_w = u16::try_from(Line::raw(prefix).width()).unwrap_or(8);
+        let field_w = usize::from(rows[0].width.saturating_sub(prefix_w)).max(1);
+        let mut cursor = self.palette_cursor.get();
+        let rendered = cursor.render_line(
+            &pal.query,
+            false,
+            field_w,
+            Style::default(),
+            Style::new().fg(theme.accent),
+        );
+        self.palette_cursor.set(cursor);
+        let mut search_spans = vec![Span::raw(prefix)];
+        search_spans.extend(rendered.line.spans);
         f.render_widget(
-            Paragraph::new(format!(
-                "Search: {}▏\nType to filter settings, camera controls, or screens",
-                pal.query
-            )),
+            Paragraph::new(vec![
+                Line::from(search_spans),
+                Line::styled(
+                    "Type to filter settings, camera controls, or screens",
+                    theme.muted_style(),
+                ),
+            ]),
             rows[0],
         );
+        if rows[0].height > 0 && rows[0].width > prefix_w {
+            let field_rect = Rect::new(
+                rows[0].x.saturating_add(prefix_w),
+                rows[0].y,
+                rows[0].width.saturating_sub(prefix_w),
+                1,
+            );
+            self.hit(
+                field_rect,
+                Click::TextField {
+                    kind: TextFieldKind::Palette,
+                    origin_x: field_rect.x,
+                    scroll_cols: rendered.scroll_cols,
+                },
+            );
+        }
 
         let entries = self.palette_entries(&pal.query);
         if entries.is_empty() {
@@ -3280,6 +3383,7 @@ impl App {
             return;
         };
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
         let width: u16 = 30u16.min(bounds.width);
         let height: u16 = 5u16.min(bounds.height);
@@ -3351,5 +3455,6 @@ impl App {
             || self.activity_history_open
             || self.palette.is_some()
             || self.context_menu.is_some()
+            || self.page_context_menu.is_some()
     }
 }

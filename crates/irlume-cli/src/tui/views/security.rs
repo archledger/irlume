@@ -467,6 +467,7 @@ impl App {
             }
         }
         if armed {
+            let now = self.now();
             let drift = match (self.keyring_checked_at, self.keyring_drift) {
                 (_, _) if self.keyring_load.is_some() => "checking…".into(),
                 (Some(at), Some(drifted)) => format!(
@@ -476,12 +477,12 @@ impl App {
                     } else {
                         "matched"
                     },
-                    at.elapsed().as_secs(),
+                    now.saturating_duration_since(at).as_secs(),
                 ),
                 // The check ran and the daemon gave no verdict.
                 (Some(at), None) => format!(
                     "unknown (the check {}s ago gave no verdict)",
-                    at.elapsed().as_secs()
+                    now.saturating_duration_since(at).as_secs()
                 ),
                 (None, _) => "unknown (not checked yet)".into(),
             };
@@ -655,11 +656,24 @@ impl App {
     /// advisory-only doctor lines (fingerprint vendor-stack, polkit sandbox,
     /// install hygiene) stay in `doctor`, which the page's actions open.
     pub(in crate::tui) fn draw_repair(&self, f: &mut Frame, area: Rect) {
-        let (area, details_area) = Self::details_split(area, Self::DIAGNOSTICS_LIST_MIN_WIDTH);
+        let (mut area, details_area) = self.details_split(area, Self::DIAGNOSTICS_LIST_MIN_WIDTH);
+        if details_area.is_some() && area.width > 1 {
+            // Keep a 1-column breathing gap between left-pane text and the split divider.
+            area.width -= 1;
+        }
         let width = usize::from(area.width);
         let reveal_selected = self.repair_reveal.replace(false);
-        let selected = self.repair_sel.min(self.repair.len().saturating_sub(1));
-        let check = self.repair.get(selected);
+        let visible_checks = self.filtered_repair_indices();
+        let filtering = self.active_filter_query().is_some();
+        let selected = if filtering {
+            visible_checks
+                .contains(&self.repair_sel)
+                .then_some(self.repair_sel)
+        } else {
+            (!self.repair.is_empty())
+                .then(|| self.repair_sel.min(self.repair.len().saturating_sub(1)))
+        };
+        let check = selected.and_then(|idx| self.repair.get(idx));
         let ok = self.repair.iter().filter(|c| c.sev == Sev::Ok).count();
         let fail = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
         let warn = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
@@ -717,18 +731,27 @@ impl App {
             Line::raw("")
         });
         let mut targets = Vec::new();
+        let mut check_line_rows: Vec<(usize, usize)> = Vec::new();
         let mut reveal = None;
         if self.repair.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  No checks have run yet.",
                 Style::new().dim(),
             )));
+        } else if filtering && visible_checks.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No checks match the active filter (press Esc to clear).",
+                Style::new().dim(),
+            )));
         }
-        for (i, c) in self.repair.iter().enumerate() {
+        for &i in &visible_checks {
+            let c = &self.repair[i];
             let start = lines.len();
-            let open = i == selected && self.repair_expanded;
+            let is_selected = selected == Some(i);
+            let open = is_selected && self.repair_expanded;
             targets.push(PageTarget::whole(start, Click::Select(i)));
-            lines.push(repair_row(c, width, open, i == selected));
+            check_line_rows.push((start, i));
+            lines.push(repair_row(c, width, open, is_selected));
             if open {
                 // The diagnosis under the row is explanatory text and never
                 // acts; only the fix's action row does.
@@ -741,7 +764,7 @@ impl App {
                         .map(|(row, key)| PageTarget::whole(offset + row, Click::Key(key))),
                 );
             }
-            if i == selected && reveal_selected {
+            if is_selected && reveal_selected {
                 // The first check also brings the counts into view.
                 let first = if i == 0 { 0 } else { start };
                 reveal = Some(first..lines.len());
@@ -835,6 +858,12 @@ impl App {
             push_page_action(&mut lines, &mut page_actions, "f", "fix selected", "");
         }
         if self.advanced {
+            let debug_lbl = match self.probes.debug_tracing {
+                DebugTracingState::Active => "debug logs (ON)",
+                DebugTracingState::Inactive => "debug logs (OFF)",
+                DebugTracingState::Unreadable => "debug logs (unreadable)",
+                DebugTracingState::Unprobed => "debug logs",
+            };
             push_page_actions(
                 &mut lines,
                 &mut page_actions,
@@ -842,7 +871,10 @@ impl App {
                     ("r", "re-check"),
                     ("d", "doctor"),
                     ("D", "doctor as administrator"),
+                    ("a", "TPM diagnostics"),
+                    ("T", "record 60s trace"),
                     ("w", "watch logs"),
+                    ("t", debug_lbl),
                 ],
             );
         } else {
@@ -853,7 +885,12 @@ impl App {
                 .into_iter()
                 .map(|(row, key)| PageTarget::whole(row, Click::Key(key))),
         );
-        self.draw_page_paragraph(f, area, lines, &targets, reveal);
+        let rects = self.draw_page_paragraph_rects(f, area, lines, &targets, reveal);
+        for (line_idx, check_idx) in check_line_rows {
+            if let Some(rect) = rects.get(line_idx).and_then(|r| *r) {
+                self.register_page_row_hit(rect, PageRowHit::DiagnosticCheck(check_idx));
+            }
+        }
     }
 
     /// Shared by the body, help and F6; never probes the host while drawing.
@@ -1189,5 +1226,6 @@ impl App {
             .collect();
         targets.extend(switch_targets);
         self.draw_page_paragraph(f, area, lines, &targets, None);
+        self.register_page_row_hit(area, PageRowHit::LoginService);
     }
 }

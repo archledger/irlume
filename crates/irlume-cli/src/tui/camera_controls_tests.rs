@@ -2387,10 +2387,12 @@ fn v4l2_inspect_in_flight_gates_actions_surfaces_task_footer_and_allows_quit() {
     app.on_right_click(10, 5, Rect::new(0, 0, 140, 38));
     assert!(app.context_menu.is_none());
 
-    // Esc logs notice without quitting; `q` sets quit cleanly.
+    // Esc logs notice without quitting; `q` opens quit confirmation, `[y]` exits.
     app.on_key(KeyCode::Esc);
     assert!(!app.quit);
     app.on_key(KeyCode::Char('q'));
+    assert!(!app.quit && matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+    app.on_key(KeyCode::Char('y'));
     assert!(app.quit);
 }
 

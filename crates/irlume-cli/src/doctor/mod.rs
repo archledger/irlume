@@ -812,7 +812,7 @@ fn record_camera_profiles_check_with_reason(
     report.check_detail("camera-profiles", state, detail);
 }
 
-fn resolve_profile_rgb_format_for_doctor() -> (bool, ProfileRgbFormatDisableReason) {
+pub(crate) fn resolve_profile_rgb_format_for_doctor() -> (bool, ProfileRgbFormatDisableReason) {
     use irlume_common::settings::{self, SettingKey, SettingSource};
 
     if settings::active_env_var(SettingKey::ProfileRgbFormat).is_some() {

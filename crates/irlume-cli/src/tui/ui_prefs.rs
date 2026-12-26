@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum file size accepted for `tui.toml` (prevents unbounded reads).
 const MAX_PREFS_BYTES: u64 = 4096;
+/// Safe lower bound for persisted wide master-detail split ratio percentage.
+pub(super) const SPLIT_RATIO_MIN_PCT: u8 = 35;
+/// Safe upper bound for persisted wide master-detail split ratio percentage.
+pub(super) const SPLIT_RATIO_MAX_PCT: u8 = 70;
 
 /// Persisted display preferences for `irlume tui`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,6 +30,8 @@ pub(super) struct UiPrefs {
     pub(super) checklist_dismissed: bool,
     /// Force bold/underline high-contrast rendering without hue (ADR-0030 §6).
     pub(super) high_contrast: bool,
+    /// Persisted wide master-detail left pane width percentage (`35..=70`).
+    pub(super) split_ratio_pct: Option<u8>,
 }
 
 /// Resolve the user's UI preference file path, or `None` when disabled or
@@ -164,6 +170,12 @@ pub(super) fn parse(raw: &str) -> UiPrefs {
                     prefs.high_contrast = false;
                 }
             }
+            "split_ratio_pct" => {
+                if let Ok(pct) = val.parse::<u8>() {
+                    prefs.split_ratio_pct =
+                        Some(pct.clamp(SPLIT_RATIO_MIN_PCT, SPLIT_RATIO_MAX_PCT));
+                }
+            }
             _ => {}
         }
     }
@@ -173,13 +185,18 @@ pub(super) fn parse(raw: &str) -> UiPrefs {
 /// Serialize `prefs` into valid TOML.
 pub(super) fn format(prefs: UiPrefs) -> String {
     let mode = if prefs.advanced { "advanced" } else { "simple" };
-    format!(
+    let mut out = format!(
         "# irlume TUI display preferences (UI only; never read by irlumed).\n\
          mode = \"{mode}\"\n\
          checklist_dismissed = {}\n\
          high_contrast = {}\n",
         prefs.checklist_dismissed, prefs.high_contrast
-    )
+    );
+    if let Some(pct) = prefs.split_ratio_pct {
+        let clamped = pct.clamp(SPLIT_RATIO_MIN_PCT, SPLIT_RATIO_MAX_PCT);
+        out.push_str(&format!("split_ratio_pct = {clamped}\n"));
+    }
+    out
 }
 
 /// Atomically persist `prefs` to `path` via an exclusively created (`O_CREAT |

@@ -151,7 +151,7 @@ fn page_area(app: &App, width: u16, height: u16) -> Rect {
 /// The Diagnostics list pane and details column at `width`x`height`:
 /// the page's own split of the content frame (`draw_content`).
 fn diagnostics_rects(app: &App, width: u16, height: u16) -> (Rect, Option<Rect>) {
-    App::details_split(
+    app.details_split(
         page_area(app, width, height),
         App::DIAGNOSTICS_LIST_MIN_WIDTH,
     )
@@ -1133,7 +1133,7 @@ fn light_polls_request_metadata_and_only_cheap_compatibility_fallback() {
             }
             requested
         });
-        let state = LightState::gather("light-poll-user", None);
+        let state = LightState::gather("light-poll-user");
         let requests = server.join().unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(state.keyring_armed, Some(true));

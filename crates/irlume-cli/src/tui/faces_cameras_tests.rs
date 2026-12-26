@@ -2534,7 +2534,7 @@ fn light_state_gather_preserves_daemon_split_trust_from_health() {
             }
         });
         std::env::set_var("IRLUME_SOCKET", &path);
-        let gathered = LightState::gather("alice", None);
+        let gathered = LightState::gather("alice");
         stop.store(true, Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&path);
         let _ = server.join();

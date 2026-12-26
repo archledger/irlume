@@ -126,10 +126,14 @@ impl App {
         };
         lines.push(state_row("enrolled", 12, enrolled));
         let privacy = if p.privacy && self.source_usable(Source::CameraPrivacy) {
-            Span::styled(
-                "⚠ shutter or switch ON".to_string(),
-                Style::new().fg(th().err),
-            )
+            let label = match self.probes.smbios_shutter {
+                Some(shutter) => match shutter.privacy_refusal_hint() {
+                    Some(hint) => format!("⚠ {} ({hint})", shutter.label()),
+                    None => "⚠ shutter or switch ON".to_string(),
+                },
+                None => "⚠ shutter or switch ON".to_string(),
+            };
+            Span::styled(label, Style::new().fg(th().err))
         } else if !self.source_usable(Source::CameraPrivacy) {
             Span::styled("◐ unobserved".to_string(), Style::new().fg(th().warn))
         } else {
@@ -167,7 +171,7 @@ impl App {
     pub(in crate::tui) fn draw_cameras(&self, f: &mut Frame, area: Rect) {
         // Wide terminals get the selected camera's details in a right-hand
         // column, always; narrower ones keep the Enter panel below the list.
-        let (area, details_area) = Self::details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
+        let (area, details_area) = self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
         let wide = details_area.is_some();
         let mut page_actions = Vec::new();
         // The active pair comes from the daemon's Health, NOT from
@@ -191,12 +195,77 @@ impl App {
         } else {
             &[]
         };
+        let filtered_indices: Vec<usize> = if pairs.is_empty() {
+            Vec::new()
+        } else {
+            self.filtered_camera_indices()
+                .into_iter()
+                .filter(|&idx| idx < pairs.len())
+                .collect()
+        };
+        let filtering = self.active_filter_query().is_some();
         // Size the list to its rows (header + one row per camera/note) so the
         // info block sits right under it instead of a stretched gap; leftover
         // space stays empty at the bottom (content near the top).
-        let list_rows = pairs
-            .len()
+        let shown_count = if filtering {
+            filtered_indices.len()
+        } else {
+            pairs.len()
+        };
+        let wrap_advisory = |advisory: &str, max_cols: usize| -> Vec<String> {
+            let first_prefix = " ⚠ ";
+            let cont_prefix = "   ";
+            let prefix_w = Line::raw(first_prefix).width();
+            let avail = max_cols.saturating_sub(prefix_w).max(8);
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut cur_w = 0usize;
+            for word in advisory.split_whitespace() {
+                let ww = Line::raw(word).width();
+                if cur.is_empty() {
+                    cur.push_str(word);
+                    cur_w = ww;
+                } else if cur_w + 1 + ww <= avail {
+                    cur.push(' ');
+                    cur.push_str(word);
+                    cur_w += 1 + ww;
+                } else {
+                    let prefix = if out.is_empty() {
+                        first_prefix
+                    } else {
+                        cont_prefix
+                    };
+                    out.push(format!("{prefix}{cur}"));
+                    cur = word.to_string();
+                    cur_w = ww;
+                }
+            }
+            if !cur.is_empty() || out.is_empty() {
+                let prefix = if out.is_empty() {
+                    first_prefix
+                } else {
+                    cont_prefix
+                };
+                out.push(format!("{prefix}{cur}"));
+            }
+            out
+        };
+        let wrapped_mipi: Vec<Vec<String>> = if pairs.is_empty()
+            && inventory.is_some_and(|inv| inv.candidates.is_empty())
+            && !self.probes.mipi_advisories.is_empty()
+        {
+            self.probes
+                .mipi_advisories
+                .iter()
+                .map(|adv| wrap_advisory(adv, usize::from(area.width)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mipi_lines: usize = wrapped_mipi.iter().map(Vec::len).sum();
+        let list_rows = shown_count
             .max(inventory.map_or(0, |value| value.candidates.len()))
+            .max(mipi_lines)
             .max(1) as u16
             + 1;
         let [list_area, info_area] = Layout::vertical([
@@ -212,7 +281,7 @@ impl App {
             Constraint::Min(1),
         ])
         .areas(list_area);
-        let show_scrollbar = pairs.len() > usize::from(rows_area.height)
+        let show_scrollbar = shown_count > usize::from(rows_area.height)
             && rows_area.width > 3
             && rows_area.height >= 2;
         let list_draw_area = if show_scrollbar {
@@ -248,21 +317,37 @@ impl App {
                 }
             }
             if v.is_empty() {
-                // Only claim "none" when the daemon actually said so. An
-                // unanswered ListCameras (daemon down, busy with a capture,
-                // or older than the request) is not an observation, and
-                // printing "no camera found" for it contradicted the active
-                // pair shown right below (#187).
-                v.push(ListItem::new(Span::styled(
-                    if inventory.is_some() {
-                        "No UVC candidates in the current passive inventory; other camera backends are not covered."
-                    } else {
-                        "Current camera inventory unavailable; no hardware absence is inferred."
-                    },
-                    Style::new().dim(),
-                )));
+                if !wrapped_mipi.is_empty() {
+                    let warn_style = Style::new().fg(theme.warn);
+                    for adv_lines in &wrapped_mipi {
+                        let text: Vec<Line<'static>> = adv_lines
+                            .iter()
+                            .map(|line| Line::from(Span::styled(line.clone(), warn_style)))
+                            .collect();
+                        v.push(ListItem::new(text));
+                    }
+                } else {
+                    // Only claim "none" when the daemon actually said so. An
+                    // unanswered ListCameras (daemon down, busy with a capture,
+                    // or older than the request) is not an observation, and
+                    // printing "no camera found" for it contradicted the active
+                    // pair shown right below (#187).
+                    v.push(ListItem::new(Span::styled(
+                        if inventory.is_some() {
+                            "No UVC candidates in the current passive inventory; other camera backends are not covered."
+                        } else {
+                            "Current camera inventory unavailable; no hardware absence is inferred."
+                        },
+                        Style::new().dim(),
+                    )));
+                }
             }
             v
+        } else if filtered_indices.is_empty() {
+            vec![ListItem::new(Span::styled(
+                "No cameras match the active filter (press Esc to clear).",
+                Style::new().dim(),
+            ))]
         } else {
             // Name, role, kind, then the one status that matters right now
             // (ADR-0029). Nodes and USB ids live in the details panel.
@@ -270,10 +355,10 @@ impl App {
                 .preferences
                 .filter(|_| self.source_usable(Source::Preferences))
                 .and_then(|state| state.forbid_external_cameras);
-            pairs
+            filtered_indices
                 .iter()
-                .enumerate()
-                .map(|(idx, p)| {
+                .map(|&idx| {
+                    let p = &pairs[idx];
                     let selected = idx == self.cam_sel;
                     let active = p.rgb == argb && p.ir == air;
                     let kind = if p.fixed { "built-in" } else { "external" };
@@ -352,11 +437,11 @@ impl App {
                 })
                 .collect()
         };
-        let mut st = ListState::default()
-            .with_selected((self.cam_sel < pairs.len()).then_some(self.cam_sel));
+        let vis_selected = filtered_indices.iter().position(|&idx| idx == self.cam_sel);
+        let mut st = ListState::default().with_selected(vis_selected);
         f.render_widget(
             Paragraph::new(clip_line(
-                section("Cameras  (● active · ↑↓ select · Enter details · u use)"),
+                section("Cameras  (● active · ↑↓ select · Enter details · u use · a add)"),
                 usize::from(hdr_area.width),
             )),
             hdr_area,
@@ -367,7 +452,9 @@ impl App {
             &mut st,
         );
         if show_scrollbar {
-            let max_pos = pairs.len().saturating_sub(usize::from(rows_area.height));
+            let max_pos = filtered_indices
+                .len()
+                .saturating_sub(usize::from(rows_area.height));
             let mut bar_state =
                 ScrollbarState::new(max_pos.saturating_add(1)).position(st.offset().min(max_pos));
             let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -378,21 +465,35 @@ impl App {
                 .thumb_style(Style::new().fg(theme.accent))
                 .track_style(Style::new().dim());
             f.render_stateful_widget(bar, rows_area, &mut bar_state);
+            let track = Rect::new(
+                rows_area.right().saturating_sub(1),
+                rows_area.y,
+                1,
+                rows_area.height,
+            );
+            self.register_drag(
+                track,
+                DragTarget::PageScrollbar {
+                    kind: ScrollbarKind::CamerasList,
+                    track,
+                    max: filtered_indices.len().saturating_sub(1),
+                },
+            );
         }
-        for i in 0..pairs
+        for i in 0..filtered_indices
             .len()
             .saturating_sub(st.offset())
             .min(list_draw_area.height as usize)
         {
-            self.hit(
-                Rect::new(
-                    list_draw_area.x,
-                    list_draw_area.y.saturating_add(i as u16),
-                    list_draw_area.width,
-                    1,
-                ),
-                Click::Select(i + st.offset()),
+            let real_idx = filtered_indices[i + st.offset()];
+            let row_rect = Rect::new(
+                list_draw_area.x,
+                list_draw_area.y.saturating_add(i as u16),
+                list_draw_area.width,
+                1,
             );
+            self.hit(row_rect, Click::Select(real_idx));
+            self.register_page_row_hit(row_rect, PageRowHit::CameraPair(real_idx));
         }
 
         // Health carries the daemon's cached device observation. Client-side
@@ -511,6 +612,7 @@ impl App {
                             "u",
                             "always use this camera (writes /etc/irlume/cameras.conf)",
                         ),
+                        ("a", "add as secondary camera (asks first)"),
                         ("s", "set up IR emitter"),
                         ("t", "tune capture (holds the camera ~1 min)"),
                         ("p", "list emitter units (writes nothing)"),
@@ -521,8 +623,12 @@ impl App {
             }
             (lines, actions)
         };
+        let selected_pair = filtered_indices
+            .contains(&self.cam_sel)
+            .then(|| pairs.get(self.cam_sel))
+            .flatten();
         if let Some(details_area) = details_area {
-            let lines = match pairs.get(self.cam_sel) {
+            let lines = match selected_pair {
                 Some(p) => details_for(p, false).0,
                 None => vec![Line::from(Span::styled(
                     "  select a camera to see its details",
@@ -536,7 +642,7 @@ impl App {
         // (a short window clips the column) with the camera's actions, so
         // the state Esc closes is always one the person can see.
         if self.cam_details {
-            if let Some(p) = pairs.get(self.cam_sel) {
+            if let Some(p) = selected_pair {
                 let (lines, actions) = details_for(p, true);
                 page_actions = actions;
                 self.draw_action_paragraph(f, info_area, lines, &page_actions);
@@ -547,7 +653,7 @@ impl App {
             Span::styled("  configured ", Style::new().dim()),
             Span::styled(active, active_style),
         ])];
-        if let Some(p) = pairs.get(self.cam_sel) {
+        if let Some(p) = selected_pair {
             if p.rgb != argb || p.ir != air {
                 lines.push(Line::from(vec![
                     Span::styled("  selected ", Style::new().dim()),
@@ -598,6 +704,7 @@ impl App {
             &mut lines,
             &mut page_actions,
             &[
+                ("a", "add selected pair as secondary camera (asks first)"),
                 ("r", "refresh the camera list"),
                 ("c", "inspect capture qualification (asks first)"),
                 ("s", "set up emitter"),

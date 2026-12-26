@@ -310,15 +310,25 @@ impl App {
             let priv_on = self.current_inventory().is_some()
                 && self.source_usable(Source::CameraPrivacy)
                 && self.pairs.iter().any(|p| p.privacy);
+            let shutter_advice = self.privacy_shutter_advice();
             let (csev, cdetail, cfix) = match h.tier.as_str() {
-                _ if self.face_camera_presence() == Some(false) => (Sev::Warn,
-                    "configured UVC camera disconnected; last engine configuration is historical".into(), Fix::None),
+                _ if self.face_camera_presence() == Some(false) => {
+                    let detail = if let Some(first) = self.probes.mipi_advisories.first() {
+                        format!(
+                            "no UVC camera connected ({first}); last engine configuration is historical"
+                        )
+                    } else {
+                        "configured UVC camera disconnected; last engine configuration is historical"
+                            .into()
+                    };
+                    (Sev::Warn, detail, Fix::None)
+                }
                 _ if self.face_camera_presence().is_none() => (Sev::Unknown,
                     "current camera presence unconfirmed; engine configuration is not an attachment observation".into(), Fix::None),
                 _ if priv_on => (
                     Sev::Warn,
-                    "camera present, but a privacy switch is ON".to_string(),
-                    Fix::Manual("turn off the camera privacy switch".into()),
+                    self.privacy_shutter_detail("camera present, but a privacy switch is ON"),
+                    Fix::Manual(shutter_advice),
                 ),
                 "secure" => (
                     Sev::Ok,
@@ -344,19 +354,8 @@ impl App {
                 ),
             };
             v.push(mk("Cameras", csev, cdetail, cfix));
-            // Emitter fix only makes sense when an IR node exists.
-            if h.ir_dev.is_some() {
-                // No row at all. This check has never measured the emitter: it
-                // was unconditionally a warning whenever an IR node existed,
-                // which cried wolf on every working machine and pointed its fix
-                // button at a write to the camera. Turning it into an OK just
-                // moved the false claim to the other side, telling someone with
-                // a genuinely dark feed that everything is fine.
-                //
-                // Repair states verdicts it can support. Emitter setup is not a
-                // verdict, it is an action, and it lives on the Cameras screen
-                // where it is offered without a diagnosis attached.
-            }
+            // Emitter setup is an action on the Cameras screen rather than a
+            // diagnostic verdict, because no passive check measures emitter output.
         } else {
             v.extend(self.probes.runtime_checks.clone());
 
@@ -371,6 +370,7 @@ impl App {
             let priv_on = self.current_inventory().is_some()
                 && self.source_usable(Source::CameraPrivacy)
                 && self.pairs.iter().any(|p| p.privacy);
+            let shutter_advice = self.privacy_shutter_advice();
             let (csev, cdetail, cfix) = if self.nodes.is_empty() {
                 // No observation is not proof of missing cameras. In particular,
                 // restarting cannot fix a still-loading or inaccessible daemon.
@@ -396,25 +396,49 @@ impl App {
             } else if priv_on {
                 (
                     Sev::Warn,
-                    "RGB+IR present, but a privacy switch is ON".to_string(),
-                    Fix::Manual("turn off the camera privacy switch".into()),
+                    self.privacy_shutter_detail("RGB+IR present, but a privacy switch is ON"),
+                    Fix::Manual(shutter_advice),
                 )
             } else {
                 (Sev::Ok, "RGB + IR nodes present".to_string(), Fix::None)
             };
             v.push(mk("Cameras", csev, cdetail, cfix));
-            if ir {
-                // No row at all. This check has never measured the emitter: it
-                // was unconditionally a warning whenever an IR node existed,
-                // which cried wolf on every working machine and pointed its fix
-                // button at a write to the camera. Turning it into an OK just
-                // moved the false claim to the other side, telling someone with
-                // a genuinely dark feed that everything is fine.
-                //
-                // Repair states verdicts it can support. Emitter setup is not a
-                // verdict, it is an action, and it lives on the Cameras screen
-                // where it is offered without a diagnosis attached.
-            }
+            // Emitter setup lives on the Cameras screen, never as an unmeasured diagnostic verdict.
+        }
+
+        // Passive MIPI / ISP / IPU pipeline advisory when UVC inventory is empty
+        // or the daemon is unavailable and no local UVC nodes were observed.
+        let uvc_empty = self.face_camera_presence() == Some(false)
+            || self
+                .current_inventory()
+                .is_some_and(|inv| inv.candidates.is_empty())
+            || (self.health.is_none() && self.nodes.is_empty());
+        if uvc_empty && !self.probes.mipi_advisories.is_empty() {
+            v.push(mk(
+                "MIPI / ISP camera",
+                Sev::Warn,
+                self.probes.mipi_advisories.join("; "),
+                Fix::Manual(
+                    "MIPI/ISP/IPU cameras are not standard UVC devices; attach a supported USB UVC RGB+IR camera or run `irlume camera census`".into(),
+                ),
+            ));
+        }
+
+        // Passive camera-profiles policy & malformed-profile check (ADR-0045 Phase 2).
+        if let Some((state, detail)) = &self.probes.camera_profiles {
+            let warn = *state == crate::doctor_report::State::Warn;
+            v.push(mk(
+                "Camera profiles",
+                if warn { Sev::Warn } else { Sev::Ok },
+                detail.clone(),
+                if warn {
+                    Fix::Manual(
+                        "inspect malformed files under /usr/share/irlume/cameras.d or run `irlume doctor`".into(),
+                    )
+                } else {
+                    Fix::None
+                },
+            ));
         }
 
         if self.probes.selinux_enforcing {
@@ -861,9 +885,10 @@ impl App {
         // external resealing with the same policy/kind, so never present the
         // old result as a guarantee about the current wallet state.
         if self.keyring_drift == Some(true) {
+            let now = self.now();
             let age = self
                 .keyring_checked_at
-                .map(|at| format!(" ({}s ago)", at.elapsed().as_secs()))
+                .map(|at| format!(" ({}s ago)", now.saturating_duration_since(at).as_secs()))
                 .unwrap_or_default();
             v.push(mk(
                 "Keyring seal",
@@ -957,7 +982,9 @@ impl App {
         }
 
         self.repair = v;
-        if self.repair_sel >= self.repair.len().max(1) {
+        if self.screen == SC_REPAIR && self.active_filter_query().is_some() {
+            self.clamp_selection_to_filter();
+        } else if self.repair_sel >= self.repair.len().max(1) {
             self.repair_sel = self.repair.len().saturating_sub(1);
         }
     }
@@ -965,6 +992,13 @@ impl App {
     /// Apply the selected Repair check's fix: daemon fixes run in-place; root
     /// fixes suspend to a sudo prompt; manual fixes echo the command to Activity.
     pub(super) fn apply_fix(&mut self, idx: usize) {
+        if self.screen == SC_REPAIR
+            && self.active_filter_query().is_some()
+            && !self.filtered_repair_indices().contains(&idx)
+        {
+            self.log('·', "no matching check is selected to fix");
+            return;
+        }
         let fix = match self.repair.get(idx) {
             Some(c) => c.fix.clone(),
             // Empty list, or a selection left behind by a list that shrank. The
@@ -1171,6 +1205,29 @@ const SYSTEM_ORT_FALLBACK_PATHS: &[&str] =
 /// Every path the down-mode fallback probe scans for `libonnxruntime.so`:
 /// canonical packaged locations from `irlume_common::PACKAGED_ORT_PATHS`
 /// followed by system library paths.
+impl App {
+    /// Actionable privacy-shutter guidance using Lenovo SMBIOS Type 11
+    /// classification when available (mechanical slider vs electronic key),
+    /// falling back to generic wording otherwise.
+    pub(super) fn privacy_shutter_advice(&self) -> String {
+        self.probes
+            .smbios_shutter
+            .and_then(irlume_camera::SmbiosCameraShutter::privacy_refusal_hint)
+            .map(str::to_string)
+            .unwrap_or_else(|| "turn off the camera privacy switch".to_string())
+    }
+
+    /// Format a camera privacy warning line with SMBIOS shutter detail when present.
+    pub(super) fn privacy_shutter_detail(&self, base: &str) -> String {
+        if let Some(shutter) = self.probes.smbios_shutter {
+            if let Some(hint) = shutter.privacy_refusal_hint() {
+                return format!("{base} ({}: {hint})", shutter.label());
+            }
+        }
+        base.to_string()
+    }
+}
+
 pub(super) fn ort_fallback_paths() -> impl Iterator<Item = &'static str> {
     irlume_common::PACKAGED_ORT_PATHS
         .iter()

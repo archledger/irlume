@@ -105,7 +105,7 @@ where older pages break them.
   already cleaned by `irlume_camera::camera_display_name`.
 - Internal names differ from labels: `SC_WELCOME` Overview, `SC_REPAIR`
   Diagnostics, `SC_PROFILES` Faces, `SC_KEYRING` Password Wallet, `SC_PAM`
-  Login & Apps, `SC_SETTINGS` Preferences, `SC_DONE` Setup Status.
+  Login & Apps, `SC_SETTINGS` Preferences, `SC_CAMERA_CONTROLS` Camera Controls.
 
 ## Recipe: add a TUI action
 

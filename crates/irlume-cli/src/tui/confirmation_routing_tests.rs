@@ -84,13 +84,6 @@ confirms_shortcut!(
 );
 
 confirms_shortcut!(
-    completion_login_shortcut_confirms,
-    SC_DONE,
-    'w',
-    Suspend::LoginEnable
-);
-
-confirms_shortcut!(
     sudo_wiring_shortcut_confirms,
     SC_PAM,
     'u',
@@ -170,13 +163,6 @@ confirms_shortcut!(
 confirms_shortcut!(
     overview_update_shortcut_confirms,
     SC_WELCOME,
-    'u',
-    Suspend::Update
-);
-
-confirms_shortcut!(
-    completion_update_shortcut_confirms,
-    SC_DONE,
     'u',
     Suspend::Update
 );
@@ -298,7 +284,7 @@ fn parity_keys_route_to_the_right_actions() {
     app.on_key(KeyCode::Esc); // cancel path leaves nothing armed
     assert!(app.confirm.is_none() && app.suspend.is_none());
 
-    // Repair debug toggle and Done updater.
+    // Repair debug toggle and Overview updater.
     app.advanced = true;
     app.probes.debug_tracing = DebugTracingState::Inactive;
     app.screen = SC_REPAIR;
@@ -306,7 +292,7 @@ fn parity_keys_route_to_the_right_actions() {
     confirm_suspended_action(&mut app);
     assert!(matches!(app.suspend, Some(Suspend::LogsDebug(_))));
     app.suspend = None;
-    app.screen = SC_DONE;
+    app.screen = SC_WELCOME;
     app.on_key(KeyCode::Char('u'));
     confirm_suspended_action(&mut app);
     assert!(matches!(app.suspend, Some(Suspend::Update)));
@@ -710,7 +696,7 @@ fn wedged_daemon_poll_short_circuits_after_ping() {
     // The gather itself (now on a worker) still short-circuits: one
     // unanswered Ping, nothing else touches the wedged daemon.
     let start = std::time::Instant::now();
-    let l = LightState::gather("testuser", None);
+    let l = LightState::gather("testuser");
     assert!(!l.daemon_up, "an unanswered Ping means the daemon is down");
     assert!(l.health.is_none());
     // Not an exact count: other tests' background workers are detached
@@ -1594,7 +1580,12 @@ fn quit_keys_work_everywhere_but_stray_keys_do_not() {
     assert_eq!(app.screen, SC_WELCOME, "nav keys are dead during an op");
     assert!(!app.quit);
     app.on_key(KeyCode::Char('q'));
-    assert!(app.quit, "q must stay a live escape hatch during an op");
+    assert!(
+        !app.quit && matches!(app.confirm, Some((_, _, ConfirmAct::Quit))),
+        "q during a running op must open quit confirmation"
+    );
+    app.on_key(KeyCode::Char('y'));
+    assert!(app.quit, "confirming quit must exit during a running op");
     // Esc never quits (ADR-0030 §1.2), not even during a stalled op: q
     // is the escape hatch, and Esc says so.
     let mut app = test_app();

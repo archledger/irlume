@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Overview (`SC_WELCOME`) and Setup Status (`SC_DONE`) views.
+//! Overview (`SC_WELCOME`) view.
 
 use crate::tui::*;
 
@@ -398,10 +398,7 @@ impl App {
         let gap_before_status = keep();
         let gap_before_action = keep();
         let method_label = keep();
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
+        let overlay_open = self.any_overlay_open();
 
         // Recommended method color: never style unknown or unconfirmed hardware
         // green (`th().ok`); pair unknown/unconfirmed states with a `◐` glyph.
@@ -657,92 +654,5 @@ impl App {
             .map(|line| clip_line(line, width))
             .collect();
         f.render_widget(Paragraph::new(lines), area);
-    }
-
-    pub(in crate::tui) fn draw_done(&self, f: &mut Frame, area: Rect) {
-        let mut page_actions = Vec::new();
-        let scans: usize = self.profiles.iter().map(|p| p.scans.len()).sum();
-        // Tri-state, not the raw probe bool: before the first sweep lands the
-        // bool is a default, and this screen must not read a default as "one
-        // step left" (nor as done).
-        let wired = self.login_wired_known();
-        let mut lines = vec![
-            section("Setup dashboard"),
-            Line::raw(""),
-            Line::from(vec![
-                Span::raw("  daemon            "),
-                onoff_opt(self.daemon_ready_observed()),
-            ]),
-            Line::from(vec![
-                Span::raw("  auth method       "),
-                Span::styled(method_label(&self.fp.method), Style::new().fg(th().accent)),
-            ]),
-            Line::from(vec![
-                Span::raw("  enrollment        "),
-                count_badge(
-                    self.profiles_loaded,
-                    self.profiles.len(),
-                    scans,
-                    self.live_scans(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::raw("  keyring unlock    "),
-                onoff_opt(self.keyring_armed),
-            ]),
-            Line::from(vec![
-                Span::raw("  templates enc     "),
-                // Three states, not two. An encrypted store whose key is gone
-                // cannot be opened by anything, and `encrypted` alone drew it as
-                // a green yes; drawing it as "no" would be just as wrong in the
-                // other direction. The Recovery tab already says this loudly.
-                match self.recovery {
-                    Some(r) if r.encrypted && r.key_present => onoff(true),
-                    Some(r) if r.encrypted => Span::styled(
-                        "⚠ key missing",
-                        Style::new().fg(th().err).add_modifier(Modifier::BOLD),
-                    ),
-                    Some(_) => onoff(false),
-                    None => onoff_opt(None),
-                },
-            ]),
-            Line::from(vec![
-                Span::raw("  recovery pass     "),
-                onoff_opt(self.recovery.map(|r| r.recovery_set)),
-            ]),
-            Line::from(vec![
-                Span::raw("  biopolicy         "),
-                // Same tri-state as the policy rows: the CLI half fixed
-                // this in `status` (settings.conf is 0600 root-only, so an
-                // unreadable key must not print as off), and the two surfaces
-                // must agree on the daemon's truthy set and env override.
-                match self.preference_state().enforce_biopolicy {
-                    Some(v) => onoff(v),
-                    None => Span::styled("◐ root-only", Style::new().fg(th().warn)),
-                },
-            ]),
-            Line::from(vec![
-                Span::raw("  fingerprint       "),
-                onoff_opt(
-                    self.source_usable(Source::FingerprintReader)
-                        .then_some(self.fp.available),
-                ),
-            ]),
-            Line::from(vec![Span::raw("  login connection  "), onoff_opt(wired)]),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "  These are setup observations, not an authentication-readiness check. Closing this panel does not stop irlumed.",
-                Style::new().dim(),
-            )),
-        ];
-        if !self.profiles.is_empty() && wired == Some(false) {
-            push_page_actions(&mut lines, &mut page_actions, &[("w", "wire login")]);
-        }
-        push_page_actions(
-            &mut lines,
-            &mut page_actions,
-            &[("r", "refresh"), ("q", "quit")],
-        );
-        self.draw_action_paragraph(f, area, lines, &page_actions);
     }
 }

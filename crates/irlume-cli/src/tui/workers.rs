@@ -453,6 +453,9 @@ impl App {
                             self.selected_profile_identity = None;
                             self.faces_expanded.clear();
                             self.faces_expanded_parked = None;
+                            if self.screen == SC_PROFILES {
+                                self.page_context_menu = None;
+                            }
                         }
                         let selected = self.selected_profile_identity.take().or_else(|| {
                             (self.profiles_loaded || !self.profiles.is_empty()).then(|| {
@@ -499,6 +502,9 @@ impl App {
                         }
                         if selection_cleared {
                             self.sel = self.rows().len();
+                        }
+                        if self.screen == SC_PROFILES && self.active_filter_query().is_some() {
+                            self.clamp_selection_to_filter();
                         }
                         self.enroll_error = None;
                         self.profiles_loaded = true;
@@ -815,36 +821,157 @@ impl App {
                 self.refresh();
             }
         }
+        self.poll_reconnect(now);
         self.expire_observations(now);
         self.prune_expired_toasts();
+    }
+
+    /// True while a non-blocking post-suspend daemon reconnect sweep is active.
+    pub(super) fn daemon_reconnecting(&self) -> bool {
+        self.reconnect_deadline.is_some() || self.reconnect_load.is_some()
+    }
+
+    /// Begin a bounded, non-blocking off-thread reconnect sweep after a
+    /// suspended action returns while `irlumed` is still starting up.
+    pub(super) fn begin_daemon_reconnect(&mut self) {
+        let now = self.now();
+        self.reconnect_deadline = Some(now + Duration::from_millis(RECONNECT_TIMEOUT_MS));
+        self.reconnect_next_probe = Some(now);
+        self.reconnect_load = None;
+        self.freshness.cycle_mut(Worker::Reconnect).abort();
+        self.log('·', "reconnecting to irlumed…");
+    }
+
+    /// Drive the non-blocking post-suspend reconnect worker without stalling
+    /// redraw, resize, navigation, or quit handling.
+    pub(super) fn poll_reconnect(&mut self, now: Instant) {
+        if let Some(result) = receive_finished(&self.reconnect_load) {
+            self.reconnect_load = None;
+            let current = self.freshness.cycle_mut(Worker::Reconnect).finish(now);
+            if current {
+                if result == Ok(true) {
+                    self.daemon_up = true;
+                    self.daemon_reach = crate::commands::DaemonReach::Running;
+                    self.reconnect_deadline = None;
+                    self.reconnect_next_probe = None;
+                    self.log('✓', "reconnected to irlumed");
+                    self.refresh();
+                    self.resume_parked_enrollment();
+                    return;
+                }
+                if self
+                    .reconnect_deadline
+                    .is_some_and(|deadline| now < deadline)
+                {
+                    self.reconnect_next_probe =
+                        Some(now + Duration::from_millis(RECONNECT_POLL_MS));
+                } else {
+                    self.reconnect_deadline = None;
+                    self.reconnect_next_probe = None;
+                    self.resume_parked_enrollment();
+                }
+            }
+        }
+        if !self.daemon_reconnecting() {
+            return;
+        }
+        if self.daemon_up {
+            self.reconnect_deadline = None;
+            self.reconnect_next_probe = None;
+            self.reconnect_load = None;
+            self.freshness.cycle_mut(Worker::Reconnect).abort();
+            self.resume_parked_enrollment();
+            return;
+        }
+        if self
+            .reconnect_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            if self.reconnect_load.is_none() {
+                self.reconnect_deadline = None;
+                self.reconnect_next_probe = None;
+                self.resume_parked_enrollment();
+            }
+            return;
+        }
+        if self.reconnect_load.is_none()
+            && self.reconnect_next_probe.is_some_and(|next| now >= next)
+            && self.freshness.cycle_mut(Worker::Reconnect).begin()
+        {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let ok = matches!(crate::daemon_poll(&Request::Ping), Ok(Response::Pong));
+                let _ = tx.send(ok);
+            });
+            self.reconnect_load = Some(rx);
+        }
+    }
+
+    /// True when any visual spinner, active drag, enrollment, background load,
+    /// reconnect sweep, or expiring toast needs active-rate event polling.
+    pub(super) fn is_visually_active(&self) -> bool {
+        self.active_drag.is_some()
+            || self.enroll.is_some()
+            || self.daemon_task_running()
+            || self.daemon_reconnecting()
+            || self.live_load.is_some()
+            || self.light_load.is_some()
+            || self.profiles_load.is_some()
+            || self.probes_load.is_some()
+            || self.camera_load.is_some()
+            || self.qualification_load.is_some()
+            || self.settings_load.is_some()
+            || self.keyring_load.is_some()
+            || self.attempts_load.is_some()
+            || self.heavy_load.is_some()
+            || !self.toasts.is_empty()
+    }
+
+    /// Adaptive event-loop poll interval: fast (~66 ms) only while animating,
+    /// loading, reconnecting, or dragging; relaxed when idle so idle CPU stays
+    /// minimal. Respects `IRLUME_REDUCE_MOTION=1`.
+    pub(super) fn event_poll_interval(&self) -> Duration {
+        if self.active_drag.is_some() {
+            Duration::from_millis(TICK_ACTIVE_MS)
+        } else if self.is_visually_active() {
+            if self.reduce_motion {
+                Duration::from_millis(TICK_REDUCE_MOTION_MS)
+            } else {
+                Duration::from_millis(TICK_ACTIVE_MS)
+            }
+        } else {
+            Duration::from_millis(TICK_IDLE_MS)
+        }
     }
 
     pub(super) fn main_loop(
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
+        modes: &mut TerminalModes,
     ) -> std::io::Result<()> {
         while !self.quit {
             terminal.draw(|f| self.draw_window(f))?;
-            if event::poll(Duration::from_millis(100))? {
+            if event::poll(self.event_poll_interval())? {
                 let input = event::read()?;
                 // Re-read dimensions at input time: a shrink between drawing
                 // and pressing Enter must not approve a hidden confirmation.
                 let size = terminal.size()?;
                 self.on_window_event(input, Rect::new(0, 0, size.width, size.height));
+                modes.sync_mouse_capture(!self.mouse_select);
             }
             // Serve any pending single-instance handoff (navigate-only).
             self.drain_handoff();
-            self.spin = (self.spin + 1) % SPIN.len();
+            if !self.reduce_motion && self.is_visually_active() {
+                self.spin = (self.spin + 1) % SPIN.len();
+            }
             self.poll();
             self.refresh_due(self.now());
             // Interactive flows that need a cooked terminal: tear down, run, re-enter.
             if let Some(s) = self.suspend.take() {
                 let backend_switch = matches!(s, Suspend::BackendSwitch(_));
-                let _ = ratatui::crossterm::execute!(
-                    std::io::stdout(),
-                    ratatui::crossterm::event::DisableMouseCapture,
-                    ratatui::crossterm::event::DisableBracketedPaste
-                );
+                let daemon_restarted =
+                    matches!(s, Suspend::RestartDaemon | Suspend::RestartDaemonOnly);
+                modes.leave();
                 ratatui::restore();
                 // Cooked terminal here: Ctrl-C raises SIGINT to the whole
                 // foreground group, and the TUI parent has the default (fatal)
@@ -867,33 +994,20 @@ impl App {
                     libc::signal(libc::SIGINT, old_int);
                 }
                 *terminal = ratatui::init();
-                let _ = ratatui::crossterm::execute!(
-                    std::io::stdout(),
-                    ratatui::crossterm::event::EnableBracketedPaste
-                );
-                if !self.mouse_select {
-                    let _ = ratatui::crossterm::execute!(
-                        std::io::stdout(),
-                        ratatui::crossterm::event::EnableMouseCapture
-                    );
-                }
+                modes.resume(!self.mouse_select);
                 terminal.clear()?;
                 self.refresh_after_suspend(backend_switch);
                 if backend_switch {
                     continue;
                 }
-                // irlumed binds its socket only after loading the ONNX models;
-                // give a just-started daemon a bounded moment before judging.
-                if self.resume_enroll.is_some() && !self.daemon_up {
-                    for _ in 0..DAEMON_WAIT_TRIES {
-                        std::thread::sleep(Duration::from_millis(DAEMON_WAIT_POLL_MS));
-                        if matches!(crate::daemon_poll(&Request::Ping), Ok(Response::Pong)) {
-                            self.daemon_up = true;
-                            break;
-                        }
-                    }
+                // irlumed binds its socket only after loading models: return
+                // to the TUI immediately and reconnect off-thread so resize,
+                // navigation, and quit stay 100% responsive.
+                if (self.resume_enroll.is_some() || daemon_restarted) && !self.daemon_up {
+                    self.begin_daemon_reconnect();
+                } else {
+                    self.resume_parked_enrollment();
                 }
-                self.resume_parked_enrollment();
             }
         }
         if let Some(e) = &self.enroll {
@@ -932,7 +1046,24 @@ impl App {
     /// Terminal boundary: keep hidden controls inactive until this exact size
     /// has been drawn. Internal page handlers retain their ordinary behavior.
     pub(super) fn on_window_event(&mut self, input: Event, area: Rect) {
-        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        // Window focus events apply regardless of viewport size and never
+        // cancel a pending launch deep link.
+        match input {
+            Event::FocusLost => {
+                self.window_focused = false;
+                self.active_drag = None;
+                return;
+            }
+            Event::FocusGained => {
+                self.window_focused = true;
+                if self.background_idle() && self.live_load.is_none() {
+                    self.refresh_live();
+                }
+                return;
+            }
+            _ => {}
+        }
         // Passive pointer motion updates hover highlights without cancelling a
         // pending launch deep link; every intentional input cancels it.
         let is_passive_move = matches!(
@@ -944,24 +1075,29 @@ impl App {
         }
         if !window_fits(area) || self.window_area.get() != Some(area) {
             self.click_targets.borrow_mut().clear();
+            self.drag_regions.borrow_mut().clear();
             self.pointer = None;
+            self.active_drag = None;
             self.context_menu = None;
+            self.page_context_menu = None;
             if let Event::Key(key) = input {
-                if key.kind == KeyEventKind::Press && !key.modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    match key.code {
-                        KeyCode::Char('q') => {
-                            if let Some(enrollment) = &self.enroll {
-                                enrollment.stop.store(true, Ordering::Relaxed);
-                            }
-                            self.quit = true;
+                if key.kind == KeyEventKind::Press {
+                    let is_ctrl_q = key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('q' | 'Q'));
+                    if is_ctrl_q
+                        || (!key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('q')))
+                    {
+                        if let Some(enrollment) = &self.enroll {
+                            enrollment.stop.store(true, Ordering::Relaxed);
                         }
-                        KeyCode::Esc => {
-                            if let Some(enrollment) = &self.enroll {
-                                enrollment.stop.store(true, Ordering::Relaxed);
-                            }
+                        self.quit = true;
+                    } else if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Esc)
+                    {
+                        if let Some(enrollment) = &self.enroll {
+                            enrollment.stop.store(true, Ordering::Relaxed);
                         }
-                        _ => {}
                     }
                 }
             }
@@ -969,13 +1105,7 @@ impl App {
         }
         match input {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    if matches!(key.code, KeyCode::Char('k' | 'K')) {
-                        self.toggle_command_palette();
-                    }
-                } else {
-                    self.on_key(key.code);
-                }
+                self.on_key_event(key.code, key.modifiers);
             }
             Event::Paste(mut text) => {
                 self.on_paste(&text);
@@ -997,7 +1127,15 @@ impl App {
                 ),
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.pointer = Some((mouse.column, mouse.row));
-                    self.on_click(mouse.column, mouse.row, area);
+                    self.on_mouse_down(mouse.column, mouse.row, area);
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.pointer = Some((mouse.column, mouse.row));
+                    self.on_mouse_drag(mouse.column, mouse.row, area);
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.pointer = Some((mouse.column, mouse.row));
+                    self.on_mouse_up(mouse.column, mouse.row, area);
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
                     self.pointer = Some((mouse.column, mouse.row));
@@ -1010,26 +1148,33 @@ impl App {
     }
 
     /// Flip mouse capture so the terminal's native selection (highlight +
-    /// copy) works while released. State survives suspend/resume.
+    /// copy) works while released. State survives suspend/resume, and
+    /// `main_loop` synchronizes the terminal escape sequences through
+    /// `TerminalModes::sync_mouse_capture` so teardown always matches.
     pub(super) fn toggle_mouse(&mut self) {
         self.mouse_select = !self.mouse_select;
-        #[cfg(not(test))]
-        let mut out = std::io::stdout();
-        // Keep terminal escapes out of libtest's result lines.
-        #[cfg(test)]
-        let out = &mut self.mouse_output;
         if self.mouse_select {
             self.pointer = None;
-            let _ =
-                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            #[cfg(test)]
+            {
+                let _ = ratatui::crossterm::execute!(
+                    &mut self.mouse_output,
+                    ratatui::crossterm::event::DisableMouseCapture
+                );
+            }
             self.log(
                 '·',
                 "mouse released: highlight + copy with your terminal as usual; [M] restores wheel scroll",
             );
             self.show_toast("Mouse released for native text copy (M to restore)", false);
         } else {
-            let _ =
-                ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture);
+            #[cfg(test)]
+            {
+                let _ = ratatui::crossterm::execute!(
+                    &mut self.mouse_output,
+                    ratatui::crossterm::event::EnableMouseCapture
+                );
+            }
             self.log('·', "mouse captured: the wheel scrolls the TUI again");
             self.show_toast("Mouse controls restored", false);
         }
@@ -1238,7 +1383,10 @@ impl App {
         if self.capture_blocked()
             && (matches!(
                 s,
-                Suspend::CameraTune | Suspend::IrSetup | Suspend::SelfTestLiveness
+                Suspend::CameraTune
+                    | Suspend::IrSetup
+                    | Suspend::SelfTestLiveness
+                    | Suspend::EnrollAddCamera(_)
             ) || matches!(&s, Suspend::MoreAction(action) if action.uses_camera()))
         {
             self.set_error(crate::CAPTURE_BLOCKED);
@@ -1552,11 +1700,43 @@ impl App {
                     ],
                 ) {
                     self.restart_needed = false;
+                    self.daemon_up = false;
+                    self.daemon_reach = crate::commands::DaemonReach::Starting;
                 }
             }
             Suspend::RestartDaemonOnly => {
                 if self.sudo_step_ok("restart irlumed", &["systemctl", "restart", "irlumed"]) {
                     self.restart_needed = false;
+                    self.daemon_up = false;
+                    self.daemon_reach = crate::commands::DaemonReach::Starting;
+                }
+            }
+            Suspend::EnrollAddCamera(choice) => {
+                let Ok(json) = serde_json::to_string(&choice) else {
+                    self.set_error("could not encode the selected camera pair for enrollment");
+                    return;
+                };
+                let args = vec![
+                    "enroll".to_string(),
+                    "--add-camera".to_string(),
+                    "--user".to_string(),
+                    self.user.clone(),
+                    "--camera-choice".to_string(),
+                    json,
+                ];
+                match std::process::Command::new(Self::self_exe())
+                    .args(&args)
+                    .status()
+                {
+                    Ok(status) if status.success() => {
+                        self.log('✓', "secondary camera pair enrolled; refreshing status");
+                    }
+                    Ok(status) => self.set_error(format!(
+                        "secondary camera enrollment did not complete ({status}); review its output"
+                    )),
+                    Err(error) => self.set_error(format!(
+                        "could not start secondary camera enrollment: {error}"
+                    )),
                 }
             }
             // Restarting may clear a claim error, but also interrupts active
@@ -1671,6 +1851,12 @@ pub(super) fn request_effect(request: &Request) -> &'static str {
         Request::DeleteScan { .. } => "Requests deletion of the selected saved face scan.",
         Request::RemoveCameraGroup { .. } => {
             "Requests removal of the selected added camera with its scans and calibration; the primary camera is unchanged."
+        }
+        Request::RefreshScan { .. } => {
+            "Captures fresh scans and prunes the oldest scans on the selected profile."
+        }
+        Request::AddCameraGroup { .. } | Request::AddCameraGroupOn { .. } => {
+            "Enrolls the chosen secondary camera pair for this account."
         }
         Request::RenameProfile { .. } | Request::RenameScan { .. } => {
             "Requests a new name for the selected saved profile or scan; no new capture."
@@ -1798,6 +1984,37 @@ pub(super) fn map_camera_removed(resp: Response, group: &str) -> (bool, String) 
             e.replace(&format!("'{group}'"), "this added camera")
                 .replace(group, "this added camera"),
         ),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// Map `Request::RefreshScan` responses (generational scan replacement on a full
+/// 30-scan profile), preserving plain wording and older-daemon diagnostics.
+pub(super) fn map_refresh_scan(resp: Response) -> (bool, String) {
+    match resp {
+        Response::Enrolled {
+            profile,
+            added,
+            total,
+            ambient_lit,
+            ..
+        } => {
+            let mut msg = format!(
+                "refreshed {added} scan(s) for '{profile}' ({total} total); oldest scans pruned"
+            );
+            if ambient_lit.unwrap_or(0) > 0 {
+                msg.push_str(
+                    "; room light reached the IR sensor, so dark-room unlock is unverified",
+                );
+            }
+            (true, msg)
+        }
+        Response::Ok(m) => (true, m),
+        Response::Error(e) if e == "bad request" => (
+            false,
+            "generational scan refresh needs a newer irlumed; restart it after the upgrade".into(),
+        ),
+        Response::Error(e) => (false, e),
         _ => (false, unexpected_response()),
     }
 }

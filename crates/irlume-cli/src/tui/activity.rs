@@ -71,8 +71,13 @@ impl Deref for Activity {
 }
 
 impl Activity {
+    #[cfg(test)]
     pub(super) fn push(&mut self, icon: char, message: String) {
         self.push_at(icon, message, self.started.elapsed());
+    }
+
+    pub(super) fn push_at_instant(&mut self, icon: char, message: String, now: Instant) {
+        self.push_at(icon, message, now.saturating_duration_since(self.started));
     }
 
     fn push_at(&mut self, icon: char, message: String, elapsed: Duration) {
@@ -154,6 +159,43 @@ impl Activity {
 
     pub(super) fn following(&self) -> bool {
         self.view.borrow().anchor.is_none()
+    }
+
+    pub(super) fn scroll_metrics(&self) -> (usize, usize) {
+        let view = self.view.borrow();
+        (view.scroll, view.max_scroll)
+    }
+
+    pub(super) fn scroll_to(&self, target: usize) {
+        let mut view = self.view.borrow_mut();
+        let next = target.min(view.max_scroll);
+        if next == view.max_scroll {
+            view.anchor = None;
+        } else {
+            let mut remaining = next;
+            view.anchor = view.rows.iter().find_map(|(id, count)| {
+                if remaining < *count {
+                    let byte = id
+                        .checked_sub(self.discarded)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|index| *index < self.entries.len())
+                        .and_then(|index| {
+                            self.row_offsets(index, view.width).get(remaining).copied()
+                        })
+                        .unwrap_or(0);
+                    Some(Anchor {
+                        id: *id,
+                        byte,
+                        row: remaining,
+                        width: view.width,
+                    })
+                } else {
+                    remaining = remaining.saturating_sub(*count);
+                    None
+                }
+            });
+        }
+        view.scroll = next;
     }
 
     /// All detail uses the same ratatui wrapping for counting and rendering.

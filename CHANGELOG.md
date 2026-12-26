@@ -7,6 +7,24 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add SunplusIT `400x400` `YUYV` to `340x340` `L8` IR center cropping for
+  fd-verified `uvcvideo` cameras (`04f2:{b5ac,b5cf,b613,b615}` and
+  `5986:{2106,2117,211a,2123}`, `IRLUME_IR_SUNPLUS_CROP=0` rollback valve):
+  matching the identical `BIT1_CROP_YUY2_TO_L8` table in Lenovo
+  `SpITIRDmft64.dll` and HP `SpITIRMft64.dll`, strips the `30` px border from
+  all four sides (`x in 30..370`, `y in 30..370`, `160,000` to `115,600` luma
+  bytes) immediately after `YUYV` luma extraction and before
+  `V4L2_CID_CAMERA_SENSOR_ROTATION` orientation so decoded IR frames,
+  `irlume ir-setup` emitter-setup measurements, burst brightness and clipping
+  statistics, ambient subtraction, and flat-cross shadow snapshots operate on
+  active `340x340` image pixels while leaving non-`YUYV` and non-`400x400`
+  streams untouched, keeping raw `400x400` `YUYV` provenance validated
+  fail-closed by `Frame` construction and
+  `split_capture::frame_contract_fault`, and inverting `IrMetadataCrop` back
+  to raw `400x400` sensor coordinates when fitting or applying persisted
+  `IrToRgbRegistration` matrices across upgrades and
+  `IRLUME_IR_SUNPLUS_CROP=0` rollbacks.
+
 - Add proactive Round-1 native-IR UVC 1.50 Face-AE ROI for managed concurrent
   authentication and `Request::VerifyTest` (`IRLUME_IR_FACE_ROI_PROACTIVE=0`
   rollback valve, alongside master `IRLUME_IR_FACE_ROI=0`): on a clean

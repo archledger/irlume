@@ -704,7 +704,7 @@ struct CapturedScan {
     capture_binding: Option<irlume_core::storage::CameraBinding>,
 }
 
-// Stored registrations predate mount correction and trailing IR metadata
+// Stored registrations predate mount correction and pre-rotation IR sensor
 // cropping. Fit and apply them in raw uncropped, unrotated sensor coordinates.
 #[derive(Clone, Copy, Default)]
 struct PairSensorTransforms {
@@ -24957,6 +24957,261 @@ mod engine_tests {
                 assert!(
                     (actual - expected).abs() < 1e-5,
                     "rot={rot:?} matrix: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registration_preserves_raw_sensor_coordinates_across_sunplus_ir_crop_and_rotations() {
+        use irlume_camera::sunplus_ir_crop::{
+            SunplusCropId, CROPPED_HEIGHT, CROPPED_WIDTH, CROP_MARGIN_X, CROP_MARGIN_Y, RAW_HEIGHT,
+            RAW_WIDTH,
+        };
+
+        let crop = IrMetadataCrop::SunplusCenter400x400To340x340(
+            SunplusCropId::new(0x04F2, 0xB5AC).expect("allowlisted Sunplus ID"),
+        );
+
+        // Pre-crop enrollment on a 400x400 SunplusIT YUYV IR sensor paired with 640x480 RGB.
+        // Choose two face positions strictly inside the centered 340x340 region (30..370).
+        let make_scan_pair = |raw_ir_bbox: [f32; 4], raw_ir_lm: Landmarks5| {
+            // Known 2D similarity mapping raw normalized IR (x/400, y/400) -> RGB (x/640, y/480).
+            let affine = [1.04f32, 0.0, 0.03, 0.0, 1.04, -0.015];
+            let project_pt = |(ix, iy): (f32, f32)| -> (f32, f32) {
+                let u = ix / RAW_WIDTH as f32;
+                let v = iy / RAW_HEIGHT as f32;
+                (
+                    (affine[0] * u + affine[1] * v + affine[2]) * 640.0,
+                    (affine[3] * u + affine[4] * v + affine[5]) * 480.0,
+                )
+            };
+            let (rx0, ry0) = project_pt((raw_ir_bbox[0], raw_ir_bbox[1]));
+            let (rx1, ry1) = project_pt((raw_ir_bbox[2], raw_ir_bbox[3]));
+            let rgb = Detection {
+                bbox: [rx0, ry0, rx1, ry1],
+                landmarks: raw_ir_lm.map(project_pt),
+                score: 0.96,
+            };
+            let raw_ir = Detection {
+                bbox: raw_ir_bbox,
+                landmarks: raw_ir_lm,
+                score: 0.95,
+            };
+            (affine, rgb, raw_ir)
+        };
+
+        let (expected_affine, rgb_a, raw_ir_a) = make_scan_pair(
+            [98.0, 74.0, 268.0, 278.0],
+            [
+                (142.0, 132.0),
+                (224.0, 132.0),
+                (183.0, 176.0),
+                (152.0, 228.0),
+                (214.0, 228.0),
+            ],
+        );
+        let (_, rgb_b, raw_ir_b) = make_scan_pair(
+            [132.0, 108.0, 302.0, 312.0],
+            [
+                (176.0, 166.0),
+                (258.0, 166.0),
+                (217.0, 210.0),
+                (186.0, 262.0),
+                (248.0, 262.0),
+            ],
+        );
+
+        let wrap_scan = |obs: PairedNormLandmarks| CapturedScan {
+            rgb: vec![],
+            ir: None,
+            center_edge_ratio: 1.0,
+            brightness: 100.0,
+            pitch: 0.45,
+            ambient_share: None,
+            yaw: None,
+            rgb_brightness: None,
+            paired_landmarks: Some(obs),
+            capture_binding: None,
+        };
+
+        // Fit persisted registration as an existing pre-upgrade 400x400 enrollment.
+        let legacy_obs_a = normalized_paired_landmarks(
+            Some(&rgb_a),
+            (640, 480),
+            Some(&raw_ir_a),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy scan A");
+        let legacy_obs_b = normalized_paired_landmarks(
+            Some(&rgb_b),
+            (640, 480),
+            Some(&raw_ir_b),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy scan B");
+        let legacy_reg =
+            fit_registration_from_scans(&[wrap_scan(legacy_obs_a), wrap_scan(legacy_obs_b)])
+                .expect("legacy registration fits");
+        for (actual, expected) in legacy_reg.matrix.into_iter().zip(expected_affine) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        // Shift raw 400x400 pixel coordinates by (-30, -30) into pre-rotation
+        // center-cropped 340x340 coordinates, then apply CCW SensorRotation.
+        let crop_and_rotate_det = |rot: SensorRotation, det: &Detection| -> Detection {
+            let mx = CROP_MARGIN_X as f32;
+            let my = CROP_MARGIN_Y as f32;
+            let s = CROPPED_WIDTH as f32;
+            let map_pt = |(rx, ry): (f32, f32)| -> (f32, f32) {
+                let (x, y) = (rx - mx, ry - my);
+                match rot {
+                    SensorRotation::Deg0 => (x, y),
+                    SensorRotation::Deg90 => (y, s - x),
+                    SensorRotation::Deg180 => (s - x, s - y),
+                    SensorRotation::Deg270 => (s - y, x),
+                }
+            };
+            let [x0, y0, x1, y1] = det.bbox;
+            let corners = [
+                map_pt((x0, y0)),
+                map_pt((x1, y0)),
+                map_pt((x0, y1)),
+                map_pt((x1, y1)),
+            ];
+            let bx0 = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let by0 = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+            let bx1 = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let by1 = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            Detection {
+                bbox: [bx0, by0, bx1, by1],
+                landmarks: det.landmarks.map(map_pt),
+                score: det.score,
+            }
+        };
+
+        let legacy_geom = calibrated_geometry_for_pair(
+            Some(&legacy_reg),
+            Some(&rgb_a),
+            (640, 480),
+            Some(&raw_ir_a),
+            (RAW_WIDTH, RAW_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("legacy calibrated geometry");
+
+        // Sanity check: applying the legacy registration to cropped 340x340
+        // without uncropping shifts both X and Y coordinates materially.
+        let unrotated_cropped_a = crop_and_rotate_det(SensorRotation::Deg0, &raw_ir_a);
+        let unfixed_geom = calibrated_geometry_for_pair(
+            Some(&legacy_reg),
+            Some(&rgb_a),
+            (640, 480),
+            Some(&unrotated_cropped_a),
+            (CROPPED_WIDTH, CROPPED_HEIGHT),
+            PairSensorTransforms::default(),
+        )
+        .expect("unfixed calibrated geometry");
+        assert!((unfixed_geom.ir_bbox[0] - legacy_geom.ir_bbox[0]).abs() > 0.03);
+        assert!((unfixed_geom.ir_bbox[1] - legacy_geom.ir_bbox[1]).abs() > 0.04);
+
+        // After upgrading to center-cropped 340x340 IR frames, BOTH applying
+        // the legacy 400x400 registration AND fitting a fresh cropped
+        // registration (and rolling back via IRLUME_IR_SUNPLUS_CROP=0) must
+        // reproduce the exact raw-sensor coordinates across all four rotations.
+        for rot in [
+            SensorRotation::Deg0,
+            SensorRotation::Deg90,
+            SensorRotation::Deg180,
+            SensorRotation::Deg270,
+        ] {
+            let cropped_ir_a = crop_and_rotate_det(rot, &raw_ir_a);
+            let cropped_ir_b = crop_and_rotate_det(rot, &raw_ir_b);
+            let transforms = PairSensorTransforms {
+                rgb: SensorRotation::Deg0,
+                ir: rot,
+                ir_crop: crop,
+            };
+
+            let upgraded_geom = calibrated_geometry_for_pair(
+                Some(&legacy_reg),
+                Some(&rgb_a),
+                (640, 480),
+                Some(&cropped_ir_a),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("upgraded calibrated geometry");
+            for i in 0..4 {
+                assert!(
+                    (upgraded_geom.ir_bbox[i] - legacy_geom.ir_bbox[i]).abs() < 1e-6,
+                    "rot={rot:?} ir_bbox[{i}]: {} vs {}",
+                    upgraded_geom.ir_bbox[i],
+                    legacy_geom.ir_bbox[i]
+                );
+            }
+            assert_eq!(upgraded_geom.rgb_bbox, legacy_geom.rgb_bbox);
+
+            let cropped_obs_a = normalized_paired_landmarks(
+                Some(&rgb_a),
+                (640, 480),
+                Some(&cropped_ir_a),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("cropped scan A");
+            let cropped_obs_b = normalized_paired_landmarks(
+                Some(&rgb_b),
+                (640, 480),
+                Some(&cropped_ir_b),
+                (CROPPED_WIDTH, CROPPED_HEIGHT),
+                transforms,
+            )
+            .expect("cropped scan B");
+            let cropped_reg =
+                fit_registration_from_scans(&[wrap_scan(cropped_obs_a), wrap_scan(cropped_obs_b)])
+                    .expect("cropped registration fits");
+            for (actual, expected) in cropped_reg.matrix.into_iter().zip(legacy_reg.matrix) {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "rot={rot:?} matrix: {actual} vs {expected}"
+                );
+            }
+
+            // Rollback compatibility: a registration fitted while cropped
+            // applies cleanly to raw uncropped 400x400 frames under
+            // IRLUME_IR_SUNPLUS_CROP=0.
+            let rollback_geom = calibrated_geometry_for_pair(
+                Some(&cropped_reg),
+                Some(&rgb_a),
+                (640, 480),
+                Some(&raw_ir_a),
+                (RAW_WIDTH, RAW_HEIGHT),
+                PairSensorTransforms::default(),
+            )
+            .expect("rollback calibrated geometry");
+            for i in 0..4 {
+                assert!(
+                    (rollback_geom.ir_bbox[i] - legacy_geom.ir_bbox[i]).abs() < 1e-6,
+                    "rot={rot:?} rollback ir_bbox[{i}]"
+                );
+            }
+            for (actual, expected) in rollback_geom
+                .ir_to_rgb_affine
+                .into_iter()
+                .zip(legacy_geom.ir_to_rgb_affine)
+            {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "rot={rot:?} rollback affine: {actual} vs {expected}"
                 );
             }
         }

@@ -1457,7 +1457,9 @@ fn wave2_review_faces_context_menu_confirms_camera_ops_and_clears_f6_and_filter_
     assert!(app.faces_expanded.contains("main"));
     assert!(app.confirm.is_none());
 
-    // "Improve Recognition (add scans)…" routes through ConfirmAct::ImproveProfile.
+    // "Improve Recognition (add scans)…" routes through ConfirmAct::ImproveProfile
+    // bound to the observed profile_generation.
+    app.profile_generation = Some([3; 16]);
     app.open_page_context_menu(PageRowHit::FaceRow(0), 20, 10);
     let improve_idx = app
         .page_context_menu
@@ -1465,15 +1467,57 @@ fn wave2_review_faces_context_menu_confirms_camera_ops_and_clears_f6_and_filter_
         .unwrap()
         .items
         .iter()
-        .position(|i| matches!(i.action, widgets::context_menu::PageContextAction::ConfirmImproveProfile(_)))
+        .position(|i| {
+            matches!(
+                i.action,
+                widgets::context_menu::PageContextAction::ConfirmImproveProfile { .. }
+            )
+        })
         .expect("ConfirmImproveProfile menu item");
     app.execute_page_context_menu_item(improve_idx);
-    assert!(app.enroll.is_none(), "context menu must not open camera before confirmation");
+    assert!(
+        app.enroll.is_none(),
+        "context menu must not open camera before confirmation"
+    );
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::ImproveProfile(ref p))) if p == "main"
+        Some((_, _, ConfirmAct::ImproveProfile { ref profile, generation }))
+            if profile == "main" && generation == Some([3; 16])
     ));
-    app.confirm = None;
+
+    // If profile_generation shifts before confirming [y], refuse without starting enroll.
+    app.profile_generation = Some([4; 16]);
+    app.on_key(KeyCode::Char('y'));
+    assert!(
+        app.enroll.is_none(),
+        "stale profile_generation at confirm time must not start enrollment"
+    );
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|e| e.contains("face store changed")),
+        "expected stale face store error, got {:?}",
+        app.error
+    );
+    app.error = None;
+
+    // If profile_generation shifts while the context menu itself is open, refuse
+    // before opening the confirmation modal.
+    app.open_page_context_menu(PageRowHit::FaceRow(0), 20, 10);
+    app.profile_generation = Some([5; 16]);
+    app.execute_page_context_menu_item(improve_idx);
+    assert!(
+        app.confirm.is_none() && app.enroll.is_none(),
+        "stale profile_generation while context menu open must not open confirm or enroll"
+    );
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|e| e.contains("face store changed")),
+        "expected stale face store error, got {:?}",
+        app.error
+    );
+    app.error = None;
 
     // "Test Recognition (RGB)…" routes through ConfirmAct::TestRecognition.
     app.open_page_context_menu(PageRowHit::FaceRow(0), 20, 10);

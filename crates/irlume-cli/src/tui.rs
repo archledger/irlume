@@ -884,8 +884,12 @@ enum ConfirmAct {
     Sus(Suspend),
     CameraQualification,
     InspectV4l2,
-    /// Confirmed camera-opening scan improvement for an existing face profile.
-    ImproveProfile(String),
+    /// Confirmed camera-opening scan improvement for an existing face profile,
+    /// bound to the `profile_generation` observed when the menu opened.
+    ImproveProfile {
+        profile: String,
+        generation: Option<[u8; 16]>,
+    },
     /// Confirmed RGB face recognition test from a context menu.
     TestRecognition,
     /// Confirm leaving the TUI while a daemon task or guided enrollment is active.

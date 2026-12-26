@@ -22,8 +22,12 @@ pub(in crate::tui) enum PageContextAction {
     TriggerKey(char),
     /// Open or expand details (`Enter`), which never mutates.
     OpenDetails,
-    /// Open a confirmation dialog before engaging the camera to add scans.
-    ConfirmImproveProfile(String),
+    /// Open a confirmation dialog before engaging the camera to add scans,
+    /// bound to the `profile_generation` observed when the menu opened.
+    ConfirmImproveProfile {
+        profile: String,
+        generation: Option<[u8; 16]>,
+    },
     /// Open a confirmation dialog before engaging the camera for RGB recognition test.
     ConfirmTestRecognition,
     /// Copy a read-only CLI command via gated OSC 52, with Activity + toast fallback.
@@ -55,11 +59,14 @@ impl PageContextMenuItem {
         }
     }
 
-    pub(in crate::tui) fn confirm_improve(profile: String) -> Self {
+    pub(in crate::tui) fn confirm_improve(profile: String, generation: Option<[u8; 16]>) -> Self {
         Self {
             label: "Improve Recognition (add scans)…".into(),
             shortcut_hint: Some("a"),
-            action: PageContextAction::ConfirmImproveProfile(profile),
+            action: PageContextAction::ConfirmImproveProfile {
+                profile,
+                generation,
+            },
         }
     }
 

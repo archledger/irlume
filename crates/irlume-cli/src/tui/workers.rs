@@ -453,6 +453,9 @@ impl App {
                             self.selected_profile_identity = None;
                             self.faces_expanded.clear();
                             self.faces_expanded_parked = None;
+                            if self.screen == SC_PROFILES {
+                                self.page_context_menu = None;
+                            }
                         }
                         let selected = self.selected_profile_identity.take().or_else(|| {
                             (self.profiles_loaded || !self.profiles.is_empty()).then(|| {

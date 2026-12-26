@@ -537,7 +537,7 @@ impl App {
                         && matches!(
                             &act,
                             ConfirmAct::Sus(Suspend::EnrollAddCamera(..))
-                                | ConfirmAct::ImproveProfile(_)
+                                | ConfirmAct::ImproveProfile { .. }
                                 | ConfirmAct::TestRecognition
                         )
                     {
@@ -613,7 +613,18 @@ impl App {
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
                         ConfirmAct::CameraQualification => self.refresh_qualification(),
                         ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
-                        ConfirmAct::ImproveProfile(profile) => self.start_enroll(Some(profile)),
+                        ConfirmAct::ImproveProfile {
+                            profile,
+                            generation,
+                        } => {
+                            if generation != self.profile_generation {
+                                self.set_error(
+                                    "The face store changed while the confirmation was open. Refresh Faces and try again.",
+                                );
+                            } else {
+                                self.start_enroll(Some(profile));
+                            }
+                        }
                         ConfirmAct::TestRecognition => self.test_recognition(),
                     }
                 }
@@ -3323,7 +3334,10 @@ impl App {
                         let full = self.profiles[pi].scans.len() >= MAX_SCANS_PER_PROFILE;
                         let mut items = vec![
                             PageContextMenuItem::details("Show or Hide Scans"),
-                            PageContextMenuItem::confirm_improve(name.clone()),
+                            PageContextMenuItem::confirm_improve(
+                                name.clone(),
+                                self.profile_generation,
+                            ),
                             PageContextMenuItem::key(
                                 if full {
                                     "Refresh Oldest Scans (at 30-scan cap)…"
@@ -3480,7 +3494,16 @@ impl App {
         match &item.action {
             PageContextAction::TriggerKey(ch) => self.on_key(KeyCode::Char(*ch)),
             PageContextAction::OpenDetails => self.on_key(KeyCode::Enter),
-            PageContextAction::ConfirmImproveProfile(profile) => {
+            PageContextAction::ConfirmImproveProfile {
+                profile,
+                generation,
+            } => {
+                if *generation != self.profile_generation {
+                    self.set_error(
+                        "The face store changed while the menu was open. Refresh Faces and try again.",
+                    );
+                    return;
+                }
                 if self.capture_blocked() {
                     self.set_error(crate::CAPTURE_BLOCKED);
                     return;
@@ -3491,7 +3514,10 @@ impl App {
                          This engages the camera to capture up to {ADD_SCANS} additional scans for this profile. OS approval is required for non-root users."
                     ),
                     "Add scans",
-                    ConfirmAct::ImproveProfile(profile.clone()),
+                    ConfirmAct::ImproveProfile {
+                        profile: profile.clone(),
+                        generation: *generation,
+                    },
                 ));
             }
             PageContextAction::ConfirmTestRecognition => {

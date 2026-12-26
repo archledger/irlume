@@ -111,6 +111,17 @@ SYSTEM INTEGRATION
   auth consent required         require confirmation (default; sudo)
   auth consent hands-free --yes skip the keyword at privileged prompts (sudo;
                         machine-wide opt-in). Login/lock behavior is separate.
+  config list [--section <all|camera|settings>] [--json]
+                        list registered settings.conf keys, effective values,
+                        sources, and env overrides (queries irlumed first)
+  config get <key> [--json]
+                        show one setting's value, source, default, and apply mode
+  config set <key> <value> [--yes]
+                        save one validated setting to settings.conf (sudo;
+                        --yes required for security-impacting changes)
+  config reset [<key> | --section <camera|settings> | --all] [--yes]
+                        remove saved setting(s) from settings.conf to restore
+                        built-in defaults (sudo; --yes for hardening/bulk reset)
   biopolicy <on|off|status>       opt-in operation-class gate: restrict which
                         services a face may satisfy (advanced; password unaffected)
   update [--check|-n]             update via the channel this was installed from
@@ -122,10 +133,10 @@ SYSTEM INTEGRATION
   version                         print the installed irlume version
 
 MACHINE-READABLE OUTPUT (for desktop integrations; see docs/reference/INTEGRATION.md)
-  --json                on version, status, doctor, support-report, profiles list, models list,
-                        camera census, camera diagnostics, login status, login plan/apply/
-                        verify/rollback: one line of JSON on stdout, stable check ids and error
-                        codes, nothing else printed
+  --json                on version, status, doctor, support-report, config list, config get <key>,
+                        profiles list, models list, camera census, camera diagnostics, login status,
+                        login plan/apply/verify/rollback: one line of JSON on stdout, stable check
+                        ids and error codes, nothing else printed
   auth test --events=jsonl [--guidance | --guidance=detailed] [--user USER]
                         streams one JSON document per line once started;
                         a refusal before streaming is one JSON error document

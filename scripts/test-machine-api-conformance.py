@@ -833,6 +833,107 @@ class ContractTests(unittest.TestCase):
                 bad["data"]["entries"][0].update(bad_patch)
                 self.assertTrue(validate_strict(bad))
 
+    def test_config_list_and_get_strict_schema_shapes(self):
+        self.assertIn("config-list-json", CONFORMANCE.CAPABILITY_COMMANDS)
+        self.assertIn("config-get-json", CONFORMANCE.CAPABILITY_COMMANDS)
+        validate_strict, strict_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_strict, strict_note)
+        self.assertIsNotNone(validate_open, open_note)
+
+        sample_setting = {
+            "key": "rgb_blc",
+            "section": "camera",
+            "category": "camera_rgb",
+            "value_kind": "bool",
+            "apply_mode": "live",
+            "safety": "standard",
+            "env_var": "IRLUME_RGB_BLC",
+            "active_env_var": "IRLUME_RGB_BLC",
+            "source": "env_override",
+            "effective_value": "0",
+            "file_invalid": True,
+            "default_value": "1",
+            "env_overridden": True,
+            "fail_closed": False,
+        }
+        minimal_setting = {
+            "key": "grace_ms",
+            "section": "settings",
+            "category": "performance_cache",
+            "value_kind": "bounded_u64",
+            "apply_mode": "live",
+            "safety": "standard",
+            "source": "default",
+            "env_overridden": False,
+            "fail_closed": False,
+        }
+        list_doc = {
+            "contract_version": 1,
+            "engine_version": "0.20.0",
+            "command": "config.list",
+            "ok": True,
+            "data": {
+                "origin": "daemon",
+                "file_state": "readable",
+                "section": "all",
+                "settings": [sample_setting, minimal_setting],
+            },
+        }
+        get_doc = {
+            "contract_version": 1,
+            "engine_version": "0.20.0",
+            "command": "config.get",
+            "ok": True,
+            "data": {
+                "origin": "local_older_daemon",
+                "file_state": "absent",
+                "setting": sample_setting,
+            },
+        }
+        self.assertEqual(validate_strict(list_doc), [])
+        self.assertEqual(validate_strict(get_doc), [])
+        self.assertEqual(CONFORMANCE.forbidden_paths(list_doc, "config-list-json"), [])
+        self.assertEqual(CONFORMANCE.forbidden_paths(get_doc, "config-get-json"), [])
+
+        # Published schema allows additive Contract 1 fields; --strict rejects them.
+        additive_list = copy.deepcopy(list_doc)
+        additive_list["data"]["settings"][0]["future_field"] = True
+        self.assertEqual(validate_open(additive_list), [])
+        self.assertTrue(validate_strict(additive_list))
+
+        additive_get = copy.deepcopy(get_doc)
+        additive_get["data"]["future_meta"] = "ok"
+        self.assertEqual(validate_open(additive_get), [])
+        self.assertTrue(validate_strict(additive_get))
+
+        # Invalid enums, missing required fields, and bad types fail --strict.
+        for bad_list in (
+            {**list_doc, "data": {**list_doc["data"], "origin": "bogus"}},
+            {**list_doc, "data": {**list_doc["data"], "section": "bogus"}},
+            {**list_doc, "data": {**list_doc["data"], "file_state": "corrupt"}},
+            {
+                **list_doc,
+                "data": {
+                    **list_doc["data"],
+                    "settings": [{**sample_setting, "file_invalid": "yes"}],
+                },
+            },
+            {
+                **list_doc,
+                "data": {
+                    **list_doc["data"],
+                    "settings": [{**sample_setting, "source": "mystery"}],
+                },
+            },
+        ):
+            with self.subTest(bad_list=bad_list):
+                self.assertTrue(validate_strict(bad_list))
+
 
 if __name__ == "__main__":
     unittest.main()

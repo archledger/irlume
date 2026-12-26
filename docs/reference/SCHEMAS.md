@@ -8,7 +8,7 @@ the current doctor check ID registry.
 ## Machine API envelope
 
 [machine-api-v1.schema.json](../../schemas/machine-api-v1.schema.json)
-<!-- canonical JSON sha256: b3185e1a9ebf2bbdbd9b36fa7d889ea2cb21b715a77c09f7aedb4cc4aad5a6e4 -->
+<!-- canonical JSON sha256: d13365b65a26d47640e70ff8cb15b10847014ee5e4fc016d7f541092914ab8ee -->
 
 | Field | Unconditionally required | Schema |
 |---|---|---|
@@ -42,6 +42,8 @@ the current doctor check ID registry.
 | `login.plan` | `#/$defs/loginPlanData` |
 | `login.apply` | `#/$defs/loginApplyData` |
 | `support-report` | `#/$defs/supportReportData` |
+| `config.list` | `#/$defs/configListData` |
+| `config.get` | `#/$defs/configGetData` |
 
 ## Doctor payload
 

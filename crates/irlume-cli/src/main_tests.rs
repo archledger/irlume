@@ -2253,6 +2253,15 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
         detail.contains("suppressed by IRLUME_PROFILE_RGB_FORMAT=0"),
         "{detail}"
     );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
+        &suppressed,
+        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("suppressed by settings.conf profile_rgb_format=ignore"),
+        "{detail}"
+    );
 
     // Bus-speed mismatch (whole Mbps, fractional Mbps, unknown speed) and BRIO quirk preservation.
     let mismatch = CameraProfilesSummary {
@@ -2355,6 +2364,26 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     assert_eq!(state, State::Info);
     assert!(
         detail.contains("IRLUME_PROFILE_RGB_FORMAT=0 (schema v2 preferred_rgb_format disabled)"),
+        "{detail}"
+    );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
+        &no_match_off,
+        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains("no matching profile; settings.conf profile_rgb_format=ignore"),
+        "{detail}"
+    );
+    let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
+        &none_off,
+        crate::doctor::ProfileRgbFormatDisableReason::SettingsConf,
+    );
+    assert_eq!(state, State::Info);
+    assert!(
+        detail.contains(
+            "settings.conf profile_rgb_format=ignore (schema v2 preferred_rgb_format disabled)"
+        ),
         "{detail}"
     );
 

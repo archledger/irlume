@@ -419,16 +419,10 @@ fn verify_models(paths: [&str; 4], adapter: &str) -> irlume_common::Result<CoreM
     verify_models_with_cache_config(paths, adapter, default_cfg.as_ref())
 }
 
-/// Host-local prepacked ONNX model cache kill switch (ADR-0047). Off via
-/// `IRLUME_MODEL_CACHE=0` or `model_cache=0` in settings.conf; on by default.
+/// Host-local prepacked ONNX model cache kill switch (ADR-0047). Precedence:
+/// `IRLUME_MODEL_CACHE` > `model_cache` in `settings.conf` > on by default.
 fn model_cache_enabled() -> bool {
-    !matches!(
-        std::env::var("IRLUME_MODEL_CACHE").ok().as_deref(),
-        Some(v) if irlume_common::config::falsy(v)
-    ) && !matches!(
-        irlume_common::config::read_kv("settings.conf", "model_cache").as_deref(),
-        Some(v) if irlume_common::config::falsy(v)
-    )
+    irlume_common::settings::model_cache_enabled()
 }
 
 /// Per-build ONNX prepacked cache context and status accumulator (ADR-0047).
@@ -2680,32 +2674,15 @@ fn env_or(key: &str, default: &str) -> String {
 /// turn on via `IRLUME_ENFORCE_BIOPOLICY=1` or `enforce_biopolicy=1` in
 /// `/etc/irlume/settings.conf`. When off, behaviour is unchanged.
 fn biopolicy_enforced() -> bool {
-    // The SHARED `truthy`, not a local copy. The copy here matched lowercase
-    // literals against a trimmed value, so `enforce_biopolicy=YES` read as off
-    // while `credential_release_challenge=YES` read as on: one operator spelling,
-    // two answers, and the one that silently lost was a gate somebody had asked
-    // for. Every other key in this file's config already uses the shared reader.
-    use irlume_common::config::truthy;
-    if let Ok(v) = std::env::var("IRLUME_ENFORCE_BIOPOLICY") {
-        return truthy(&v);
-    }
-    irlume_common::config::read_kv("settings.conf", "enforce_biopolicy")
-        .map(|v| truthy(&v))
-        .unwrap_or(false)
+    irlume_common::settings::enforce_biopolicy_enabled()
 }
 
-/// `forbid_external_cameras` (env `IRLUME_FORBID_EXTERNAL_CAMERAS` wins, same
-/// shape as biopolicy): only `removable: fixed` cameras may authenticate.
-/// Pushed into irlume-camera before capture; refresh sites mirror biopolicy's.
+/// `forbid_external_cameras` (env `IRLUME_CAMERA_REQUIRE_FIXED=1`, then
+/// `IRLUME_FORBID_EXTERNAL_CAMERAS`, then `settings.conf`, failing closed on an
+/// unreadable file): only `removable: fixed` cameras may authenticate. Pushed
+/// into irlume-camera before capture; refresh sites mirror biopolicy's.
 fn forbid_external_cameras() -> bool {
-    use irlume_common::config::truthy;
-    let on = if let Ok(v) = std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS") {
-        truthy(&v)
-    } else {
-        irlume_common::config::read_kv("settings.conf", "forbid_external_cameras")
-            .map(|v| truthy(&v))
-            .unwrap_or(false)
-    };
+    let on = irlume_common::settings::forbid_external_cameras_enabled();
     irlume_auth::set_forbid_external_cameras(on);
     on
 }
@@ -5108,6 +5085,9 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
         Request::PreferencesStatus => {
             Response::PreferencesStatus(irlume_common::PreferencesState::observe())
         }
+        Request::SettingsStatus => {
+            Response::SettingsStatus(irlume_common::SettingsSnapshot::observe())
+        }
         Request::FaceSensorStatus { user } => Response::FaceSensorStatus {
             policy: irlume_common::config::observe_face_sensor_policy(),
             ir_readiness: user.map(|_| irlume_common::IrOnlyReadiness::Unavailable),
@@ -5364,6 +5344,7 @@ fn serve_peer_until(
                     | Request::SupportSnapshot { .. }
                     | Request::FaceSensorStatus { .. }
                     | Request::PreferencesStatus
+                    | Request::SettingsStatus
                     | Request::BackendStatus
                     | Request::SealedStorage
                     | Request::LastAttempts { .. }
@@ -6192,6 +6173,7 @@ fn posture(req: &Request) -> RequestPosture<'_> {
         // work.
         Ping
         | PreferencesStatus
+        | SettingsStatus
         | BackendStatus
         | SealedStorage
         | Health
@@ -7852,6 +7834,9 @@ fn dispatch_status_with_diagnostics(
         Request::PreferencesStatus => {
             Response::PreferencesStatus(irlume_common::PreferencesState::observe())
         }
+        Request::SettingsStatus => {
+            Response::SettingsStatus(irlume_common::SettingsSnapshot::observe())
+        }
         // Only directory storage is reported, with no envelope reads or
         // account input. Any local peer may inspect these system facts.
         Request::SealedStorage => {
@@ -8994,6 +8979,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | SetCamerasIfCurrent { .. }
         | FaceSensorStatus { .. }
         | PreferencesStatus
+        | SettingsStatus
         | BackendStatus
         | SealedStorage
         | TpmReadiness
@@ -10350,6 +10336,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::LastAttempts { .. } => "LastAttempts",
         Request::IdentifyFor { .. } => "IdentifyFor",
         Request::PreferencesStatus => "PreferencesStatus",
+        Request::SettingsStatus => "SettingsStatus",
         Request::BackendStatus => "BackendStatus",
         Request::SelfTest { .. } => "SelfTest",
         Request::ListCameras => "ListCameras",
@@ -11270,6 +11257,7 @@ fn dispatch_after_authorization(
         | Request::Health
         | Request::FaceSensorStatus { user: None }
         | Request::PreferencesStatus
+        | Request::SettingsStatus
         | Request::BackendStatus
         | Request::SealedStorage
         | Request::LastAttempts { .. }
@@ -15117,6 +15105,12 @@ mod tests {
             !model_cache_enabled(),
             "settings.conf model_cache=0 disables"
         );
+        std::env::set_var("IRLUME_MODEL_CACHE", "1");
+        assert!(
+            model_cache_enabled(),
+            "IRLUME_MODEL_CACHE=1 overrides settings.conf model_cache=0"
+        );
+        std::env::remove_var("IRLUME_MODEL_CACHE");
         std::fs::write(sb.dir.join("config/settings.conf"), "model_cache=1\n").unwrap();
         assert!(model_cache_enabled(), "settings.conf model_cache=1 enables");
     }
@@ -17653,6 +17647,7 @@ mod tests {
         LastAttempts => Request::LastAttempts { user: u() },
         IdentifyFor => Request::IdentifyFor { user: u() },
         PreferencesStatus => Request::PreferencesStatus,
+        SettingsStatus => Request::SettingsStatus,
         BackendStatus => Request::BackendStatus,
         SealedStorage => Request::SealedStorage,
         TpmReadiness => Request::TpmReadiness,
@@ -17805,7 +17800,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 70, "one sample per Request variant");
+        assert_eq!(samples.len(), 71, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }
@@ -22835,6 +22830,59 @@ mod tests {
     }
 
     #[test]
+    fn settings_status_is_non_secret_camera_free_and_available_during_startup() {
+        let _guard = env_lock();
+        let sb = sandbox("settings-status");
+        std::fs::write(
+            sb.dir.join("config/settings.conf"),
+            "rgb_blc=0\ngrace_ms=7500\nface_sensor_policy=invalid_raw_text\n",
+        )
+        .unwrap();
+        let expected = irlume_common::SettingsSnapshot::observe();
+        assert_eq!(expected.settings.len(), irlume_common::ALL_SETTINGS.len());
+        assert!(matches!(
+            arbiter::classify(&Request::SettingsStatus),
+            arbiter::Class::Status
+        ));
+        let response = dispatch_status(&Request::SettingsStatus, &peer(65534)).unwrap();
+        assert!(matches!(response, Response::SettingsStatus(ref snap) if *snap == expected));
+
+        // Must answer during startup (ready == false) for an explicit non-root
+        // peer without touching cameras or engine.
+        let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        let diagnostic_state = diagnostics::DiagnosticState::default();
+        let response = with_serve_as_peer_and_diagnostics(
+            &arbiter,
+            &ready,
+            &diagnostic_state,
+            peer(65534),
+            |ours| {
+                writeln!(
+                    &*ours,
+                    "{}",
+                    serde_json::to_string(&Request::SettingsStatus).unwrap()
+                )
+                .unwrap();
+                let mut line = String::new();
+                BufReader::new(ours).read_line(&mut line).unwrap();
+                serde_json::from_str::<Response>(&line).unwrap()
+            },
+        );
+        arbiter.close();
+        assert!(matches!(response, Response::SettingsStatus(ref snap) if *snap == expected));
+
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(
+            !wire.contains("invalid_raw_text")
+                && !wire.contains("/dev/")
+                && !wire.contains("/etc/")
+                && !wire.contains(&sb.dir.display().to_string()),
+            "SettingsStatus must never leak raw invalid values or host paths: {wire}"
+        );
+    }
+
+    #[test]
     fn sensor_policy_status_is_camera_free_and_preflight_cannot_claim_ready() {
         let _guard = env_lock();
         let sandbox = sandbox("sensor-status");
@@ -24214,6 +24262,67 @@ mod tests {
         std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
         std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forbid_external_cameras_and_biopolicy_share_settings_registry_and_fail_closed_parity() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let _g = env_lock();
+        let sb = sandbox("policy-parity");
+        let prev_forbid = std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        let prev_legacy = std::env::var_os("IRLUME_CAMERA_REQUIRE_FIXED");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        // Absent settings.conf -> both default off.
+        assert!(!forbid_external_cameras());
+        assert!(!biopolicy_enforced());
+
+        // settings.conf enables both.
+        std::fs::write(
+            sb.dir.join("config/settings.conf"),
+            "forbid_external_cameras=1\nenforce_biopolicy=1\n",
+        )
+        .unwrap();
+        assert!(forbid_external_cameras());
+        assert!(biopolicy_enforced());
+
+        // Non-UTF-8 env var must NOT silently downgrade saved settings.conf=1.
+        let bad = std::ffi::OsString::from_vec(vec![0xff]);
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", &bad);
+        std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &bad);
+        assert!(forbid_external_cameras());
+        assert!(biopolicy_enforced());
+        // Explicit UTF-8 "0" still overrides settings.conf=1 cleanly.
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
+        std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "0");
+        assert!(!forbid_external_cameras());
+        assert!(!biopolicy_enforced());
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        // Unreadable settings.conf -> forbid_external_cameras fails closed (true),
+        // biopolicy_enforced stays off (false).
+        std::fs::remove_file(sb.dir.join("config/settings.conf")).unwrap();
+        std::fs::create_dir(sb.dir.join("config/settings.conf")).unwrap();
+        assert!(forbid_external_cameras());
+        assert!(!biopolicy_enforced());
+
+        // Restore camera process-wide flag and env vars.
+        irlume_auth::set_forbid_external_cameras(false);
+        for (name, prev) in [
+            ("IRLUME_FORBID_EXTERNAL_CAMERAS", prev_forbid),
+            ("IRLUME_CAMERA_REQUIRE_FIXED", prev_legacy),
+            ("IRLUME_ENFORCE_BIOPOLICY", prev_bio),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     #[test]

@@ -7,6 +7,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add a single typed `/etc/irlume/settings.conf` registry
+  (`irlume-common::settings`) covering the 20 shipped camera-control,
+  security, grace-window, and model-cache settings with atomic `remove_kv` /
+  `remove_kvs` helpers that preserve comments and unrelated keys while
+  refusing unreadable files and dangling symlinks; route live readers in
+  `irlume-camera`, `irlume-auth`, and `irlume-daemon` through the shared
+  `IRLUME_*` env > `settings.conf` > default precedence; add additive,
+  non-secret `Request::SettingsStatus` /
+  `Response::SettingsStatus(SettingsSnapshot)` daemon observation IPC
+  (available during startup with automatic fallback on older or unreachable
+  daemons); and add the symmetric `irlume config list|get|set|reset` CLI with
+  `--section`, `--json` (Machine API Contract 1), `--yes` security
+  confirmation gates, `face_sensor_policy` gate parity with `irlume auth
+  sensor`, NixOS read-only symlink refusal, env-override warnings, and
+  restart guidance.
+
 - Add adaptive TUI theming, modal elevation, and stacked toasts in
   `irlume tui`: add a startup DA1-fenced OSC 11 background polarity probe
   with `$COLORFGBG` fallback (skipped under `NO_COLOR=1`, `--high-contrast`,

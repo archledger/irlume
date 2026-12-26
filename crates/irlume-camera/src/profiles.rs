@@ -52,12 +52,11 @@ pub fn profile_rgb_format_enabled_from_env(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
-/// Whether schema v2 `[capture].preferred_rgb_format` is enabled in the
-/// current process environment (`IRLUME_PROFILE_RGB_FORMAT != "0"`).
+/// Whether schema v2 `[capture].preferred_rgb_format` is enabled
+/// (`IRLUME_PROFILE_RGB_FORMAT` > `settings.conf` `profile_rgb_format` > `auto`).
 #[must_use]
 pub fn profile_rgb_format_enabled() -> bool {
-    let value = std::env::var(PROFILE_RGB_FORMAT_ENV).ok();
-    profile_rgb_format_enabled_from_env(value.as_deref())
+    irlume_common::settings::profile_rgb_format_enabled()
 }
 
 /// Upper bound on one profile file.
@@ -1557,6 +1556,7 @@ mod tests {
     #[test]
     fn profile_rgb_format_enabled_reads_process_env_under_lock() {
         let _lock = crate::testenv::env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
         let _unset = crate::testenv::EnvGuard::unset(PROFILE_RGB_FORMAT_ENV);
         assert!(profile_rgb_format_enabled());
         let _off = crate::testenv::EnvGuard::set(PROFILE_RGB_FORMAT_ENV, "0");
@@ -1567,5 +1567,26 @@ mod tests {
         assert!(profile_rgb_format_enabled());
         let _other = crate::testenv::EnvGuard::set(PROFILE_RGB_FORMAT_ENV, "false");
         assert!(profile_rgb_format_enabled());
+    }
+
+    #[test]
+    fn profile_rgb_format_reads_settings_conf_live_with_env_precedence() {
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-profile-rgb-fmt-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = crate::testenv::EnvGuard::set("IRLUME_CONFIG_DIR", dir.to_str().unwrap());
+        let _unset = crate::testenv::EnvGuard::unset(PROFILE_RGB_FORMAT_ENV);
+
+        std::fs::write(dir.join("settings.conf"), "profile_rgb_format=ignore\n").unwrap();
+        assert!(!profile_rgb_format_enabled());
+
+        let _env_auto = crate::testenv::EnvGuard::set(PROFILE_RGB_FORMAT_ENV, "1");
+        assert!(profile_rgb_format_enabled());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

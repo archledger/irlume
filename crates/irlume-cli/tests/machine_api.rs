@@ -37,7 +37,9 @@ fn version_json_is_one_machine_document() {
             "models-list-json",
             "camera-diagnostics",
             "camera-census",
-            "support-report-json"
+            "support-report-json",
+            "config-list-json",
+            "config-get-json"
         ])
     );
 }
@@ -2391,4 +2393,184 @@ fn camera_diagnostics_json_and_human_surface_additive_rgb_controls_and_survive_o
     );
     assert!(!legacy_human.contains("/dev/video"));
     assert!(!legacy_human.contains('\u{2014}'));
+}
+
+#[test]
+fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contracts() {
+    let root = std::env::temp_dir().join(format!("irlume-config-machine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg_dir = root.join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("settings.conf"), "rgb_blc=0\ngrace_ms=7000\n").unwrap();
+
+    let run_machine = |argv: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(argv)
+            .env("IRLUME_SOCKET", root.join("no-daemon.sock"))
+            .env("IRLUME_CONFIG_DIR", &cfg_dir)
+            .env_remove("IRLUME_RGB_BLC")
+            .env_remove("IRLUME_GRACE_MS")
+            .output()
+            .expect("run irlume")
+    };
+
+    // 1. `config list --json` (default contract 1) and explicit `--contract 1` + `--section`.
+    for (argv, expected_section, expected_len) in [
+        (vec!["config", "list", "--json"], "all", 20usize),
+        (
+            vec!["config", "list", "--json", "--contract", "1"],
+            "all",
+            20usize,
+        ),
+        (
+            vec![
+                "config",
+                "list",
+                "--section",
+                "camera",
+                "--json",
+                "--contract",
+                "1",
+            ],
+            "camera",
+            13usize,
+        ),
+        (
+            vec![
+                "config",
+                "--contract",
+                "1",
+                "list",
+                "--section=settings",
+                "--json",
+            ],
+            "settings",
+            7usize,
+        ),
+    ] {
+        let out = run_machine(&argv);
+        assert!(
+            out.status.success(),
+            "argv={argv:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "argv={argv:?}");
+        assert_eq!(
+            out.stdout.iter().filter(|&&b| b == b'\n').count(),
+            1,
+            "argv={argv:?}"
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["contract_version"], 1);
+        assert_eq!(doc["command"], "config.list");
+        assert_eq!(doc["ok"], true);
+        assert!(doc.get("error").is_none());
+        assert_eq!(doc["data"]["origin"], "local_daemon_unavailable");
+        assert_eq!(doc["data"]["file_state"], "readable");
+        assert_eq!(doc["data"]["section"], expected_section);
+        assert_eq!(
+            doc["data"]["settings"].as_array().unwrap().len(),
+            expected_len
+        );
+    }
+
+    // 2. `config get <key> --json` (omitted contract and explicit `--contract 1`).
+    for argv in [
+        vec!["config", "get", "rgb_blc", "--json"],
+        vec!["config", "get", "rgb_blc", "--json", "--contract", "1"],
+        vec!["config", "--contract", "1", "get", "rgb_blc", "--json"],
+    ] {
+        let out = run_machine(&argv);
+        assert!(
+            out.status.success(),
+            "argv={argv:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "argv={argv:?}");
+        assert_eq!(out.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["contract_version"], 1);
+        assert_eq!(doc["command"], "config.get");
+        assert_eq!(doc["ok"], true);
+        assert!(doc.get("error").is_none());
+        assert_eq!(doc["data"]["origin"], "local_daemon_unavailable");
+        assert_eq!(doc["data"]["file_state"], "readable");
+        assert_eq!(doc["data"]["setting"]["key"], "rgb_blc");
+        assert_eq!(doc["data"]["setting"]["source"], "file");
+        assert_eq!(doc["data"]["setting"]["effective_value"], "0");
+    }
+
+    // 3. Unsupported contracts and invalid usage emit structured Contract 1 errors with empty stderr.
+    for (argv, expected_cmd, expected_code) in [
+        (
+            vec!["config", "list", "--json", "--contract", "99"],
+            "config.list",
+            "unsupported-contract",
+        ),
+        (
+            vec!["config", "--contract", "99", "list", "--json"],
+            "config.list",
+            "unsupported-contract",
+        ),
+        (
+            vec!["config", "get", "rgb_blc", "--json", "--contract", "99"],
+            "config.get",
+            "unsupported-contract",
+        ),
+        (
+            vec!["config", "--contract", "99", "get", "rgb_blc", "--json"],
+            "config.get",
+            "unsupported-contract",
+        ),
+        (
+            vec!["config", "list", "--json", "--contract", "not-a-number"],
+            "config.list",
+            "usage-error",
+        ),
+        (
+            vec!["config", "list", "--section", "bogus", "--json"],
+            "config.list",
+            "usage-error",
+        ),
+        (
+            vec!["config", "list", "--json", "--unexpected-flag"],
+            "config.list",
+            "usage-error",
+        ),
+        (
+            vec!["config", "get", "unknown_setting_key", "--json"],
+            "config.get",
+            "usage-error",
+        ),
+        (vec!["config", "get", "--json"], "config.get", "usage-error"),
+        (
+            vec!["config", "get", "list", "--json"],
+            "config.get",
+            "usage-error",
+        ),
+    ] {
+        let out = run_machine(&argv);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "argv={argv:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "argv={argv:?} stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["contract_version"], 1);
+        assert_eq!(doc["command"], expected_cmd, "argv={argv:?}");
+        assert_eq!(doc["ok"], false, "argv={argv:?}");
+        assert!(doc.get("data").is_none(), "argv={argv:?}");
+        assert_eq!(doc["error"]["code"], expected_code, "argv={argv:?}");
+        assert_eq!(doc["error"]["retryable"], false, "argv={argv:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

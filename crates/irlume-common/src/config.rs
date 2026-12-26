@@ -13,6 +13,16 @@ use std::path::PathBuf;
 /// Default config root.
 pub const CONFIG_ROOT: &str = "/etc/irlume";
 
+/// The machine-wide policy and tuning config file (`/etc/irlume/settings.conf`).
+pub const SETTINGS_CONF: &str = "settings.conf";
+
+pub use crate::settings::{
+    ParallelStreamStart, ProfileRgbFormat, SettingApplyMode, SettingCategory, SettingDef,
+    SettingKey, SettingObservation, SettingSafety, SettingSection, SettingSource, SettingValueKind,
+    SettingValueKindWire, SettingsFileState, SettingsSnapshot, ALL_SETTINGS, MAX_GRACE_MS,
+    SETTINGS_SNAPSHOT_SCHEMA,
+};
+
 /// The config file that pins the camera pair (`rgb`, `ir`, `rgb_id`, `ir_id`).
 /// It may also hold legacy `capture_mode.*` lines, which no production path
 /// reads any more (capture qualification lives in the state directory), and
@@ -60,9 +70,16 @@ impl FaceSensorPolicyObservation {
 /// Empty, duplicate and malformed settings are invalid, not the dual default.
 pub fn observe_face_sensor_policy() -> FaceSensorPolicyObservation {
     use FaceSensorPolicyObservation::{DefaultDual, Explicit, Invalid, Unreadable};
-    let text = match std::fs::read_to_string(config_path("settings.conf")) {
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DefaultDual,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                DefaultDual
+            } else {
+                Unreadable
+            };
+        }
         Err(_) => return Unreadable,
     };
     let mut selected = None;
@@ -135,7 +152,7 @@ impl SplitCameraPairsObservation {
 /// `Ok(Some(value))` for exactly one well-formed `key=value` line, and
 /// `Err(())` for a malformed or repeated attempt to set it, so a typo cannot
 /// silently read as the default.
-fn strict_setting<'a>(text: &'a str, key: &str) -> Result<Option<&'a str>, ()> {
+pub(crate) fn strict_setting<'a>(text: &'a str, key: &str) -> Result<Option<&'a str>, ()> {
     let mut found = None;
     for line in text.lines().map(str::trim) {
         if line.starts_with('#') || line.is_empty() {
@@ -162,15 +179,62 @@ fn strict_setting<'a>(text: &'a str, key: &str) -> Result<Option<&'a str>, ()> {
 /// latches this reading at startup; a change applies at its next start.
 pub fn observe_split_camera_pairs() -> SplitCameraPairsObservation {
     use SplitCameraPairsObservation::{Default, Experimental, Invalid, Off, Unreadable};
-    let text = match std::fs::read_to_string(config_path("settings.conf")) {
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Default,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                Default
+            } else {
+                Unreadable
+            };
+        }
         Err(_) => return Unreadable,
     };
     match strict_setting(&text, SPLIT_CAMERA_PAIRS_KEY) {
         Ok(None) => Default,
         Ok(Some("experimental")) => Experimental,
         Ok(Some("off")) => Off,
+        Ok(Some(_)) | Err(()) => Invalid,
+    }
+}
+
+/// Observed state of `allow_external_split_cameras` in `settings.conf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowExternalSplitCamerasObservation {
+    /// File or key absent: built-in fixed-camera rule applies.
+    Default,
+    /// Single well-formed truthy line (`1`/`true`/`yes`/`on`).
+    Enabled,
+    /// Single well-formed falsy line (`0`/`false`/`no`/`off`).
+    Disabled,
+    /// Malformed, unrecognized, empty, or duplicated key line.
+    Invalid,
+    /// `settings.conf` exists (or traverses a dangling symlink) and cannot be read.
+    Unreadable,
+}
+
+/// Inspect `allow_external_split_cameras` in `settings.conf` under the strict
+/// single-line rules used by [`allow_external_split_cameras`].
+#[must_use]
+pub fn observe_allow_external_split_cameras() -> AllowExternalSplitCamerasObservation {
+    use AllowExternalSplitCamerasObservation::{Default, Disabled, Enabled, Invalid, Unreadable};
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                Default
+            } else {
+                Unreadable
+            };
+        }
+        Err(_) => return Unreadable,
+    };
+    match strict_setting(&text, ALLOW_EXTERNAL_SPLIT_CAMERAS_KEY) {
+        Ok(None) => Default,
+        Ok(Some(v)) if truthy(v) => Enabled,
+        Ok(Some(v)) if falsy(v) => Disabled,
         Ok(Some(_)) | Err(()) => Invalid,
     }
 }
@@ -185,12 +249,7 @@ pub fn observe_split_camera_pairs() -> SplitCameraPairsObservation {
 /// external camera when it is on.
 #[must_use]
 pub fn allow_external_split_cameras() -> bool {
-    std::fs::read_to_string(config_path("settings.conf")).is_ok_and(|text| {
-        strict_setting(&text, ALLOW_EXTERNAL_SPLIT_CAMERAS_KEY)
-            .ok()
-            .flatten()
-            .is_some_and(truthy)
-    })
+    observe_allow_external_split_cameras() == AllowExternalSplitCamerasObservation::Enabled
 }
 
 fn config_root() -> PathBuf {
@@ -261,9 +320,15 @@ pub enum KvObservation {
 /// want.
 pub fn observe_kv(file: &str, key: &str) -> KvObservation {
     let path = config_path(file);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_regular_file(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KvObservation::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                KvObservation::Absent
+            } else {
+                KvObservation::Unknown(e)
+            };
+        }
         Err(e) => return KvObservation::Unknown(e),
     };
     match scan_kv(&text, key) {
@@ -273,7 +338,7 @@ pub fn observe_kv(file: &str, key: &str) -> KvObservation {
 }
 
 /// How `key` appears in one snapshot of a `key=value` file.
-enum KvLine<'a> {
+pub(crate) enum KvLine<'a> {
     /// The first line naming the key with a non-empty value has this one.
     Value(&'a str),
     /// Lines name the key, all with an empty value (`key=`).
@@ -284,7 +349,7 @@ enum KvLine<'a> {
 
 /// The one line grammar [`observe_kv`] reads: blank and `#` lines skipped, the
 /// first non-empty value of `key` wins.
-fn scan_kv<'a>(text: &'a str, key: &str) -> KvLine<'a> {
+pub(crate) fn scan_kv<'a>(text: &'a str, key: &str) -> KvLine<'a> {
     let mut named = false;
     for line in text.lines() {
         let line = line.trim();
@@ -440,7 +505,7 @@ fn apply_kv_updates(existing: &str, updates: &[(&str, &str)]) -> String {
 /// blocking the reader (irlumed at start, before any camera is chosen); a
 /// directory keeps `IsADirectory`, and any other file that is not a regular
 /// one is refused with `InvalidInput`.
-fn read_regular_file(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -528,6 +593,23 @@ fn check_updates(path: &std::path::Path, updates: &[(&str, &str)]) -> std::io::R
     Ok(())
 }
 
+fn check_remove_keys(path: &std::path::Path, keys: &[&str]) -> std::io::Result<()> {
+    for key in keys {
+        if !config_key_is_serializable(key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write {}: a key must be non-empty, at most \
+                     {MAX_CONFIG_KEY_BYTES} bytes, without line breaks, control characters, \
+                     '=' or surrounding whitespace, and must not start with '#'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Insert or update `key=value`, preserving every other line (including
 /// comments) and dropping duplicate keys. Creates the file at 0600 if absent.
 ///
@@ -573,6 +655,20 @@ fn apply_kv_changes(existing: &str, set: &[(&str, &str)], remove: &[&str]) -> St
     out
 }
 
+/// Whether `existing` contains at least one non-comment `key=...` line matching
+/// any key in `remove`.
+fn has_any_kv_key(existing: &str, remove: &[&str]) -> bool {
+    existing.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            return false;
+        }
+        trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| remove.contains(&k.trim()))
+    })
+}
+
 /// Set and remove config keys in ONE atomic publish: removals delete every
 /// line carrying the key (an empty value only reads back as absent and would
 /// leave the key present), sets behave as [`write_kvs`]. Creates the file at
@@ -587,6 +683,7 @@ pub fn publish_kv_changes(
 ) -> std::io::Result<()> {
     let path = config_path(file);
     check_updates(&path, set)?;
+    check_remove_keys(&path, remove)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -619,6 +716,112 @@ pub fn publish_kv_changes(
     };
     let out = apply_kv_changes(&existing, set, remove);
     crate::write_0600_atomic(&path, out.as_bytes())
+}
+
+/// Remove one or more keys from `file` while already holding its [`ConfigLock`],
+/// preserving comments and every unrelated line.
+///
+/// Refuses unreadable files, non-regular files, and dangling symbolic links
+/// without modifying them. If `file` is genuinely absent (not a dangling link)
+/// or none of `keys` appear in it, succeeds without creating or rewriting the
+/// file.
+///
+/// # Errors
+/// `InvalidInput` before any I/O when any key is not serializable; the read
+/// error kind when the file exists but cannot be read (including a dangling
+/// symlink on the file or an ancestor directory); or any I/O error from the
+/// atomic write.
+pub fn remove_kvs_locked(file: &str, keys: &[&str], _lock: &ConfigLock) -> std::io::Result<()> {
+    let path = config_path(file);
+    check_remove_keys(&path, keys)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let existing = match read_regular_file(&path) {
+        Ok(text) => text,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path).is_ok() =>
+        {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} is a symbolic link to a file that does not exist; refusing to replace \
+                     the link",
+                    path.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !no_dangling_link_on(&path) {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} has a dangling symbolic link on its path; refusing to modify",
+                        path.display()
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} exists but cannot be read ({e}); refusing to rewrite it, which would \
+                     drop its other lines",
+                    path.display()
+                ),
+            ))
+        }
+    };
+    if !has_any_kv_key(&existing, keys) {
+        return Ok(());
+    }
+    let out = apply_kv_changes(&existing, &[], keys);
+    crate::write_0600_atomic(&path, out.as_bytes())
+}
+
+/// Remove one or more keys from `file` in one atomic publish under
+/// [`lock_exclusive`], preserving comments and every unrelated line.
+///
+/// Not nested: do not call while already holding [`lock_exclusive`] for the
+/// same file (use [`remove_kvs_locked`] instead).
+///
+/// # Errors
+/// `InvalidInput` before taking the lock when any key is not serializable;
+/// `NotFound` when the file or an ancestor is a dangling symbolic link; or any
+/// lock, read, or atomic-write error.
+pub fn remove_kvs(file: &str, keys: &[&str]) -> std::io::Result<()> {
+    let path = config_path(file);
+    check_remove_keys(&path, keys)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    if !no_dangling_link_on(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{} is or traverses a symbolic link to a path that does not exist; refusing to \
+                 replace the link",
+                path.display()
+            ),
+        ));
+    }
+    let guard = lock_exclusive(file)?;
+    remove_kvs_locked(file, keys, &guard)
+}
+
+/// Remove a single key from `file` in one atomic publish under
+/// [`lock_exclusive`], preserving comments and every unrelated line.
+///
+/// Not nested: do not call while already holding [`lock_exclusive`] for the
+/// same file.
+///
+/// # Errors
+/// As [`remove_kvs`].
+pub fn remove_kv(file: &str, key: &str) -> std::io::Result<()> {
+    remove_kvs(file, &[key])
 }
 
 /// Insert or update several keys in ONE atomic publish, preserving every other
@@ -1222,10 +1425,9 @@ pub fn truthy(v: &str) -> bool {
 /// reports a guessed security state as a fact, which is what this returns None
 /// to prevent.
 pub fn enforce_biopolicy_visible() -> Option<bool> {
-    // Must agree with the daemon's `biopolicy_enforced()`, which is the only
-    // opinion that decides anything: same truthy set, same env override. The two
-    // display sites used to accept "1"|"true" alone, so `enforce_biopolicy=yes`
-    // printed "off" while the daemon was enforcing.
+    // Must agree with `settings::enforce_biopolicy_enabled()` and `SettingsSnapshot`:
+    // non-UTF-8 environment values are ignored so they fall through to
+    // `settings.conf` instead of silently disabling a saved hardening gate.
     if let Ok(v) = std::env::var("IRLUME_ENFORCE_BIOPOLICY") {
         return Some(truthy(&v));
     }
@@ -1243,7 +1445,8 @@ pub fn enforce_biopolicy_visible() -> Option<bool> {
 /// The policy twin of Windows' `ShouldForbidExternalCameras` (hardened after
 /// CVE-2021-34466): with the key set, only cameras the kernel reports as
 /// `removable: fixed` may authenticate. Mirrors [`enforce_biopolicy_visible`]:
-/// same truthy set, same env override shape, Absent means the default (off,
+/// same truthy set, non-UTF-8 env values fall through to `settings.conf` rather
+/// than downgrading saved hardening, and Absent means the default (off,
 /// external Hello cameras work).
 pub fn forbid_external_cameras_visible() -> Option<bool> {
     if let Ok(v) = std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS") {
@@ -1329,8 +1532,8 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
     // versions. Unlike `observe_kv`, `key=` is a set value that is not an
     // affirmative, and a name that exists without resolving is a policy that
     // cannot be read.
-    let path = config_path("settings.conf");
-    match std::fs::read_to_string(&path) {
+    let path = config_path(SETTINGS_CONF);
+    match read_regular_file(&path) {
         Ok(text) => match scan_kv(&text, "privileged_grouped_pad_evidence") {
             KvLine::Value(v) => truthy(v),
             KvLine::Empty => false,
@@ -1346,7 +1549,8 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
 /// without resolving. A dangling symlink at `settings.conf` or at
 /// `/etc/irlume` itself (for example to a volume not mounted yet) is
 /// configuration that cannot be read, as [`observe_camera_conf`] treats it.
-fn no_dangling_link_on(path: &std::path::Path) -> bool {
+#[must_use]
+pub fn no_dangling_link_on(path: &std::path::Path) -> bool {
     path.ancestors()
         .filter(|p| !p.as_os_str().is_empty())
         .all(|p| std::fs::symlink_metadata(p).is_err() || std::fs::metadata(p).is_ok())

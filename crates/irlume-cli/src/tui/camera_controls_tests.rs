@@ -608,34 +608,36 @@ fn command_palette_ctrl_k_filters_jumps_and_dismisses_cleanly() {
     );
 }
 
+struct EnvRestoreGuard {
+    vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvRestoreGuard {
+    fn capture(names: &[&'static str]) -> Self {
+        Self {
+            vars: names
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect(),
+        }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        for (name, prev) in &self.vars {
+            match prev {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
 #[test]
 fn right_click_context_menu_toggles_resets_and_copies_cli_via_osc52() {
     use irlume_common::settings::SettingKey;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-
-    struct EnvRestoreGuard {
-        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-    impl EnvRestoreGuard {
-        fn capture(names: &[&'static str]) -> Self {
-            Self {
-                vars: names
-                    .iter()
-                    .map(|&name| (name, std::env::var_os(name)))
-                    .collect(),
-            }
-        }
-    }
-    impl Drop for EnvRestoreGuard {
-        fn drop(&mut self) {
-            for (name, prev) in &self.vars {
-                match prev {
-                    Some(v) => std::env::set_var(name, v),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
 
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = EnvRestoreGuard::capture(&["TERM", "TMUX", "STY"]);
@@ -1787,14 +1789,32 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     let t_late_stale_settings = t0 + Duration::from_secs(12);
     app.clock_override = Some(t_newer_light);
 
-    // 1. Daemon SettingsSnapshot lands at t=10 with enforce_biopolicy=0.
+    // 1. Daemon SettingsSnapshot lands at t=10 with enforce_biopolicy=0 and
+    //    daemon env overrides on keys absent from light PreferencesState
+    //    (`rgb_blc` and `model_cache`).
+    let mut daemon_snap = synthetic_settings_snapshot();
+    for (k, env_name) in [
+        (SettingKey::RgbBlc, "IRLUME_RGB_BLC"),
+        (SettingKey::ModelCache, "IRLUME_MODEL_CACHE"),
+    ] {
+        if let Some(obs) = daemon_snap
+            .settings
+            .iter_mut()
+            .find(|s| s.key == k.as_str())
+        {
+            obs.source = irlume_common::settings::SettingSource::EnvOverride;
+            obs.effective_value = Some("0".to_owned());
+            obs.env_overridden = true;
+            obs.active_env_var = Some(env_name.to_owned());
+        }
+    }
     let gen = app.freshness.cycle(Worker::Settings).generation();
     assert!(app.freshness.cycle_mut(Worker::Settings).begin());
     let (tx, rx) = mpsc::channel();
     app.settings_load = Some(rx);
     tx.send(SettingsPollOutcome {
         generation: gen,
-        snapshot: synthetic_settings_snapshot(),
+        snapshot: daemon_snap,
         origin: SettingsOrigin::Daemon,
         read_only: None,
         observed_at: t_older_settings,
@@ -1833,6 +1853,45 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     );
     let text = draw_text_at(&app, 140, 38);
     assert!(text.contains("ENFORCING"), "{text}");
+
+    // 2b. Keys absent from light PreferencesState (`rgb_blc`, `model_cache`)
+    //     must retain their daemon env-override provenance after the newer
+    //     light poll so Inspector and confirmation warnings stay accurate.
+    {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvRestoreGuard::capture(&["IRLUME_RGB_BLC", "IRLUME_MODEL_CACHE"]);
+        std::env::remove_var("IRLUME_RGB_BLC");
+        std::env::remove_var("IRLUME_MODEL_CACHE");
+        let blc_obs = app.setting_observation(SettingKey::RgbBlc);
+        let cache_obs = app.setting_observation(SettingKey::ModelCache);
+        assert_eq!(
+            app.daemon_env_override(SettingKey::RgbBlc, &blc_obs)
+                .as_deref(),
+            Some("IRLUME_RGB_BLC"),
+            "camera key absent from light PreferencesState must keep daemon override provenance"
+        );
+        assert_eq!(
+            app.daemon_env_override(SettingKey::ModelCache, &cache_obs)
+                .as_deref(),
+            Some("IRLUME_MODEL_CACHE"),
+            "model_cache absent from light PreferencesState must keep daemon override provenance"
+        );
+        app.screen = SC_CAMERA_CONTROLS;
+        app.cam_ctrl_sel = 0;
+        let cc_text = draw_text_at(&app, 140, 38);
+        assert!(cc_text.contains("DAEMON DROP-IN"), "{cc_text}");
+        app.on_key(KeyCode::Char(' '));
+        let (body, _, _) = app
+            .confirm
+            .as_ref()
+            .expect("daemon override on rgb_blc opens confirmation with warning");
+        assert!(
+            body.contains("IRLUME_RGB_BLC"),
+            "confirmation must include daemon override warning: {body}"
+        );
+        app.confirm = None;
+        app.screen = SC_SETTINGS;
+    }
 
     // 3. A late-arriving older SettingsSnapshot (t=12 < t=15) must not regress
     // preference_state or overwrite Source::Preferences's fresher timestamp.

@@ -393,6 +393,21 @@ impl App {
         false
     }
 
+    fn usable_preferences_covers_key(
+        pref_usable: Option<irlume_common::PreferencesState>,
+        key: SettingKey,
+    ) -> bool {
+        pref_usable.is_some_and(|pref| {
+            matches!(
+                key,
+                SettingKey::FaceSensorPolicy
+                    | SettingKey::PrivilegedFaceConsent
+                    | SettingKey::EnforceBiopolicy
+            ) || (key == SettingKey::ForbidExternalCameras
+                && pref.forbid_external_cameras.is_some())
+        })
+    }
+
     /// Resolve one key's current observation from `settings_snapshot`,
     /// preferring strictly newer daemon `PreferencesState` from `light_load`
     /// when present, and preserving honest `SettingSource::Unknown` (`◐`) until
@@ -401,15 +416,7 @@ impl App {
         let pref_usable = self
             .preferences
             .filter(|_| self.source_usable(Source::Preferences));
-        let pref_covers_key = pref_usable.is_some_and(|pref| {
-            matches!(
-                key,
-                SettingKey::FaceSensorPolicy
-                    | SettingKey::PrivilegedFaceConsent
-                    | SettingKey::EnforceBiopolicy
-            ) || (key == SettingKey::ForbidExternalCameras
-                && pref.forbid_external_cameras.is_some())
-        });
+        let pref_covers_key = Self::usable_preferences_covers_key(pref_usable, key);
         let prefer_fresher_light_pref =
             pref_covers_key && self.preferences_strictly_newer_than_settings();
 
@@ -591,10 +598,10 @@ impl App {
         if Self::local_env_override(key).is_some() {
             return None;
         }
-        if let Some(pref) = self
+        let pref_usable = self
             .preferences
-            .filter(|_| self.source_usable(Source::Preferences))
-        {
+            .filter(|_| self.source_usable(Source::Preferences));
+        if let Some(pref) = pref_usable {
             if key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden {
                 return Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
             }
@@ -602,8 +609,9 @@ impl App {
                 return Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
             }
         }
+        let pref_covers_key = Self::usable_preferences_covers_key(pref_usable, key);
         let from_daemon = self.settings_origin == Some(SettingsOrigin::Daemon)
-            && !self.preferences_strictly_newer_than_settings();
+            && !(pref_covers_key && self.preferences_strictly_newer_than_settings());
         if from_daemon && obs.env_overridden {
             Some(
                 obs.active_env_var

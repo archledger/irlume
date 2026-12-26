@@ -124,6 +124,16 @@ pub(super) struct Probes {
     /// Confirmed active inference backend from passive daemon status, gathered
     /// off-thread so Diagnostics never falsely claims ONNX Runtime on LiteRT.
     pub(super) active_backend: Option<Backend>,
+    /// Passive summary of shipped `/usr/share/irlume/cameras.d` camera profiles
+    /// and any active schema v2 RGB format policy (ADR-0045 Phase 2). Gathered
+    /// off-thread without opening `/dev/video*`.
+    pub(super) camera_profiles: Option<(crate::doctor_report::State, String)>,
+    /// Passive Lenovo SMBIOS Type 11 camera privacy shutter classification
+    /// (`irlume_camera::smbios_camera_shutter()`), gathered off-thread.
+    pub(super) smbios_shutter: Option<irlume_camera::SmbiosCameraShutter>,
+    /// Passive sysfs/PCI/ACPI/USB-ID advisories for non-UVC MIPI/ISP/IPU or
+    /// vendor bridge camera pipelines (never opens `/dev/video*`).
+    pub(super) mipi_advisories: Vec<String>,
 }
 
 impl Probes {
@@ -190,10 +200,49 @@ impl Probes {
             .collect()
     }
 
+    /// Collect passive MIPI/ISP/IPU and vendor MIPI bridge advisories without
+    /// opening any `/dev/video*` node.
+    pub(super) fn passive_mipi_advisories() -> Vec<String> {
+        let mut advisories = Vec::new();
+        if let Some(ipu) = irlume_camera::intel_ipu_present() {
+            advisories.push(format!(
+                "Intel {ipu} MIPI/ISP camera pipeline detected (not a standard UVC webcam; irlume requires a UVC V4L2 camera pair)"
+            ));
+        }
+        if let Some(amd) = irlume_camera::amd_isp_present() {
+            let ev = if amd.evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", amd.evidence.join(", "))
+            };
+            advisories.push(format!(
+                "{} MIPI camera pipeline detected{ev} (not a standard UVC webcam; irlume requires a UVC V4L2 camera pair)",
+                amd.generation
+            ));
+        }
+        if let Some(qcom) = irlume_camera::qcom_camss_present() {
+            let ev = if qcom.evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", qcom.evidence.join(", "))
+            };
+            advisories.push(format!(
+                "{} MIPI camera pipeline detected{ev} (not a standard UVC webcam; irlume requires a UVC V4L2 camera pair)",
+                qcom.platform
+            ));
+        }
+        if let Some(bridge) = irlume_camera::vendor_mipi_bridge_present() {
+            advisories.push(format!(
+                "Vendor MIPI camera bridge detected ({bridge}; requires a bridge driver rather than standard UVC)"
+            ));
+        }
+        advisories
+    }
+
     /// The full sweep, verbatim from the code that used to run inline. Runs
     /// on a worker thread; everything here may block on D-Bus activation, a
     /// subprocess, or a device open without costing the UI a frame.
-    pub(super) fn gather(user: &str) -> Self {
+    pub(super) fn gather(user: &str, rgb_dev: Option<&str>) -> Self {
         use irlume_common::secureboot;
         // No camera probe (#187): capabilities() classifies every node,
         // which opens it. Capabilities come from the daemon's Health.
@@ -233,6 +282,16 @@ impl Probes {
                 || std::path::Path::new("/etc/apparmor.d/usr.local.bin.irlumed").exists(),
             handoffs: crate::pamwire::keyring_handoff_warnings(),
         };
+        let (profile_rgb_enabled, disable_reason) =
+            crate::doctor::resolve_profile_rgb_format_for_doctor();
+        let profiles_summary =
+            irlume_camera::camera_profiles_summary_with_enabled(rgb_dev, profile_rgb_enabled);
+        let camera_profiles = Some(crate::doctor::format_camera_profiles_summary_with_reason(
+            &profiles_summary,
+            disable_reason,
+        ));
+        let smbios_shutter = irlume_camera::smbios_camera_shutter();
+        let mipi_advisories = Self::passive_mipi_advisories();
         Probes {
             runtime_checks: Self::runtime_fallback_checks(),
             fprintd_wired: crate::fingerprint::pam_fprintd_wired_pub(
@@ -282,6 +341,9 @@ impl Probes {
             active_backend: crate::backend_control::read_backend_observation()
                 .active
                 .map(|selected| selected.backend),
+            camera_profiles,
+            smbios_shutter,
+            mipi_advisories,
         }
     }
 }
@@ -311,7 +373,7 @@ impl LightState {
     /// Verbatim the reads `refresh_light` used to make inline, EXCEPT that
     /// it no longer enumerates cameras at all: the daemon answers Health for
     /// capabilities and ListCameras for the picker (#187).
-    pub(super) fn gather(user: &str, _prev_armed: Option<bool>) -> Self {
+    pub(super) fn gather(user: &str) -> Self {
         // The raw client call, not `daemon_poll`: classification needs the
         // errno kind and daemon_poll flattens errors to String.
         let reach =
@@ -794,10 +856,14 @@ impl App {
             self.camera_confirmation = None;
             if matches!(
                 self.confirm,
-                Some((_, _, ConfirmAct::Sus(Suspend::SetCameras(..))))
+                Some((
+                    _,
+                    _,
+                    ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
+                ))
             ) {
                 self.confirm = None;
-                self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again before switching.");
+                self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again.");
             }
         }
     }
@@ -1194,7 +1260,7 @@ impl App {
             && (self.freshness.cycle(Worker::Profiles).pending()
                 || (matches!(
                     self.screen,
-                    SC_WELCOME | SC_PROFILES | SC_REPAIR | SC_DONE | SC_CAMERAS
+                    SC_WELCOME | SC_PROFILES | SC_REPAIR | SC_CAMERAS
                 ) && self
                     .freshness
                     .cycle(Worker::Profiles)
@@ -1325,9 +1391,8 @@ impl App {
         self.freshness.cycle_mut(Worker::Light).begin();
         let (tx, rx) = mpsc::channel();
         let user = self.user.clone();
-        let prev_armed = self.keyring_armed;
         std::thread::spawn(move || {
-            let _ = tx.send(LightState::gather(&user, prev_armed));
+            let _ = tx.send(LightState::gather(&user));
         });
         self.light_load = Some(rx);
     }
@@ -1402,9 +1467,10 @@ impl App {
                 && observed
                     .is_some_and(|at| self.settings_observed_at.is_some_and(|s_at| s_at > at));
             if !keep_newer_settings_ts {
+                let recorded_at = observed.unwrap_or_else(|| self.now());
                 self.freshness
                     .observation_mut(source)
-                    .record(observed.is_some(), observed.unwrap_or_else(Instant::now));
+                    .record(observed.is_some(), recorded_at);
             }
             if observed.is_none() {
                 self.clear_source(source);
@@ -1455,7 +1521,12 @@ impl App {
         }
         // Daemon down/unresponsive: show the down state; the local probes
         // still land via the heavy sweep so Repair can diagnose.
+        let prev_rgb_dev = self.health.as_ref().and_then(|h| h.rgb_dev.clone());
         self.health = l.health;
+        let new_rgb_dev = self.health.as_ref().and_then(|h| h.rgb_dev.clone());
+        if prev_rgb_dev != new_rgb_dev {
+            self.freshness.cycle_mut(Worker::Machine).invalidate();
+        }
         self.preferences = l.preferences;
         self.preferences_observed_at = l.observed_at[1].filter(|_| self.preferences.is_some());
         // The daemon is the authority on cameras while it is reachable.
@@ -1490,8 +1561,9 @@ impl App {
         self.freshness.cycle_mut(Worker::Machine).begin();
         let (tx, rx) = mpsc::channel();
         let user = self.user.clone();
+        let rgb_dev = self.health.as_ref().and_then(|h| h.rgb_dev.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Probes::gather(&user));
+            let _ = tx.send(Probes::gather(&user, rgb_dev.as_deref()));
         });
         self.probes_load = Some(rx);
     }

@@ -295,6 +295,7 @@ impl App {
             &[
                 ("e", "enroll"),
                 ("a", "improve"),
+                ("R", "refresh"),
                 ("n", "rename"),
                 ("d", "delete"),
                 ("i", "test RGB"),
@@ -352,40 +353,52 @@ impl App {
             area
         };
         let theme = th();
+        let visible_indices = self.filtered_face_row_indices();
+        let filtering = self.active_filter_query().is_some();
         let build_items = |draw_width: usize| -> (Vec<ListItem<'static>>, Vec<u16>) {
             let utc_offset = |at| self.utc_offset(at);
-            let mut items: Vec<ListItem> = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, row)| {
-                    let selected = idx == self.sel;
-                    let lines = self.face_row_lines(*row, draw_width, &utc_offset);
-                    let lines = lines
-                        .into_iter()
-                        .enumerate()
-                        .map(|(line_idx, line)| {
-                            let clipped = clip_line(line, draw_width);
-                            if selected && !theme.uses_surface_elevation() {
-                                Line::from(
+            let mut items: Vec<ListItem> = if filtering && visible_indices.is_empty() {
+                vec![ListItem::new(Span::styled(
+                    "  No profiles or scans match the active filter (press Esc to clear).",
+                    Style::new().dim(),
+                ))]
+            } else {
+                visible_indices
+                    .iter()
+                    .map(|&idx| {
+                        let row = rows[idx];
+                        let selected = idx == self.sel;
+                        let lines = self.face_row_lines(row, draw_width, &utc_offset);
+                        let lines = lines
+                            .into_iter()
+                            .enumerate()
+                            .map(|(line_idx, line)| {
+                                let clipped = clip_line(line, draw_width);
+                                if selected && !theme.uses_surface_elevation() {
+                                    Line::from(
+                                        clipped
+                                            .spans
+                                            .into_iter()
+                                            .map(|span| Span::raw(span.content))
+                                            .collect::<Vec<_>>(),
+                                    )
+                                } else if selected
+                                    && line_idx == 0
+                                    && theme.uses_surface_elevation()
+                                {
+                                    let mut spans =
+                                        vec![Span::styled("▎", Style::new().fg(theme.accent))];
+                                    spans.extend(clipped.spans);
+                                    clip_line(Line::from(spans), draw_width)
+                                } else {
                                     clipped
-                                        .spans
-                                        .into_iter()
-                                        .map(|span| Span::raw(span.content))
-                                        .collect::<Vec<_>>(),
-                                )
-                            } else if selected && line_idx == 0 && theme.uses_surface_elevation() {
-                                let mut spans =
-                                    vec![Span::styled("▎", Style::new().fg(theme.accent))];
-                                spans.extend(clipped.spans);
-                                clip_line(Line::from(spans), draw_width)
-                            } else {
-                                clipped
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    ListItem::new(lines)
-                })
-                .collect();
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        ListItem::new(lines)
+                    })
+                    .collect()
+            };
             // Windows-Hello-style enrollment guidance (selection never reaches
             // these: `sel` is clamped to the real rows above).
             items.push(ListItem::new(Line::raw("")));
@@ -435,8 +448,8 @@ impl App {
         } else {
             area
         };
-        let mut st =
-            ListState::default().with_selected((self.sel < rows.len()).then_some(self.sel));
+        let vis_sel = visible_indices.iter().position(|&idx| idx == self.sel);
+        let mut st = ListState::default().with_selected(vis_sel);
         f.render_stateful_widget(
             List::new(items).highlight_style(list_selection_style()),
             list_area,
@@ -455,11 +468,10 @@ impl App {
             if row_y.saturating_add(height) > bottom || last.is_some_and(|last| i > last) {
                 break;
             }
-            if i < rows.len() {
-                self.hit(
-                    Rect::new(list_area.x, row_y, list_area.width, height),
-                    Click::Select(i),
-                );
+            if let Some(&real_idx) = visible_indices.get(i) {
+                let row_rect = Rect::new(list_area.x, row_y, list_area.width, height);
+                self.hit(row_rect, Click::Select(real_idx));
+                self.register_page_row_hit(row_rect, PageRowHit::FaceRow(real_idx));
             }
             row_y = row_y.saturating_add(height);
         }
@@ -469,12 +481,12 @@ impl App {
             // the final selectable row so the thumb reaches the bottom cleanly.
             // When all selectable rows fit and only trailing guidance overflows,
             // size the thumb proportionally to total_height vs viewport height.
-            let max_offset = if rows.is_empty() {
+            let max_offset = if visible_indices.is_empty() {
                 0
             } else {
                 let mut used = 0usize;
-                let mut first_fit = rows.len().saturating_sub(1);
-                for idx in (0..rows.len()).rev() {
+                let mut first_fit = visible_indices.len().saturating_sub(1);
+                for idx in (0..visible_indices.len()).rev() {
                     let h = usize::from(all_heights[idx]);
                     if used + h > usize::from(list_area.height) {
                         break;
@@ -501,6 +513,16 @@ impl App {
                 .track_style(Style::new().dim());
             let bar_area = Rect::new(area.right().saturating_sub(1), list_area.y, 1, drawn_height);
             f.render_stateful_widget(bar, bar_area, &mut bar_state);
+            if !visible_indices.is_empty() {
+                self.register_drag(
+                    bar_area,
+                    DragTarget::PageScrollbar {
+                        kind: ScrollbarKind::FacesList,
+                        track: bar_area,
+                        max: visible_indices.len().saturating_sub(1),
+                    },
+                );
+            }
         }
     }
 
@@ -555,6 +577,14 @@ impl App {
                     lines.push(Line::from(
                         "     [a] Improve Recognition with an IR camera.",
                     ));
+                }
+                if p.scans.len() >= MAX_SCANS_PER_PROFILE {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "     at {MAX_SCANS_PER_PROFILE}-scan limit; use Refresh to replace oldest scans"
+                        ),
+                        Style::new().dim(),
+                    )));
                 }
                 if let Some(cov) = &p.coverage {
                     lines.push(Line::from(Span::styled(

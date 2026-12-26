@@ -75,7 +75,7 @@ fn webcam_setup_disclosure_is_visible_before_overview_and_faces_enrollment() {
 
 #[test]
 fn webcam_setup_disclosure_preserves_login_confirmation_and_cancels() {
-    for screen in [SC_WELCOME, SC_PAM, SC_DONE] {
+    for screen in [SC_WELCOME, SC_PAM] {
         let mut app = webcam_setup_app();
         app.screen = screen;
         app.on_key(KeyCode::Char('w'));

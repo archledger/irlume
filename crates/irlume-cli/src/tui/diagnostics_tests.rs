@@ -1315,26 +1315,6 @@ fn an_unanswered_profile_list_renders_unknown_not_none() {
     assert!(text.contains("Faces               ◐ unknown"), "{text}");
     assert!(text.contains("Password Wallet     ◐ unknown"), "{text}");
     assert!(text.contains("Recovery            ◐ unknown"), "{text}");
-
-    // Done dashboard: same rule for its four claim rows.
-    app.screen = SC_DONE;
-    let text = draw_text(&app);
-    assert!(
-        row_with(&text, "enrollment").contains("◐ unknown"),
-        "{text}"
-    );
-    assert!(
-        row_with(&text, "keyring unlock").contains("◐ unknown"),
-        "{text}"
-    );
-    assert!(
-        row_with(&text, "templates enc").contains("◐ unknown"),
-        "{text}"
-    );
-    assert!(
-        row_with(&text, "recovery pass").contains("◐ unknown"),
-        "{text}"
-    );
 }
 
 /// The store is encrypted and its key is gone, which is what a lost

@@ -113,6 +113,11 @@ const PROFILE: Field = Field {
     flag: Some("--profile"),
     optional: false,
 };
+const PROFILE_OPT: Field = Field {
+    label: "Profile name (blank uses the CLI default)",
+    flag: Some("--profile"),
+    optional: true,
+};
 const OUTPUT: Field = Field {
     label: "Output file (blank uses the CLI default)",
     flag: Some("--output"),
@@ -126,6 +131,11 @@ const SINCE: Field = Field {
 const TRANSACTION: Field = Field {
     label: "Login transaction ID",
     flag: Some("--transaction-id"),
+    optional: false,
+};
+const TRACE_FILE: Field = Field {
+    label: "Trace file (.jsonl)",
+    flag: None,
     optional: false,
 };
 
@@ -156,15 +166,24 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Enroll with a chosen scan count", description: "Captures a face profile. Approve the OS authorization prompt when asked.", args: &["enroll"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Replace face enrollment", description: "Captures a replacement, then replaces existing profiles and camera binding only after success. Keeps the template key and recovery setup. Requires OS authorization.", args: &["enroll", "--reset"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Add a chosen number of scans", description: "Captures additional scans for an existing profile. Requires OS authorization.", args: &["profiles", "add-scan"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
+    Action { label: "Refresh oldest scans (improve)", description: "Engages the camera. Captures fresh scans and replaces the oldest scans on a full profile (generational refresh). Requires OS authorization.", args: &["enroll", "--improve", "--refresh"], root: false, per_user: true, fields: &[PROFILE_OPT, SCANS] },
+    Action { label: "Refresh oldest scans on a profile", description: "Engages the camera. Captures scans and prunes the oldest scans on the named profile when at the 30-scan limit. Requires OS authorization.", args: &["profiles", "add-scan", "--refresh"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
+    Action { label: "Enroll secondary camera pair", description: "Engages the camera. Enrolls the active secondary camera pair for this account after OS authorization (primary enrollment is preserved).", args: &["enroll", "--add-camera"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Remove scans for a recognizer", description: "Requires OS approval. Deletes that recognizer's scans and calibrations across this account. Empty profiles are deleted; removing the last profile also erases the added cameras' scans and recovery. This cannot be undone.", args: &["profiles", "forget-model"], root: false, per_user: true, fields: &[Field { label: "Recognizer tag: shipped or embed:<sha256> (see profile listing)", flag: None, optional: false }] },
     CLEAR_EYES_OPEN,
     Action { label: "List profiles and recognizer tags", description: "Shows profiles and scans for the selected account, including recognizer ownership.", args: &["profiles", "list"], root: false, per_user: true, fields: &[] },
     Action { label: "List all camera devices", description: "Read-only camera census, including unsupported devices and classification evidence.", args: &["camera", "census"], root: false, per_user: false, fields: &[] },
     Action { label: "Show full capture qualification", description: "Shows the daemon's active schedule, qualification reason and exact camera context.", args: &["camera-mode"], root: false, per_user: false, fields: &[] },
-    Action { label: "Capture camera diagnostics to terminal", description: "Opens the camera and captures gated samples to measure delivered-rate and stream evidence, then displays the report as JSON.", args: &["camera", "diagnostics", "--json"], root: false, per_user: false, fields: &[] },
+    Action { label: "Run camera diagnostics", description: "Opens the camera and captures gated samples to measure delivered-rate, negotiated format, skew, and stream evidence in a human-readable report.", args: &["camera", "diagnostics"], root: false, per_user: false, fields: &[] },
+    Action { label: "Run concurrent camera diagnostics", description: "Opens RGB and IR cameras together and captures gated samples under one paired diagnostic lease (refused on RGB-only or split pairs).", args: &["camera", "diagnostics", "--concurrent"], root: false, per_user: false, fields: &[] },
+    Action { label: "Compare camera RGB formats", description: "Opens the camera and measures every advertised decodable RGB format (YUYV, NV12, MJPG) in order without changing saved qualifications.", args: &["camera", "diagnostics", "--compare-formats"], root: false, per_user: false, fields: &[] },
+    Action { label: "List split camera authorizations", description: "Read-only listing of authorized split RGB + IR camera pairs and current candidates.", args: &["split", "list"], root: false, per_user: false, fields: &[] },
+    Action { label: "Split camera authorization status", description: "Shows the split camera authorization store state, record count, and selection status. Requires administrator access.", args: &["split", "status"], root: true, per_user: false, fields: &[] },
     Action { label: "Tune capture with a chosen round count", description: "Engages RGB and IR cameras and stores qualification for the exact device context. Requires administrator access.", args: &["camera-tune"], root: true, per_user: false, fields: &[Field { label: "Measurement rounds (blank uses the CLI default)", flag: Some("--rounds"), optional: true }] },
     Action { label: "Record a diagnostic trace", description: "Requires administrator access. Records sensitive diagnostic measurements for a bounded duration, with no frames, embeddings or credentials. Review before sharing.", args: &["trace", "record"], root: true, per_user: false, fields: &[Field { label: "Duration, e.g. 60s (blank uses 60s; maximum 5m)", flag: Some("--duration"), optional: true }, OUTPUT] },
-    Action { label: "Explain a recorded trace", description: "Validates a trace file and displays its timeline. Sensitive diagnostic measurements may appear. No camera capture.", args: &["trace", "explain"], root: false, per_user: false, fields: &[Field { label: "Trace file (.jsonl)", flag: None, optional: false }, OUTPUT] },
+    Action { label: "Explain a recorded trace", description: "Validates a trace file and displays its timeline. Sensitive diagnostic measurements may appear. No camera capture.", args: &["trace", "explain"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Summarize a recorded trace", description: "Produces a share-safe trace summary from a recorded .jsonl trace file without opening the camera.", args: &["trace", "summary"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Analyze a recorded trace", description: "Analyzes a recorded .jsonl trace file (schema 5 or newer) for stage timings and stream diagnostics without opening the camera.", args: &["trace", "analyze"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
     Action { label: "Create a support report with options", description: "Read-only report from share-safe facts. No camera capture. Output must end in .txt; existing files are preserved.", args: &["support-report"], root: false, per_user: false, fields: &[OUTPUT, SINCE] },
     Action { label: "Create a support report with camera probe", description: "Engages the camera for one bounded probe. Requires administrator access. Review the report before sharing.", args: &["support-report", "--probe"], root: true, per_user: false, fields: &[OUTPUT, SINCE] },
     Action { label: "Follow authentication logs", description: "Shows live system logs until Ctrl-C. Debug logs may contain sensitive measurements. Returns to the TUI afterward.", args: &["logs", "-f"], root: true, per_user: false, fields: &[Field { label: "Since, e.g. 10 min ago (blank uses the CLI default)", flag: Some("--since"), optional: true }] },
@@ -189,10 +208,13 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Forget recovery setup", description: "Deletes this account's recovery wrap. Stored face profiles are retained. This removes the recovery route.", args: &["recovery", "forget"], root: false, per_user: true, fields: &[] },
     Action { label: "Rename a profile or scan", description: "Renames the selected account's profile, or the named scan within it. No camera required.", args: &["profiles", "rename"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank renames the whole profile)", flag: Some("--scan"), optional: true }, Field { label: "New name", flag: Some("--name"), optional: false }] },
     Action { label: "Delete a profile or scan", description: "Permanently deletes the specified profile or scan for this account. A blank scan field means the WHOLE profile and all its scans.", args: &["profiles", "delete"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank deletes the WHOLE profile)", flag: Some("--scan"), optional: true }] },
+    Action { label: "Delete ALL face profiles and scans", description: "DESTRUCTIVE: permanently removes both primary and added-camera face enrollment stores for this account (requires OS authorization; cannot be undone). Password remains available.", args: &["profiles", "delete", "--all"], root: false, per_user: true, fields: &[] },
 
     SENSOR_PREFLIGHT,
     WALLET_FORGET,
     WALLET_RESEAL,
+    Action { label: "Inference backend status", description: "Shows the configured and active machine-wide inference backend (Hybrid or LiteRT). Does not open cameras.", args: &["auth", "backend", "status"], root: false, per_user: false, fields: &[] },
+    Action { label: "Preflight LiteRT inference backend", description: "Checks LiteRT readiness, packaging, and policy without modifying systemd units or switching backends. Requires administrator access.", args: &["auth", "backend", "preflight", "litert"], root: true, per_user: false, fields: &[] },
     Action { label: "Face sensor policy status", description: "Show the sensor policy observed by the daemon. Does not open cameras.", args: &["auth", "sensor", "status"], root: false, per_user: false, fields: &[] },
     Action { label: "Privileged face confirmation status", description: "Show whether configured privileged services require confirmation and whether an environment override applies.", args: &["auth", "consent", "status"], root: false, per_user: false, fields: &[] },
     Action { label: "Face retry status", description: "Inspect the selected account's face retry budget and cooldown. Does not authenticate or reset state.", args: &["retry", "status"], root: false, per_user: true, fields: &[] },
@@ -346,13 +368,25 @@ mod auth_feedback_tests {
     use std::os::unix::process::ExitStatusExt;
     #[test]
     fn camera_diagnostics_action_discloses_capture_before_confirmation() {
-        let action = super::matching("camera diagnostics")
-            .into_iter()
-            .find(|action| action.args == ["camera", "diagnostics", "--json"])
-            .unwrap();
-        assert!(!action.description.contains("does not start a capture"));
-        assert!(action.description.contains("captures"));
-        assert!(action.description.contains("camera"));
+        for expected in [
+            &["camera", "diagnostics"][..],
+            &["camera", "diagnostics", "--concurrent"][..],
+            &["camera", "diagnostics", "--compare-formats"][..],
+        ] {
+            let action = super::matching("camera")
+                .into_iter()
+                .find(|action| action.args == expected)
+                .expect("camera diagnostics F2 entry must exist");
+            assert!(!action.description.contains("does not start a capture"));
+            assert!(
+                action.description.contains("captures") || action.description.contains("measures"),
+                "{}",
+                action.description
+            );
+            assert!(
+                action.description.contains("camera") || action.description.contains("cameras")
+            );
+        }
     }
 
     fn output(code: i32, value: serde_json::Value) -> std::io::Result<std::process::Output> {

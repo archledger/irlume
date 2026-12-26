@@ -6,7 +6,6 @@ fn observation_page(app: &App, width: u16, height: u16) -> String {
     term.draw(|frame| match app.screen {
         SC_PROFILES => app.draw_profiles(frame, frame.area()),
         SC_SETTINGS => app.draw_settings(frame, frame.area()),
-        SC_DONE => app.draw_done(frame, frame.area()),
         SC_FINGERPRINT => app.draw_fingerprint(frame, frame.area()),
         _ => panic!("unexpected observation page"),
     })
@@ -139,47 +138,6 @@ fn tui_observation_local_consent_override_cannot_dispatch() {
     assert!(!queued, "local override still opened a setting action");
 }
 
-fn observation_done(compatible: bool) -> App {
-    let mut app = live_test_app();
-    app.screen = SC_DONE;
-    app.daemon_up = true;
-    app.profiles_loaded = true;
-    app.probes_landed = true;
-    app.probes.login_wired = true;
-    app.fp.method = "face".into();
-    app.caps = irlume_camera::Caps {
-        rgb: true,
-        ir_pair: true,
-    };
-    let mut p = profile("P", &["scan"]);
-    p.live_recognizer = Some("current".into());
-    p.scans_by_recognizer = [(if compatible { "current" } else { "old" }.into(), 1)].into();
-    app.profiles = vec![p];
-    app
-}
-
-#[test]
-fn tui_observation_compatible_setup_keeps_its_facts() {
-    let _guard = dead_socket();
-    let app = observation_done(true);
-    assert_eq!(app.live_scans(), Some(1));
-    let text = observation_page(&app, 120, 40);
-    assert!(
-        text.contains("login connection") && text.contains("1 profile"),
-        "{text}"
-    );
-}
-
-#[test]
-fn tui_observation_incompatible_setup_is_not_all_set() {
-    let _guard = dead_socket();
-    let app = observation_done(false);
-    assert_eq!(app.live_scans(), Some(0));
-    let text = observation_page(&app, 120, 40);
-    assert!(text.contains("none for the loaded recognizer"), "{text}");
-    assert!(!text.contains("All set."), "{text}");
-}
-
 #[test]
 fn tui_observation_fingerprint_only_does_not_promise_face() {
     let _guard = dead_socket();
@@ -302,52 +260,6 @@ fn tui_observation_consent_override_matrix_preserves_confirmation() {
             assert!(app.confirm.is_some() && app.suspend.is_none());
         }
         drain_loads(&mut app);
-    }
-}
-
-#[test]
-fn tui_observation_setup_summary_never_certifies_authentication_readiness() {
-    let _guard = dead_socket();
-    for case in 0..7 {
-        let mut app = observation_done(case == 0);
-        match case {
-            2 | 3 => {
-                let mut group = camera_group("secondary", &[("P", 2)], None);
-                group.selected = true;
-                group.stale = case == 3;
-                group.connected = case == 2;
-                app.camera_groups = vec![group];
-            }
-            4 => {
-                app.roles_epoch = Some(CameraEpoch {
-                    supervisor: "older inventory".into(),
-                    revision: 0,
-                });
-                assert_ne!(app.roles_epoch, app.camera_epoch);
-            }
-            5 => {
-                app.profiles.clear();
-                app.fp.available = true;
-                app.fp_present = true;
-                app.fp.method = "fingerprint".into();
-                app.caps = irlume_camera::Caps {
-                    rgb: false,
-                    ir_pair: false,
-                };
-            }
-            6 => {
-                app.invalidate_source(Source::Live);
-                app.screen = SC_DONE;
-            }
-            _ => {}
-        }
-        let text = observation_page(&app, 120, 40);
-        assert!(
-            text.contains("not an authentication-readiness check"),
-            "case {case}: {text}"
-        );
-        assert!(!text.contains("All set."), "case {case}: {text}");
-        assert!(!text.contains("Not set up yet"), "case {case}: {text}");
     }
 }
 

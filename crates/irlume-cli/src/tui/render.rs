@@ -49,12 +49,15 @@ impl App {
 
     pub(super) fn draw_more_actions(&self, f: &mut Frame, query: &str, selected: usize) {
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
         let rect = Self::more_actions_rect(bounds);
         self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
         let theme = th();
+        let matches = actions::matching(query);
+        let total_actions = actions::ACTIONS.len();
         let close_rect = Self::corner_close_rect(rect);
         let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
             button_hover_style()
@@ -63,7 +66,11 @@ impl App {
         };
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .title(" More actions ")
+            .title(format!(
+                " More actions ({} / {}) ",
+                matches.len(),
+                total_actions
+            ))
             .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(theme.active_border_style())
@@ -84,13 +91,47 @@ impl App {
             Constraint::Length(1),
         ])
         .split(inner);
-        f.render_widget(
-            Paragraph::new(format!(
-                "Search: {query}▏\nType to filter; click selects, double-click or Open runs"
-            )),
-            rows[0],
+
+        // Search input row rendered with cursor-aware horizontal scrolling TextInput.
+        let prefix = "Search: ";
+        let prefix_w = u16::try_from(Line::raw(prefix).width()).unwrap_or(8);
+        let field_w = usize::from(rows[0].width.saturating_sub(prefix_w)).max(1);
+        let mut cursor = self.more_actions_cursor.get();
+        let rendered = cursor.render_line(
+            query,
+            false,
+            field_w,
+            Style::default(),
+            Style::new().fg(theme.accent),
         );
-        let matches = actions::matching(query);
+        self.more_actions_cursor.set(cursor);
+        let mut search_spans = vec![Span::raw(prefix)];
+        search_spans.extend(rendered.line.spans);
+        let search_lines = vec![
+            Line::from(search_spans),
+            Line::styled(
+                "Type to filter; ↑↓/PgUp/Dn/Home/End navigate, double-click or Enter opens",
+                theme.muted_style(),
+            ),
+        ];
+        f.render_widget(Paragraph::new(search_lines), rows[0]);
+        if rows[0].height > 0 && rows[0].width > prefix_w {
+            let field_rect = Rect::new(
+                rows[0].x.saturating_add(prefix_w),
+                rows[0].y,
+                rows[0].width.saturating_sub(prefix_w),
+                1,
+            );
+            self.hit(
+                field_rect,
+                Click::TextField {
+                    kind: TextFieldKind::MoreActions,
+                    origin_x: field_rect.x,
+                    scroll_cols: rendered.scroll_cols,
+                },
+            );
+        }
+
         let [close, open] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .areas(rows[3]);
@@ -115,6 +156,8 @@ impl App {
             f.render_widget(Paragraph::new(label).style(style), button);
             self.hit(button, Click::DialogKey(key));
         }
+        let page_h = usize::from(rows[1].height).max(1);
+        self.more_actions_page_h.set(page_h);
         if matches.is_empty() {
             f.render_widget(
                 Paragraph::new("No matching actions. Backspace to change the search."),
@@ -122,56 +165,98 @@ impl App {
             );
             return;
         }
-        let mut state = ListState::default().with_selected(Some(selected));
-        // Compute visible scroll offset first so hovered inactive rows highlight cleanly.
-        let preview_items: Vec<_> = matches.iter().map(|a| ListItem::new(a.label)).collect();
-        let list_widget = List::new(preview_items)
-            .highlight_style(list_selection_style())
-            .highlight_symbol(if theme.uses_surface_elevation() {
-                "▎ "
-            } else {
-                "› "
-            });
-        f.render_stateful_widget(list_widget, rows[1], &mut state);
-        let offset = state.offset();
+        let clamped_sel = selected.min(matches.len().saturating_sub(1));
+        let max_off = matches.len().saturating_sub(page_h);
+        let show_scrollbar = max_off > 0 && rows[1].width > 3 && rows[1].height >= 2;
+        let list_area = if show_scrollbar {
+            Rect::new(
+                rows[1].x,
+                rows[1].y,
+                rows[1].width.saturating_sub(1),
+                rows[1].height,
+            )
+        } else {
+            rows[1]
+        };
+        let mut offset = self.more_actions_scroll.get().min(max_off);
+        if clamped_sel < offset {
+            offset = clamped_sel;
+        } else if clamped_sel >= offset.saturating_add(page_h) {
+            offset = clamped_sel.saturating_add(1).saturating_sub(page_h);
+        }
+        offset = offset.min(max_off);
+        self.more_actions_scroll.set(offset);
+
         let mut hovered_row = None;
-        for (row, index) in (offset..matches.len())
-            .take(rows[1].height as usize)
-            .enumerate()
-        {
-            let row_rect = Rect::new(rows[1].x, rows[1].y + row as u16, rows[1].width, 1);
-            if index != selected && self.is_hovered(row_rect) {
+        for (row, index) in (offset..matches.len()).take(page_h).enumerate() {
+            let row_rect = Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1);
+            if index != clamped_sel && self.is_hovered(row_rect) {
                 hovered_row = Some(index);
             }
             self.hit(row_rect, Click::ActionRow(index));
         }
-        if let Some(hov) = hovered_row {
-            let items: Vec<_> = matches
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if i == hov {
-                        ListItem::new(Span::styled(a.label, hover_style()))
-                    } else {
-                        ListItem::new(a.label)
-                    }
-                })
-                .collect();
-            let mut state2 = ListState::default().with_selected(Some(selected));
-            *state2.offset_mut() = offset;
-            f.render_stateful_widget(
-                List::new(items)
-                    .highlight_style(list_selection_style())
-                    .highlight_symbol(if theme.uses_surface_elevation() {
-                        "▎ "
-                    } else {
-                        "› "
-                    }),
-                rows[1],
-                &mut state2,
+        let items: Vec<_> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if hovered_row == Some(i) {
+                    ListItem::new(Span::styled(a.label, hover_style()))
+                } else {
+                    ListItem::new(a.label)
+                }
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(clamped_sel));
+        *state.offset_mut() = offset;
+        f.render_stateful_widget(
+            List::new(items)
+                .highlight_style(list_selection_style())
+                .highlight_symbol(if theme.uses_surface_elevation() {
+                    "▎ "
+                } else {
+                    "› "
+                }),
+            list_area,
+            &mut state,
+        );
+        if show_scrollbar {
+            let track = Rect::new(
+                rows[1].right().saturating_sub(1),
+                rows[1].y,
+                1,
+                rows[1].height,
             );
+            let mut sb_state = ScrollbarState::new(max_off.saturating_add(1)).position(offset);
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::new().fg(theme.accent))
+                .track_style(Style::new().dim());
+            f.render_stateful_widget(bar, track, &mut sb_state);
+            self.register_drag(
+                track,
+                DragTarget::ModalScrollbar {
+                    kind: ScrollbarKind::MoreActions,
+                    track,
+                    max: max_off,
+                },
+            );
+            let h = track.height;
+            for r in 0..h {
+                let target = if h <= 1 {
+                    0
+                } else {
+                    (usize::from(r).saturating_mul(max_off)) / usize::from(h - 1)
+                };
+                self.hit(
+                    Rect::new(track.x, track.y + r, 1, 1),
+                    Click::ScrollMoreActions(target),
+                );
+            }
         }
-        if let Some(action) = matches.get(selected) {
+        if let Some(action) = matches.get(clamped_sel) {
             let desc = if desc_rows >= 4 {
                 format!("\n{}", action.description)
             } else {
@@ -194,6 +279,7 @@ impl App {
 
     pub(super) fn draw_sections(&self, f: &mut Frame, selected: usize) {
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
         let rect = Self::sections_rect(bounds);
         self.overlay_rect.set(Some(rect));
@@ -322,6 +408,7 @@ impl App {
         let area = f.area();
         self.window_area.set(Some(area));
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         if window_fits(area) {
             self.draw(f);
             return;
@@ -359,7 +446,9 @@ impl App {
 
     pub(super) fn draw(&self, f: &mut Frame) {
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         self.setting_row_hits.borrow_mut().clear();
+        self.page_row_hits.borrow_mut().clear();
         self.overlay_rect.set(None);
         if self.activity_history_open && !self.dialog_open() {
             self.draw_activity_history(f);
@@ -396,48 +485,16 @@ impl App {
             || self.more_actions.is_some()
             || self.sections.is_some()
             || self.palette.is_some()
-            || self.context_menu.is_some();
+            || self.context_menu.is_some()
+            || self.page_context_menu.is_some();
         if !has_overlay {
             self.draw_toast(f, main_pane);
         }
         if let Some(err) = &self.error {
             self.error_modal(f, err);
         } else if let Some((prompt, buf, pending)) = &self.input {
-            let shown = if pending.masked() && !self.input_reveal {
-                "•".repeat(buf.chars().count())
-            } else {
-                buf.clone()
-            };
-            // Prompt in the wrapping body (a long name/prompt would truncate as a
-            // border title); the typed field on its own line below it.
             let prompt = self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
-            if pending.masked() {
-                let toggle_label = if self.input_reveal {
-                    "[Tab] Hide"
-                } else {
-                    "[Tab] Show"
-                };
-                self.modal_with_clicks(
-                    f,
-                    "Input",
-                    &format!("{prompt}\n\n{shown}▏"),
-                    &[
-                        ("[Esc] Cancel", Click::DialogKey(KeyCode::Esc)),
-                        (toggle_label, Click::ToggleInputReveal),
-                        ("[Enter] Continue", Click::DialogKey(KeyCode::Enter)),
-                    ],
-                );
-            } else {
-                self.modal(
-                    f,
-                    "Input",
-                    &format!("{prompt}\n\n{shown}▏"),
-                    &[
-                        ("[Esc] Cancel", KeyCode::Esc),
-                        ("[Enter] Continue", KeyCode::Enter),
-                    ],
-                );
-            }
+            self.draw_input_modal(f, &prompt, buf, pending.masked());
         } else if let Some((what, verb, act)) = &self.confirm {
             // Question in the body so a long target name isn't clipped by the
             // single-line border title.
@@ -511,6 +568,237 @@ impl App {
             self.draw_command_palette(f);
         } else if self.context_menu.is_some() && !self.dialog_open() {
             self.draw_context_menu(f);
+        } else if self.page_context_menu.is_some() && !self.dialog_open() {
+            self.draw_page_context_menu(f);
+        }
+    }
+
+    /// Elevated floating modal for single-line text and masked passphrase entry
+    /// using cursor-aware horizontal-scrolling `TextInput`.
+    pub(super) fn draw_input_modal(&self, f: &mut Frame, prompt: &str, buf: &str, masked: bool) {
+        self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
+        let bounds = self.modal_bounds(f.area());
+        let w = bounds.width.saturating_sub(4).clamp(1, 70);
+        let inner_w = w.saturating_sub(4).max(1);
+        let prompt_lines = Paragraph::new(prompt)
+            .wrap(Wrap { trim: true })
+            .line_count(inner_w)
+            .min(usize::from(u16::MAX)) as u16;
+        let show_lock_hint = self.dialog_lock_hint;
+        // Prompt + blank spacer + 1 input row + optional lock hint + 1 button row + 2 borders.
+        let desired_h = prompt_lines
+            .saturating_add(4)
+            .saturating_add(u16::from(show_lock_hint))
+            .saturating_add(2);
+        let h = desired_h.min(bounds.height.max(1));
+        let rect = Rect::new(
+            bounds.x + bounds.width.saturating_sub(w) / 2,
+            bounds.y + bounds.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        self.overlay_rect.set(Some(rect));
+        dim_backdrop(f, rect);
+        f.render_widget(Clear, rect);
+        let theme = th();
+        let mut blk = Block::bordered()
+            .title(" Input ")
+            .border_type(BorderType::Rounded)
+            .border_style(theme.active_border_style())
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .shadow(theme.modal_shadow());
+        if theme.uses_surface_elevation() {
+            blk = blk.style(Style::new().bg(theme.bg_elevated));
+        }
+        let inner = blk.inner(rect);
+        f.render_widget(blk, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let [prompt_area, _gap, input_area, hint_area, button_area] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(inner.height >= 4)),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(show_lock_hint)),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        let max_scroll = prompt_lines.saturating_sub(prompt_area.height);
+        self.dialog_view.set((rect, max_scroll));
+        let scroll = self.dialog_scroll.get().min(max_scroll);
+        self.dialog_scroll.set(scroll);
+        f.render_widget(
+            Paragraph::new(prompt)
+                .wrap(Wrap { trim: true })
+                .scroll((scroll, 0)),
+            prompt_area,
+        );
+        if max_scroll > 0 {
+            self.draw_vertical_scrollbar(
+                f,
+                rect,
+                scroll,
+                max_scroll,
+                ScrollbarKind::Dialog,
+                Click::ScrollDialog,
+            );
+        }
+        let hide_chars = masked && !self.input_reveal;
+        let mut cursor = self.input_cursor.get();
+        let rendered = cursor.render_line(
+            buf,
+            hide_chars,
+            usize::from(input_area.width).max(1),
+            Style::default(),
+            Style::new().fg(theme.accent),
+        );
+        self.input_cursor.set(cursor);
+        f.render_widget(Paragraph::new(rendered.line), input_area);
+        self.hit(
+            input_area,
+            Click::TextField {
+                kind: TextFieldKind::ModalInput,
+                origin_x: input_area.x,
+                scroll_cols: rendered.scroll_cols,
+            },
+        );
+        if show_lock_hint && hint_area.height > 0 {
+            f.render_widget(
+                Paragraph::new("Choose a button or press Esc (background clicks locked)")
+                    .style(Style::new().fg(theme.warn)),
+                hint_area,
+            );
+        }
+        let buttons: Vec<(&str, Click)> = if masked {
+            vec![
+                ("[Esc] Cancel", Click::DialogKey(KeyCode::Esc)),
+                (
+                    if self.input_reveal {
+                        "[Tab] Hide"
+                    } else {
+                        "[Tab] Show"
+                    },
+                    Click::ToggleInputReveal,
+                ),
+                ("[Enter] Continue", Click::DialogKey(KeyCode::Enter)),
+            ]
+        } else {
+            vec![
+                ("[Esc] Cancel", Click::DialogKey(KeyCode::Esc)),
+                ("[Enter] Continue", Click::DialogKey(KeyCode::Enter)),
+            ]
+        };
+        let cells = Layout::horizontal(
+            buttons
+                .iter()
+                .map(|_| Constraint::Ratio(1, buttons.len() as u32)),
+        )
+        .split(button_area);
+        for (idx, ((label, click), cell)) in buttons.iter().zip(cells.iter()).enumerate() {
+            let button_w = u16::try_from(Line::raw(*label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            let style = if self.is_hovered(button) {
+                button_hover_style()
+            } else {
+                dialog_button_style(idx, buttons.len())
+            };
+            f.render_widget(Paragraph::new(*label).style(style), button);
+            self.hit(button, *click);
+        }
+    }
+
+    /// Floating elevated context popover for Faces, Cameras, Diagnostics, and
+    /// Login & Apps (right-click, `Shift+F10`, `Alt+Enter`, or `Menu`).
+    pub(super) fn draw_page_context_menu(&self, f: &mut Frame) {
+        let Some(menu) = &self.page_context_menu else {
+            return;
+        };
+        self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
+        let bounds = self.modal_bounds(f.area());
+        let max_item_w = menu
+            .items
+            .iter()
+            .map(|item| {
+                let hint_w = item.shortcut_hint.map_or(0, |h| h.len() + 4);
+                Line::raw(item.label.as_str()).width() + hint_w + 4
+            })
+            .max()
+            .unwrap_or(24);
+        let title_w = Line::raw(menu.title.as_str()).width() + 4;
+        // Reserve Block::shadow extent (2 cols right, 1 row bottom) inside
+        // modal_bounds so neither the popover nor its shadow ever crosses into
+        // Session activity or the footer bar.
+        let max_w = bounds.width.saturating_sub(2).max(1);
+        let max_h = bounds.height.saturating_sub(1).max(3).min(bounds.height);
+        let width = (max_item_w.max(title_w).clamp(24, 54) as u16).min(max_w);
+        let height = (menu.items.len() as u16).saturating_add(2).min(max_h);
+        if width < 6 || height < 3 {
+            self.overlay_rect.set(Some(Rect::default()));
+            return;
+        }
+        let max_x = bounds
+            .right()
+            .saturating_sub(width.saturating_add(2))
+            .max(bounds.x);
+        let max_y = bounds
+            .bottom()
+            .saturating_sub(height.saturating_add(1))
+            .max(bounds.y);
+        let x = menu.anchor_x.clamp(bounds.x, max_x);
+        let y = menu.anchor_y.clamp(bounds.y, max_y);
+        let rect = Rect::new(x, y, width, height);
+        self.overlay_rect.set(Some(rect));
+        f.render_widget(Clear, rect);
+        let theme = th();
+        let mut blk = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(format!(
+                " {} ",
+                fit_columns(&menu.title, usize::from(width.saturating_sub(4)))
+            ))
+            .border_style(theme.active_border_style())
+            .shadow(theme.modal_shadow());
+        if theme.uses_surface_elevation() {
+            blk = blk.style(Style::new().bg(theme.bg_elevated));
+        }
+        let inner = blk.inner(rect);
+        f.render_widget(blk, rect);
+        let inner_w = usize::from(inner.width);
+        for (idx, item) in menu
+            .items
+            .iter()
+            .enumerate()
+            .take(usize::from(inner.height))
+        {
+            let row_rect = Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1);
+            let is_sel = idx == menu.selected;
+            let style = if is_sel {
+                list_selection_style()
+            } else if self.is_hovered(row_rect) {
+                hover_style()
+            } else {
+                Style::default()
+            };
+            let hint_text = item
+                .shortcut_hint
+                .map(|h| format!("[{h}]"))
+                .unwrap_or_default();
+            let hint_w = Line::raw(&hint_text).width();
+            let prefix = if is_sel { "▸ " } else { "  " };
+            let label_budget = inner_w.saturating_sub(hint_w + 3);
+            let label = fit_columns(&item.label, label_budget);
+            let pad = inner_w
+                .saturating_sub(Line::raw(prefix).width() + Line::raw(&label).width() + hint_w);
+            let line = Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(label, style),
+                Span::styled(" ".repeat(pad), style),
+                Span::styled(hint_text, if is_sel { style } else { theme.muted_style() }),
+            ]);
+            f.render_widget(Paragraph::new(clip_line(line, inner_w)), row_rect);
+            self.hit(row_rect, Click::PageContextMenuItem(idx));
         }
     }
 
@@ -551,7 +839,7 @@ impl App {
                 " F6 controls · wheel to read "
             })
             .border_type(BorderType::Rounded)
-            .border_style(th().active_border_style())
+            .border_style(self.focus_border_style())
             .padding(ratatui::widgets::Padding::new(
                 hpad,
                 hpad,
@@ -757,6 +1045,27 @@ impl App {
         self.click_targets.borrow_mut().push((rect, c));
     }
 
+    /// Record a draggable scrollbar track or split divider for this frame.
+    pub(super) fn register_drag(&self, rect: Rect, target: DragTarget) {
+        self.drag_regions.borrow_mut().push((rect, target));
+    }
+
+    /// Record a row hitbox for right-click context menu targeting on Faces,
+    /// Cameras, Diagnostics, and Login & Apps.
+    pub(super) fn register_page_row_hit(&self, rect: Rect, hit: PageRowHit) {
+        self.page_row_hits.borrow_mut().push((rect, hit));
+    }
+
+    /// Active pane border style: subtly dimmed when the terminal window loses
+    /// focus (`Event::FocusLost`), preserving zero ANSI color escapes under `NO_COLOR=1`.
+    pub(super) fn focus_border_style(&self) -> Style {
+        if self.window_focused {
+            th().active_border_style()
+        } else {
+            Style::new().dim()
+        }
+    }
+
     /// Record a clickable region on a block's top border where `needle` appears
     /// inside `title` (one column past the left corner).
     pub(super) fn hit_border_text(&self, area: Rect, title: &str, needle: &str, click: Click) {
@@ -790,16 +1099,6 @@ impl App {
                 .enroll
                 .as_ref()
                 .is_none_or(|enroll| enroll.session_merge.is_none())
-    }
-
-    pub(super) fn daemon_ready_observed(&self) -> Option<bool> {
-        self.live
-            .as_ref()
-            .filter(|_| self.source_usable(Source::Live))
-            .filter(|live| {
-                live.tracking_available && live.stage != irlume_common::live::LiveStage::Unknown
-            })
-            .map(|live| live.stage == irlume_common::live::LiveStage::Ready)
     }
 
     pub(super) fn dialog_open(&self) -> bool {
@@ -968,7 +1267,6 @@ impl App {
                 SC_CAMERA_CONTROLS => {
                     "RGB lighting, IR washout, camera policy, and on-demand V4L2 inspect."
                 }
-                SC_DONE => "Legacy setup summary; Overview now carries completion status.",
                 _ => "",
             }
         };
@@ -1001,7 +1299,9 @@ impl App {
             .is_some_and(|live| {
                 live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
             });
-        if !self.daemon_up || fails > 0 {
+        if self.daemon_reconnecting() {
+            " ◐ Reconnecting to irlumed… ".to_string()
+        } else if !self.daemon_up || fails > 0 {
             " ✕ Needs attention ".to_string()
         } else if warns > 0 {
             let noun = if warns == 1 { "notice" } else { "notices" };
@@ -1020,7 +1320,7 @@ impl App {
         self.page_view.set((screen, Rect::default(), scroll, max));
         let blk = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(th().active_border_style())
+            .border_style(self.focus_border_style())
             // Breathing room (whitespace over chrome): content never touches
             // the frame.
             .padding(ratatui::widgets::Padding::new(
@@ -1037,6 +1337,13 @@ impl App {
                 " daemon {} · enrolling · F4 details ",
                 self.daemon_state_label()
             )
+        } else if self.daemon_reconnecting() {
+            let glyph = if self.reduce_motion {
+                "◐"
+            } else {
+                SPIN[self.spin]
+            };
+            format!(" {glyph} Reconnecting to irlumed… · F4 details ")
         } else if self.advanced || self.daemon_task_running() {
             self.page_observation()
         } else {
@@ -1047,7 +1354,11 @@ impl App {
         let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
-        if self.advanced || self.enroll.is_some() || self.daemon_task_running() {
+        if self.advanced
+            || self.enroll.is_some()
+            || self.daemon_task_running()
+            || self.daemon_reconnecting()
+        {
             self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
         }
         if self.enroll.is_some() {
@@ -1058,18 +1369,19 @@ impl App {
             self.draw_enrollment_result(f, inner, result);
             return;
         }
+        let page_inner = self.draw_inline_filter_bar(f, inner);
         match self.screen {
-            SC_WELCOME => self.draw_welcome(f, inner),
-            SC_REPAIR => self.draw_repair(f, inner),
-            SC_CAMERAS => self.draw_cameras(f, inner),
-            SC_PROFILES => self.draw_profiles(f, inner),
-            SC_KEYRING => self.draw_keyring(f, inner),
-            SC_RECOVERY => self.draw_recovery(f, inner),
-            SC_FINGERPRINT => self.draw_fingerprint(f, inner),
-            SC_PAM => self.draw_pam(f, inner),
-            SC_SETTINGS => self.draw_settings(f, inner),
-            SC_CAMERA_CONTROLS => self.draw_camera_controls(f, inner),
-            _ => self.draw_done(f, inner),
+            SC_WELCOME => self.draw_welcome(f, page_inner),
+            SC_REPAIR => self.draw_repair(f, page_inner),
+            SC_CAMERAS => self.draw_cameras(f, page_inner),
+            SC_PROFILES => self.draw_profiles(f, page_inner),
+            SC_KEYRING => self.draw_keyring(f, page_inner),
+            SC_RECOVERY => self.draw_recovery(f, page_inner),
+            SC_FINGERPRINT => self.draw_fingerprint(f, page_inner),
+            SC_PAM => self.draw_pam(f, page_inner),
+            SC_SETTINGS => self.draw_settings(f, page_inner),
+            SC_CAMERA_CONTROLS => self.draw_camera_controls(f, page_inner),
+            _ => self.draw_welcome(f, page_inner),
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
         let has_viewport = screen == self.screen && !bounds.is_empty();
@@ -1119,8 +1431,104 @@ impl App {
             } else {
                 area
             };
-            self.draw_vertical_scrollbar(f, scrollbar_frame, scroll, max, Click::ScrollPage);
+            self.draw_vertical_scrollbar(
+                f,
+                scrollbar_frame,
+                scroll,
+                max,
+                ScrollbarKind::Page,
+                Click::ScrollPage,
+            );
         }
+    }
+
+    /// Render the inline `/` / `Ctrl+F` filter bar at the top of `inner` when
+    /// active for the current screen, returning the remaining page area.
+    fn draw_inline_filter_bar(&self, f: &mut Frame, inner: Rect) -> Rect {
+        let Some(fb) = self
+            .filter_bar
+            .as_ref()
+            .filter(|fb| fb.screen == self.screen)
+        else {
+            return inner;
+        };
+        if inner.height < 2 || inner.width < 12 {
+            return inner;
+        }
+        let [bar_area, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let theme = th();
+        let (shown, total) = self.filter_match_counts();
+        let prefix = if fb.editing { "Filter: " } else { "Filtered: " };
+        let badge = format!(" {shown}/{total} ");
+        let clear_label = "[×]";
+        let prefix_w = u16::try_from(Line::raw(prefix).width()).unwrap_or(8);
+        let badge_w = u16::try_from(Line::raw(&badge).width()).unwrap_or(6);
+        let clear_w = u16::try_from(Line::raw(clear_label).width()).unwrap_or(3);
+        let suffix_w = badge_w.saturating_add(clear_w);
+        let field_w = bar_area
+            .width
+            .saturating_sub(prefix_w.saturating_add(suffix_w))
+            .max(1);
+        let mut spans = vec![Span::styled(
+            prefix,
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )];
+        let field_scroll = if fb.editing {
+            let rendered = fb.input.render_line_with_scroll_cell(
+                &self.filter_bar_scroll,
+                usize::from(field_w),
+                Style::default(),
+                Style::new().fg(theme.accent),
+            );
+            let used = rendered.line.width();
+            spans.extend(rendered.line.spans);
+            let pad = usize::from(field_w).saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            rendered.scroll_cols
+        } else {
+            let shown_text = fit_columns(fb.input.value(), usize::from(field_w));
+            let used = Line::raw(&shown_text).width();
+            spans.push(Span::styled(
+                shown_text,
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            let pad = usize::from(field_w).saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            0
+        };
+        let clear_rect = Rect::new(
+            bar_area.right().saturating_sub(clear_w),
+            bar_area.y,
+            clear_w,
+            1,
+        );
+        let clear_style = if self.is_hovered(clear_rect) {
+            button_hover_style()
+        } else {
+            Style::new().fg(theme.accent)
+        };
+        spans.push(Span::styled(badge, theme.muted_style()));
+        spans.push(Span::styled(clear_label, clear_style));
+        f.render_widget(
+            Paragraph::new(clip_line(Line::from(spans), usize::from(bar_area.width))),
+            bar_area,
+        );
+        let field_rect = Rect::new(bar_area.x.saturating_add(prefix_w), bar_area.y, field_w, 1);
+        self.hit(
+            field_rect,
+            Click::TextField {
+                kind: TextFieldKind::FilterBar,
+                origin_x: field_rect.x,
+                scroll_cols: field_scroll,
+            },
+        );
+        self.hit(clear_rect, Click::ClearFilter);
+        rest
     }
 
     pub(super) fn draw_action_paragraph(
@@ -1261,8 +1669,7 @@ impl App {
                             }
                             self.hit(rect, target.click);
                         }
-                        // Cells are exact on a line drawn as one row, which
-                        // `push_action_row` keeps its shared rows to.
+                        // Cells are exact on a line drawn as one row (fast path).
                         Some((start, end)) if height == 1 && start < area.width => {
                             let target_rect = Rect::new(
                                 area.x.saturating_add(start),
@@ -1278,7 +1685,30 @@ impl App {
                             }
                             self.hit(target_rect, target.click);
                         }
-                        Some(_) => {}
+                        // Wrapped line: locate exact visible sub-rects through Ratatui's
+                        // own wrapper so narrow viewports (80x24 / 90x24) stay clickable.
+                        Some((start, end)) => {
+                            let sub_rects = wrapped_column_rects(
+                                &line,
+                                (start, end),
+                                area.x,
+                                rect,
+                                height,
+                                skipped,
+                            );
+                            let same_focused_cols = focused.is_some_and(|t| {
+                                t.line == index && t.columns == Some((start, end))
+                            });
+                            if !overlay_open
+                                && !same_focused_cols
+                                && sub_rects.iter().any(|&r| self.is_hovered(r))
+                            {
+                                line = highlight_columns_style(line, (start, end), hover_style());
+                            }
+                            for sub_rect in sub_rects {
+                                self.hit(sub_rect, target.click);
+                            }
+                        }
                     }
                 }
                 f.render_widget(
@@ -1291,6 +1721,65 @@ impl App {
             offset = end;
         }
         rendered_rects
+    }
+
+    /// Split a wide master-detail area with an optional live-draggable vertical
+    /// divider. Preserves the exact default right-pane width when the user has
+    /// not dragged the divider (`split_ratio_pct == None`), and clamps dragged
+    /// splits to `35..=70%` with at least 24 columns on each side.
+    pub(super) fn wide_split_layout(
+        &self,
+        area: Rect,
+        min_total_width: u16,
+        default_right_w: u16,
+    ) -> (Rect, Option<Rect>) {
+        if area.width < min_total_width || area.width < 48 {
+            return (area, None);
+        }
+        let default_left_w = area.width.saturating_sub(default_right_w);
+        let default_pct = ((u32::from(default_left_w) * 100) / u32::from(area.width.max(1))).clamp(
+            u32::from(ui_prefs::SPLIT_RATIO_MIN_PCT),
+            u32::from(ui_prefs::SPLIT_RATIO_MAX_PCT),
+        ) as u8;
+        let (left, right) = if let Some(pct) = self.split_ratio_pct {
+            let clamped = pct.clamp(ui_prefs::SPLIT_RATIO_MIN_PCT, ui_prefs::SPLIT_RATIO_MAX_PCT);
+            let min_side = 24u16.min(area.width / 2);
+            let left_w = ((u32::from(area.width) * u32::from(clamped)) / 100).clamp(
+                u32::from(min_side),
+                u32::from(area.width.saturating_sub(min_side)),
+            ) as u16;
+            let [l, r] =
+                Layout::horizontal([Constraint::Length(left_w), Constraint::Fill(1)]).areas(area);
+            (l, r)
+        } else {
+            let [l, r] =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Length(default_right_w)])
+                    .areas(area);
+            (l, r)
+        };
+        if right.width > 0 && right.height > 0 {
+            let divider = Rect::new(right.x, right.y, 1, right.height);
+            self.register_drag(
+                divider,
+                DragTarget::SplitDivider {
+                    container: area,
+                    default_pct,
+                },
+            );
+        }
+        (left, Some(right))
+    }
+
+    /// Style for a wide split pane's left border divider: highlights on hover
+    /// or during active drag so the resize handle is discoverable.
+    pub(super) fn split_divider_style(&self, right_area: Rect) -> Style {
+        let divider = Rect::new(right_area.x, right_area.y, 1, right_area.height);
+        let dragging = matches!(self.active_drag, Some(DragTarget::SplitDivider { .. }));
+        if dragging || (!self.any_overlay_open() && self.is_hovered(divider)) {
+            Style::new().fg(th().accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
     }
 
     /// Width of the right-hand details column on list pages (ADR-0030 §1.8).
@@ -1311,16 +1800,12 @@ impl App {
     /// right-hand details column (ADR-0030 §1.8). Each page passes what its
     /// rows need, so the column appears only where the rows keep what they
     /// must show.
-    pub(super) fn details_split(area: Rect, list_min: u16) -> (Rect, Option<Rect>) {
-        if area.width < list_min.saturating_add(Self::DETAILS_COLUMN_WIDTH) {
-            return (area, None);
-        }
-        let [list, details] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(Self::DETAILS_COLUMN_WIDTH),
-        ])
-        .areas(area);
-        (list, Some(details))
+    pub(super) fn details_split(&self, area: Rect, list_min: u16) -> (Rect, Option<Rect>) {
+        self.wide_split_layout(
+            area,
+            list_min.saturating_add(Self::DETAILS_COLUMN_WIDTH),
+            Self::DETAILS_COLUMN_WIDTH,
+        )
     }
 
     /// Draw a list page's details column (ADR-0030 §1.8): the selected
@@ -1339,7 +1824,9 @@ impl App {
         actions: &[(usize, KeyCode)],
         required: &[usize],
     ) -> bool {
-        let block = Block::new().borders(ratatui::widgets::Borders::LEFT);
+        let block = Block::new()
+            .borders(ratatui::widgets::Borders::LEFT)
+            .border_style(self.split_divider_style(area));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let heights: Vec<u16> = lines
@@ -1582,6 +2069,40 @@ impl App {
             );
         } else {
             f.render_widget(self.activity.paragraph(body.width, body.height), body);
+            let (scroll, max_scroll) = self.activity.scroll_metrics();
+            if max_scroll > 0 && area.width >= 2 && body.height >= 2 {
+                let track = Rect::new(area.right().saturating_sub(1), body.y, 1, body.height);
+                let mut sb_state =
+                    ScrollbarState::new(max_scroll.saturating_add(1)).position(scroll);
+                let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .thumb_symbol("█")
+                    .thumb_style(Style::new().fg(th().accent))
+                    .track_style(Style::new().dim());
+                f.render_stateful_widget(bar, track, &mut sb_state);
+                self.register_drag(
+                    track,
+                    DragTarget::ModalScrollbar {
+                        kind: ScrollbarKind::ActivityHistory,
+                        track,
+                        max: max_scroll,
+                    },
+                );
+                let h = track.height;
+                for r in 0..h {
+                    let target = if h <= 1 {
+                        0
+                    } else {
+                        (usize::from(r).saturating_mul(max_scroll)) / usize::from(h - 1)
+                    };
+                    self.hit(
+                        Rect::new(track.x, track.y + r, 1, 1),
+                        Click::ScrollActivityHistory(target),
+                    );
+                }
+            }
         }
         let labels = if controls.width >= 39 {
             ["[Esc/L] Close", "[Home] First", "[End] Last"]
@@ -1809,6 +2330,7 @@ impl App {
         buttons: &[(&str, Click)],
     ) {
         self.click_targets.borrow_mut().clear();
+        self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
         let dismissible = !self.blocking_modal_open();
         let show_lock_hint = !dismissible && self.dialog_lock_hint;
@@ -1892,7 +2414,14 @@ impl App {
             body_area,
         );
         if max_scroll > 0 {
-            self.draw_vertical_scrollbar(f, rect, scroll, max_scroll, Click::ScrollDialog);
+            self.draw_vertical_scrollbar(
+                f,
+                rect,
+                scroll,
+                max_scroll,
+                ScrollbarKind::Dialog,
+                Click::ScrollDialog,
+            );
         }
         if show_lock_hint && hint_area.height > 0 {
             let hint_rect = Rect::new(hint_area.x, hint_area.y, hint_area.width, 1);
@@ -1945,13 +2474,14 @@ impl App {
     }
 
     /// Render a vertical scrollbar on the right border of `frame_rect` and
-    /// register clickable track rows mapping proportionally onto `0..=max`.
+    /// register clickable + draggable track rows mapping proportionally onto `0..=max`.
     pub(super) fn draw_vertical_scrollbar<F>(
         &self,
         f: &mut Frame,
         frame_rect: Rect,
         scroll: u16,
         max: u16,
+        kind: ScrollbarKind,
         make_click: F,
     ) where
         F: Fn(u16) -> Click,
@@ -1975,6 +2505,24 @@ impl App {
             .thumb_style(Style::new().fg(th().accent))
             .track_style(Style::new().dim());
         f.render_stateful_widget(bar, track, &mut state);
+        let is_modal = matches!(
+            kind,
+            ScrollbarKind::Dialog | ScrollbarKind::MoreActions | ScrollbarKind::ActivityHistory
+        );
+        let drag_target = if is_modal {
+            DragTarget::ModalScrollbar {
+                kind,
+                track,
+                max: usize::from(max),
+            }
+        } else {
+            DragTarget::PageScrollbar {
+                kind,
+                track,
+                max: usize::from(max),
+            }
+        };
+        self.register_drag(track, drag_target);
         let h = track.height;
         for row in 0..h {
             let target = if h <= 1 {
@@ -2586,4 +3134,73 @@ pub(super) fn draw_enrollment_panel(
             area,
         );
     }
+}
+
+/// Locate the exact visible screen rectangles of a column span `(start, end)`
+/// inside a wrapped paragraph line by rendering that single line through
+/// Ratatui's own wrapper into a scratch buffer with an unused modifier tag.
+fn wrapped_column_rects(
+    line: &Line<'_>,
+    columns: (u16, u16),
+    area_x: u16,
+    rect: Rect,
+    height: u16,
+    skipped: u16,
+) -> Vec<Rect> {
+    if rect.width == 0 || rect.height == 0 || height == 0 {
+        return Vec::new();
+    }
+    let tagged = highlight_columns_style(
+        line.clone(),
+        columns,
+        Style::new().add_modifier(Modifier::SLOW_BLINK),
+    );
+    let scratch_area = Rect::new(0, 0, rect.width, height);
+    let mut buf = ratatui::buffer::Buffer::empty(scratch_area);
+    ratatui::widgets::Widget::render(
+        Paragraph::new(tagged).wrap(Wrap { trim: false }),
+        scratch_area,
+        &mut buf,
+    );
+    let mut out = Vec::new();
+    let last_row = skipped.saturating_add(rect.height).min(height);
+    for row_idx in skipped..last_row {
+        let mut run_start: Option<u16> = None;
+        let mut continuation_marked: usize = 0;
+        for col in 0..rect.width {
+            let marked = buf.cell((col, row_idx)).is_some_and(|c| {
+                if c.modifier.contains(Modifier::SLOW_BLINK) {
+                    continuation_marked = Span::raw(c.symbol()).width().saturating_sub(1);
+                    true
+                } else if continuation_marked > 0 {
+                    continuation_marked -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            match (marked, run_start) {
+                (true, None) => run_start = Some(col),
+                (false, Some(start)) => {
+                    out.push(Rect::new(
+                        area_x.saturating_add(start),
+                        rect.y.saturating_add(row_idx.saturating_sub(skipped)),
+                        col.saturating_sub(start),
+                        1,
+                    ));
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = run_start {
+            out.push(Rect::new(
+                area_x.saturating_add(start),
+                rect.y.saturating_add(row_idx.saturating_sub(skipped)),
+                rect.width.saturating_sub(start),
+                1,
+            ));
+        }
+    }
+    out
 }

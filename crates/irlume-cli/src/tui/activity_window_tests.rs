@@ -337,7 +337,7 @@ fn footer_lists_each_screens_action_keys() {
         (SC_FINGERPRINT, "Enroll Finger", "Reset"),
         (SC_PAM, "Connect Login", "Disconnect"),
         (SC_SETTINGS, "IR-only", "Biopolicy"),
-        (SC_DONE, "Connect Login", "Refresh Status"),
+        (SC_CAMERA_CONTROLS, "Toggle Setting", "Inspect V4L2"),
     ];
     for (screen, primary, in_overlay) in cases {
         app.screen = screen;

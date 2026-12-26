@@ -359,10 +359,21 @@ pub(super) fn is_ssh_session(
         .any(|v| v.is_some_and(|s| !s.is_empty()))
 }
 
+/// True when running inside a terminal multiplexer (`TMUX` or GNU `screen`
+/// via `STY`) where bare OSC 11 background queries are swallowed or stall.
+pub(super) fn is_multiplexer_session(
+    tmux: Option<&std::ffi::OsStr>,
+    sty: Option<&std::ffi::OsStr>,
+) -> bool {
+    [tmux, sty]
+        .into_iter()
+        .any(|v| v.is_some_and(|s| !s.is_empty()))
+}
+
 /// Whether the current terminal environment permits a startup DA1-fenced OSC 11
 /// background query. Strictly false under `NO_COLOR`, `--high-contrast`,
-/// non-TTY streams, SSH sessions, 16-color/monochrome terminals, or
-/// `TERM=dumb`/`linux`/`vt*`.
+/// non-TTY streams, SSH sessions, multiplexers (`TMUX`/`STY`), 16-color/
+/// monochrome terminals, or `TERM=dumb`/`linux`/`vt*`.
 pub(super) fn should_probe_osc11(
     no_color: bool,
     high_contrast: bool,
@@ -370,8 +381,9 @@ pub(super) fn should_probe_osc11(
     depth: ColorDepth,
     is_tty: bool,
     is_ssh: bool,
+    in_multiplexer: bool,
 ) -> bool {
-    if no_color || high_contrast || !is_tty || is_ssh {
+    if no_color || high_contrast || !is_tty || is_ssh || in_multiplexer {
         return false;
     }
     if !matches!(depth, ColorDepth::TrueColor | ColorDepth::Ansi256) {
@@ -570,6 +582,10 @@ pub(super) fn init_runtime_theme(high_contrast: bool) {
                 std::env::var_os("SSH_TTY").as_deref(),
                 std::env::var_os("SSH_CLIENT").as_deref(),
             );
+            let in_mux = is_multiplexer_session(
+                std::env::var_os("TMUX").as_deref(),
+                std::env::var_os("STY").as_deref(),
+            );
             if should_probe_osc11(
                 no_color,
                 high_contrast,
@@ -577,6 +593,7 @@ pub(super) fn init_runtime_theme(high_contrast: bool) {
                 depth,
                 is_tty,
                 is_ssh,
+                in_mux,
             ) {
                 probe_osc11_polarity(Duration::from_millis(100))
             } else {
@@ -727,6 +744,17 @@ mod tests {
             Some(OsStr::new("10.0.0.1 12345 22"))
         ));
 
+        assert!(!is_multiplexer_session(None, None));
+        assert!(!is_multiplexer_session(Some(OsStr::new("")), None));
+        assert!(is_multiplexer_session(
+            Some(OsStr::new("/tmp/tmux-1000/default,1,0")),
+            None
+        ));
+        assert!(is_multiplexer_session(
+            None,
+            Some(OsStr::new("1234.pts-0.host"))
+        ));
+
         let tc = ColorDepth::TrueColor;
         let a256 = ColorDepth::Ansi256;
         assert!(!should_probe_osc11(
@@ -735,6 +763,7 @@ mod tests {
             Some("xterm-256color"),
             tc,
             true,
+            false,
             false
         ));
         assert!(!should_probe_osc11(
@@ -743,6 +772,7 @@ mod tests {
             Some("xterm-256color"),
             tc,
             true,
+            false,
             false
         ));
         assert!(!should_probe_osc11(
@@ -751,6 +781,7 @@ mod tests {
             Some("dumb"),
             tc,
             true,
+            false,
             false
         ));
         assert!(!should_probe_osc11(
@@ -759,6 +790,7 @@ mod tests {
             Some("linux"),
             tc,
             true,
+            false,
             false
         ));
         assert!(!should_probe_osc11(
@@ -767,6 +799,7 @@ mod tests {
             Some("vt100"),
             tc,
             true,
+            false,
             false
         ));
         assert!(!should_probe_osc11(
@@ -775,15 +808,26 @@ mod tests {
             Some("xterm-256color"),
             tc,
             false,
+            false,
             false
         ));
-        // SSH sessions and 16-color terminals never emit OSC 11.
+        // SSH sessions, multiplexers (TMUX/STY), and 16-color terminals never emit OSC 11.
         assert!(!should_probe_osc11(
             false,
             false,
             Some("xterm-256color"),
             tc,
             true,
+            true,
+            false
+        ));
+        assert!(!should_probe_osc11(
+            false,
+            false,
+            Some("xterm-256color"),
+            tc,
+            true,
+            false,
             true
         ));
         assert!(!should_probe_osc11(
@@ -792,6 +836,7 @@ mod tests {
             Some("xterm"),
             ColorDepth::Ansi16,
             true,
+            false,
             false
         ));
         assert!(should_probe_osc11(
@@ -800,6 +845,7 @@ mod tests {
             Some("xterm-256color"),
             a256,
             true,
+            false,
             false
         ));
         assert!(should_probe_osc11(
@@ -808,6 +854,7 @@ mod tests {
             Some("xterm-256color"),
             tc,
             true,
+            false,
             false
         ));
     }

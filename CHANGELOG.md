@@ -7,6 +7,53 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Upgrade `irlume tui` input responsiveness, desktop mouse ergonomics, and CLI
+  parity:
+  - Add a modifier-aware global keyboard engine (`Ctrl+F` / `/` inline list
+    filter bar on Diagnostics, Cameras, Faces, Camera Controls, and
+    Preferences; `Ctrl+R` page refresh; `Ctrl+L` full-height Session history;
+    `Ctrl+Q` quit; `Alt+Left` / `Alt+Right` 32-entry screen navigation history
+    skipping hidden sections; `Shift+Tab` reverse navigation; `Shift+F10` /
+    `Alt+Enter` / `Menu` keyboard context popover), RAII-guarded terminal
+    protocol management (mouse capture, bracketed paste, `EnableFocusChange`
+    border dimming + focus-return live refresh, and capability-gated Kitty
+    keyboard `DISAMBIGUATE_ESCAPE_CODES` skipped on
+    `dumb`/`linux`/`vt*`/`TMUX`/`STY`, plus skipping bare OSC 11 probing inside
+    `TMUX`/`STY`).
+  - Replace the blocking 10-second post-suspend daemon reconnect sleep loop
+    with immediate TUI return and a non-blocking off-thread `Worker::Reconnect`
+    sweep (`Reconnecting to irlumed…`) plus active-only adaptive event-loop
+    tick timing (`66 ms` active / `150 ms` reduced motion / `250 ms` idle).
+  - Add a zero-dependency cursor-aware `TextInput` widget (`Left`/`Right`/
+    `Home`/`End`, `Ctrl+Left`/`Ctrl+Right` word navigation, `Backspace`/
+    `Delete`, `Ctrl+A`/`Ctrl+E`/`Ctrl+W`/`Ctrl+U`, mouse click-to-place
+    cursor, horizontal scrolling, control/bidi sanitization, bracketed paste)
+    wired across text modals (preserving masked `[Tab] Show/Hide` and zeroize),
+    `F2` More actions, `Ctrl+K` Command Palette, and the inline `/` filter bar.
+  - Add draggable vertical scrollbars on scrollable pages, dialogs, `F2` More
+    actions (plus `PgUp`/`PgDn`/`Home`/`End` pagination and live `N / M` match
+    counter), Session history, and Camera Controls; live draggable wide
+    master-detail split dividers clamped to `35..=70%`, persisted in `tui.toml`
+    as `split_ratio_pct`, with double-click reset; right-click and `Shift+F10` /
+    `Alt+Enter` context popovers on Faces, Cameras, Diagnostics, and Login &
+    Apps (all mutating/camera-opening items routed through confirmations, plus
+    safe gated OSC 52 CLI copy); and exact wrapped multi-line inline click
+    hitboxes on narrow `80x24` / `90x24` viewports.
+  - Add quit-while-running confirmation for active daemon tasks and guided
+    enrollment, Diagnostics on-page action rows for `a` (TPM Diagnostics),
+    `T` (Record 60s Trace), and `t` (Toggle Debug Logs with live ON/OFF state),
+    updated `?` Help layout, simulated-clock routing hygiene, and retirement of
+    the unused legacy `SC_DONE` screen.
+  - Add CLI parity for ADR-0045 camera diagnostics (`F2` human-readable
+    `camera diagnostics`, `--concurrent`, `--compare-formats`), off-thread
+    passive `camera-profiles` policy checks, Lenovo SMBIOS camera privacy
+    shutter guidance, and passive MIPI/ISP/IPU pipeline advisories when UVC
+    inventory is empty; Faces `[R]` generational scan refresh
+    (`Request::RefreshScan`); Cameras `[a]` secondary camera enrollment
+    (`enroll --add-camera`); and `F2` entries for `auth backend status`,
+    `auth backend preflight litert`, `trace summary`, `trace analyze`,
+    `split list`, `split status`, and confirmed `profiles delete --all`.
+
 - Add RGB PAD (`liveness_vit`) false-spoof and dim-room / front-lit camera
   tuning troubleshooting guidance to `docs/user/DEBUGGING.md` (covering
   `pad-vit: p_spoof` and `attempt:` debug logging, idle V4L2 control checks,

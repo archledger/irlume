@@ -473,6 +473,7 @@ fn wave1_ui_prefs_roundtrip_high_contrast() {
         advanced: true,
         checklist_dismissed: true,
         high_contrast: true,
+        split_ratio_pct: None,
     };
     ui_prefs::save(&cfg, prefs).expect("save high_contrast prefs");
     assert_eq!(ui_prefs::load(&cfg), prefs);

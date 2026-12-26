@@ -1860,53 +1860,6 @@ fn profiles_tips_fit_an_80_column_terminal_whole() {
 }
 
 #[test]
-fn done_offers_wire_login_only_when_wiring_is_observed_missing() {
-    let mut app = live_test_app();
-    app.repair.clear();
-    app.screen = SC_DONE;
-    app.daemon_up = true;
-    app.profiles = vec![profile("a", &["s1"])];
-    let footer = |app: &App| {
-        let mut term = Terminal::new(TestBackend::new(200, 3)).unwrap();
-        term.draw(|f| app.draw_footer(f, f.area())).unwrap();
-        rendered(&term)
-    };
-    // No sweep yet: the probe default is not an observation, so neither
-    // the footer, the overlay, nor the body may claim wiring is missing.
-    assert!(!footer(&app).contains("Connect Login"), "{}", footer(&app));
-    assert!(!app.help_body().contains("Connect Login"));
-    let text = draw_text(&app);
-    assert!(!text.contains("One step left"), "{text}");
-    assert!(!text.contains("All set"), "{text}");
-    // Observed unwired: the offer appears in body and footer.
-    app.probes_landed = true;
-    app.probes.login_wired = false;
-    assert!(footer(&app).contains("Connect Login"));
-    let text = draw_text(&app);
-    assert!(
-        row_with(&text, "login connection").contains("○ no"),
-        "{text}"
-    );
-    assert!(text.contains("[w] wire login"), "{text}");
-    // Observed wired: no chrome advertises [w],
-    // which on a wired box would re-run `sudo irlume login enable`.
-    app.probes.login_wired = true;
-    let f = footer(&app);
-    assert!(!f.contains("Connect Login"), "{f}");
-    assert!(!app.help_body().contains("Connect Login"));
-    let text = draw_text(&app);
-    assert!(
-        text.contains("not an authentication-readiness check"),
-        "{text}"
-    );
-    assert!(!text.contains("All set"), "{text}");
-    assert!(
-        row_with(&text, "login connection").contains("● yes"),
-        "{text}"
-    );
-}
-
-#[test]
 fn ir_recommendation_names_darkness_not_a_ui_theme() {
     let mut app = test_app();
     app.caps = irlume_camera::Caps {
@@ -2217,11 +2170,6 @@ fn a_missing_template_key_is_not_a_completed_step() {
         .expect("the backstop check is present");
     assert!(matches!(backstop.sev, Sev::Fail), "{}", backstop.detail);
     assert!(backstop.detail.contains("MISSING"), "{}", backstop.detail);
-
-    // Done dashboard: not a green yes.
-    app.screen = SC_DONE;
-    let text = draw_text(&app);
-    assert!(text.contains("key missing"), "{text}");
 
     // Hub badge: the step is not done. (The hub lists only VISIBLE screens,
     // and the test app has no camera, so make them all visible first, as the
@@ -2610,7 +2558,12 @@ fn operation_footer_click_quits_without_claiming_cancellation() {
     let (_sender, op) = fake_op();
     app.op = Some(op);
     click_text(&mut app, "quit");
-    assert!(app.quit, "the visible quit control must accept clicks");
+    assert!(
+        !app.quit && matches!(app.confirm, Some((_, _, ConfirmAct::Quit))),
+        "the visible quit control opens quit confirmation while a daemon task runs"
+    );
+    app.on_key(KeyCode::Char('y'));
+    assert!(app.quit, "confirming quit exits cleanly");
     assert!(
         app.op.is_some(),
         "quitting cannot retract the daemon request"

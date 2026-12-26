@@ -67,12 +67,47 @@ pub(crate) struct FreshPairRoiBudget<'a> {
     pub(crate) preempt_on_stop: bool,
 }
 
+/// Rollback valve: `IRLUME_IR_FACE_ROI_PROACTIVE=0` disables proactive Round-1
+/// native-IR Face-AE ROI while keeping reactive washout-only ROI active.
+/// `IRLUME_IR_FACE_ROI=0` disables all native-IR Face-AE ROI, including
+/// proactive (ADR-0048 amendment 2026-12-25).
+pub(crate) fn ir_face_roi_proactive_enabled() -> bool {
+    irlume_camera::ir_roi::ir_face_roi_enabled()
+        && !matches!(
+            std::env::var("IRLUME_IR_FACE_ROI_PROACTIVE"),
+            Ok(v) if v.trim() == "0"
+        )
+}
+
 fn pad_execution_failed(evidence: PadEvidence) -> bool {
     match evidence {
         PadEvidence::Unavailable | PadEvidence::InferenceFailed => true,
         PadEvidence::Score(p) => !p.is_finite(),
         PadEvidence::Pending | PadEvidence::NotApplicable => false,
     }
+}
+
+fn validated_norm_bbox(ir_top: Option<&Detection>, ir_dims: (u32, u32)) -> Option<[f32; 4]> {
+    let face = ir_top?;
+    let (ir_w, ir_h) = ir_dims;
+    if ir_w == 0 || ir_h == 0 || !irlume_vision::detection_is_finite(face) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = face.bbox;
+    let (fw, fh) = (ir_w as f32, ir_h as f32);
+    if x0 < 0.0 || y0 < 0.0 || x1 > fw || y1 > fh || x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let norm_bbox = [x0 / fw, y0 / fh, x1 / fw, y1 / fh];
+    if !norm_bbox
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        || norm_bbox[0] >= norm_bbox[2]
+        || norm_bbox[1] >= norm_bbox[3]
+    {
+        return None;
+    }
+    Some(norm_bbox)
 }
 
 /// Evaluate whether an assessed pair satisfies all ADR-0048 washout-only
@@ -107,25 +142,75 @@ pub(crate) fn ir_washout_roi_candidate(inputs: &IrWashoutInputs<'_>) -> Option<I
     {
         return None;
     }
-    let face = inputs.ir_top?;
-    let (ir_w, ir_h) = inputs.ir_dims;
-    if ir_w == 0 || ir_h == 0 || !irlume_vision::detection_is_finite(face) {
+    let norm_bbox = validated_norm_bbox(inputs.ir_top, inputs.ir_dims)?;
+    Some(IrWashoutCandidate {
+        norm_bbox,
+        ir_saturated_frac: sat,
+        raw_ir_face_brightness: inputs.raw_ir_face_brightness,
+    })
+}
+
+/// Evaluate whether an assessed pair satisfies all ADR-0048 proactive Round-1
+/// native-IR trigger invariants (amendment 2026-12-25).
+///
+/// Admits only a clean `Verdict::Live` visible+IR pair (never `Spoof`,
+/// `SpoofNoIrFace`, `Uncertain`, `SecureDark`, or `ExposureUnmeasurable`) with
+/// `rgb_pad` `Pending` or finite `Score < VIT_PAD_THRESHOLD`, passing finite
+/// IR PAD (`< IR_PAD_THRESHOLD`), no PAD execution failure, a single
+/// unambiguous native-IR face within `[0.12, 0.75]` `face_frac`, and raw
+/// unsubtracted clipping `<= 0.10`. Callers additionally restrict use to
+/// managed concurrent authentication and `Request::VerifyTest` on Round 1
+/// (`OutcomeKind::RgbPadPending`) before any ROI write has been issued.
+pub(crate) fn ir_proactive_roi_candidate(
+    inputs: &IrWashoutInputs<'_>,
+) -> Option<IrWashoutCandidate> {
+    if !ir_face_roi_proactive_enabled() {
         return None;
     }
-    let [x0, y0, x1, y1] = face.bbox;
-    let (fw, fh) = (ir_w as f32, ir_h as f32);
-    if x0 < 0.0 || y0 < 0.0 || x1 > fw || y1 > fh || x0 >= x1 || y0 >= y1 {
+    // Clean Live pair only, non-stale, known exposure ceiling.
+    if inputs.verdict != Verdict::Live || inputs.stale_pair || !inputs.ir_ceiling_known {
         return None;
     }
-    let norm_bbox = [x0 / fw, y0 / fh, x1 / fw, y1 / fh];
-    if !norm_bbox
-        .iter()
-        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-        || norm_bbox[0] >= norm_bbox[2]
-        || norm_bbox[1] >= norm_bbox[3]
+    // Never fire on ADR-0016 SecureDark (!rgb_face_present).
+    if !inputs.rgb_face_present {
+        return None;
+    }
+    // Never fire when either PAD model failed, RGB PAD is not applicable or
+    // already at/above VIT_PAD_THRESHOLD, or IR PAD did not produce a passing
+    // score below IR_PAD_THRESHOLD.
+    let rgb_pad_ok = match inputs.rgb_pad {
+        PadEvidence::Pending => true,
+        PadEvidence::Score(p) => p.is_finite() && p < crate::VIT_PAD_THRESHOLD,
+        PadEvidence::Unavailable | PadEvidence::InferenceFailed | PadEvidence::NotApplicable => {
+            false
+        }
+    };
+    if !rgb_pad_ok
+        || pad_execution_failed(inputs.ir_pad)
+        || !matches!(
+            inputs.ir_pad,
+            PadEvidence::Score(p) if p.is_finite() && p < crate::IR_PAD_THRESHOLD
+        )
     {
         return None;
     }
+    // INV-3: Single unambiguous native-IR face within [0.12, 0.75] face_frac.
+    if inputs.ir_count != 1
+        || !inputs.face_frac.is_finite()
+        || !(FACE_FRAC_MIN..=FACE_FRAC_MAX).contains(&inputs.face_frac)
+    {
+        return None;
+    }
+    // Raw unsubtracted clipping at or below the 10% limit; anything strictly
+    // above 10% is handled by the reactive washout path.
+    let sat = inputs.ir_saturated_frac?;
+    if !sat.is_finite()
+        || !(0.0..=irlume_liveness::IR_SATURATED_FRAC_MAX).contains(&sat)
+        || !inputs.raw_ir_face_brightness.is_finite()
+    {
+        return None;
+    }
+    let norm_bbox = validated_norm_bbox(inputs.ir_top, inputs.ir_dims)?;
     Some(IrWashoutCandidate {
         norm_bbox,
         ir_saturated_frac: sat,
@@ -168,23 +253,151 @@ pub(crate) fn roi_settle_cap(remaining: Duration, costliest_sample: Duration) ->
     Some(cap)
 }
 
+/// Reactive action planned by [`IrWashoutRoiSession::plan_reactive`] on a
+/// clipped washout round (`Uncertain` with `ir_saturated_frac > 0.10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoiReactiveAction {
+    /// Issue a V4L2 `CT_REGION_OF_INTEREST` write (`Write #1` on a fresh
+    /// session, or `Write #2` after cooldown when the face shifted past
+    /// deadband) followed by a bounded settle drain.
+    ApplyAndSettle(Duration),
+    /// Round 1 already applied a proactive ROI for the same face box (within
+    /// spatial deadband) without settling: skip a redundant identical
+    /// `VIDIOC_S_EXT_CTRLS` write and run one bounded settle drain, recording
+    /// this clipped round as the washout baseline for any later no-op check.
+    SettleExisting(Duration),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WashoutBaseline {
+    ir_saturated_frac: f32,
+    raw_ir_face_brightness: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct AppliedRecord {
     candidate: IrWashoutCandidate,
     applied_at: Instant,
+    /// Clipped washout baseline (`Some` after a settled reactive write or
+    /// post-proactive settle drain; `None` after an unsettled clean proactive
+    /// Round-1 write so mid-convergence Round-2 clipping never compares
+    /// against Round 1's clean pre-overshoot saturation).
+    washout_baseline: Option<WashoutBaseline>,
 }
 
-/// Session-scoped inter-burst controller enforcing Write #1/#2 budget,
-/// spatial deadband, 450 ms cooldown, and raw-brightness/clipping no-op
-/// circuit breaking (ADR-0048 §7, INV-4).
+/// Session-scoped inter-burst controller enforcing proactive Round-1 gating,
+/// Write #1/#2 budget, spatial deadband, 450 ms cooldown, and raw-brightness/
+/// clipping no-op circuit breaking (ADR-0048 §7, amendment 2026-12-25, INV-4).
 #[derive(Default)]
 pub(crate) struct IrWashoutRoiSession {
     writes: u8,
+    proactive_attempted: bool,
     last_applied: Option<AppliedRecord>,
     circuit_broken: Option<&'static str>,
 }
 
 impl IrWashoutRoiSession {
+    /// Whether this session may issue a single fire-and-forget proactive
+    /// Round-1 ROI write (enabled via env, 0 writes so far, never previously
+    /// attempted proactively, and no session circuit breaker tripped).
+    pub(crate) fn should_apply_proactive(&self) -> bool {
+        ir_face_roi_proactive_enabled()
+            && self.circuit_broken.is_none()
+            && self.writes == 0
+            && !self.proactive_attempted
+    }
+
+    /// Record the outcome of a proactive Round-1 fire-and-forget ROI write.
+    ///
+    /// On `Applied`, records `writes = 1` with `washout_baseline = None` so a
+    /// subsequent mid-convergence clipped Round 2 settles cleanly instead of
+    /// falsely tripping `roi_circuit_breaker=noop` against Round 1's clean
+    /// saturation. On `Unsupported`/`Disabled`/`CircuitBroken`, trips the
+    /// session circuit breaker so zero further ROI probes or writes run.
+    pub(crate) fn record_proactive_outcome(
+        &mut self,
+        cand: IrWashoutCandidate,
+        outcome: RoiApplyOutcome,
+        now: Instant,
+    ) -> bool {
+        self.proactive_attempted = true;
+        match outcome {
+            RoiApplyOutcome::Applied => {
+                self.writes = self.writes.saturating_add(1);
+                self.last_applied = Some(AppliedRecord {
+                    candidate: cand,
+                    applied_at: now,
+                    washout_baseline: None,
+                });
+                true
+            }
+            RoiApplyOutcome::Disabled | RoiApplyOutcome::Unsupported => {
+                self.circuit_broken = Some("unsupported");
+                false
+            }
+            RoiApplyOutcome::CircuitBroken(reason) => {
+                self.circuit_broken = Some(reason);
+                false
+            }
+            RoiApplyOutcome::Rejected | RoiApplyOutcome::Contended => false,
+        }
+    }
+
+    /// Plan reactive washout recovery on a clipped `Uncertain` round.
+    pub(crate) fn plan_reactive(
+        &mut self,
+        cand: IrWashoutCandidate,
+        now: Instant,
+        remaining: Duration,
+        costliest_sample: Duration,
+    ) -> Option<RoiReactiveAction> {
+        if self.circuit_broken.is_some() || self.writes >= MAX_ROI_WRITES_PER_ATTEMPT {
+            return None;
+        }
+        if let Some(prev) = self.last_applied {
+            let iou = bbox_iou(prev.candidate.norm_bbox, cand.norm_bbox);
+            let shift = bbox_center_shift(prev.candidate.norm_bbox, cand.norm_bbox);
+            let within_deadband = iou >= ROI_WRITE2_IOU_MAX && shift <= ROI_WRITE2_CENTER_SHIFT_MIN;
+
+            if let Some(baseline) = prev.washout_baseline {
+                // Optical no-op/inversion circuit breaker evaluated strictly
+                // against a prior clipped washout baseline on raw unsubtracted
+                // face brightness and clipping fraction.
+                if cand.ir_saturated_frac
+                    >= baseline.ir_saturated_frac - ROI_NOOP_SAT_IMPROVEMENT_MIN
+                    && cand.raw_ir_face_brightness
+                        >= baseline.raw_ir_face_brightness - ROI_NOOP_BRIGHTNESS_DROP_MIN
+                {
+                    self.circuit_broken = Some("noop");
+                    irlume_common::dlog!("ir-roi: roi_circuit_breaker=noop");
+                    return None;
+                }
+                if now.saturating_duration_since(prev.applied_at) < ROI_WRITE2_COOLDOWN {
+                    return None;
+                }
+                if within_deadband {
+                    return None;
+                }
+                return roi_settle_cap(remaining, costliest_sample)
+                    .map(RoiReactiveAction::ApplyAndSettle);
+            }
+
+            // Prior write was an unsettled clean proactive Round-1 write:
+            // never compare against its pre-overshoot saturation.
+            if within_deadband {
+                return roi_settle_cap(remaining, costliest_sample)
+                    .map(RoiReactiveAction::SettleExisting);
+            }
+            if now.saturating_duration_since(prev.applied_at) < ROI_WRITE2_COOLDOWN {
+                return None;
+            }
+            return roi_settle_cap(remaining, costliest_sample)
+                .map(RoiReactiveAction::ApplyAndSettle);
+        }
+        roi_settle_cap(remaining, costliest_sample).map(RoiReactiveAction::ApplyAndSettle)
+    }
+
+    #[cfg(test)]
     pub(crate) fn should_apply(
         &mut self,
         cand: IrWashoutCandidate,
@@ -192,31 +405,10 @@ impl IrWashoutRoiSession {
         remaining: Duration,
         costliest_sample: Duration,
     ) -> Option<Duration> {
-        if self.circuit_broken.is_some() || self.writes >= MAX_ROI_WRITES_PER_ATTEMPT {
-            return None;
+        match self.plan_reactive(cand, now, remaining, costliest_sample) {
+            Some(RoiReactiveAction::ApplyAndSettle(cap)) => Some(cap),
+            Some(RoiReactiveAction::SettleExisting(_)) | None => None,
         }
-        if let Some(prev) = self.last_applied {
-            // Optical no-op/inversion circuit breaker evaluated on raw
-            // unsubtracted face brightness and clipping fraction.
-            if cand.ir_saturated_frac
-                >= prev.candidate.ir_saturated_frac - ROI_NOOP_SAT_IMPROVEMENT_MIN
-                && cand.raw_ir_face_brightness
-                    >= prev.candidate.raw_ir_face_brightness - ROI_NOOP_BRIGHTNESS_DROP_MIN
-            {
-                self.circuit_broken = Some("noop");
-                irlume_common::dlog!("ir-roi: roi_circuit_breaker=noop");
-                return None;
-            }
-            if now.saturating_duration_since(prev.applied_at) < ROI_WRITE2_COOLDOWN {
-                return None;
-            }
-            let iou = bbox_iou(prev.candidate.norm_bbox, cand.norm_bbox);
-            let shift = bbox_center_shift(prev.candidate.norm_bbox, cand.norm_bbox);
-            if iou >= ROI_WRITE2_IOU_MAX && shift <= ROI_WRITE2_CENTER_SHIFT_MIN {
-                return None;
-            }
-        }
-        roi_settle_cap(remaining, costliest_sample)
     }
 
     pub(crate) fn record_outcome(
@@ -231,6 +423,10 @@ impl IrWashoutRoiSession {
                 self.last_applied = Some(AppliedRecord {
                     candidate: cand,
                     applied_at: now,
+                    washout_baseline: Some(WashoutBaseline {
+                        ir_saturated_frac: cand.ir_saturated_frac,
+                        raw_ir_face_brightness: cand.raw_ir_face_brightness,
+                    }),
                 });
                 true
             }
@@ -244,6 +440,26 @@ impl IrWashoutRoiSession {
             }
             RoiApplyOutcome::Rejected | RoiApplyOutcome::Contended => false,
         }
+    }
+
+    /// Record completion of a post-proactive reactive settle drain that did
+    /// not issue a second V4L2 write (`RoiReactiveAction::SettleExisting`),
+    /// establishing the clipped washout baseline for any subsequent optical
+    /// no-op check while preserving the Write #2 budget, the hardware's
+    /// actual Round-1 ROI box (`candidate`), and its original write timestamp
+    /// (`applied_at`).
+    pub(crate) fn record_reactive_settle(&mut self, cand: IrWashoutCandidate) {
+        if let Some(prev) = self.last_applied.as_mut() {
+            prev.washout_baseline = Some(WashoutBaseline {
+                ir_saturated_frac: cand.ir_saturated_frac,
+                raw_ir_face_brightness: cand.raw_ir_face_brightness,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u8 {
+        self.writes
     }
 
     #[cfg(test)]
@@ -493,6 +709,480 @@ mod tests {
                 Duration::from_millis(400),
             ),
             None
+        );
+    }
+
+    struct RestoreRoiEnv {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl RestoreRoiEnv {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for RestoreRoiEnv {
+        fn drop(&mut self) {
+            match self.prev.as_ref() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn base_proactive_inputs(face: &Detection) -> IrWashoutInputs<'_> {
+        IrWashoutInputs {
+            verdict: Verdict::Live,
+            stale_pair: false,
+            rgb_face_present: true,
+            rgb_pad: PadEvidence::Score(0.12),
+            ir_pad: PadEvidence::Score(0.10),
+            ir_ceiling_known: true,
+            ir_count: 1,
+            ir_top: Some(face),
+            ir_dims: (640, 400),
+            face_frac: 0.40,
+            ir_saturated_frac: Some(0.02),
+            raw_ir_face_brightness: 145.0,
+        }
+    }
+
+    #[test]
+    fn ir_proactive_roi_env_valves_honor_proactive_and_master_zero_rollback() {
+        let _guard = crate::tests::env_guard();
+        let _cfg = crate::tests::empty_config_dir();
+        let _m = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+        let _p = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+        assert!(ir_face_roi_proactive_enabled());
+
+        {
+            let _p0 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("0"));
+            assert!(!ir_face_roi_proactive_enabled());
+        }
+        {
+            let _p0_ws = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some(" 0 "));
+            assert!(!ir_face_roi_proactive_enabled());
+        }
+        {
+            let _p1 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
+            assert!(ir_face_roi_proactive_enabled());
+            // Master IRLUME_IR_FACE_ROI=0 disables proactive even when proactive=1.
+            let _m0 = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
+            assert!(!ir_face_roi_proactive_enabled());
+        }
+    }
+
+    #[test]
+    fn ir_proactive_roi_enforces_all_admission_and_rejection_gates() {
+        let _guard = crate::tests::env_guard();
+        let _cfg = crate::tests::empty_config_dir();
+        let _m = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+        let _p = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+        let face = valid_ir_face();
+
+        // Clean Live pair at sat <= 0.10 (including exact boundary 0.10) is admitted.
+        let clean = base_proactive_inputs(&face);
+        let cand = ir_proactive_roi_candidate(&clean).expect("clean Round-1 pair admitted");
+        assert_eq!(cand.norm_bbox, [0.25, 0.20, 0.75, 0.80]);
+        assert!((cand.ir_saturated_frac - 0.02).abs() < 1e-6);
+
+        let mut boundary_sat = base_proactive_inputs(&face);
+        boundary_sat.ir_saturated_frac = Some(irlume_liveness::IR_SATURATED_FRAC_MAX);
+        assert!(ir_proactive_roi_candidate(&boundary_sat).is_some());
+
+        // Pending RGB PAD and passing finite RGB PAD (< VIT_PAD_THRESHOLD)
+        // also admitted on clean Live pair.
+        let mut pending_rgb = base_proactive_inputs(&face);
+        pending_rgb.rgb_pad = PadEvidence::Pending;
+        assert!(ir_proactive_roi_candidate(&pending_rgb).is_some());
+
+        let mut passing_rgb = base_proactive_inputs(&face);
+        passing_rgb.rgb_pad = PadEvidence::Score(0.54);
+        assert!(ir_proactive_roi_candidate(&passing_rgb).is_some());
+
+        // Non-Live verdicts (Spoof, SpoofNoIrFace-style, Uncertain) rejected.
+        for bad_verdict in [Verdict::Spoof, Verdict::Uncertain] {
+            let mut v = base_proactive_inputs(&face);
+            v.verdict = bad_verdict;
+            assert_eq!(ir_proactive_roi_candidate(&v), None);
+        }
+
+        // Policy A permanently blocked: missing IR face never triggers.
+        let mut no_ir = base_proactive_inputs(&face);
+        no_ir.ir_count = 0;
+        no_ir.ir_top = None;
+        assert_eq!(ir_proactive_roi_candidate(&no_ir), None);
+
+        // SecureDark (!rgb_face_present) rejected.
+        let mut dark = base_proactive_inputs(&face);
+        dark.rgb_face_present = false;
+        assert_eq!(ir_proactive_roi_candidate(&dark), None);
+
+        // ExposureUnmeasurable (ir_ceiling_known = false) and stale pair rejected.
+        let mut unmeasurable = base_proactive_inputs(&face);
+        unmeasurable.ir_ceiling_known = false;
+        assert_eq!(ir_proactive_roi_candidate(&unmeasurable), None);
+
+        let mut stale = base_proactive_inputs(&face);
+        stale.stale_pair = true;
+        assert_eq!(ir_proactive_roi_candidate(&stale), None);
+
+        // PAD execution failures, non-applicable or failing RGB PAD
+        // (>= VIT_PAD_THRESHOLD), and failing/missing IR PAD rejected.
+        for bad_rgb in [
+            PadEvidence::Unavailable,
+            PadEvidence::InferenceFailed,
+            PadEvidence::NotApplicable,
+            PadEvidence::Score(f32::NAN),
+            PadEvidence::Score(crate::VIT_PAD_THRESHOLD),
+            PadEvidence::Score(0.80),
+        ] {
+            let mut rgb_bad = base_proactive_inputs(&face);
+            rgb_bad.rgb_pad = bad_rgb;
+            assert_eq!(ir_proactive_roi_candidate(&rgb_bad), None);
+        }
+        for bad_ir in [
+            PadEvidence::Unavailable,
+            PadEvidence::InferenceFailed,
+            PadEvidence::Pending,
+            PadEvidence::NotApplicable,
+            PadEvidence::Score(f32::NAN),
+            PadEvidence::Score(crate::IR_PAD_THRESHOLD),
+            PadEvidence::Score(0.95),
+        ] {
+            let mut ir_bad = base_proactive_inputs(&face);
+            ir_bad.ir_pad = bad_ir;
+            assert_eq!(ir_proactive_roi_candidate(&ir_bad), None);
+        }
+
+        // Multi-face and out-of-range face_frac rejected.
+        let mut multi = base_proactive_inputs(&face);
+        multi.ir_count = 2;
+        assert_eq!(ir_proactive_roi_candidate(&multi), None);
+
+        for bad_frac in [0.11, 0.76, f32::NAN] {
+            let mut frac = base_proactive_inputs(&face);
+            frac.face_frac = bad_frac;
+            assert_eq!(ir_proactive_roi_candidate(&frac), None);
+        }
+
+        // Already-clipping (> 0.10), negative, missing, or NaN saturation rejected.
+        for bad_sat in [Some(0.11), Some(-0.01), Some(f32::NAN), None] {
+            let mut sat = base_proactive_inputs(&face);
+            sat.ir_saturated_frac = bad_sat;
+            assert_eq!(ir_proactive_roi_candidate(&sat), None);
+        }
+
+        // Dedicated and master rollback valves reject proactive admission.
+        {
+            let _off = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("0"));
+            assert_eq!(ir_proactive_roi_candidate(&clean), None);
+        }
+        {
+            let _master_off = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
+            assert_eq!(ir_proactive_roi_candidate(&clean), None);
+        }
+    }
+
+    #[test]
+    fn ir_washout_roi_session_proactive_to_reactive_transitions_avoid_false_noop_and_preserve_real_noop(
+    ) {
+        let _guard = crate::tests::env_guard();
+        let _cfg = crate::tests::empty_config_dir();
+        let _m = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+        let _p = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+
+        let t0 = Instant::now();
+        let remaining = Duration::from_secs(6);
+        let sample_cost = Duration::from_millis(300);
+
+        let clean_r1 = IrWashoutCandidate {
+            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+            ir_saturated_frac: 0.001,
+            raw_ir_face_brightness: 140.0,
+        };
+        let clipped_same_box = IrWashoutCandidate {
+            norm_bbox: [0.26, 0.20, 0.76, 0.80],
+            ir_saturated_frac: 0.22,
+            raw_ir_face_brightness: 235.0,
+        };
+        let clipped_shifted = IrWashoutCandidate {
+            norm_bbox: [0.45, 0.20, 0.95, 0.80],
+            ir_saturated_frac: 0.22,
+            raw_ir_face_brightness: 235.0,
+        };
+
+        // Case B1: Round 1 proactive (sat=0.001) -> Round 2 still clipping in
+        // same box (sat=0.22): MUST NOT trip noop against clean Round 1, MUST
+        // settle existing ROI without wasting Write #2, and Round 3 unimproved
+        // MUST trip noop!
+        let mut s_b1 = IrWashoutRoiSession::default();
+        assert!(s_b1.should_apply_proactive());
+        assert!(s_b1.record_proactive_outcome(clean_r1, RoiApplyOutcome::Applied, t0));
+        assert_eq!(s_b1.writes(), 1);
+        assert!(!s_b1.should_apply_proactive());
+
+        // Even inside 450 ms, settling an already-applied proactive box runs immediately.
+        assert_eq!(
+            s_b1.plan_reactive(
+                clipped_same_box,
+                t0 + Duration::from_millis(250),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::SettleExisting(Duration::from_millis(
+                1_200
+            )))
+        );
+        assert_eq!(s_b1.circuit_breaker(), None);
+        s_b1.record_reactive_settle(clipped_same_box);
+        assert_eq!(
+            s_b1.writes(),
+            1,
+            "SettleExisting must preserve Write #2 budget"
+        );
+
+        // Round 3 still clipped with no improvement over Round 2 baseline trips noop.
+        let unimproved_r3 = IrWashoutCandidate {
+            norm_bbox: [0.45, 0.20, 0.95, 0.80],
+            ir_saturated_frac: 0.215,
+            raw_ir_face_brightness: 233.0,
+        };
+        assert_eq!(
+            s_b1.plan_reactive(
+                unimproved_r3,
+                t0 + Duration::from_millis(1_500),
+                remaining,
+                sample_cost,
+            ),
+            None
+        );
+        assert_eq!(s_b1.circuit_breaker(), Some("noop"));
+
+        // Case B1c: After SettleExisting, an improved + shifted Round 3 after
+        // cooldown STILL has Write #2 available.
+        let mut s_b1c = IrWashoutRoiSession::default();
+        assert!(s_b1c.record_proactive_outcome(clean_r1, RoiApplyOutcome::Applied, t0));
+        assert!(matches!(
+            s_b1c.plan_reactive(
+                clipped_same_box,
+                t0 + Duration::from_millis(400),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::SettleExisting(_))
+        ));
+        s_b1c.record_reactive_settle(clipped_same_box);
+        let improved_shifted_r3 = IrWashoutCandidate {
+            norm_bbox: [0.45, 0.20, 0.95, 0.80],
+            ir_saturated_frac: 0.14,
+            raw_ir_face_brightness: 210.0,
+        };
+        assert_eq!(
+            s_b1c.plan_reactive(
+                improved_shifted_r3,
+                t0 + Duration::from_millis(1_400),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::ApplyAndSettle(Duration::from_millis(
+                1_200
+            )))
+        );
+        assert!(s_b1c.record_outcome(
+            improved_shifted_r3,
+            RoiApplyOutcome::Applied,
+            t0 + Duration::from_millis(1_900),
+        ));
+        assert_eq!(s_b1c.writes(), 2);
+
+        // Case B2/B3: Round 1 proactive -> Round 2 shifted past deadband:
+        // < 450 ms waits cooldown without tripping noop; >= 450 ms re-aims Write #2.
+        let mut s_b2 = IrWashoutRoiSession::default();
+        assert!(s_b2.record_proactive_outcome(clean_r1, RoiApplyOutcome::Applied, t0));
+        assert_eq!(
+            s_b2.plan_reactive(
+                clipped_shifted,
+                t0 + Duration::from_millis(300),
+                remaining,
+                sample_cost,
+            ),
+            None
+        );
+        assert_eq!(
+            s_b2.circuit_breaker(),
+            None,
+            "cooldown skip on unsettled proactive write must never trip noop"
+        );
+        assert_eq!(
+            s_b2.plan_reactive(
+                clipped_shifted,
+                t0 + Duration::from_millis(500),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::ApplyAndSettle(Duration::from_millis(
+                1_200
+            )))
+        );
+        assert!(s_b2.record_outcome(
+            clipped_shifted,
+            RoiApplyOutcome::Applied,
+            t0 + Duration::from_millis(1_000),
+        ));
+        assert_eq!(s_b2.writes(), 2);
+
+        // Case C: Non-ROI camera returns Unsupported on Round 1 -> trips session
+        // breaker immediately so zero further proactive or reactive probes run.
+        let mut s_c = IrWashoutRoiSession::default();
+        assert!(s_c.should_apply_proactive());
+        assert!(!s_c.record_proactive_outcome(clean_r1, RoiApplyOutcome::Unsupported, t0));
+        assert_eq!(s_c.writes(), 0);
+        assert_eq!(s_c.circuit_breaker(), Some("unsupported"));
+        assert!(!s_c.should_apply_proactive());
+        assert_eq!(
+            s_c.plan_reactive(
+                clipped_same_box,
+                t0 + Duration::from_millis(600),
+                remaining,
+                sample_cost,
+            ),
+            None
+        );
+
+        // Proactive Rejected/Contended marks proactive attempted without
+        // breaking reactive washout fallback.
+        let mut s_rej = IrWashoutRoiSession::default();
+        assert!(!s_rej.record_proactive_outcome(clean_r1, RoiApplyOutcome::Contended, t0));
+        assert!(!s_rej.should_apply_proactive());
+        assert_eq!(s_rej.circuit_breaker(), None);
+        assert_eq!(
+            s_rej.plan_reactive(
+                clipped_same_box,
+                t0 + Duration::from_millis(500),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::ApplyAndSettle(Duration::from_millis(
+                1_200
+            )))
+        );
+    }
+
+    #[test]
+    fn ir_washout_roi_settle_existing_preserves_round1_box_and_write_timestamp() {
+        let _guard = crate::tests::env_guard();
+        let _cfg = crate::tests::empty_config_dir();
+        let _m = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+        let _p = RestoreRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+
+        let t0 = Instant::now();
+        let remaining = Duration::from_secs(6);
+        let sample_cost = Duration::from_millis(300);
+
+        // Progressive same-direction drift:
+        // B1 = [0.25, 0.20, 0.75, 0.80]
+        // B2 = B1 + 0.06  (IoU with B1 = 0.44/0.56 = 0.786 >= 0.75, shift = 0.06 <= 0.12 -> deadband)
+        // B3 = B1 + 0.125 (IoU with B2 = 0.435/0.565 = 0.770 >= 0.75, shift from B2 = 0.065 <= 0.12;
+        //                  IoU with B1 = 0.375/0.625 = 0.600 < 0.75,  shift from B1 = 0.125 > 0.12)
+        let b1 = IrWashoutCandidate {
+            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+            ir_saturated_frac: 0.002,
+            raw_ir_face_brightness: 140.0,
+        };
+        let b2_clipped = IrWashoutCandidate {
+            norm_bbox: [0.31, 0.20, 0.81, 0.80],
+            ir_saturated_frac: 0.22,
+            raw_ir_face_brightness: 235.0,
+        };
+        let b3_drifted_improved = IrWashoutCandidate {
+            norm_bbox: [0.375, 0.20, 0.875, 0.80],
+            ir_saturated_frac: 0.15,
+            raw_ir_face_brightness: 215.0,
+        };
+
+        // 1. Progressive drift across ProactiveApply -> SettleExisting -> Write #2
+        //    must compare B3 against hardware's Round-1 B1 (not B2) AND must
+        //    not impose a phantom 450 ms cooldown after SettleExisting when
+        //    Write #1 happened >= 450 ms earlier (here 250 ms post-settle,
+        //    950 ms post-Write #1).
+        let mut session = IrWashoutRoiSession::default();
+        assert!(session.record_proactive_outcome(b1, RoiApplyOutcome::Applied, t0));
+        assert_eq!(
+            session.plan_reactive(
+                b2_clipped,
+                t0 + Duration::from_millis(250),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::SettleExisting(Duration::from_millis(
+                1_200
+            )))
+        );
+        // Suppose SettleExisting completed at t0 + 700 ms; record_reactive_settle
+        // updates washout_baseline in place without touching candidate or applied_at.
+        session.record_reactive_settle(b2_clipped);
+        assert_eq!(
+            session.plan_reactive(
+                b3_drifted_improved,
+                t0 + Duration::from_millis(950),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::ApplyAndSettle(Duration::from_millis(
+                1_200
+            ))),
+            "B3 must re-aim against Round-1 B1 without phantom post-settle cooldown"
+        );
+        assert!(session.record_outcome(
+            b3_drifted_improved,
+            RoiApplyOutcome::Applied,
+            t0 + Duration::from_millis(1_400),
+        ));
+        assert_eq!(session.writes(), 2);
+
+        // 2. Cooldown against Round-1 Write #1's actual timestamp still holds
+        //    if Round 3 arrives < 450 ms after Write #1.
+        let mut fast_settle = IrWashoutRoiSession::default();
+        assert!(fast_settle.record_proactive_outcome(b1, RoiApplyOutcome::Applied, t0));
+        assert!(matches!(
+            fast_settle.plan_reactive(
+                b2_clipped,
+                t0 + Duration::from_millis(150),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::SettleExisting(_))
+        ));
+        fast_settle.record_reactive_settle(b2_clipped);
+        assert_eq!(
+            fast_settle.plan_reactive(
+                b3_drifted_improved,
+                t0 + Duration::from_millis(400),
+                remaining,
+                sample_cost,
+            ),
+            None,
+            "Write #2 must still respect 450 ms cooldown from Round-1 Write #1"
+        );
+        assert_eq!(fast_settle.circuit_breaker(), None);
+        assert_eq!(
+            fast_settle.plan_reactive(
+                b3_drifted_improved,
+                t0 + Duration::from_millis(450),
+                remaining,
+                sample_cost,
+            ),
+            Some(RoiReactiveAction::ApplyAndSettle(Duration::from_millis(
+                1_200
+            )))
         );
     }
 }

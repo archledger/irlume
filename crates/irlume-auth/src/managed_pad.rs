@@ -972,6 +972,29 @@ pub(super) fn held_pair_presence_retry_kind(
     }
 }
 
+/// Inter-burst native-IR Face-AE ROI request dispatched by the managed
+/// concurrent collector between pair samples (ADR-0048 §7, amendment 2026-12-25).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum IrRoiHookRequest {
+    /// Round-1 fire-and-forget proactive write (`~1 ms`, zero settle drain,
+    /// preserving Vote 1, retained probe frames, speculative state, and
+    /// tracked-ROI state).
+    ProactiveApply(ir_washout_roi::IrWashoutCandidate),
+    /// Reactive washout write (`Write #1` or shifted `Write #2`) followed by a
+    /// bounded settle drain.
+    ReactiveApplyAndSettle {
+        candidate: ir_washout_roi::IrWashoutCandidate,
+        settle_cap: std::time::Duration,
+    },
+    /// Post-proactive reactive settle drain for an already-applied Round-1 ROI
+    /// box (within spatial deadband) without issuing a redundant identical
+    /// `VIDIOC_S_EXT_CTRLS` write.
+    ReactiveSettleExisting {
+        candidate: ir_washout_roi::IrWashoutCandidate,
+        settle_cap: std::time::Duration,
+    },
+}
+
 impl Engine {
     /// Test-facing entry point for [`Self::collect_concurrent_with_retry_observer`]
     /// with a no-op intermediate refusal observer.
@@ -1040,9 +1063,10 @@ impl Engine {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "managed collector threads injectable pair owner, deadline, capture callback, ADR-0048 ROI hook, AE-oscillation reset hook, diagnostics, clock, and request-scoped AE retry counter"
+        reason = "test wrapper delegates reactive-only ROI tests to collect_concurrent_with_pair_roi_full"
     )]
     pub(super) fn collect_concurrent_with_pair_roi_and_ae<P>(
         &mut self,
@@ -1063,6 +1087,56 @@ impl Engine {
             irlume_camera::ir_roi::RoiApplyOutcome,
             CapturePathError,
         >,
+        on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P),
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        now: impl FnMut() -> Instant,
+        exposure_retries_used: &mut usize,
+    ) -> Result<PreparedPairAuthentication, CapturePathError> {
+        self.collect_concurrent_with_pair_roi_full(
+            pair,
+            deadline,
+            |engine, pair, hint, _proactive_roi| next(engine, pair, hint),
+            |engine, pair, request, clear_guidance| match request {
+                IrRoiHookRequest::ReactiveApplyAndSettle {
+                    candidate,
+                    settle_cap,
+                }
+                | IrRoiHookRequest::ReactiveSettleExisting {
+                    candidate,
+                    settle_cap,
+                } => on_washout_roi(engine, pair, candidate, settle_cap, clear_guidance),
+                IrRoiHookRequest::ProactiveApply(_) => {
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported)
+                }
+            },
+            on_ae_oscillation_reset,
+            diagnostics,
+            now,
+            exposure_retries_used,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "managed collector threads injectable pair owner, deadline, capture callback, ADR-0048 ROI hook, AE-oscillation reset hook, diagnostics, clock, and request-scoped AE retry counter"
+    )]
+    pub(super) fn collect_concurrent_with_pair_roi_full<P>(
+        &mut self,
+        pair: &mut P,
+        deadline: Instant,
+        mut next: impl FnMut(
+            &mut Self,
+            &mut P,
+            &mut Option<guidance::RetryHint>,
+            Option<&mut Option<ir_washout_roi::IrWashoutCandidate>>,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+        mut on_roi: impl FnMut(
+            &mut Self,
+            &mut P,
+            IrRoiHookRequest,
+            &mut dyn FnMut(),
+        )
+            -> Result<irlume_camera::ir_roi::RoiApplyOutcome, CapturePathError>,
         mut on_ae_oscillation_reset: impl FnMut(&mut Self, &mut P),
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
@@ -1093,7 +1167,14 @@ impl Engine {
             }
             let sample_started = now();
             let mut candidate = None;
-            let prepared = next(state.engine, pair, &mut candidate)?;
+            let mut proactive_roi = None;
+            let allow_proactive_roi = pending_samples == 0 && roi_session.should_apply_proactive();
+            let prepared = next(
+                state.engine,
+                pair,
+                &mut candidate,
+                allow_proactive_roi.then_some(&mut proactive_roi),
+            )?;
             let sample_cost = now().saturating_duration_since(sample_started);
             costliest_sample = costliest_sample.max(sample_cost);
             let sample_brightness = match &prepared {
@@ -1173,6 +1254,36 @@ impl Engine {
                     state.retain_facts = true;
                     return Ok(prepared);
                 }
+                // ADR-0048 amendment 2026-12-25: fire-and-forget proactive
+                // Round-1 Face-AE ROI between Vote 1 and Vote 2 (~1 ms write,
+                // zero settle drain, zero vote/probe/speculative clears).
+                if let Some(proactive_cand) = proactive_roi.take() {
+                    if roi_session.should_apply_proactive() {
+                        let outcome = on_roi(
+                            state.engine,
+                            pair,
+                            IrRoiHookRequest::ProactiveApply(proactive_cand),
+                            &mut || {},
+                        )?;
+                        let applied_at = now();
+                        if roi_session.record_proactive_outcome(proactive_cand, outcome, applied_at)
+                        {
+                            // Pre-ROI raw IR brightness belongs to the old
+                            // exposure; keep RGB brightness and Vote 1 intact.
+                            brightness_tracker.clear_ir();
+                        }
+                        state.engine.check_request_cancelled()?;
+                        if applied_at >= deadline
+                            || state
+                                .engine
+                                .authentication_deadline
+                                .is_some_and(|end| Instant::now() >= end)
+                        {
+                            state.retain_facts = true;
+                            return Ok(prepared);
+                        }
+                    }
+                }
                 if let Some(hints) = &mut hints {
                     hints.retry(None, now());
                 }
@@ -1199,25 +1310,48 @@ impl Engine {
                 } = &prepared
                 {
                     let roi_now = now();
-                    if let Some(settle_cap) =
-                        roi_session.should_apply(*washout, roi_now, remaining, costliest_sample)
+                    if let Some(action) =
+                        roi_session.plan_reactive(*washout, roi_now, remaining, costliest_sample)
                     {
                         let mut guidance_cleared = false;
                         let mut boost_cleared = false;
-                        let outcome =
-                            on_washout_roi(state.engine, pair, *washout, settle_cap, &mut || {
-                                if let Some(hints) = &mut hints {
-                                    hints.retry(None, now());
-                                    guidance_cleared = true;
-                                }
-                                if let Some(boost) = &mut boost {
-                                    boost.clear();
-                                    boost_cleared = true;
-                                }
-                            })?;
+                        let (request, is_settle_existing) = match action {
+                            ir_washout_roi::RoiReactiveAction::ApplyAndSettle(settle_cap) => (
+                                IrRoiHookRequest::ReactiveApplyAndSettle {
+                                    candidate: *washout,
+                                    settle_cap,
+                                },
+                                false,
+                            ),
+                            ir_washout_roi::RoiReactiveAction::SettleExisting(settle_cap) => (
+                                IrRoiHookRequest::ReactiveSettleExisting {
+                                    candidate: *washout,
+                                    settle_cap,
+                                },
+                                true,
+                            ),
+                        };
+                        let outcome = on_roi(state.engine, pair, request, &mut || {
+                            if let Some(hints) = &mut hints {
+                                hints.retry(None, now());
+                                guidance_cleared = true;
+                            }
+                            if let Some(boost) = &mut boost {
+                                boost.clear();
+                                boost_cleared = true;
+                            }
+                        })?;
                         let post_settle_now = now();
-                        roi_applied =
-                            roi_session.record_outcome(*washout, outcome, post_settle_now);
+                        roi_applied = if is_settle_existing {
+                            if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
+                                roi_session.record_reactive_settle(*washout);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            roi_session.record_outcome(*washout, outcome, post_settle_now)
+                        };
                         if roi_applied {
                             // Pre-ROI samples describe the old exposure.
                             brightness_tracker.clear();
@@ -1727,10 +1861,10 @@ impl Engine {
                     None::<SpeculativeIdentityCandidate>,
                     TrackedRoiState::default(),
                 );
-                engine.collect_concurrent_with_pair_roi_and_ae(
+                engine.collect_concurrent_with_pair_roi_full(
                     &mut pair,
                     deadline,
-                    |engine, (rgb, ir, speculative_candidate, tracked_roi), hint| {
+                    |engine, (rgb, ir, speculative_candidate, tracked_roi), hint, proactive_roi| {
                         engine.prepare_managed_concurrent_sample(
                             rgb,
                             ir,
@@ -1741,6 +1875,7 @@ impl Engine {
                             ir_cer_floor,
                             speculative_candidate,
                             tracked_roi,
+                            proactive_roi,
                             diagnostics,
                             diagnostics.wants_verification_guidance().then_some(
                                 guidance::GuidanceSlot {
@@ -1752,20 +1887,65 @@ impl Engine {
                     },
                     |engine,
                      (rgb, ir, speculative_candidate, tracked_roi),
-                     washout,
-                     settle_cap,
-                     clear_guidance| {
-                        let outcome = ir.apply_face_roi(washout.norm_bbox);
-                        if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
-                            // Clear any stale retry guidance (for example an earlier
-                            // LookTowardCamera) once ROI retry commits and before
-                            // settling, while suppressing new advice for this sample.
+                     request,
+                     clear_guidance| match request {
+                        IrRoiHookRequest::ProactiveApply(cand) => {
+                            // Intentionally preserve retained probe frames in
+                            // `ir.stream` so clean unlocks pay zero extra
+                            // latency; if pre-ROI retained frames clip on
+                            // Round 2, `ReactiveSettleExisting` clears both
+                            // rings and drains to convergence.
+                            let outcome = ir.apply_face_roi(cand.norm_bbox);
+                            emit_ir_face_roi_proactive(diagnostics, outcome);
+                            Ok(outcome)
+                        }
+                        IrRoiHookRequest::ReactiveApplyAndSettle {
+                            candidate: washout,
+                            settle_cap,
+                        } => {
+                            let outcome = ir.apply_face_roi(washout.norm_bbox);
+                            if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
+                                // Clear any stale retry guidance (for example an earlier
+                                // LookTowardCamera) once ROI retry commits and before
+                                // settling, while suppressing new advice for this sample.
+                                clear_guidance();
+                                rgb.clear_retained_probe_frames();
+                                ir.clear_retained_probe_frames();
+                                engine.vit_scores.clear();
+                                *speculative_candidate = None;
+                                tracked_roi.clear();
+                                let settle_deadline = Instant::now() + settle_cap;
+                                trace_ir_face_roi_settle(diagnostics, || {
+                                    irlume_camera::drain_pair_for_roi_settle(
+                                        rgb,
+                                        ir,
+                                        settle_deadline,
+                                    )
+                                })
+                                .map_err(|error| {
+                                    transport_error(
+                                        mode,
+                                        diagnostics,
+                                        RuntimeDegradation::ConcurrentCaptureFailure,
+                                        error,
+                                    )
+                                })?;
+                            } else {
+                                emit_ir_face_roi(diagnostics, outcome, None);
+                            }
+                            Ok(outcome)
+                        }
+                        IrRoiHookRequest::ReactiveSettleExisting {
+                            candidate: washout,
+                            settle_cap,
+                        } => {
                             clear_guidance();
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
                             engine.vit_scores.clear();
                             *speculative_candidate = None;
                             tracked_roi.clear();
+                            ir.refresh_pending_roi_settle_bbox(washout.norm_bbox);
                             let settle_deadline = Instant::now() + settle_cap;
                             trace_ir_face_roi_settle(diagnostics, || {
                                 irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
@@ -1778,10 +1958,8 @@ impl Engine {
                                     error,
                                 )
                             })?;
-                        } else {
-                            emit_ir_face_roi(diagnostics, outcome, None);
+                            Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
                         }
-                        Ok(outcome)
                     },
                     |engine, (rgb, ir, speculative_candidate, tracked_roi)| {
                         rgb.clear_retained_probe_frames();
@@ -1824,6 +2002,7 @@ impl Engine {
         ir_cer_floor: Option<f32>,
         speculative_candidate: &mut Option<SpeculativeIdentityCandidate>,
         tracked_roi: &mut TrackedRoiState,
+        proactive_roi: Option<&mut Option<ir_washout_roi::IrWashoutCandidate>>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         hint: Option<guidance::GuidanceSlot<'_>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
@@ -2040,6 +2219,7 @@ impl Engine {
                         },
                         &mut ir_requires_roi_reset,
                     )),
+                    allow_proactive_ir_roi: proactive_roi.is_some() && vit_scores_len == 0,
                     diagnostics,
                 },
                 hint,
@@ -2047,6 +2227,7 @@ impl Engine {
             if rgb_reset || ir_requires_roi_reset || evidence.assessment.verdict != Verdict::Live {
                 tracked_roi.clear();
             }
+            let proactive_candidate = evidence.ir_proactive_roi;
             let prepared = self.prepare_pair_authentication_with_speculative(
                 evidence,
                 ir_cer_floor,
@@ -2056,13 +2237,20 @@ impl Engine {
                 diagnostics,
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
             )?;
-            if !matches!(
+            if matches!(
                 &prepared,
                 PreparedPairAuthentication::Refused(Outcome {
                     kind: OutcomeKind::RgbPadPending,
                     ..
                 })
             ) {
+                if let Some(slot) = proactive_roi {
+                    *slot = proactive_candidate;
+                }
+            } else {
+                if let Some(slot) = proactive_roi {
+                    *slot = None;
+                }
                 tracked_roi.clear();
             }
             Ok(prepared)

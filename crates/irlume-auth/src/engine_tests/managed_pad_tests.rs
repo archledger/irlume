@@ -264,6 +264,7 @@ fn assess_pair_reject_clears_prev_center_for_guidance() {
                 rgb_pad_score: None,
                 ir_to_rgb_registration: None,
                 tracked_ir_roi: None,
+                allow_proactive_ir_roi: false,
                 diagnostics: &(),
             },
             Some(crate::guidance::GuidanceSlot {
@@ -4061,6 +4062,7 @@ fn tracked_roi_stale_pair_structurally_forces_full_frame_ir() {
                     },
                     &mut ir_reset,
                 )),
+                allow_proactive_ir_roi: false,
                 diagnostics: &(),
             },
             None,
@@ -4070,4 +4072,684 @@ fn tracked_roi_stale_pair_structurally_forces_full_frame_ir() {
     assert_eq!(deferred.assessment.verdict, Verdict::Uncertain);
     assert!(ir_slot.is_none(), "stale pair must clear IR ROI slot");
     assert!(ir_reset, "stale pair must signal cross-stream ROI reset");
+}
+
+struct RestoreProactiveRoiEnv {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl RestoreProactiveRoiEnv {
+    fn set(key: &'static str, val: Option<&str>) -> Self {
+        let prev = std::env::var_os(key);
+        match val {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for RestoreProactiveRoiEnv {
+    fn drop(&mut self) {
+        match self.prev.as_ref() {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[test]
+fn managed_concurrent_proactive_round1_preserves_vote1_and_grants_in_five_rounds() {
+    let _guard = env_guard();
+    let _cfg = crate::tests::empty_config_dir();
+    let _m = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+    let _p = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(12);
+    let mut sample_idx = 0usize;
+    let mut proactive_calls = 0usize;
+    let mut settle_calls = 0usize;
+    let mut log: Vec<&'static str> = Vec::new();
+
+    let prepared = engine
+        .collect_concurrent_with_pair_roi_full(
+            &mut log,
+            deadline,
+            |engine, log, _, proactive_roi| {
+                sample_idx += 1;
+                clock.set(clock.get() + Duration::from_millis(150));
+                if sample_idx == 1 {
+                    assert!(
+                        proactive_roi.is_some(),
+                        "Round 1 must offer proactive ROI slot"
+                    );
+                } else {
+                    assert!(
+                        proactive_roi.is_none(),
+                        "Rounds 2..5 must NOT offer proactive ROI slot once attempted"
+                    );
+                    assert_eq!(
+                        engine.vit_scores.len(),
+                        sample_idx - 1,
+                        "proactive Round-1 ROI must preserve Vote 1 and all subsequent votes"
+                    );
+                }
+                let ev = visible_pair_sample(engine, sample_idx as u8, 0.15, false);
+                let res = engine
+                    .prepare_pair_authentication_with(ev, |_, e| Ok(materialize_synthetic_pair(e)))
+                    .map_err(CapturePathError::from)?;
+                if sample_idx == 1 {
+                    log.push("round1_pending");
+                    if let Some(slot) = proactive_roi {
+                        *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.004,
+                            raw_ir_face_brightness: 142.0,
+                        });
+                    }
+                }
+                Ok(res)
+            },
+            |engine, log, req, _clear_guidance| match req {
+                managed_pad::IrRoiHookRequest::ProactiveApply(cand) => {
+                    proactive_calls += 1;
+                    assert_eq!(cand.norm_bbox, [0.25, 0.20, 0.75, 0.80]);
+                    assert_eq!(
+                        engine.vit_scores.len(),
+                        1,
+                        "Vote 1 must stay intact across proactive apply"
+                    );
+                    log.push("proactive_apply");
+                    clock.set(clock.get() + Duration::from_millis(1));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                }
+                managed_pad::IrRoiHookRequest::ReactiveApplyAndSettle { .. }
+                | managed_pad::IrRoiHookRequest::ReactiveSettleExisting { .. } => {
+                    settle_calls += 1;
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                }
+            },
+            |_, _| panic!("healthy proactive unlock must not trigger AE oscillation reset"),
+            &(),
+            || clock.get(),
+            &mut 0,
+        )
+        .ok()
+        .expect("5-round proactive unlock should succeed");
+
+    assert_eq!(sample_idx, VIT_PAD_VOTE_N, "must grant in exactly 5 rounds");
+    assert_eq!(proactive_calls, 1);
+    assert_eq!(
+        settle_calls, 0,
+        "proactive Round-1 must drain 0 settle frames"
+    );
+    assert_eq!(log, vec!["round1_pending", "proactive_apply"]);
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}
+
+#[test]
+fn managed_concurrent_proactive_round1_to_clipping_round2_settles_without_false_noop_and_trips_real_noop(
+) {
+    let _guard = env_guard();
+    let _cfg = crate::tests::empty_config_dir();
+    let _m = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+    let _p = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(15);
+    let mut sample_idx = 0usize;
+    let mut events: Vec<&'static str> = Vec::new();
+
+    let prepared = engine
+        .collect_concurrent_with_pair_roi_full(
+            &mut events,
+            deadline,
+            |engine, events, _, proactive_roi| {
+                sample_idx += 1;
+                clock.set(clock.get() + Duration::from_millis(200));
+                match sample_idx {
+                    1 => {
+                        events.push("r1_clean");
+                        let ev = visible_pair_sample(engine, 1, 0.15, false);
+                        let res = engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)?;
+                        if let Some(slot) = proactive_roi {
+                            *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                ir_saturated_frac: 0.001,
+                                raw_ir_face_brightness: 138.0,
+                            });
+                        }
+                        Ok(res)
+                    }
+                    2 => {
+                        // Round 2 still mid-convergence clipping in the same face box:
+                        // must settle without rewriting or falsely tripping noop.
+                        events.push("r2_clipping_same_box");
+                        let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped (18%)".into();
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.26, 0.20, 0.76, 0.80],
+                            ir_saturated_frac: 0.18,
+                            raw_ir_face_brightness: 235.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    3 => {
+                        // Round 3 still clipped with NO improvement over Round 2's
+                        // clipped baseline -> optical noop breaker trips and skips ROI.
+                        assert!(
+                            engine.vit_scores.is_empty(),
+                            "reactive settle must clear pre-settle ViT votes"
+                        );
+                        events.push("r3_clipping_unimproved");
+                        let mut ev = visible_pair_sample(engine, 3, 0.15, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.assessment.reason = "IR face clipped (18%)".into();
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.45, 0.20, 0.95, 0.80],
+                            ir_saturated_frac: 0.18,
+                            raw_ir_face_brightness: 234.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        events.push("r4_live");
+                        let ev = visible_pair_sample(engine, sample_idx as u8, 0.15, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |engine, events, req, clear_guidance| match req {
+                managed_pad::IrRoiHookRequest::ProactiveApply(_) => {
+                    events.push("proactive_apply");
+                    clock.set(clock.get() + Duration::from_millis(1));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                }
+                managed_pad::IrRoiHookRequest::ReactiveSettleExisting { .. } => {
+                    events.push("settle_existing");
+                    clear_guidance();
+                    engine.vit_scores.clear();
+                    clock.set(clock.get() + Duration::from_millis(500));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                }
+                managed_pad::IrRoiHookRequest::ReactiveApplyAndSettle { .. } => {
+                    events.push("unexpected_rewrite");
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                }
+            },
+            |_, _| {},
+            &(),
+            || clock.get(),
+            &mut 0,
+        )
+        .ok()
+        .expect("proactive->settle->noop transition should settle cleanly");
+
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert_eq!(
+        events,
+        vec![
+            "r1_clean",
+            "proactive_apply",
+            "r2_clipping_same_box",
+            "settle_existing",
+            "r3_clipping_unimproved",
+            "r4_live",
+        ]
+    );
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}
+
+#[test]
+fn managed_concurrent_proactive_unsupported_short_circuits_and_rollback_valve_keeps_reactive() {
+    let _guard = env_guard();
+    let _cfg = crate::tests::empty_config_dir();
+    let _m = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+    let _p = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    // 1. Unsupported camera short-circuits on Round 1 with zero further probes
+    //    even if Round 2 washes out.
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(12);
+    let mut roi_calls = 0usize;
+    let mut idx = 0usize;
+    let _ = engine
+        .collect_concurrent_with_pair_roi_full(
+            &mut (),
+            deadline,
+            |engine, _, _, proactive_roi| {
+                idx += 1;
+                clock.set(clock.get() + Duration::from_millis(200));
+                match idx {
+                    1 => {
+                        let ev = visible_pair_sample(engine, 1, 0.15, false);
+                        let res = engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)?;
+                        if let Some(slot) = proactive_roi {
+                            *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                ir_saturated_frac: 0.01,
+                                raw_ir_face_brightness: 140.0,
+                            });
+                        }
+                        Ok(res)
+                    }
+                    2 => {
+                        let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                        ev.assessment.verdict = Verdict::Uncertain;
+                        ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                            norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                            ir_saturated_frac: 0.25,
+                            raw_ir_face_brightness: 238.0,
+                        });
+                        engine
+                            .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                            .map_err(CapturePathError::from)
+                    }
+                    _ => {
+                        let ev = visible_pair_sample(engine, idx as u8, 0.15, false);
+                        Ok(PreparedPairAuthentication::Ready(Box::new(
+                            materialize_synthetic_pair(ev),
+                        )))
+                    }
+                }
+            },
+            |_, _, req, _| {
+                roi_calls += 1;
+                assert!(matches!(
+                    req,
+                    managed_pad::IrRoiHookRequest::ProactiveApply(_)
+                ));
+                Ok(irlume_camera::ir_roi::RoiApplyOutcome::Unsupported)
+            },
+            |_, _| {},
+            &(),
+            || clock.get(),
+            &mut 0,
+        )
+        .ok()
+        .expect("unsupported camera should settle without further ROI probes");
+    assert_eq!(
+        roi_calls, 1,
+        "Unsupported on Round 1 must short-circuit all later ROI probes"
+    );
+
+    // 2. IRLUME_IR_FACE_ROI_PROACTIVE=0 skips Round-1 proactive while keeping
+    //    reactive washout active on Round 2.
+    {
+        let _proactive_off = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("0"));
+        engine.vit_scores.clear();
+        let clk2 = std::cell::Cell::new(start);
+        let mut idx2 = 0usize;
+        let mut seen: Vec<&'static str> = Vec::new();
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut seen,
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx2 += 1;
+                    clk2.set(clk2.get() + Duration::from_millis(200));
+                    assert!(
+                        proactive_roi.is_none(),
+                        "IRLUME_IR_FACE_ROI_PROACTIVE=0 must never offer proactive slot"
+                    );
+                    match idx2 {
+                        1 => {
+                            let ev = visible_pair_sample(engine, 1, 0.15, false);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        2 => {
+                            let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                            ev.assessment.verdict = Verdict::Uncertain;
+                            ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                ir_saturated_frac: 0.25,
+                                raw_ir_face_brightness: 238.0,
+                            });
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx2 as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, seen, req, clear_guidance| match req {
+                    managed_pad::IrRoiHookRequest::ProactiveApply(_) => {
+                        seen.push("proactive");
+                        Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                    }
+                    managed_pad::IrRoiHookRequest::ReactiveApplyAndSettle { .. } => {
+                        seen.push("reactive");
+                        clear_guidance();
+                        Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                    }
+                    managed_pad::IrRoiHookRequest::ReactiveSettleExisting { .. } => {
+                        seen.push("settle_existing");
+                        Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                    }
+                },
+                |_, _| {},
+                &(),
+                || clk2.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("reactive fallback should still run when proactive is disabled");
+        assert_eq!(seen, vec!["reactive"]);
+    }
+
+    // 3. Master IRLUME_IR_FACE_ROI=0 disables both proactive and reactive ROI
+    //    (even when IRLUME_IR_FACE_ROI_PROACTIVE=1): Round 1 never offers a
+    //    proactive slot, Round 2's Disabled outcome short-circuits the session
+    //    breaker without applying/settling, and Round 3 makes zero ROI calls.
+    {
+        let _master_off = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI", Some("0"));
+        let _proactive_on = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", Some("1"));
+        engine.vit_scores.clear();
+        let clk3 = std::cell::Cell::new(start);
+        let mut idx3 = 0usize;
+        let mut seen: Vec<&'static str> = Vec::new();
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut seen,
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx3 += 1;
+                    clk3.set(clk3.get() + Duration::from_millis(200));
+                    assert!(
+                        proactive_roi.is_none(),
+                        "master IRLUME_IR_FACE_ROI=0 must never offer proactive slot"
+                    );
+                    match idx3 {
+                        1 => {
+                            let ev = visible_pair_sample(engine, 1, 0.15, false);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        2 | 3 => {
+                            let mut ev = visible_pair_sample(engine, idx3 as u8, 0.15, false);
+                            ev.assessment.verdict = Verdict::Uncertain;
+                            ev.ir_washout_roi = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                ir_saturated_frac: 0.25,
+                                raw_ir_face_brightness: 238.0,
+                            });
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx3 as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, seen, req, clear_guidance| {
+                    if !irlume_camera::ir_roi::ir_face_roi_enabled() {
+                        match req {
+                            managed_pad::IrRoiHookRequest::ProactiveApply(_) => {
+                                seen.push("unexpected_proactive");
+                            }
+                            managed_pad::IrRoiHookRequest::ReactiveApplyAndSettle { .. } => {
+                                seen.push("reactive_disabled");
+                            }
+                            managed_pad::IrRoiHookRequest::ReactiveSettleExisting { .. } => {
+                                seen.push("unexpected_settle_existing");
+                            }
+                        }
+                        return Ok(irlume_camera::ir_roi::RoiApplyOutcome::Disabled);
+                    }
+                    clear_guidance();
+                    seen.push("unexpected_applied");
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                },
+                |_, _| {},
+                &(),
+                || clk3.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("master ROI disable should settle without applying proactive or reactive ROI");
+        assert_eq!(
+            seen,
+            vec!["reactive_disabled"],
+            "master IRLUME_IR_FACE_ROI=0 must skip proactive, return Disabled once on reactive washout without applying, and short-circuit later rounds"
+        );
+    }
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
+}
+
+#[test]
+fn managed_concurrent_proactive_clear_ir_prevents_pre_roi_spike_from_triggering_ae_retry() {
+    let _guard = env_guard();
+    let _cfg = crate::tests::empty_config_dir();
+    let _m = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI", None);
+    let _p = RestoreProactiveRoiEnv::set("IRLUME_IR_FACE_ROI_PROACTIVE", None);
+    let _ae = RestoreAeEnv::set(None);
+
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    engine.vit_scores.clear();
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(12);
+
+    // 1. Pre-ROI IR brightness spike (245.0) followed by proactive Applied and
+    //    steady post-ROI IR samples (110.0, 112.0) must NOT trigger an AE
+    //    oscillation retry on Round 3 Uncertain (without clear_ir(),
+    //    [245, 110, 112] has sigma ~63.2 > 12.0 and would fire a retry).
+    {
+        let clock = std::cell::Cell::new(start);
+        let mut idx = 0usize;
+        let mut ae_resets = 0usize;
+        let mut proactive_calls = 0usize;
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut (),
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx += 1;
+                    clock.set(clock.get() + Duration::from_millis(150));
+                    match idx {
+                        1 => {
+                            let mut ev = visible_pair_sample(engine, 1, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(130.0);
+                            ev.assessment.raw_ir_face_brightness = Some(245.0);
+                            let res = engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)?;
+                            if let Some(slot) = proactive_roi {
+                                *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                    norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                    ir_saturated_frac: 0.01,
+                                    raw_ir_face_brightness: 245.0,
+                                });
+                            }
+                            Ok(res)
+                        }
+                        2 => {
+                            let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(132.0);
+                            ev.assessment.raw_ir_face_brightness = Some(110.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        3 => {
+                            let mut a = materialize_synthetic_pair(visible_pair_sample(
+                                engine, 3, 0.15, false,
+                            ));
+                            a.verdict = Verdict::Uncertain;
+                            a.raw_rgb_face_brightness = Some(131.0);
+                            a.raw_ir_face_brightness = Some(112.0);
+                            Ok(PreparedPairAuthentication::PresenceRefused {
+                                assessment: Box::new(a),
+                                kind: OutcomeKind::Uncertain,
+                                ir_washout_roi: None,
+                            })
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, _, req, _| {
+                    assert!(matches!(
+                        req,
+                        managed_pad::IrRoiHookRequest::ProactiveApply(_)
+                    ));
+                    proactive_calls += 1;
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                },
+                |_, _| ae_resets += 1,
+                &(),
+                || clock.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("pre-ROI IR spike cleared by proactive apply should settle");
+        assert_eq!(proactive_calls, 1);
+        assert_eq!(
+            ae_resets, 0,
+            "clear_ir() after proactive Applied must prevent stale pre-ROI IR spike from triggering ae_oscillation_retry"
+        );
+    }
+
+    // 2. RGB oscillation across Round 1..3 IS preserved across proactive
+    //    clear_ir() and still triggers the bounded AE oscillation retry.
+    {
+        engine.vit_scores.clear();
+        let clock = std::cell::Cell::new(start);
+        let mut idx = 0usize;
+        let mut ae_resets = 0usize;
+        let _ = engine
+            .collect_concurrent_with_pair_roi_full(
+                &mut (),
+                deadline,
+                |engine, _, _, proactive_roi| {
+                    idx += 1;
+                    clock.set(clock.get() + Duration::from_millis(150));
+                    match idx {
+                        1 => {
+                            let mut ev = visible_pair_sample(engine, 1, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(80.0);
+                            ev.assessment.raw_ir_face_brightness = Some(245.0);
+                            let res = engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)?;
+                            if let Some(slot) = proactive_roi {
+                                *slot = Some(crate::ir_washout_roi::IrWashoutCandidate {
+                                    norm_bbox: [0.25, 0.20, 0.75, 0.80],
+                                    ir_saturated_frac: 0.01,
+                                    raw_ir_face_brightness: 245.0,
+                                });
+                            }
+                            Ok(res)
+                        }
+                        2 => {
+                            let mut ev = visible_pair_sample(engine, 2, 0.15, false);
+                            ev.assessment.raw_rgb_face_brightness = Some(150.0);
+                            ev.assessment.raw_ir_face_brightness = Some(110.0);
+                            engine
+                                .prepare_pair_authentication_with(ev, |_, _| unreachable!())
+                                .map_err(CapturePathError::from)
+                        }
+                        3 => {
+                            let mut a = materialize_synthetic_pair(visible_pair_sample(
+                                engine, 3, 0.15, false,
+                            ));
+                            a.verdict = Verdict::Uncertain;
+                            a.raw_rgb_face_brightness = Some(230.0);
+                            a.raw_ir_face_brightness = Some(112.0);
+                            Ok(PreparedPairAuthentication::PresenceRefused {
+                                assessment: Box::new(a),
+                                kind: OutcomeKind::Uncertain,
+                                ir_washout_roi: None,
+                            })
+                        }
+                        _ => {
+                            let ev = visible_pair_sample(engine, idx as u8, 0.15, false);
+                            Ok(PreparedPairAuthentication::Ready(Box::new(
+                                materialize_synthetic_pair(ev),
+                            )))
+                        }
+                    }
+                },
+                |_, _, req, _| {
+                    assert!(matches!(
+                        req,
+                        managed_pad::IrRoiHookRequest::ProactiveApply(_)
+                    ));
+                    Ok(irlume_camera::ir_roi::RoiApplyOutcome::Applied)
+                },
+                |_, _| ae_resets += 1,
+                &(),
+                || clock.get(),
+                &mut 0,
+            )
+            .ok()
+            .expect("preserved RGB oscillation should trigger bounded AE retry");
+        assert_eq!(
+            ae_resets, 1,
+            "clear_ir() must preserve Round-1 RGB observations so RGB AE oscillation still triggers"
+        );
+    }
+
+    engine.ir_available = previous_ir;
+    engine.vit_scores.clear();
 }

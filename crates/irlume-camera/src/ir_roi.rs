@@ -84,9 +84,10 @@ pub enum RoiApplyOutcome {
 }
 
 /// Rollback valve: `IRLUME_IR_FACE_ROI=0` (or `ir_face_roi=0` in `settings.conf`)
-/// disables washout-only native-IR Face-AE ROI without affecting normal capture or PAD.
+/// disables native-IR Face-AE ROI (both proactive and reactive washout) without
+/// affecting normal capture or PAD.
 #[must_use]
-pub(crate) fn ir_face_roi_enabled() -> bool {
+pub fn ir_face_roi_enabled() -> bool {
     irlume_common::settings::ir_face_roi_enabled()
 }
 

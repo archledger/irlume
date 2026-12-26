@@ -72,10 +72,13 @@ driver constraints that govern this design:
 
 ### 1. Washout-only native-IR trigger policy (INV-1, INV-2, INV-3, INV-8)
 
-IR Face-AE ROI is **reactive, native-IR only, and default-on** (rollback valve
-`IRLUME_IR_FACE_ROI=0`). Zero ROI ioctls run on passive enumeration
-(`ListCameras`, `CaptureModeStatus`, ADR-0029) or on healthy Attempt 1 unlocks
-where IR is not clipping.
+IR Face-AE ROI is **native-IR only and default-on** (master rollback valve
+`IRLUME_IR_FACE_ROI=0`; proactive Round-1 rollback valve
+`IRLUME_IR_FACE_ROI_PROACTIVE=0`, see
+[Amendment 2026-12-25: Proactive Round-1 native-IR face-AE ROI](#amendment-2026-12-25-proactive-round-1-native-ir-face-ae-roi)).
+Zero ROI ioctls run on passive enumeration (`ListCameras`,
+`CaptureModeStatus`, ADR-0029), enrollment, or one-shot authentication when IR
+is not clipping.
 
 `ir_washout_roi_candidate` admits a washout ROI retry **if and only if all** of
 the following hold on an assessment:
@@ -252,18 +255,25 @@ Diagnostics emit only coarse, non-PII labels (`roi_applied`, `roi_restored`,
 coordinates are never emitted outside privileged debug logs.
 
 **Amended 2026-12-24 (Trace Schema 8):** Diagnostic traces record each
-`apply_face_roi` attempt via the share-safe `ir_face_roi` event (closed outcome
-enum `applied`/`disabled`/`unsupported`/`rejected`/`contended`/`circuit_broken`,
+`apply_face_roi` attempt and each post-proactive `SettleExisting` settle drain
+via the share-safe `ir_face_roi` event (closed outcome enum
+`applied`/`disabled`/`unsupported`/`rejected`/`contended`/`circuit_broken`,
 where `circuit_broken` reports hardware/store breaker outcomes from
 `apply_face_roi` rather than session-level optical no-op skips in
-`IrWashoutRoiSession`, plus optional settle frame counts populated on every
-non-error `drain_pair_for_roi_settle` return for `applied`, including drains
-bounded by the settle deadline or 28-frame ceiling, and omitted on error,
-cancellation, or unwind) and wall-clock `ir_face_roi_settle` stage timing
-around `drain_pair_for_roi_settle`. Neither record carries face coordinates,
-raw brightness, or biometric scores, preserving INV-6. `irlume trace summary`
-renders `ir-face-roi:` alongside `stages:` (labeling `applied` events with
-omitted counts `Applied (settle incomplete)`).
+`IrWashoutRoiSession`, a post-proactive `SettleExisting` drain emits a reactive
+`applied` event carrying settle counts without issuing a second V4L2 write so
+up to 3 `applied` events can appear across a 2-write attempt, and optional
+settle frame counts are populated on every non-error
+`drain_pair_for_roi_settle` return for reactive `applied` events, including
+drains bounded by the settle deadline or 28-frame ceiling, and omitted on
+proactive events or on error, cancellation, or unwind) and wall-clock
+`ir_face_roi_settle` stage timing around `drain_pair_for_roi_settle`. Neither
+record carries face coordinates, raw brightness, or biometric scores,
+preserving INV-6. `irlume trace summary` renders `ir-face-roi:` alongside
+`stages:` (labeling reactive `applied` events with omitted counts
+`Applied (settle incomplete)`, and proactive events `Applied (proactive)` or
+`<Outcome> (proactive)` via the optional schema-8 `proactive: true` field added
+in [Amendment 2026-12-25](#amendment-2026-12-25-proactive-round-1-native-ir-face-ae-roi)).
 
 ## Consequences
 
@@ -369,3 +379,74 @@ fresh post-ROI RGB frames were just validated during settle:
    With `MAX_RETAINED_FRAME_AGE = 500 ms`, retained RGB frames (including
    4-retained + 1-fresh bursts on `7.45 fps` cameras) remain well within
    `MAX_CROSS_SPECTRUM_SKEW` (`3 s`) against Sample 2's fresh IR burst.
+
+## Amendment 2026-12-25: Proactive Round-1 native-IR face-AE ROI
+
+Amends §1, §7, and §8 while preserving ADR-0019 fail-closed PAD, Policy A
+rejection (INV-1..INV-8), `#426` non-clobbering restore, and crash recovery.
+
+Empirical traces on HP/Chicony `04f2:b6bf` (`#1399`) showed that Round 1
+typically starts clean (`ir_saturated_frac = 0.001..0.039`, casting Vote 1
+`RgbPadPending`) before global full-frame auto-exposure overshoots `~0.53 s`
+later on Round 2 (`0.178..0.251`, `Uncertain`). Waiting for Round 2 to wash out
+discards Vote 1, pays a reactive settle drain, and restarts the 5-vote RGB PAD
+streak from zero (`2.7-3.4 s` lost), while an A/B series on `04f2:b6bf`
+confirmed firmware honors `CT_REGION_OF_INTEREST_CONTROL`.
+
+1. **Rollback valves:** `IRLUME_IR_FACE_ROI_PROACTIVE=0` disables proactive
+   Round-1 ROI while leaving reactive washout-only ROI active.
+   `IRLUME_IR_FACE_ROI=0` disables all native-IR Face-AE ROI, including
+   proactive, with zero proactive probes or writes.
+2. **Scoped Round-1 admission:** Limited strictly to managed concurrent
+   authentication and `Request::VerifyTest` (enrollment and one-shot
+   `authenticate_once` stay washout-only). `ir_proactive_roi_candidate` admits
+   a candidate on Round 1 (`writes == 0`, `!proactive_attempted`,
+   `circuit_broken.is_none()`, `vit_scores_len == 0`) if and only if all hold:
+   - `IRLUME_IR_FACE_ROI_PROACTIVE` and `IRLUME_IR_FACE_ROI` are enabled;
+   - Outcome is `OutcomeKind::RgbPadPending` (clean `Verdict::Live` visible+IR
+     pair waiting on remaining RGB PAD votes; never `Spoof`, `SpoofNoIrFace`,
+     `Uncertain`, `NoFace`, `BelowThreshold`, `Granted`, or `SecureDark`);
+   - `stale_pair == false`, `ir_ceiling_known == true`;
+   - Neither `rgb_pad` nor `ir_pad` recorded a PAD failure, `rgb_pad` is
+     `Pending` or finite `Score < VIT_PAD_THRESHOLD`, and `ir_pad` passed below
+     `IR_PAD_THRESHOLD`;
+   - Single unambiguous native-IR face (`ir_count == 1`, finite `ir_top` bbox,
+     `0.12 <= face_frac <= 0.75`, with full-frame INV-3 verification if
+     `ir_used_roi` is ever true);
+   - Raw unsubtracted `0.0 <= ir_saturated_frac <= IR_SATURATED_FRAC_MAX`.
+3. **Fire-and-forget between Round 1 and Round 2:** Issues only the `~1 ms`
+   atomic `CT_REGION_OF_INTEREST` commit (`ir.apply_face_roi`). Never clears
+   `vit_scores`, `speculative_candidate`, retained probe frames, or
+   `tracked_roi`, and never runs `drain_pair_for_roi_settle` (preserving Vote 1
+   so converging cameras grant in 5 rounds total; non-ROI cameras return
+   `Unsupported` once on Round 1 and trip the session circuit breaker with zero
+   further probes).
+4. **Proactive-to-reactive transition safety net:** A proactive `Applied` write
+   records `writes = 1` with `washout_baseline = None` so a subsequent
+   mid-convergence clipped Round 2 (`Uncertain`, `sat > 0.10`) never falsely
+   trips `roi_circuit_breaker=noop` against Round 1's clean saturation:
+   - If the face stayed within spatial deadband (`IoU >= 0.75 && shift <= 0.12`),
+     `IrWashoutRoiSession::plan_reactive` runs `SettleExisting` (one bounded
+     `drain_pair_for_roi_settle` with `IrSession::refresh_pending_roi_settle_bbox`,
+     clearing votes/probes/tracked ROI without issuing a redundant second V4L2
+     write), records that clipped round as `washout_baseline` in place while
+     preserving Write #1's ROI box, write timestamp, and Write #2 budget, and
+     emits a reactive `ir_face_roi` (`outcome: applied`, `proactive: false`)
+     event carrying settle counts alongside `ir_face_roi_settle` timing.
+   - If the face shifted past deadband after the `450 ms` cooldown,
+     `plan_reactive` issues Write #2 (`ApplyAndSettle`) and records the clipped
+     baseline.
+   - Any subsequent clipped round after `washout_baseline` is set applies the
+     existing optical no-op breaker (`new_sat >= prev_sat - 0.01` and
+     `new_raw_bright >= prev_raw_bright - 3.0`).
+5. **Trace Schema 8 backward-compatible flag:** `TraceEventKind::IrFaceRoi`
+   is emitted for each `apply_face_roi` attempt and for a post-proactive
+   `SettleExisting` settle drain (which emits a reactive `applied` event with
+   settle counts without issuing a second V4L2 write, so up to 3 `applied`
+   events can appear across a 2-write attempt). It adds an optional
+   `proactive: bool` (`#[serde(default, skip_serializing_if = "is_false")]`),
+   omitted on all reactive events and always paired with omitted settle counts
+   on proactive events. `irlume trace summary` renders proactive events as
+   `Applied (proactive)` (or `<Outcome> (proactive)`) rather than
+   `Applied (settle incomplete)`, while reactive interrupted settles keep
+   `Applied (settle incomplete)`.

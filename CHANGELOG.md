@@ -7,6 +7,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add proactive Round-1 native-IR UVC 1.50 Face-AE ROI for managed concurrent
+  authentication and `Request::VerifyTest` (`IRLUME_IR_FACE_ROI_PROACTIVE=0`
+  rollback valve, alongside master `IRLUME_IR_FACE_ROI=0`): on a clean
+  `RgbPadPending` Round 1 with passing IR PAD, single native-IR face in
+  `[0.12, 0.75]` `face_frac`, and raw clipping `<= 10%`, issue one
+  fire-and-forget `CT_REGION_OF_INTEREST` write between Round 1 and Round 2
+  without settling or clearing Vote 1, retained probes, or speculative state,
+  while allowing a subsequent clipped Round 2 to settle cleanly without
+  falsely tripping `roi_circuit_breaker=noop` (reusing the applied box via
+  `SettleExisting` + `refresh_pending_roi_settle_bbox` when within deadband
+  or re-aiming Write #2 when shifted), and add additive schema-8
+  `proactive: true` rendering (`Applied (proactive)`) in `irlume trace
+  summary` (ADR-0048, #1399).
+
 - Add a single typed `/etc/irlume/settings.conf` registry
   (`irlume-common::settings`) covering the 20 shipped camera-control,
   security, grace-window, and model-cache settings with atomic `remove_kv` /

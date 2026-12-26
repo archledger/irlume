@@ -986,6 +986,10 @@ impl<'de> Deserialize<'de> for TraceMeasurement {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum TraceEventKind {
@@ -1013,14 +1017,23 @@ pub enum TraceEventKind {
     Emitter {
         outcome: EmitterTraceOutcome,
     },
-    /// Washout-triggered native-IR UVC 1.50 Face-AE ROI attempt outcome
-    /// (ADR-0048 §8, schema 8). Settle frame counts are populated together on
-    /// every non-error `drain_pair_for_roi_settle` return for `Applied`
-    /// (including drains bounded by the settle deadline or 28-frame ceiling)
-    /// and omitted when the settle drain exits via error, cancellation, or
-    /// unwind.
+    /// Native-IR UVC 1.50 Face-AE ROI attempt outcome (ADR-0048 §8, schema 8).
+    ///
+    /// Emitted for each `apply_face_roi` attempt and for a post-proactive
+    /// `SettleExisting` settle drain (which emits a reactive `Applied` event
+    /// carrying settle counts without issuing a second V4L2 write, so up to 3
+    /// `Applied` events can appear across a 2-write attempt). Settle frame
+    /// counts are populated together on every non-error
+    /// `drain_pair_for_roi_settle` return for reactive `Applied` events
+    /// (`proactive == false`, including drains bounded by the settle deadline
+    /// or 28-frame ceiling) and omitted when the settle drain exits via error,
+    /// cancellation, or unwind. Proactive Round-1 writes (`proactive == true`,
+    /// ADR-0048 amendment 2026-12-25) skip settling by design and always omit
+    /// settle frame counts.
     IrFaceRoi {
         outcome: IrFaceRoiTraceOutcome,
+        #[serde(default, skip_serializing_if = "is_false")]
+        proactive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_ir_frames: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1407,17 +1420,19 @@ fn validate_trace_event(event: &TraceEventKind) -> Result<(), TraceParseError> {
         }
         TraceEventKind::IrFaceRoi {
             outcome,
+            proactive,
             settle_ir_frames,
             settle_lit_frames,
             settle_rgb_frames,
         } => match (
             *outcome,
+            *proactive,
             *settle_ir_frames,
             *settle_lit_frames,
             *settle_rgb_frames,
         ) {
-            (_, None, None, None) => Ok(()),
-            (IrFaceRoiTraceOutcome::Applied, Some(ir), Some(lit), Some(rgb))
+            (_, _, None, None, None) => Ok(()),
+            (IrFaceRoiTraceOutcome::Applied, false, Some(ir), Some(lit), Some(rgb))
                 if ir <= MAX_ROI_SETTLE_IR_FRAMES
                     && lit <= ir
                     && rgb <= MAX_ROI_SETTLE_RGB_FRAMES =>
@@ -2527,12 +2542,21 @@ mod tests {
     fn schema_8_ir_face_roi_and_settle_stage_respect_schema_tiers_and_bounds() {
         let applied = TraceEventKind::IrFaceRoi {
             outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: false,
             settle_ir_frames: Some(24),
             settle_lit_frames: Some(12),
             settle_rgb_frames: Some(9),
         };
+        let proactive_applied = TraceEventKind::IrFaceRoi {
+            outcome: IrFaceRoiTraceOutcome::Applied,
+            proactive: true,
+            settle_ir_frames: None,
+            settle_lit_frames: None,
+            settle_rgb_frames: None,
+        };
         let unsupported = TraceEventKind::IrFaceRoi {
             outcome: IrFaceRoiTraceOutcome::Unsupported,
+            proactive: false,
             settle_ir_frames: None,
             settle_lit_frames: None,
             settle_rgb_frames: None,
@@ -2542,7 +2566,7 @@ mod tests {
             elapsed_us: 1_200_500,
         };
 
-        for event in [&applied, &unsupported, &settle_stage] {
+        for event in [&applied, &proactive_applied, &unsupported, &settle_stage] {
             assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
             for older in [
                 LEGACY_TRACE_SCHEMA_VERSION,
@@ -2562,22 +2586,40 @@ mod tests {
             assert!(validate_trace_event(event).is_ok());
         }
 
-        // Applied with None settle counts (aborted settle) and boundary settle counts are valid.
+        // Applied with None settle counts (aborted settle or proactive), proactive non-Applied,
+        // and boundary settle counts are valid.
         for valid in [
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: None,
                 settle_lit_frames: None,
                 settle_rgb_frames: None,
             },
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: true,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Unsupported,
+                proactive: true,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            },
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(0),
                 settle_lit_frames: Some(0),
                 settle_rgb_frames: Some(0),
             },
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(MAX_ROI_SETTLE_IR_FRAMES),
                 settle_lit_frames: Some(MAX_ROI_SETTLE_IR_FRAMES),
                 settle_rgb_frames: Some(MAX_ROI_SETTLE_RGB_FRAMES),
@@ -2600,13 +2642,18 @@ mod tests {
         ] {
             let ev = TraceEventKind::IrFaceRoi {
                 outcome,
+                proactive: false,
                 settle_ir_frames: None,
                 settle_lit_frames: None,
                 settle_rgb_frames: None,
             };
             let val = serde_json::to_value(&ev).unwrap();
             let obj = val.as_object().unwrap();
-            assert_eq!(obj.len(), 2, "None settle fields must be omitted: {val}");
+            assert_eq!(
+                obj.len(),
+                2,
+                "None settle fields and proactive=false must be omitted: {val}"
+            );
             assert_eq!(
                 obj.get("event").and_then(|v| v.as_str()),
                 Some("ir_face_roi")
@@ -2614,7 +2661,38 @@ mod tests {
             assert_eq!(obj.get("outcome").and_then(|v| v.as_str()), Some(wire_name));
             let decoded: TraceEventKind = serde_json::from_value(val).unwrap();
             assert_eq!(decoded, ev);
+
+            let proactive_ev = TraceEventKind::IrFaceRoi {
+                outcome,
+                proactive: true,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            };
+            let pval = serde_json::to_value(&proactive_ev).unwrap();
+            let pobj = pval.as_object().unwrap();
+            assert_eq!(
+                pobj.len(),
+                3,
+                "proactive=true must serialize explicitly: {pval}"
+            );
+            assert_eq!(pobj.get("proactive").and_then(|v| v.as_bool()), Some(true));
+            let pdecoded: TraceEventKind = serde_json::from_value(pval).unwrap();
+            assert_eq!(pdecoded, proactive_ev);
         }
+        // Pre-amendment schema 8 JSON without `proactive` deserializes as proactive=false.
+        let legacy_s8: TraceEventKind =
+            serde_json::from_str(r#"{"event":"ir_face_roi","outcome":"applied"}"#).unwrap();
+        assert_eq!(
+            legacy_s8,
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            }
+        );
         let applied_val = serde_json::to_value(&applied).unwrap();
         let applied_obj = applied_val.as_object().unwrap();
         let mut keys: Vec<&str> = applied_obj.keys().map(String::as_str).collect();
@@ -2652,6 +2730,7 @@ mod tests {
         for bad_json in [
             r#"{"event":"ir_face_roi","outcome":"unknown"}"#,
             r#"{"event":"ir_face_roi","outcome":"applied","settle_ir_frames":-1,"settle_lit_frames":0,"settle_rgb_frames":0}"#,
+            r#"{"event":"ir_face_roi","outcome":"applied","proactive":"yes"}"#,
             r#"{"event":"ir_face_roi"}"#,
         ] {
             assert!(
@@ -2662,9 +2741,18 @@ mod tests {
 
         // Invalid combinations must be rejected.
         for invalid in [
+            // Proactive fire-and-forget cannot carry settle frame counts
+            TraceEventKind::IrFaceRoi {
+                outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: true,
+                settle_ir_frames: Some(12),
+                settle_lit_frames: Some(6),
+                settle_rgb_frames: Some(4),
+            },
             // Non-Applied with settle counts
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Rejected,
+                proactive: false,
                 settle_ir_frames: Some(1),
                 settle_lit_frames: Some(0),
                 settle_rgb_frames: Some(1),
@@ -2672,18 +2760,21 @@ mod tests {
             // Partial settle counts (all three missing-one permutations)
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(10),
                 settle_lit_frames: None,
                 settle_rgb_frames: Some(4),
             },
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: None,
                 settle_lit_frames: Some(1),
                 settle_rgb_frames: Some(1),
             },
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(1),
                 settle_lit_frames: Some(1),
                 settle_rgb_frames: None,
@@ -2691,6 +2782,7 @@ mod tests {
             // lit > ir
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(10),
                 settle_lit_frames: Some(11),
                 settle_rgb_frames: Some(4),
@@ -2698,6 +2790,7 @@ mod tests {
             // Exceeds IR frame ceiling
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(MAX_ROI_SETTLE_IR_FRAMES + 1),
                 settle_lit_frames: Some(0),
                 settle_rgb_frames: Some(0),
@@ -2705,6 +2798,7 @@ mod tests {
             // Exceeds RGB frame ceiling
             TraceEventKind::IrFaceRoi {
                 outcome: IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(1),
                 settle_lit_frames: Some(1),
                 settle_rgb_frames: Some(MAX_ROI_SETTLE_RGB_FRAMES + 1),
@@ -2721,7 +2815,7 @@ mod tests {
 
         // Offline parser rejects schema-8 events in schema-7 records.
         let limits = TraceLimits::bounded(1_000);
-        for event in [applied, settle_stage] {
+        for event in [applied, proactive_applied, settle_stage] {
             let mut record = trace_record(0, event, false);
             record.trace_schema = V7_TRACE_SCHEMA_VERSION;
             let mut validator = TraceValidator::new(limits).unwrap();

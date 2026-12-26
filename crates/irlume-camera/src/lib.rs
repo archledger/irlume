@@ -14898,6 +14898,26 @@ impl Drop for IrSession<'_> {
     }
 }
 
+fn refresh_pending_roi_settle_sensor_bbox(
+    slot: &mut Option<[f32; 4]>,
+    rotation: sensor_mount::SensorRotation,
+    norm_bbox: [f32; 4],
+) {
+    if slot.is_none() {
+        return;
+    }
+    let [x0, y0, x1, y1] = norm_bbox;
+    if !norm_bbox
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        || x0 >= x1
+        || y0 >= y1
+    {
+        return;
+    }
+    *slot = Some(rotation.unrotate_norm_bbox_to_sensor(norm_bbox));
+}
+
 impl IrSession<'_> {
     fn should_rearm_faceauth_on_first_frame(cam: &IrCamera, mode: &ir_emitter::StreamMode) -> bool {
         faceauth_first_frame_rearm_enabled()
@@ -14937,9 +14957,9 @@ impl IrSession<'_> {
         self.stream.clear_retained_probe_frames();
     }
 
-    /// Lazily apply washout-only native-IR UVC 1.50 Face-AE ROI between bursts
-    /// (ADR-0048). Maps `norm_bbox` from upright frame coordinates back into
-    /// raw sensor coordinates when `V4L2_CID_CAMERA_SENSOR_ROTATION` is non-zero.
+    /// Lazily apply native-IR UVC 1.50 Face-AE ROI between bursts (ADR-0048).
+    /// Maps `norm_bbox` from upright frame coordinates back into raw sensor
+    /// coordinates when `V4L2_CID_CAMERA_SENSOR_ROTATION` is non-zero.
     /// Returns a coarse share-safe outcome without failing capture.
     pub fn apply_face_roi(&mut self, norm_bbox: [f32; 4]) -> ir_roi::RoiApplyOutcome {
         let dev = &self.cam.dev;
@@ -14954,6 +14974,21 @@ impl IrSession<'_> {
         self.pending_roi_settle_sensor_bbox =
             (outcome == ir_roi::RoiApplyOutcome::Applied).then_some(sensor_bbox);
         outcome
+    }
+
+    /// Refresh the single-use settle sensor bbox before draining an already
+    /// applied proactive ROI (ADR-0048 amendment 2026-12-25).
+    ///
+    /// Updates `pending_roi_settle_sensor_bbox` only when a prior `Applied`
+    /// write already armed it and `norm_bbox` is a valid finite unit rectangle;
+    /// otherwise leaves the stored state untouched so no settle bbox can ever
+    /// be fabricated after privacy teardown, recovery, or a consumed settle.
+    pub fn refresh_pending_roi_settle_bbox(&mut self, norm_bbox: [f32; 4]) {
+        refresh_pending_roi_settle_sensor_bbox(
+            &mut self.pending_roi_settle_sensor_bbox,
+            self.cam.sensor_mount.effective_rotation(),
+            norm_bbox,
+        );
     }
 
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
@@ -36971,6 +37006,16 @@ mod tests {
                 && apply_body.contains("outcome == ir_roi::RoiApplyOutcome::Applied"),
             "IrSession::apply_face_roi must store sensor_bbox only on Applied and clear otherwise"
         );
+        let refresh_body = source_body(
+            &lib[ir_impl_idx..],
+            "\n    pub fn refresh_pending_roi_settle_bbox(&mut self",
+        );
+        assert!(
+            refresh_body.contains("refresh_pending_roi_settle_sensor_bbox(")
+                && refresh_body.contains("&mut self.pending_roi_settle_sensor_bbox")
+                && refresh_body.contains("self.cam.sensor_mount.effective_rotation()"),
+            "IrSession::refresh_pending_roi_settle_bbox must delegate to refresh_pending_roi_settle_sensor_bbox"
+        );
         assert!(
             ir_privacy.contains("self.pending_roi_settle_sensor_bbox = None;"),
             "IrSession::stop_after_privacy_refusal must clear pending_roi_settle_sensor_bbox"
@@ -37034,6 +37079,72 @@ mod tests {
                 && discard_body.contains("self.dec.white_level()"),
             "discard_frame_for_roi_settle must gate ROI luma sampling on Grey8 and white_level()"
         );
+    }
+
+    #[test]
+    fn refresh_pending_roi_settle_bbox_guards_unarmed_invalid_and_sensor_rotations() {
+        use sensor_mount::SensorRotation;
+
+        let valid = [0.10_f32, 0.20, 0.60, 0.70];
+
+        // 1. Unarmed slot (None) stays None across all rotations.
+        for rot in [
+            SensorRotation::Deg0,
+            SensorRotation::Deg90,
+            SensorRotation::Deg180,
+            SensorRotation::Deg270,
+        ] {
+            let mut slot = None;
+            refresh_pending_roi_settle_sensor_bbox(&mut slot, rot, valid);
+            assert_eq!(slot, None, "unarmed slot must stay None for {rot:?}");
+        }
+
+        // 2. Armed slot rejects invalid bboxes without overwriting prior bbox.
+        let initial = [0.25_f32, 0.25, 0.75, 0.75];
+        for bad in [
+            [f32::NAN, 0.2, 0.6, 0.7],
+            [0.1, f32::NAN, 0.6, 0.7],
+            [0.1, 0.2, f32::INFINITY, 0.7],
+            [0.1, 0.2, 0.6, f32::NEG_INFINITY],
+            [-0.01, 0.2, 0.6, 0.7],
+            [0.1, -0.01, 0.6, 0.7],
+            [0.1, 0.2, 1.01, 0.7],
+            [0.1, 0.2, 0.6, 1.01],
+            [0.5, 0.2, 0.5, 0.7], // x0 == x1
+            [0.6, 0.2, 0.5, 0.7], // x0 > x1
+            [0.1, 0.7, 0.6, 0.7], // y0 == y1
+            [0.1, 0.8, 0.6, 0.7], // y0 > y1
+        ] {
+            let mut slot = Some(initial);
+            refresh_pending_roi_settle_sensor_bbox(&mut slot, SensorRotation::Deg0, bad);
+            assert_eq!(
+                slot,
+                Some(initial),
+                "invalid bbox {bad:?} must leave armed settle bbox untouched"
+            );
+        }
+
+        // 3. Armed slot refreshes and unrotates upright unit bbox across all
+        //    four SensorRotation orientations.
+        let expected = [
+            (SensorRotation::Deg0, [0.10_f32, 0.20, 0.60, 0.70]),
+            (SensorRotation::Deg90, [0.30_f32, 0.10, 0.80, 0.60]),
+            (SensorRotation::Deg180, [0.40_f32, 0.30, 0.90, 0.80]),
+            (SensorRotation::Deg270, [0.20_f32, 0.40, 0.70, 0.90]),
+        ];
+        for (rot, want) in expected {
+            let mut slot = Some(initial);
+            refresh_pending_roi_settle_sensor_bbox(&mut slot, rot, valid);
+            let got = slot.expect("armed slot must remain Some after valid refresh");
+            for i in 0..4 {
+                assert!(
+                    (got[i] - want[i]).abs() < 1e-6,
+                    "rotation {rot:?} coord[{i}]: got {} want {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
     }
 
     #[test]

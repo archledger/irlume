@@ -422,6 +422,11 @@ struct DeferredAssessment<I> {
     /// Private, non-serialized washout ROI candidate populated strictly when
     /// ADR-0048 INV-1/2/3/8 hold; never serialized or exposed in diagnostics.
     ir_washout_roi: Option<ir_washout_roi::IrWashoutCandidate>,
+    /// Private, non-serialized proactive Round-1 ROI candidate populated
+    /// strictly on a clean `Verdict::Live` visible+IR pair for managed
+    /// concurrent auth / `Request::VerifyTest` (ADR-0048 amendment 2026-12-25);
+    /// never serialized or exposed in diagnostics.
+    ir_proactive_roi: Option<ir_washout_roi::IrWashoutCandidate>,
 }
 
 struct IdentityImage {
@@ -525,6 +530,11 @@ struct PairAssessmentContext<'a> {
     /// `ir_faces.len() != 1` or IR BlazeFace rescue fires) for Option 1A
     /// managed concurrent IR detection; `None` on all non-managed paths.
     tracked_ir_roi: Option<(managed_pad::TrackedStreamSlot<'a>, &'a mut bool)>,
+    /// Whether this assessment is eligible to produce a Round-1 proactive IR
+    /// Face-AE ROI candidate (true only on Round 1 of managed concurrent
+    /// authentication / `Request::VerifyTest`; false on Votes 2-5, enrollment,
+    /// grouped sequential, and one-shot authentication).
+    allow_proactive_ir_roi: bool,
     diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
 }
 
@@ -2572,9 +2582,23 @@ fn emit_ir_face_roi(
     };
     diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::IrFaceRoi {
         outcome: map_ir_face_roi_outcome(outcome),
+        proactive: false,
         settle_ir_frames,
         settle_lit_frames,
         settle_rgb_frames,
+    });
+}
+
+fn emit_ir_face_roi_proactive(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    outcome: irlume_camera::ir_roi::RoiApplyOutcome,
+) {
+    diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::IrFaceRoi {
+        outcome: map_ir_face_roi_outcome(outcome),
+        proactive: true,
+        settle_ir_frames: None,
+        settle_lit_frames: None,
+        settle_rgb_frames: None,
     });
 }
 
@@ -7375,6 +7399,7 @@ impl Engine {
                 None,
             ),
             ir_washout_roi: None,
+            ir_proactive_roi: None,
         })
     }
 
@@ -7675,6 +7700,7 @@ impl Engine {
                     rgb_pad_score: None,
                     ir_to_rgb_registration,
                     tracked_ir_roi: None,
+                    allow_proactive_ir_roi: false,
                     diagnostics,
                 },
             )?;
@@ -8242,6 +8268,7 @@ impl Engine {
                 rgb_pad_score: None,
                 ir_to_rgb_registration,
                 tracked_ir_roi: None,
+                allow_proactive_ir_roi: false,
                 diagnostics,
             },
         )?;
@@ -8395,6 +8422,7 @@ impl Engine {
             rgb_pad_score,
             ir_to_rgb_registration,
             tracked_ir_roi,
+            allow_proactive_ir_roi,
             diagnostics,
         } = context;
         // Whether the self-heal below replaced the RGB frame the grouped
@@ -8715,7 +8743,7 @@ impl Engine {
                     split_pair,
                     paired_landmarks: None,
                     high_backlighting: false,
-                }, identity: (None, None), ir_washout_roi: None });
+                }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None });
             }
         };
         if stale_pair_reason.is_some() {
@@ -9051,24 +9079,32 @@ impl Engine {
         } else {
             ir_count
         };
-        let ir_washout_roi =
-            ir_washout_roi::ir_washout_roi_candidate(&ir_washout_roi::IrWashoutInputs {
-                verdict,
-                stale_pair,
-                rgb_face_present: rgb_top.is_some(),
-                rgb_pad,
-                ir_pad,
-                ir_ceiling_known: signals.ir_ceiling_known,
-                ir_count: roi_ir_count,
-                ir_top: ir_top.as_ref(),
-                ir_dims: (ir.width, ir.height),
-                face_frac: signals.face_frac,
-                ir_saturated_frac: signals.ir_saturated_frac,
-                raw_ir_face_brightness,
-            });
-        let ir_washout_roi =
-            managed_pad::verify_roi_washout_candidate(ir_washout_roi, ir_used_roi, || {
-                // ADR-0048 INV-3: an ROI-detected washout candidate must verify
+        let roi_inputs = ir_washout_roi::IrWashoutInputs {
+            verdict,
+            stale_pair,
+            rgb_face_present: rgb_top.is_some(),
+            rgb_pad,
+            ir_pad,
+            ir_ceiling_known: signals.ir_ceiling_known,
+            ir_count: roi_ir_count,
+            ir_top: ir_top.as_ref(),
+            ir_dims: (ir.width, ir.height),
+            face_frac: signals.face_frac,
+            ir_saturated_frac: signals.ir_saturated_frac,
+            raw_ir_face_brightness,
+        };
+        let ir_washout_roi = ir_washout_roi::ir_washout_roi_candidate(&roi_inputs);
+        let ir_proactive_roi = if allow_proactive_ir_roi {
+            ir_washout_roi::ir_proactive_roi_candidate(&roi_inputs)
+        } else {
+            None
+        };
+        let mut verify_full_frame_roi =
+            |eval: fn(
+                &ir_washout_roi::IrWashoutInputs<'_>,
+            ) -> Option<ir_washout_roi::IrWashoutCandidate>|
+             -> irlume_common::Result<Option<ir_washout_roi::IrWashoutCandidate>> {
+                // ADR-0048 INV-3: an ROI-detected candidate must verify
                 // full-frame ir_count == 1 before permitting ir.apply_face_roi.
                 self.check_request_active()?;
                 let raw_ir = ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data);
@@ -9088,15 +9124,15 @@ impl Engine {
                 self.check_request_active()?;
                 if full_ir_faces.len() != 1 {
                     irlume_common::dlog!(
-                        "ir-roi: full-frame washout verification rejected (ir_faces={})",
+                        "ir-roi: full-frame verification rejected (ir_faces={})",
                         full_ir_faces.len()
                     );
                     return Ok(None);
                 }
                 let full_top = &full_ir_faces[0];
-                // Require spatial agreement with the ROI-detected washout face so
-                // a disjoint bystander cannot inherit the ROI write if the original
-                // washed-out face dropped out at full-frame scale (ADR-0048 INV-3).
+                // Require spatial agreement with the ROI-detected face so a
+                // disjoint bystander cannot inherit the ROI write if the original
+                // face dropped out at full-frame scale (ADR-0048 INV-3).
                 if !ir_top.as_ref().is_some_and(|roi_face| {
                     managed_pad::full_frame_washout_matches_roi(
                         roi_face.bbox,
@@ -9106,7 +9142,7 @@ impl Engine {
                     )
                 }) {
                     irlume_common::dlog!(
-                        "ir-roi: full-frame washout verification rejected (disjoint face box)"
+                        "ir-roi: full-frame verification rejected (disjoint face box)"
                     );
                     return Ok(None);
                 }
@@ -9120,22 +9156,28 @@ impl Engine {
                 );
                 let full_raw_brightness =
                     mean_in_bbox_opt(raw_ir, ir.width, ir.height, &full_top.bbox).unwrap_or(0.0);
-                Ok(ir_washout_roi::ir_washout_roi_candidate(
-                    &ir_washout_roi::IrWashoutInputs {
-                        verdict,
-                        stale_pair,
-                        rgb_face_present: rgb_top.is_some(),
-                        rgb_pad,
-                        ir_pad,
-                        ir_ceiling_known: signals.ir_ceiling_known,
-                        ir_count: 1,
-                        ir_top: Some(full_top),
-                        ir_dims: (ir.width, ir.height),
-                        face_frac: full_face_frac,
-                        ir_saturated_frac: full_sat_frac,
-                        raw_ir_face_brightness: full_raw_brightness,
-                    },
-                ))
+                Ok(eval(&ir_washout_roi::IrWashoutInputs {
+                    verdict,
+                    stale_pair,
+                    rgb_face_present: rgb_top.is_some(),
+                    rgb_pad,
+                    ir_pad,
+                    ir_ceiling_known: signals.ir_ceiling_known,
+                    ir_count: 1,
+                    ir_top: Some(full_top),
+                    ir_dims: (ir.width, ir.height),
+                    face_frac: full_face_frac,
+                    ir_saturated_frac: full_sat_frac,
+                    raw_ir_face_brightness: full_raw_brightness,
+                }))
+            };
+        let ir_washout_roi =
+            managed_pad::verify_roi_washout_candidate(ir_washout_roi, ir_used_roi, || {
+                verify_full_frame_roi(ir_washout_roi::ir_washout_roi_candidate)
+            })?;
+        let ir_proactive_roi =
+            managed_pad::verify_roi_washout_candidate(ir_proactive_roi, ir_used_roi, || {
+                verify_full_frame_roi(ir_washout_roi::ir_proactive_roi_candidate)
             })?;
         let assessment = Assessment {
             verdict,
@@ -9196,6 +9238,7 @@ impl Engine {
                 }),
             ),
             ir_washout_roi,
+            ir_proactive_roi,
         })
     }
 
@@ -16258,7 +16301,7 @@ mod tests {
         );
     }
 
-    struct EmptyConfigDirGuard {
+    pub(crate) struct EmptyConfigDirGuard {
         prev: Option<std::ffi::OsString>,
         dir: std::path::PathBuf,
     }
@@ -16273,7 +16316,7 @@ mod tests {
         }
     }
 
-    fn empty_config_dir() -> EmptyConfigDirGuard {
+    pub(crate) fn empty_config_dir() -> EmptyConfigDirGuard {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =

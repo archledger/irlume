@@ -3502,14 +3502,26 @@ mod tests {
             8,
             TraceEventKind::IrFaceRoi {
                 outcome: irlume_common::diagnostics::IrFaceRoiTraceOutcome::Applied,
+                proactive: false,
                 settle_ir_frames: Some(24),
                 settle_lit_frames: Some(12),
                 settle_rgb_frames: Some(9),
             },
             false,
         ));
+        schema8_roi.push(fixture_record(
+            9,
+            TraceEventKind::IrFaceRoi {
+                outcome: irlume_common::diagnostics::IrFaceRoiTraceOutcome::Applied,
+                proactive: true,
+                settle_ir_frames: None,
+                settle_lit_frames: None,
+                settle_rgb_frames: None,
+            },
+            false,
+        ));
         let mut finished_v8 = finished_rec;
-        finished_v8.sequence = 9;
+        finished_v8.sequence = 10;
         schema8_roi.push(finished_v8);
         let roi8_path = dir.join("schema-8-roi.jsonl");
         write(&roi8_path, &schema8_roi);
@@ -3523,7 +3535,13 @@ mod tests {
         );
         assert!(
             rendered8_roi.contains(
-                "IrFaceRoi { outcome: Applied, settle_ir_frames: Some(24), settle_lit_frames: Some(12), settle_rgb_frames: Some(9) }"
+                "IrFaceRoi { outcome: Applied, proactive: false, settle_ir_frames: Some(24), settle_lit_frames: Some(12), settle_rgb_frames: Some(9) }"
+            ),
+            "{rendered8_roi}"
+        );
+        assert!(
+            rendered8_roi.contains(
+                "IrFaceRoi { outcome: Applied, proactive: true, settle_ir_frames: None, settle_lit_frames: None, settle_rgb_frames: None }"
             ),
             "{rendered8_roi}"
         );
@@ -3654,6 +3672,7 @@ mod tests {
                     0,
                     TraceEventKind::IrFaceRoi {
                         outcome: IrFaceRoiTraceOutcome::Applied,
+                        proactive: false,
                         settle_ir_frames: Some(24),
                         settle_lit_frames: Some(12),
                         settle_rgb_frames: Some(9),

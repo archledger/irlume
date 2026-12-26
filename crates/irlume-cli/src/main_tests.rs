@@ -2741,7 +2741,7 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
     assert_eq!(ctx.blc_override, ProfileRgbBlcPrecedenceOverride::None);
 
     // 2. settings.conf profile_rgb_blc=ignore disables with SettingsConf reason;
-    //    daemon env override carrying canonical "ignore" reports EnvIgnore (not fabricated "=0").
+    //    daemon env override carrying canonical "ignore" reports DaemonEnvOverride (not fabricated "=0" or "=ignore").
     let snap_file_ignore = SettingsSnapshot {
         settings: vec![make_obs(
             SettingKey::ProfileRgbBlc,

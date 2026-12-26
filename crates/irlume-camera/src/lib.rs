@@ -1569,6 +1569,7 @@ fn apply_blc_with_policy(
     cam: &RgbCamera,
     policy: irlume_common::settings::RgbBlcPolicy,
     keep_reason: BlcKeepReason,
+    restore_outcome: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 ) -> Option<BlcRestore<'_>> {
     apply_blc_gated(
         policy,
@@ -1576,6 +1577,7 @@ fn apply_blc_with_policy(
         &cam.lease,
         &cam.device,
         cam.dev.handle().fd(),
+        restore_outcome.as_deref(),
         || cam.dev.control(V4L2_CID_BACKLIGHT_COMPENSATION),
         || query_backlight_capability(&cam.dev),
         |value| {
@@ -1590,7 +1592,7 @@ fn apply_blc_with_policy(
         target,
         displaced,
         producer: None,
-        outcome: None,
+        outcome: restore_outcome,
     })
 }
 
@@ -1616,7 +1618,7 @@ fn disabled_setting_label(key: irlume_common::SettingKey) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal BLC gate carries policy, provenance reason, lease, endpoint, fd, and three V4L2 callbacks"
+    reason = "internal BLC gate carries policy, provenance reason, lease, endpoint, fd, optional diagnostic outcome slot, and three V4L2 callbacks"
 )]
 fn apply_blc_gated(
     policy: irlume_common::settings::RgbBlcPolicy,
@@ -1624,6 +1626,7 @@ fn apply_blc_gated(
     lease: &lease::CameraLease,
     endpoint: &str,
     fd: std::os::fd::RawFd,
+    restore_outcome: Option<&std::sync::atomic::AtomicU8>,
     read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
     write: impl FnMut(i64) -> std::io::Result<()>,
@@ -1636,16 +1639,30 @@ fn apply_blc_gated(
         );
         return None;
     }
-    apply_blc_with(policy, lease, endpoint, fd, read, query, write)
+    apply_blc_with(
+        policy,
+        lease,
+        endpoint,
+        fd,
+        restore_outcome,
+        read,
+        query,
+        write,
+    )
 }
 
 // Keep policy and both admissions real in tests; only control transport is
 // replaced. The original fd is supplied by the same owner used for its ioctls.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal BLC helper carries policy, lease, endpoint, fd, optional diagnostic outcome slot, and three V4L2 callbacks"
+)]
 fn apply_blc_with(
     policy: irlume_common::settings::RgbBlcPolicy,
     lease: &lease::CameraLease,
     endpoint: &str,
     fd: std::os::fd::RawFd,
+    restore_outcome: Option<&std::sync::atomic::AtomicU8>,
     mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
     query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
     mut write: impl FnMut(i64) -> std::io::Result<()>,
@@ -1728,6 +1745,12 @@ fn apply_blc_with(
         // No image producer has started. Undo only this owned write on the
         // original surviving fd; peer loss still forbids all new capture.
         if lease.require_restore_fd(endpoint, fd).is_err() {
+            if let Some(slot) = restore_outcome {
+                slot.store(
+                    BlcRestoreOutcome::LeaseInvalidated.to_u8(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             irlume_common::dlog!(
                 "{}: backlight compensation write to {target} unconfirmed; skipped immediate undo after lease invalidation",
                 camera_text(endpoint)
@@ -1735,11 +1758,23 @@ fn apply_blc_with(
             return None;
         }
         if let Err(err) = write(displaced) {
+            if let Some(slot) = restore_outcome {
+                slot.store(
+                    BlcRestoreOutcome::RestoreFailed.to_u8(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             irlume_common::dlog!(
                 "{}: backlight compensation write to {target} unconfirmed; immediate undo to {displaced} failed: {err}",
                 camera_text(endpoint)
             );
         } else {
+            if let Some(slot) = restore_outcome {
+                slot.store(
+                    BlcRestoreOutcome::RestoreWriteAccepted.to_u8(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             irlume_common::dlog!(
                 "{}: backlight compensation write to {target} unconfirmed; immediate undo write to {displaced} accepted",
                 camera_text(endpoint)
@@ -11401,7 +11436,7 @@ impl RgbCamera {
             effective_rgb_blc_policy_for_profile(self.profile_rgb_blc, &self.device);
         rgb_controls::log_rgb_control_snapshot_with_policy(self, blc_policy);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
-        let mut blc_restore = apply_blc_with_policy(self, blc_policy, blc_keep_reason);
+        let mut blc_restore = apply_blc_with_policy(self, blc_policy, blc_keep_reason, None);
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
         let mut power_line_restore = apply_power_line_frequency(self);
         let mut focus_auto_restore = apply_focus_auto(self);
@@ -11544,13 +11579,15 @@ impl RgbCamera {
         let blc_allowed = effective_policy != irlume_common::settings::RgbBlcPolicy::Keep;
         rgb_controls::log_rgb_control_snapshot_with_policy(self, effective_policy);
         let mut exposure_auto_restore = apply_exposure_auto_mode(self);
-        let mut blc_restore = apply_blc_with_policy(self, effective_policy, keep_reason);
         let blc_restore_slot = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
             BlcRestoreOutcome::NotModified.to_u8(),
         ));
-        if let Some(restore) = blc_restore.as_mut() {
-            restore.outcome = Some(std::sync::Arc::clone(&blc_restore_slot));
-        }
+        let mut blc_restore = apply_blc_with_policy(
+            self,
+            effective_policy,
+            keep_reason,
+            Some(std::sync::Arc::clone(&blc_restore_slot)),
+        );
         let mut exposure_priority_restore = apply_exposure_auto_priority(self);
         let mut power_line_restore = apply_power_line_frequency(self);
         let mut focus_auto_restore = apply_focus_auto(self);
@@ -11558,7 +11595,10 @@ impl RgbCamera {
         let mut zoom_restore = apply_zoom_reset(self);
         let mut roi_restore = ir_roi::RgbRoiSessionState::new(self);
 
-        let blc_mutated = blc_restore.is_some();
+        let blc_mutated = blc_restore.is_some()
+            || BlcRestoreOutcome::from_u8(
+                blc_restore_slot.load(std::sync::atomic::Ordering::Acquire),
+            ) != BlcRestoreOutcome::NotModified;
         let pre_streamon_blc = blc_allowed
             .then(|| self.read_backlight_compensation())
             .flatten();
@@ -11807,8 +11847,8 @@ pub struct RgbDiagnosticCapture {
     /// (after frame 0 arrives, or immediately after `STREAMON` when 0 frames
     /// were requested; `None` under `Keep` or when unreadable).
     pub post_streamon_blc: Option<i64>,
-    /// Whether the effective BLC policy actively mutated hardware and armed
-    /// RAII restoration.
+    /// Whether the effective BLC policy wrote hardware (either arming RAII
+    /// restoration or triggering immediate undo after an unconfirmed read-back).
     pub blc_mutated: bool,
     /// Outcome of best-effort RAII BLC restoration after `VIDIOC_STREAMOFF`.
     pub blc_restore_outcome: BlcRestoreOutcome,
@@ -13085,7 +13125,7 @@ fn warm_up_ae_discards_with_blc_settle<S: ValidatedStream>(
             }
         },
     )?;
-    if report.extra_frames > 0 {
+    if report.extra_frames > 0 || report.outcome == RgbBlcSettleOutcome::TimeCapped {
         stream.note_ae_warmup_extended();
     }
     log_rgb_blc_settle_report(device, report);
@@ -37663,6 +37703,7 @@ mod tests {
             &lease,
             dev_path,
             -1,
+            None,
             || {
                 reads.set(reads.get() + 1);
                 Err(std::io::Error::other("read must not run"))
@@ -37766,7 +37807,7 @@ mod tests {
             ) && session_compact
                 .contains("rgb_controls::log_rgb_control_snapshot_with_policy(self,blc_policy)")
                 && session_compact
-                    .contains("apply_blc_with_policy(self,blc_policy,blc_keep_reason)"),
+                    .contains("apply_blc_with_policy(self,blc_policy,blc_keep_reason,None)"),
             "session_with_control_inner must resolve profile BLC once via effective_rgb_blc_policy_for_profile and pass it to both log_rgb_control_snapshot_with_policy and apply_blc_with_policy"
         );
         let apply_policy_fn = source_body(lib, "\nfn apply_blc_with_policy(");
@@ -37908,6 +37949,7 @@ mod tests {
             &lease,
             dev_path,
             -1,
+            None,
             || {
                 ioctls.set(ioctls.get() + 1);
                 Err(std::io::Error::other("must not read"))
@@ -37935,6 +37977,7 @@ mod tests {
             &lease,
             dev_path,
             -1,
+            None,
             || {
                 Ok(v4l::control::Control {
                     id: V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -38767,7 +38810,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         enum DelayedAction {
-            ImmediateTimeout,
+            SleepThenTimeout(Duration),
             ExpireOverall(Instant),
             CancelRequest(Arc<AtomicBool>),
         }
@@ -38814,9 +38857,13 @@ mod tests {
                     validate_dequeued(payload, &metadata, layout)
                 } else {
                     match &self.on_exhaust {
-                        DelayedAction::ImmediateTimeout => Err(ValidatedDequeueError::Io(
-                            std::io::Error::new(std::io::ErrorKind::TimedOut, "settle wait"),
-                        )),
+                        DelayedAction::SleepThenTimeout(wait) => {
+                            std::thread::sleep(*wait);
+                            Err(ValidatedDequeueError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "settle wait",
+                            )))
+                        }
                         DelayedAction::ExpireOverall(overall) => {
                             while Instant::now() < *overall {
                                 std::thread::sleep(Duration::from_millis(2));
@@ -38853,15 +38900,18 @@ mod tests {
                 .collect()
         };
 
-        // 1. Delayed frame during extra BLC settle receives a bounded ~300ms deadline
-        //    and exits cleanly as TimeCapped (NOT a capture error).
+        // 1. Delayed frame during extra BLC settle receives a bounded ~300ms deadline,
+        //    exits cleanly as TimeCapped (NOT a capture error), and extends
+        //    ae_warmup_elapsed() without incrementing ae_warmup_frames even when
+        //    extra_frames == 0.
         let before = Instant::now();
+        let settle_wait = Duration::from_millis(25);
         let fixture = DeadlineCapturingFixture {
             frames: ramping_warmup(),
             index: 0,
             next_ts_us: 1_000_000,
             seen_deadlines: Vec::new(),
-            on_exhaust: DelayedAction::ImmediateTimeout,
+            on_exhaust: DelayedAction::SleepThenTimeout(settle_wait),
         };
         let long_overall = before + Duration::from_secs(10);
         let control =
@@ -38875,6 +38925,7 @@ mod tests {
             ),
         )
         .with_control(&control);
+        stream.set_ae_warmup_target(1u64.saturating_add(AE_WARMUP as u64));
         warm_up_stream("/dev/test-rgb", &mut stream, &no_progress()).unwrap();
         let report = warm_up_ae_discards_with_blc_settle(
             &mut stream,
@@ -38889,6 +38940,17 @@ mod tests {
         .expect("settle deadline expiry must resolve cleanly as TimeCapped");
         assert_eq!(report.outcome, RgbBlcSettleOutcome::TimeCapped);
         assert_eq!(report.extra_frames, 0);
+        let (warmup_frames, warmup_elapsed) = stream
+            .ae_warmup_elapsed()
+            .expect("ae_warmup_elapsed must be populated after TimeCapped settle");
+        assert_eq!(
+            warmup_frames, AE_WARMUP as u32,
+            "TimeCapped with extra_frames == 0 must not increment ae_warmup_frames"
+        );
+        assert!(
+            warmup_elapsed >= settle_wait,
+            "TimeCapped with extra_frames == 0 must still extend ae_warmup_elapsed() to cover settle wait (got {warmup_elapsed:?}, expected >= {settle_wait:?})"
+        );
         let settle_deadline_seen = stream
             .stream
             .as_ref()
@@ -39123,6 +39185,91 @@ mod tests {
                 .contains("blc_allowed=effective_policy!=irlume_common::settings::RgbBlcPolicy::Keep"),
             "capture_diagnostic_single_stream must gate all BLC readbacks on effective_policy != Keep"
         );
+    }
+
+    #[test]
+    fn apply_blc_with_records_immediate_undo_outcome_when_confirmation_fails() {
+        use irlume_common::settings::RgbBlcPolicy;
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let dev_path = "/dev/blc-immediate-undo-outcome";
+        let lease = lease::test_lease_for_endpoint(dev_path);
+
+        let make_cap = || {
+            // SAFETY: `v4l2_query_ext_ctrl` is a plain C POD struct where all-zero bits are valid.
+            let mut q: v4l::v4l_sys::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+            q.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+            q.type_ = v4l::v4l_sys::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+            q.minimum = 0;
+            q.maximum = 2;
+            q.step = 1;
+            q.default_value = 1;
+            Ok(q)
+        };
+
+        // 1. Forward write succeeds, read-back confirmation fails (driver clamped to 1
+        //    instead of 0), and immediate undo write FAILS -> RestoreFailed (never NotModified).
+        let slot_fail = AtomicU8::new(BlcRestoreOutcome::NotModified.to_u8());
+        let reads = Cell::new(0usize);
+        let writes = Cell::new(0usize);
+        let guard = apply_blc_with(
+            RgbBlcPolicy::Zero,
+            &lease,
+            dev_path,
+            -1,
+            Some(&slot_fail),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(v4l::control::Control {
+                    id: V4L2_CID_BACKLIGHT_COMPENSATION,
+                    value: v4l::control::Value::Integer(1),
+                })
+            },
+            make_cap,
+            |_| {
+                let n = writes.get() + 1;
+                writes.set(n);
+                if n == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
+        );
+        assert_eq!(guard, None);
+        assert_eq!(writes.get(), 2);
+        let outcome_fail = BlcRestoreOutcome::from_u8(slot_fail.load(Ordering::Acquire));
+        assert_eq!(outcome_fail, BlcRestoreOutcome::RestoreFailed);
+        assert_ne!(outcome_fail, BlcRestoreOutcome::NotModified);
+
+        // 2. Forward write succeeds, read-back confirmation fails, and immediate undo
+        //    write SUCCEEDS -> RestoreWriteAccepted (never NotModified).
+        let slot_ok = AtomicU8::new(BlcRestoreOutcome::NotModified.to_u8());
+        let writes_ok = Cell::new(0usize);
+        let guard_ok = apply_blc_with(
+            RgbBlcPolicy::Zero,
+            &lease,
+            dev_path,
+            -1,
+            Some(&slot_ok),
+            || {
+                Ok(v4l::control::Control {
+                    id: V4L2_CID_BACKLIGHT_COMPENSATION,
+                    value: v4l::control::Value::Integer(1),
+                })
+            },
+            make_cap,
+            |_| {
+                writes_ok.set(writes_ok.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(guard_ok, None);
+        assert_eq!(writes_ok.get(), 2);
+        let outcome_ok = BlcRestoreOutcome::from_u8(slot_ok.load(Ordering::Acquire));
+        assert_eq!(outcome_ok, BlcRestoreOutcome::RestoreWriteAccepted);
+        assert_ne!(outcome_ok, BlcRestoreOutcome::NotModified);
     }
 
     #[test]
@@ -39820,7 +39967,7 @@ mod tests {
         );
         for apply_call in [
             "apply_exposure_auto_mode(self)",
-            "apply_blc_with_policy(self,blc_policy,blc_keep_reason)",
+            "apply_blc_with_policy(self,blc_policy,blc_keep_reason,None)",
             "apply_exposure_auto_priority(self)",
             "apply_power_line_frequency(self)",
             "apply_focus_auto(self)",

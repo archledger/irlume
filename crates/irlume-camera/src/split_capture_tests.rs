@@ -618,6 +618,7 @@ fn rgb_backlight_write_rechecks_the_lease_after_the_capability_query() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -663,6 +664,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || panic!("IRLUME_RGB_BLC=0 / keep must not read backlight compensation"),
         || panic!("IRLUME_RGB_BLC=0 / keep must not query backlight capability"),
         |_| panic!("IRLUME_RGB_BLC=0 / keep must not write backlight compensation"),
@@ -680,6 +682,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -707,6 +710,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || panic!("policy=auto on def>=1 must not read BLC"),
         || Ok(def1_cap),
         |_| panic!("policy=auto on def>=1 must not write BLC"),
@@ -722,6 +726,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -748,6 +753,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || panic!("policy=zero on min>0 must not read BLC"),
         || Ok(min36_cap),
         |_| panic!("policy=zero on min>0 must not write BLC"),
@@ -760,6 +766,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -779,6 +786,7 @@ fn rgb_backlight_rollback_valve_skips_all_v4l2_ioctls() {
         operation.lease(),
         RGB,
         -1,
+        None,
         || {
             reads.set(reads.get() + 1);
             Ok(v4l::control::Control {
@@ -876,6 +884,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
             operation.lease(),
             "/dev/null",
             dev.handle().fd(),
+            None,
             || {
                 Ok(v4l::control::Control {
                     id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -894,6 +903,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -917,6 +927,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),
+        None,
         || {
             Ok(v4l::control::Control {
                 id: crate::V4L2_CID_BACKLIGHT_COMPENSATION,
@@ -942,6 +953,7 @@ fn split_rgb_restore_admission_survives_peer_loss_without_reopening_capture() {
         operation.lease(),
         "/dev/null",
         dev.handle().fd(),
+        None,
         || {
             reads.set(reads.get() + 1);
             if reads.get() == 2 {

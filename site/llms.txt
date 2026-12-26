@@ -21,7 +21,7 @@ Security contact (RFC 9116): https://irlume.org/.well-known/security.txt
 
 ## Reference, troubleshooting, and FAQ
 
-- [CLI and configuration reference](https://irlume.org/reference/): All subcommands, TUI shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* env overrides, PAD routes, and polkit actions.
+- [CLI and configuration reference](https://irlume.org/reference/): Common subcommands (with link to full COMMANDS.md), TUI shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* env overrides, PAD routes, and polkit actions.
 - [Troubleshooting playbook](https://irlume.org/troubleshooting/): 30-second health check, blocked capture recovery, PAM triggers, keyring unseal, retry resets, AppArmor polkit denials, uvcvideo quirks, fprintd, and share-safe bug reports.
 - [Frequently asked questions](https://irlume.org/faq/): Direct answers on Windows Hello parity, Howdy differences, adaptive enrollment (ADR-0017), RGB-only limits, AI-assisted posture, glasses, password changes, and unlock speed.
 

@@ -213,8 +213,13 @@ irlume camera census
 # 2. List UVC extension units without writing any bytes:
 sudo irlume ir-setup --dry-run
 
-# 3. Optional verbose audit log if running ir-setup:
-sudo IRLUME_LOG_EMITTER_WRITES=1 irlume ir-setup</code></pre>
+# 3. Optional verbose audit log (set on irlumed, which performs the write):
+#    Add [Service] Environment=IRLUME_LOG_EMITTER_WRITES=1 via:
+sudo systemctl edit irlumed
+sudo systemctl restart irlumed
+sudo irlume ir-setup --dry-run
+journalctl -u irlumed -n 100
+#    Remove the drop-in override and restart irlumed afterward.</code></pre>
 
           <div class="related-guides">
             <div class="related-guides-title">Related pages</div>

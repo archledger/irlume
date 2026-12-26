@@ -200,7 +200,7 @@
             <li><strong>Exact symbol allowlist:</strong> Every imported and exported symbol must match a committed list verbatim, so a future upstream bump cannot introduce a new network or telemetry symbol without an explicit reviewed PR.</li>
             <li><strong>Zero telemetry markers &amp; hardened linking:</strong> Rejects telemetry strings, unexpected <code class="inline-code">DT_NEEDED</code> shared libraries, or missing ELF hardening flags.</li>
             <li><strong>Regression fixtures:</strong> <code class="inline-code">scripts/test-check-ort-runtime.sh</code> verifies that the gate fails against Microsoft's official 1.32.0 binary and passes on irlume's build.</li>
-            <li><strong>Embedding stability gate:</strong> Updating the bundled runtime never widens numerical thresholds: fixed-input recognition and ViT PAD fixture tests must reproduce recorded scores verbatim.</li>
+            <li><strong>Embedding stability gate:</strong> Updating the bundled runtime never widens numerical tolerances: fixed-input recognition and ViT PAD fixture tests must stay within fixed bounds (ViT PAD absolute score delta <code class="inline-code">&lt; 8e-3</code>, recognizer cosine drift <code class="inline-code">&lt;= 1e-6</code>).</li>
           </ul>
 
           <div class="callout">

@@ -1,7 +1,6 @@
 Contact: https://github.com/archledger/irlume/security/advisories/new
 Contact: mailto:archledger236@gmail.com
 Expires: 2027-12-24T23:59:59Z
-Encryption: https://github.com/archledger/irlume/blob/main/.github/release-signing-key.asc
 Preferred-Languages: en
 Canonical: https://irlume.org/.well-known/security.txt
 Policy: https://irlume.org/security/

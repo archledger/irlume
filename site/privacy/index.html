@@ -145,8 +145,10 @@
           <p>
             <strong>Honest caveats:</strong> On machines without a TPM, embeddings stay root-only <code class="inline-code">0600</code> plaintext. Even with a TPM, the seal binds the boot chain rather than an unencrypted root filesystem, so passphrase or PIN full-disk encryption is required to protect against offline physical tampering (see <a class="inline-link" href="../research/tpm-sealing-and-fde/">TPM sealing and FDE</a>). Verify your own on-disk ciphertext anytime:
           </p>
-          <pre class="cmd-pre"><code>sudo stat -c '%a %U:%G' /var/lib/irlume/*.json
-sudo head -c 200 /var/lib/irlume/*.json</code></pre>
+          <pre class="cmd-pre"><code>sudo stat -c '%a %U:%G' "/var/lib/irlume/$USER.json"
+sudo head -c 200 "/var/lib/irlume/$USER.json"
+# Or inspect every enrolled user record inside a privileged shell:
+sudo sh -c 'stat -c "%a %U:%G %n" /var/lib/irlume/*.json'</code></pre>
 
           <h2 id="zero-telemetry">Zero telemetry in the daemon and ML runtime</h2>
           <ul>
@@ -171,7 +173,7 @@ sudo head -c 200 /var/lib/irlume/*.json</code></pre>
           </p>
           <ul>
             <li><strong>Zero cookies, analytics, ads, or third-party requests:</strong> Every stylesheet, script, and image loads from <code class="inline-code">'self'</code> under a strict <code class="inline-code">default-src 'none'</code> Content Security Policy enforced in both HTML meta tags and HTTP headers (<code class="inline-code">site/_headers</code>), tested on every pull request by <code class="inline-code">scripts/ci/check-site.py</code>.</li>
-            <li><strong>Zero-telemetry search:</strong> Documentation search on <a class="inline-link" href="../docs/">/docs/</a> filters a static local JavaScript index in your browser without sending keystrokes or queries over the network.</li>
+            <li><strong>Zero-telemetry search:</strong> Typing in the documentation search box on <a class="inline-link" href="../docs/">/docs/</a> filters a static local JavaScript index in your browser without sending keystrokes or search requests over the network (note that opening a bookmarked <code class="inline-code">?q=...</code> deep link still includes that query string in the initial static page request before <code class="inline-code">search.js</code> runs).</li>
             <li><strong>Local theme storage only:</strong> Clicking the Night IR / Optical Paper button saves a single string (<code class="inline-code">irlume-theme</code>) in your browser's <code class="inline-code">localStorage</code>; nothing leaves your browser.</li>
             <li><strong>Strict browser headers:</strong> Serves <code class="inline-code">Referrer-Policy: no-referrer</code>, <code class="inline-code">X-Frame-Options: DENY</code>, <code class="inline-code">X-Content-Type-Options: nosniff</code>, and <code class="inline-code">Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()</code>.</li>
             <li><strong>Static edge hosting:</strong> Hosted on Cloudflare Pages, which processes standard transport metadata (such as IP address) needed to deliver HTTPS responses.</li>

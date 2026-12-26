@@ -351,6 +351,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Expand the `irlume.org` comparison matrix to 9 active Linux face
+  authentication tools (adding primary-source-verified Facelock v0.3.0 and Ward
+  v0.15.0 alongside cross-links in `llms.txt`, `llms-full.txt`, and local docs
+  search), add Wayland locker (`hyprlock`, `swaylock`, `gtklock`, `waylock`,
+  Omarchy) and measured hardware family notes, automate post-deploy IndexNow
+  notification (`.github/workflows/indexnow.yml`, `scripts/ci/notify-indexnow.py`),
+  and align the remaining Polkit policy `<vendor_url>` entries to
+  `https://irlume.org/`.
+
 - Change default RGB backlight compensation tuning (`rgb_blc_policy=auto`) to
   boost `V4L2_CID_BACKLIGHT_COMPENSATION` up to `min(2, maximum)` only on
   cameras whose valid hardware `GET_DEF` is `0`, leaving cameras with valid

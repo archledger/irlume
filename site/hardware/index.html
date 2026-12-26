@@ -42,7 +42,7 @@
         "description": "Measured Linux infrared camera, laptop, and USB webcam compatibility matrix generated from irlume's fleet evidence and built-in MS-XU emitter table.",
         "url": "https://irlume.org/hardware/",
         "datePublished": "2026-12-22",
-        "dateModified": "2026-12-22",
+        "dateModified": "2026-12-26",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -51,6 +51,10 @@
         "about": [
           "Linux IR cameras",
           "Windows Hello USB webcams on Linux",
+          "Logitech BRIO 4K Linux IR",
+          "ASUS Zenbook S 14 IR camera",
+          "ThinkPad T480 IR camera Linux",
+          "NexiGo HelloCam N930W Linux",
           "UVC MS-XU IR emitter control"
         ]
       },
@@ -239,6 +243,14 @@
             </table>
           </div>
 
+          <h2 id="device-notes">Notes by measured hardware family</h2>
+          <ul>
+            <li><strong>Logitech BRIO 4K (<code class="inline-code">046d:085e</code>):</strong> Validated for full RGB+IR login, lock screen, and dark-room unlock on Arch Linux. Plug directly into a USB 3.x port; USB 2.0 hubs or ports often drop the IR emitter strobe.</li>
+            <li><strong>ASUS Zenbook S 14 (<code class="inline-code">3277:0059</code>):</strong> Validated for full RGB+IR login and KWallet TPM unlock on Fedora with built-in MS-XU unit 14 emitter control. Keep the keyboard firmware privacy shutter open before enrolling or testing.</li>
+            <li><strong>NexiGo HelloCam N930W (<code class="inline-code">3443:c803</code> / <code class="inline-code">3443:930d</code>):</strong> <code class="inline-code">3443:c803</code> is validated for full RGB+IR unlock with built-in MS-XU unit 4 control. Some <code class="inline-code">3443:930d</code> 60fps retail units ship without an IR sensor, so confirm with <code class="inline-code">irlume detect</code> before buying or wiring.</li>
+            <li><strong>ThinkPad laptops (<code class="inline-code">5986:1141</code> / <code class="inline-code">5986:2113</code>, <code class="inline-code">04f2:b7bf</code>):</strong> ThinkPad T480 uses a split USB pair with YUYV luma IR and built-in MS-XU unit 8 control, requiring <code class="inline-code">sudo irlume split experimental on --yes</code> and admin pair authorization. Non-IR models such as ThinkPad X13 Yoga Gen 4 (<code class="inline-code">04f2:b7bf</code>) stay on the RGB live-session locker tier by design.</li>
+          </ul>
+
           <h2 id="limits">Unsupported and gated camera classes</h2>
           <ul>
             <li><strong>Non-8-bit IR formats (<code class="inline-code">Y16</code>, <code class="inline-code">Y10</code>, <code class="inline-code">Y12</code>, <code class="inline-code">NV12</code>, <code class="inline-code">MJPG</code> IR):</strong> Refused explicitly because exposure checks require a known 8-bit sensor ceiling. YUYV-only IR cameras (such as ThinkPad T480 <code class="inline-code">5986:1141</code>) require descriptor attestation and explicit opt-in gates.</li>
@@ -288,6 +300,7 @@ irlume support-report</code></pre>
           <ul class="toc-list">
             <li><a href="#measured">Measured hosts</a></li>
             <li><a href="#emitters">Built-in IR emitters</a></li>
+            <li><a href="#device-notes">Hardware family notes</a></li>
             <li><a href="#limits">Unsupported classes</a></li>
             <li><a href="#report">Test unlisted hardware</a></li>
           </ul>

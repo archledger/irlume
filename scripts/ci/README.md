@@ -313,3 +313,13 @@ real repository and mutation fixtures (stale version, missing camera ID,
 external script, inline script/style, invalid JSON-LD, query-only link
 resolution, broken doc/internal link, robots/sitemap/headers drift, and em
 dash).
+
+`notify-indexnow.py` (invoked by `.github/workflows/indexnow.yml` on `main`
+pushes touching `site/**` and manual dispatch) reads the public key file and
+canonical `(<loc>, <lastmod>)` entries from `site/sitemap.xml`, waits for the
+commit's `Cloudflare Pages` check run (`cloudflare-workers-and-pages`) to
+succeed and for live `https://irlume.org/sitemap.xml` plus the key file to
+match the expected entries, and submits the batch to IndexNow.
+`python3 -B scripts/ci/test-notify-indexnow.py` verifies key discovery,
+canonical entry parsing, payload construction, deploy check polling, and
+metadata-aware live sitemap polling offline.

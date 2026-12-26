@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright the irlume contributors.
+"""Submit canonical https://irlume.org/ sitemap URLs to IndexNow after deploy.
+
+Reads the public IndexNow verification key and canonical `<loc>` / `<lastmod>`
+entries from `site/`, optionally waits for the pushed commit's Cloudflare Pages
+deployment check run to succeed and for live https://irlume.org/sitemap.xml to
+serve the exact expected sitemap entries (avoiding premature pings while
+Cloudflare Pages is still deploying), and posts the batch to
+https://api.indexnow.org/indexnow.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[2]
+SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+URLSET_TAG = f"{{{SITEMAP_NS['sm']}}}urlset"
+HOST = "irlume.org"
+CANONICAL_PREFIX = f"https://{HOST}/"
+INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow"
+GITHUB_API_BASE = "https://api.github.com"
+DEPLOY_CHECK_NAME = "Cloudflare Pages"
+DEPLOY_CHECK_APP_SLUG = "cloudflare-workers-and-pages"
+USER_AGENT = "irlume-indexnow-ci/1.0 (+https://irlume.org/)"
+MAX_RESPONSE_BYTES = 1024 * 1024
+MIN_LIVE_PROPAGATION_SECS = 60
+KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+GITHUB_REPO_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\.\.?$)[A-Za-z0-9_.-]+$"
+)
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def discover_indexnow_key(site_dir: Path) -> str:
+    """Locate the single 32-char lowercase hex IndexNow key file in site/."""
+    matches = sorted(
+        p for p in site_dir.glob("*.txt")
+        if KEY_RE.fullmatch(p.stem)
+    )
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 IndexNow key file in {site_dir}, found {len(matches)}"
+        )
+    key_file = matches[0]
+    content = key_file.read_text(encoding="utf-8").strip()
+    if content != key_file.stem:
+        raise ValueError(
+            f"IndexNow key file {key_file.name} content does not match filename"
+        )
+    return content
+
+
+def parse_sitemap_entries(xml_text: str) -> list[tuple[str, str | None]]:
+    """Extract canonical (loc, lastmod) pairs from sitemap XML in document order."""
+    tree = ET.fromstring(xml_text)
+    if tree.tag != URLSET_TAG:
+        raise ValueError(f"Unexpected sitemap root element: {tree.tag!r}")
+    entries: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    for url_el in tree.findall("sm:url", SITEMAP_NS):
+        loc_els = url_el.findall("sm:loc", SITEMAP_NS)
+        if len(loc_els) != 1:
+            raise ValueError(f"Expected exactly 1 <loc> per <url>, found {len(loc_els)}")
+        url = (loc_els[0].text or "").strip()
+        if not url.startswith(CANONICAL_PREFIX):
+            raise ValueError(f"Non-canonical sitemap URL: {url!r}")
+        if url in seen:
+            raise ValueError(f"Duplicate sitemap URL: {url!r}")
+        seen.add(url)
+        lastmod_els = url_el.findall("sm:lastmod", SITEMAP_NS)
+        if len(lastmod_els) > 1:
+            raise ValueError(f"Duplicate <lastmod> for sitemap URL: {url!r}")
+        lastmod = (lastmod_els[0].text or "").strip() if lastmod_els else ""
+        entries.append((url, lastmod or None))
+    if not entries:
+        raise ValueError("Sitemap contains no <loc> URLs")
+    return entries
+
+
+def parse_sitemap_urls(xml_text: str) -> list[str]:
+    """Extract canonical https://irlume.org/... URLs from sitemap XML in document order."""
+    return [url for url, _ in parse_sitemap_entries(xml_text)]
+
+
+def build_payload(key: str, urls: list[str]) -> dict[str, object]:
+    """Construct the standard IndexNow JSON batch payload."""
+    if not KEY_RE.fullmatch(key):
+        raise ValueError(f"Invalid IndexNow key format: {key!r}")
+    if not urls:
+        raise ValueError("IndexNow urlList must not be empty")
+    return {
+        "host": HOST,
+        "key": key,
+        "keyLocation": f"{CANONICAL_PREFIX}{key}.txt",
+        "urlList": urls,
+    }
+
+
+def _read_bounded(resp: http.client.HTTPResponse, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"HTTP response exceeded {max_bytes} bytes")
+    return data
+
+
+def _http_get_text(url: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/plain, */*"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _read_bounded(resp).decode("utf-8")
+
+
+def _http_get_json(url: str, token: str | None = None, timeout: float = 20.0) -> dict[str, object]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(_read_bounded(resp).decode("utf-8"))
+
+
+def _safe_run_id(run: dict[str, object]) -> int:
+    raw = run.get("id")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return 0
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    stripped = raw.strip()
+    if not (stripped.isascii() and stripped.isdigit()):
+        return None
+    value = int(stripped)
+    return float(value) if value > 0 else None
+
+
+def wait_for_deploy_check(
+    repo: str,
+    commit_sha: str,
+    timeout_secs: float,
+    poll_secs: int,
+    check_name: str = DEPLOY_CHECK_NAME,
+    app_slug: str = DEPLOY_CHECK_APP_SLUG,
+    token: str | None = None,
+    fetcher=_http_get_json,
+    sleeper=time.sleep,
+    clock=time.monotonic,
+) -> tuple[str, str]:
+    """Poll the commit's GitHub check run until Cloudflare Pages deploys it.
+
+    Returns `(state, detail)` where `state` is `"ready"`, `"failed"`, or `"timeout"`.
+    """
+    if not GITHUB_REPO_RE.fullmatch(repo):
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
+    if not COMMIT_SHA_RE.fullmatch(commit_sha):
+        raise ValueError(f"Invalid 40-character commit SHA: {commit_sha!r}")
+
+    sha = commit_sha.lower()
+    query = urllib.parse.urlencode(
+        {"check_name": check_name, "filter": "latest", "per_page": "100"}
+    )
+    url = f"{GITHUB_API_BASE}/repos/{repo}/commits/{sha}/check-runs?{query}"
+    deadline = clock() + max(timeout_secs, 0.0)
+    base_poll = float(max(poll_secs, 1))
+
+    while True:
+        sleep_secs = base_poll
+        try:
+            data = fetcher(url, token=token)
+        except urllib.error.HTTPError as exc:
+            try:
+                rate_remaining = exc.headers.get("X-RateLimit-Remaining") if exc.headers else None
+                retry_after_raw = exc.headers.get("Retry-After") if exc.headers else None
+                code = exc.code
+            finally:
+                exc.close()
+            if code in (401, 404) or (
+                code == 403 and rate_remaining != "0" and not retry_after_raw
+            ):
+                return ("failed", f"GitHub check-runs API returned HTTP {code}")
+            if code in (403, 429):
+                retry_after = _parse_retry_after(retry_after_raw)
+                if retry_after is not None:
+                    sleep_secs = max(base_poll, retry_after)
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+            pass
+        else:
+            runs = data.get("check_runs", []) if isinstance(data, dict) else []
+            if isinstance(runs, list):
+                matching = [
+                    run
+                    for run in runs
+                    if isinstance(run, dict)
+                    and run.get("name") == check_name
+                    and isinstance(run.get("app"), dict)
+                    and run["app"].get("slug") == app_slug
+                ]
+                if matching:
+                    if not any(run.get("status") != "completed" for run in matching):
+                        latest = max(matching, key=_safe_run_id)
+                        conclusion = latest.get("conclusion")
+                        run_id = latest.get("id")
+                        if conclusion == "success":
+                            return ("ready", f"check run {run_id} succeeded")
+                        return (
+                            "failed",
+                            f"check run {run_id} concluded with {conclusion!r}",
+                        )
+
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return (
+                "timeout",
+                f"no successful {check_name!r} check run for {sha[:12]}",
+            )
+        sleeper(min(sleep_secs, remaining))
+
+
+def wait_for_live_site(
+    expected_entries: list[tuple[str, str | None]],
+    key: str,
+    timeout_secs: float,
+    poll_secs: int,
+    fetcher=_http_get_text,
+    sleeper=time.sleep,
+    clock=time.monotonic,
+) -> bool:
+    """Poll live sitemap.xml and key file until live metadata matches the repo."""
+    expected_map = dict(expected_entries)
+    deadline = clock() + max(timeout_secs, 0.0)
+    base_poll = float(max(poll_secs, 1))
+    sitemap_url = f"{CANONICAL_PREFIX}sitemap.xml"
+    key_url = f"{CANONICAL_PREFIX}{key}.txt"
+
+    while True:
+        try:
+            live_entries = parse_sitemap_entries(fetcher(sitemap_url))
+            if dict(live_entries) == expected_map:
+                live_key = fetcher(key_url).strip()
+                if live_key == key:
+                    return True
+        except urllib.error.HTTPError as exc:
+            exc.close()
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+            ET.ParseError,
+        ):
+            pass
+
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        sleeper(min(base_poll, remaining))
+
+
+def submit_indexnow(
+    payload: dict[str, object],
+    endpoint: str = INDEXNOW_ENDPOINT,
+    timeout: float = 20.0,
+) -> tuple[int, str]:
+    """POST the IndexNow JSON payload and return (status_code, response_body)."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, _read_bounded(resp).decode("utf-8", errors="replace")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Submit irlume.org URLs to IndexNow.")
+    parser.add_argument(
+        "--site-dir",
+        type=Path,
+        default=ROOT / "site",
+        help="Path to the site/ directory (default: repo site/).",
+    )
+    parser.add_argument(
+        "--github-repo",
+        default="",
+        help="Optional owner/repo slug to wait for the commit's Cloudflare Pages check run.",
+    )
+    parser.add_argument(
+        "--commit-sha",
+        default="",
+        help="Optional 40-char commit SHA paired with --github-repo.",
+    )
+    parser.add_argument(
+        "--deploy-check-name",
+        default=DEPLOY_CHECK_NAME,
+        help=f"GitHub check run name to wait for (default: {DEPLOY_CHECK_NAME!r}).",
+    )
+    parser.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=180,
+        help="Maximum seconds to wait for live Cloudflare Pages deploy and sitemap sync (default: 180).",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=15,
+        help="Interval between deploy and live sitemap polls in seconds (default: 15).",
+    )
+    parser.add_argument(
+        "--skip-wait",
+        action="store_true",
+        help="Skip waiting for deploy check run and live https://irlume.org/sitemap.xml sync.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the IndexNow JSON payload and exit without making network calls.",
+    )
+    args = parser.parse_args(argv)
+
+    if bool(args.github_repo) != bool(args.commit_sha):
+        parser.error("--github-repo and --commit-sha must be provided together")
+    if args.github_repo:
+        if not GITHUB_REPO_RE.fullmatch(args.github_repo):
+            parser.error(f"invalid --github-repo value: {args.github_repo!r}")
+        if not COMMIT_SHA_RE.fullmatch(args.commit_sha):
+            parser.error(f"invalid --commit-sha value: {args.commit_sha!r}")
+
+    key = discover_indexnow_key(args.site_dir)
+    entries = parse_sitemap_entries((args.site_dir / "sitemap.xml").read_text(encoding="utf-8"))
+    urls = [url for url, _ in entries]
+    payload = build_payload(key, urls)
+
+    if args.dry_run:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not args.skip_wait:
+        wait_budget = float(max(args.wait_seconds, 0))
+        deadline = time.monotonic() + wait_budget
+        if args.github_repo:
+            raw_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+            token = raw_token.strip() or None
+            state, detail = wait_for_deploy_check(
+                repo=args.github_repo,
+                commit_sha=args.commit_sha,
+                timeout_secs=max(0.0, deadline - time.monotonic()),
+                poll_secs=args.poll_seconds,
+                check_name=args.deploy_check_name,
+                token=token,
+            )
+            if state != "ready":
+                print(
+                    f"ERROR: deployment check for {args.commit_sha[:12]} did not succeed "
+                    f"({state}: {detail})",
+                    file=sys.stderr,
+                )
+                return 1
+            live_timeout = max(
+                min(wait_budget, float(MIN_LIVE_PROPAGATION_SECS)),
+                deadline - time.monotonic(),
+            )
+        else:
+            live_timeout = wait_budget
+
+        ready = wait_for_live_site(
+            expected_entries=entries,
+            key=key,
+            timeout_secs=live_timeout,
+            poll_secs=args.poll_seconds,
+        )
+        if not ready:
+            print(
+                f"ERROR: live {CANONICAL_PREFIX}sitemap.xml did not match all "
+                f"{len(entries)} expected entries within {int(round(live_timeout))}s",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        status, resp_body = submit_indexnow(payload)
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+            code = exc.code
+        finally:
+            exc.close()
+        print(f"ERROR: IndexNow returned HTTP {code}: {err_body}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        print(f"ERROR: IndexNow request failed: {exc}", file=sys.stderr)
+        return 1
+
+    if status not in (200, 202):
+        print(f"ERROR: unexpected IndexNow HTTP status {status}: {resp_body}", file=sys.stderr)
+        return 1
+
+    print(f"OK: IndexNow accepted {len(urls)} URLs (HTTP {status})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

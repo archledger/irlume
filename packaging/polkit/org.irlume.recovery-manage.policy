@@ -3,7 +3,7 @@
  "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
 <policyconfig>
   <vendor>Irlume</vendor>
-  <vendor_url>https://github.com/archledger/irlume</vendor_url>
+  <vendor_url>https://irlume.org/</vendor_url>
   <action id="org.irlume.recovery-manage">
     <description>Manage the recovery passphrase</description>
     <message>Authenticate to set, replace or erase the recovery passphrase in Irlume</message>

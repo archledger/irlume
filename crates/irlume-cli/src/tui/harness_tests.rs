@@ -22,6 +22,8 @@ fn inert_workers(app: &mut App) {
     app.keyring_load = Some(r);
     let (_t, r) = mpsc::channel();
     app.attempts_load = Some(r);
+    let (_t, r) = mpsc::channel();
+    app.settings_load = Some(r);
 }
 
 fn app_with_user(user: &str) -> App {
@@ -143,6 +145,26 @@ fn test_app() -> App {
         enroll_error: None,
         health: None,
         preferences: None,
+        settings_snapshot: None,
+        settings_origin: None,
+        settings_read_only: None,
+        settings_load: None,
+        restart_needed: false,
+        cam_ctrl_tab: CameraControlsTab::All,
+        cam_ctrl_sel: 0,
+        cam_ctrl_scroll: std::cell::Cell::new(0),
+        cam_ctrl_details_expanded: false,
+        settings_tab: SettingsControlsTab::All,
+        settings_sel: 0,
+        settings_reveal: std::cell::Cell::new(false),
+        settings_details_expanded: false,
+        v4l2_inspect: V4l2InspectState::Idle,
+        v4l2_inspect_gen: 0,
+        v4l2_inspect_load: None,
+        palette: None,
+        context_menu: None,
+        setting_row_hits: std::cell::RefCell::new(Vec::new()),
+        clipboard_output: Vec::new(),
         act_scroll: 0,
         activity_open: false,
         activity_history_open: false,
@@ -310,7 +332,9 @@ fn drain_loads(app: &mut App) {
         || app.camera_load.is_some()
         || app.heavy_load.is_some()
         || app.keyring_load.is_some()
-        || app.attempts_load.is_some())
+        || app.attempts_load.is_some()
+        || app.settings_load.is_some()
+        || app.v4l2_inspect_load.is_some())
         && std::time::Instant::now() < deadline
     {
         app.poll();
@@ -325,7 +349,9 @@ fn drain_loads(app: &mut App) {
             && app.camera_load.is_none()
             && app.heavy_load.is_none()
             && app.keyring_load.is_none()
-            && app.attempts_load.is_none(),
+            && app.attempts_load.is_none()
+            && app.settings_load.is_none()
+            && app.v4l2_inspect_load.is_none(),
         "background loads must finish before releasing the test socket"
     );
 }

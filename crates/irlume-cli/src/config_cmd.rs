@@ -803,7 +803,7 @@ fn format_write_error(subject: &str, path: &Path, err: &std::io::Error) -> Strin
     format!("could not update {}: {err}", path.display())
 }
 
-fn set_confirmation_warning(key: SettingKey, canonical_value: &str) -> String {
+pub(crate) fn set_confirmation_warning(key: SettingKey, canonical_value: &str) -> String {
     match (key, canonical_value) {
         (SettingKey::FaceSensorPolicy, "ir-only-experimental") => {
             crate::sensor_policy::WARNING.to_owned()
@@ -998,7 +998,7 @@ fn format_list_row(obs: &SettingObservation) -> String {
     }
 }
 
-fn format_effective_value(obs: &SettingObservation) -> String {
+pub(crate) fn format_effective_value(obs: &SettingObservation) -> String {
     match (&obs.effective_value, obs.source, obs.setting_key()) {
         (Some(val), _, Some(SettingKey::GraceMs)) => format!("{val} ms"),
         (Some(val), _, _) => val.clone(),
@@ -1014,7 +1014,7 @@ fn format_effective_value(obs: &SettingObservation) -> String {
     }
 }
 
-fn format_default_value(def: &SettingDef) -> String {
+pub(crate) fn format_default_value(def: &SettingDef) -> String {
     match (def.key, def.default_value) {
         (SettingKey::GraceMs, None) => format!(
             "unset (per-service: {DEFAULT_LOGIN_GRACE_MS} ms login/lock, {DEFAULT_PRIVILEGED_GRACE_MS} ms privileged)"
@@ -1024,7 +1024,10 @@ fn format_default_value(def: &SettingDef) -> String {
     }
 }
 
-fn format_saved_file_line(obs: &SettingObservation, file_state: SettingsFileState) -> String {
+pub(crate) fn format_saved_file_line(
+    obs: &SettingObservation,
+    file_state: SettingsFileState,
+) -> String {
     match obs.file_value.as_deref() {
         Some(val) => val.to_owned(),
         None if obs.source == SettingSource::Unreadable
@@ -1062,7 +1065,7 @@ fn file_state_label(state: SettingsFileState) -> &'static str {
     }
 }
 
-fn apply_mode_detail(mode: SettingApplyMode) -> &'static str {
+pub(crate) fn apply_mode_detail(mode: SettingApplyMode) -> &'static str {
     match mode {
         SettingApplyMode::Live => "live (next camera open or auth attempt)",
         SettingApplyMode::RestartRecommended => {

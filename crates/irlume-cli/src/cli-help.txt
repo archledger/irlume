@@ -6,9 +6,10 @@ SETUP & STATUS
   tui [--user U] [--page P] [--new] [--high-contrast]
                         guided setup + live dashboard (enroll & configure here);
                         --page starts on a named screen (overview, diagnostics,
-                        cameras, faces, wallet, recovery, fingerprint, login,
-                        settings); --new skips the single-instance guard;
-                        --high-contrast uses bold/underline without hue
+                        cameras, camera-controls, faces, wallet, recovery,
+                        fingerprint, login, settings); --new skips the
+                        single-instance guard; --high-contrast uses
+                        bold/underline without hue
   setup                 scripted onboarding (enroll, keyring, recovery, wiring)
   status                health dashboard (daemon, enrollment, keyring, cameras)
   detect                script probe; exit 0=ready / 10=partial / 20=absent

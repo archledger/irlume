@@ -246,6 +246,54 @@ impl Theme {
         }
     }
 
+    /// Secondary/muted prose style: uses `fg(self.muted)` on elevated surfaces,
+    /// plain un-dimmed text in `--high-contrast` (never `Modifier::DIM`), and
+    /// `Modifier::DIM` on legacy 16-color / monochrome terminals.
+    pub(super) fn muted_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new().fg(self.muted)
+        } else if self.high_contrast {
+            Style::new()
+        } else {
+            Style::new().dim()
+        }
+    }
+
+    /// Active segmented control / sub-tab pill style.
+    pub(super) fn pill_active_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new()
+                .bg(self.bg_selected)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            self.selected_style()
+        }
+    }
+
+    /// Inactive segmented control / sub-tab pill style.
+    pub(super) fn pill_inactive_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new().fg(self.muted)
+        } else if self.high_contrast {
+            Style::new()
+        } else {
+            Style::new().dim()
+        }
+    }
+
+    /// Warning banner surface style (NixOS read-only symlink, daemon restart needed).
+    pub(super) fn banner_warn_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new()
+                .bg(self.bg_elevated)
+                .fg(self.warn)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(self.warn).add_modifier(Modifier::BOLD)
+        }
+    }
+
     /// Overlay drop shadow for elevated modals. Emits zero color SGR codes on
     /// `NO_COLOR`, `Ansi16`, `AnsiFallback`, and `--high-contrast`.
     pub(super) fn modal_shadow(self) -> Shadow {

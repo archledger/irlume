@@ -16,7 +16,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 
 | Command | What it does |
 |---|---|
-| `irlume tui [--page P] [--new] [--high-contrast]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard; `--high-contrast` uses bold/underlined monochrome focus styling). |
+| `irlume tui [--page P] [--new] [--high-contrast]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `camera-controls`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard; `--high-contrast` uses bold/underlined monochrome focus styling). |
 | `irlume setup` | Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring. |
 | `irlume status [--json]` | Health dashboard covering daemon, enrollment, keyring, preferences, and cameras (`--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume detect` | Script-friendly probe: exit `0` ready, `10` partial, `20` absent. |
@@ -223,7 +223,7 @@ Use live listing values (not the examples), shell-quote JSON and pair keys (JSON
 
 ## TUI access
 
-Open **Irlume** from your application menu or run `irlume tui` (starts as your normal account in your desktop terminal; admin prompts attach per action). Key shortcuts: **F2** searches additional CLI tasks with option preview, **F3** switches sections, **F4** opens Current observations (source age/availability), **F6** focuses page actions, and **Shift+L** opens session history.
+Open **Irlume** from your application menu or run `irlume tui` (starts as your normal account in your desktop terminal; admin prompts attach per action). Key shortcuts: **Ctrl+K** opens the Command Palette across all settings, **Camera Controls**, and screens, **F2** searches additional CLI tasks with option preview, **F3** switches sections, **F4** opens Current observations (source age/availability), **F6** focuses page actions, and **Shift+L** opens session history.
 
 Enrollment shows one instruction, a no-video [framing guide](TUI.md#enrollment-framing-guide) (kept visible through results when terminal space allows, plus a text-only fallback), and the accepted scan count. See [TUI.md](TUI.md) for the full screen-by-screen workflow and multi-person profiles.
 
@@ -251,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: a263c6c25d6441d62debfc5b7224d18857af7c3607e879f3f20df6f5bbef6b34 -->
+<!-- parser option inventory sha256: 35480bfe7d8721c44501cb6543b9f2de018d4a52c972199f2214d18332c1c518 -->
 
 ```text
 irlume - local face authentication
@@ -262,9 +262,10 @@ SETUP & STATUS
   tui [--user U] [--page P] [--new] [--high-contrast]
                         guided setup + live dashboard (enroll & configure here);
                         --page starts on a named screen (overview, diagnostics,
-                        cameras, faces, wallet, recovery, fingerprint, login,
-                        settings); --new skips the single-instance guard;
-                        --high-contrast uses bold/underline without hue
+                        cameras, camera-controls, faces, wallet, recovery,
+                        fingerprint, login, settings); --new skips the
+                        single-instance guard; --high-contrast uses
+                        bold/underline without hue
   setup                 scripted onboarding (enroll, keyring, recovery, wiring)
   status                health dashboard (daemon, enrollment, keyring, cameras)
   detect                script probe; exit 0=ready / 10=partial / 20=absent

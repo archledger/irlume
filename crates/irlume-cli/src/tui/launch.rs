@@ -12,8 +12,8 @@
 //! vocabulary is `goto:<page>` and `focus:`, and nothing else.
 
 use super::{
-    SC_CAMERAS, SC_FINGERPRINT, SC_KEYRING, SC_PAM, SC_PROFILES, SC_RECOVERY, SC_REPAIR,
-    SC_SETTINGS, SC_WELCOME,
+    SC_CAMERAS, SC_CAMERA_CONTROLS, SC_FINGERPRINT, SC_KEYRING, SC_PAM, SC_PROFILES, SC_RECOVERY,
+    SC_REPAIR, SC_SETTINGS, SC_WELCOME,
 };
 use std::os::unix::net::UnixListener;
 
@@ -29,6 +29,7 @@ pub(crate) fn resolve_page(name: &str) -> Option<usize> {
         "overview" => Some(SC_WELCOME),
         "diagnostics" => Some(SC_REPAIR),
         "cameras" => Some(SC_CAMERAS),
+        "camera-controls" => Some(SC_CAMERA_CONTROLS),
         "faces" | "identify" => Some(SC_PROFILES),
         "wallet" => Some(SC_KEYRING),
         "recovery" => Some(SC_RECOVERY),
@@ -40,10 +41,11 @@ pub(crate) fn resolve_page(name: &str) -> Option<usize> {
 }
 
 /// Every accepted page name, for usage text and tests.
-pub(crate) const PAGE_NAMES: [&str; 9] = [
+pub(crate) const PAGE_NAMES: [&str; 10] = [
     "overview",
     "diagnostics",
     "cameras",
+    "camera-controls",
     "faces",
     "wallet",
     "recovery",
@@ -135,6 +137,7 @@ pub(crate) fn page_name(page: usize) -> Option<&'static str> {
         SC_WELCOME => "overview",
         SC_REPAIR => "diagnostics",
         SC_CAMERAS => "cameras",
+        SC_CAMERA_CONTROLS => "camera-controls",
         SC_PROFILES => "faces",
         SC_KEYRING => "wallet",
         SC_RECOVERY => "recovery",
@@ -478,6 +481,7 @@ mod tests {
             ("overview", SC_WELCOME),
             ("diagnostics", SC_REPAIR),
             ("cameras", SC_CAMERAS),
+            ("camera-controls", SC_CAMERA_CONTROLS),
             ("faces", SC_PROFILES),
             ("wallet", SC_KEYRING),
             ("recovery", SC_RECOVERY),
@@ -490,7 +494,7 @@ mod tests {
             assert_eq!(page_name(screen), Some(name), "{name}");
         }
         assert_eq!(resolve_page("nope"), None);
-        assert_eq!(PAGE_NAMES.len(), 9);
+        assert_eq!(PAGE_NAMES.len(), 10);
         assert_eq!(PAGE_NAMES, expected.map(|(name, _)| name));
     }
 

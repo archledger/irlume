@@ -4535,16 +4535,18 @@ fn a_jump_in_an_included_stack_holds_an_override_write_that_moves_it() {
 #[test]
 fn silent_dry_run_preview_handles_admin_edited_backup_without_writes() {
     let dir = TestDir::new("silent-preview");
-    ship_fedora_stacks(&dir.0);
-    let etc = dir.0.join("sddm");
-    let bak = dir.0.join("sddm.irlume.bak");
+    ship_fedora_stacks(&dir.0.join("etc/pam.d"));
+    let svc = under_root(
+        &dir.0,
+        &Svc {
+            etc: "/etc/pam.d/sddm",
+            vendor: None,
+        },
+    );
+    let bak = backup_of(&svc);
     std::fs::write(&bak, UPSTREAM_FEDORA).unwrap();
     let current = with_line(UPSTREAM_FEDORA, LOCAL_LINE);
-    std::fs::write(&etc, &current).unwrap();
-    let svc = Svc {
-        etc: Box::leak(etc.to_string_lossy().into_owned().into_boxed_str()),
-        vendor: None,
-    };
+    std::fs::write(svc.etc, &current).unwrap();
     let opts = WireOpts {
         apply: false,
         silent: true,
@@ -4552,5 +4554,5 @@ fn silent_dry_run_preview_handles_admin_edited_backup_without_writes() {
     };
     let outcome = wire_service_with(&svc, true, &opts, &face_and_keyring).unwrap();
     assert_eq!(outcome.change, PlannedChange::Wire);
-    assert_eq!(std::fs::read_to_string(&etc).unwrap(), current);
+    assert_eq!(read_file(svc.etc), current);
 }

@@ -1382,7 +1382,7 @@ fn compute_visible_matches_hardware_tiers() {
         App::compute_visible(&none, adv, &[]),
         vec![SC_WELCOME, SC_PAM, SC_REPAIR, SC_SETTINGS]
     );
-    // RGB-only adds Faces + Recovery + Cameras, not Password Wallet.
+    // RGB-only adds Faces + Recovery + Cameras + Camera Controls, not Password Wallet.
     assert_eq!(
         App::compute_visible(&rgb, adv, &[]),
         vec![
@@ -1392,6 +1392,7 @@ fn compute_visible_matches_hardware_tiers() {
             SC_PAM,
             SC_REPAIR,
             SC_CAMERAS,
+            SC_CAMERA_CONTROLS,
             SC_SETTINGS
         ]
     );
@@ -1406,6 +1407,7 @@ fn compute_visible_matches_hardware_tiers() {
             SC_PAM,
             SC_REPAIR,
             SC_CAMERAS,
+            SC_CAMERA_CONTROLS,
             SC_SETTINGS
         ]
     );

@@ -158,6 +158,8 @@ fn visual_assert_expected_state(
             && app.heavy_load.is_none()
             && app.keyring_load.is_none()
             && app.attempts_load.is_none()
+            && app.settings_load.is_none()
+            && app.v4l2_inspect_load.is_none()
     );
 }
 

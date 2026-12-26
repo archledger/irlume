@@ -434,9 +434,8 @@ impl App {
     pub(super) fn source_loading(&self, source: Source) -> bool {
         match source {
             Source::Live => self.live_load.is_some(),
-            Source::Health | Source::Preferences | Source::Wallet | Source::Recovery => {
-                self.light_load.is_some()
-            }
+            Source::Health | Source::Wallet | Source::Recovery => self.light_load.is_some(),
+            Source::Preferences => self.light_load.is_some() || self.settings_load.is_some(),
             Source::Profiles => self.profiles_load.is_some(),
             Source::Cameras | Source::CameraPrivacy => self.camera_load.is_some(),
             Source::Qualification => self.qualification_load.is_some(),
@@ -461,13 +460,30 @@ impl App {
         for source in Source::ALL {
             self.freshness.observation_mut(source).record(true, now);
         }
+        if self.preferences.is_some() && self.preferences_observed_at.is_none() {
+            self.preferences_observed_at = Some(now);
+        }
+        if self.settings_snapshot.is_some()
+            && self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon)
+            && self.settings_observed_at.is_none()
+        {
+            self.settings_observed_at = Some(now);
+        }
     }
 
     pub(super) fn clear_source(&mut self, source: Source) {
         match source {
             Source::Live => self.live = None,
             Source::Health => self.health = None,
-            Source::Preferences => self.preferences = None,
+            Source::Preferences => {
+                self.preferences = None;
+                self.preferences_observed_at = None;
+                if self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon) {
+                    self.settings_snapshot = None;
+                    self.settings_origin = None;
+                    self.settings_observed_at = None;
+                }
+            }
             Source::Wallet => {
                 self.keyring_armed = None;
                 self.keyring_policy = None;
@@ -536,6 +552,12 @@ impl App {
         self.clear_source(source);
     }
 
+    pub(super) fn invalidate_v4l2_inspect(&mut self) {
+        self.v4l2_inspect_gen = self.v4l2_inspect_gen.wrapping_add(1);
+        self.v4l2_inspect_load = None;
+        self.v4l2_inspect = V4l2InspectState::Idle;
+    }
+
     pub(super) fn invalidate_daemon_observations(&mut self) {
         for source in [
             Source::Health,
@@ -553,9 +575,13 @@ impl App {
             Worker::Profiles,
             Worker::Qualification,
             Worker::Attempts,
+            Worker::Settings,
         ] {
             self.freshness.cycle_mut(worker).invalidate();
         }
+        self.preferences_observed_at = None;
+        self.settings_observed_at = None;
+        self.invalidate_v4l2_inspect();
         self.invalidate_keyring_diagnostic();
     }
 
@@ -783,6 +809,7 @@ impl App {
     ) {
         let epoch = (snapshot.daemon_instance, snapshot.state_revision);
         let first_snapshot = self.live_epoch.is_none();
+        let prev_capture_blocked = self.capture_blocked;
         // The fault belongs to a daemon instance, even when the next poll fails.
         if self
             .live_epoch
@@ -799,6 +826,9 @@ impl App {
             }
             self.capture_blocked = true;
             self.unbound_health_fault = false;
+        }
+        if self.capture_blocked != prev_capture_blocked {
+            self.invalidate_v4l2_inspect();
         }
         if first_snapshot && (self.light_load.is_some() || self.unbound_health_fault) {
             // A Health reply already in flight can belong to the previous daemon.
@@ -869,6 +899,7 @@ impl App {
             }
             self.classified_epoch = None;
             self.camera_epoch = camera_epoch;
+            self.invalidate_v4l2_inspect();
         }
         if snapshot.cameras.state == irlume_common::live_camera::CameraInventoryState::Current {
             // Retain only the two configured endpoints needed to distinguish a
@@ -1106,6 +1137,7 @@ impl App {
         match self.screen {
             SC_PROFILES => &[Source::Profiles],
             SC_CAMERAS => &[Source::Live, Source::Cameras, Source::CameraPrivacy],
+            SC_CAMERA_CONTROLS => &[Source::Preferences],
             SC_RECOVERY => &[Source::Recovery],
             SC_KEYRING => &[Source::Wallet, Source::Machine],
             SC_FINGERPRINT => &[Source::FingerprintReader, Source::Fingerprint],
@@ -1200,6 +1232,15 @@ impl App {
         }
         if self.screen == SC_SETTINGS {
             self.backend.refresh_tier(now, false);
+        }
+        if matches!(self.screen, SC_CAMERA_CONTROLS | SC_SETTINGS)
+            && self.background_idle()
+            && self
+                .freshness
+                .cycle(Worker::Settings)
+                .due(now, Duration::from_secs(5))
+        {
+            self.refresh_settings();
         }
         if self
             .freshness
@@ -1330,6 +1371,12 @@ impl App {
     /// clamps the inline version used to apply.
     pub(super) fn apply_light(&mut self, l: LightState) {
         let became_up = !self.daemon_up && l.daemon_up;
+        let has_fresh_daemon_settings = l.daemon_up
+            && self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon)
+            && self.settings_snapshot.is_some()
+            && self.settings_observed_at.is_some_and(|s_at| {
+                self.now().saturating_duration_since(s_at) <= Source::Preferences.max_age()
+            });
         for (index, source) in [
             Source::Health,
             Source::Preferences,
@@ -1339,11 +1386,27 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            self.freshness.observation_mut(source).record(
-                l.observed_at[index].is_some(),
-                l.observed_at[index].unwrap_or_else(Instant::now),
-            );
-            if l.observed_at[index].is_none() {
+            let observed = l.observed_at[index];
+            if matches!(source, Source::Preferences)
+                && observed.is_none()
+                && has_fresh_daemon_settings
+            {
+                // Keep a valid, fresh daemon SettingsSnapshot intact if the
+                // light PreferencesStatus sub-query failed; clear only the
+                // light `self.preferences` fields.
+                self.preferences = None;
+                self.preferences_observed_at = None;
+                continue;
+            }
+            let keep_newer_settings_ts = matches!(source, Source::Preferences)
+                && observed
+                    .is_some_and(|at| self.settings_observed_at.is_some_and(|s_at| s_at > at));
+            if !keep_newer_settings_ts {
+                self.freshness
+                    .observation_mut(source)
+                    .record(observed.is_some(), observed.unwrap_or_else(Instant::now));
+            }
+            if observed.is_none() {
                 self.clear_source(source);
             }
         }
@@ -1364,6 +1427,7 @@ impl App {
             .as_ref()
             .filter(|_| self.source_usable(Source::Live))
             .map(|s| s.stage);
+        let prev_capture_blocked = self.capture_blocked;
         if l.capture_blocked == Some(true) {
             if !self.capture_blocked || self.live_load.is_some() {
                 // LiveStatus sent before this Health fault was seen can carry
@@ -1386,10 +1450,14 @@ impl App {
             self.capture_blocked = false;
             self.unbound_health_fault = false;
         }
+        if self.capture_blocked != prev_capture_blocked {
+            self.invalidate_v4l2_inspect();
+        }
         // Daemon down/unresponsive: show the down state; the local probes
         // still land via the heavy sweep so Repair can diagnose.
         self.health = l.health;
         self.preferences = l.preferences;
+        self.preferences_observed_at = l.observed_at[1].filter(|_| self.preferences.is_some());
         // The daemon is the authority on cameras while it is reachable.
         if let Some(h) = self.health.as_ref() {
             self.reported_caps = Self::caps_from_health(h);
@@ -1522,10 +1590,88 @@ impl App {
         self.freshness.cycle_mut(Worker::Apps).invalidate();
         self.refresh_live();
         self.refresh_light();
+        self.refresh_settings();
         self.refresh_profiles();
         self.request_probes();
         self.refresh_heavy();
         self.refresh_attempts();
+    }
+
+    /// Observe registered settings off the UI thread via `observe_settings()`
+    /// (queries `irlumed` first with graceful fallback for older/unreachable
+    /// daemons) and check whether `settings.conf` is a declarative read-only
+    /// symlink (e.g. NixOS). Never opens cameras or reads secrets.
+    pub(super) fn refresh_settings(&mut self) {
+        if self.settings_load.is_some() {
+            return;
+        }
+        let cycle = self.freshness.cycle_mut(Worker::Settings);
+        if !cycle.begin() {
+            return;
+        }
+        let generation = cycle.generation();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (snapshot, origin) = irlume_common::client::observe_settings();
+            let read_only = crate::config_cmd::check_settings_writable(
+                &irlume_common::config::config_path(irlume_common::config::SETTINGS_CONF),
+            )
+            .err();
+            let _ = tx.send(SettingsPollOutcome {
+                generation,
+                snapshot,
+                origin,
+                read_only,
+                observed_at: Instant::now(),
+            });
+        });
+        self.settings_load = Some(rx);
+    }
+
+    /// On-demand live RGB V4L2 controls snapshot via daemon
+    /// `Request::CameraDiagnostics` (Track #3 share-safe `rgb_controls`).
+    /// Never runs passively on screen entry; callers confirm before opening
+    /// the camera diagnostics session (temporary session controls are restored
+    /// on close, best-effort; does not write persistent config).
+    pub(super) fn start_v4l2_inspect(&mut self) {
+        if self.capture_blocked() {
+            let msg = crate::CAPTURE_BLOCKED.to_string();
+            self.v4l2_inspect = V4l2InspectState::Error(msg.clone());
+            self.show_toast_kind(msg, ToastKind::Warn);
+            return;
+        }
+        if self.v4l2_inspect_load.is_some() {
+            return;
+        }
+        let generation = self.v4l2_inspect_gen;
+        self.v4l2_inspect = V4l2InspectState::Probing;
+        self.log(
+            '→',
+            "inspecting live RGB V4L2 controls via camera diagnostics",
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = match irlume_common::client::request_with_timeout(
+                &Request::CameraDiagnostics,
+                Duration::from_secs(20),
+            ) {
+                Ok(Response::CameraDiagnostics(report)) => match report.rgb.rgb_controls {
+                    Some(controls) => Ok(controls),
+                    None if !report.rgb.known || report.rgb.state == "missing" => {
+                        Err("no RGB camera reported by daemon".into())
+                    }
+                    None => Err(
+                        "daemon did not report RGB V4L2 controls (older daemon or non-V4L2 camera)"
+                            .into(),
+                    ),
+                },
+                Ok(Response::Error(err)) => Err(err),
+                Ok(_) => Err("unexpected daemon reply to camera diagnostics".into()),
+                Err(err) => Err(format!("could not query daemon: {err}")),
+            };
+            let _ = tx.send((generation, outcome));
+        });
+        self.v4l2_inspect_load = Some(rx);
     }
 
     /// Ask for the account's attempt record (ADR-0030 §5) on its own

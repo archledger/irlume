@@ -258,6 +258,81 @@ impl App {
                 self.recompute_visible();
             }
         }
+        if let Some(result) = receive_finished(&self.settings_load) {
+            self.settings_load = None;
+            let current = self.freshness.cycle_mut(Worker::Settings).finish(now);
+            let generation = self.freshness.cycle(Worker::Settings).generation();
+            if current {
+                match result {
+                    Ok(outcome) if outcome.generation == generation => {
+                        if outcome.origin == irlume_common::client::SettingsOrigin::Daemon {
+                            self.settings_observed_at = Some(outcome.observed_at);
+                            if self
+                                .preferences_observed_at
+                                .is_none_or(|p_at| outcome.observed_at >= p_at)
+                            {
+                                self.freshness
+                                    .observation_mut(Source::Preferences)
+                                    .record(true, outcome.observed_at);
+                            }
+                        } else {
+                            self.settings_observed_at = None;
+                        }
+                        self.settings_snapshot = Some(outcome.snapshot);
+                        self.settings_origin = Some(outcome.origin);
+                        self.settings_read_only = outcome.read_only;
+                    }
+                    Ok(_) => {
+                        // Reply predates an invalidation or abort: discard and re-queue.
+                        self.freshness.cycle_mut(Worker::Settings).invalidate();
+                    }
+                    Err(()) => {
+                        self.log(
+                            '!',
+                            "settings refresh ended without a result; press r to retry.",
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(result) = receive_finished(&self.v4l2_inspect_load) {
+            self.v4l2_inspect_load = None;
+            match result {
+                Ok((gen, _)) if gen != self.v4l2_inspect_gen => {
+                    // Discard stale V4L2 inspection from before daemon/camera invalidation.
+                }
+                Ok((_, Ok(controls))) if controls.is_empty() => {
+                    self.v4l2_inspect = V4l2InspectState::Empty(
+                        "No tunable RGB V4L2 controls reported by this camera.".into(),
+                    );
+                    self.log('·', "RGB V4L2 inspection: no tunable controls reported");
+                }
+                Ok((_, Ok(controls))) => {
+                    let count = controls.len();
+                    self.v4l2_inspect = V4l2InspectState::Loaded {
+                        controls,
+                        checked_at: now,
+                    };
+                    self.log(
+                        '✓',
+                        format!("RGB V4L2 inspection: {count} controls observed"),
+                    );
+                    self.show_toast_kind(
+                        format!("Probed {count} read-only RGB V4L2 controls."),
+                        ToastKind::Info,
+                    );
+                }
+                Ok((_, Err(msg))) => {
+                    self.v4l2_inspect = V4l2InspectState::Error(msg.clone());
+                    self.log('!', format!("RGB V4L2 inspection: {msg}"));
+                }
+                Err(()) => {
+                    let msg = "V4L2 inspection worker ended without a result.".to_string();
+                    self.v4l2_inspect = V4l2InspectState::Error(msg.clone());
+                    self.log('!', msg);
+                }
+            }
+        }
         if let Some(result) = receive_finished(&self.probes_load) {
             self.probes_load = None;
             if self.freshness.cycle_mut(Worker::Machine).finish(now) {
@@ -431,11 +506,8 @@ impl App {
                             // Parked before any store was observed, the intent
                             // names no store; otherwise it must be the same one.
                             if self.screen != SC_PROFILES
-                                || self.dialog_open()
-                                || self.activity_history_open
-                                || self.more_actions.is_some()
-                                || self.sections.is_some()
-                                || self.op.is_some()
+                                || self.any_overlay_open()
+                                || self.daemon_task_running()
                                 || self.enroll.is_some()
                             {
                                 // What the user opened in the gap wins; the
@@ -873,6 +945,7 @@ impl App {
         if !window_fits(area) || self.window_area.get() != Some(area) {
             self.click_targets.borrow_mut().clear();
             self.pointer = None;
+            self.context_menu = None;
             if let Event::Key(key) = input {
                 if key.kind == KeyEventKind::Press && !key.modifiers.contains(KeyModifiers::CONTROL)
                 {
@@ -896,10 +969,11 @@ impl App {
         }
         match input {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                // Ctrl-C must not alias to the page's ordinary c action.
-                if !(key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char(_)))
-                {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if matches!(key.code, KeyCode::Char('k' | 'K')) {
+                        self.toggle_command_palette();
+                    }
+                } else {
                     self.on_key(key.code);
                 }
             }
@@ -924,6 +998,10 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.pointer = Some((mouse.column, mouse.row));
                     self.on_click(mouse.column, mouse.row, area);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.pointer = Some((mouse.column, mouse.row));
+                    self.on_right_click(mouse.column, mouse.row, area);
                 }
                 _ => {}
             },
@@ -998,23 +1076,37 @@ impl App {
     /// prove rollback: a command can change state before exiting unsuccessfully.
     /// Suspend-return refreshes diagnostics; refresh the app cache here too.
     pub(super) fn sudo_step(&mut self, what: &str, args: &[&str]) {
-        // SAFETY: geteuid() reads the caller's own credentials and cannot fail.
-        let already_root = unsafe { libc::geteuid() } == 0;
-        self.sudo_step_as(what, args, already_root);
+        let _ = self.sudo_step_ok(what, args);
     }
 
+    pub(super) fn sudo_step_ok(&mut self, what: &str, args: &[&str]) -> bool {
+        // SAFETY: geteuid() reads the caller's own credentials and cannot fail.
+        let already_root = unsafe { libc::geteuid() } == 0;
+        self.sudo_step_as_ok(what, args, already_root)
+    }
+
+    #[cfg(test)]
     pub(super) fn sudo_step_as(&mut self, what: &str, args: &[&str], already_root: bool) {
+        let _ = self.sudo_step_as_ok(what, args, already_root);
+    }
+
+    fn sudo_step_as_ok(&mut self, what: &str, args: &[&str], already_root: bool) -> bool {
         let status = self.run_sudo_command(what, args, already_root);
         if status.is_ok() {
             // A child can change app policy before failing. Refresh after any
             // exit, since the exit status alone says nothing about rollback.
             self.preferences = None;
+            self.preferences_observed_at = None;
             self.light_load = None; // discard observations begun before the mutation
+            self.freshness.cycle_mut(Worker::Light).abort();
+            self.settings_load = None;
+            self.freshness.cycle_mut(Worker::Settings).abort();
             self.refresh_heavy();
         }
         match status {
             Ok(st) if st.success() => {
                 self.log('✓', format!("{what}: done"));
+                true
             }
             Ok(st) => {
                 // Without confirmed success, do not automatically continue a
@@ -1024,10 +1116,12 @@ impl App {
                     "{what}: command did not complete ({st}); some changes may already be applied; \
                      review its output and current status before retrying"
                 ));
+                false
             }
             Err(e) => {
                 self.resume_enroll = None;
                 self.set_error(format!("{what}: could not start command: {e}"));
+                false
             }
         }
     }
@@ -1380,6 +1474,63 @@ impl App {
                 "run the IR liveness self-test",
                 &["irlume", "selftest", "liveness"],
             ),
+            Suspend::ConfigSet {
+                key,
+                value,
+                needs_yes,
+            } => {
+                let mut args = vec!["irlume", "config", "set", key.as_str(), value.as_str()];
+                if needs_yes {
+                    args.push("--yes");
+                }
+                let what = format!("save {}={value}", key.as_str());
+                if self.sudo_step_ok(&what, &args)
+                    && matches!(
+                        key.def().apply_mode,
+                        irlume_common::settings::SettingApplyMode::RestartRequired
+                            | irlume_common::settings::SettingApplyMode::RestartRecommended
+                    )
+                {
+                    self.restart_needed = true;
+                }
+            }
+            Suspend::ConfigReset { target, needs_yes } => {
+                let (what, restart_affected) = match target {
+                    ConfigResetTarget::Key(key) => (
+                        format!("reset {} to default", key.as_str()),
+                        matches!(
+                            key.def().apply_mode,
+                            irlume_common::settings::SettingApplyMode::RestartRequired
+                                | irlume_common::settings::SettingApplyMode::RestartRecommended
+                        ),
+                    ),
+                    ConfigResetTarget::Section(section) => (
+                        format!("reset {} settings to defaults", section.as_str()),
+                        irlume_common::settings::ALL_SETTINGS.iter().any(|def| {
+                            def.section() == section
+                                && matches!(
+                                    def.apply_mode,
+                                    irlume_common::settings::SettingApplyMode::RestartRequired
+                                        | irlume_common::settings::SettingApplyMode::RestartRecommended
+                                )
+                        }),
+                    ),
+                };
+                let mut args: Vec<&str> = vec!["irlume", "config", "reset"];
+                match target {
+                    ConfigResetTarget::Key(key) => args.push(key.as_str()),
+                    ConfigResetTarget::Section(section) => {
+                        args.push("--section");
+                        args.push(section.as_str());
+                    }
+                }
+                if needs_yes {
+                    args.push("--yes");
+                }
+                if self.sudo_step_ok(&what, &args) && restart_affected {
+                    self.restart_needed = true;
+                }
+            }
             Suspend::Logs => self.sudo_step("show the face-auth journal", &["irlume", "logs"]),
             // The TUI already double-confirmed, so pass --yes; the CLI still
             // does the teardown (un-wire PAM, stop daemon, wipe data) as root
@@ -1391,14 +1542,23 @@ impl App {
             // enable + restart: `enable` makes the unit survive reboots (fresh
             // installs ship disabled under distro preset policy) and `restart`
             // also revives an enabled-but-wedged daemon; either alone misses a case.
-            Suspend::RestartDaemon => self.sudo_step(
-                "enable + start irlumed",
-                &[
-                    "sh",
-                    "-c",
-                    "systemctl enable irlumed; systemctl restart irlumed",
-                ],
-            ),
+            Suspend::RestartDaemon => {
+                if self.sudo_step_ok(
+                    "enable + start irlumed",
+                    &[
+                        "sh",
+                        "-c",
+                        "systemctl enable irlumed; systemctl restart irlumed",
+                    ],
+                ) {
+                    self.restart_needed = false;
+                }
+            }
+            Suspend::RestartDaemonOnly => {
+                if self.sudo_step_ok("restart irlumed", &["systemctl", "restart", "irlumed"]) {
+                    self.restart_needed = false;
+                }
+            }
             // Restarting may clear a claim error, but also interrupts active
             // fingerprint sessions. The confirmation explains that effect.
             Suspend::RestartFprintd => self.sudo_step(

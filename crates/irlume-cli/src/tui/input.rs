@@ -87,6 +87,8 @@ impl App {
             && !self.dialog_open()
             && self.sections.is_none()
             && self.more_actions.is_none()
+            && self.palette.is_none()
+            && self.context_menu.is_none()
         {
             self.show_live = true;
             return;
@@ -121,6 +123,74 @@ impl App {
                             action,
                             values: Vec::new(),
                         });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.palette.is_some() && !self.dialog_open() {
+            match code {
+                KeyCode::Esc => self.palette = None,
+                KeyCode::Char(c) if !c.is_control() => {
+                    if let Some(pal) = self.palette.as_mut() {
+                        if pal.query.len() < 128 {
+                            pal.query.push(c);
+                            pal.selected = 0;
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.query.pop();
+                        pal.selected = 0;
+                    }
+                }
+                KeyCode::Up => {
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected = pal.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    let count = self
+                        .palette
+                        .as_ref()
+                        .map_or(0, |p| self.palette_entries(&p.query).len());
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => {
+                    let chosen = self.palette.as_ref().and_then(|p| {
+                        let entries = self.palette_entries(&p.query);
+                        entries
+                            .get(p.selected.min(entries.len().saturating_sub(1)))
+                            .map(|(_, _, action)| *action)
+                    });
+                    if let Some(action) = chosen {
+                        self.execute_palette_action(action);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.context_menu.is_some() && !self.dialog_open() {
+            match code {
+                KeyCode::Esc => self.context_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(menu) = self.context_menu.as_mut() {
+                        menu.selected = menu.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(menu) = self.context_menu.as_mut() {
+                        menu.selected = (menu.selected + 1).min(2);
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if let Some(menu) = self.context_menu {
+                        self.execute_context_menu_item(menu.selected);
                     }
                 }
                 _ => {}
@@ -229,11 +299,11 @@ impl App {
             }
             return;
         }
-        if self.op.is_some() {
-            // An op (Identify / IR self-test) otherwise eats every key until the
-            // worker returns, up to the 120s daemon budget. Keep a quit escape
-            // hatch so a stalled probe can never trap the user; the worker result
-            // is harmlessly dropped when we exit.
+        if self.daemon_task_running() {
+            // An op (Identify / IR self-test / V4L2 inspect) otherwise eats every
+            // key until the worker returns, up to the daemon budget. Keep a quit
+            // escape hatch so a stalled probe can never trap the user; the worker
+            // result is harmlessly dropped when we exit.
             // q remains the one escape hatch (ADR-0030 §1.2: Esc never
             // quits); Esc says so instead of ending the session.
             if code == KeyCode::Char('q') {
@@ -329,6 +399,7 @@ impl App {
                         }
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
                         ConfirmAct::CameraQualification => self.refresh_qualification(),
+                        ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -384,6 +455,12 @@ impl App {
                 self.repair_expanded = false;
                 self.repair_reveal.set(true);
             }
+            KeyCode::Esc if self.screen == SC_CAMERA_CONTROLS && self.cam_ctrl_details_expanded => {
+                self.cam_ctrl_details_expanded = false;
+            }
+            KeyCode::Esc if self.screen == SC_SETTINGS && self.settings_details_expanded => {
+                self.settings_details_expanded = false;
+            }
             KeyCode::Esc => self.go_home(),
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::F(2) => self.more_actions = Some((String::new(), 0)),
@@ -422,8 +499,9 @@ impl App {
             // ADR-0030 §1.3: digits jump to sections by a fixed table, so a
             // digit means the same thing whatever the sidebar shows; a
             // section this machine hides is named, not silently ignored.
-            KeyCode::Char(digit @ '1'..='9') => {
+            KeyCode::Char(digit @ '0'..='9') => {
                 let target = match digit {
+                    '0' => SC_CAMERA_CONTROLS,
                     '1' => SC_WELCOME,
                     '2' => SC_PROFILES,
                     '3' => SC_KEYRING,
@@ -555,6 +633,8 @@ impl App {
             self.enable_session_advanced();
         }
         self.enrollment_result = None;
+        self.context_menu = None;
+        self.palette = None;
         self.screen = screen;
         self.sel = 0;
         // Fast diagnostics on entering Repair/Fingerprint (no slow profile
@@ -583,6 +663,10 @@ impl App {
             let now = self.now();
             self.backend.refresh(now, true);
             self.backend.refresh_tier(now, true);
+            self.refresh_settings();
+        }
+        if self.screen == SC_CAMERA_CONTROLS {
+            self.refresh_settings();
         }
         if self.screen == SC_REPAIR {
             self.repair_reveal.set(true);
@@ -595,10 +679,14 @@ impl App {
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
+        } else if self.screen == SC_SETTINGS {
+            self.settings_reveal.set(true);
         }
         let len = match self.screen {
             SC_REPAIR => self.repair.len(),
             SC_CAMERAS => self.pairs.len(),
+            SC_CAMERA_CONTROLS => self.camera_controls_row_count(),
+            SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
             _ => return,
@@ -607,6 +695,8 @@ impl App {
         let cur = match self.screen {
             SC_REPAIR => &mut self.repair_sel,
             SC_CAMERAS => &mut self.cam_sel,
+            SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
+            SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
             _ => &mut self.sel,
         };
@@ -633,6 +723,8 @@ impl App {
             SC_RECOVERY => "it is in Advanced view (click Advanced or press v)".into(),
             SC_CAMERAS if !rgb => "no camera was found on this machine".into(),
             SC_CAMERAS => "it is a technical tool (click Advanced or press v)".into(),
+            SC_CAMERA_CONTROLS if !rgb => "no camera was found on this machine".into(),
+            SC_CAMERA_CONTROLS => "it is in Advanced view (click Advanced or press v)".into(),
             SC_FINGERPRINT => "no fingerprint reader was found on this machine".into(),
             SC_KEYRING if !ir && !self.fp_present => {
                 "it needs an IR camera pair or a fingerprint reader, and neither was found".into()
@@ -651,10 +743,14 @@ impl App {
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
+        } else if self.screen == SC_SETTINGS {
+            self.settings_reveal.set(true);
         }
         let len = match self.screen {
             SC_REPAIR => self.repair.len(),
             SC_CAMERAS => self.pairs.len(),
+            SC_CAMERA_CONTROLS => self.camera_controls_row_count(),
+            SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
             _ => return,
@@ -662,6 +758,8 @@ impl App {
         let cur = match self.screen {
             SC_REPAIR => &mut self.repair_sel,
             SC_CAMERAS => &mut self.cam_sel,
+            SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
+            SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
             _ => &mut self.sel,
         };
@@ -711,7 +809,7 @@ impl App {
                 self.freshness.cycle_mut(Worker::Profiles).invalidate();
                 self.refresh_profiles();
             }
-            (SC_KEYRING | SC_RECOVERY | SC_SETTINGS, KeyCode::Char('r')) => {
+            (SC_KEYRING | SC_RECOVERY | SC_SETTINGS | SC_CAMERA_CONTROLS, KeyCode::Char('r')) => {
                 self.log('·', "refreshing this page…");
                 // Only the light sources these pages show; never the
                 // profile source, whose reload unseals through the TPM.
@@ -720,6 +818,10 @@ impl App {
                 }
                 self.freshness.cycle_mut(Worker::Light).invalidate();
                 self.refresh_light();
+                if matches!(self.screen, SC_SETTINGS | SC_CAMERA_CONTROLS) {
+                    self.freshness.cycle_mut(Worker::Settings).invalidate();
+                    self.refresh_settings();
+                }
                 if self.screen == SC_SETTINGS {
                     self.backend.refresh(self.now(), true);
                 }
@@ -776,12 +878,12 @@ impl App {
             // stays on the page it was pressed on.
             (
                 SC_WELCOME | SC_PROFILES | SC_KEYRING | SC_RECOVERY | SC_FINGERPRINT | SC_PAM
-                | SC_SETTINGS | SC_REPAIR | SC_CAMERAS,
+                | SC_SETTINGS | SC_REPAIR | SC_CAMERAS | SC_CAMERA_CONTROLS,
                 KeyCode::Char('i'),
             ) if self.caps.rgb => self.test_recognition(),
             (
                 SC_PROFILES | SC_KEYRING | SC_RECOVERY | SC_FINGERPRINT | SC_PAM | SC_SETTINGS
-                | SC_REPAIR | SC_CAMERAS,
+                | SC_REPAIR | SC_CAMERAS | SC_CAMERA_CONTROLS,
                 KeyCode::Char('i'),
             ) => {
                 self.log('·', "current camera availability is unconfirmed; inspect Cameras or Diagnostics before face enrollment/identify");
@@ -985,6 +1087,35 @@ impl App {
                 Request::SetupIrEmitter { dry_run: true },
                 map_ok,
             ),
+            (SC_CAMERAS, KeyCode::Char('o')) => self.enter_screen(SC_CAMERA_CONTROLS),
+            // Camera Controls.
+            (SC_CAMERA_CONTROLS, KeyCode::Char('f')) => {
+                self.cam_ctrl_tab = self.cam_ctrl_tab.next();
+                self.cam_ctrl_sel = 0;
+                self.cam_ctrl_scroll.set(0);
+            }
+            (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
+            (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
+                ConfigResetTarget::Section(irlume_common::settings::SettingSection::Camera),
+            ),
+            (SC_CAMERA_CONTROLS, KeyCode::Char('x')) if self.restart_needed => {
+                self.open_restart_daemon_confirm();
+            }
+            (SC_CAMERA_CONTROLS, KeyCode::Char(' ')) => {
+                if let Some(key) = self.selected_setting_key() {
+                    self.request_setting_toggle(key);
+                } else if let Some(extra) = self.selected_extra_camera_observation() {
+                    let msg = format!(
+                        "Read-only setting ({}): reported by a newer daemon; edit via CLI",
+                        extra.key
+                    );
+                    self.log('·', msg.clone());
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                }
+            }
+            (SC_CAMERA_CONTROLS, KeyCode::Enter) => {
+                self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+            }
             // Profiles.
             (SC_PROFILES, KeyCode::Char('e')) => self.begin_enroll(),
             (SC_PROFILES, KeyCode::Char('a')) => match self.sel_profile() {
@@ -1180,6 +1311,9 @@ impl App {
             }
             // Sensor selection is explicit; an unknown observation never guesses a toggle.
             (SC_SETTINGS, KeyCode::Char('o')) => {
+                if !self.guard_settings_writable("face_sensor_policy") {
+                    return;
+                }
                 use irlume_common::config::FaceSensorPolicy;
                 match self.preference_state().face_sensor_policy.resolve() {
                     Ok(FaceSensorPolicy::IrOnlyExperimental) => self.confirm = Some((
@@ -1222,6 +1356,9 @@ impl App {
             },
             // Settings.
             (SC_SETTINGS, KeyCode::Char('p')) => {
+                if !self.guard_settings_writable("privileged_face_consent") {
+                    return;
+                }
                 if self.consent_override_active() {
                     self.log('·', "An environment override controls privileged consent; remove it before changing the saved setting.");
                     return;
@@ -1252,6 +1389,9 @@ impl App {
             // Biopolicy gate: enabling changes the security posture (restricts
             // which services a face may satisfy). Both directions need confirmation.
             (SC_SETTINGS, KeyCode::Char('b')) => {
+                if !self.guard_settings_writable("enforce_biopolicy") {
+                    return;
+                }
                 if self.preference_state().biopolicy_overridden || std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some() {
                     self.log('·', "An environment override controls biopolicy; remove it before changing the saved setting.");
                     return;
@@ -1280,6 +1420,35 @@ impl App {
                         "Enable",
                         ConfirmAct::Sus(Suspend::Biopolicy(true)),
                     ));
+                }
+            }
+            (SC_SETTINGS, KeyCode::Char('f')) => {
+                self.settings_tab = self.settings_tab.next();
+                self.settings_sel = 0;
+                self.settings_reveal.set(true);
+            }
+            (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
+                ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
+            ),
+            (SC_SETTINGS, KeyCode::Char('x')) if self.restart_needed => {
+                self.open_restart_daemon_confirm();
+            }
+            (SC_SETTINGS, KeyCode::Char(' ')) => {
+                if let Some(key) = self.selected_setting_key() {
+                    self.request_setting_toggle(key);
+                } else if let Some(extra) = self.selected_extra_settings_observation() {
+                    let msg = format!(
+                        "Read-only setting ({}): reported by a newer daemon; edit via CLI",
+                        extra.key
+                    );
+                    self.log('·', msg.clone());
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                }
+            }
+            (SC_SETTINGS, KeyCode::Enter) => {
+                self.settings_details_expanded = !self.settings_details_expanded;
+                if self.settings_details_expanded {
+                    self.settings_reveal.set(true);
                 }
             }
             // Daemon debug logging toggle; deny scores land in the journal
@@ -1876,8 +2045,23 @@ impl App {
             || self.activity_history_open
             || self.sections.is_some()
             || self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
         {
+            return;
+        }
+        if let Some(pal) = self.palette.as_mut() {
+            self.pointer = None;
+            let mut changed = false;
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if pal.query.len() + c.len_utf8() > 128 {
+                    break;
+                }
+                pal.query.push(c);
+                changed = true;
+            }
+            if changed {
+                pal.selected = 0;
+            }
             return;
         }
         let mut query_changed = false;
@@ -1943,6 +2127,23 @@ impl App {
             }
             return;
         }
+        if self.palette.is_some() {
+            if self
+                .overlay_rect
+                .get()
+                .is_some_and(|rect| rect.contains((col, row).into()))
+            {
+                self.on_key(if direction < 0 {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                });
+            }
+            return;
+        }
+        if self.context_menu.is_some() {
+            return;
+        }
         let [_, _, body, activity, _] = self.frame_rows(area);
         if activity.contains((col, row).into()) {
             if direction < 0 {
@@ -1953,7 +2154,7 @@ impl App {
             }
             return;
         }
-        if self.op.is_some() || self.enroll.is_some() {
+        if self.daemon_task_running() || self.enroll.is_some() {
             return;
         }
         let (_, content) = self.body_split(body);
@@ -1979,6 +2180,10 @@ impl App {
                 (&mut self.sel, len)
             }
             SC_CAMERAS => (&mut self.cam_sel, self.pairs.len()),
+            SC_CAMERA_CONTROLS => {
+                let len = self.camera_controls_row_count();
+                (&mut self.cam_ctrl_sel, len)
+            }
             SC_WELCOME => {
                 let len = self.hub_rows().len();
                 (&mut self.hub_sel, len)
@@ -2029,7 +2234,12 @@ impl App {
         // Only the top overlay registers targets; safety-locked modals never
         // dismiss or act behind the backdrop, while non-destructive overlays
         // (`?`, `F2`, `F3`, `F4`) dismiss cleanly on outside backdrop click.
-        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+        if self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.palette.is_some()
+            || self.context_menu.is_some()
+        {
             let target = self
                 .click_targets
                 .borrow()
@@ -2039,6 +2249,19 @@ impl App {
                 Some(Click::DialogKey(key)) => {
                     self.dialog_lock_hint = false;
                     self.on_key(key);
+                }
+                Some(Click::PaletteRow(index)) if !self.dialog_open() => {
+                    let chosen = self.palette.as_ref().and_then(|p| {
+                        self.palette_entries(&p.query)
+                            .get(index)
+                            .map(|(_, _, action)| *action)
+                    });
+                    if let Some(action) = chosen {
+                        self.execute_palette_action(action);
+                    }
+                }
+                Some(Click::ContextMenuItem(index)) if !self.dialog_open() => {
+                    self.execute_context_menu_item(index);
                 }
                 Some(Click::ToggleInputReveal) => {
                     if self.input.as_ref().is_some_and(|(_, _, p)| p.masked()) {
@@ -2131,7 +2354,7 @@ impl App {
             }
             return;
         }
-        if self.enroll.is_some() || self.op.is_some() {
+        if self.enroll.is_some() || self.daemon_task_running() {
             // Only the visible flow footer can cancel/exit. In particular,
             // normal page controls and the header never act behind a flow.
             // The footer registers Esc (cancel enrollment) or q (quit
@@ -2197,8 +2420,53 @@ impl App {
                 Click::DialogKey(_)
                 | Click::ActionRow(_)
                 | Click::SectionRow(_)
+                | Click::PaletteRow(_)
+                | Click::ContextMenuItem(_)
                 | Click::ToggleInputReveal
                 | Click::ScrollDialog(_) => {}
+                Click::CameraTab(tab) => {
+                    self.cam_ctrl_tab = tab;
+                    self.cam_ctrl_sel = 0;
+                    self.cam_ctrl_scroll.set(0);
+                }
+                Click::SettingsTab(tab) => {
+                    self.settings_tab = tab;
+                    self.settings_sel = 0;
+                    self.settings_reveal.set(true);
+                }
+                Click::SettingSelect(idx) => match self.screen {
+                    SC_CAMERA_CONTROLS => {
+                        let len = self.camera_controls_row_count();
+                        if idx < len {
+                            if self.cam_ctrl_sel == idx {
+                                self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+                            } else {
+                                self.cam_ctrl_sel = idx;
+                            }
+                        }
+                    }
+                    SC_SETTINGS => {
+                        let len = self.settings_section_row_count();
+                        if idx < len {
+                            if self.settings_sel == idx {
+                                self.settings_details_expanded = !self.settings_details_expanded;
+                                if self.settings_details_expanded {
+                                    self.settings_reveal.set(true);
+                                }
+                            } else {
+                                self.settings_sel = idx;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Click::SettingToggle(key) => self.request_setting_toggle(key),
+                Click::SettingSet(key, val) => self.request_setting_set(key, val),
+                Click::InspectV4l2 => self.open_v4l2_inspect_confirm(),
+                Click::RestartDaemonBanner => self.open_restart_daemon_confirm(),
+                Click::ResetSection(section) => {
+                    self.request_setting_reset(ConfigResetTarget::Section(section));
+                }
                 Click::DismissToast(id) => {
                     self.dismiss_toast(id);
                 }
@@ -2436,6 +2704,24 @@ impl App {
                 ("s", "Set Up Emitter…"),
                 ("p", "List Units"),
                 ("t", "Tune Capture…"),
+                ("o", "Camera Controls"),
+            ],
+            SC_CAMERA_CONTROLS if self.restart_needed => &[
+                ("space", "Toggle Setting…"),
+                ("f", "Filter Category"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("r", "Refresh"),
+                ("enter", "Toggle Details"),
+            ],
+            SC_CAMERA_CONTROLS => &[
+                ("space", "Toggle Setting…"),
+                ("f", "Filter Category"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+                ("r", "Refresh"),
+                ("enter", "Toggle Details"),
             ],
             SC_PROFILES => &[
                 ("e", "Enroll Face…"),
@@ -2557,11 +2843,38 @@ impl App {
                     ("s", "Show Status"),
                 ],
             },
+            SC_SETTINGS if self.consent_override_active() && self.restart_needed => &[
+                ("o", "IR-only…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
             SC_SETTINGS if self.consent_override_active() => &[
                 ("o", "IR-only…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
                 ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            SC_SETTINGS if self.restart_needed => &[
+                ("o", "IR-only…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
             ],
             SC_SETTINGS => &[
                 ("o", "IR-only…"),
@@ -2569,6 +2882,10 @@ impl App {
                 ("s", "Inference backend…"),
                 ("p", "Privileged consent…"),
                 ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
             ],
             // [w] only while wiring is OBSERVED missing: the body hides its
             // [w] line on a wired box, and a footer still offering it invites
@@ -2593,7 +2910,7 @@ impl App {
     /// of the CURRENT screen (tier two of the disclosure ladder).
     pub(super) fn help_body(&self) -> String {
         let mut b = String::from(
-            "Global\n               i  Test RGB recognition for this account\n              F2  Search more actions, including\n                  Test authentication for this account\n              F4  current daemon, camera inventory and observation age\n              F3  choose a section (click or arrows + Enter)\n              F6  focus page actions / return to page selection\n          ↑↓ + Enter/Space  choose and activate a focused action\n  Tab / \u{2190}\u{2192}  switch section       \u{2191}\u{2193} / j k  select (pages with a list)\n            1-9  section: 1 Overview 2 Faces 3 Wallet 4 Recovery 5 Login 6 Diagnostics 7 Cameras 8 Preferences 9 Fingerprint\n            g / G  first / last row (pages with a list)\n               v  show/hide technical tools\n               r  refresh this page\n               A  expand/collapse activity history\n               L  full session history and wrapped details\n         PgUp/Dn  read page with F6 focus; otherwise Activity\n               h  Overview              q  quit\n           click  rows and action chips\n        Dialogs  ↑↓ / PgUp/Dn scroll long messages\n               M  release mouse (highlight/copy)\n\nThis screen\n",
+            "Global\n               i  Test RGB recognition for this account\n          Ctrl+K  Command Palette (jump to settings, controls, or screens)\n              F2  Search more actions, including\n                  Test authentication for this account\n              F4  current daemon, camera inventory and observation age\n              F3  choose a section (click or arrows + Enter)\n              F6  focus page actions / return to page selection\n          ↑↓ + Enter/Space  choose and activate a focused action\n  Tab / \u{2190}\u{2192}  switch section       \u{2191}\u{2193} / j k  select (pages with a list)\n            0-9  section: 1 Overview 2 Faces 3 Wallet 4 Recovery 5 Login 6 Diagnostics 7 Cameras 0 Camera Controls 8 Preferences 9 Fingerprint\n            g / G  first / last row (pages with a list)\n               v  show/hide technical tools\n               r  refresh this page\n               A  expand/collapse activity history\n               L  full session history and wrapped details\n         PgUp/Dn  read page with F6 focus; otherwise Activity\n               h  Overview              q  quit\n     click / R-click  rows, toggles, segments, and setting context menu\n        Dialogs  ↑↓ / PgUp/Dn scroll long messages\n               M  release mouse (highlight/copy)\n\nThis screen\n",
         );
         for (k, d) in self.screen_actions() {
             b.push_str(&format!("  {k:<7} {d}\n"));

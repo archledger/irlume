@@ -514,6 +514,7 @@ impl App {
                         ("s", "set up IR emitter"),
                         ("t", "tune capture (holds the camera ~1 min)"),
                         ("p", "list emitter units (writes nothing)"),
+                        ("o", "open Camera Controls (RGB/IR tuning & V4L2 inspect)"),
                         ("esc", "back to the list"),
                     ],
                 );
@@ -602,6 +603,7 @@ impl App {
                 ("s", "set up emitter"),
                 ("t", "tune capture (holds the camera ~1 min)"),
                 ("p", "list units (writes nothing)"),
+                ("o", "open Camera Controls (RGB/IR tuning & V4L2 inspect)"),
             ],
         );
         // Borderless (no box-in-box); the content panel is the only frame.

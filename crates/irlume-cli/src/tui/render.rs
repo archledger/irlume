@@ -307,7 +307,7 @@ impl App {
     }
 
     pub(super) fn frame_rows(&self, area: Rect) -> [Rect; 5] {
-        let expanded = self.activity_open || self.act_scroll > 0 || self.op.is_some();
+        let expanded = self.activity_open || self.act_scroll > 0 || self.daemon_task_running();
         if expanded {
             tui_rows_with_activity(area, ACTIVITY_EXPANDED_ROWS)
         } else if self.show_activity_strip() {
@@ -338,7 +338,7 @@ impl App {
         if self.enroll.is_some() {
             lines.push(Line::raw("Esc: request enrollment cancellation"));
         }
-        lines.push(Line::raw(if self.op.is_some() {
+        lines.push(Line::raw(if self.daemon_task_running() {
             "q: exit (current task keeps running)"
         } else {
             "q: exit"
@@ -359,6 +359,7 @@ impl App {
 
     pub(super) fn draw(&self, f: &mut Frame) {
         self.click_targets.borrow_mut().clear();
+        self.setting_row_hits.borrow_mut().clear();
         self.overlay_rect.set(None);
         if self.activity_history_open && !self.dialog_open() {
             self.draw_activity_history(f);
@@ -391,8 +392,11 @@ impl App {
             self.draw_activity(f, activity);
         }
         self.draw_footer(f, footer);
-        let has_overlay =
-            self.dialog_open() || self.more_actions.is_some() || self.sections.is_some();
+        let has_overlay = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.palette.is_some()
+            || self.context_menu.is_some();
         if !has_overlay {
             self.draw_toast(f, main_pane);
         }
@@ -502,6 +506,11 @@ impl App {
         }
         if let Some(selected) = self.sections.filter(|_| self.error.is_none()) {
             self.draw_sections(f, selected);
+        }
+        if self.palette.is_some() && !self.dialog_open() {
+            self.draw_command_palette(f);
+        } else if self.context_menu.is_some() && !self.dialog_open() {
+            self.draw_context_menu(f);
         }
     }
 
@@ -623,7 +632,7 @@ impl App {
                 ],
             ),
             ("System", &[SC_REPAIR, SC_CAMERAS]),
-            ("Advanced", &[SC_SETTINGS]),
+            ("Advanced", &[SC_CAMERA_CONTROLS, SC_SETTINGS]),
         ];
         let mut rows: Vec<SidebarRow> = Vec::new();
         for (name, members) in groups {
@@ -669,10 +678,7 @@ impl App {
             .border_style(th().inactive_border_style());
         let inner = blk.inner(area);
         let offset = self.sidebar_offset(inner.height);
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
+        let overlay_open = self.any_overlay_open();
         let hovered_idx = (!overlay_open)
             .then_some(self.pointer)
             .flatten()
@@ -810,11 +816,7 @@ impl App {
     }
 
     pub(super) fn enrollment_result_is_exposed(&self) -> bool {
-        self.enroll.is_none()
-            && !self.dialog_open()
-            && !self.activity_history_open
-            && self.more_actions.is_none()
-            && self.sections.is_none()
+        self.enroll.is_none() && !self.any_overlay_open()
     }
 
     pub(super) fn draw_header(&self, f: &mut Frame, area: Rect) {
@@ -839,10 +841,7 @@ impl App {
             self.screen_title(self.screen),
             Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
         ));
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
+        let overlay_open = self.any_overlay_open();
         // Give the page title, mode toggle pill, account name, and Exit
         // separate rectangles so nothing overwrites on compact terminals.
         let exit_span = Span::styled(" ✕ Exit (q) ", th().chip);
@@ -966,6 +965,9 @@ impl App {
                     None => "Checking login, lock-screen, and application integration.",
                 },
                 SC_SETTINGS => "Security preferences and per-service consent behavior.",
+                SC_CAMERA_CONTROLS => {
+                    "RGB lighting, IR washout, camera policy, and on-demand V4L2 inspect."
+                }
                 SC_DONE => "Legacy setup summary; Overview now carries completion status.",
                 _ => "",
             }
@@ -1035,7 +1037,7 @@ impl App {
                 " daemon {} · enrolling · F4 details ",
                 self.daemon_state_label()
             )
-        } else if self.advanced || self.op.is_some() {
+        } else if self.advanced || self.daemon_task_running() {
             self.page_observation()
         } else {
             self.simple_status_title()
@@ -1045,7 +1047,7 @@ impl App {
         let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
-        if self.advanced || self.enroll.is_some() || self.op.is_some() {
+        if self.advanced || self.enroll.is_some() || self.daemon_task_running() {
             self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
         }
         if self.enroll.is_some() {
@@ -1066,6 +1068,7 @@ impl App {
             SC_FINGERPRINT => self.draw_fingerprint(f, inner),
             SC_PAM => self.draw_pam(f, inner),
             SC_SETTINGS => self.draw_settings(f, inner),
+            SC_CAMERA_CONTROLS => self.draw_camera_controls(f, inner),
             _ => self.draw_done(f, inner),
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
@@ -1103,7 +1106,20 @@ impl App {
             );
         }
         if screen == self.screen && max > 0 {
-            self.draw_vertical_scrollbar(f, area, scroll, max, Click::ScrollPage);
+            let scrollbar_frame = if screen == SC_SETTINGS
+                && !bounds.is_empty()
+                && bounds.right() < area.right().saturating_sub(4)
+            {
+                Rect::new(
+                    bounds.x,
+                    bounds.y.saturating_sub(1),
+                    bounds.width.saturating_add(1),
+                    bounds.height.saturating_add(2),
+                )
+            } else {
+                area
+            };
+            self.draw_vertical_scrollbar(f, scrollbar_frame, scroll, max, Click::ScrollPage);
         }
     }
 
@@ -1138,6 +1154,20 @@ impl App {
         targets: &[PageTarget],
         reveal: Option<std::ops::Range<usize>>,
     ) {
+        let _ = self.draw_page_paragraph_rects(f, area, lines, targets, reveal);
+    }
+
+    /// Same as [`Self::draw_page_paragraph`], returning the rendered screen
+    /// `Rect` of each logical line (`None` when scrolled out of view) so
+    /// right-click hitboxes track wrapped heights and scrolling accurately.
+    pub(super) fn draw_page_paragraph_rects(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        lines: Vec<Line<'_>>,
+        targets: &[PageTarget],
+        reveal: Option<std::ops::Range<usize>>,
+    ) -> Vec<Option<Rect>> {
         let heights: Vec<u16> = lines
             .iter()
             .map(|line| {
@@ -1197,10 +1227,8 @@ impl App {
             }
         }
         self.page_view.set((self.screen, area, scroll, max));
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
+        let overlay_open = self.any_overlay_open();
+        let mut rendered_rects = vec![None; lines.len()];
         let mut offset = 0u16;
         for (index, (line, height)) in lines.into_iter().zip(heights).enumerate() {
             let end = offset.saturating_add(height);
@@ -1213,6 +1241,7 @@ impl App {
                     area.width,
                     height.saturating_sub(skipped).min(area.bottom() - y),
                 );
+                rendered_rects[index] = Some(rect);
                 let mut line = match focused.filter(|target| target.line == index) {
                     // A row of several actions highlights only the focused
                     // action's cells.
@@ -1261,6 +1290,7 @@ impl App {
             }
             offset = end;
         }
+        rendered_rects
     }
 
     /// Width of the right-hand details column on list pages (ADR-0030 §1.8).
@@ -1353,10 +1383,7 @@ impl App {
                 .iter()
                 .find(|(row, _)| *row == index)
                 .map(|(_, key)| *key);
-            let overlay_open = self.dialog_open()
-                || self.more_actions.is_some()
-                || self.sections.is_some()
-                || self.activity_history_open;
+            let overlay_open = self.any_overlay_open();
             let line = if key.is_some() && key == focused_key {
                 line.style(selected_style())
             } else if key.is_some()
@@ -1582,14 +1609,14 @@ impl App {
         // These controls replay the same state-specific keys as the keyboard.
         // Leaving a generic operation does not retract its daemon request.
         if self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
             || (self.enrollment_result.is_some() && self.enrollment_result_is_exposed())
         {
             // Esc cancels an enrollment; during a generic task only q leaves
             // (ADR-0030 §1.2: Esc never quits).
             let (chip, code, label) = if self.enroll.is_some() {
                 ("esc", KeyCode::Esc, " cancel enrollment")
-            } else if self.op.is_some() {
+            } else if self.daemon_task_running() {
                 ("q", KeyCode::Char('q'), " quit · task keeps running")
             } else {
                 ("enter", KeyCode::Enter, " dismiss enrollment result")
@@ -1597,7 +1624,7 @@ impl App {
             let line = Line::from(vec![
                 key(chip),
                 Span::raw(label),
-                Span::raw(if self.op.is_some() && area.width >= 60 {
+                Span::raw(if self.daemon_task_running() && area.width >= 60 {
                     " · working…"
                 } else {
                     ""
@@ -1740,10 +1767,7 @@ impl App {
         }
         controls.extend(fixed);
         f.render_widget(block, area);
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
+        let overlay_open = self.any_overlay_open();
         let mut x = inner.x;
         for (line, key) in controls {
             let width =
@@ -2079,6 +2103,7 @@ pub(super) fn footer_keycode(k: &str) -> Option<KeyCode> {
     match k {
         "Tab" => Some(KeyCode::Tab),
         "enter" => Some(KeyCode::Enter),
+        "space" => Some(KeyCode::Char(' ')),
         "esc" => Some(KeyCode::Esc),
         _ => {
             let mut ch = k.chars();

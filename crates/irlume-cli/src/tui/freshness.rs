@@ -72,12 +72,13 @@ pub(super) enum Worker {
     Machine,
     Apps,
     Attempts,
+    Settings,
 }
 
 #[derive(Default)]
 pub(super) struct Freshness {
     observations: [Observation; 14],
-    cycles: [RefreshCycle; 8],
+    cycles: [RefreshCycle; 9],
 }
 
 impl Freshness {
@@ -171,6 +172,15 @@ impl RefreshCycle {
     }
 
     pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+    }
+
+    /// Abandon an in-flight receiver (for example, dropped after a local
+    /// mutation) so a replacement can begin immediately without stalling
+    /// `due()` or misclassifying the replacement reply as the aborted cycle.
+    pub fn abort(&mut self) {
+        self.running = None;
         self.generation = self.generation.wrapping_add(1);
         self.pending = true;
     }

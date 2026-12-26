@@ -73,7 +73,7 @@ fn button_hover_style() -> Style {
     th().button_hover_style()
 }
 
-/// Fixed 1-9 jump shortcut for each navigable section (ADR-0030 §1.3).
+/// Fixed 0-9 jump shortcut for each navigable section (ADR-0030 §1.3).
 fn section_digit(screen: usize) -> Option<char> {
     match screen {
         SC_WELCOME => Some('1'),
@@ -85,6 +85,7 @@ fn section_digit(screen: usize) -> Option<char> {
         SC_CAMERAS => Some('7'),
         SC_SETTINGS => Some('8'),
         SC_FINGERPRINT => Some('9'),
+        SC_CAMERA_CONTROLS => Some('0'),
         _ => None,
     }
 }
@@ -123,7 +124,7 @@ fn window_fits(area: Rect) -> bool {
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SCREENS: [&str; 10] = [
+const SCREENS: [&str; 11] = [
     "Overview",
     "Diagnostics",
     "Cameras",
@@ -134,6 +135,7 @@ const SCREENS: [&str; 10] = [
     "Login & Apps",
     "Preferences",
     "Setup Status",
+    "Camera Controls",
 ];
 // Screen indices (keep in sync with SCREENS).
 const SC_WELCOME: usize = 0;
@@ -146,9 +148,10 @@ const SC_FINGERPRINT: usize = 6;
 const SC_PAM: usize = 7;
 const SC_SETTINGS: usize = 8;
 const SC_DONE: usize = 9;
+const SC_CAMERA_CONTROLS: usize = 10;
 /// User-facing navigation order. Group headings in the sidebar use this same
 /// order, so Tab never walks a different information architecture than the eye.
-const NAV_ORDER: [usize; 9] = [
+const NAV_ORDER: [usize; 10] = [
     SC_WELCOME,
     SC_PROFILES,
     SC_FINGERPRINT,
@@ -157,6 +160,7 @@ const NAV_ORDER: [usize; 9] = [
     SC_PAM,
     SC_REPAIR,
     SC_CAMERAS,
+    SC_CAMERA_CONTROLS,
     SC_SETTINGS,
 ];
 const ACT_H: usize = 5; // visible rows in the expanded Activity panel
@@ -252,6 +256,182 @@ enum Click {
     ScrollDialog(u16),
     /// Switch between Simple (`false`) and Advanced (`true`) view modes.
     SetMode(bool),
+    /// Switch active category sub-tab on Camera Controls.
+    CameraTab(CameraControlsTab),
+    /// Switch active category sub-tab on Settings/Preferences.
+    SettingsTab(SettingsControlsTab),
+    /// Select a setting row on Camera Controls or Settings.
+    SettingSelect(usize),
+    /// Toggle or cycle a registry setting value via its inline control.
+    SettingToggle(irlume_common::settings::SettingKey),
+    /// Set a registry setting to an explicit canonical segment value.
+    SettingSet(irlume_common::settings::SettingKey, &'static str),
+    /// Trigger on-demand read-only RGB V4L2 controls snapshot inspection.
+    InspectV4l2,
+    /// Click the inline `Restart irlumed` banner button.
+    RestartDaemonBanner,
+    /// Open the reset defaults confirmation modal for a settings section.
+    ResetSection(irlume_common::settings::SettingSection),
+    /// Execute a Command Palette row (`Ctrl+K`).
+    PaletteRow(usize),
+    /// Execute a Right-Click Context Menu action item.
+    ContextMenuItem(usize),
+}
+
+/// Category filter sub-tabs on the Camera Controls screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CameraControlsTab {
+    #[default]
+    All,
+    RgbLighting,
+    IrWashout,
+    HardwarePolicy,
+}
+
+impl CameraControlsTab {
+    pub(super) const ALL: [Self; 4] = [
+        Self::All,
+        Self::RgbLighting,
+        Self::IrWashout,
+        Self::HardwarePolicy,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::RgbLighting => "RGB Lighting",
+            Self::IrWashout => "IR & Washout",
+            Self::HardwarePolicy => "Hardware Policy",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::All => Self::RgbLighting,
+            Self::RgbLighting => Self::IrWashout,
+            Self::IrWashout => Self::HardwarePolicy,
+            Self::HardwarePolicy => Self::All,
+        }
+    }
+
+    pub(super) fn matches(self, cat: irlume_common::settings::SettingCategory) -> bool {
+        use irlume_common::settings::SettingCategory;
+        match self {
+            Self::All => matches!(
+                cat,
+                SettingCategory::CameraRgb
+                    | SettingCategory::CameraIr
+                    | SettingCategory::CameraHardware
+            ),
+            Self::RgbLighting => cat == SettingCategory::CameraRgb,
+            Self::IrWashout => cat == SettingCategory::CameraIr,
+            Self::HardwarePolicy => cat == SettingCategory::CameraHardware,
+        }
+    }
+}
+
+/// Category filter sub-tabs on the Settings (Preferences) screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SettingsControlsTab {
+    #[default]
+    All,
+    GeneralSecurity,
+    PerformanceCache,
+}
+
+impl SettingsControlsTab {
+    pub(super) const ALL: [Self; 3] = [Self::All, Self::GeneralSecurity, Self::PerformanceCache];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::GeneralSecurity => "General & Security",
+            Self::PerformanceCache => "Performance & Cache",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::All => Self::GeneralSecurity,
+            Self::GeneralSecurity => Self::PerformanceCache,
+            Self::PerformanceCache => Self::All,
+        }
+    }
+
+    pub(super) fn matches(self, cat: irlume_common::settings::SettingCategory) -> bool {
+        use irlume_common::settings::SettingCategory;
+        match self {
+            Self::All => matches!(
+                cat,
+                SettingCategory::GeneralSecurity | SettingCategory::PerformanceCache
+            ),
+            Self::GeneralSecurity => cat == SettingCategory::GeneralSecurity,
+            Self::PerformanceCache => cat == SettingCategory::PerformanceCache,
+        }
+    }
+}
+
+/// Target for `irlume config reset` mutations invoked from the TUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigResetTarget {
+    Key(irlume_common::settings::SettingKey),
+    Section(irlume_common::settings::SettingSection),
+}
+
+/// Result from the off-thread settings observation worker.
+pub(super) struct SettingsPollOutcome {
+    pub(super) generation: u64,
+    pub(super) snapshot: irlume_common::SettingsSnapshot,
+    pub(super) origin: irlume_common::client::SettingsOrigin,
+    pub(super) read_only: Option<String>,
+    pub(super) observed_at: Instant,
+}
+
+/// Generation-tagged reply from the on-demand read-only V4L2 inspect worker.
+pub(super) type V4l2InspectReply = (
+    u64,
+    Result<Vec<irlume_common::RgbControlDiagnostic>, String>,
+);
+
+/// On-demand read-only live RGB V4L2 controls snapshot state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum V4l2InspectState {
+    #[default]
+    Idle,
+    Probing,
+    Loaded {
+        controls: Vec<irlume_common::RgbControlDiagnostic>,
+        checked_at: Instant,
+    },
+    Empty(String),
+    Error(String),
+}
+
+/// State of the `Ctrl+K` Command Palette shadow modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CommandPaletteState {
+    pub(super) query: String,
+    pub(super) selected: usize,
+}
+
+/// Action executed when a `Ctrl+K` Command Palette entry is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaletteAction {
+    GotoScreen(usize),
+    JumpSetting(irlume_common::settings::SettingKey),
+    InspectV4l2,
+    ResetSection(irlume_common::settings::SettingSection),
+    IrPreflight,
+    RestartDaemon,
+}
+
+/// Floating right-click context menu over a setting row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ContextMenuState {
+    pub(super) key: irlume_common::settings::SettingKey,
+    pub(super) anchor_x: u16,
+    pub(super) anchor_y: u16,
+    pub(super) selected: usize,
 }
 
 /// A click target on one line of a page paragraph (ADR-0030 §1.4).
@@ -346,6 +526,9 @@ enum Suspend {
     LoginStatus,
     LoginEnable,
     RestartDaemon,
+    /// Restart `irlumed` without altering its systemd enablement state (used
+    /// by the Camera Controls / Settings restart banner and Command Palette).
+    RestartDaemonOnly,
     RestartFprintd,
     SelinuxLoad,
     /// Switch the active camera pair; root op (writes /etc), so it suspends to
@@ -414,6 +597,17 @@ enum Suspend {
     /// IR liveness self-test via `sudo irlume selftest liveness` (the daemon
     /// root-gates it; the raw measurements are a spoof-tuning oracle).
     SelfTestLiveness,
+    /// Save one validated setting via `sudo irlume config set <key> <value> [--yes]`.
+    ConfigSet {
+        key: irlume_common::settings::SettingKey,
+        value: String,
+        needs_yes: bool,
+    },
+    /// Reset a single setting key or section via `sudo irlume config reset ... [--yes]`.
+    ConfigReset {
+        target: ConfigResetTarget,
+        needs_yes: bool,
+    },
 }
 
 /// What a y/n confirm modal executes on `[y]`: a daemon request (async, the
@@ -423,6 +617,7 @@ enum ConfirmAct {
     Daemon(Request),
     Sus(Suspend),
     CameraQualification,
+    InspectV4l2,
 }
 
 /// A y/n confirm with a SPECIFIC verb on the affirmative (GNOME HIG: "Label
@@ -1288,6 +1483,51 @@ struct App {
     /// runs with its own env, e.g. a packaged install).
     health: Option<HealthInfo>,
     preferences: Option<irlume_common::PreferencesState>,
+    /// Timestamp when `preferences` was last observed from `light_load`.
+    preferences_observed_at: Option<Instant>,
+    /// Live `SettingsSnapshot` observed via `observe_settings()` (daemon IPC with local fallback).
+    settings_snapshot: Option<irlume_common::SettingsSnapshot>,
+    /// Where `settings_snapshot` came from (`Daemon`, `LocalOlderDaemon`, `LocalDaemonUnavailable`).
+    settings_origin: Option<irlume_common::client::SettingsOrigin>,
+    /// Timestamp when `settings_snapshot` was last observed from `SettingsOrigin::Daemon`.
+    settings_observed_at: Option<Instant>,
+    /// Non-None when `settings.conf` is a declarative/read-only symlink (e.g. NixOS).
+    settings_read_only: Option<String>,
+    /// In-flight background settings observation load.
+    settings_load: Option<mpsc::Receiver<SettingsPollOutcome>>,
+    /// Session-local flag raised when a `RestartRequired` or `RestartRecommended` setting is mutated.
+    restart_needed: bool,
+    /// Active category filter sub-tab on Camera Controls.
+    cam_ctrl_tab: CameraControlsTab,
+    /// Selected row index on Camera Controls.
+    cam_ctrl_sel: usize,
+    /// Scroll offset for Camera Controls list rendering.
+    cam_ctrl_scroll: std::cell::Cell<usize>,
+    /// Narrow-viewport inline detail expansion toggle on Camera Controls (`Enter`).
+    cam_ctrl_details_expanded: bool,
+    /// Active category filter sub-tab on Settings (Preferences).
+    settings_tab: SettingsControlsTab,
+    /// Selected setting index on Settings (Preferences).
+    settings_sel: usize,
+    /// Reveal the newly selected Settings row once on keyboard navigation.
+    settings_reveal: std::cell::Cell<bool>,
+    /// Narrow-viewport inline detail expansion toggle on Settings (`Enter`).
+    settings_details_expanded: bool,
+    /// On-demand read-only live RGB V4L2 controls snapshot state.
+    v4l2_inspect: V4l2InspectState,
+    /// Monotonic generation token for V4L2 inspect results (incremented on
+    /// daemon invalidation, camera hotplug epoch change, or capture-block flip).
+    v4l2_inspect_gen: u64,
+    /// In-flight on-demand V4L2 RGB controls snapshot worker.
+    v4l2_inspect_load: Option<mpsc::Receiver<V4l2InspectReply>>,
+    /// Active `Ctrl+K` Command Palette shadow modal state.
+    palette: Option<CommandPaletteState>,
+    /// Active floating right-click context menu over a setting row.
+    context_menu: Option<ContextMenuState>,
+    /// Rendered setting-row hitboxes for right-click context menu targeting.
+    setting_row_hits: std::cell::RefCell<Vec<(Rect, irlume_common::settings::SettingKey, usize)>>,
+    #[cfg(test)]
+    clipboard_output: Vec<u8>,
     /// Activity panel scroll offset (lines up from the bottom; 0 = follow newest).
     act_scroll: usize,
     /// Whether the activity history is expanded. The default is a one-line
@@ -1591,6 +1831,29 @@ impl App {
             enroll_error: None,
             health: None,
             preferences: None,
+            preferences_observed_at: None,
+            settings_snapshot: None,
+            settings_origin: None,
+            settings_observed_at: None,
+            settings_read_only: None,
+            settings_load: None,
+            restart_needed: false,
+            cam_ctrl_tab: CameraControlsTab::All,
+            cam_ctrl_sel: 0,
+            cam_ctrl_scroll: std::cell::Cell::new(0),
+            cam_ctrl_details_expanded: false,
+            settings_tab: SettingsControlsTab::All,
+            settings_sel: 0,
+            settings_reveal: std::cell::Cell::new(false),
+            settings_details_expanded: false,
+            v4l2_inspect: V4l2InspectState::Idle,
+            v4l2_inspect_gen: 0,
+            v4l2_inspect_load: None,
+            palette: None,
+            context_menu: None,
+            setting_row_hits: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            clipboard_output: Vec::new(),
             backend: BackendPreferences::default(),
             #[cfg(test)]
             mock_sudo_status: None,
@@ -1653,6 +1916,7 @@ impl App {
                 SC_KEYRING => advanced && (caps.ir_pair || fp_present),
                 SC_RECOVERY => advanced && caps.rgb,
                 SC_CAMERAS => advanced && caps.rgb,
+                SC_CAMERA_CONTROLS => advanced && caps.rgb,
                 SC_SETTINGS => advanced,
                 // Diagnostics / Health & Help is stable navigation.
                 SC_REPAIR => true,
@@ -1695,9 +1959,23 @@ impl App {
             let insert_at = self
                 .visible
                 .iter()
-                .position(|screen| *screen == SC_SETTINGS)
+                .position(|screen| matches!(*screen, SC_CAMERA_CONTROLS | SC_SETTINGS))
                 .unwrap_or(self.visible.len());
             self.visible.insert(insert_at, SC_CAMERAS);
+        }
+        if ((self.advanced && self.current_inventory().is_some())
+            || self.screen == SC_CAMERA_CONTROLS
+            || self
+                .launch_destination
+                .is_some_and(|(_, dest)| dest == SC_CAMERA_CONTROLS))
+            && !self.visible.contains(&SC_CAMERA_CONTROLS)
+        {
+            let insert_at = self
+                .visible
+                .iter()
+                .position(|screen| *screen == SC_SETTINGS)
+                .unwrap_or(self.visible.len());
+            self.visible.insert(insert_at, SC_CAMERA_CONTROLS);
         }
         if self.visible.is_empty() {
             self.sections = None;
@@ -1938,7 +2216,7 @@ impl App {
             '!' | '⚠' => ToastKind::Warn,
             _ => ToastKind::Info,
         };
-        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+        if self.any_overlay_open() {
             if self.error.is_none() {
                 self.pending_toast = Some((msg, kind));
             }
@@ -1953,7 +2231,7 @@ impl App {
             self.pending_toast = None;
             return;
         }
-        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+        if self.any_overlay_open() {
             return;
         }
         if let Some((msg, kind)) = self.pending_toast.take() {
@@ -1994,13 +2272,18 @@ impl App {
             && (self.show_help
                 || self.more_actions.is_some()
                 || self.sections.is_some()
+                || self.palette.is_some()
+                || self.context_menu.is_some()
                 || self.live_overlay_visible())
     }
 
     /// True for screens hidden from the 4-destination Simple sidebar and shown
     /// in Advanced Mode (still directly reachable via `--page`, `goto:`, or Fix).
     pub(super) fn is_advanced_only_screen(screen: usize) -> bool {
-        matches!(screen, SC_KEYRING | SC_RECOVERY | SC_CAMERAS | SC_SETTINGS)
+        matches!(
+            screen,
+            SC_KEYRING | SC_RECOVERY | SC_CAMERAS | SC_CAMERA_CONTROLS | SC_SETTINGS
+        )
     }
 
     /// Human-facing screen title for the current mode (`Health & Help` in Simple
@@ -2013,6 +2296,13 @@ impl App {
         }
     }
 
+    /// True when an explicit foreground daemon operation (`self.op`) or
+    /// on-demand camera diagnostics V4L2 inspect (`self.v4l2_inspect_load`)
+    /// is currently running.
+    pub(super) fn daemon_task_running(&self) -> bool {
+        self.op.is_some() || self.v4l2_inspect_load.is_some()
+    }
+
     /// Whether the bottom Activity strip should occupy frame rows right now.
     /// Simple Mode hides the idle strip to keep the page uncluttered, while
     /// surfacing it immediately whenever a task/enrollment runs or the user
@@ -2020,7 +2310,7 @@ impl App {
     pub(super) fn show_activity_strip(&self) -> bool {
         self.advanced
             || self.activity_open
-            || self.op.is_some()
+            || self.daemon_task_running()
             || self.enroll.is_some()
             || self.enrollment_result.is_some()
             || self.act_scroll > 0
@@ -2060,9 +2350,15 @@ impl App {
             );
         } else {
             let msg = if self.advanced {
-                "Advanced mode enabled (all 8 sections shown; v to simplify)"
+                format!(
+                    "Advanced mode enabled (all {} sections shown; v to simplify)",
+                    self.visible.len()
+                )
             } else {
-                "Simple mode enabled (4 calm sections; v for advanced tools)"
+                format!(
+                    "Simple mode enabled ({} calm sections; v for advanced tools)",
+                    self.visible.len()
+                )
             };
             self.log('·', msg);
             self.show_toast(
@@ -2160,4 +2456,5 @@ mod tests {
     include!("tui/mouse_ergonomics_tests.rs");
     include!("tui/simple_advanced_tests.rs");
     include!("tui/wave1_tests.rs");
+    include!("tui/camera_controls_tests.rs");
 }

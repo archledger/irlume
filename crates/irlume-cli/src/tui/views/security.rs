@@ -6,17 +6,102 @@
 use crate::tui::*;
 
 impl App {
+    /// Derive a consistent `PreferencesState` from a daemon-observed
+    /// `SettingsSnapshot` so legacy Settings rows and registry rows / Inspector
+    /// never contradict each other.
+    pub(in crate::tui) fn preferences_from_settings_snapshot(
+        snap: &irlume_common::SettingsSnapshot,
+    ) -> irlume_common::PreferencesState {
+        use irlume_common::config::{FaceSensorPolicy, FaceSensorPolicyObservation};
+        use irlume_common::settings::{SettingKey, SettingSource};
+
+        let face_sensor_policy = match snap.get(SettingKey::FaceSensorPolicy) {
+            Some(obs) => match obs.source {
+                SettingSource::Unreadable | SettingSource::Unknown => {
+                    FaceSensorPolicyObservation::Unreadable
+                }
+                SettingSource::Invalid => FaceSensorPolicyObservation::Invalid,
+                _ => match obs.effective_value.as_deref() {
+                    Some("ir-only-experimental") => {
+                        FaceSensorPolicyObservation::Explicit(FaceSensorPolicy::IrOnlyExperimental)
+                    }
+                    Some("dual") => {
+                        if obs.source == SettingSource::File || obs.file_value.is_some() {
+                            FaceSensorPolicyObservation::Explicit(FaceSensorPolicy::Dual)
+                        } else {
+                            FaceSensorPolicyObservation::DefaultDual
+                        }
+                    }
+                    _ => FaceSensorPolicyObservation::Unreadable,
+                },
+            },
+            None => FaceSensorPolicyObservation::Unreadable,
+        };
+        let bool_val = |key: SettingKey| -> (Option<bool>, bool) {
+            match snap.get(key) {
+                Some(obs) => {
+                    let val = match obs.effective_value.as_deref() {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    };
+                    (val, obs.env_overridden)
+                }
+                None => (None, false),
+            }
+        };
+        let (privileged_face_consent, consent_overridden) =
+            bool_val(SettingKey::PrivilegedFaceConsent);
+        let (enforce_biopolicy, biopolicy_overridden) = bool_val(SettingKey::EnforceBiopolicy);
+        let (forbid_external_cameras, _) = bool_val(SettingKey::ForbidExternalCameras);
+        irlume_common::PreferencesState {
+            face_sensor_policy,
+            privileged_face_consent,
+            enforce_biopolicy,
+            consent_overridden,
+            biopolicy_overridden,
+            forbid_external_cameras,
+        }
+    }
+
+    /// True when `light_load`'s `PreferencesState` is usable and strictly newer
+    /// than the latest daemon `SettingsSnapshot` observation (so external config
+    /// updates observed by `light_load` are never masked by an older snapshot).
+    pub(in crate::tui) fn preferences_strictly_newer_than_settings(&self) -> bool {
+        if !self.source_usable(Source::Preferences) || self.preferences.is_none() {
+            return false;
+        }
+        match (self.preferences_observed_at, self.settings_observed_at) {
+            (Some(p_at), Some(s_at)) => p_at > s_at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
     pub(in crate::tui) fn preference_state(&self) -> irlume_common::PreferencesState {
-        self.preferences
-            .filter(|_| self.source_usable(Source::Preferences))
-            .unwrap_or(irlume_common::PreferencesState {
-                face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::Unreadable,
-                privileged_face_consent: None,
-                enforce_biopolicy: None,
-                consent_overridden: false,
-                biopolicy_overridden: false,
-                forbid_external_cameras: None,
-            })
+        if self.source_usable(Source::Preferences) {
+            if self.preferences_strictly_newer_than_settings() {
+                if let Some(pref) = self.preferences {
+                    return pref;
+                }
+            }
+            if self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon) {
+                if let Some(snap) = self.settings_snapshot.as_ref() {
+                    return Self::preferences_from_settings_snapshot(snap);
+                }
+            }
+            if let Some(pref) = self.preferences {
+                return pref;
+            }
+        }
+        irlume_common::PreferencesState {
+            face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::Unreadable,
+            privileged_face_consent: None,
+            enforce_biopolicy: None,
+            consent_overridden: false,
+            biopolicy_overridden: false,
+            forbid_external_cameras: None,
+        }
     }
 
     pub(in crate::tui) fn consent_override_active(&self) -> bool {
@@ -24,182 +109,7 @@ impl App {
     }
 
     pub(in crate::tui) fn draw_settings(&self, f: &mut Frame, area: Rect) {
-        let mut page_actions = Vec::new();
-        let mut switch_targets = Vec::new();
-        // The shared reader, which agrees with the daemon's truthy set (`yes` and
-        // `on` count too) and admits when the root-only file cannot be read. The
-        // local `biopolicy_on` accepted only `1`/`true`, so `enforce_biopolicy=yes`
-        // drew "turn it on" while the daemon was already enforcing.
-        let bio = self.preference_state().enforce_biopolicy;
-        let lines = {
-            let mut v = Vec::new();
-            let consent = self.preference_state().privileged_face_consent;
-            let state = self.preference_state();
-            v.push(Line::raw(if self.preferences.is_some() {
-                "  State: daemon observed (refreshes automatically)"
-            } else {
-                "  State: daemon preferences unavailable"
-            }));
-            v.push(Line::raw(format!(
-                "  {}",
-                self.source_status(Source::Preferences)
-            )));
-            v.push(Line::raw(""));
-            v.push(section("Face sensor policy"));
-            let ir_only = state.face_sensor_policy.resolve().ok().map(|policy| {
-                policy == irlume_common::config::FaceSensorPolicy::IrOnlyExperimental
-            });
-            let ir_prefix = Span::raw("  IR-only: ");
-            let ir_badge = setting_badge(ir_only);
-            let ir_start = ir_prefix.width() as u16;
-            let ir_end = ir_start.saturating_add(ir_badge.width() as u16);
-            switch_targets.push(PageTarget {
-                line: v.len(),
-                columns: Some((ir_start, ir_end)),
-                click: Click::Key(KeyCode::Char('o')),
-            });
-            v.push(Line::from(vec![ir_prefix, ir_badge]));
-            v.push(Line::from(Span::styled(
-                format!(
-                    "    {}",
-                    crate::sensor_policy::state_label(state.face_sensor_policy)
-                ),
-                Style::new().dim(),
-            )));
-            push_page_actions(
-                &mut v,
-                &mut page_actions,
-                &[
-                    (
-                        "o",
-                        match ir_only {
-                            Some(true) => "turn IR-only off (use dual cameras)",
-                            Some(false) => "turn IR-only on (experimental; asks first)",
-                            None => "IR-only unavailable (inspect settings)",
-                        },
-                    ),
-                    ("c", "check IR-only readiness for this account"),
-                ],
-            );
-            v.push(Line::raw(
-                "  Enabled policy does not guarantee readiness or a successful login.",
-            ));
-            self.push_backend_preferences(&mut v, &mut page_actions);
-            v.push(Line::raw(""));
-            v.push(section("Face authentication at privileged prompts"));
-            v.push(Line::raw(""));
-            let hf_prefix = Span::raw("  Hands-free: ");
-            let hf_badge = setting_badge(consent.map(|required| !required));
-            if !self.consent_override_active() {
-                let hf_start = hf_prefix.width() as u16;
-                let hf_end = hf_start.saturating_add(hf_badge.width() as u16);
-                switch_targets.push(PageTarget {
-                    line: v.len(),
-                    columns: Some((hf_start, hf_end)),
-                    click: Click::Key(KeyCode::Char('p')),
-                });
-            }
-            v.push(Line::from(vec![
-                hf_prefix,
-                hf_badge,
-                Span::raw(format!(" · {}", crate::consent::state_label(consent))),
-            ]));
-            v.push(Line::raw(
-                "  Machine-wide for configured sudo/polkit and other privileged services.",
-            ));
-            v.push(Line::raw(
-                "  Login and lock-screen start behavior is separate.",
-            ));
-            v.push(Line::raw(""));
-            if self.consent_override_active() {
-                v.push(Line::raw(if state.consent_overridden {
-                    "  Daemon environment override controls this setting."
-                } else {
-                    "  Local environment override; daemon policy may differ."
-                }));
-                v.push(Line::raw(
-                    "  Remove IRLUME_PRIVILEGED_FACE_CONSENT before changing this setting.",
-                ));
-            } else {
-                let unavailable = format!(
-                    "state unavailable; open {} to check the daemon",
-                    self.screen_title(SC_REPAIR)
-                );
-                let action = match consent {
-                    Some(true) => "enable hands-free (asks first)",
-                    Some(false) => "restore required confirmation",
-                    None => unavailable.as_str(),
-                };
-                push_page_actions(&mut v, &mut page_actions, &[("p", action)]);
-            }
-            v.push(Line::raw(""));
-            v.push(section("Biopolicy operation-class gate"));
-            {
-                let detail = match bio {
-                    Some(true) => " · ENFORCING",
-                    Some(false) => " · off (default)",
-                    None => " · settings unavailable",
-                };
-                let bio_prefix = Span::raw("  state  ");
-                let bio_badge = setting_badge(bio);
-                let bio_start = bio_prefix.width() as u16;
-                let bio_end = bio_start.saturating_add(bio_badge.width() as u16);
-                switch_targets.push(PageTarget {
-                    line: v.len(),
-                    columns: Some((bio_start, bio_end)),
-                    click: Click::Key(KeyCode::Char('b')),
-                });
-                v.push(Line::from(vec![bio_prefix, bio_badge, Span::raw(detail)]));
-            }
-            v.extend(vec![
-                Line::from(Span::styled(
-                    "  When on: only Login/Elevation may release the keyring; lock-screen",
-                    Style::new().dim(),
-                )),
-                Line::from(Span::styled(
-                    "  is verify-only; remote/unknown services are denied. Advanced; the",
-                    Style::new().dim(),
-                )),
-                Line::from(Span::styled(
-                    "  password is always available, so this can restrict but never lock out.",
-                    Style::new().dim(),
-                )),
-            ]);
-            if state.biopolicy_overridden {
-                v.push(Line::raw(if self.preferences.is_some_and(|state| state.biopolicy_overridden) { "  Daemon environment override controls biopolicy; the saved value has no effect." } else { "  Local environment override; daemon policy may differ. Remove it before changing this setting." }));
-            }
-            let bio_unavailable = format!(
-                "state unavailable; open {} to check the daemon",
-                self.screen_title(SC_REPAIR)
-            );
-            push_page_actions(
-                &mut v,
-                &mut page_actions,
-                &[(
-                    "b",
-                    match bio {
-                        Some(true) => "turn it off (sudo)",
-                        Some(false) => "turn it on (sudo; asks first)",
-                        None => bio_unavailable.as_str(),
-                    },
-                )],
-            );
-            v.extend([
-                Line::raw(""),
-                section("Match thresholds (read-only)"),
-                Line::from(Span::styled(
-                    "  Calibrated per modality (RGB/IR), auto-scaled by enrolled scan count.",
-                    Style::new().dim(),
-                )),
-            ]);
-            v
-        };
-        let mut targets: Vec<PageTarget> = page_actions
-            .into_iter()
-            .map(|(row, key)| PageTarget::whole(row, Click::Key(key)))
-            .collect();
-        targets.extend(switch_targets);
-        self.draw_page_paragraph(f, area, lines, &targets, None);
+        self.draw_settings_upgraded(f, area);
     }
 
     pub(in crate::tui) fn push_backend_preferences(

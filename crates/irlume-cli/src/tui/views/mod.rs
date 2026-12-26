@@ -7,3 +7,4 @@ mod devices;
 mod faces;
 mod overview;
 mod security;
+pub(super) mod settings_controls;

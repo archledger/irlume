@@ -315,8 +315,11 @@ resolution, broken doc/internal link, robots/sitemap/headers drift, and em
 dash).
 
 `notify-indexnow.py` (invoked by `.github/workflows/indexnow.yml` on `main`
-pushes touching `site/**`) reads the public key file and canonical URLs from
-`site/sitemap.xml`, polls live `https://irlume.org/sitemap.xml` until
-Cloudflare Pages serves the updated URLs, and submits the batch to IndexNow.
+pushes touching `site/**`) reads the public key file and canonical
+`(<loc>, <lastmod>)` entries from `site/sitemap.xml`, waits for the pushed
+commit's `Cloudflare Pages` check run (`cloudflare-workers-and-pages`) to
+succeed and for live `https://irlume.org/sitemap.xml` plus the key file to
+match the expected entries, and submits the batch to IndexNow.
 `python3 -B scripts/ci/test-notify-indexnow.py` verifies key discovery,
-canonical URL parsing, payload construction, and retry polling offline.
+canonical entry parsing, payload construction, deploy check polling, and
+metadata-aware live sitemap polling offline.

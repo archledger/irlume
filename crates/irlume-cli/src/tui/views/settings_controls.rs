@@ -80,7 +80,9 @@ pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
 
 pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
     match key {
-        SettingKey::RgbBlc => "Keep V4L2 backlight compensation neutral during RGB capture",
+        SettingKey::RgbBlc => {
+            "Raise V4L2 backlight compensation during RGB capture (restored on close)"
+        }
         SettingKey::RgbFixedFramerate => "Disable dynamic framerate drops that dim RGB exposure",
         SettingKey::RgbAutoExposure => "Allow automatic exposure adaptation during RGB capture",
         SettingKey::RgbAntiflicker => "Apply power-line anti-flicker tuning on indoor lighting",
@@ -119,6 +121,9 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
 
 pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
     match key {
+        SettingKey::RgbBlc => {
+            "When ON (default), raises V4L2 backlight compensation up to min(2, maximum) during RGB capture and restores it on close. When OFF, leaves backlight compensation untouched. Takes effect live."
+        }
         SettingKey::IrAmbientSubtract => {
             "Experimental: changes IR frames seen by the matcher; re-enroll your face profile after toggling."
         }
@@ -275,9 +280,50 @@ impl App {
             .collect()
     }
 
+    /// Forward-compatible `SettingSection::Settings` entries reported by a newer
+    /// daemon that are not yet compiled into `ALL_SETTINGS` (rendered read-only).
+    pub(in crate::tui) fn extra_settings_observations(&self) -> Vec<&SettingObservation> {
+        let Some(snapshot) = self.settings_snapshot.as_ref() else {
+            return Vec::new();
+        };
+        snapshot
+            .settings
+            .iter()
+            .filter(|obs| {
+                obs.section == SettingSection::Settings
+                    && obs.setting_key().is_none()
+                    && (self.settings_tab == SettingsControlsTab::All
+                        || self.settings_tab.matches(obs.category))
+            })
+            .collect()
+    }
+
+    /// Total selectable rows on `SC_SETTINGS` (compiled registry keys plus
+    /// forward-compatible unknown settings reported by a newer daemon).
+    pub(in crate::tui) fn settings_section_row_count(&self) -> usize {
+        self.settings_section_keys().len() + self.extra_settings_observations().len()
+    }
+
+    /// Currently selected forward-compatible settings observation (read-only) on
+    /// `SC_SETTINGS`, if selection rests past the compiled registry keys.
+    pub(in crate::tui) fn selected_extra_settings_observation(
+        &self,
+    ) -> Option<&SettingObservation> {
+        if self.screen != SC_SETTINGS {
+            return None;
+        }
+        let keys_len = self.settings_section_keys().len();
+        if self.settings_sel < keys_len {
+            return None;
+        }
+        self.extra_settings_observations()
+            .get(self.settings_sel - keys_len)
+            .copied()
+    }
+
     /// Currently selected `SettingKey` on `SC_CAMERA_CONTROLS` or `SC_SETTINGS`.
-    /// Returns `None` on `SC_CAMERA_CONTROLS` when selection rests on a
-    /// forward-compatible extra daemon key rather than a compiled `SettingKey`.
+    /// Returns `None` when selection rests on a forward-compatible extra daemon
+    /// key rather than a compiled `SettingKey`.
     pub(in crate::tui) fn selected_setting_key(&self) -> Option<SettingKey> {
         match self.screen {
             SC_CAMERA_CONTROLS => {
@@ -293,9 +339,14 @@ impl App {
             }
             SC_SETTINGS => {
                 let keys = self.settings_section_keys();
-                keys.get(self.settings_sel)
-                    .or_else(|| keys.first())
-                    .copied()
+                let extras_len = self.extra_settings_observations().len();
+                if self.settings_sel < keys.len() {
+                    Some(keys[self.settings_sel])
+                } else if self.settings_sel < keys.len() + extras_len {
+                    None
+                } else {
+                    keys.first().copied()
+                }
             }
             _ => None,
         }
@@ -342,33 +393,48 @@ impl App {
         false
     }
 
-    /// Resolve one key's current observation from `settings_snapshot`, falling
-    /// back cleanly to legacy `preferences` or built-in defaults if not yet loaded.
+    /// Resolve one key's current observation from `settings_snapshot`,
+    /// preferring strictly newer daemon `PreferencesState` from `light_load`
+    /// when present, and preserving honest `SettingSource::Unknown` (`◐`) until
+    /// an observation arrives rather than fabricating built-in defaults.
     pub(in crate::tui) fn setting_observation(&self, key: SettingKey) -> SettingObservation {
-        if let Some(obs) = self
-            .settings_snapshot
-            .as_ref()
-            .and_then(|snap| snap.get(key))
-        {
-            // When talking to an older daemon (pre-SettingsStatus), local file
-            // reads may show root-only keys as Unreadable even though daemon
-            // `PreferencesState` reported them via `Health`. Prefer daemon
-            // `PreferencesState` for those 4 keys instead of contradicting it.
-            let should_prefer_legacy_pref = self.settings_origin != Some(SettingsOrigin::Daemon)
-                && Self::setting_observation_unknown(obs)
-                && matches!(
-                    key,
-                    SettingKey::FaceSensorPolicy
-                        | SettingKey::PrivilegedFaceConsent
-                        | SettingKey::EnforceBiopolicy
-                        | SettingKey::ForbidExternalCameras
-                )
-                && self
-                    .preferences
-                    .filter(|_| self.source_usable(Source::Preferences))
-                    .is_some();
-            if !should_prefer_legacy_pref {
-                return obs.clone();
+        let pref_usable = self
+            .preferences
+            .filter(|_| self.source_usable(Source::Preferences));
+        let pref_covers_key = pref_usable.is_some_and(|pref| {
+            matches!(
+                key,
+                SettingKey::FaceSensorPolicy
+                    | SettingKey::PrivilegedFaceConsent
+                    | SettingKey::EnforceBiopolicy
+            ) || (key == SettingKey::ForbidExternalCameras
+                && pref.forbid_external_cameras.is_some())
+        });
+        let prefer_fresher_light_pref =
+            pref_covers_key && self.preferences_strictly_newer_than_settings();
+
+        if !prefer_fresher_light_pref {
+            if let Some(obs) = self
+                .settings_snapshot
+                .as_ref()
+                .and_then(|snap| snap.get(key))
+            {
+                // When talking to an older daemon (pre-SettingsStatus), local
+                // file reads may show root-only keys as Unreadable even though
+                // daemon `PreferencesState` reported them via `Health`. Prefer
+                // daemon `PreferencesState` for those keys instead of
+                // contradicting it.
+                let prefer_legacy_over_local = self.settings_origin != Some(SettingsOrigin::Daemon)
+                    && pref_covers_key
+                    && (Self::setting_observation_unknown(obs)
+                        || pref_usable.is_some_and(|pref| {
+                            (key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden)
+                                || (key == SettingKey::EnforceBiopolicy
+                                    && pref.biopolicy_overridden)
+                        }));
+                if !prefer_legacy_over_local {
+                    return obs.clone();
+                }
             }
         }
         let def = key.def();
@@ -380,8 +446,8 @@ impl App {
             apply_mode: def.apply_mode,
             safety: def.safety,
             env_var: def.env_var.map(str::to_owned),
-            source: SettingSource::Default,
-            effective_value: def.default_value.map(str::to_owned),
+            source: SettingSource::Unknown,
+            effective_value: None,
             default_value: def.default_value.map(str::to_owned),
             file_value: None,
             file_invalid: false,
@@ -401,13 +467,10 @@ impl App {
             }
             return obs;
         }
-        // Overlay daemon-observed `PreferencesState` for the 4 legacy keys when
-        // `settings_snapshot` is absent (e.g., existing preference fixtures).
-        match self
-            .preferences
-            .filter(|_| self.source_usable(Source::Preferences))
-        {
-            Some(pref) => match key {
+        // Overlay usable daemon `PreferencesState` for the legacy preference keys
+        // when `settings_snapshot` is absent, older, or locally unreadable.
+        if let Some(pref) = pref_usable {
+            match key {
                 SettingKey::FaceSensorPolicy => match pref.face_sensor_policy.resolve() {
                     Ok(irlume_common::config::FaceSensorPolicy::IrOnlyExperimental) => {
                         obs.effective_value = Some("ir-only-experimental".into());
@@ -416,10 +479,26 @@ impl App {
                     }
                     Ok(irlume_common::config::FaceSensorPolicy::Dual) => {
                         obs.effective_value = Some("dual".into());
+                        obs.source = if matches!(
+                            pref.face_sensor_policy,
+                            irlume_common::config::FaceSensorPolicyObservation::Explicit(_)
+                        ) {
+                            obs.file_value = Some("dual".into());
+                            SettingSource::File
+                        } else {
+                            SettingSource::Default
+                        };
                     }
                     Err(_) => {
                         obs.effective_value = None;
-                        obs.source = SettingSource::Unreadable;
+                        obs.source = if matches!(
+                            pref.face_sensor_policy,
+                            irlume_common::config::FaceSensorPolicyObservation::Invalid
+                        ) {
+                            SettingSource::Invalid
+                        } else {
+                            SettingSource::Unreadable
+                        };
                     }
                 },
                 SettingKey::PrivilegedFaceConsent => {
@@ -429,7 +508,12 @@ impl App {
                         obs.active_env_var = Some("IRLUME_PRIVILEGED_FACE_CONSENT".into());
                     }
                     match pref.privileged_face_consent {
-                        Some(true) => obs.effective_value = Some("1".into()),
+                        Some(true) => {
+                            obs.effective_value = Some("1".into());
+                            if !pref.consent_overridden {
+                                obs.source = SettingSource::Default;
+                            }
+                        }
                         Some(false) => {
                             obs.effective_value = Some("0".into());
                             if !pref.consent_overridden {
@@ -459,7 +543,12 @@ impl App {
                                 obs.source = SettingSource::File;
                             }
                         }
-                        Some(false) => obs.effective_value = Some("0".into()),
+                        Some(false) => {
+                            obs.effective_value = Some("0".into());
+                            if !pref.biopolicy_overridden {
+                                obs.source = SettingSource::Default;
+                            }
+                        }
                         None => {
                             obs.effective_value = None;
                             if !pref.biopolicy_overridden {
@@ -474,23 +563,12 @@ impl App {
                         if forbid {
                             obs.file_value = Some("1".into());
                             obs.source = SettingSource::File;
+                        } else {
+                            obs.source = SettingSource::Default;
                         }
                     }
                 }
                 _ => {}
-            },
-            None => {
-                // Keep legacy security keys honest when neither settings_snapshot
-                // nor daemon preferences have arrived yet.
-                if matches!(
-                    key,
-                    SettingKey::FaceSensorPolicy
-                        | SettingKey::PrivilegedFaceConsent
-                        | SettingKey::EnforceBiopolicy
-                ) {
-                    obs.effective_value = None;
-                    obs.source = SettingSource::Unknown;
-                }
             }
         }
         obs
@@ -502,15 +580,31 @@ impl App {
     }
 
     /// Daemon-side `IRLUME_*` override (e.g. systemd drop-in) when observed from
-    /// `irlumed`, distinct from a local process override.
+    /// `irlumed`, distinct from a local process override. Independently honors
+    /// usable `self.preferences` override flags even when `settings_snapshot`
+    /// fell back to a local observation (`LocalOlderDaemon` / unavailable).
     pub(in crate::tui) fn daemon_env_override(
         &self,
         key: SettingKey,
         obs: &SettingObservation,
     ) -> Option<String> {
+        if Self::local_env_override(key).is_some() {
+            return None;
+        }
+        if let Some(pref) = self
+            .preferences
+            .filter(|_| self.source_usable(Source::Preferences))
+        {
+            if key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden {
+                return Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
+            }
+            if key == SettingKey::EnforceBiopolicy && pref.biopolicy_overridden {
+                return Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+            }
+        }
         let from_daemon = self.settings_origin == Some(SettingsOrigin::Daemon)
-            || (self.settings_snapshot.is_none() && self.preferences.is_some());
-        if from_daemon && obs.env_overridden && Self::local_env_override(key).is_none() {
+            && !self.preferences_strictly_newer_than_settings();
+        if from_daemon && obs.env_overridden {
             Some(
                 obs.active_env_var
                     .clone()
@@ -982,8 +1076,8 @@ impl App {
         // Direct actions
         if camera_available {
             all.push((
-                "Inspect Live RGB V4L2 Controls (read-only)".into(),
-                "Camera Controls · on-demand V4L2 probe".into(),
+                "Inspect Live RGB V4L2 Controls".into(),
+                "Camera Controls · camera diagnostics (asks first; restores on close)".into(),
                 "inspect v4l2 rgb controls probe camera diagnostics".into(),
                 PaletteAction::InspectV4l2,
             ));
@@ -1012,8 +1106,8 @@ impl App {
             } else {
                 "Restart irlumed Daemon".into()
             },
-            "sudo sh -c 'systemctl enable irlumed; systemctl restart irlumed'".into(),
-            "restart daemon irlumed service reload enable".into(),
+            "sudo systemctl restart irlumed".into(),
+            "restart daemon irlumed service reload".into(),
             PaletteAction::RestartDaemon,
         ));
 
@@ -1155,7 +1249,7 @@ impl App {
                 if self.screen != SC_CAMERA_CONTROLS {
                     self.enter_screen(SC_CAMERA_CONTROLS);
                 }
-                self.start_v4l2_inspect();
+                self.open_v4l2_inspect_confirm();
             }
             PaletteAction::ResetSection(section) => {
                 self.request_setting_reset(ConfigResetTarget::Section(section));
@@ -1172,14 +1266,38 @@ impl App {
         }
     }
 
+    /// Open a blocking confirmation modal before invoking `Request::CameraDiagnostics`
+    /// for live RGB V4L2 control inspection (disclosing the brief camera open
+    /// and temporary control restoration on close).
+    pub(in crate::tui) fn open_v4l2_inspect_confirm(&mut self) {
+        if self.capture_blocked() {
+            let msg = crate::CAPTURE_BLOCKED.to_string();
+            self.v4l2_inspect = V4l2InspectState::Error(msg.clone());
+            self.show_toast_kind(msg, ToastKind::Warn);
+            return;
+        }
+        if self.v4l2_inspect_load.is_some() {
+            return;
+        }
+        self.confirm = Some((
+            "Inspect live RGB V4L2 controls via camera diagnostics?\n\n\
+             This briefly opens the camera session (and runs IR diagnostics when present), \
+             reads pre-tuning RGB V4L2 controls before session tuning, and restores temporary \
+             session controls on close. Zero persistent V4L2 writes or settings.conf edits are made."
+                .into(),
+            "Inspect V4L2",
+            ConfirmAct::InspectV4l2,
+        ));
+    }
+
     pub(in crate::tui) fn open_restart_daemon_confirm(&mut self) {
         self.confirm = Some((
-            "Enable and restart irlumed so saved restart-requiring settings take effect?\n\n\
-             Command: sudo sh -c 'systemctl enable irlumed; systemctl restart irlumed'\n\
+            "Restart irlumed so saved restart-requiring settings take effect?\n\n\
+             Command: sudo systemctl restart irlumed\n\
              Active authentications or captures may be interrupted briefly."
                 .into(),
             "Restart irlumed",
-            ConfirmAct::Sus(Suspend::RestartDaemon),
+            ConfirmAct::Sus(Suspend::RestartDaemonOnly),
         ));
     }
 
@@ -1794,6 +1912,19 @@ impl App {
     ) -> (Vec<Span<'static>>, Vec<(u16, u16, Click)>, usize) {
         let theme = th();
         if let Some(segments) = setting_segments(key) {
+            if Self::setting_observation_unknown(obs) {
+                let label = "[ ◐ pending ]";
+                let mut style = Style::new().fg(theme.warn).add_modifier(Modifier::BOLD);
+                if let Some(bg) = row_bg {
+                    style = style.bg(bg);
+                }
+                let w = Line::raw(label).width() as u16;
+                return (
+                    vec![Span::styled(label, style)],
+                    vec![(0, w, Click::SettingToggle(key))],
+                    usize::from(w),
+                );
+            }
             let current = obs.effective_value.as_deref().unwrap_or("");
             let mut spans = Vec::new();
             let mut clicks = Vec::new();
@@ -1894,7 +2025,13 @@ impl App {
         }
 
         let (top_area, v4l2_area) = if include_v4l2 && inner.height >= 12 {
-            let v4l2_h = (inner.height / 2).clamp(6, 12);
+            let v4l2_h = if self.cam_ctrl_details_expanded {
+                // Tuck V4L2 into its 1-line summary header + button so long
+                // descriptions and safety notes expand cleanly without clipping.
+                2
+            } else {
+                (inner.height / 2).clamp(6, 12)
+            };
             let [top, bottom] =
                 Layout::vertical([Constraint::Min(6), Constraint::Length(v4l2_h)]).areas(inner);
             (top, Some(bottom))
@@ -2059,7 +2196,21 @@ impl App {
             )));
         }
 
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), top_area);
+        let expanded = if include_v4l2 {
+            self.cam_ctrl_details_expanded
+        } else {
+            self.settings_details_expanded
+        };
+        let para = Paragraph::new(lines).wrap(Wrap { trim: true });
+        let scroll_y = if expanded {
+            let needed = para.line_count(top_area.width);
+            needed
+                .saturating_sub(usize::from(top_area.height))
+                .min(u16::MAX as usize) as u16
+        } else {
+            0
+        };
+        f.render_widget(para.scroll((scroll_y, 0)), top_area);
 
         if let Some(v_area) = v4l2_area {
             self.draw_v4l2_inspector_panel(f, v_area);
@@ -2081,9 +2232,19 @@ impl App {
 
         let btn = "[p] Inspect V4L2";
         let btn_w = Line::raw(btn).width() as u16;
-        let hdr_title = "Live RGB V4L2 (RO)";
+        let hdr_title = if inner.height < 2 {
+            match &self.v4l2_inspect {
+                V4l2InspectState::Loaded { controls, .. } => {
+                    format!("V4L2 ({}) · Enter", controls.len())
+                }
+                V4l2InspectState::Probing => "V4L2 (…) · Enter".to_owned(),
+                _ => "V4L2 · Enter".to_owned(),
+            }
+        } else {
+            "Live RGB V4L2".to_owned()
+        };
         let title_budget = usize::from(inner.width.saturating_sub(btn_w.saturating_add(1)));
-        let title_fit = fit_columns(hdr_title, title_budget);
+        let title_fit = fit_columns(&hdr_title, title_budget);
         let pad = usize::from(inner.width)
             .saturating_sub(Line::raw(&title_fit).width() + usize::from(btn_w));
         let btn_x = inner
@@ -2122,7 +2283,7 @@ impl App {
         );
         let body_lines: Vec<Line<'static>> = match &self.v4l2_inspect {
             V4l2InspectState::Idle => vec![Line::from(Span::styled(
-                "On-demand read-only probe (never runs passively). Press [p] to inspect current V4L2 values.",
+                "On-demand camera diagnostics (asks first; briefly opens camera, restores session controls on close; zero persistent V4L2 writes). Press [p] to inspect.",
                 muted,
             ))],
             V4l2InspectState::Probing => {
@@ -2132,7 +2293,7 @@ impl App {
                     SPIN[self.spin % SPIN.len()]
                 };
                 vec![Line::from(Span::styled(
-                    format!("{mark} Probing RGB V4L2 controls (read-only)..."),
+                    format!("{mark} Inspecting RGB V4L2 controls via camera diagnostics..."),
                     Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                 ))]
             }
@@ -2330,12 +2491,19 @@ impl App {
         };
 
         let keys = self.settings_section_keys();
-        let selected_idx = if keys.is_empty() {
+        let extra_obs = self.extra_settings_observations();
+        let total_rows = keys.len() + extra_obs.len();
+        let selected_idx = if total_rows == 0 {
             0
         } else {
-            self.settings_sel.min(keys.len().saturating_sub(1))
+            self.settings_sel.min(total_rows.saturating_sub(1))
         };
         let selected_key = keys.get(selected_idx).copied();
+        let selected_extra = if selected_idx >= keys.len() {
+            extra_obs.get(selected_idx - keys.len()).copied()
+        } else {
+            None
+        };
 
         let mut page_actions = Vec::new();
         let mut inline_targets: Vec<PageTarget> = Vec::new();
@@ -2409,7 +2577,7 @@ impl App {
             SettingsControlsTab::All | SettingsControlsTab::PerformanceCache
         );
 
-        let mut row_key_lines: Vec<(usize, usize, SettingKey, usize)> = Vec::new();
+        let mut row_key_lines: Vec<(usize, usize, Option<SettingKey>, usize)> = Vec::new();
         let key_index = |k: SettingKey| keys.iter().position(|&x| x == k);
         let push_narrow_inline_detail =
             |lines: &mut Vec<Line<'static>>, key: SettingKey| -> usize {
@@ -2465,7 +2633,7 @@ impl App {
                 fsp_end = push_narrow_inline_detail(&mut lines, SettingKey::FaceSensorPolicy);
             }
             if let Some(idx) = key_index(SettingKey::FaceSensorPolicy) {
-                row_key_lines.push((fsp_row, fsp_end, SettingKey::FaceSensorPolicy, idx));
+                row_key_lines.push((fsp_row, fsp_end, Some(SettingKey::FaceSensorPolicy), idx));
             }
             lines.push(Line::from(Span::styled(
                 format!(
@@ -2535,7 +2703,7 @@ impl App {
                 hf_end = push_narrow_inline_detail(&mut lines, SettingKey::PrivilegedFaceConsent);
             }
             if let Some(idx) = key_index(SettingKey::PrivilegedFaceConsent) {
-                row_key_lines.push((hf_row, hf_end, SettingKey::PrivilegedFaceConsent, idx));
+                row_key_lines.push((hf_row, hf_end, Some(SettingKey::PrivilegedFaceConsent), idx));
             }
             lines.push(Line::raw(
                 "  Machine-wide for sudo/polkit; pam_irlume and irlumed must agree.",
@@ -2599,7 +2767,12 @@ impl App {
                 bio_end_line = push_narrow_inline_detail(&mut lines, SettingKey::EnforceBiopolicy);
             }
             if let Some(idx) = key_index(SettingKey::EnforceBiopolicy) {
-                row_key_lines.push((bio_row, bio_end_line, SettingKey::EnforceBiopolicy, idx));
+                row_key_lines.push((
+                    bio_row,
+                    bio_end_line,
+                    Some(SettingKey::EnforceBiopolicy),
+                    idx,
+                ));
             }
             lines.push(Line::from(Span::styled(
                 "  Restricts keyring release to Login/Elevation; password always stays available.",
@@ -2648,7 +2821,7 @@ impl App {
             .map(|(i, &k)| (i, k))
             .collect();
 
-        if !extra_registry_keys.is_empty() {
+        if !extra_registry_keys.is_empty() || !extra_obs.is_empty() {
             lines.push(Line::raw(""));
             lines.push(section(match self.settings_tab {
                 SettingsControlsTab::GeneralSecurity => {
@@ -2675,7 +2848,79 @@ impl App {
                 if !wide && self.settings_details_expanded && is_sel {
                     end_line = push_narrow_inline_detail(&mut lines, key);
                 }
-                row_key_lines.push((row, end_line, key, idx));
+                row_key_lines.push((row, end_line, Some(key), idx));
+            }
+            let theme = th();
+            for (extra_i, obs) in extra_obs.iter().enumerate() {
+                let idx = keys.len() + extra_i;
+                let row = lines.len();
+                let is_sel = idx == selected_idx;
+                let row_bg =
+                    (is_sel && theme.uses_surface_elevation()).then_some(theme.bg_selected);
+                let val = crate::config_cmd::format_effective_value(obs);
+                let (badge, color, bold) = source_badge_parts(obs.source);
+                let mut badge_style = Style::new().fg(color);
+                if bold {
+                    badge_style = badge_style.add_modifier(Modifier::BOLD);
+                }
+                let mut key_style = if is_sel && !theme.uses_surface_elevation() {
+                    theme.selected_style()
+                } else {
+                    Style::new().add_modifier(Modifier::BOLD)
+                };
+                let mut val_style = muted;
+                if let Some(bg) = row_bg {
+                    badge_style = badge_style.bg(bg);
+                    key_style = key_style.bg(bg);
+                    val_style = val_style.bg(bg);
+                }
+                let lead = if is_sel {
+                    let mut st = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+                    if let Some(bg) = row_bg {
+                        st = st.bg(bg);
+                    }
+                    Span::styled(
+                        if theme.uses_surface_elevation() {
+                            "▎ "
+                        } else {
+                            "› "
+                        },
+                        st,
+                    )
+                } else {
+                    Span::raw("  ")
+                };
+                let mut line = clip_line(
+                    Line::from(vec![
+                        lead,
+                        Span::styled(obs.key.clone(), key_style),
+                        Span::raw("  "),
+                        Span::styled(badge, badge_style),
+                        Span::styled(format!("  {val} (read-only)"), val_style),
+                    ]),
+                    usize::from(main_area.width),
+                );
+                if let Some(bg) = row_bg {
+                    line = line.style(Style::new().bg(bg));
+                }
+                lines.push(line);
+                inline_targets.push(PageTarget::whole(row, Click::SettingSelect(idx)));
+                let mut end_line = lines.len();
+                if !wide && self.settings_details_expanded && is_sel {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "    Detail: {} = {} · sudo irlume config get {}",
+                            obs.key, val, obs.key
+                        ),
+                        Style::new().fg(theme.accent),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "    Reported by a newer daemon (read-only in this TUI).",
+                        muted,
+                    )));
+                    end_line = lines.len();
+                }
+                row_key_lines.push((row, end_line, None, idx));
             }
         }
 
@@ -2687,23 +2932,19 @@ impl App {
         )));
 
         let reveal = if self.settings_reveal.replace(false) {
-            selected_key.and_then(|sel_key| {
-                row_key_lines.iter().find(|(_, _, k, _)| *k == sel_key).map(
-                    |(line_idx, end_idx, _, _)| {
-                        let first = if selected_idx == 0 && !self.settings_details_expanded {
-                            0
-                        } else {
-                            *line_idx
-                        };
-                        let padded_end = if selected_idx > 0 {
-                            end_idx.saturating_add(1).min(lines.len())
-                        } else {
-                            *end_idx
-                        };
-                        first..padded_end
-                    },
-                )
-            })
+            row_key_lines
+                .iter()
+                .find(|(_, _, _, idx)| *idx == selected_idx)
+                .map(|(line_idx, end_idx, _, _)| {
+                    let first = if selected_idx == 0 { 0 } else { *line_idx };
+                    let padded_end = if selected_idx > 0 {
+                        end_idx.saturating_add(1).min(lines.len())
+                    } else {
+                        *end_idx
+                    };
+                    first..padded_end
+                })
+                .or_else(|| (selected_idx == 0).then_some(0..1))
         } else {
             None
         };
@@ -2715,19 +2956,21 @@ impl App {
         );
         let rendered_rects = self.draw_page_paragraph_rects(f, main_area, lines, &targets, reveal);
 
-        // Map rendered setting lines into exact screen-space `setting_row_hits`
-        // (tracking wrapped visual heights and scroll offsets from `draw_page_paragraph_rects`).
+        // Map rendered editable setting lines into exact screen-space
+        // `setting_row_hits` (tracking wrapped visual heights and scroll offsets).
         {
             let mut hits_ref = self.setting_row_hits.borrow_mut();
-            for (line_idx, _, key, sel_idx) in row_key_lines {
-                if let Some(Some(rect)) = rendered_rects.get(line_idx) {
-                    hits_ref.push((*rect, key, sel_idx));
+            for (line_idx, _, key_opt, sel_idx) in row_key_lines {
+                if let Some(key) = key_opt {
+                    if let Some(Some(rect)) = rendered_rects.get(line_idx) {
+                        hits_ref.push((*rect, key, sel_idx));
+                    }
                 }
             }
         }
 
         if let Some(insp) = inspector_area {
-            self.draw_settings_inspector(f, insp, selected_key, None, false);
+            self.draw_settings_inspector(f, insp, selected_key, selected_extra, false);
         }
     }
 

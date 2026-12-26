@@ -526,6 +526,9 @@ enum Suspend {
     LoginStatus,
     LoginEnable,
     RestartDaemon,
+    /// Restart `irlumed` without altering its systemd enablement state (used
+    /// by the Camera Controls / Settings restart banner and Command Palette).
+    RestartDaemonOnly,
     RestartFprintd,
     SelinuxLoad,
     /// Switch the active camera pair; root op (writes /etc), so it suspends to
@@ -614,6 +617,7 @@ enum ConfirmAct {
     Daemon(Request),
     Sus(Suspend),
     CameraQualification,
+    InspectV4l2,
 }
 
 /// A y/n confirm with a SPECIFIC verb on the affirmative (GNOME HIG: "Label
@@ -1479,10 +1483,14 @@ struct App {
     /// runs with its own env, e.g. a packaged install).
     health: Option<HealthInfo>,
     preferences: Option<irlume_common::PreferencesState>,
+    /// Timestamp when `preferences` was last observed from `light_load`.
+    preferences_observed_at: Option<Instant>,
     /// Live `SettingsSnapshot` observed via `observe_settings()` (daemon IPC with local fallback).
     settings_snapshot: Option<irlume_common::SettingsSnapshot>,
     /// Where `settings_snapshot` came from (`Daemon`, `LocalOlderDaemon`, `LocalDaemonUnavailable`).
     settings_origin: Option<irlume_common::client::SettingsOrigin>,
+    /// Timestamp when `settings_snapshot` was last observed from `SettingsOrigin::Daemon`.
+    settings_observed_at: Option<Instant>,
     /// Non-None when `settings.conf` is a declarative/read-only symlink (e.g. NixOS).
     settings_read_only: Option<String>,
     /// In-flight background settings observation load.
@@ -1823,8 +1831,10 @@ impl App {
             enroll_error: None,
             health: None,
             preferences: None,
+            preferences_observed_at: None,
             settings_snapshot: None,
             settings_origin: None,
+            settings_observed_at: None,
             settings_read_only: None,
             settings_load: None,
             restart_needed: false,

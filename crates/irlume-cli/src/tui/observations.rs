@@ -460,6 +460,15 @@ impl App {
         for source in Source::ALL {
             self.freshness.observation_mut(source).record(true, now);
         }
+        if self.preferences.is_some() && self.preferences_observed_at.is_none() {
+            self.preferences_observed_at = Some(now);
+        }
+        if self.settings_snapshot.is_some()
+            && self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon)
+            && self.settings_observed_at.is_none()
+        {
+            self.settings_observed_at = Some(now);
+        }
     }
 
     pub(super) fn clear_source(&mut self, source: Source) {
@@ -468,9 +477,11 @@ impl App {
             Source::Health => self.health = None,
             Source::Preferences => {
                 self.preferences = None;
+                self.preferences_observed_at = None;
                 if self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon) {
                     self.settings_snapshot = None;
                     self.settings_origin = None;
+                    self.settings_observed_at = None;
                 }
             }
             Source::Wallet => {
@@ -568,6 +579,8 @@ impl App {
         ] {
             self.freshness.cycle_mut(worker).invalidate();
         }
+        self.preferences_observed_at = None;
+        self.settings_observed_at = None;
         self.invalidate_v4l2_inspect();
         self.invalidate_keyring_diagnostic();
     }
@@ -1367,11 +1380,16 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            self.freshness.observation_mut(source).record(
-                l.observed_at[index].is_some(),
-                l.observed_at[index].unwrap_or_else(Instant::now),
-            );
-            if l.observed_at[index].is_none() {
+            let observed = l.observed_at[index];
+            let keep_newer_settings_ts = matches!(source, Source::Preferences)
+                && observed
+                    .is_some_and(|at| self.settings_observed_at.is_some_and(|s_at| s_at > at));
+            if !keep_newer_settings_ts {
+                self.freshness
+                    .observation_mut(source)
+                    .record(observed.is_some(), observed.unwrap_or_else(Instant::now));
+            }
+            if observed.is_none() {
                 self.clear_source(source);
             }
         }
@@ -1422,6 +1440,7 @@ impl App {
         // still land via the heavy sweep so Repair can diagnose.
         self.health = l.health;
         self.preferences = l.preferences;
+        self.preferences_observed_at = l.observed_at[1].filter(|_| self.preferences.is_some());
         // The daemon is the authority on cameras while it is reachable.
         if let Some(h) = self.health.as_ref() {
             self.reported_caps = Self::caps_from_health(h);
@@ -1592,9 +1611,11 @@ impl App {
         self.settings_load = Some(rx);
     }
 
-    /// On-demand read-only live RGB V4L2 controls snapshot via daemon
+    /// On-demand live RGB V4L2 controls snapshot via daemon
     /// `Request::CameraDiagnostics` (Track #3 share-safe `rgb_controls`).
-    /// Never runs passively on screen entry and never writes V4L2 controls.
+    /// Never runs passively on screen entry; callers confirm before opening
+    /// the camera diagnostics session (temporary session controls are restored
+    /// on close, with zero persistent V4L2 writes).
     pub(super) fn start_v4l2_inspect(&mut self) {
         if self.capture_blocked() {
             let msg = crate::CAPTURE_BLOCKED.to_string();
@@ -1607,7 +1628,10 @@ impl App {
         }
         let generation = self.v4l2_inspect_gen;
         self.v4l2_inspect = V4l2InspectState::Probing;
-        self.log('→', "inspecting live RGB V4L2 controls (read-only)");
+        self.log(
+            '→',
+            "inspecting live RGB V4L2 controls via camera diagnostics",
+        );
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let outcome = match irlume_common::client::request_with_timeout(

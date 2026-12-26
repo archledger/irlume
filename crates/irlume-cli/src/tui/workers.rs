@@ -266,11 +266,17 @@ impl App {
                 match result {
                     Ok(outcome) if outcome.generation == generation => {
                         if outcome.origin == irlume_common::client::SettingsOrigin::Daemon {
-                            self.freshness
-                                .observation_mut(Source::Preferences)
-                                .record(true, outcome.observed_at);
-                            self.preferences =
-                                Some(Self::preferences_from_settings_snapshot(&outcome.snapshot));
+                            self.settings_observed_at = Some(outcome.observed_at);
+                            if self
+                                .preferences_observed_at
+                                .is_none_or(|p_at| outcome.observed_at >= p_at)
+                            {
+                                self.freshness
+                                    .observation_mut(Source::Preferences)
+                                    .record(true, outcome.observed_at);
+                            }
+                        } else {
+                            self.settings_observed_at = None;
                         }
                         self.settings_snapshot = Some(outcome.snapshot);
                         self.settings_origin = Some(outcome.origin);
@@ -1090,6 +1096,7 @@ impl App {
             // A child can change app policy before failing. Refresh after any
             // exit, since the exit status alone says nothing about rollback.
             self.preferences = None;
+            self.preferences_observed_at = None;
             self.light_load = None; // discard observations begun before the mutation
             self.freshness.cycle_mut(Worker::Light).abort();
             self.settings_load = None;
@@ -1544,6 +1551,11 @@ impl App {
                         "systemctl enable irlumed; systemctl restart irlumed",
                     ],
                 ) {
+                    self.restart_needed = false;
+                }
+            }
+            Suspend::RestartDaemonOnly => {
+                if self.sudo_step_ok("restart irlumed", &["systemctl", "restart", "irlumed"]) {
                     self.restart_needed = false;
                 }
             }

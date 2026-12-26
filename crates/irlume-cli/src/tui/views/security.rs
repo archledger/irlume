@@ -64,8 +64,27 @@ impl App {
         }
     }
 
+    /// True when `light_load`'s `PreferencesState` is usable and strictly newer
+    /// than the latest daemon `SettingsSnapshot` observation (so external config
+    /// updates observed by `light_load` are never masked by an older snapshot).
+    pub(in crate::tui) fn preferences_strictly_newer_than_settings(&self) -> bool {
+        if !self.source_usable(Source::Preferences) || self.preferences.is_none() {
+            return false;
+        }
+        match (self.preferences_observed_at, self.settings_observed_at) {
+            (Some(p_at), Some(s_at)) => p_at > s_at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
     pub(in crate::tui) fn preference_state(&self) -> irlume_common::PreferencesState {
         if self.source_usable(Source::Preferences) {
+            if self.preferences_strictly_newer_than_settings() {
+                if let Some(pref) = self.preferences {
+                    return pref;
+                }
+            }
             if self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon) {
                 if let Some(snap) = self.settings_snapshot.as_ref() {
                     return Self::preferences_from_settings_snapshot(snap);

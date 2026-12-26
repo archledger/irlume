@@ -399,6 +399,7 @@ impl App {
                         }
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
                         ConfirmAct::CameraQualification => self.refresh_qualification(),
+                        ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
                     }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -685,7 +686,7 @@ impl App {
             SC_REPAIR => self.repair.len(),
             SC_CAMERAS => self.pairs.len(),
             SC_CAMERA_CONTROLS => self.camera_controls_row_count(),
-            SC_SETTINGS => self.settings_section_keys().len(),
+            SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
             _ => return,
@@ -749,7 +750,7 @@ impl App {
             SC_REPAIR => self.repair.len(),
             SC_CAMERAS => self.pairs.len(),
             SC_CAMERA_CONTROLS => self.camera_controls_row_count(),
-            SC_SETTINGS => self.settings_section_keys().len(),
+            SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
             _ => return,
@@ -1093,7 +1094,7 @@ impl App {
                 self.cam_ctrl_sel = 0;
                 self.cam_ctrl_scroll.set(0);
             }
-            (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.start_v4l2_inspect(),
+            (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
             (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Camera),
             ),
@@ -1424,6 +1425,7 @@ impl App {
             (SC_SETTINGS, KeyCode::Char('f')) => {
                 self.settings_tab = self.settings_tab.next();
                 self.settings_sel = 0;
+                self.settings_reveal.set(true);
             }
             (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
@@ -1434,6 +1436,13 @@ impl App {
             (SC_SETTINGS, KeyCode::Char(' ')) => {
                 if let Some(key) = self.selected_setting_key() {
                     self.request_setting_toggle(key);
+                } else if let Some(extra) = self.selected_extra_settings_observation() {
+                    let msg = format!(
+                        "Read-only setting ({}): reported by a newer daemon; edit via CLI",
+                        extra.key
+                    );
+                    self.log('·', msg.clone());
+                    self.show_toast_kind(msg, ToastKind::Warn);
                 }
             }
             (SC_SETTINGS, KeyCode::Enter) => {
@@ -2423,6 +2432,7 @@ impl App {
                 Click::SettingsTab(tab) => {
                     self.settings_tab = tab;
                     self.settings_sel = 0;
+                    self.settings_reveal.set(true);
                 }
                 Click::SettingSelect(idx) => match self.screen {
                     SC_CAMERA_CONTROLS => {
@@ -2436,7 +2446,7 @@ impl App {
                         }
                     }
                     SC_SETTINGS => {
-                        let len = self.settings_section_keys().len();
+                        let len = self.settings_section_row_count();
                         if idx < len {
                             if self.settings_sel == idx {
                                 self.settings_details_expanded = !self.settings_details_expanded;
@@ -2452,7 +2462,7 @@ impl App {
                 },
                 Click::SettingToggle(key) => self.request_setting_toggle(key),
                 Click::SettingSet(key, val) => self.request_setting_set(key, val),
-                Click::InspectV4l2 => self.start_v4l2_inspect(),
+                Click::InspectV4l2 => self.open_v4l2_inspect_confirm(),
                 Click::RestartDaemonBanner => self.open_restart_daemon_confirm(),
                 Click::ResetSection(section) => {
                     self.request_setting_reset(ConfigResetTarget::Section(section));
@@ -2699,7 +2709,7 @@ impl App {
             SC_CAMERA_CONTROLS if self.restart_needed => &[
                 ("space", "Toggle Setting…"),
                 ("f", "Filter Category"),
-                ("p", "Inspect V4L2"),
+                ("p", "Inspect V4L2…"),
                 ("R", "Reset Defaults…"),
                 ("x", "Restart irlumed…"),
                 ("r", "Refresh"),
@@ -2708,7 +2718,7 @@ impl App {
             SC_CAMERA_CONTROLS => &[
                 ("space", "Toggle Setting…"),
                 ("f", "Filter Category"),
-                ("p", "Inspect V4L2"),
+                ("p", "Inspect V4L2…"),
                 ("R", "Reset Defaults…"),
                 ("r", "Refresh"),
                 ("enter", "Toggle Details"),

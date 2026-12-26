@@ -11,15 +11,18 @@ All notable changes to irlume are documented here. This project adheres to
   Cameras) and upgrade **Preferences** (`8`, `--page settings`) in `irlume tui`
   using the shared `irlume-common::settings` registry and background daemon
   `SettingsStatus` observation: dynamically render all 20 registered settings
-  (plus forward-compatible daemon keys) with clickable category sub-tabs,
-  vertical scrollbars, inline toggle pills and segmented controls, source and
-  restart badges, a wide-viewport right-side Inspector (with compact inline
-  details at `90x24` and `80x24`), an on-demand read-only live RGB V4L2
-  controls snapshot (`[p] Inspect V4L2`), NixOS read-only symlink and inline
-  `Restart irlumed` banners, local vs daemon `IRLUME_*` override guards,
-  elevated shadow security/reset confirmation modals delegating exclusively to
-  `sudo irlume config set` / `reset`, a `Ctrl+K` Command Palette shadow modal,
-  and a right-click setting Context Menu with safe OSC 52 CLI copy.
+  (plus forward-compatible daemon keys on both Camera Controls and Preferences)
+  with clickable category sub-tabs, vertical scrollbars, inline toggle pills
+  and segmented controls, source and restart badges, a wide-viewport right-side
+  Inspector (with compact inline details at `90x24` and `80x24`), an on-demand
+  live RGB V4L2 controls snapshot (`[p] Inspect V4L2`, confirmed camera
+  diagnostics that briefly opens the camera and restores temporary session
+  controls on close with zero persistent V4L2 writes), NixOS read-only symlink
+  and inline `Restart irlumed` (`sudo systemctl restart irlumed`) banners,
+  local vs daemon `IRLUME_*` override guards, elevated shadow security/reset
+  confirmation modals delegating exclusively to `sudo irlume config set` /
+  `reset`, a `Ctrl+K` Command Palette shadow modal, and a right-click setting
+  Context Menu with safe OSC 52 CLI copy.
 
 - Add SunplusIT `400x400` `YUYV` to `340x340` `L8` IR center cropping for
   fd-verified `uvcvideo` cameras (`04f2:{b5ac,b5cf,b613,b615}` and

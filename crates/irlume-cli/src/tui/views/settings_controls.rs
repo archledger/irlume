@@ -254,6 +254,19 @@ impl App {
         self.camera_control_keys().len() + self.extra_camera_observations().len()
     }
 
+    /// Clamp a list selection index identically for rendering and keyboard/mouse
+    /// actions (`sel.min(total_rows - 1)`), so when trailing extra daemon rows
+    /// disappear, selection lands on the last remaining row rather than jumping
+    /// to row 0.
+    fn clamped_setting_selection(sel: usize, keys_len: usize, extras_len: usize) -> usize {
+        let total = keys_len + extras_len;
+        if total == 0 {
+            0
+        } else {
+            sel.min(total.saturating_sub(1))
+        }
+    }
+
     /// Currently selected forward-compatible camera observation (read-only) on
     /// `SC_CAMERA_CONTROLS`, if selection rests past the compiled registry keys.
     pub(in crate::tui) fn selected_extra_camera_observation(&self) -> Option<&SettingObservation> {
@@ -261,12 +274,11 @@ impl App {
             return None;
         }
         let keys_len = self.camera_control_keys().len();
-        if self.cam_ctrl_sel < keys_len {
-            return None;
-        }
-        self.extra_camera_observations()
-            .get(self.cam_ctrl_sel - keys_len)
-            .copied()
+        let extras = self.extra_camera_observations();
+        let idx = Self::clamped_setting_selection(self.cam_ctrl_sel, keys_len, extras.len());
+        (idx >= keys_len)
+            .then(|| extras.get(idx - keys_len).copied())
+            .flatten()
     }
 
     /// Dynamic list of `SettingSection::Settings` keys matching the active sub-tab.
@@ -313,40 +325,36 @@ impl App {
             return None;
         }
         let keys_len = self.settings_section_keys().len();
-        if self.settings_sel < keys_len {
-            return None;
-        }
-        self.extra_settings_observations()
-            .get(self.settings_sel - keys_len)
-            .copied()
+        let extras = self.extra_settings_observations();
+        let idx = Self::clamped_setting_selection(self.settings_sel, keys_len, extras.len());
+        (idx >= keys_len)
+            .then(|| extras.get(idx - keys_len).copied())
+            .flatten()
     }
 
     /// Currently selected `SettingKey` on `SC_CAMERA_CONTROLS` or `SC_SETTINGS`.
-    /// Returns `None` when selection rests on a forward-compatible extra daemon
-    /// key rather than a compiled `SettingKey`.
+    /// Uses the same clamped index as rendering so when trailing extra daemon
+    /// rows disappear, selection lands on the last remaining key rather than
+    /// disagreeing with the highlighted row.
     pub(in crate::tui) fn selected_setting_key(&self) -> Option<SettingKey> {
         match self.screen {
             SC_CAMERA_CONTROLS => {
                 let keys = self.camera_control_keys();
-                let extras_len = self.extra_camera_observations().len();
-                if self.cam_ctrl_sel < keys.len() {
-                    Some(keys[self.cam_ctrl_sel])
-                } else if self.cam_ctrl_sel < keys.len() + extras_len {
-                    None
-                } else {
-                    keys.first().copied()
-                }
+                let idx = Self::clamped_setting_selection(
+                    self.cam_ctrl_sel,
+                    keys.len(),
+                    self.extra_camera_observations().len(),
+                );
+                keys.get(idx).copied()
             }
             SC_SETTINGS => {
                 let keys = self.settings_section_keys();
-                let extras_len = self.extra_settings_observations().len();
-                if self.settings_sel < keys.len() {
-                    Some(keys[self.settings_sel])
-                } else if self.settings_sel < keys.len() + extras_len {
-                    None
-                } else {
-                    keys.first().copied()
-                }
+                let idx = Self::clamped_setting_selection(
+                    self.settings_sel,
+                    keys.len(),
+                    self.extra_settings_observations().len(),
+                );
+                keys.get(idx).copied()
             }
             _ => None,
         }
@@ -577,6 +585,26 @@ impl App {
                 }
                 _ => {}
             }
+            // `PreferencesState` cannot distinguish an explicit default-valued
+            // entry saved in `settings.conf` (e.g. `privileged_face_consent=1`)
+            // from an unset built-in default. When the fresh effective value
+            // still matches `settings_snapshot` and the snapshot recorded
+            // `SettingSource::File`, preserve its `file_value` provenance.
+            if !obs.env_overridden && obs.source == SettingSource::Default {
+                if let Some(snap_obs) = self
+                    .settings_snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.get(key))
+                {
+                    if snap_obs.source == SettingSource::File
+                        && snap_obs.effective_value == obs.effective_value
+                        && snap_obs.file_value.is_some()
+                    {
+                        obs.source = SettingSource::File;
+                        obs.file_value = snap_obs.file_value.clone();
+                    }
+                }
+            }
         }
         obs
     }
@@ -698,6 +726,35 @@ impl App {
         }
     }
 
+    /// True when live daemon observation is available for daemon-gated security
+    /// preferences (`PrivilegedFaceConsent`, `EnforceBiopolicy`), via either
+    /// daemon `SettingsStatus` or usable daemon `PreferencesState`.
+    fn daemon_security_preferences_observed(&self) -> bool {
+        self.settings_origin == Some(SettingsOrigin::Daemon)
+            || self.source_usable(Source::Preferences)
+    }
+
+    /// Block `PrivilegedFaceConsent` and `EnforceBiopolicy` mutations when
+    /// daemon observation is unavailable (matching legacy `[p]`/`[b]`, since
+    /// local reads cannot see daemon systemd drop-in overrides).
+    fn guard_daemon_security_available(&mut self, key: SettingKey) -> bool {
+        if matches!(
+            key,
+            SettingKey::PrivilegedFaceConsent | SettingKey::EnforceBiopolicy
+        ) && !self.daemon_security_preferences_observed()
+        {
+            let screen = self.screen_title(SC_REPAIR);
+            let msg = format!(
+                "Cannot change {}: daemon observation unavailable; open {screen} to check irlumed, then press r to refresh",
+                key.as_str()
+            );
+            self.log('!', msg.clone());
+            self.show_toast_kind(msg, ToastKind::Warn);
+            return false;
+        }
+        true
+    }
+
     /// Block `PrivilegedFaceConsent` and `EnforceBiopolicy` mutations when an
     /// active daemon environment override (systemd drop-in) controls them,
     /// matching `[p]` / `[b]` and `docs/reference/TUI.md`.
@@ -778,6 +835,9 @@ impl App {
             );
             self.log('!', msg.clone());
             self.show_toast_kind(msg, ToastKind::Warn);
+            return;
+        }
+        if !self.guard_daemon_security_available(key) {
             return;
         }
         let obs = self.setting_observation(key);
@@ -872,6 +932,11 @@ impl App {
             self.log('!', msg.clone());
             self.show_toast_kind(msg, ToastKind::Warn);
             return;
+        }
+        if let ConfigResetTarget::Key(key) = target {
+            if !self.guard_daemon_security_available(key) {
+                return;
+            }
         }
         for &key in &affected_keys {
             let obs = self.setting_observation(key);
@@ -1063,7 +1128,7 @@ impl App {
             || self.sections.is_some()
             || self.activity_history_open
             || self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
         {
             return;
         }
@@ -1291,7 +1356,7 @@ impl App {
             "Inspect live RGB V4L2 controls via camera diagnostics?\n\n\
              This briefly opens the camera session (and runs IR diagnostics when present), \
              reads pre-tuning RGB V4L2 controls before session tuning, and restores temporary \
-             session controls on close. Zero persistent V4L2 writes or settings.conf edits are made."
+             session controls on close (best-effort; does not write persistent config)."
                 .into(),
             "Inspect V4L2",
             ConfirmAct::InspectV4l2,
@@ -1332,7 +1397,7 @@ impl App {
             || self.sections.is_some()
             || self.activity_history_open
             || self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
         {
             return;
         }
@@ -1369,11 +1434,8 @@ impl App {
         let keys = self.camera_control_keys();
         let extras = self.extra_camera_observations();
         let total_rows = keys.len() + extras.len();
-        let selected_idx = if total_rows == 0 {
-            0
-        } else {
-            self.cam_ctrl_sel.min(total_rows.saturating_sub(1))
-        };
+        let selected_idx =
+            Self::clamped_setting_selection(self.cam_ctrl_sel, keys.len(), extras.len());
         let selected_key = keys.get(selected_idx).copied();
         let selected_extra = if selected_idx >= keys.len() {
             extras.get(selected_idx - keys.len()).copied()
@@ -1434,7 +1496,7 @@ impl App {
             (left, Some(right), None)
         } else {
             let strip_h = if self.cam_ctrl_details_expanded {
-                7u16.min(main_area.height / 2)
+                8u16.min(main_area.height.saturating_sub(3))
             } else {
                 3u16.min(main_area.height.saturating_sub(3))
             };
@@ -2291,7 +2353,7 @@ impl App {
         );
         let body_lines: Vec<Line<'static>> = match &self.v4l2_inspect {
             V4l2InspectState::Idle => vec![Line::from(Span::styled(
-                "On-demand camera diagnostics (asks first; briefly opens camera, restores session controls on close; zero persistent V4L2 writes). Press [p] to inspect.",
+                "On-demand camera diagnostics (asks first; briefly opens camera, restores temporary session controls on close, best-effort; no persistent config writes). Press [p] to inspect.",
                 muted,
             ))],
             V4l2InspectState::Probing => {
@@ -2371,6 +2433,13 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        let show_v4l2_row = include_v4l2 && inner.height >= 2;
+        let text_h = if show_v4l2_row {
+            inner.height.saturating_sub(1)
+        } else {
+            inner.height
+        };
+        let text_area = Rect::new(inner.x, inner.y, inner.width, text_h);
         let mut lines: Vec<Line<'static>> = Vec::new();
         if let Some(key) = selected_key {
             let obs = self.setting_observation(key);
@@ -2391,7 +2460,7 @@ impl App {
                     Span::styled(env_tag, Style::new().fg(theme.warn)),
                     Span::styled("  [Space] toggle · [Enter] details", muted),
                 ]),
-                usize::from(inner.width),
+                usize::from(text_area.width),
             ));
             if self.cam_ctrl_details_expanded || self.settings_details_expanded {
                 let next = self.setting_next_value(key);
@@ -2403,12 +2472,9 @@ impl App {
                         ),
                         Style::new().fg(theme.accent),
                     )),
-                    usize::from(inner.width),
+                    usize::from(text_area.width),
                 ));
-                lines.push(clip_line(
-                    Line::from(Span::styled(setting_safety_note(key), muted)),
-                    usize::from(inner.width),
-                ));
+                lines.push(Line::from(Span::styled(setting_safety_note(key), muted)));
             }
         } else if let Some(obs) = selected_extra {
             let eff = crate::config_cmd::format_effective_value(obs);
@@ -2420,10 +2486,11 @@ impl App {
                     ),
                     Span::styled("  (read-only newer daemon key)", muted),
                 ]),
-                usize::from(inner.width),
+                usize::from(text_area.width),
             ));
         }
-        if include_v4l2 && lines.len() < usize::from(inner.height) {
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text_area);
+        if show_v4l2_row {
             let v4l2_status = match &self.v4l2_inspect {
                 V4l2InspectState::Idle => "idle (on-demand)".to_owned(),
                 V4l2InspectState::Probing => {
@@ -2453,21 +2520,24 @@ impl App {
             };
             let btn = "[p] Inspect V4L2";
             let btn_w = Line::raw(btn).width() as u16;
-            let btn_y = inner.y.saturating_add(lines.len() as u16);
+            let btn_y = inner.bottom().saturating_sub(1);
             self.hit(
                 Rect::new(inner.x, btn_y, btn_w.min(inner.width), 1),
                 Click::InspectV4l2,
             );
-            lines.push(clip_line(
+            let v4l2_line = clip_line(
                 Line::from(vec![
                     Span::styled(btn, theme.pill_active_style()),
                     Span::raw("  "),
                     Span::styled(v4l2_status, muted),
                 ]),
                 usize::from(inner.width),
-            ));
+            );
+            f.render_widget(
+                Paragraph::new(v4l2_line),
+                Rect::new(inner.x, btn_y, inner.width, 1),
+            );
         }
-        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// Upgraded Settings (`SC_SETTINGS`) view: preserves ALL existing legacy
@@ -2500,12 +2570,8 @@ impl App {
 
         let keys = self.settings_section_keys();
         let extra_obs = self.extra_settings_observations();
-        let total_rows = keys.len() + extra_obs.len();
-        let selected_idx = if total_rows == 0 {
-            0
-        } else {
-            self.settings_sel.min(total_rows.saturating_sub(1))
-        };
+        let selected_idx =
+            Self::clamped_setting_selection(self.settings_sel, keys.len(), extra_obs.len());
         let selected_key = keys.get(selected_idx).copied();
         let selected_extra = if selected_idx >= keys.len() {
             extra_obs.get(selected_idx - keys.len()).copied()

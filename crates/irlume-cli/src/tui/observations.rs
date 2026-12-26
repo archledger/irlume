@@ -1371,6 +1371,12 @@ impl App {
     /// clamps the inline version used to apply.
     pub(super) fn apply_light(&mut self, l: LightState) {
         let became_up = !self.daemon_up && l.daemon_up;
+        let has_fresh_daemon_settings = l.daemon_up
+            && self.settings_origin == Some(irlume_common::client::SettingsOrigin::Daemon)
+            && self.settings_snapshot.is_some()
+            && self.settings_observed_at.is_some_and(|s_at| {
+                self.now().saturating_duration_since(s_at) <= Source::Preferences.max_age()
+            });
         for (index, source) in [
             Source::Health,
             Source::Preferences,
@@ -1381,6 +1387,17 @@ impl App {
         .enumerate()
         {
             let observed = l.observed_at[index];
+            if matches!(source, Source::Preferences)
+                && observed.is_none()
+                && has_fresh_daemon_settings
+            {
+                // Keep a valid, fresh daemon SettingsSnapshot intact if the
+                // light PreferencesStatus sub-query failed; clear only the
+                // light `self.preferences` fields.
+                self.preferences = None;
+                self.preferences_observed_at = None;
+                continue;
+            }
             let keep_newer_settings_ts = matches!(source, Source::Preferences)
                 && observed
                     .is_some_and(|at| self.settings_observed_at.is_some_and(|s_at| s_at > at));
@@ -1615,7 +1632,7 @@ impl App {
     /// `Request::CameraDiagnostics` (Track #3 share-safe `rgb_controls`).
     /// Never runs passively on screen entry; callers confirm before opening
     /// the camera diagnostics session (temporary session controls are restored
-    /// on close, with zero persistent V4L2 writes).
+    /// on close, best-effort; does not write persistent config).
     pub(super) fn start_v4l2_inspect(&mut self) {
         if self.capture_blocked() {
             let msg = crate::CAPTURE_BLOCKED.to_string();

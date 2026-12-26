@@ -751,7 +751,7 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
     let confirm_body = app.confirm.as_ref().map(|(b, _, _)| b.as_str()).unwrap_or("");
     assert!(
         confirm_body.contains("briefly opens the camera")
-            && confirm_body.contains("restores temporary session controls on close"),
+            && confirm_body.contains("restores temporary session controls on close (best-effort; does not write persistent config)"),
         "{confirm_body}"
     );
     assert_eq!(app.v4l2_inspect, V4l2InspectState::Idle);
@@ -776,11 +776,21 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
 
     app.execute_palette_action(PaletteAction::InspectV4l2);
     assert!(matches!(app.confirm, Some((_, _, ConfirmAct::InspectV4l2))));
-    // Confirming with `y` starts the on-demand probe (hits dead_socket -> Error cleanly after drain).
+    // Confirming with `y` starts the real on-demand probe; wait for it to finish
+    // against `dead_socket()` before installing synthetic receivers so no thread outlives the guard.
     app.on_key(KeyCode::Char('y'));
     assert_eq!(app.v4l2_inspect, V4l2InspectState::Probing);
     assert!(app.v4l2_inspect_load.is_some());
-    app.v4l2_inspect_load = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.v4l2_inspect_load.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll();
+    }
+    assert!(
+        app.v4l2_inspect_load.is_none(),
+        "real V4L2 inspect worker must terminate cleanly against dead_socket"
+    );
+    assert!(matches!(app.v4l2_inspect, V4l2InspectState::Error(_)));
     app.v4l2_inspect = V4l2InspectState::Idle;
 
     // Injecting an in-flight channel simulates confirmed Probing state.
@@ -2098,4 +2108,331 @@ fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
     assert!(!app.cam_ctrl_details_expanded);
     let restored = draw_text_at(&app, 120, 26);
     assert!(restored.contains("On-demand camera diagnostics"), "{restored}");
+}
+
+#[test]
+fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
+    use irlume_common::settings::{
+        SettingApplyMode, SettingCategory, SettingObservation, SettingSafety, SettingSection,
+        SettingSource, SettingValueKindWire,
+    };
+
+    let make_extra = |key: &str, section: SettingSection, category: SettingCategory| {
+        SettingObservation {
+            key: key.into(),
+            section,
+            category,
+            value_kind: SettingValueKindWire::Bool,
+            apply_mode: SettingApplyMode::Live,
+            safety: SettingSafety::Standard,
+            env_var: None,
+            source: SettingSource::File,
+            effective_value: Some("1".into()),
+            default_value: Some("0".into()),
+            file_value: Some("1".into()),
+            file_invalid: false,
+            active_env_var: None,
+            env_overridden: false,
+            fail_closed: false,
+        }
+    };
+
+    let mut app = camera_controls_app();
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        snap.settings.push(make_extra(
+            "future_cam_key",
+            SettingSection::Camera,
+            SettingCategory::CameraIr,
+        ));
+        snap.settings.push(make_extra(
+            "future_settings_key",
+            SettingSection::Settings,
+            SettingCategory::GeneralSecurity,
+        ));
+    }
+
+    // 1. Camera Controls: select trailing extra row, then remove it -> clamps to last compiled key.
+    app.screen = SC_CAMERA_CONTROLS;
+    app.on_key(KeyCode::Char('G'));
+    assert_eq!(app.cam_ctrl_sel, 13);
+    assert!(app.selected_setting_key().is_none());
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        snap.settings.retain(|o| o.key != "future_cam_key");
+    }
+    let last_cam = app.camera_control_keys().last().copied();
+    assert_eq!(
+        app.selected_setting_key(),
+        last_cam,
+        "clamped Camera Controls selection must land on last compiled key, matching rendering"
+    );
+    app.confirm = None;
+    app.on_key(KeyCode::Char(' '));
+    assert!(
+        matches!(
+            app.confirm,
+            Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key, .. })))
+                if Some(key) == last_cam
+        ),
+        "Space after trailing extra Camera Controls row disappears must target last compiled key"
+    );
+    app.confirm = None;
+
+    // 2. Settings: select trailing extra row, then remove it -> clamps to last compiled key.
+    app.screen = SC_SETTINGS;
+    app.on_key(KeyCode::Char('G'));
+    assert_eq!(app.settings_sel, 7);
+    assert!(app.selected_setting_key().is_none());
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        snap.settings.retain(|o| o.key != "future_settings_key");
+    }
+    let last_set = app.settings_section_keys().last().copied();
+    assert_eq!(
+        app.selected_setting_key(),
+        last_set,
+        "clamped Settings selection must land on last compiled key, matching rendering"
+    );
+    app.on_key(KeyCode::Char(' '));
+    assert!(
+        matches!(
+            app.confirm,
+            Some((_, _, ConfirmAct::Sus(Suspend::ConfigSet { key, .. })))
+                if Some(key) == last_set
+        ),
+        "Space after trailing extra Settings row disappears must target last compiled key"
+    );
+}
+
+#[test]
+fn fresher_light_preferences_preserve_saved_file_provenance_when_value_matches() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let mut app = camera_controls_app();
+    let t0 = app.now();
+    let t_snap = t0 + Duration::from_secs(10);
+    let t_light = t0 + Duration::from_secs(15);
+    app.clock_override = Some(t_light);
+
+    // Daemon snapshot at t=10 explicitly saved default-valued `privileged_face_consent=1`.
+    let mut snap = synthetic_settings_snapshot();
+    if let Some(obs) = snap
+        .settings
+        .iter_mut()
+        .find(|o| o.setting_key() == Some(SettingKey::PrivilegedFaceConsent))
+    {
+        obs.source = SettingSource::File;
+        obs.file_value = Some("1".into());
+        obs.effective_value = Some("1".into());
+    }
+    let gen = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx, rx) = mpsc::channel();
+    app.settings_load = Some(rx);
+    tx.send(SettingsPollOutcome {
+        generation: gen,
+        snapshot: snap,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: t_snap,
+    })
+    .unwrap();
+    app.poll();
+
+    // Fresher light poll at t=15 reports matching `privileged_face_consent = Some(true)`.
+    let mut pref = preference_fixture(false);
+    pref.privileged_face_consent = Some(true);
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(pref),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light), None, None],
+    });
+    assert!(app.preferences_strictly_newer_than_settings());
+
+    let obs = app.setting_observation(SettingKey::PrivilegedFaceConsent);
+    assert_eq!(obs.effective_value.as_deref(), Some("1"));
+    assert_eq!(
+        obs.source,
+        SettingSource::File,
+        "matching fresher light PreferencesState must preserve SettingSource::File provenance"
+    );
+    assert_eq!(obs.file_value.as_deref(), Some("1"));
+}
+
+#[test]
+fn compact_inspector_enter_wraps_full_rgb_blc_safety_note_at_80x24_and_90x24() {
+    let mut app = camera_controls_app();
+    app.screen = SC_CAMERA_CONTROLS;
+    app.cam_ctrl_sel = 0; // rgb_blc
+    app.cam_ctrl_details_expanded = false;
+    app.on_key(KeyCode::Enter);
+    assert!(app.cam_ctrl_details_expanded);
+
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw_window(f)).unwrap();
+        let text = rendered(&term);
+        assert!(
+            text.contains("min(2,")
+                && text.contains("maximum)")
+                && text.contains("restores it on close")
+                && text.contains("untouched")
+                && text.contains("Takes")
+                && text.contains("effect live."),
+            "{w}x{h} expanded compact Inspector must wrap and reveal the full rgb_blc safety note:\n{text}"
+        );
+        assert!(
+            text.contains("[p] Inspect V4L2"),
+            "{w}x{h} expanded compact Inspector must keep [p] Inspect V4L2 visible:\n{text}"
+        );
+        assert!(
+            target_rect(&app, |c| matches!(c, Click::InspectV4l2)).is_some(),
+            "{w}x{h} expanded compact Inspector must keep Click::InspectV4l2 clickable"
+        );
+    }
+}
+
+#[test]
+fn daemon_unavailable_blocks_consent_and_biopolicy_set_and_single_key_reset() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::SettingKey;
+
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    // Simulate unreachable daemon with local fallback snapshot (where local
+    // observation reported default values without seeing daemon drop-ins).
+    app.settings_origin = Some(SettingsOrigin::LocalDaemonUnavailable);
+    app.settings_observed_at = None;
+    app.preferences = None;
+    app.preferences_observed_at = None;
+    app.freshness
+        .observation_mut(Source::Preferences)
+        .invalidate();
+    assert!(!app.source_usable(Source::Preferences));
+
+    for key in [
+        SettingKey::PrivilegedFaceConsent,
+        SettingKey::EnforceBiopolicy,
+    ] {
+        app.confirm = None;
+        app.toasts.clear();
+        app.request_setting_set(key, "0");
+        assert!(
+            app.confirm.is_none(),
+            "daemon-unavailable guard must block request_setting_set for {key:?}"
+        );
+        let toast = app.toasts.back().expect("daemon-unavailable warning toast");
+        assert_eq!(toast.kind, ToastKind::Warn);
+        assert!(
+            toast.message.contains("daemon observation unavailable"),
+            "unexpected toast: {}",
+            toast.message
+        );
+
+        app.confirm = None;
+        app.toasts.clear();
+        app.request_setting_reset(ConfigResetTarget::Key(key));
+        assert!(
+            app.confirm.is_none(),
+            "daemon-unavailable guard must block single-key reset for {key:?}"
+        );
+        assert!(app
+            .toasts
+            .back()
+            .is_some_and(|t| t.message.contains("daemon observation unavailable")));
+    }
+}
+
+#[test]
+fn v4l2_inspect_in_flight_gates_actions_surfaces_task_footer_and_allows_quit() {
+    let mut app = camera_controls_app();
+    let (_tx, rx) = mpsc::channel();
+    app.v4l2_inspect = V4l2InspectState::Probing;
+    app.v4l2_inspect_load = Some(rx);
+    assert!(app.daemon_task_running());
+
+    // Footer switches to in-flight task warning while V4L2 inspect holds the camera.
+    let text = draw_text_at(&app, 140, 38);
+    assert!(
+        text.contains("quit · task keeps running"),
+        "in-flight V4L2 inspect must show task-running footer:\n{text}"
+    );
+
+    // Other page mutations, Command Palette, and Context Menu are gated while running.
+    app.on_key(KeyCode::Char(' '));
+    assert!(app.confirm.is_none());
+    app.toggle_command_palette();
+    assert!(app.palette.is_none());
+    app.on_right_click(10, 5, Rect::new(0, 0, 140, 38));
+    assert!(app.context_menu.is_none());
+
+    // Esc logs notice without quitting; `q` sets quit cleanly.
+    app.on_key(KeyCode::Esc);
+    assert!(!app.quit);
+    app.on_key(KeyCode::Char('q'));
+    assert!(app.quit);
+}
+
+#[test]
+fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let mut app = camera_controls_app();
+    let now = app.now();
+
+    // Land a fresh daemon SettingsSnapshot with enforce_biopolicy=1.
+    let mut snap = synthetic_settings_snapshot();
+    if let Some(obs) = snap
+        .settings
+        .iter_mut()
+        .find(|o| o.setting_key() == Some(SettingKey::EnforceBiopolicy))
+    {
+        obs.source = SettingSource::File;
+        obs.file_value = Some("1".into());
+        obs.effective_value = Some("1".into());
+    }
+    let gen = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx, rx) = mpsc::channel();
+    app.settings_load = Some(rx);
+    tx.send(SettingsPollOutcome {
+        generation: gen,
+        snapshot: snap,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: now,
+    })
+    .unwrap();
+    app.poll();
+
+    // A subsequent light poll whose PreferencesStatus sub-query failed (`None`)
+    // while daemon is up must NOT wipe the fresh daemon SettingsSnapshot.
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [Some(now), None, None, None],
+    });
+    assert!(app.preferences.is_none());
+    assert!(app.preferences_observed_at.is_none());
+    assert!(
+        app.settings_snapshot.is_some(),
+        "failed light Preferences poll must preserve fresh daemon SettingsSnapshot"
+    );
+    assert_eq!(app.settings_origin, Some(SettingsOrigin::Daemon));
+    assert!(app.source_usable(Source::Preferences));
+    assert_eq!(app.preference_state().enforce_biopolicy, Some(true));
 }

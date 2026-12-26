@@ -17,7 +17,7 @@ All notable changes to irlume are documented here. This project adheres to
   Inspector (with compact inline details at `90x24` and `80x24`), an on-demand
   live RGB V4L2 controls snapshot (`[p] Inspect V4L2`, confirmed camera
   diagnostics that briefly opens the camera and restores temporary session
-  controls on close with zero persistent V4L2 writes), NixOS read-only symlink
+  controls on close, best-effort; does not write persistent config), NixOS read-only symlink
   and inline `Restart irlumed` (`sudo systemctl restart irlumed`) banners,
   local vs daemon `IRLUME_*` override guards, elevated shadow security/reset
   confirmation modals delegating exclusively to `sudo irlume config set` /

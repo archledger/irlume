@@ -507,7 +507,7 @@ impl App {
                             // names no store; otherwise it must be the same one.
                             if self.screen != SC_PROFILES
                                 || self.any_overlay_open()
-                                || self.op.is_some()
+                                || self.daemon_task_running()
                                 || self.enroll.is_some()
                             {
                                 // What the user opened in the gap wins; the

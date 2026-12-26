@@ -299,11 +299,11 @@ impl App {
             }
             return;
         }
-        if self.op.is_some() {
-            // An op (Identify / IR self-test) otherwise eats every key until the
-            // worker returns, up to the 120s daemon budget. Keep a quit escape
-            // hatch so a stalled probe can never trap the user; the worker result
-            // is harmlessly dropped when we exit.
+        if self.daemon_task_running() {
+            // An op (Identify / IR self-test / V4L2 inspect) otherwise eats every
+            // key until the worker returns, up to the daemon budget. Keep a quit
+            // escape hatch so a stalled probe can never trap the user; the worker
+            // result is harmlessly dropped when we exit.
             // q remains the one escape hatch (ADR-0030 §1.2: Esc never
             // quits); Esc says so instead of ending the session.
             if code == KeyCode::Char('q') {
@@ -2045,7 +2045,7 @@ impl App {
             || self.activity_history_open
             || self.sections.is_some()
             || self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
         {
             return;
         }
@@ -2154,7 +2154,7 @@ impl App {
             }
             return;
         }
-        if self.op.is_some() || self.enroll.is_some() {
+        if self.daemon_task_running() || self.enroll.is_some() {
             return;
         }
         let (_, content) = self.body_split(body);
@@ -2354,7 +2354,7 @@ impl App {
             }
             return;
         }
-        if self.enroll.is_some() || self.op.is_some() {
+        if self.enroll.is_some() || self.daemon_task_running() {
             // Only the visible flow footer can cancel/exit. In particular,
             // normal page controls and the header never act behind a flow.
             // The footer registers Esc (cancel enrollment) or q (quit

@@ -2296,6 +2296,13 @@ impl App {
         }
     }
 
+    /// True when an explicit foreground daemon operation (`self.op`) or
+    /// on-demand camera diagnostics V4L2 inspect (`self.v4l2_inspect_load`)
+    /// is currently running.
+    pub(super) fn daemon_task_running(&self) -> bool {
+        self.op.is_some() || self.v4l2_inspect_load.is_some()
+    }
+
     /// Whether the bottom Activity strip should occupy frame rows right now.
     /// Simple Mode hides the idle strip to keep the page uncluttered, while
     /// surfacing it immediately whenever a task/enrollment runs or the user
@@ -2303,7 +2310,7 @@ impl App {
     pub(super) fn show_activity_strip(&self) -> bool {
         self.advanced
             || self.activity_open
-            || self.op.is_some()
+            || self.daemon_task_running()
             || self.enroll.is_some()
             || self.enrollment_result.is_some()
             || self.act_scroll > 0

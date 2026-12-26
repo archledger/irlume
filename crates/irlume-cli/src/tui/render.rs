@@ -307,7 +307,7 @@ impl App {
     }
 
     pub(super) fn frame_rows(&self, area: Rect) -> [Rect; 5] {
-        let expanded = self.activity_open || self.act_scroll > 0 || self.op.is_some();
+        let expanded = self.activity_open || self.act_scroll > 0 || self.daemon_task_running();
         if expanded {
             tui_rows_with_activity(area, ACTIVITY_EXPANDED_ROWS)
         } else if self.show_activity_strip() {
@@ -338,7 +338,7 @@ impl App {
         if self.enroll.is_some() {
             lines.push(Line::raw("Esc: request enrollment cancellation"));
         }
-        lines.push(Line::raw(if self.op.is_some() {
+        lines.push(Line::raw(if self.daemon_task_running() {
             "q: exit (current task keeps running)"
         } else {
             "q: exit"
@@ -1037,7 +1037,7 @@ impl App {
                 " daemon {} · enrolling · F4 details ",
                 self.daemon_state_label()
             )
-        } else if self.advanced || self.op.is_some() {
+        } else if self.advanced || self.daemon_task_running() {
             self.page_observation()
         } else {
             self.simple_status_title()
@@ -1047,7 +1047,7 @@ impl App {
         let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
-        if self.advanced || self.enroll.is_some() || self.op.is_some() {
+        if self.advanced || self.enroll.is_some() || self.daemon_task_running() {
             self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
         }
         if self.enroll.is_some() {
@@ -1609,14 +1609,14 @@ impl App {
         // These controls replay the same state-specific keys as the keyboard.
         // Leaving a generic operation does not retract its daemon request.
         if self.enroll.is_some()
-            || self.op.is_some()
+            || self.daemon_task_running()
             || (self.enrollment_result.is_some() && self.enrollment_result_is_exposed())
         {
             // Esc cancels an enrollment; during a generic task only q leaves
             // (ADR-0030 §1.2: Esc never quits).
             let (chip, code, label) = if self.enroll.is_some() {
                 ("esc", KeyCode::Esc, " cancel enrollment")
-            } else if self.op.is_some() {
+            } else if self.daemon_task_running() {
                 ("q", KeyCode::Char('q'), " quit · task keeps running")
             } else {
                 ("enter", KeyCode::Enter, " dismiss enrollment result")
@@ -1624,7 +1624,7 @@ impl App {
             let line = Line::from(vec![
                 key(chip),
                 Span::raw(label),
-                Span::raw(if self.op.is_some() && area.width >= 60 {
+                Span::raw(if self.daemon_task_running() && area.width >= 60 {
                     " · working…"
                 } else {
                     ""

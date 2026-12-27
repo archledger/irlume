@@ -5,7 +5,73 @@
 
 use super::*;
 
+/// Stable identity for a Diagnostics check's repair action so an open context
+/// menu can detect when a background refresh removes the check or changes its
+/// remediation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum DiagnosticFixId {
+    None,
+    Manual(String),
+    Root(u8),
+    Goto(u8),
+    Action(&'static str),
+}
+
+pub(in crate::tui) fn diagnostic_fix_id(fix: &Fix) -> DiagnosticFixId {
+    match fix {
+        Fix::None => DiagnosticFixId::None,
+        Fix::Manual(text) => DiagnosticFixId::Manual(text.clone()),
+        Fix::Root(root) => DiagnosticFixId::Root(match root {
+            RootFix::LoginReconcile => 0,
+            RootFix::RestartDaemon => 1,
+            RootFix::RestartFprintd => 2,
+            RootFix::LoginEnable => 3,
+            RootFix::FingerprintAdd => 4,
+            RootFix::SelinuxLoad => 5,
+            RootFix::DisableDebugLogs => 6,
+        }),
+        Fix::Goto(goto) => DiagnosticFixId::Goto(match goto {
+            GotoFix::Enroll => 0,
+            GotoFix::RecoveryPass => 1,
+            GotoFix::RecoveryRestore => 2,
+            GotoFix::KeyringReseal => 3,
+            GotoFix::KeyringArm => 4,
+        }),
+        Fix::Action(action) => DiagnosticFixId::Action(action.label),
+    }
+}
+
 impl App {
+    /// Keep any open Diagnostics context menu bound to the exact check label
+    /// and repair identity it opened on; dismiss it if a background refresh
+    /// removed that check or changed its remediation.
+    pub(super) fn reconcile_diagnostic_context_menu(&mut self) {
+        let Some((label, fix_id)) = self
+            .page_context_menu
+            .as_ref()
+            .and_then(|menu| menu.diagnostic_binding())
+            .map(|(l, f)| (l.to_string(), f.clone()))
+        else {
+            return;
+        };
+        let matching_idx = self.filtered_repair_indices().into_iter().find(|&idx| {
+            self.repair
+                .get(idx)
+                .is_some_and(|c| c.label == label && diagnostic_fix_id(&c.fix) == fix_id)
+        });
+        match matching_idx {
+            Some(new_idx) => {
+                self.repair_sel = new_idx;
+            }
+            None => {
+                self.page_context_menu = None;
+                self.log(
+                    '·',
+                    "diagnostics updated; closed the menu because that check changed",
+                );
+            }
+        }
+    }
     /// Re-derive hardware caps + fingerprint + the PAM/coverage caches + the
     /// Repair checklist from the CURRENT state (daemon reads + self.profiles).
     /// Split out so both refresh paths run it AFTER their state reads, and
@@ -150,6 +216,7 @@ impl App {
             } else {
                 self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
             }
+            self.reconcile_diagnostic_context_menu();
             return;
         }
 
@@ -315,7 +382,16 @@ impl App {
                 && self.source_usable(Source::CameraPrivacy)
                 && self.pairs.iter().any(|p| p.privacy);
             let shutter_advice = self.privacy_shutter_advice();
+            let fp_only_no_camera = h.tier == "none"
+                && h.rgb_dev.is_none()
+                && h.ir_dev.is_none()
+                && (self.fp_present || self.fp.available);
             let (csev, cdetail, cfix) = match h.tier.as_str() {
+                _ if fp_only_no_camera => (
+                    Sev::Ok,
+                    "not required (fingerprint-only host)".to_string(),
+                    Fix::None,
+                ),
                 _ if self.face_camera_presence() == Some(false) => {
                     let detail = if let Some(first) = self.probes.mipi_advisories.first() {
                         format!(
@@ -476,13 +552,31 @@ impl App {
             ));
         }
 
+        let face_hw_applicable = (self.caps.rgb
+            || self.caps.ir_pair
+            || self.reported_caps.rgb
+            || self.reported_caps.ir_pair
+            || self
+                .health
+                .as_ref()
+                .is_some_and(|h| h.rgb_dev.is_some() || h.ir_dev.is_some()))
+            && self.face_camera_presence() != Some(false);
+        let face_enroll_applicable = face_hw_applicable && self.fp.method != "fingerprint";
+        let fp_only_host = self.fp.method == "fingerprint"
+            || (!face_hw_applicable
+                && (self.face_camera_presence() == Some(false)
+                    || (self.probes_landed && (self.fp_present || self.fp.available))));
         let enrolled = !self.profiles.is_empty();
+        let show_unknown_enrollment = !fp_only_host || enrolled;
         if let Some(err) = &self.enroll_error {
             // File present but unreadable; never silently read as "not enrolled".
             v.push(mk("Enrollment", Sev::Fail,
                 format!("enrollment unreadable: {err}"),
                 Fix::Manual("restore the backup, or re-enroll on the Faces page; if encrypted, the template key may be missing".into())));
-        } else if self.profiles_load.is_some() && self.profiles.is_empty() {
+        } else if show_unknown_enrollment
+            && self.profiles_load.is_some()
+            && self.profiles.is_empty()
+        {
             // The list is still loading in the background (a slow TPM makes
             // this take seconds): "no face enrolled" would be a claim about
             // state nobody has observed yet.
@@ -492,7 +586,7 @@ impl App {
                 "loading profiles…".into(),
                 Fix::None,
             ));
-        } else if !self.profiles_loaded {
+        } else if show_unknown_enrollment && !self.profiles_loaded {
             // No ListProfiles has ever landed (the daemon was down before the
             // first answer). "no face enrolled yet" here sent users with a
             // working encrypted enrollment to [e], overwriting good data; an
@@ -503,20 +597,19 @@ impl App {
                 "unknown (profile list not read yet)".into(),
                 Fix::None,
             ));
-        } else {
+        } else if enrolled {
             v.push(mk(
                 "Enrollment",
-                if enrolled { Sev::Ok } else { Sev::Warn },
-                if enrolled {
-                    format!("{} profile(s) enrolled", self.profiles.len())
-                } else {
-                    "no face enrolled yet".into()
-                },
-                if enrolled {
-                    Fix::None
-                } else {
-                    Fix::Goto(GotoFix::Enroll)
-                },
+                Sev::Ok,
+                format!("{} profile(s) enrolled", self.profiles.len()),
+                Fix::None,
+            ));
+        } else if face_enroll_applicable {
+            v.push(mk(
+                "Enrollment",
+                Sev::Warn,
+                "no face enrolled yet".into(),
+                Fix::Goto(GotoFix::Enroll),
             ));
         }
         if self.profiles_loaded && enrolled && self.caps.ir_pair {
@@ -544,7 +637,7 @@ impl App {
                 Fix::Action(&actions::CLEAR_EYES_OPEN),
             ));
         }
-        match self.probes.debug_tracing {
+        match self.debug_tracing_state() {
             DebugTracingState::Active => {
                 v.push(mk(
                     "Debug tracing",
@@ -991,6 +1084,7 @@ impl App {
         } else if self.repair_sel >= self.repair.len().max(1) {
             self.repair_sel = self.repair.len().saturating_sub(1);
         }
+        self.reconcile_diagnostic_context_menu();
     }
 
     /// True when the Diagnostics list is filtered by either an inline `/`
@@ -1025,6 +1119,11 @@ impl App {
     /// Apply the selected Repair check's fix: daemon fixes run in-place; root
     /// fixes suspend to a sudo prompt; manual fixes echo the command to Activity.
     pub(super) fn apply_fix(&mut self, idx: usize) {
+        if self.confirm.is_none() && self.suspend.is_none() {
+            self.cancel_parked_enrollment(Some(
+                "paused enrollment cancelled: started another diagnostics action",
+            ));
+        }
         if self.diagnostics_filtered() && !self.filtered_repair_indices().contains(&idx) {
             self.log('·', "no matching check is selected to fix");
             return;
@@ -1116,7 +1215,8 @@ impl App {
 /// English advice into unintended shell execution.
 pub(super) fn diagnostic_copy_command(check: &Check, user: &str) -> Option<String> {
     match &check.fix {
-        Fix::Manual(text) => sheets::doctor_sheet::extract_manual_cli_fix(text),
+        Fix::Manual(text) => sheets::doctor_sheet::extract_manual_cli_fix(text)
+            .map(|cmd| sheets::doctor_sheet::scope_fix_command_to_user(&cmd, user)),
         Fix::Root(root) => Some(match root {
             RootFix::RestartDaemon => {
                 "sudo systemctl enable irlumed && sudo systemctl restart irlumed".to_string()
@@ -1166,23 +1266,47 @@ pub(super) fn repair_row_with_fix_cols(
         Sev::Unknown => ("◐", th().warn),
     };
     let actionable = matches!(check.fix, Fix::Root(_) | Fix::Goto(_) | Fix::Action(_));
-    let fix_badge = match &check.fix {
-        Fix::Root(_) => " [ Fix (sudo) ]",
-        Fix::Goto(_) | Fix::Action(_) => " [ Fix ]",
-        Fix::Manual(_) => " · manual",
-        Fix::None => "",
-    };
-    let label = if open {
-        format!("{:<19}", check.label)
-    } else {
-        format!("{:<19} · ", check.label)
-    };
     let theme = th();
     let lead = if selected && theme.uses_surface_elevation() {
         "▎"
     } else {
         " "
     };
+    let icon_span_text = format!("{icon} ");
+    let prefix_icon_w = Span::raw(lead).width() + Span::raw(icon_span_text.as_str()).width();
+    // Reserve badge width BEFORE sizing the label and detail so narrow split
+    // panes (e.g. 35% split at 120x40 = 29 cols) never clip the inline
+    // clickable `[ Fix ]` badge or lose its click target.
+    let fix_badge = match &check.fix {
+        Fix::Root(_) => {
+            if width >= prefix_icon_w + 10 + " [ Fix (sudo) ]".len() {
+                " [ Fix (sudo) ]"
+            } else if width >= prefix_icon_w + 6 + " [ Fix ]".len() {
+                " [ Fix ]"
+            } else {
+                ""
+            }
+        }
+        Fix::Goto(_) | Fix::Action(_) => {
+            if width >= prefix_icon_w + 6 + " [ Fix ]".len() {
+                " [ Fix ]"
+            } else {
+                ""
+            }
+        }
+        Fix::Manual(_) => {
+            if width >= prefix_icon_w + 10 + " · manual".len() {
+                " · manual"
+            } else {
+                ""
+            }
+        }
+        Fix::None => "",
+    };
+    let badge_w = Span::raw(fix_badge).width();
+    let content_avail = width.saturating_sub(prefix_icon_w.saturating_add(badge_w));
+    let raw_label_w = Span::raw(check.label.as_str()).width();
+
     let mut spans = vec![
         Span::styled(
             lead,
@@ -1193,20 +1317,53 @@ pub(super) fn repair_row_with_fix_cols(
             },
         ),
         Span::styled(
-            format!("{icon} "),
+            icon_span_text,
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
     ];
-    let badge_w = Span::raw(fix_badge).width();
-    if !open {
-        // Measured, not assumed: a name longer than 19 cells never pushes
-        // the tag off the row.
-        let used = spans.iter().map(Span::width).sum::<usize>() + badge_w;
+    if open {
+        let aligned_w = raw_label_w.max(19);
+        let label = if content_avail >= aligned_w {
+            format!("{:<19}", check.label)
+        } else {
+            clip_columns(&check.label, content_avail)
+        };
         spans.push(Span::styled(
-            clip_columns(&check.detail, width.saturating_sub(used)),
-            theme.muted_style(),
+            label,
+            Style::new().add_modifier(Modifier::BOLD),
         ));
+    } else {
+        let aligned_label_w = raw_label_w.max(19).saturating_add(3); // + " · "
+        let compact_label_w = raw_label_w.saturating_add(3); // + " · "
+        if content_avail >= aligned_label_w.saturating_add(4) {
+            spans.push(Span::styled(
+                format!("{:<19} · ", check.label),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            let detail_avail = content_avail.saturating_sub(aligned_label_w);
+            spans.push(Span::styled(
+                clip_columns(&check.detail, detail_avail),
+                theme.muted_style(),
+            ));
+        } else if content_avail >= compact_label_w.saturating_add(4) {
+            spans.push(Span::styled(
+                format!("{} · ", check.label),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            let detail_avail = content_avail.saturating_sub(compact_label_w);
+            spans.push(Span::styled(
+                clip_columns(&check.detail, detail_avail),
+                theme.muted_style(),
+            ));
+        } else {
+            // Narrow split pane: reserve full badge width and fit the check
+            // label cleanly without inline detail (Inspector / Enter displays
+            // the full detail).
+            spans.push(Span::styled(
+                clip_columns(&check.label, content_avail),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+        }
     }
     let fix_cols = if actionable && !fix_badge.is_empty() {
         let prefix_w: usize = spans.iter().map(Span::width).sum();

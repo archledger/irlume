@@ -66,8 +66,21 @@ pub(in crate::tui) struct DoctorCheckRow {
 }
 
 impl DoctorCheckRow {
+    #[cfg(test)]
     pub(in crate::tui) fn from_report_check(check: DoctorCheck) -> Self {
-        let fix_command = extract_fix_command(check.id, check.detail.as_deref(), check.state);
+        Self::from_report_check_for_user(check, None)
+    }
+
+    pub(in crate::tui) fn from_report_check_for_user(
+        check: DoctorCheck,
+        target_user: Option<&str>,
+    ) -> Self {
+        let fix_command = extract_fix_command_for_user(
+            check.id,
+            check.detail.as_deref(),
+            check.state,
+            target_user,
+        );
         Self {
             id: check.id.to_string(),
             state: check.state,
@@ -116,13 +129,330 @@ fn has_shell_metacharacters(text: &str) -> bool {
     })
 }
 
+fn is_safe_cli_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("..")
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='))
+}
+
+fn is_optional_user_flag(tail: &[&str]) -> bool {
+    match tail {
+        [] => true,
+        [flag, user] if *flag == "--user" => is_safe_cli_token(user) && !user.starts_with('-'),
+        _ => false,
+    }
+}
+
+fn is_safe_fingerprint_enable_tail(tail: &[&str]) -> bool {
+    let mut i = 0;
+    let mut saw_fp_only = false;
+    let mut saw_user = false;
+    while i < tail.len() {
+        let cur = tail[i];
+        if cur == "--fingerprint-only" && !saw_fp_only {
+            saw_fp_only = true;
+            i += 1;
+        } else if cur == "--user" && !saw_user {
+            let Some(user) = tail.get(i + 1) else {
+                return false;
+            };
+            if !is_safe_cli_token(user) || user.starts_with('-') {
+                return false;
+            }
+            saw_user = true;
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_irlume_fix_args(tokens: &[&str]) -> bool {
+    const LOGIN_ENABLE_FLAGS: &[&str] = &["--apply", "--with-sudo", "--with-polkit"];
+    let Some((&subcmd, rest)) = tokens.split_first() else {
+        return false;
+    };
+    match subcmd {
+        "doctor" | "enroll" | "reseal" | "status" | "diag" | "deps" | "camera-tune"
+        | "camera-mode" => is_optional_user_flag(rest),
+        "recovery" => matches!(
+            rest,
+            ["setup" | "restore" | "status", tail @ ..] if is_optional_user_flag(tail)
+        ),
+        "keyring" => matches!(
+            rest,
+            ["arm" | "status", tail @ ..] if is_optional_user_flag(tail)
+        ),
+        "profiles" => matches!(
+            rest,
+            ["list", tail @ ..] | ["eyes-open", "off", tail @ ..] if is_optional_user_flag(tail)
+        ),
+        "retry" => matches!(
+            rest,
+            ["status", tail @ ..] if is_optional_user_flag(tail)
+        ),
+        "fingerprint" => match rest {
+            ["add" | "verify" | "status", tail @ ..] => is_optional_user_flag(tail),
+            ["enable", tail @ ..] => is_safe_fingerprint_enable_tail(tail),
+            _ => false,
+        },
+        "auth" => matches!(
+            rest,
+            ["test", tail @ ..]
+                | ["sensor", "status" | "preflight", tail @ ..]
+                | ["backend", "status", tail @ ..]
+                | ["consent", "status", tail @ ..]
+                if is_optional_user_flag(tail)
+        ),
+        "login" => match rest {
+            ["enable", tail @ ..] => tail.iter().all(|tok| LOGIN_ENABLE_FLAGS.contains(tok)),
+            ["reconcile"] | ["status"] => true,
+            _ => false,
+        },
+        "selinux" => matches!(rest, ["load"] | ["status"]),
+        "bitwarden" => matches!(rest, ["setup", "--apply"] | ["status"]),
+        "ir-setup" => rest.is_empty() || rest == ["--dry-run"],
+        "logs" => rest == ["debug", "off"],
+        "camera" => matches!(rest, ["census"] | ["diagnostics"]),
+        "config" => match rest {
+            ["list"] => true,
+            ["get", key] => is_safe_cli_token(key) && !key.starts_with('-'),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_safe_systemctl_fix_args(args: &[&str]) -> bool {
+    let Some((&action, mut rest)) = args.split_first() else {
+        return false;
+    };
+    if !matches!(
+        action,
+        "restart" | "start" | "enable" | "reload" | "status" | "is-active"
+    ) {
+        return false;
+    }
+    if action == "enable" && rest.first() == Some(&"--now") {
+        rest = &rest[1..];
+    }
+    matches!(
+        rest,
+        [unit]
+            if matches!(
+                *unit,
+                "irlumed"
+                    | "irlumed.service"
+                    | "irlume-reconcile.path"
+                    | "irlume-reconcile.service"
+                    | "fprintd"
+                    | "fprintd.service"
+            )
+    )
+}
+
+fn is_safe_journalctl_fix_args(tokens: &[&str]) -> bool {
+    const STANDALONE: &[&str] = &["-b", "--no-pager"];
+    const LINES_FLAGS: &[&str] = &["-n", "--lines"];
+    const UNITS: &[&str] = &[
+        "irlumed",
+        "irlumed.service",
+        "irlume-reconcile.service",
+        "fprintd",
+        "fprintd.service",
+    ];
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        let cur = tokens[i];
+        if STANDALONE.contains(&cur) {
+            i += 1;
+        } else if cur == "-u" {
+            let Some(unit) = tokens.get(i + 1) else {
+                return false;
+            };
+            if !UNITS.contains(unit) {
+                return false;
+            }
+            i += 2;
+        } else if LINES_FLAGS.contains(&cur) {
+            let Some(val) = tokens.get(i + 1) else {
+                return false;
+            };
+            if val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            i += 2;
+        } else if cur == "--since" {
+            let Some(val) = tokens.get(i + 1) else {
+                return false;
+            };
+            if !is_safe_cli_token(val) {
+                return false;
+            }
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_faillock_fix_args(tokens: &[&str]) -> bool {
+    let mut i = 0;
+    let mut saw_user = false;
+    while i < tokens.len() {
+        let cur = tokens[i];
+        if cur == "--user" {
+            let Some(user) = tokens.get(i + 1) else {
+                return false;
+            };
+            if !is_safe_cli_token(user) || user.starts_with('-') {
+                return false;
+            }
+            saw_user = true;
+            i += 2;
+        } else if cur == "--reset" {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    saw_user
+}
+
+fn is_safe_tpm2_evictcontrol_args(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["-C", "o", "-c", handle]
+            if handle
+                .strip_prefix("0x")
+                .is_some_and(|hex| {
+                    hex.len() == 8
+                        && hex.starts_with("81")
+                        && hex.chars().all(|c| c.is_ascii_hexdigit())
+                })
+    )
+}
+
+fn is_safe_tpm2_dictionarylockout_args(args: &[&str]) -> bool {
+    let Some((&first, rest)) = args.split_first() else {
+        return false;
+    };
+    if first != "--clear-lockout" {
+        return false;
+    }
+    rest.iter().all(|arg| *arg == "--auth=file:-")
+}
+
+fn is_safe_mokutil_fix_args(args: &[&str]) -> bool {
+    matches!(args, ["--enable-validation"] | ["--sb-state"])
+}
+
 pub(in crate::tui) fn is_safe_cli_fix(candidate: &str) -> bool {
-    !has_shell_metacharacters(candidate)
-        && (candidate.starts_with("irlume ")
-            || candidate.starts_with("sudo ")
-            || candidate.starts_with("systemctl ")
-            || candidate.starts_with("journalctl ")
-            || candidate.starts_with("faillock "))
+    if has_shell_metacharacters(candidate) {
+        return false;
+    }
+    let tokens: Vec<&str> = candidate.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    // Only a bare leading `sudo` (never `sudo -s`, `sudo -u`, etc.) is allowed.
+    let (with_sudo, rest) = if tokens[0] == "sudo" {
+        (true, &tokens[1..])
+    } else {
+        (false, &tokens[..])
+    };
+    let Some((&program, args)) = rest.split_first() else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    match program {
+        "irlume" => is_safe_irlume_fix_args(args),
+        "systemctl" => is_safe_systemctl_fix_args(args),
+        "journalctl" => is_safe_journalctl_fix_args(args),
+        "faillock" => is_safe_faillock_fix_args(args),
+        "tpm2_evictcontrol" => is_safe_tpm2_evictcontrol_args(args),
+        "tpm2_dictionarylockout" => is_safe_tpm2_dictionarylockout_args(args),
+        "mokutil" => is_safe_mokutil_fix_args(args),
+        "dnf" => with_sudo && args == ["reinstall", "irlume"],
+        "apt" | "apt-get" => with_sudo && args == ["install", "--reinstall", "irlume"],
+        "pacman" => with_sudo && args == ["-S", "irlume"],
+        "aa-enforce" => {
+            with_sudo
+                && matches!(
+                    args,
+                    ["/etc/apparmor.d/usr.bin.irlumed"] | ["/etc/apparmor.d/usr.local.bin.irlumed"]
+                )
+        }
+        "apparmor_parser" => {
+            with_sudo
+                && matches!(
+                    args,
+                    ["-r", "/etc/apparmor.d/usr.bin.irlumed"]
+                        | ["-r", "/etc/apparmor.d/usr.local.bin.irlumed"]
+                )
+        }
+        _ => false,
+    }
+}
+
+/// True when a validated remediation command targets a specific account and
+/// accepts `--user <account>` (matching `diagnostics.rs:1134-1148`).
+fn is_per_user_cli_fix(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let rest = if tokens.first() == Some(&"sudo") {
+        &tokens[1..]
+    } else {
+        &tokens[..]
+    };
+    if rest.first() != Some(&"irlume") {
+        return false;
+    }
+    let args = &rest[1..];
+    match args.first().copied() {
+        Some(
+            "enroll" | "recovery" | "keyring" | "reseal" | "profiles" | "retry" | "doctor"
+            | "status" | "diag",
+        ) => true,
+        Some("fingerprint") => matches!(
+            args.get(1).copied(),
+            Some("add" | "verify" | "reset" | "status" | "enable")
+        ),
+        Some("auth") => {
+            matches!(args.get(1).copied(), Some("test"))
+                || (args.get(1).copied() == Some("sensor")
+                    && args.get(2).copied() == Some("preflight"))
+        }
+        _ => false,
+    }
+}
+
+/// Append a shell-single-quoted `--user '<user>'` argument to per-user
+/// remediation commands when they do not already name `--user`.
+pub(in crate::tui) fn scope_fix_command_to_user(cmd: &str, target_user: &str) -> String {
+    if target_user.is_empty()
+        || target_user
+            .chars()
+            .any(widgets::text_input::is_disallowed_input_char)
+        || !is_per_user_cli_fix(cmd)
+        || cmd
+            .split_whitespace()
+            .any(|tok| tok == "--user" || tok.starts_with("--user="))
+    {
+        return cmd.to_string();
+    }
+    format!(
+        "{cmd} --user {}",
+        crate::enroll_cmd::shell_single_quote(target_user)
+    )
 }
 
 /// Extract a strictly safe, copyable CLI command from a `Fix::Manual` advisory.
@@ -157,51 +487,50 @@ pub(in crate::tui) fn extract_manual_cli_fix(text: &str) -> Option<String> {
     None
 }
 
-/// Extract a share-safe suggested CLI fix command from a doctor check's detail
-/// (preferring a backtick-quoted or `fix:` `irlume`/`sudo`/`systemctl` command),
-/// or synthesize a safe default remediation command for failing/warning checks.
-pub(in crate::tui) fn extract_fix_command(
-    id: &str,
-    detail: Option<&str>,
-    state: DoctorState,
-) -> Option<String> {
-    if let Some(text) = detail {
-        let mut rest = text;
-        while let Some(start) = rest.find('`') {
-            let after = &rest[start + 1..];
-            let Some(end) = after.find('`') else {
-                break;
-            };
-            let candidate = after[..end].trim();
+/// Extract a strictly allowlisted CLI remediation command directly from a
+/// single trusted doctor note or check detail string (without synthesizing a
+/// default fallback).
+fn extract_safe_command_from_text(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let candidate = after[..end].trim();
+        if is_safe_cli_fix(candidate) {
+            return Some(printable(candidate));
+        }
+        rest = &after[end + 1..];
+    }
+    // Also support plain `fix:`, `clear it:`, `enable it:`, `re-wire with:`,
+    // and `restore the packaged build with:` advisories.
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "fix:",
+        "clear it:",
+        "enable it:",
+        "enforce it:",
+        "re-wire with:",
+        "restore the packaged build with:",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let after = text[pos + marker.len()..].trim();
+            let candidate = after
+                .split([';', '\n', '\r', '·'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.');
             if is_safe_cli_fix(candidate) {
                 return Some(printable(candidate));
             }
-            rest = &after[end + 1..];
-        }
-        // Also support plain `fix:`, `clear it:`, `enable it:`, `re-wire with:`,
-        // and `restore the packaged build with:` advisories.
-        let lower = text.to_ascii_lowercase();
-        for marker in [
-            "fix:",
-            "clear it:",
-            "enable it:",
-            "re-wire with:",
-            "restore the packaged build with:",
-        ] {
-            if let Some(pos) = lower.find(marker) {
-                let after = text[pos + marker.len()..].trim();
-                let candidate = after
-                    .split([';', '\n', '\r', '·'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches('.');
-                if is_safe_cli_fix(candidate) {
-                    return Some(printable(candidate));
-                }
-            }
         }
     }
+    None
+}
+
+fn default_fix_command(id: &str, state: DoctorState) -> Option<String> {
     match state {
         DoctorState::Fail | DoctorState::Warn => {
             if id.contains("daemon") || id.contains("service") {
@@ -219,6 +548,36 @@ pub(in crate::tui) fn extract_fix_command(
         DoctorState::Unknown => Some("sudo irlume doctor".into()),
         DoctorState::Pass | DoctorState::Info => None,
     }
+}
+
+/// Extract a share-safe suggested CLI fix command from a doctor check's detail
+/// (preferring a backtick-quoted or `fix:` allowlisted command), or synthesize
+/// a safe default remediation command for failing/warning checks.
+#[cfg(test)]
+pub(in crate::tui) fn extract_fix_command(
+    id: &str,
+    detail: Option<&str>,
+    state: DoctorState,
+) -> Option<String> {
+    extract_fix_command_for_user(id, detail, state, None)
+}
+
+/// Extract a share-safe suggested CLI fix command from a doctor check's detail
+/// and append a shell-single-quoted `--user '<target_user>'` flag to per-user
+/// commands when `target_user` is provided.
+pub(in crate::tui) fn extract_fix_command_for_user(
+    id: &str,
+    detail: Option<&str>,
+    state: DoctorState,
+    target_user: Option<&str>,
+) -> Option<String> {
+    let base = detail
+        .and_then(extract_safe_command_from_text)
+        .or_else(|| default_fix_command(id, state))?;
+    Some(match target_user {
+        Some(user) => scope_fix_command_to_user(&base, user),
+        None => base,
+    })
 }
 
 fn is_non_diagnostic_note(clean: &str, body_lower: &str, is_warn: bool, is_fail: bool) -> bool {
@@ -287,7 +646,21 @@ fn accepts_post_note(id: &str, body_lower: &str) -> bool {
     }
 }
 
-fn attach_detail_to_row(row: &mut DoctorCheckRow, text: &str) {
+fn is_install_hygiene_raw_path_note(clean: &str, body_lower: &str) -> bool {
+    !clean.starts_with("[doctor]")
+        || ((body_lower.starts_with("/usr/") || body_lower.starts_with("/lib/"))
+            && !body_lower.contains("differs from the packaged")
+            && !body_lower.contains("shadows the packaged"))
+}
+
+fn attach_detail_to_row(
+    row: &mut DoctorCheckRow,
+    has_explicit_fix: &mut bool,
+    clean: &str,
+    text: &str,
+    body_lower: &str,
+    target_user: Option<&str>,
+) {
     match &mut row.detail {
         Some(existing) if !existing.is_empty() => {
             existing.push_str(" · ");
@@ -297,7 +670,32 @@ fn attach_detail_to_row(row: &mut DoctorCheckRow, text: &str) {
             row.detail = Some(text.to_string());
         }
     }
-    row.fix_command = extract_fix_command(&row.id, row.detail.as_deref(), row.state);
+    if row.id == "camera-nodes" && !clean.starts_with("[doctor]") {
+        // Never scrape raw hardware-census device lines attached to `camera-nodes`.
+        return;
+    }
+    if row.id == "install-hygiene"
+        && (is_install_hygiene_raw_path_note(clean, body_lower)
+            || body_lower.contains("stray file")
+            || body_lower.contains("shadows the packaged"))
+    {
+        // Never scrape raw filesystem paths (for example stray filenames
+        // under `/usr/local/bin`) or report-only stray/shadow notices for
+        // copyable commands.
+        if !*has_explicit_fix {
+            row.fix_command = None;
+        }
+        return;
+    }
+    if !*has_explicit_fix {
+        if let Some(base) = extract_safe_command_from_text(text) {
+            *has_explicit_fix = true;
+            row.fix_command = Some(match target_user {
+                Some(user) => scope_fix_command_to_user(&base, user),
+                None => base,
+            });
+        }
+    }
 }
 
 /// Merge structured `doctor` checks with human `dout!` diagnostic lines:
@@ -308,14 +706,35 @@ fn attach_detail_to_row(row: &mut DoctorCheckRow, text: &str) {
 /// - Surface standalone non-check advisories (such as stale `fprintd` claims,
 ///   `pam_faillock` cohabitation warnings, or missing Bitwarden polkit action)
 ///   as `diagnostic-advisory` rows without duplicating structured check details.
+#[cfg(test)]
 pub(in crate::tui) fn rows_from_report(
     checks: Vec<DoctorCheck>,
     notes: Vec<DoctorNote>,
 ) -> Vec<DoctorCheckRow> {
+    rows_from_report_for_user(checks, notes, None)
+}
+
+/// Merge structured `doctor` checks with human `dout!` diagnostic lines while
+/// preserving `target_user` on per-user remediation commands (for example
+/// `sudo irlume enroll --user '<user>'` and `irlume recovery setup --user '<user>'`).
+pub(in crate::tui) fn rows_from_report_for_user(
+    checks: Vec<DoctorCheck>,
+    notes: Vec<DoctorNote>,
+    target_user: Option<&str>,
+) -> Vec<DoctorCheckRow> {
     let structured: Vec<bool> = checks.iter().map(|c| c.detail.is_some()).collect();
+    let mut explicit_fix: Vec<bool> = checks
+        .iter()
+        .map(|c| {
+            c.detail
+                .as_deref()
+                .and_then(extract_safe_command_from_text)
+                .is_some()
+        })
+        .collect();
     let mut rows: Vec<DoctorCheckRow> = checks
         .into_iter()
-        .map(DoctorCheckRow::from_report_check)
+        .map(|check| DoctorCheckRow::from_report_check_for_user(check, target_user))
         .collect();
     let structured_details: Vec<String> = rows
         .iter()
@@ -389,7 +808,14 @@ pub(in crate::tui) fn rows_from_report(
             && needs_detail(next, &rows)
             && check_matches_pre_note(&rows[next].id, &body_lower)
         {
-            attach_detail_to_row(&mut rows[next], &body);
+            attach_detail_to_row(
+                &mut rows[next],
+                &mut explicit_fix[next],
+                &clean,
+                &body,
+                &body_lower,
+                target_user,
+            );
             attached = true;
         }
         // `templates` and `recovery-passphrase` share the single pre-check
@@ -400,7 +826,14 @@ pub(in crate::tui) fn rows_from_report(
             && needs_detail(next + 1, &rows)
             && check_matches_pre_note("recovery-passphrase", &body_lower)
         {
-            attach_detail_to_row(&mut rows[next + 1], &body);
+            attach_detail_to_row(
+                &mut rows[next + 1],
+                &mut explicit_fix[next + 1],
+                &clean,
+                &body,
+                &body_lower,
+                target_user,
+            );
             attached = true;
         }
         if attached {
@@ -412,7 +845,14 @@ pub(in crate::tui) fn rows_from_report(
         //    `pam-regeneration-guard`, and missing `models`).
         if let Some(prev) = note.after_checks.checked_sub(1) {
             if needs_detail(prev, &rows) && accepts_post_note(&rows[prev].id, &body_lower) {
-                attach_detail_to_row(&mut rows[prev], &body);
+                attach_detail_to_row(
+                    &mut rows[prev],
+                    &mut explicit_fix[prev],
+                    &clean,
+                    &body,
+                    &body_lower,
+                    target_user,
+                );
                 continue;
             }
         }
@@ -426,7 +866,19 @@ pub(in crate::tui) fn rows_from_report(
         } else {
             DoctorState::Warn
         };
-        let fix_command = extract_fix_command("diagnostic-advisory", Some(&body), state);
+        // Never scrape raw/unprefixed hardware-census lines (for example USB
+        // camera names or `[doctor] fingerprint reader: <device>`) for copyable
+        // commands. The static stale-fprintd warning is the sole unprefixed
+        // standalone advisory with a trusted remediation command.
+        let trusted_advisory_for_scrape = (clean.starts_with("[doctor]")
+            || body_lower.starts_with("the reader is held by a stale fprintd claim"))
+            && !body_lower.starts_with("fingerprint reader:")
+            && !body_lower.contains("stray file");
+        let fix_command = if trusted_advisory_for_scrape {
+            extract_fix_command_for_user("diagnostic-advisory", Some(&body), state, target_user)
+        } else {
+            None
+        };
         rows.push(DoctorCheckRow {
             id: "diagnostic-advisory".into(),
             state,
@@ -459,11 +911,11 @@ impl DoctorSheet {
             let mut report = DoctorReport::new_collecting_notes();
             let _ = crate::doctor::doctor_run_passive_tui(
                 &mut report,
-                &["--user".to_string(), worker_user],
+                &["--user".to_string(), worker_user.clone()],
                 ir_pair,
             );
             let (checks, notes) = report.into_checks_and_notes();
-            rows_from_report(checks, notes)
+            rows_from_report_for_user(checks, notes, Some(&worker_user))
         })
     }
 
@@ -593,6 +1045,13 @@ impl DoctorSheet {
         let indices = self.filtered_indices();
         let &idx = indices.get(self.selected)?;
         self.checks.get(idx)
+    }
+
+    pub(in crate::tui) fn copyable_fix_command(&self, check: &DoctorCheckRow) -> Option<String> {
+        check
+            .fix_command
+            .as_deref()
+            .map(|cmd| scope_fix_command_to_user(cmd, &self.user))
     }
 
     pub(in crate::tui) fn set_filter(&mut self, filter: DoctorFilter) {
@@ -893,8 +1352,7 @@ impl App {
                 let cmd = self
                     .doctor_sheet
                     .as_ref()
-                    .and_then(|s| s.selected_check())
-                    .and_then(|c| c.fix_command.clone());
+                    .and_then(|s| s.selected_check().and_then(|c| s.copyable_fix_command(c)));
                 if let Some(cmd) = cmd {
                     self.copy_cli_command_osc52(&cmd);
                 } else {
@@ -1163,10 +1621,10 @@ impl App {
                     _ => "No additional details reported.",
                 });
                 dlines.push(Line::raw(body.to_string()));
-                if let Some(cmd) = &sel.fix_command {
+                if let Some(cmd) = sheet.copyable_fix_command(sel) {
                     dlines.push(Line::from(vec![
                         Span::styled("Fix: ", Style::new().fg(theme.ok)),
-                        Span::raw(cmd.clone()),
+                        Span::raw(printable(&cmd)),
                         Span::styled("  ([y] copy)", theme.muted_style()),
                     ]));
                 }

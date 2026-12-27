@@ -87,6 +87,21 @@ fn format_tui_improve_tip(cov: &irlume_common::ProfileCoverage, width: usize) ->
     Some(clip_columns(&text, width))
 }
 
+/// Active scan count for the loaded recognizer (the 30-scan limit applies per
+/// recognizer; falls back to total stored scans only when the daemon did not
+/// report `live_recognizer`).
+pub(in crate::tui) fn profile_recognizer_scan_count(p: &ProfileSummary) -> usize {
+    match p.live_recognizer.as_deref() {
+        Some(live) => p.scans_by_recognizer.get(live).copied().unwrap_or(0),
+        None => p.scans.len(),
+    }
+}
+
+/// True when `p` has reached the per-recognizer 30-scan capacity limit.
+pub(in crate::tui) fn profile_at_scan_limit(p: &ProfileSummary) -> bool {
+    profile_recognizer_scan_count(p) >= MAX_SCANS_PER_PROFILE
+}
+
 impl App {
     pub(in crate::tui) fn draw_enroll(&self, f: &mut Frame, area: Rect) {
         use framing_viewfinder::Guide;
@@ -604,10 +619,7 @@ impl App {
                 // Only the loaded recognizer's scans can match (#288); a
                 // reply from before per-recognizer counts has the total only.
                 let live = p.live_recognizer.as_deref();
-                let live_count = match live {
-                    Some(live) => p.scans_by_recognizer.get(live).copied().unwrap_or(0),
-                    None => p.scans.len(),
-                };
+                let live_count = profile_recognizer_scan_count(p);
                 let misleading = p.scans_by_recognizer.len() > 1
                     || (live.is_some() && live_count != p.scans.len());
                 let count = capture_count(live_count, live_count >= ENROLL_SCANS, misleading);
@@ -661,7 +673,7 @@ impl App {
                 if crate::profile_ir::needs_capture(p) {
                     lines.push(Line::from("     Improve Recognition with an IR camera."));
                 }
-                if p.scans.len() >= MAX_SCANS_PER_PROFILE {
+                if profile_at_scan_limit(p) {
                     lines.push(Line::from(Span::styled(
                         format!(
                             "     at {MAX_SCANS_PER_PROFILE}-scan limit; use Refresh to replace oldest scans"
@@ -805,36 +817,43 @@ impl App {
             Some(Row::Profile(pi)) if pi < self.profiles.len() => {
                 let p = &self.profiles[pi];
                 let live = p.live_recognizer.as_deref();
+                let live_count = profile_recognizer_scan_count(p);
                 let (active_val, active_style) = match live {
-                    Some(live) => {
-                        let count = p.scans_by_recognizer.get(live).copied().unwrap_or(0);
-                        (
-                            format!("{count} matching loaded recognizer"),
-                            if count > 0 {
-                                Style::new().fg(theme.ok)
-                            } else {
-                                Style::new().fg(theme.warn)
-                            },
-                        )
-                    }
+                    Some(_) => (
+                        format!(
+                            "{live_count} / {MAX_SCANS_PER_PROFILE} matching loaded recognizer"
+                        ),
+                        if live_count > 0 {
+                            Style::new().fg(theme.ok)
+                        } else {
+                            Style::new().fg(theme.warn)
+                        },
+                    ),
                     None => (
                         "unavailable (recognizer not reported)".to_string(),
                         theme.muted_style(),
                     ),
+                };
+                let stored_val = match live {
+                    Some(_) if p.scans.len() != live_count => {
+                        format!("{} total stored (all recognizers)", p.scans.len())
+                    }
+                    Some(_) => format!("{} stored", p.scans.len()),
+                    None => format!("{} / {} stored", p.scans.len(), MAX_SCANS_PER_PROFILE),
                 };
                 items.push(InspectorItem::Section(format!(
                     "Profile: {}",
                     printable(&p.name)
                 )));
                 items.push(InspectorItem::Kv {
-                    label: "scans".into(),
-                    value: format!("{} / {} stored", p.scans.len(), MAX_SCANS_PER_PROFILE),
-                    value_style: Style::new(),
-                });
-                items.push(InspectorItem::Kv {
                     label: "active".into(),
                     value: active_val,
                     value_style: active_style,
+                });
+                items.push(InspectorItem::Kv {
+                    label: "stored".into(),
+                    value: stored_val,
+                    value_style: Style::new(),
                 });
                 let ir_lines = crate::profile_ir::lines(p);
                 let ir_summary = if ir_lines.is_empty() {

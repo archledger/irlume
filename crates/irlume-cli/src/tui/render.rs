@@ -1339,33 +1339,26 @@ impl App {
 
     /// Plain-language status title shown on the content frame in Simple Mode.
     pub(super) fn simple_status_title(&self) -> String {
-        let fails = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
-        let warns = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
-        let unknowns = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
-        let any_unusable = self
-            .page_sources()
-            .iter()
-            .any(|source| !self.source_usable(*source));
-        let live_unready = self
-            .live
-            .as_ref()
-            .filter(|_| self.source_usable(Source::Live))
-            .is_some_and(|live| {
-                live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
-            });
-        if self.daemon_reconnecting() {
-            " ◐ Reconnecting to irlumed… ".to_string()
-        } else if !self.daemon_up || fails > 0 {
-            " ✕ Needs attention ".to_string()
-        } else if warns > 0 {
-            let noun = if warns == 1 { "notice" } else { "notices" };
-            format!(" ⚠ {warns} {noun} ")
-        } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
-            " ◐ Finish setup ".to_string()
-        } else if !self.probes_landed || unknowns > 0 || live_unready || any_unusable {
-            " ◐ Checking… ".to_string()
-        } else {
-            " ● Ready ".to_string()
+        use views::overview::OverviewReadiness as R;
+        match self.overview_readiness() {
+            R::Reconnecting => " ◐ Reconnecting to irlumed… ".to_string(),
+            R::CaptureBlocked | R::DaemonDown | R::FailedChecks => {
+                " ✕ Needs attention ".to_string()
+            }
+            R::Warnings(warns) => {
+                let noun = if warns == 1 { "notice" } else { "notices" };
+                format!(" ⚠ {warns} {noun} ")
+            }
+            R::NeedsEnroll | R::NeedsLoginWiring | R::CameraUnconfirmed => {
+                " ◐ Finish setup ".to_string()
+            }
+            R::LiveTransition
+            | R::LiveUnavailable
+            | R::CheckingLogin
+            | R::CheckingObservations
+            | R::CheckingChecks
+            | R::CheckingSetup => " ◐ Checking… ".to_string(),
+            R::Ready => " ● Ready ".to_string(),
         }
     }
 

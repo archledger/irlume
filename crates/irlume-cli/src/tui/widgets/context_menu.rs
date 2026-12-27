@@ -8,6 +8,7 @@
 //! existing confirmation or input modal (`ConfirmAct` / `Pending`), never
 //! executing a mutation directly from the menu.
 
+use crate::tui::diagnostics::DiagnosticFixId;
 #[cfg(not(test))]
 use std::io::{IsTerminal, Write};
 
@@ -22,6 +23,19 @@ pub(in crate::tui) enum PageContextAction {
     TriggerKey(char),
     /// Open or expand details (`Enter`), which never mutates.
     OpenDetails,
+    /// Open or collapse details for a specific Diagnostics check, bound to the
+    /// check label and repair identity observed when the menu opened.
+    OpenDiagnosticDetails {
+        label: String,
+        fix_id: DiagnosticFixId,
+    },
+    /// Run the repair for a specific Diagnostics check, bound to the check
+    /// label and repair identity observed when the menu opened so a background
+    /// refresh cannot redirect the menu onto a different check.
+    FixDiagnosticCheck {
+        label: String,
+        fix_id: DiagnosticFixId,
+    },
     /// Open a confirmation dialog before engaging the camera to add scans,
     /// bound to the `profile_generation` observed when the menu opened.
     ConfirmImproveProfile {
@@ -56,6 +70,32 @@ impl PageContextMenuItem {
             label: label.into(),
             shortcut_hint: Some("Enter"),
             action: PageContextAction::OpenDetails,
+        }
+    }
+
+    pub(in crate::tui) fn diagnostic_details(
+        label: impl Into<String>,
+        check_label: String,
+        fix_id: DiagnosticFixId,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            shortcut_hint: Some("Enter"),
+            action: PageContextAction::OpenDiagnosticDetails {
+                label: check_label,
+                fix_id,
+            },
+        }
+    }
+
+    pub(in crate::tui) fn diagnostic_fix(check_label: String, fix_id: DiagnosticFixId) -> Self {
+        Self {
+            label: "Fix Selected Issue…".into(),
+            shortcut_hint: Some("f"),
+            action: PageContextAction::FixDiagnosticCheck {
+                label: check_label,
+                fix_id,
+            },
         }
     }
 
@@ -96,6 +136,20 @@ pub(in crate::tui) struct PageContextMenu {
     pub anchor_y: u16,
     pub selected: usize,
     pub items: Vec<PageContextMenuItem>,
+}
+
+impl PageContextMenu {
+    /// Return the Diagnostics check identity `(check_label, fix_id)` bound to
+    /// this context menu, if it was opened for a Diagnostics check row.
+    pub(in crate::tui) fn diagnostic_binding(&self) -> Option<(&str, &DiagnosticFixId)> {
+        self.items.iter().find_map(|item| match &item.action {
+            PageContextAction::OpenDiagnosticDetails { label, fix_id }
+            | PageContextAction::FixDiagnosticCheck { label, fix_id } => {
+                Some((label.as_str(), fix_id))
+            }
+            _ => None,
+        })
+    }
 }
 
 /// Gate OSC 52 clipboard emission on terminal capability and non-multiplexed

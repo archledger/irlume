@@ -55,9 +55,136 @@ pub(super) struct Theme {
     pub(super) chip: Style,
 }
 
+/// Convert an sRGB `Color::Rgb` or xterm-256 `Color::Indexed(16..=255)` to an
+/// `(r, g, b)` triple for WCAG 2.1 relative-luminance calculations.
+fn theme_color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(idx) if idx >= 16 => Some(xterm256_index_to_rgb(idx)),
+        _ => None,
+    }
+}
+
+fn xterm256_index_to_rgb(idx: u8) -> (u8, u8, u8) {
+    if idx < 232 {
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let n = idx - 16;
+        let r = LEVELS[(n / 36) as usize];
+        let g = LEVELS[((n / 6) % 6) as usize];
+        let b = LEVELS[(n % 6) as usize];
+        (r, g, b)
+    } else {
+        let v = 8 + (idx - 232) * 10;
+        (v, v, v)
+    }
+}
+
+/// WCAG 2.1 contrast ratio between two sRGB triples (`1.0` to `21.0`).
+fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let linear = |channel: u8| {
+        let s = f64::from(channel) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = |(r, g, b)| 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    let (l1, l2) = (lum(a), lum(b));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Adapt a foreground color so it reaches at least `min_ratio` WCAG contrast
+/// against every background in `surfaces` (preserving hue as closely as
+/// possible by scaling toward black for light themes or white for dark themes).
+fn adapt_color_for_surfaces(
+    color: Color,
+    depth: ColorDepth,
+    surfaces: &[(u8, u8, u8)],
+    min_ratio: f64,
+    darken: bool,
+) -> Color {
+    let meets_all = |rgb: (u8, u8, u8)| {
+        surfaces
+            .iter()
+            .all(|&bg| wcag_contrast_rgb(rgb, bg) >= min_ratio)
+    };
+    match (depth, color) {
+        (ColorDepth::TrueColor, Color::Rgb(r, g, b)) => {
+            if meets_all((r, g, b)) {
+                return color;
+            }
+            for step in 1..=64u16 {
+                let cand = if darken {
+                    let keep = 64 - step;
+                    (
+                        ((u16::from(r) * keep) / 64) as u8,
+                        ((u16::from(g) * keep) / 64) as u8,
+                        ((u16::from(b) * keep) / 64) as u8,
+                    )
+                } else {
+                    (
+                        (u16::from(r) + ((255 - u16::from(r)) * step) / 64) as u8,
+                        (u16::from(g) + ((255 - u16::from(g)) * step) / 64) as u8,
+                        (u16::from(b) + ((255 - u16::from(b)) * step) / 64) as u8,
+                    )
+                };
+                if meets_all(cand) {
+                    return Color::Rgb(cand.0, cand.1, cand.2);
+                }
+            }
+            if darken {
+                Color::Rgb(0, 0, 0)
+            } else {
+                Color::Rgb(255, 255, 255)
+            }
+        }
+        (ColorDepth::Ansi256, Color::Indexed(idx)) if idx >= 16 => {
+            let orig = xterm256_index_to_rgb(idx);
+            if meets_all(orig) {
+                return color;
+            }
+            let mut best: Option<(u32, u8)> = None;
+            for cand_idx in 16..=255u8 {
+                let cand = xterm256_index_to_rgb(cand_idx);
+                if !meets_all(cand) {
+                    continue;
+                }
+                let dr = i32::from(cand.0) - i32::from(orig.0);
+                let dg = i32::from(cand.1) - i32::from(orig.1);
+                let db = i32::from(cand.2) - i32::from(orig.2);
+                let dist = (dr * dr + dg * dg + db * db) as u32;
+                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    best = Some((dist, cand_idx));
+                }
+            }
+            match best {
+                Some((_, best_idx)) => Color::Indexed(best_idx),
+                None if darken => Color::Indexed(16),
+                None => Color::Indexed(231),
+            }
+        }
+        _ => color,
+    }
+}
+
 impl Theme {
     /// Resolve a palette for the given polarity, color depth, and contrast mode.
+    #[cfg(test)]
     pub(super) fn resolve(polarity: ThemePolarity, depth: ColorDepth, high_contrast: bool) -> Self {
+        Self::resolve_with_bg(polarity, depth, high_contrast, None)
+    }
+
+    /// Resolve a palette while adapting semantic foreground tokens to meet
+    /// WCAG AA contrast against an optional OSC 11 measured terminal background
+    /// RGB (and against `#C0C0C0` silver terminals on Light).
+    pub(super) fn resolve_with_bg(
+        polarity: ThemePolarity,
+        depth: ColorDepth,
+        high_contrast: bool,
+        measured_bg: Option<(u8, u8, u8)>,
+    ) -> Self {
         let chip = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
         if depth == ColorDepth::Monochrome || high_contrast {
             return Self {
@@ -79,7 +206,7 @@ impl Theme {
                 chip,
             };
         }
-        match (depth, polarity) {
+        let mut theme = match (depth, polarity) {
             (ColorDepth::TrueColor, ThemePolarity::Dark) => Self {
                 polarity,
                 depth,
@@ -103,19 +230,20 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
-                // Breeze Light-aligned WCAG AA foregrounds on light surfaces.
-                accent: Color::Rgb(11, 105, 163),        // #0B69A3
-                blue: Color::Rgb(29, 78, 216),           // #1D4ED8
-                ok: Color::Rgb(18, 110, 52),             // #126E34
-                err: Color::Rgb(198, 40, 40),            // #C62828
-                warn: Color::Rgb(154, 71, 7),            // #9A4707
-                muted: Color::Rgb(92, 102, 112),         // #5C6670
-                bg_elevated: Color::Rgb(255, 255, 255),  // #FFFFFF
-                bg_selected: Color::Rgb(215, 236, 250),  // #D7ECFA
-                bg_hover: Color::Rgb(227, 231, 234),     // #E3E7EA
-                bg_scrim: Color::Rgb(220, 224, 228),     // #DCE0E4
-                bg_shadow: Color::Rgb(189, 195, 200),    // #BDC3C8
-                border_muted: Color::Rgb(104, 115, 126), // #68737E
+                // Breeze Light-aligned WCAG AA foregrounds calibrated for both
+                // bright Breeze Light (#EFF0F1) and silver (#C0C0C0) terminals.
+                accent: Color::Rgb(6, 76, 120),         // #064C78
+                blue: Color::Rgb(20, 58, 158),          // #143A9E
+                ok: Color::Rgb(11, 86, 39),             // #0B5627
+                err: Color::Rgb(153, 27, 27),           // #991B1B
+                warn: Color::Rgb(120, 53, 15),          // #78350F
+                muted: Color::Rgb(63, 72, 80),          // #3F4850
+                bg_elevated: Color::Rgb(255, 255, 255), // #FFFFFF
+                bg_selected: Color::Rgb(215, 236, 250), // #D7ECFA
+                bg_hover: Color::Rgb(227, 231, 234),    // #E3E7EA
+                bg_scrim: Color::Rgb(220, 224, 228),    // #DCE0E4
+                bg_shadow: Color::Rgb(189, 195, 200),   // #BDC3C8
+                border_muted: Color::Rgb(82, 92, 102),  // #525C66
                 chip,
             },
             (ColorDepth::Ansi256, ThemePolarity::Dark) => Self {
@@ -140,18 +268,18 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
-                accent: Color::Indexed(25),
-                blue: Color::Indexed(26),
+                accent: Color::Indexed(19),
+                blue: Color::Indexed(20),
                 ok: Color::Indexed(22),
-                err: Color::Indexed(124),
-                warn: Color::Indexed(94),
-                muted: Color::Indexed(240),
+                err: Color::Indexed(88),
+                warn: Color::Indexed(52),
+                muted: Color::Indexed(238),
                 bg_elevated: Color::Indexed(231),
                 bg_selected: Color::Indexed(195),
                 bg_hover: Color::Indexed(254),
                 bg_scrim: Color::Indexed(253),
                 bg_shadow: Color::Indexed(250),
-                border_muted: Color::Indexed(243),
+                border_muted: Color::Indexed(240),
                 chip,
             },
             // Ansi16 or unknown terminal polarity: keep terminal default
@@ -174,7 +302,35 @@ impl Theme {
                 border_muted: Color::Reset,
                 chip,
             },
+        };
+
+        if theme.uses_surface_elevation() {
+            let darken = polarity == ThemePolarity::Light;
+            let mut surfaces = Vec::with_capacity(5);
+            for c in [theme.bg_elevated, theme.bg_selected, theme.bg_hover] {
+                if let Some(rgb) = theme_color_to_rgb(c) {
+                    surfaces.push(rgb);
+                }
+            }
+            if let Some(bg) = measured_bg {
+                surfaces.push(bg);
+            } else if polarity == ThemePolarity::Light {
+                // Without a measured OSC 11 RGB (for example COLORFGBG=0;7),
+                // guarantee WCAG AA contrast across both Breeze Light and
+                // standard silver (#C0C0C0) terminals.
+                surfaces.push((0xEF, 0xF0, 0xF1));
+                surfaces.push((0xC0, 0xC0, 0xC0));
+            }
+            theme.accent = adapt_color_for_surfaces(theme.accent, depth, &surfaces, 4.5, darken);
+            theme.blue = adapt_color_for_surfaces(theme.blue, depth, &surfaces, 4.5, darken);
+            theme.ok = adapt_color_for_surfaces(theme.ok, depth, &surfaces, 4.5, darken);
+            theme.err = adapt_color_for_surfaces(theme.err, depth, &surfaces, 4.5, darken);
+            theme.warn = adapt_color_for_surfaces(theme.warn, depth, &surfaces, 4.5, darken);
+            theme.muted = adapt_color_for_surfaces(theme.muted, depth, &surfaces, 4.5, darken);
+            theme.border_muted =
+                adapt_color_for_surfaces(theme.border_muted, depth, &surfaces, 3.0, darken);
         }
+        theme
     }
 
     /// True when the terminal has both a known light/dark polarity and enough
@@ -641,15 +797,21 @@ fn parse_osc11_channel(hex: &str) -> Option<u8> {
     })
 }
 
-/// Classify an OSC 11 reply as light or dark using ITU-R BT.709 luminance.
-pub(super) fn parse_osc11_polarity(response: &[u8]) -> Option<ThemePolarity> {
-    let (r, g, b) = parse_osc11_rgb(response)?;
+/// Classify an RGB background color as light or dark using ITU-R BT.709
+/// luminance.
+pub(super) fn classify_rgb_polarity((r, g, b): (u8, u8, u8)) -> ThemePolarity {
     let luminance = 2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b);
-    Some(if luminance >= 128 * 10_000 {
+    if luminance >= 128 * 10_000 {
         ThemePolarity::Light
     } else {
         ThemePolarity::Dark
-    })
+    }
+}
+
+/// Classify an OSC 11 reply as light or dark using ITU-R BT.709 luminance.
+#[cfg(test)]
+pub(super) fn parse_osc11_polarity(response: &[u8]) -> Option<ThemePolarity> {
+    parse_osc11_rgb(response).map(classify_rgb_polarity)
 }
 
 /// Fallback polarity detection from `$COLORFGBG` (e.g. `15;0` dark, `0;15` light).
@@ -691,10 +853,10 @@ pub(super) fn response_has_da1_end(buf: &[u8]) -> bool {
     false
 }
 
-/// Probe terminal background polarity via a DA1-fenced OSC 11 query with a
+/// Probe terminal background RGB via a DA1-fenced OSC 11 query with a
 /// 100 ms local ceiling. Never compiled into unit tests.
 #[cfg(not(test))]
-fn probe_osc11_polarity(timeout: Duration) -> Option<ThemePolarity> {
+fn probe_osc11_bg(timeout: Duration) -> Option<(u8, u8, u8)> {
     use std::io::{IsTerminal, Read, Write};
     use std::os::fd::AsRawFd;
 
@@ -749,18 +911,19 @@ fn probe_osc11_polarity(timeout: Duration) -> Option<ThemePolarity> {
             }
         }
     }
-    parse_osc11_polarity(&buf)
+    parse_osc11_rgb(&buf)
 }
 
-fn detect_from_env(high_contrast: bool, probed: Option<ThemePolarity>) -> Theme {
+fn detect_from_env(high_contrast: bool, probed_bg: Option<(u8, u8, u8)>) -> Theme {
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let colorterm = std::env::var("COLORTERM").ok();
     let term = std::env::var("TERM").ok();
     let depth = detect_color_depth(no_color, colorterm.as_deref(), term.as_deref());
+    let probed_polarity = probed_bg.map(classify_rgb_polarity);
     let polarity = if depth == ColorDepth::Monochrome || high_contrast {
         ThemePolarity::AnsiFallback
     } else {
-        probed
+        probed_polarity
             .or_else(|| {
                 std::env::var("COLORFGBG")
                     .ok()
@@ -768,7 +931,7 @@ fn detect_from_env(high_contrast: bool, probed: Option<ThemePolarity>) -> Theme 
             })
             .unwrap_or(ThemePolarity::AnsiFallback)
     };
-    Theme::resolve(polarity, depth, high_contrast)
+    Theme::resolve_with_bg(polarity, depth, high_contrast, probed_bg)
 }
 
 /// Initialize the process-wide TUI theme once at startup (after raw mode is
@@ -776,7 +939,7 @@ fn detect_from_env(high_contrast: bool, probed: Option<ThemePolarity>) -> Theme 
 pub(super) fn init_runtime_theme(high_contrast: bool) {
     let _ = RUNTIME_THEME.get_or_init(|| {
         #[cfg(not(test))]
-        let probed = {
+        let probed_bg = {
             use std::io::IsTerminal;
             let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
             let colorterm = std::env::var("COLORTERM").ok();
@@ -801,14 +964,14 @@ pub(super) fn init_runtime_theme(high_contrast: bool) {
                 is_ssh,
                 in_mux,
             ) {
-                probe_osc11_polarity(Duration::from_millis(100))
+                probe_osc11_bg(Duration::from_millis(100))
             } else {
                 None
             }
         };
         #[cfg(test)]
-        let probed = None;
-        detect_from_env(high_contrast, probed)
+        let probed_bg = None;
+        detect_from_env(high_contrast, probed_bg)
     });
 }
 
@@ -1227,5 +1390,102 @@ mod tests {
             assert_eq!(theme.bg_shadow, Color::Reset);
             assert!(!theme.uses_surface_elevation());
         }
+    }
+
+    #[test]
+    fn light_palettes_meet_wcag_aa_contrast_on_silver_and_probed_light_backgrounds() {
+        // Unprobed Light (e.g. COLORFGBG=0;7) must meet WCAG AA on BOTH Breeze Light
+        // (#EFF0F1) and standard silver (#C0C0C0) terminals.
+        for (label, depth) in [
+            ("TrueColor", ColorDepth::TrueColor),
+            ("Ansi256", ColorDepth::Ansi256),
+        ] {
+            let unprobed = Theme::resolve(ThemePolarity::Light, depth, false);
+            for (bg_name, bg) in [
+                ("Breeze Light #EFF0F1", (0xEF, 0xF0, 0xF1)),
+                ("Silver #C0C0C0", (0xC0, 0xC0, 0xC0)),
+            ] {
+                for (fg_name, fg) in [
+                    ("accent", color_to_rgb(unprobed.accent)),
+                    ("blue", color_to_rgb(unprobed.blue)),
+                    ("ok", color_to_rgb(unprobed.ok)),
+                    ("warn", color_to_rgb(unprobed.warn)),
+                    ("err", color_to_rgb(unprobed.err)),
+                    ("muted", color_to_rgb(unprobed.muted)),
+                ] {
+                    let ratio = wcag_contrast(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "unprobed {label} Light: {fg_name} {fg:?} on {bg_name} {bg:?} contrast {ratio:.2}:1 < 4.5:1"
+                    );
+                }
+                let border_ratio = wcag_contrast(color_to_rgb(unprobed.border_muted), bg);
+                assert!(
+                    border_ratio >= 3.0,
+                    "unprobed {label} Light: border_muted on {bg_name} contrast {border_ratio:.2}:1 < 3.0:1"
+                );
+            }
+
+            // Measured OSC 11 light backgrounds down to the light/dark threshold (#808080)
+            // adapt foregrounds to keep >= 4.5:1 (and border >= 3.0:1) across both the
+            // measured base and all elevated surfaces.
+            for (bg_name, probed_bg) in [
+                ("#EFF0F1", (0xEF, 0xF0, 0xF1)),
+                ("#C0C0C0", (0xC0, 0xC0, 0xC0)),
+                ("#A0A0A0", (0xA0, 0xA0, 0xA0)),
+                ("#808080", (0x80, 0x80, 0x80)),
+            ] {
+                assert_eq!(classify_rgb_polarity(probed_bg), ThemePolarity::Light);
+                let theme =
+                    Theme::resolve_with_bg(ThemePolarity::Light, depth, false, Some(probed_bg));
+                let surfaces = [
+                    ("probed_base", probed_bg),
+                    ("bg_elevated", color_to_rgb(theme.bg_elevated)),
+                    ("bg_selected", color_to_rgb(theme.bg_selected)),
+                    ("bg_hover", color_to_rgb(theme.bg_hover)),
+                ];
+                for (fg_name, fg) in [
+                    ("accent", color_to_rgb(theme.accent)),
+                    ("blue", color_to_rgb(theme.blue)),
+                    ("ok", color_to_rgb(theme.ok)),
+                    ("warn", color_to_rgb(theme.warn)),
+                    ("err", color_to_rgb(theme.err)),
+                    ("muted", color_to_rgb(theme.muted)),
+                ] {
+                    for (surf_name, bg) in surfaces {
+                        let ratio = wcag_contrast(fg, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{label} Light ({bg_name}): {fg_name} {fg:?} on {surf_name} {bg:?} contrast {ratio:.2}:1 < 4.5:1"
+                        );
+                    }
+                }
+                let border_ratio = wcag_contrast(color_to_rgb(theme.border_muted), probed_bg);
+                assert!(
+                    border_ratio >= 3.0,
+                    "{label} Light ({bg_name}): border_muted contrast {border_ratio:.2}:1 < 3.0:1"
+                );
+            }
+        }
+
+        // High-contrast and Monochrome still emit zero hue colors even when OSC 11 returns #C0C0C0.
+        let hc = Theme::resolve_with_bg(
+            ThemePolarity::Light,
+            ColorDepth::TrueColor,
+            true,
+            Some((0xC0, 0xC0, 0xC0)),
+        );
+        assert_eq!(hc.accent, Color::Reset);
+        assert_eq!(hc.muted, Color::Reset);
+        assert!(!hc.uses_surface_elevation());
+
+        let mono = Theme::resolve_with_bg(
+            ThemePolarity::Light,
+            ColorDepth::Monochrome,
+            false,
+            Some((0xC0, 0xC0, 0xC0)),
+        );
+        assert_eq!(mono.accent, Color::Reset);
+        assert!(!mono.uses_surface_elevation());
     }
 }

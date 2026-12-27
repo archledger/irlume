@@ -53,6 +53,8 @@ pub(in crate::tui) enum EditOutcome {
     Moved,
     /// Text content changed.
     Changed,
+    /// Input could not accept another character because `max_bytes` was reached.
+    LimitReached,
 }
 
 /// Rendered single-line window of a text field, ready for Ratatui output and
@@ -295,7 +297,7 @@ impl TextCursor {
                     return EditOutcome::Unhandled;
                 }
                 if text.len().saturating_add(ch.len_utf8()) > max_bytes {
-                    return EditOutcome::Moved;
+                    return EditOutcome::LimitReached;
                 }
                 text.insert(pos, ch);
                 self.set_pos(text, pos + ch.len_utf8());

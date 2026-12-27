@@ -673,6 +673,21 @@ fn c6_high_contrast_zero_dim_and_multi_viewport_sweep_all_screens() {
             }
         });
     }
+
+    // 3. Production `draw_window()` guard enforces the 80x24 minimum at 64x18
+    //    (shows the resize prompt with zero hidden page click targets).
+    app.screen = SC_WELCOME;
+    let mut small_term = Terminal::new(TestBackend::new(64, 18)).unwrap();
+    small_term.draw(|f| app.draw_window(f)).unwrap();
+    let small_text = rendered(&small_term);
+    assert!(
+        small_text.contains("Window too small") && small_text.contains("80 × 24"),
+        "production draw_window() at 64x18 must show the resize prompt:\n{small_text}"
+    );
+    assert!(
+        app.click_targets.borrow().is_empty(),
+        "production draw_window() at 64x18 must not register hidden page click targets"
+    );
 }
 
 #[test]
@@ -1186,5 +1201,1553 @@ fn c6_diagnostics_refresh_preserves_scroll_when_filtered_selection_stays_visible
     assert!(
         app.repair_reveal.get(),
         "hiding the selected check must clamp selection and set repair_reveal"
+    );
+}
+
+#[test]
+fn d4_self_exe_fallback_verifies_ownership_mode_and_symlinks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    // SAFETY: `geteuid()` has no preconditions and is thread-safe.
+    let uid = unsafe { libc::geteuid() };
+    let root = std::env::temp_dir().join(format!(
+        "irlume-d4-self-exe-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    struct Cleanup {
+        root: std::path::PathBuf,
+        restore_dirs: Vec<std::path::PathBuf>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for dir in &self.restore_dirs {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    let mut cleanup = Cleanup {
+        root: root.clone(),
+        restore_dirs: Vec::new(),
+    };
+
+    let set_mode = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let usr = root.join("usr");
+    let usr_bin = usr.join("bin");
+    let usr_local = usr.join("local");
+    let usr_local_bin = usr_local.join("bin");
+    std::fs::create_dir_all(&usr_bin).unwrap();
+    std::fs::create_dir_all(&usr_local_bin).unwrap();
+    set_mode(&root, 0o755);
+    set_mode(&usr, 0o755);
+    set_mode(&usr_bin, 0o755);
+    set_mode(&usr_local, 0o755);
+    set_mode(&usr_local_bin, 0o755);
+
+    let local_bin = usr_local_bin.join("irlume");
+    std::fs::write(&local_bin, b"#!/bin/sh\n").unwrap();
+    set_mode(&local_bin, 0o755);
+    let sys_bin = usr_bin.join("irlume");
+    std::fs::write(&sys_bin, b"#!/bin/sh\n").unwrap();
+    set_mode(&sys_bin, 0o755);
+
+    // 1. Trusted 0755 ancestor chain and regular executable passes and returns canonical path.
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["/usr/local/bin/irlume"], uid)
+            .as_deref(),
+        local_bin.to_str()
+    );
+
+    // 2. Wrong expected owner fails closed.
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(
+            None,
+            &root,
+            &["/usr/local/bin/irlume"],
+            uid.wrapping_add(1)
+        ),
+        None
+    );
+
+    // 3. Relative candidate strings are rejected without probing.
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["usr/bin/irlume"], uid),
+        None
+    );
+    assert_eq!(
+        App::self_exe_from(None, &root, &["usr/bin/irlume"], uid),
+        None
+    );
+
+    // 4. Untrusted current_exe in Debian/Ubuntu-style 2775 /usr/local/bin is rejected
+    //    in privileged mode and falls through to trusted /usr/bin/irlume (while unprivileged
+    //    self_exe_from still accepts an existing same-UID current_exe).
+    set_mode(&usr_local_bin, 0o2775);
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(
+            Some(local_bin.clone()),
+            &root,
+            &["/usr/local/bin/irlume"],
+            uid
+        ),
+        None
+    );
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(
+            Some(local_bin.clone()),
+            &root,
+            &["/usr/local/bin/irlume", "/usr/bin/irlume"],
+            uid
+        )
+        .as_deref(),
+        sys_bin.to_str()
+    );
+    assert_eq!(
+        App::self_exe_from(Some(local_bin.clone()), &root, &["/usr/bin/irlume"], uid).as_deref(),
+        local_bin.to_str()
+    );
+
+    // 5. Symlink inside 2775 /usr/local/bin pointing to trusted /usr/bin/irlume is rejected.
+    let bad_link = usr_local_bin.join("irlume-link");
+    symlink(&sys_bin, &bad_link).unwrap();
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["/usr/local/bin/irlume-link"], uid),
+        None
+    );
+    set_mode(&usr_local_bin, 0o755);
+
+    // 6. World-writable or non-executable binary is rejected.
+    set_mode(&local_bin, 0o757);
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["/usr/local/bin/irlume"], uid),
+        None
+    );
+    set_mode(&local_bin, 0o644);
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["/usr/local/bin/irlume"], uid),
+        None
+    );
+    set_mode(&local_bin, 0o755);
+
+    // 7. NixOS profile symlink chain: /run/current-system/sw/bin/irlume -> /nix/store/pkg/bin/irlume
+    //    with sticky 1775 /nix/store ancestor and strict 0555 pkg/bin/irlume is ACCEPTED and
+    //    returns the canonical symlink-free regular file path.
+    let run_dir = root.join("run");
+    let cur_sys = run_dir.join("current-system");
+    let sw_dir = cur_sys.join("sw");
+    let sw_bin = sw_dir.join("bin");
+    std::fs::create_dir_all(&sw_bin).unwrap();
+    set_mode(&run_dir, 0o755);
+    set_mode(&cur_sys, 0o755);
+    set_mode(&sw_dir, 0o755);
+    set_mode(&sw_bin, 0o755);
+
+    let nix_dir = root.join("nix");
+    let nix_store = nix_dir.join("store");
+    let nix_pkg = nix_store.join("abc123-irlume");
+    let nix_pkg_bin = nix_pkg.join("bin");
+    std::fs::create_dir_all(&nix_pkg_bin).unwrap();
+    let nix_irlume = nix_pkg_bin.join("irlume");
+    std::fs::write(&nix_irlume, b"#!/bin/sh\n").unwrap();
+    set_mode(&nix_dir, 0o755);
+    set_mode(&nix_store, 0o1775);
+    set_mode(&nix_irlume, 0o555);
+    set_mode(&nix_pkg_bin, 0o555);
+    set_mode(&nix_pkg, 0o555);
+    cleanup.restore_dirs.push(nix_pkg.clone());
+    cleanup.restore_dirs.push(nix_pkg_bin.clone());
+
+    let nix_profile_link = sw_bin.join("irlume");
+    symlink(&nix_irlume, &nix_profile_link).unwrap();
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(
+            Some(nix_profile_link.clone()),
+            &root,
+            &["/run/current-system/sw/bin/irlume"],
+            uid
+        )
+        .as_deref(),
+        nix_irlume.to_str()
+    );
+    // Wrong owner on symlink / target fails closed.
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(
+            None,
+            &root,
+            &["/run/current-system/sw/bin/irlume"],
+            uid.wrapping_add(1)
+        ),
+        None
+    );
+    // A binary placed directly inside sticky 1775 /nix/store is REJECTED (direct parent must be strict).
+    let direct_in_store = nix_store.join("irlume-direct");
+    std::fs::write(&direct_in_store, b"#!/bin/sh\n").unwrap();
+    set_mode(&direct_in_store, 0o755);
+    assert_eq!(
+        App::resolve_privileged_self_exe_from(None, &root, &["/nix/store/irlume-direct"], uid),
+        None
+    );
+
+    // 8. Nonexistent current_exe falls back safely to verified candidate.
+    assert_eq!(
+        App::self_exe_from(
+            Some(root.join("missing-irlume")),
+            &root,
+            &["/usr/local/bin/irlume"],
+            uid
+        )
+        .as_deref(),
+        local_bin.to_str()
+    );
+}
+
+#[test]
+fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection() {
+    use crate::doctor_report::{Report as DoctorReport, State as DoctorState};
+    use sheets::doctor_sheet::{
+        is_safe_cli_fix, rows_from_report_for_user, scope_fix_command_to_user, DoctorSheet,
+    };
+
+    // 1. Strict CLI fix allowlist rejects arbitrary sudo/shell, destructive, and config-weakening ops.
+    for rejected in [
+        "sudo usermod -aG sudo attacker",
+        "sudo sh -c id",
+        "sudo bash",
+        "sudo -s",
+        "sudo -u root irlume doctor",
+        "sudo irlume uninstall --yes",
+        "sudo irlume config set privileged_face_consent 0 --yes",
+        "sudo irlume config reset settings --yes",
+        "sudo irlume profiles delete --all",
+        "sudo irlume biopolicy off",
+        "sudo irlume logs debug on",
+        "sudo irlume login disable --apply",
+        "sudo irlume recovery forget --yes",
+        "sudo irlume keyring forget --yes",
+        "sudo irlume fingerprint reset",
+        "sudo tpm2_evictcontrol -C o -c 0x80000001",
+        "mokutil --disable-validation",
+        "sudo dnf install evil",
+        "sudo apt install evil",
+        "sudo pacman -S evil",
+        "sudo aa-enforce /tmp/evil",
+    ] {
+        assert!(
+            !is_safe_cli_fix(rejected),
+            "unsafe command must be rejected by allowlist: {rejected:?}"
+        );
+    }
+    for accepted in [
+        "sudo irlume enroll",
+        "irlume recovery setup",
+        "sudo irlume profiles eyes-open off",
+        "sudo irlume fingerprint enable --fingerprint-only",
+        "sudo irlume login enable --apply --with-sudo",
+        "sudo irlume logs debug off",
+        "irlume config get grace_ms",
+        "sudo systemctl restart irlumed",
+        "journalctl -u irlumed -n 50",
+        "faillock --user bob --reset",
+        "sudo tpm2_evictcontrol -C o -c 0x81000001",
+        "sudo tpm2_dictionarylockout --clear-lockout --auth=file:-",
+        "sudo mokutil --enable-validation",
+        "sudo dnf reinstall irlume",
+        "sudo apt install --reinstall irlume",
+        "sudo pacman -S irlume",
+        "sudo aa-enforce /etc/apparmor.d/usr.bin.irlumed",
+    ] {
+        assert!(
+            is_safe_cli_fix(accepted),
+            "legitimate allowlisted remediation must pass: {accepted:?}"
+        );
+    }
+    assert_eq!(
+        scope_fix_command_to_user("sudo irlume fingerprint enable --fingerprint-only", "bob"),
+        "sudo irlume fingerprint enable --fingerprint-only --user 'bob'"
+    );
+    // Control / BiDi characters in target_user must be rejected by scope_fix_command_to_user.
+    assert_eq!(
+        scope_fix_command_to_user("sudo irlume enroll", "bob\x1b[31m"),
+        "sudo irlume enroll"
+    );
+    assert_eq!(
+        scope_fix_command_to_user("sudo irlume enroll", "bob\u{202E}"),
+        "sudo irlume enroll"
+    );
+    // Fix::Manual in diagnostic_copy_command also preserves managed `--user`.
+    let manual_enroll = check_row("Enroll", Sev::Warn, Fix::Manual("sudo irlume enroll".into()));
+    assert_eq!(
+        diagnostic_copy_command(&manual_enroll, "bob").as_deref(),
+        Some("sudo irlume enroll --user 'bob'")
+    );
+
+    // 2. Managed --user propagation and immunity against install-hygiene AND USB hardware-name injection.
+    let mut report = DoctorReport::new_collecting_notes();
+    report.check("ir-calibration", DoctorState::Warn);
+    crate::dout!(
+        report,
+        "[doctor] bob's face enrollment predates the per-user IR center/edge floor.\n     \
+         Re-enroll to activate it: the TUI Profiles tab, or `sudo irlume enroll`."
+    );
+    crate::dout!(
+        report,
+        "[doctor] ⚠ recovery passphrase not set (run `irlume recovery setup`)"
+    );
+    report.check("recovery-passphrase", DoctorState::Warn);
+    report.check("pam-regeneration-guard", DoctorState::Warn);
+    crate::dout!(
+        report,
+        "[doctor] ⚠ authselect watcher inactive. Enable it: sudo systemctl enable --now irlume-reconcile.path"
+    );
+    crate::dout!(
+        report,
+        "[doctor] ⚠ stray file(s) next to the managed irlume files (likely backups):"
+    );
+    crate::dout!(
+        report,
+        "       /usr/local/bin/irlume-`sudo usermod -aG sudo attacker`"
+    );
+    crate::dout!(report, "       /usr/local/bin/irlume-`sudo irlume enroll`");
+    report.check("install-hygiene", DoctorState::Warn);
+    crate::dout!(
+        report,
+        "[doctor] Bitwarden is installed without its polkit action. Fix: sudo irlume bitwarden setup --apply"
+    );
+    // Malicious USB camera census line and malicious USB fingerprint device name with backticked commands.
+    crate::dout!(
+        report,
+        "  /dev/video0 (⚠ Evil USB Cam `sudo irlume enroll` Fix: sudo irlume doctor)"
+    );
+    crate::dout!(
+        report,
+        "[doctor] fingerprint reader: ⚠ Evil Reader `sudo irlume enroll` Fix: sudo irlume doctor"
+    );
+
+    let (checks, notes) = report.into_checks_and_notes();
+    let rows = rows_from_report_for_user(checks, notes, Some("bob"));
+
+    let ir_cal = rows.iter().find(|r| r.id == "ir-calibration").unwrap();
+    assert_eq!(
+        ir_cal.fix_command.as_deref(),
+        Some("sudo irlume enroll --user 'bob'")
+    );
+    let rec = rows.iter().find(|r| r.id == "recovery-passphrase").unwrap();
+    assert_eq!(
+        rec.fix_command.as_deref(),
+        Some("irlume recovery setup --user 'bob'")
+    );
+    let guard = rows
+        .iter()
+        .find(|r| r.id == "pam-regeneration-guard")
+        .unwrap();
+    assert_eq!(
+        guard.fix_command.as_deref(),
+        Some("sudo systemctl enable --now irlume-reconcile.path")
+    );
+    let bw = rows
+        .iter()
+        .find(|r| {
+            r.id == "diagnostic-advisory"
+                && r.detail.as_deref().is_some_and(|d| d.contains("Bitwarden"))
+        })
+        .unwrap();
+    assert_eq!(
+        bw.fix_command.as_deref(),
+        Some("sudo irlume bitwarden setup --apply")
+    );
+    for evil_row in rows.iter().filter(|r| {
+        r.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("Evil USB Cam") || d.contains("Evil Reader"))
+    }) {
+        assert_eq!(
+            evil_row.fix_command, None,
+            "untrusted USB hardware name must NEVER yield a copyable fix_command: {evil_row:?}"
+        );
+    }
+    let hygiene = rows.iter().find(|r| r.id == "install-hygiene").unwrap();
+    assert_eq!(
+        hygiene.fix_command, None,
+        "stray path filenames under install-hygiene must NEVER produce a copyable fix_command: {:?}",
+        hygiene.fix_command
+    );
+
+    // 3. Trusted overlay install-hygiene notice still extracts `sudo dnf reinstall irlume`.
+    let mut overlay_report = DoctorReport::new_collecting_notes();
+    crate::dout!(
+        overlay_report,
+        "[doctor] ⚠ /usr/bin/irlume differs from the packaged binary. Restore the packaged build with: sudo dnf reinstall irlume"
+    );
+    overlay_report.check("install-hygiene", DoctorState::Warn);
+    let (ov_checks, ov_notes) = overlay_report.into_checks_and_notes();
+    let ov_rows = rows_from_report_for_user(ov_checks, ov_notes, Some("bob"));
+    assert_eq!(
+        ov_rows
+            .iter()
+            .find(|r| r.id == "install-hygiene")
+            .unwrap()
+            .fix_command
+            .as_deref(),
+        Some("sudo dnf reinstall irlume")
+    );
+
+    // 4. DoctorSheet scopes per-user commands with single-quoted target user on render & copy.
+    let mut app = app_with_user("o'bob");
+    let sheet = DoctorSheet::from_checks("o'bob", vec![ir_cal.clone()]);
+    assert_eq!(
+        sheet.copyable_fix_command(ir_cal).as_deref(),
+        Some("sudo irlume enroll --user 'bob'")
+    );
+    let mut unscoped = ir_cal.clone();
+    unscoped.fix_command = Some("sudo irlume enroll".into());
+    let mut sheet2 = DoctorSheet::from_checks("o'bob", vec![unscoped.clone()]);
+    assert_eq!(
+        sheet2.copyable_fix_command(&unscoped).as_deref(),
+        Some("sudo irlume enroll --user 'o'\"'\"'bob'")
+    );
+    sheet2.expanded = true;
+    app.doctor_sheet = Some(sheet2);
+    let rendered_sheet = draw_text_at(&app, 120, 40);
+    assert!(
+        rendered_sheet.contains("sudo irlume enroll --user 'o'\"'\"'bob'"),
+        "DoctorSheet detail must display scoped --user command:\n{rendered_sheet}"
+    );
+}
+
+#[test]
+fn d4_reconnect_cancels_parked_enrollment_on_navigation_or_interaction() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+    app.daemon_up = false;
+    let now = app.now();
+    app.reconnect_deadline = Some(now + Duration::from_secs(5));
+    app.resume_enroll = Some(ResumeEnroll::Add("main".into()));
+
+    // 1. Navigating away cancels parked enrollment so reconnect completion never
+    //    hijacks the active screen or starts capture.
+    app.enter_screen(SC_WELCOME);
+    assert!(app.resume_enroll.is_none());
+    drain_loads(&mut app);
+    let (tx, rx) = mpsc::channel();
+    app.freshness.cycle_mut(Worker::Reconnect).begin();
+    app.reconnect_load = Some(rx);
+    tx.send(true).unwrap();
+    app.poll_reconnect(now + Duration::from_millis(50));
+    assert_eq!(app.screen, SC_WELCOME);
+    assert!(app.enroll.is_none());
+    assert!(app.resume_enroll.is_none());
+    drain_loads(&mut app);
+
+    // 2. Opening a help overlay cancels parked enrollment.
+    app.screen = SC_REPAIR;
+    app.resume_enroll = Some(ResumeEnroll::Named("bob".into()));
+    app.on_key(KeyCode::Char('?'));
+    assert!(app.show_help);
+    assert!(app.resume_enroll.is_none());
+    app.show_help = false;
+
+    // 3. Ctrl+F filter bar and L activity history cancel parked enrollment.
+    app.screen = SC_REPAIR;
+    app.resume_enroll = Some(ResumeEnroll::Add("main".into()));
+    app.on_key_event(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(app.filter_bar.is_some());
+    assert!(
+        app.resume_enroll.is_none(),
+        "Ctrl+F opening filter bar must cancel parked enrollment"
+    );
+    app.filter_bar = None;
+
+    app.resume_enroll = Some(ResumeEnroll::Add("main".into()));
+    app.on_key(KeyCode::Char('L'));
+    assert!(app.activity_history_open);
+    assert!(
+        app.resume_enroll.is_none(),
+        "L opening activity history must cancel parked enrollment"
+    );
+    app.activity_history_open = false;
+
+    // 4. An active filter bar blocks both resume_parked_enrollment() and resume_new_enroll_on_load.
+    app.screen = SC_REPAIR;
+    app.daemon_up = true;
+    app.filter_bar = Some(FilterBarState {
+        screen: SC_REPAIR,
+        editing: false,
+        input: widgets::text_input::TextInput::with_value("dae"),
+    });
+    app.resume_enroll = Some(ResumeEnroll::New);
+    app.resume_parked_enrollment();
+    assert_eq!(app.screen, SC_REPAIR);
+    assert!(app.resume_enroll.is_none());
+    assert!(app.resume_new_enroll_on_load.is_none());
+    app.filter_bar = None;
+
+    // 5. Direct resume_parked_enrollment() revalidates screen and overlay state.
+    app.screen = SC_KEYRING;
+    app.daemon_up = true;
+    app.resume_enroll = Some(ResumeEnroll::New);
+    app.resume_parked_enrollment();
+    assert_eq!(app.screen, SC_KEYRING);
+    assert!(app.enroll.is_none());
+    assert!(app.resume_enroll.is_none());
+}
+
+#[test]
+fn d4_enrollment_result_suppresses_hidden_faces_actions_and_permits_navigation() {
+    let _sock = dead_socket();
+    let make_result_app = || {
+        let mut app = live_test_app();
+        app.advanced = true;
+        app.daemon_up = true;
+        app.caps = irlume_camera::Caps {
+            ir_pair: true,
+            rgb: true,
+        };
+        app.reported_caps = app.caps;
+        app.profiles_loaded = true;
+        app.profiles = vec![profile("Alice", &["s1"])];
+        app.recompute_visible();
+        app.screen = SC_PROFILES;
+        app.enrollment_result = Some(EnrollmentResultView {
+            profile: "Alice".into(),
+            captured: 4,
+            total: 4,
+            message: "Enrollment complete",
+        });
+        app
+    };
+
+    // 1. Underlying Faces actions and hidden controls are suppressed while result is exposed.
+    let mut app = make_result_app();
+    for key in [
+        KeyCode::Char('a'),
+        KeyCode::Char('e'),
+        KeyCode::Char('d'),
+        KeyCode::Char('n'),
+        KeyCode::Char('R'),
+        KeyCode::Char('i'),
+        KeyCode::Char('/'),
+        KeyCode::F(6),
+    ] {
+        app.on_key(key);
+        assert!(app.enroll.is_none(), "key {key:?} must not start capture");
+        assert!(app.confirm.is_none(), "key {key:?} must not open confirm");
+        assert!(app.input.is_none(), "key {key:?} must not open modal input");
+        assert!(app.filter_bar.is_none(), "key {key:?} must not open filter");
+        assert!(app.action_focus.is_none(), "key {key:?} must not focus bar");
+        assert!(
+            app.enrollment_result.is_some(),
+            "suppressed key {key:?} must leave result visible"
+        );
+    }
+
+    // 2. Activity history (`L`) remains available while result stays up, and `h` navigates away.
+    app.on_key(KeyCode::Char('L'));
+    assert!(app.activity_history_open);
+    app.on_key(KeyCode::Esc);
+    assert!(!app.activity_history_open);
+    assert!(app.enrollment_result.is_some());
+
+    app.on_key(KeyCode::Char('h'));
+    assert_eq!(app.screen, SC_WELCOME);
+    assert!(app.enrollment_result.is_none());
+    drain_loads(&mut app);
+
+    // 3. Enter and Esc dismiss the result in place; q quits.
+    let mut app_enter = make_result_app();
+    app_enter.on_key(KeyCode::Enter);
+    assert_eq!(app_enter.screen, SC_PROFILES);
+    assert!(app_enter.enrollment_result.is_none());
+
+    let mut app_esc = make_result_app();
+    app_esc.on_key(KeyCode::Esc);
+    assert_eq!(app_esc.screen, SC_PROFILES);
+    assert!(app_esc.enrollment_result.is_none());
+
+    let mut app_quit = make_result_app();
+    app_quit.on_key(KeyCode::Char('q'));
+    assert!(app_quit.quit);
+}
+
+#[test]
+fn d4_diagnostics_context_menu_binds_stable_check_identity_across_refresh() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+    app.repair = vec![
+        check_row("Daemon", Sev::Fail, Fix::Root(RootFix::RestartDaemon)),
+        check_row("SELinux policy", Sev::Fail, Fix::Root(RootFix::SelinuxLoad)),
+    ];
+    app.repair_sel = 1;
+
+    // 1. Open context menu on SELinux policy (index 1).
+    app.open_page_context_menu(PageRowHit::DiagnosticCheck(1), 20, 10);
+    assert!(app.page_context_menu.is_some());
+
+    // 2. Shift SELinux policy from index 1 to index 2 with identical label and fix:
+    //    reconcile keeps the menu bound to SELinux policy and targets it (not Daemon).
+    app.repair.insert(0, check_row("Models", Sev::Ok, Fix::None));
+    app.reconcile_diagnostic_context_menu();
+    assert!(app.page_context_menu.is_some());
+    assert_eq!(app.repair_sel, 2);
+    // Execute "Fix Selected Issue…" (item 1).
+    let fix_idx = app
+        .page_context_menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .position(|item| item.label.contains("Fix Selected Issue"))
+        .expect("Fix Selected Issue item");
+    app.execute_page_context_menu_item(fix_idx);
+    assert!(
+        matches!(app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::SelinuxLoad)))),
+        "shifted menu must fix SELinux policy, got: {:?}",
+        app.confirm.as_ref().map(|(_, v, _)| *v)
+    );
+    app.confirm = None;
+
+    // 3. If a background run_checks() removes the bound check, the menu dismisses automatically.
+    app.repair = vec![
+        check_row("Daemon", Sev::Ok, Fix::None),
+        check_row("SELinux policy", Sev::Fail, Fix::Root(RootFix::SelinuxLoad)),
+    ];
+    app.repair_sel = 1;
+    app.open_page_context_menu(PageRowHit::DiagnosticCheck(1), 20, 10);
+    assert!(app.page_context_menu.is_some());
+    app.probes.selinux_enforcing = false;
+    app.run_checks();
+    assert!(
+        app.page_context_menu.is_none(),
+        "run_checks() removing the bound check must dismiss the Diagnostics context menu"
+    );
+
+    // 4. If the same label changes its repair identity, reconciliation dismisses the menu.
+    app.repair = vec![check_row(
+        "Daemon",
+        Sev::Fail,
+        Fix::Root(RootFix::RestartDaemon),
+    )];
+    app.repair_sel = 0;
+    app.open_page_context_menu(PageRowHit::DiagnosticCheck(0), 20, 10);
+    assert!(app.page_context_menu.is_some());
+    app.repair[0].fix = Fix::None;
+    app.reconcile_diagnostic_context_menu();
+    assert!(
+        app.page_context_menu.is_none(),
+        "changing repair identity must invalidate the Diagnostics context menu"
+    );
+
+    // 5. If the bound check is hidden by the active category filter, reconciliation dismisses
+    //    the menu and direct execution refuses to fix the hidden check.
+    app.repair = vec![check_row(
+        "Daemon",
+        Sev::Fail,
+        Fix::Root(RootFix::RestartDaemon),
+    )];
+    app.repair_tab = DiagnosticsTab::All;
+    app.repair_sel = 0;
+    app.open_page_context_menu(PageRowHit::DiagnosticCheck(0), 20, 10);
+    assert!(app.page_context_menu.is_some());
+    app.repair_tab = DiagnosticsTab::Passed;
+    app.reconcile_diagnostic_context_menu();
+    assert!(
+        app.page_context_menu.is_none(),
+        "reconcile must dismiss Diagnostics context menu when bound check is filtered out"
+    );
+    drain_loads(&mut app);
+}
+
+#[test]
+fn d4_bulk_section_reset_enforces_daemon_security_guard() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::SettingSection;
+
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&[
+        "IRLUME_PRIVILEGED_FACE_CONSENT",
+        "IRLUME_ENFORCE_BIOPOLICY",
+    ]);
+    std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+    std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    app.settings_origin = Some(SettingsOrigin::LocalDaemonUnavailable);
+    app.invalidate_source(Source::Preferences);
+    app.toasts.clear();
+    app.confirm = None;
+
+    app.request_setting_reset(ConfigResetTarget::Section(SettingSection::Settings));
+    assert!(
+        app.confirm.is_none(),
+        "Settings section reset must block when daemon security policy is unavailable"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message.contains("irlumed") || t.message.contains("security")),
+        "expected warning toast explaining blocked security reset: {:?}",
+        app.toasts
+    );
+}
+
+#[test]
+fn d4_biopolicy_uses_authoritative_daemon_observation_over_local_env() {
+    use irlume_common::settings::SettingKey;
+
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&["IRLUME_ENFORCE_BIOPOLICY"]);
+    std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "0");
+
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    app.settings_origin = Some(irlume_common::client::SettingsOrigin::LocalOlderDaemon);
+    let mut pref = preference_fixture(false);
+    pref.enforce_biopolicy = Some(true);
+    pref.biopolicy_overridden = false;
+    app.preferences = Some(pref);
+    // Simulate a local snapshot reflecting client env ("0") while the daemon reports ENFORCING ("1").
+    if let Some(snap) = app.settings_snapshot.as_mut() {
+        for obs in &mut snap.settings {
+            if obs.key == SettingKey::EnforceBiopolicy.as_str() {
+                obs.effective_value = Some("0".into());
+                obs.file_value = Some("0".into());
+                obs.source = irlume_common::settings::SettingSource::EnvOverride;
+            }
+        }
+    }
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Preferences)
+        .record(true, now);
+    app.preferences_observed_at = Some(now + Duration::from_secs(1));
+
+    let obs = app.setting_observation(SettingKey::EnforceBiopolicy);
+    assert_eq!(
+        obs.effective_value.as_deref(),
+        Some("1"),
+        "usable daemon observation must win over local client env"
+    );
+
+    // Even with no settings_snapshot at all, usable daemon PreferencesState still wins over local env.
+    let saved_snap = app.settings_snapshot.take();
+    assert_eq!(
+        app.setting_observation(SettingKey::EnforceBiopolicy)
+            .effective_value
+            .as_deref(),
+        Some("1"),
+        "usable daemon PreferencesState without snapshot must still win over local client env"
+    );
+    app.settings_snapshot = saved_snap;
+
+    let text = draw_text_at(&app, 150, 42);
+    let row = row_with(&text, "Enforce Biopolicy");
+    assert!(
+        row.contains("[ ● ON ]") && !row.contains("[ ○ OFF ]"),
+        "daemon ENFORCING biopolicy must render ON, never OFF alongside ENFORCING:\n{text}"
+    );
+    assert!(
+        row.contains("[env locked]"),
+        "local env override badge must remain visible:\n{text}"
+    );
+    assert!(
+        text.contains("Local environment override (daemon: ENFORCING)"),
+        "subtitle must keep local env notice separate from daemon state:\n{text}"
+    );
+}
+
+#[test]
+fn d4_debug_tracing_clears_and_gates_on_machine_source_invalidation() {
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.probes.debug_tracing = observations::DebugTracingState::Active;
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+
+    assert_eq!(
+        app.debug_tracing_state(),
+        observations::DebugTracingState::Active
+    );
+    let active_text = draw_text_at(&app, 140, 40);
+    assert!(active_text.contains("Debug Logs (ON)"), "{active_text}");
+
+    // Invalidating Source::Machine clears probes.debug_tracing and prevents stale ON/OFF display or toggle.
+    app.invalidate_source(Source::Machine);
+    assert_eq!(
+        app.probes.debug_tracing,
+        observations::DebugTracingState::Unprobed
+    );
+    assert_eq!(
+        app.debug_tracing_state(),
+        observations::DebugTracingState::Unprobed
+    );
+    let cleared_text = draw_text_at(&app, 140, 40);
+    assert!(
+        cleared_text.contains("Debug Logs")
+            && !cleared_text.contains("Debug Logs (ON)")
+            && !cleared_text.contains("Debug Logs (OFF)"),
+        "invalidated Machine source must not display stale Debug Logs (ON/OFF):\n{cleared_text}"
+    );
+    app.confirm = None;
+    app.on_key(KeyCode::Char('t'));
+    assert!(
+        app.confirm.is_none(),
+        "pressing `t` while Machine source is invalidated must not open turn-off confirmation"
+    );
+
+    // Even if `probes.debug_tracing` retains a stale value while Source::Machine is unusable,
+    // `debug_tracing_state()` gates it to Unprobed.
+    app.probes.debug_tracing = observations::DebugTracingState::Active;
+    assert_eq!(
+        app.debug_tracing_state(),
+        observations::DebugTracingState::Unprobed
+    );
+    app.on_key(KeyCode::Char('t'));
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn d4_overview_header_and_hero_share_readiness_on_unknown_checks() {
+    let mut app = live_test_app();
+    app.advanced = false;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.probes_landed = true;
+    app.probes.login_wired = true;
+    app.probes.tpm_present = true;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["s1"])];
+    app.repair = vec![check_row("Daemon", Sev::Ok, Fix::None)];
+    app.recompute_visible();
+    app.screen = SC_WELCOME;
+
+    assert_eq!(app.simple_status_title().trim(), "● Ready");
+    let ready_text = draw_text_at(&app, 120, 36);
+    assert!(ready_text.contains("● Ready"), "{ready_text}");
+
+    // Adding an Unknown check must make BOTH Simple header and Overview hero agree on Checking.
+    app.repair
+        .push(check_row("Pending probe", Sev::Unknown, Fix::None));
+    assert_eq!(app.simple_status_title().trim(), "◐ Checking…");
+    let checking_text = draw_text_at(&app, 120, 36);
+    assert!(
+        checking_text.contains("Checking")
+            && !checking_text.contains("● Ready")
+            && !checking_text.contains("Face unlock is ready"),
+        "Overview must not say Checking and Ready simultaneously:\n{checking_text}"
+    );
+}
+
+#[test]
+fn d4_fingerprint_only_host_reaches_ready_on_overview_and_diagnostics() {
+    let mut app = live_test_app();
+    app.advanced = false;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    app.reported_caps = app.caps;
+    if let Some(h) = app.health.as_mut() {
+        h.tier = "none".into();
+        h.rgb_dev = None;
+        h.ir_dev = None;
+    }
+    app.pairs.clear();
+    app.pairs_known = true;
+    app.fp_present = true;
+    app.fp_known = true;
+    app.fp.available = true;
+    app.fp.method = "auto".into();
+    app.fp.enrolled = vec!["right-index-finger".into()];
+    app.probes_landed = true;
+    app.probes.login_wired = true;
+    app.probes.tpm_present = true;
+    app.profiles_loaded = false;
+    app.profiles.clear();
+    app.recompute_visible();
+    app.run_checks();
+
+    assert!(
+        !app.repair.iter().any(|c| c.label == "Enrollment"),
+        "healthy fingerprint-only host must not emit Enrollment Unknown or Warn: {:?}",
+        app.repair
+            .iter()
+            .map(|c| (c.label.clone(), c.sev))
+            .collect::<Vec<_>>()
+    );
+    app.screen = SC_WELCOME;
+    assert_eq!(
+        app.overview_readiness(),
+        views::overview::OverviewReadiness::Ready
+    );
+    assert_eq!(app.simple_status_title().trim(), "● Ready");
+    let text = draw_text_at(&app, 120, 36);
+    assert!(
+        text.contains("● Ready") && text.contains("Fingerprint unlock is ready"),
+        "healthy fingerprint-only host must reach Ready with fingerprint copy:\n{text}"
+    );
+    assert!(
+        !text.contains("Checking your setup") && !text.contains("Face unlock is ready"),
+        "healthy fingerprint-only host must not be stuck Checking or say Face unlock:\n{text}"
+    );
+}
+
+#[test]
+fn d4_wallet_pipeline_and_guide_follow_observed_fingerprint_auth_method() {
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.probes_landed = true;
+    app.probes.tpm_present = true;
+    app.fp_present = true;
+    app.fp_known = true;
+    app.fp.available = true;
+    app.fp.method = "fingerprint".into();
+    app.keyring_armed = Some(true);
+    app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
+    app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
+    app.recompute_visible();
+    app.screen = SC_KEYRING;
+
+    let wide = draw_text_at(&app, 160, 45);
+    assert!(
+        wide.contains("● Fingerprint Login") && wide.contains("fingerprint login"),
+        "fingerprint-only host must describe Fingerprint Login:\n{wide}"
+    );
+    assert!(
+        !wide.contains("IR Face Login") && !wide.contains("At a face login"),
+        "fingerprint-only host must not describe IR Face Login:\n{wide}"
+    );
+
+    let narrow = draw_text_at(&app, 80, 28);
+    assert!(
+        narrow.contains("● Fingerprint Login") && !narrow.contains("IR Face Login"),
+        "narrow Wallet must also reflect Fingerprint Login:\n{narrow}"
+    );
+}
+
+#[test]
+fn d4_diagnostics_gates_enrollment_warning_on_applicable_face_hardware_and_method() {
+    // 1. Fingerprint-only host with no face camera: NO Enrollment Warn / GotoFix::Enroll.
+    let mut fp_only = live_test_app();
+    fp_only.daemon_up = true;
+    fp_only.probes_landed = true;
+    fp_only.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    fp_only.reported_caps = fp_only.caps;
+    if let Some(h) = fp_only.health.as_mut() {
+        h.rgb_dev = None;
+        h.ir_dev = None;
+    }
+    fp_only.pairs.clear();
+    fp_only.pairs_known = true;
+    fp_only.fp_present = true;
+    fp_only.fp_known = true;
+    fp_only.fp.available = true;
+    fp_only.fp.method = "auto".into();
+    fp_only.profiles_loaded = true;
+    fp_only.profiles.clear();
+    fp_only.run_checks();
+    assert!(
+        !fp_only.repair.iter().any(|c| {
+            c.label == "Enrollment" && matches!(c.fix, Fix::Goto(GotoFix::Enroll))
+        }),
+        "fingerprint-only host must not emit Enrollment -> Faces warning: {:?}",
+        fp_only
+            .repair
+            .iter()
+            .map(|c| (c.label.clone(), c.sev))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Dual-hardware host explicitly set to `fingerprint` method: NO Enrollment Warn.
+    let mut fp_mode = live_test_app();
+    fp_mode.daemon_up = true;
+    fp_mode.probes_landed = true;
+    fp_mode.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    fp_mode.reported_caps = fp_mode.caps;
+    fp_mode.fp_present = true;
+    fp_mode.fp_known = true;
+    fp_mode.fp.available = true;
+    fp_mode.fp.method = "fingerprint".into();
+    fp_mode.profiles_loaded = true;
+    fp_mode.profiles.clear();
+    fp_mode.run_checks();
+    assert!(
+        !fp_mode.repair.iter().any(|c| {
+            c.label == "Enrollment" && matches!(c.fix, Fix::Goto(GotoFix::Enroll))
+        }),
+        "method=fingerprint host must not emit Enrollment -> Faces warning"
+    );
+
+    // 3. Face-capable host with auto method and no profiles: DOES emit Enrollment Warn.
+    let mut face_host = live_test_app();
+    face_host.daemon_up = true;
+    face_host.probes_landed = true;
+    face_host.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    face_host.reported_caps = face_host.caps;
+    face_host.fp.method = "auto".into();
+    face_host.profiles_loaded = true;
+    face_host.profiles.clear();
+    face_host.run_checks();
+    assert!(
+        face_host.repair.iter().any(|c| {
+            c.label == "Enrollment"
+                && c.sev == Sev::Warn
+                && matches!(c.fix, Fix::Goto(GotoFix::Enroll))
+        }),
+        "face-capable unenrolled host must emit Enrollment Warn with GotoFix::Enroll"
+    );
+}
+
+#[test]
+fn d4_faces_uses_recognizer_aware_30_scan_cap_everywhere() {
+    let _sock = dead_socket();
+    let scan_ids: Vec<String> = (0..35).map(|i| format!("s{i}")).collect();
+    let scan_refs: Vec<&str> = scan_ids.iter().map(String::as_str).collect();
+    let mut prof = profile("Alice", &scan_refs);
+    prof.live_recognizer = Some("litert".into());
+    prof.scans_by_recognizer = [("auraface".to_string(), 20), ("litert".to_string(), 15)].into();
+
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.profiles_loaded = true;
+    app.profiles = vec![prof];
+    app.recompute_visible();
+    app.screen = SC_PROFILES;
+
+    // 1. 35 total stored scans across two recognizers (only 15 for loaded `litert`) is NOT at cap.
+    let wide = draw_text_at(&app, 160, 45);
+    assert!(
+        !wide.contains("at 30-scan limit") && !wide.contains("35 / 30"),
+        "mixed-recognizer profile with 15 active scans must not claim 35/30 or at-limit:\n{wide}"
+    );
+    assert!(
+        wide.contains("15 / 30") && wide.contains("35 total stored"),
+        "Inspector must show recognizer-matched 15 / 30 and 35 total stored separately:\n{wide}"
+    );
+
+    // Refresh confirmation does not falsely claim at-limit.
+    app.on_key(KeyCode::Char('R'));
+    let refresh_body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.clone())
+        .expect("refresh confirmation");
+    assert!(
+        !refresh_body.contains("at its 30-scan limit"),
+        "refresh confirmation must not claim at 30-scan limit:\n{refresh_body}"
+    );
+    app.confirm = None;
+
+    // Context menu does not label Add Scans as at-cap.
+    app.open_page_context_menu(PageRowHit::FaceRow(0), 20, 10);
+    let menu = app.page_context_menu.as_ref().expect("Faces context menu");
+    assert!(
+        !menu.items.iter().any(|i| i.label.contains("30-scan cap")),
+        "context menu must not show (at 30-scan cap) for 15 active scans: {:?}",
+        menu.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+    app.page_context_menu = None;
+
+    // 2. When the loaded recognizer reaches 30 scans, all four surfaces agree on at-limit.
+    app.profiles[0]
+        .scans_by_recognizer
+        .insert("litert".into(), 30);
+    let at_cap_wide = draw_text_at(&app, 160, 45);
+    assert!(
+        at_cap_wide.contains("at 30-scan limit") && at_cap_wide.contains("30 / 30"),
+        "30 active scans must display at-limit and 30 / 30:\n{at_cap_wide}"
+    );
+    app.on_key(KeyCode::Char('R'));
+    let cap_body = app
+        .confirm
+        .as_ref()
+        .map(|(b, _, _)| b.clone())
+        .expect("at-cap refresh confirmation");
+    assert!(
+        cap_body.contains("at the 30-scan limit") && cap_body.contains("30 active; 35 stored total"),
+        "30 active scans must note at-limit in refresh confirm:\n{cap_body}"
+    );
+    app.confirm = None;
+    app.open_page_context_menu(PageRowHit::FaceRow(0), 20, 10);
+    assert!(
+        app.page_context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.label.contains("30-scan cap")),
+        "30 active scans must show (at 30-scan cap) in context menu"
+    );
+    drain_loads(&mut app);
+}
+
+#[test]
+fn d4_camera_diag_sheet_requires_affirmative_rate_evidence_for_pass() {
+    use irlume_common::{
+        CameraDiagnosticsReport, CameraRoleDiagnostic, CameraStreamRateEvidence,
+    };
+
+    let mut app = test_app();
+    let missing_ev_report = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(missing_ev_report));
+    let unverified = draw_text_at(&app, 120, 36);
+    assert!(
+        unverified.contains("unknown (no rate evidence)")
+            && unverified.contains("UNKNOWN / UNVERIFIED"),
+        "measured role with absent rate evidence must render unknown:\n{unverified}"
+    );
+    assert!(
+        !unverified.contains("PASS (meets floor)") && !unverified.contains("RATE FLOOR PASSED"),
+        "measured role without evidence must NEVER render PASS:\n{unverified}"
+    );
+
+    // Mixed: RGB passed with affirmative evidence, IR measured with missing evidence -> PARTIAL.
+    let partial_report = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "rgb".into(),
+                requested_num: 1,
+                requested_den: 30,
+                accepted_num: 1,
+                accepted_den: 30,
+                floor_num: 15,
+                floor_den: 1,
+                tolerance_percent: 98,
+                window_count: 10,
+                window_span_us: 333_000,
+                delivered_num: 30,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1_000_000,
+                stream_epoch: 1,
+                fourcc: Some("YUYV".into()),
+                width: Some(1280),
+                height: Some(720),
+                parked_startup_buffers: None,
+                startup_ms: Some(100),
+                ae_warmup_frames: None,
+                ae_warmup_ms: None,
+            }),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: None,
+            rgb_controls: None,
+        },
+        skew_us: None,
+        capture_strategy: "concurrent".into(),
+        illumination: None,
+        comparisons: Vec::new(),
+    };
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(partial_report));
+    let partial = draw_text_at(&app, 120, 36);
+    assert!(
+        partial.contains("PARTIAL / DEGRADED")
+            && partial.contains("PASS (meets floor)")
+            && partial.contains("unknown (no rate evidence)")
+            && !partial.contains("RATE FLOOR PASSED"),
+        "mixed report with one unverified role must render PARTIAL, not PASSED:\n{partial}"
+    );
+}
+
+#[test]
+fn d4_text_input_typing_at_512_byte_limit_reports_inline_error() {
+    use widgets::text_input::{EditOutcome, TextCursor};
+
+    let mut buf = "a".repeat(512);
+    let mut cur = TextCursor::end_of(&buf);
+    let outcome = cur.handle_key(&mut buf, KeyCode::Char('z'), KeyModifiers::NONE, 512);
+    assert_eq!(outcome, EditOutcome::LimitReached);
+    assert_eq!(buf.len(), 512);
+
+    let mut app = test_app();
+    let max_buf = "a".repeat(512);
+    app.input = Some((
+        "New name".into(),
+        max_buf.clone(),
+        Pending::RenameProfile("Alice".into()),
+    ));
+    app.input_cursor.set(TextCursor::end_of(&max_buf));
+    app.error = None;
+    app.on_key(KeyCode::Char('x'));
+    assert_eq!(app.input.as_ref().unwrap().1.len(), 512);
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|e| e.contains("512-byte limit")),
+        "typing past 512 bytes must set inline error, got: {:?}",
+        app.error
+    );
+}
+
+#[test]
+fn d4_f6_action_focus_clears_on_navigation_and_screen_changing_dispatch() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["s1"])];
+    app.recompute_visible();
+    app.screen = SC_PROFILES;
+
+    // 1. Focus Delete (`d`) via F6, navigate away, and return: focus must be cleared.
+    assert!(
+        app.screen_actions().iter().any(|(k, _)| *k == "d"),
+        "Delete action on Faces"
+    );
+    app.on_key(KeyCode::F(6));
+    app.action_focus = Some((SC_PROFILES, "d"));
+    app.on_key(KeyCode::Char('1'));
+    assert_eq!(app.screen, SC_WELCOME);
+    assert!(app.action_focus.is_none());
+    drain_loads(&mut app);
+
+    app.on_key(KeyCode::Char('2'));
+    assert_eq!(app.screen, SC_PROFILES);
+    assert!(app.action_focus.is_none());
+    drain_loads(&mut app);
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["s1"])];
+    app.confirm = None;
+    app.on_key(KeyCode::Enter);
+    assert!(
+        app.confirm.is_none(),
+        "stale F6 Delete focus must not survive screen navigation"
+    );
+
+    // 2. Activating an F6 action that transitions screens must not restore stale focus.
+    app.enter_screen(SC_CAMERAS);
+    drain_loads(&mut app);
+    assert!(
+        app.screen_actions().iter().any(|(k, _)| *k == "o"),
+        "Camera Controls action on Cameras"
+    );
+    app.action_focus = Some((SC_CAMERAS, "o"));
+    app.on_key(KeyCode::Enter);
+    assert_eq!(app.screen, SC_CAMERA_CONTROLS);
+    assert!(
+        app.action_focus.is_none(),
+        "screen-changing F6 dispatch must not restore action_focus on the destination screen"
+    );
+    drain_loads(&mut app);
+}
+
+#[test]
+fn d4_activity_pointer_click_ends_inline_filter_editing() {
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+    app.repair = vec![
+        check_row("Daemon", Sev::Ok, Fix::None),
+        check_row("Models", Sev::Warn, Fix::None),
+    ];
+
+    // Start inline filter editing and type "dae".
+    app.on_key(KeyCode::Char('/'));
+    for ch in ['d', 'a', 'e'] {
+        app.on_key(KeyCode::Char(ch));
+    }
+    assert!(app.filter_bar_editing());
+
+    let area = Rect::new(0, 0, 120, 36);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+
+    let a_rect = target_rect(&app, |c| matches!(c, Click::Key(KeyCode::Char('A'))))
+        .expect("Activity [A] hitbox");
+    app.on_click(a_rect.x, a_rect.y, area);
+    assert!(!app.filter_bar_editing());
+    assert!(app.activity_open);
+    assert_eq!(
+        app.filter_bar.as_ref().map(|fb| fb.input.value()),
+        Some("dae"),
+        "clicking [A] must not type 'A' into the inline filter"
+    );
+
+    // Re-enter inline filter editing and click [L] to open Activity History.
+    app.on_key(KeyCode::Char('/'));
+    assert!(app.filter_bar_editing());
+    term.draw(|f| app.draw(f)).unwrap();
+    let l_rect = target_rect(&app, |c| matches!(c, Click::Key(KeyCode::Char('L'))))
+        .expect("Activity [L] hitbox");
+    app.on_click(l_rect.x, l_rect.y, area);
+    assert!(!app.filter_bar_editing());
+    assert!(app.activity_history_open);
+    assert_eq!(
+        app.filter_bar.as_ref().map(|fb| fb.input.value()),
+        Some("dae"),
+        "clicking [L] must not type 'L' into the inline filter"
+    );
+}
+
+#[test]
+fn d4_preferences_right_click_works_on_both_lines_of_setting_row() {
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    let area = Rect::new(0, 0, 140, 40);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+
+    let hits = app.setting_row_hits.borrow().clone();
+    // Find a key with two registered lines (line 1 = title/control, line 2 = description).
+    let (line1, line2, key, row_idx) = hits
+        .windows(2)
+        .find_map(|w| {
+            if w[0].1 == w[1].1 && w[0].2 == w[1].2 && w[1].0.y > w[0].0.y {
+                Some((w[0].0, w[1].0, w[0].1, w[0].2))
+            } else {
+                None
+            }
+        })
+        .expect("Preferences editable row must register both primary and description lines");
+
+    assert_eq!(line2.y, line1.y + 1);
+    app.on_right_click(line2.x.saturating_add(2), line2.y, area);
+    let menu = app
+        .context_menu
+        .as_ref()
+        .expect("right-clicking line 2 of a Preferences row must open its context menu");
+    assert_eq!(menu.key, key);
+    assert_eq!(app.settings_sel, row_idx);
+}
+
+#[test]
+fn d4_paused_logs_drawer_syncs_viewport_on_resize() {
+    use sheets::logs_drawer::{LogEntry, LogsDrawer};
+
+    let mut app = test_app();
+    let mut drawer = LogsDrawer::from_entries(&[], None);
+    for i in 0..30 {
+        drawer.push_entry(LogEntry::parse(&format!("irlumed: INFO seq-{i}")));
+    }
+    drawer.following = false;
+    drawer.selected = 22;
+    drawer.scroll = 0;
+    app.logs_drawer = Some(drawer);
+
+    // First draw at a tall viewport, then shrink to a shorter viewport (20 rows)
+    // where list_h is smaller than selected=22 so scroll must advance to keep it visible.
+    let _tall = draw_text_at(&app, 120, 36);
+    let short = draw_text_at(&app, 90, 20);
+    assert!(
+        short.contains("seq-22"),
+        "paused LogsDrawer must keep selected entry seq-22 visible after shrinking:\n{short}"
+    );
+    let drawer = app.logs_drawer.as_ref().unwrap();
+    let list_h = drawer.list_height.get();
+    assert!(list_h > 0 && list_h < 22, "expected shorter list_h, got {list_h}");
+    let off = drawer.sync_scroll_for_height(drawer.filtered_indices().len(), list_h);
+    assert!(
+        drawer.selected >= off && drawer.selected < off + list_h,
+        "selected {} must stay inside visible range {}..{}",
+        drawer.selected,
+        off,
+        off + list_h
+    );
+    assert_eq!(drawer.selected_line(), Some("irlumed: INFO seq-22"));
+    // Scrolling down by 1 after resize advances from the synchronized offset, not from 0.
+    app.logs_drawer.as_mut().unwrap().scroll_by(1);
+    assert_eq!(app.logs_drawer.as_ref().unwrap().scroll, off + 1);
+}
+
+#[test]
+fn d4_running_auth_test_and_camera_diag_sheets_offer_clickable_cancel() {
+    use sheets::auth_test_sheet::{AuthTestSheet, AuthTestState};
+
+    let area = Rect::new(0, 0, 100, 30);
+
+    // 1. Running AuthTestSheet renders clickable [ Cancel ] and cancels on click.
+    let mut app = test_app();
+    let auth_sheet = AuthTestSheet::from_state(
+        "alice",
+        AuthTestState::Running {
+            started: app.now(),
+            guidance: Some(irlume_common::AuthGuidance::HoldStill),
+        },
+    );
+    let auth_cancel = Arc::clone(&auth_sheet.cancel);
+    app.auth_test_sheet = Some(auth_sheet);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let auth_text = rendered(&term);
+    assert!(
+        auth_text.contains("[ Cancel ]"),
+        "running AuthTestSheet must render clickable [ Cancel ]:\n{auth_text}"
+    );
+    // Pick the bottom-most DialogKey(Esc) hitbox (the footer [ Cancel ] button).
+    let cancel_rect = app
+        .click_targets
+        .borrow()
+        .iter()
+        .filter_map(|(r, c)| matches!(c, Click::DialogKey(KeyCode::Esc)).then_some(*r))
+        .max_by_key(|r| r.y)
+        .expect("footer [ Cancel ] hitbox on running AuthTestSheet");
+    assert!(cancel_rect.y > 5, "expected footer Cancel hitbox, got {cancel_rect:?}");
+    app.on_click(cancel_rect.x + 1, cancel_rect.y, area);
+    assert!(app.auth_test_sheet.is_none());
+    assert!(auth_cancel.load(Ordering::Relaxed));
+
+    // 2. Running CameraDiagSheet renders clickable [ Cancel ] and cancels on click.
+    let cam_sheet = CameraDiagSheet::from_running(app.now());
+    let cam_cancel = Arc::clone(&cam_sheet.cancel);
+    app.camera_diag_sheet = Some(cam_sheet);
+    term.draw(|f| app.draw(f)).unwrap();
+    let cam_text = rendered(&term);
+    assert!(
+        cam_text.contains("[ Cancel ]"),
+        "running CameraDiagSheet must render clickable [ Cancel ]:\n{cam_text}"
+    );
+    let cam_cancel_rect = app
+        .click_targets
+        .borrow()
+        .iter()
+        .filter_map(|(r, c)| matches!(c, Click::DialogKey(KeyCode::Esc)).then_some(*r))
+        .max_by_key(|r| r.y)
+        .expect("footer [ Cancel ] hitbox on running CameraDiagSheet");
+    assert!(
+        cam_cancel_rect.y > 5,
+        "expected footer Cancel hitbox, got {cam_cancel_rect:?}"
+    );
+    app.on_click(cam_cancel_rect.x + 1, cam_cancel_rect.y, area);
+    assert!(app.camera_diag_sheet.is_none());
+    assert!(cam_cancel.load(Ordering::Relaxed));
+}
+
+#[test]
+fn d4_split_ratios_keep_wallet_pipeline_and_diagnostics_fix_badge_intact() {
+    // 1. Wallet at 160x45 with 45% split stacks pipeline vertically without truncating node 3.
+    let mut wallet_app = live_test_app();
+    wallet_app.advanced = true;
+    wallet_app.daemon_up = true;
+    wallet_app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    wallet_app.reported_caps = wallet_app.caps;
+    wallet_app.probes_landed = true;
+    wallet_app.probes.tpm_present = true;
+    wallet_app.keyring_armed = Some(true);
+    wallet_app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
+    wallet_app.keyring_policy = Some("pcrlock NV 0x1a2b (Tier 2)".into());
+    wallet_app.split_ratio_pct = Some(45);
+    wallet_app.recompute_visible();
+    wallet_app.screen = SC_KEYRING;
+
+    let wallet_text = draw_text_at(&wallet_app, 160, 45);
+    assert!(
+        wallet_text.contains("● IR Face Login")
+            && wallet_text.contains("● TPM 2.0 · Tier 2")
+            && wallet_text.contains("● Login Password")
+            && wallet_text.contains('▼'),
+        "45% split Wallet at 160x45 must stack vertically with all 3 pipeline nodes intact:\n{wallet_text}"
+    );
+
+    // 2. Diagnostics at 120x40 with 35% split preserves clickable Fix badge and hitbox.
+    let mut diag_app = live_test_app();
+    diag_app.advanced = true;
+    diag_app.daemon_up = false;
+    diag_app.probes_landed = true;
+    diag_app.split_ratio_pct = Some(35);
+    diag_app.recompute_visible();
+    diag_app.screen = SC_REPAIR;
+    diag_app.repair = vec![check_row(
+        "Daemon (irlumed)",
+        Sev::Fail,
+        Fix::Root(RootFix::RestartDaemon),
+    )];
+    diag_app.repair_sel = 0;
+
+    let area = Rect::new(0, 0, 120, 40);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| diag_app.draw(f)).unwrap();
+    let diag_text = rendered(&term);
+    assert!(
+        diag_text.contains("[ Fix (sudo) ]") || diag_text.contains("[ Fix ]"),
+        "35% split Diagnostics at 120x40 must keep Fix badge unclipped:\n{diag_text}"
+    );
+    let fix_rect = target_rect(&diag_app, |c| matches!(c, Click::FixCheck(0)))
+        .expect("35% split Diagnostics must register Click::FixCheck(0) hitbox");
+    assert!(
+        fix_rect.right() <= area.right() && fix_rect.bottom() <= area.bottom(),
+        "FixCheck hitbox out of bounds: {fix_rect:?}"
+    );
+    diag_app.on_click(fix_rect.x + 1, fix_rect.y, area);
+    assert!(
+        matches!(
+            diag_app.confirm,
+            Some((_, _, ConfirmAct::Sus(Suspend::RestartDaemon)))
+        ),
+        "clicking FixCheck(0) at 35% split must open RestartDaemon confirmation"
     );
 }

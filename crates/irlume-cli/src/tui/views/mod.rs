@@ -4,7 +4,7 @@
 //! Screen renderers for each section of `irlume tui`.
 
 mod devices;
-mod faces;
-mod overview;
+pub(super) mod faces;
+pub(super) mod overview;
 mod security;
 pub(super) mod settings_controls;

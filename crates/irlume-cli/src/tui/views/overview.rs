@@ -5,6 +5,28 @@
 
 use crate::tui::*;
 
+/// Shared readiness classification used by both the Simple Mode content frame
+/// header (`simple_status_title`) and the Overview hero (`draw_welcome`) so
+/// Overview can never show contradictory `Checking` and `Ready` states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum OverviewReadiness {
+    Reconnecting,
+    CaptureBlocked,
+    LiveTransition,
+    DaemonDown,
+    LiveUnavailable,
+    FailedChecks,
+    NeedsEnroll,
+    NeedsLoginWiring,
+    CheckingLogin,
+    CameraUnconfirmed,
+    CheckingObservations,
+    Warnings(usize),
+    CheckingChecks,
+    Ready,
+    CheckingSetup,
+}
+
 impl App {
     /// How many enrolled scans the LOADED recognizer can match, or `None`
     /// when the daemon predates per-recognizer reporting (then nothing can be
@@ -290,115 +312,216 @@ impl App {
         ))
     }
 
+    /// True when face authentication is not applicable on this host and a
+    /// fingerprint reader is observed as the primary biometric method.
+    fn overview_fingerprint_only(&self) -> bool {
+        let face_applicable = self.caps.rgb && self.fp.method != "fingerprint";
+        !face_applicable && (self.fp_present || self.fp.available)
+    }
+
+    /// Compute the unified readiness verdict shared between the Simple Mode
+    /// header and the Overview hero card.
+    pub(in crate::tui) fn overview_readiness(&self) -> OverviewReadiness {
+        let fails = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
+        let warns = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
+        let unknowns = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+        let face_applicable = self.caps.rgb && self.fp.method != "fingerprint";
+        let fp_only = self.overview_fingerprint_only();
+        let any_unusable = if fp_only {
+            !self.source_usable(Source::Health)
+                || !self.source_usable(Source::Machine)
+                || !self.source_usable(Source::Fingerprint)
+                || !self.source_usable(Source::FingerprintReader)
+        } else {
+            self.page_sources()
+                .iter()
+                .any(|source| !self.source_usable(*source))
+        };
+        let live_usable = self
+            .live
+            .as_ref()
+            .filter(|_| self.source_usable(Source::Live));
+        let live_transition = live_usable.is_some_and(|live| {
+            live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
+        });
+        let live_ready = live_usable.is_some_and(|live| {
+            live.stage == irlume_common::live::LiveStage::Ready && live.tracking_available
+        });
+
+        if self.daemon_reconnecting() {
+            OverviewReadiness::Reconnecting
+        } else if self.capture_blocked() {
+            OverviewReadiness::CaptureBlocked
+        } else if live_transition {
+            OverviewReadiness::LiveTransition
+        } else if !self.daemon_up {
+            OverviewReadiness::DaemonDown
+        } else if !live_ready {
+            OverviewReadiness::LiveUnavailable
+        } else if fails > 0 {
+            OverviewReadiness::FailedChecks
+        } else if fp_only {
+            let fp_enrolled = self
+                .source_usable(Source::Fingerprint)
+                .then_some(!self.fp.enrolled.is_empty());
+            if fp_enrolled == Some(false) {
+                OverviewReadiness::NeedsEnroll
+            } else if fp_enrolled == Some(true) && self.login_wired_known() == Some(false) {
+                OverviewReadiness::NeedsLoginWiring
+            } else if fp_enrolled == Some(true) && self.login_wired_known().is_none() {
+                OverviewReadiness::CheckingLogin
+            } else if !self.source_usable(Source::Machine) {
+                OverviewReadiness::CheckingObservations
+            } else if warns > 0 {
+                OverviewReadiness::Warnings(warns)
+            } else if fp_enrolled != Some(true) {
+                OverviewReadiness::CheckingSetup
+            } else if !self.probes_landed || unknowns > 0 || any_unusable {
+                OverviewReadiness::CheckingChecks
+            } else {
+                OverviewReadiness::Ready
+            }
+        } else if face_applicable && self.enrolled_known() == Some(false) {
+            OverviewReadiness::NeedsEnroll
+        } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
+            OverviewReadiness::NeedsLoginWiring
+        } else if self.enrolled_known() == Some(true) && self.login_wired_known().is_none() {
+            OverviewReadiness::CheckingLogin
+        } else if self.enrolled_known() == Some(true) && self.face_camera_presence() != Some(true) {
+            OverviewReadiness::CameraUnconfirmed
+        } else if !self.source_usable(Source::Machine) {
+            OverviewReadiness::CheckingObservations
+        } else if warns > 0 {
+            OverviewReadiness::Warnings(warns)
+        } else if self.enrolled_known() != Some(true) {
+            OverviewReadiness::CheckingSetup
+        } else if !self.probes_landed || unknowns > 0 || any_unusable {
+            OverviewReadiness::CheckingChecks
+        } else {
+            OverviewReadiness::Ready
+        }
+    }
+
     pub(in crate::tui) fn draw_welcome(&self, f: &mut Frame, area: Rect) {
         let scans: usize = self.profiles.iter().map(|p| p.scans.len()).sum();
         let fails = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
         let warns = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
-        let live_transition = self
-            .live
-            .as_ref()
-            .filter(|_| self.source_usable(Source::Live))
-            .is_some_and(|live| {
-                live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
-            });
-        let (headline, detail, hero_tone, hero_badge_text) = if self.capture_blocked() {
-            (
+        let fp_only = self.overview_fingerprint_only();
+        let (headline, detail, hero_tone, hero_badge_text) = match self.overview_readiness() {
+            OverviewReadiness::Reconnecting => (
+                "Reconnecting to irlumed",
+                "Waiting for the background service to answer.",
+                widgets::CardTone::Neutral,
+                "Checking",
+            ),
+            OverviewReadiness::CaptureBlocked => (
                 "Camera capture blocked",
                 crate::CAPTURE_BLOCKED,
                 widgets::CardTone::Err,
                 "Action Needed",
-            )
-        } else if live_transition {
-            (
+            ),
+            OverviewReadiness::LiveTransition => (
                 "Checking daemon readiness",
                 "The daemon responded; its work state is changing or unavailable. F4 shows the current observation.",
                 widgets::CardTone::Neutral,
                 "Checking",
-            )
-        } else if !self.daemon_up {
-            (
+            ),
+            OverviewReadiness::DaemonDown => (
                 "Irlume needs attention",
                 "The background service is not responding.",
                 widgets::CardTone::Err,
                 "Action Needed",
-            )
-        } else if !self
-            .live
-            .as_ref()
-            .filter(|_| self.source_usable(Source::Live))
-            .is_some_and(|live| {
-                live.stage == irlume_common::live::LiveStage::Ready && live.tracking_available
-            })
-        {
-            (
+            ),
+            OverviewReadiness::LiveUnavailable => (
                 "Checking daemon readiness",
                 "Current daemon work state is unavailable or changing; F4 shows the latest observation.",
                 widgets::CardTone::Neutral,
                 "Checking",
-            )
-        } else if fails > 0 {
-            (
+            ),
+            OverviewReadiness::FailedChecks => (
                 "Irlume needs attention",
                 "Diagnostics explains what failed and how to repair it.",
                 widgets::CardTone::Err,
                 "Action Needed",
-            )
-        } else if self.caps.rgb && self.enrolled_known() == Some(false) {
-            (
-                "Set up face unlock",
-                "Your password remains available during and after setup.",
+            ),
+            OverviewReadiness::NeedsEnroll => (
+                if fp_only {
+                    "Set up fingerprint unlock"
+                } else {
+                    "Set up face unlock"
+                },
+                if fp_only {
+                    "Enroll a finger on the Fingerprint page; your password always remains available."
+                } else {
+                    "Your password remains available during and after setup."
+                },
                 widgets::CardTone::Accent,
                 "Setup Needed",
-            )
-        } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
-            (
+            ),
+            OverviewReadiness::NeedsLoginWiring => (
                 "Finish login setup",
-                "Your face is enrolled; connect it to login and the lock screen.",
+                if fp_only {
+                    "Your fingerprint is enrolled; connect it to login and the lock screen."
+                } else {
+                    "Your face is enrolled; connect it to login and the lock screen."
+                },
                 widgets::CardTone::Warn,
                 "Setup Needed",
-            )
-        } else if self.enrolled_known() == Some(true) && self.login_wired_known().is_none() {
-            (
+            ),
+            OverviewReadiness::CheckingLogin => (
                 "Checking login integration",
-                "Your face is enrolled; login wiring has not been observed yet.",
+                if fp_only {
+                    "Your fingerprint is enrolled; login wiring has not been observed yet."
+                } else {
+                    "Your face is enrolled; login wiring has not been observed yet."
+                },
                 widgets::CardTone::Neutral,
                 "Checking",
-            )
-        } else if self.enrolled_known() == Some(true) && self.face_camera_presence() != Some(true) {
-            (
+            ),
+            OverviewReadiness::CameraUnconfirmed => (
                 "Camera availability unconfirmed",
                 "The saved enrollment remains; current face-camera availability is not established.",
                 widgets::CardTone::Warn,
                 "Setup Needed",
-            )
-        } else if !self.source_usable(Source::Machine) {
-            (
+            ),
+            OverviewReadiness::CheckingObservations => (
                 "Checking setup observations",
                 "Current diagnostics are unavailable; previous checks are not a readiness result.",
                 widgets::CardTone::Neutral,
                 "Checking",
-            )
-        } else if warns > 0 {
-            (
+            ),
+            OverviewReadiness::Warnings(_) => (
                 "Setup has advisories",
                 "Diagnostics has an advisory worth reviewing.",
                 widgets::CardTone::Warn,
                 "Setup Needed",
-            )
-        } else if self.enrolled_known() == Some(true) {
-            (
-                "Face unlock is ready",
-                "Face unlock active; your password always remains available.",
+            ),
+            OverviewReadiness::CheckingChecks => (
+                "Checking setup observations",
+                "Some diagnostic checks have not completed yet; Diagnostics shows what is pending.",
+                widgets::CardTone::Neutral,
+                "Checking",
+            ),
+            OverviewReadiness::Ready => (
+                if fp_only {
+                    "Fingerprint unlock is ready"
+                } else {
+                    "Face unlock is ready"
+                },
+                if fp_only {
+                    "Fingerprint unlock active; your password always remains available."
+                } else {
+                    "Face unlock active; your password always remains available."
+                },
                 widgets::CardTone::Ok,
                 "Ready",
-            )
-        } else {
-            (
+            ),
+            OverviewReadiness::CheckingSetup => (
                 "Checking your setup",
                 "Status fills in as the local service responds.",
                 widgets::CardTone::Neutral,
                 "Checking",
-            )
+            ),
         };
         // ADR-0030 §2: the Overview leads with the account's last face
         // attempt across the full pane width, and the one recommended step

@@ -131,11 +131,23 @@ fn written_as_recorded(path: &Path) -> bool {
     })
 }
 
-/// Snapshot the currently recorded recipes at `path`: `None` when the file is
-/// absent or does not parse, `Some(entries)` when present and valid.
-pub(super) fn snapshot_recipes(path: &Path) -> Option<Vec<RecordedRecipe>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_recipes(&text)
+/// Snapshot the currently recorded recipes at `path`, distinguishing absent,
+/// valid, malformed JSON / non-UTF-8 (`Invalid`), and unreadable I/O states.
+pub(super) fn snapshot_recipes_state(path: &Path) -> crate::logintx::LoginRecipesBefore {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_recipes(&text) {
+            Some(entries) if !entries.is_empty() => {
+                crate::logintx::LoginRecipesBefore::Present { entries }
+            }
+            Some(_) => crate::logintx::LoginRecipesBefore::Absent,
+            None => crate::logintx::LoginRecipesBefore::Invalid,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => crate::logintx::LoginRecipesBefore::Absent,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            crate::logintx::LoginRecipesBefore::Invalid
+        }
+        Err(_) => crate::logintx::LoginRecipesBefore::Unreadable,
+    }
 }
 
 /// Restore `path` to an earlier recipe snapshot (`None` or empty removes the

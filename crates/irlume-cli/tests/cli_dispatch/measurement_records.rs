@@ -19,7 +19,14 @@ pub(super) fn command(sb: &Sandbox, args: &[&str]) -> Command {
     );
     // A nested user namespace sees the host-owned / as unmapped uid 65534.
     // Use a caller-owned fixture root so ancestry validation is not bypassed.
+    // Normalize newly created ancestor modes to 0755 (and state to 0700) so
+    // tests stay independent of the runner's umask (e.g. `umask 0002`) while
+    // preserving explicit permissions pre-seeded on existing ancestors.
     let rootfs = sb.path("measurement-rootfs");
+    if !rootfs.exists() {
+        std::fs::create_dir_all(&rootfs).unwrap();
+    }
+    std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o755)).unwrap();
     for name in [
         "usr",
         "etc",
@@ -30,10 +37,17 @@ pub(super) fn command(sb: &Sandbox, args: &[&str]) -> Command {
         "dev",
         "root",
         "tmp",
+        "var",
+        "var/lib",
         "var/lib/irlume",
     ] {
-        std::fs::create_dir_all(rootfs.join(name)).unwrap();
+        let dir = rootfs.join(name);
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
+    std::fs::set_permissions(sb.path("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["bin", "sbin"] {
         if std::fs::symlink_metadata(rootfs.join(name)).is_err() {
             std::os::unix::fs::symlink(format!("usr/{name}"), rootfs.join(name)).unwrap();

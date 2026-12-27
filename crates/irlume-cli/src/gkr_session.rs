@@ -519,6 +519,7 @@ esac
                 "--nocapture",
             ])
             .env("PATH", &dir)
+            .env("IRLUME_TEST_BUSCTL", &busctl)
             .env("IRLUME_TEST_BUSCTL_LOG", &log)
             .output()
             .unwrap();

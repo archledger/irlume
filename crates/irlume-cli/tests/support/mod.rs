@@ -175,6 +175,51 @@ pub(crate) fn isolated_root_command_with_host_pids(
     namespace_command(root, bin, args, tools, hidden, binds, Namespace::HostPids)
 }
 
+/// Like [`isolated_root_command`], but preserves the invoking user's UID/GID
+/// inside the user namespace (no `--uid 0`) while still supplying private fixed
+/// `/usr/bin/<tool>` binds so non-root tests can mock fixed-prefix tools like
+/// `busctl` without relying on `PATH`.
+#[allow(
+    dead_code,
+    reason = "used by non-root Secret Service integration tests only"
+)]
+pub(crate) fn isolated_user_command(
+    root: &Path,
+    bin: &str,
+    args: &[&str],
+    tools: &[&str],
+    hidden: &[&str],
+    binds: &[(&Path, &str)],
+) -> Command {
+    namespace_command(root, bin, args, tools, hidden, binds, Namespace::User)
+}
+
+/// [`isolated_user_command`] in the host's PID namespace, for non-root session
+/// tests that inspect `/proc/<pid>/cmdline` of a host fixture process via
+/// `SO_PEERCRED`.
+#[allow(
+    dead_code,
+    reason = "used by non-root GNOME keyring session integration test only"
+)]
+pub(crate) fn isolated_user_command_with_host_pids(
+    root: &Path,
+    bin: &str,
+    args: &[&str],
+    tools: &[&str],
+    hidden: &[&str],
+    binds: &[(&Path, &str)],
+) -> Command {
+    namespace_command(
+        root,
+        bin,
+        args,
+        tools,
+        hidden,
+        binds,
+        Namespace::UserHostPids,
+    )
+}
+
 /// Where the namespace sees the whole host root, read-only, while a missing
 /// destination's parent is rebuilt ([`rebuild_parent`]).
 const HOST_VIEW: &str = "/run/irlume-test-host";
@@ -188,6 +233,42 @@ const HOST_INSTALL_DIRS: [&str; 4] = [
     "/usr/lib/irlume",
     "/etc/irlume",
 ];
+
+/// Host PAM security directories that may carry a real `pam_irlume.so` on the
+/// machine running tests. Hiding them lets isolated login tests control
+/// whether `pam_irlume.so` is present hermetically across Arch and Ubuntu CI.
+#[allow(
+    dead_code,
+    reason = "used by login wiring integration test binaries only"
+)]
+pub(crate) const PAM_SECURITY_DIRS: [&str; 8] = [
+    "/usr/lib/security",
+    "/usr/lib64/security",
+    "/lib/security",
+    "/lib64/security",
+    "/usr/lib/x86_64-linux-gnu/security",
+    "/lib/x86_64-linux-gnu/security",
+    "/usr/lib/aarch64-linux-gnu/security",
+    "/lib/aarch64-linux-gnu/security",
+];
+
+/// Create a fixture security directory holding a stub regular `pam_irlume.so`
+/// so isolated `login enable` / `login reconcile` tests pass even when the
+/// host running tests does not have `pam_irlume.so` installed.
+#[allow(
+    dead_code,
+    reason = "used by login wiring integration test binaries only"
+)]
+pub(crate) fn stub_pam_security_dir(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = root.join("pam-security");
+    std::fs::create_dir_all(&dir).expect("create stub pam security dir");
+    let module = dir.join("pam_irlume.so");
+    std::fs::write(&module, b"\x7fELFstub-pam-irlume").expect("write stub pam_irlume.so");
+    std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod stub pam_irlume.so");
+    dir
+}
 
 /// Canonicalize each existing directory to hide, dropping absent paths (which
 /// stay absent under the read-only root and cannot be tmpfs mount points) and
@@ -323,6 +404,8 @@ enum Namespace {
     Private,
     HostPids,
     Mount,
+    User,
+    UserHostPids,
 }
 
 fn namespace_command(
@@ -334,7 +417,8 @@ fn namespace_command(
     binds: &[(&Path, &str)],
     mode: Namespace,
 ) -> Command {
-    let unshare_pid = !matches!(mode, Namespace::HostPids);
+    let unshare_pid = !matches!(mode, Namespace::HostPids | Namespace::UserHostPids);
+    let as_root = !matches!(mode, Namespace::User | Namespace::UserHostPids);
     let shell = std::fs::canonicalize("/bin/sh").expect("resolve /bin/sh for sandbox");
     let usr_bin = std::fs::canonicalize("/usr/bin").expect("resolve /usr/bin for sandbox");
     let bin_dir = std::fs::canonicalize("/bin").expect("resolve /bin for sandbox");
@@ -358,14 +442,12 @@ fn namespace_command(
         }
     }
     let mut command = Command::new("/usr/bin/bwrap");
+    command.args(["--die-with-parent", "--unshare-user"]);
+    if as_root {
+        command.args(["--uid", "0", "--gid", "0"]);
+    }
     command
         .args([
-            "--die-with-parent",
-            "--unshare-user",
-            "--uid",
-            "0",
-            "--gid",
-            "0",
             "--unshare-net",
             "--unshare-ipc",
             "--unshare-uts",

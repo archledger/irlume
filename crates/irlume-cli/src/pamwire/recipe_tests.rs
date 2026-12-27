@@ -56,6 +56,15 @@ fn plain_read(root: &Path) -> impl Fn(&Path) -> io::Result<StackFile> + '_ {
     }
 }
 
+/// Write a test fixture file with explicit mode 0644 so tests are independent
+/// of the process umask (e.g. `umask 0002`) while keeping `plain_read`'s real
+/// `mode & 0o022 == 0` check intact.
+fn write_0644(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 /// The package database a test stands in: each shipped file's SHA-256 as
 /// written, by production path.
 #[derive(Default)]
@@ -88,7 +97,7 @@ fn arch_root(label: &str) -> (PathBuf, crate::testenv::Scratch, Records) {
     let (root, guard) = crate::testenv::scratch(label);
     ship_vendor_only(&root, "plasmalogin", UPSTREAM_ARCH);
     for name in ["system-login", "system-auth"] {
-        std::fs::write(root.join("etc/pam.d").join(name), fixture("arch", name)).unwrap();
+        write_0644(root.join("etc/pam.d").join(name), fixture("arch", name));
     }
     std::fs::create_dir_all(root.join("etc/irlume")).unwrap();
     let records = Records::default();
@@ -112,16 +121,18 @@ fn wire_arch(root: &Path, keyring: bool) -> Svc {
     let svc = arch_svc(root);
     let wire = |c: &str| super::super::wire_greeter_impl(c, true, keyring, true);
     wire_service(&svc, true, true, &wire).unwrap();
+    // Newly created overrides take `0o666 & !umask`; normalize fixture mode to
+    // 0644 so `plain_read` (`mode & 0o022 == 0`) is independent of `umask 0002`.
+    std::fs::set_permissions(svc.etc, std::fs::Permissions::from_mode(0o644)).unwrap();
     record_recipe(root, keyring);
     svc
 }
 
 fn record_recipe(root: &Path, keyring: bool) {
-    std::fs::write(
+    write_0644(
         root.join("etc/irlume/login-recipes.json"),
         format!(r#"[{{"service":"plasmalogin","face":true,"keyring":{keyring},"ondemand":true}}]"#),
-    )
-    .unwrap();
+    );
 }
 
 fn not_recipe(file: &Path, check: &'static str) -> RecipeCheck {
@@ -158,7 +169,7 @@ fn a_hand_edited_control_is_not_the_recipe() {
         .unwrap_or_else(|| panic!("a sufficient face line: {wired}"));
     let edited = wired.replacen(face, &face.replacen("sufficient", "required", 1), 1);
     assert_ne!(edited, wired);
-    std::fs::write(svc.etc, &edited).unwrap();
+    write_0644(svc.etc, &edited);
     let read = plain_read(&root);
     let record = records.reader(&root);
     assert_eq!(
@@ -191,7 +202,7 @@ fn a_wired_override_whose_vendor_copy_moved_on_is_not_the_recipe() {
     let vendor = svc.vendor.unwrap();
     let mut text = std::fs::read_to_string(vendor).unwrap();
     text.push_str("session    optional    pam_example.so\n");
-    std::fs::write(vendor, text).unwrap();
+    write_0644(vendor, text);
     let read = plain_read(&root);
     let record = records.reader(&root);
     // The package's record still names the old bytes.
@@ -216,7 +227,7 @@ fn a_non_irlume_line_appended_after_wiring_is_not_the_recipe() {
         let svc = wire_arch(&root, false);
         let mut text = std::fs::read_to_string(svc.etc).unwrap();
         text.push_str(appended);
-        std::fs::write(svc.etc, text).unwrap();
+        write_0644(svc.etc, text);
         let read = plain_read(&root);
         let record = records.reader(&root);
         assert_eq!(
@@ -233,7 +244,7 @@ fn a_non_irlume_line_appended_after_wiring_is_not_the_recipe() {
     let login = root.join("etc/pam.d/system-login");
     let mut text = std::fs::read_to_string(&login).unwrap();
     text.push_str(appended);
-    std::fs::write(&login, text).unwrap();
+    write_0644(&login, text);
     let read = plain_read(&root);
     let record = records.reader(&root);
     assert_eq!(
@@ -339,7 +350,7 @@ fn only_the_recorded_keyring_variant_is_the_recipe() {
         .split_inclusive('\n')
         .filter(|line| !keyring_only.contains(&line.trim_end_matches('\n')))
         .collect();
-    std::fs::write(svc.etc, stripped).unwrap();
+    write_0644(svc.etc, stripped);
     assert_eq!(
         current(&read).unwrap(),
         not_recipe(Path::new("/etc/pam.d/plasmalogin"), "irlume's lines")
@@ -355,11 +366,10 @@ fn only_the_recorded_keyring_variant_is_the_recipe() {
             && error.detail.contains("sudo irlume login enable --apply"),
         "{error:?}"
     );
-    std::fs::write(
+    write_0644(
         &recipes,
         r#"[{"service":"sddm","face":true,"keyring":false,"ondemand":true}]"#,
-    )
-    .unwrap();
+    );
     let error = current(&read).unwrap_err();
     assert!(
         error.detail.contains("no recorded recipe for plasmalogin"),
@@ -382,7 +392,7 @@ fn the_recipe_check_ignores_remote_seat_state() {
     // LightDM serves remote login screens on this root.
     let conf = root.join("etc/lightdm/lightdm.conf");
     std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
-    std::fs::write(&conf, "[XDMCPServer]\nenabled=true\n").unwrap();
+    write_0644(&conf, "[XDMCPServer]\nenabled=true\n");
     let servers = super::super::remote_seats::lightdm_remote_servers_in(&root).unwrap();
     assert!(!servers.is_empty());
     assert!(super::super::remote_seats::reason_with(
@@ -458,8 +468,8 @@ fn admission_uses_the_installed_method_file() {
     std::fs::create_dir_all(root.join("etc/irlume")).unwrap();
     let method = root.join("etc/irlume/method");
     let elsewhere = root.join("elsewhere");
-    std::fs::write(&method, "face\n").unwrap();
-    std::fs::write(&elsewhere, "both\n").unwrap();
+    write_0644(&method, "face\n");
+    write_0644(&elsewhere, "both\n");
     let read = plain_read(&root);
     let found = {
         let _restore = RestoreVar::set("IRLUME_METHOD_CONF", &elsewhere);
@@ -474,9 +484,9 @@ fn admission_uses_the_installed_method_file() {
     };
     assert!(admission_recipe("plasmalogin", Method::Face, &keyring).is_err());
 
-    std::fs::write(&method, "facial\n").unwrap();
+    write_0644(&method, "facial\n");
     assert!(installed_method_in(&root, &read).is_err());
-    std::fs::write(&method, "face\n").unwrap();
+    write_0644(&method, "face\n");
     std::fs::set_permissions(&method, std::fs::Permissions::from_mode(0o664)).unwrap();
     assert!(installed_method_in(&root, &read).is_err());
     std::fs::remove_file(&method).unwrap();
@@ -678,7 +688,7 @@ fn the_recipe_digest_names_the_exact_stack() {
     let vendor = svc.vendor.unwrap();
     let mut text = std::fs::read_to_string(vendor).unwrap();
     text.push_str("session    optional    pam_example.so\n");
-    std::fs::write(vendor, text).unwrap();
+    write_0644(vendor, text);
     records.ship(&root, "/usr/lib/pam.d/plasmalogin");
     let wire = |c: &str| super::super::wire_greeter_impl(c, true, false, true);
     wire_service(&svc, true, true, &wire).unwrap();
@@ -687,7 +697,7 @@ fn the_recipe_digest_names_the_exact_stack() {
 
     // A hand-edited control has none.
     let wired = std::fs::read_to_string(svc.etc).unwrap();
-    std::fs::write(svc.etc, wired.replacen("sufficient", "required", 1)).unwrap();
+    write_0644(svc.etc, wired.replacen("sufficient", "required", 1));
     assert_eq!(digest(), None);
 }
 
@@ -706,7 +716,7 @@ fn a_whitespace_only_edit_keeps_the_recipe_but_changes_the_digest() {
         .find(|line| line.contains("system-login"))
         .unwrap();
     let edited = wired.replacen(line, &format!("\n{line} "), 1);
-    std::fs::write(svc.etc, edited).unwrap();
+    write_0644(svc.etc, edited);
     assert_eq!(
         recipe_current_in(&svc, true, false, true, &read, &record).unwrap(),
         RecipeCheck::Recipe
@@ -754,7 +764,7 @@ fn a_changed_included_stack_changes_the_digest_and_the_tier() {
     let login = root.join("etc/pam.d/system-login");
     let mut text = std::fs::read_to_string(&login).unwrap();
     text.push_str("auth       optional   pam_example.so\n");
-    std::fs::write(&login, text).unwrap();
+    write_0644(&login, text);
     records.ship(&root, "/etc/pam.d/system-login");
     assert_eq!(std::fs::read(svc.etc).unwrap(), service_before);
     assert_eq!(std::fs::read(svc.vendor.unwrap()).unwrap(), vendor_before);
@@ -851,11 +861,10 @@ fn an_arch_owner_without_a_usable_mtree_is_a_package_record_error() {
     let db = root.join("var/lib/pacman");
     let package = db.join("local/pambase-20260616-1");
     std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(
+    write_0644(
         package.join("files"),
         "%FILES%\netc/\netc/pam.d/\netc/pam.d/system-login\n\n",
-    )
-    .unwrap();
+    );
     let read = plain_read(&root);
     let shipped = records.reader(&root);
     let record = |path: &Path| {
@@ -878,7 +887,7 @@ fn an_arch_owner_without_a_usable_mtree_is_a_package_record_error() {
         ),
     ] {
         if let Some(bytes) = mtree {
-            std::fs::write(package.join("mtree"), bytes).unwrap();
+            write_0644(package.join("mtree"), bytes);
         }
         let error = recipe_current_in(&svc, true, false, true, &read, &record).unwrap_err();
         assert_eq!((&error.file, error.kind), (&login, kind), "{case}");
@@ -918,42 +927,38 @@ impl View {
         std::fs::create_dir_all(root.join("usr/lib/pam.d")).unwrap();
         let packaged_at = root.join(packaged.trim_start_matches('/'));
         std::fs::create_dir_all(packaged_at.parent().unwrap()).unwrap();
-        std::fs::write(&packaged_at, MODULE).unwrap();
+        write_0644(&packaged_at, MODULE);
         let module = format!("/run/irlume-lightdm/session-{}.so", sha256_hex(MODULE));
-        std::fs::write(root.join(module.trim_start_matches('/')), MODULE).unwrap();
+        write_0644(root.join(module.trim_start_matches('/')), MODULE);
         let services = ["lightdm", "lightdm-autologin", "lightdm-greeter"];
-        std::fs::write(
+        write_0644(
             run.join("policy.json"),
             format!(
                 r#"{{"version":1,"blocked":{blocked},"services":["lightdm","lightdm-autologin","lightdm-greeter"],"permit":"pam_permit.so","unit":"lightdm.service","session_module":"{module}"}}"#
             ),
-        )
-        .unwrap();
+        );
         // Host stacks: common-auth in /etc, other-auth only in the vendor
         // directory.
-        std::fs::write(
+        write_0644(
             root.join("etc/pam.d/common-auth"),
             "auth required pam_unix.so\nauth include other-auth\n",
-        )
-        .unwrap();
-        std::fs::write(
+        );
+        write_0644(
             root.join("usr/lib/pam.d/other-auth"),
             "auth optional pam_permit.so\n",
-        )
-        .unwrap();
+        );
         for (index, service) in services.iter().enumerate() {
             let include = if blocked {
                 let copy = format!("irlume-lightdm-copy-{}-{index}", "a".repeat(64));
-                std::fs::write(view.join(&copy), "auth required pam_unix.so\n").unwrap();
+                write_0644(view.join(&copy), "auth required pam_unix.so\n");
                 copy
             } else {
                 "common-auth".to_owned()
             };
-            std::fs::write(
+            write_0644(
                 view.join(service),
                 format!("session [success=ignore default=die] {module}\nauth include {include}\n"),
-            )
-            .unwrap();
+            );
         }
         if !blocked {
             std::os::unix::fs::symlink(
@@ -1133,11 +1138,11 @@ fn the_view_walk_checks_the_detach_module() {
     // One byte changed: its hash is no longer its name.
     let mut changed = MODULE.to_vec();
     changed[1] ^= 1;
-    std::fs::write(&retained, &changed).unwrap();
+    write_0644(&retained, &changed);
     assert_eq!(view.walk().unwrap_err().0, retained);
 
     // Group-writable.
-    std::fs::write(&retained, MODULE).unwrap();
+    write_0644(&retained, MODULE);
     std::fs::set_permissions(&retained, std::fs::Permissions::from_mode(0o664)).unwrap();
     assert_eq!(view.walk().unwrap_err().0, retained);
     std::fs::set_permissions(&retained, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1146,13 +1151,12 @@ fn the_view_walk_checks_the_detach_module() {
     // A root file naming a module outside the run directory.
     let greeter = view.at("/run/irlume-lightdm/pam.d/lightdm-greeter");
     let text = std::fs::read_to_string(&greeter).unwrap();
-    std::fs::write(
+    write_0644(
         &greeter,
         text.replacen(&view.module, "/tmp/session-x.so", 1),
-    )
-    .unwrap();
+    );
     assert_eq!(view.walk().unwrap_err().0, greeter);
-    std::fs::write(&greeter, text).unwrap();
+    write_0644(&greeter, text);
 
     // A retained module that matches no packaged module: consistent with
     // its own name, but not the packaged bytes.
@@ -1160,15 +1164,15 @@ fn the_view_walk_checks_the_detach_module() {
     let view = View::new(&root, false, ARCH_MODULE);
     let other = b"\x7fELF another module".to_vec();
     let name = format!("/run/irlume-lightdm/session-{}.so", sha256_hex(&other));
-    std::fs::write(view.at(&name), &other).unwrap();
+    write_0644(view.at(&name), &other);
     for service in ["lightdm", "lightdm-autologin", "lightdm-greeter"] {
         let file = view.at(&format!("/run/irlume-lightdm/pam.d/{service}"));
         let text = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, text.replacen(&view.module, &name, 1)).unwrap();
+        write_0644(&file, text.replacen(&view.module, &name, 1));
     }
     let policy = view.at("/run/irlume-lightdm/policy.json");
     let text = std::fs::read_to_string(&policy).unwrap();
-    std::fs::write(&policy, text.replacen(&view.module, &name, 1)).unwrap();
+    write_0644(&policy, text.replacen(&view.module, &name, 1));
     assert_eq!(view.walk().unwrap_err().0, view.at(&name));
 }
 
@@ -1286,7 +1290,7 @@ fn an_identical_recipe_record_with_unsafe_metadata_is_replaced() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
     let elsewhere = root.join("elsewhere.json");
-    std::fs::write(&elsewhere, &text).unwrap();
+    write_0644(&elsewhere, &text);
     std::fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
     record_recipes(&path, &flags).unwrap();
@@ -1309,7 +1313,7 @@ fn removing_the_recipe_record_reports_a_failure() {
     let (root, _guard) = crate::testenv::scratch("recipe-record-remove");
     let path = root.join("login-recipes.json");
     remove_login_recipes_at(&path).unwrap();
-    std::fs::write(&path, "[]\n").unwrap();
+    write_0644(&path, "[]\n");
     remove_login_recipes_at(&path).unwrap();
     assert!(!path.exists());
     // A directory in its place cannot be removed as a file.
@@ -1425,25 +1429,24 @@ fn the_recipe_walk_applies_the_depth_limit_to_a_shared_stack() {
             let svc = arch_svc(&root);
             let pam = root.join("etc/pam.d");
             std::fs::create_dir_all(&pam).unwrap();
-            std::fs::write(pam.join("leaf"), "auth required pam_unix.so\n").unwrap();
+            write_0644(pam.join("leaf"), "auth required pam_unix.so\n");
             for at in 1..=chain {
                 let next = if at == chain {
                     "leaf".to_owned()
                 } else {
                     format!("chain{}", at + 1)
                 };
-                std::fs::write(
+                write_0644(
                     pam.join(format!("chain{at}")),
                     format!("auth include {next}\n"),
-                )
-                .unwrap();
+                );
             }
             let includes = if leaf_first {
                 "auth include leaf\nauth include chain1\n"
             } else {
                 "auth include chain1\nauth include leaf\n"
             };
-            std::fs::write(pam.join("plasmalogin"), includes).unwrap();
+            write_0644(pam.join("plasmalogin"), includes);
             let read = plain_read(&root);
             let records = Records::default();
             let record = records.reader(&root);
@@ -1472,18 +1475,17 @@ fn the_view_walk_applies_the_depth_limit_to_a_shared_stack() {
             let (root, _guard) = crate::testenv::scratch("view-depth");
             let view = View::new(&root, false, ARCH_MODULE);
             let vendor = view.at("/usr/lib/pam.d");
-            std::fs::write(vendor.join("leaf"), "auth required pam_unix.so\n").unwrap();
+            write_0644(vendor.join("leaf"), "auth required pam_unix.so\n");
             for at in 1..=chain {
                 let next = if at == chain {
                     "leaf".to_owned()
                 } else {
                     format!("chain{}", at + 1)
                 };
-                std::fs::write(
+                write_0644(
                     vendor.join(format!("chain{at}")),
                     format!("auth include {next}\n"),
-                )
-                .unwrap();
+                );
             }
             let includes = if leaf_first {
                 "auth include leaf\nauth include chain1\n"
@@ -1491,14 +1493,13 @@ fn the_view_walk_applies_the_depth_limit_to_a_shared_stack() {
                 "auth include chain1\nauth include leaf\n"
             };
             let lightdm = view.at("/run/irlume-lightdm/pam.d/lightdm");
-            std::fs::write(
+            write_0644(
                 &lightdm,
                 format!(
                     "session [success=ignore default=die] {}\n{includes}",
                     view.module
                 ),
-            )
-            .unwrap();
+            );
             match view.walk() {
                 Err((_, error)) => assert!(
                     refused
@@ -1539,8 +1540,8 @@ fn a_mirror_whose_host_stack_moved_to_the_vendor_directory_reads_the_vendor_stac
     );
 
     // Any other failure reading the host file does not fall back.
-    std::fs::write(&vendor, "auth optional pam_permit.so\n").unwrap();
-    std::fs::write(&host, "auth required pam_unix.so\n").unwrap();
+    write_0644(&vendor, "auth optional pam_permit.so\n");
+    write_0644(&host, "auth required pam_unix.so\n");
     view.denied.borrow_mut().insert(host.clone());
     let (file, error) = view.walk().unwrap_err();
     assert_eq!(

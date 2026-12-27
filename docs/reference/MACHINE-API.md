@@ -399,6 +399,21 @@ to trigger face), `keyring` (the fingerprint keyring-unlock line, which is not a
 face factor), or `verify` (the plain sudo and polkit stanza). It is absent, never
 null, when the surface is not wired.
 
+`read_error` is present only when the surface exists on disk (`present: true`)
+but could not be read cleanly as UTF-8, and is absent, never null, when the
+surface is cleanly readable or absent:
+
+- `non-utf8`: the PAM stack contains non-UTF-8 bytes (for example, a legacy
+  encoding in a comment). The file is inspected lossily for active face or
+  keyring authentication rules (non-authentication and reseal-only rules still
+  do not count), so `wired` and `mode` reflect what could be matched from the
+  lossy text while signaling that the file is not clean UTF-8.
+- `unreadable`: the PAM stack could not be read safely (for example, an I/O or
+  permission failure, a dangling override symlink, a non-regular file such as a
+  FIFO, or a file exceeding the stack size limit). `wired` is reported as
+  `false` and `mode` is absent; consumers must treat `read_error: "unreadable"`
+  as an inspection failure rather than a confirmed absence of wiring.
+
 `login_manager.known` is false when no `display-manager.service` is set: a
 headless host, or a greeter that registers none. That is not the same as "no
 login manager is installed", and a consumer should not render it that way.

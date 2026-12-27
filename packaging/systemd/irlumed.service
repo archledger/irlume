@@ -1,6 +1,6 @@
 [Unit]
 Description=irlume face authentication daemon
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 # Start within multi-user.target, not after it: boot-time PAM reconciliation
 # needs this service before that target can finish starting.
 

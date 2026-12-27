@@ -486,7 +486,7 @@ in
 
     systemd.services.irlumed = {
       description = "irlume face authentication daemon";
-      documentation = [ "https://github.com/archledger/irlume" ];
+      documentation = [ "https://irlume.org/" ];
       wantedBy = [ "multi-user.target" ];
       after = [ "multi-user.target" ];
       # /nix/store is normally group-writable (1775), even when mounted read-only.

@@ -1,6 +1,6 @@
 [Unit]
 Description=Re-apply irlume face-auth PAM wiring after a distro update
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 # Order existing start jobs without pulling in a disabled daemon. The CLI
 # separately waits for daemon readiness and refuses repair when it is unknown.
 After=irlumed.service

@@ -1,6 +1,6 @@
 [Unit]
 Description=Prepare LightDM's private PAM view before startup
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 
 [Service]
 Type=oneshot

@@ -1,6 +1,6 @@
 [Unit]
 Description=Watch greeter PAM files and re-apply irlume face-auth wiring
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 
 [Path]
 # A distro update (authselect, pam-auth-update, or a fresh vendor PAM file from

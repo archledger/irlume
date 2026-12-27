@@ -114,8 +114,8 @@
       {
         label: "Diagnostics",
         src: "assets/tui-adv-diagnostics.png",
-        alt: "irlume TUI Advanced Mode Diagnostics (6): full 8-page sidebar, live daemon, camera, PAD, TPM 2.0 checks, PCR policy, and one-key repair",
-        caption: "Advanced Mode Diagnostics (6): full 8-page cockpit with live daemon, camera, anti-spoofing, and TPM PCR policy checks plus one-key repair."
+        alt: "irlume TUI Advanced Mode Diagnostics (6): 8-page sidebar screenshot, live daemon, camera, PAD, TPM 2.0 checks, PCR policy, and one-key repair",
+        caption: "Advanced Mode Diagnostics (6): live daemon, camera, anti-spoofing, and TPM PCR policy checks plus one-key repair (current Advanced Mode exposes 9 pages on a paired RGB + IR host, or 10 with a fingerprint reader, adding 0 Camera Controls)."
       },
       {
         label: "Cameras",
@@ -144,8 +144,8 @@
       {
         label: "More actions",
         src: "assets/tui-adv-more.png",
-        alt: "irlume TUI More actions (F2) command palette: searchable launcher for auth testing, capture tuning, diagnostic traces, and support reports",
-        caption: "More actions (F2): searchable command palette for auth tests, custom scan counts, capture tuning, diagnostic traces, and share-safe support reports."
+        alt: "irlume TUI More actions (F2) launcher: searchable CLI task menu for auth testing, capture tuning, diagnostic traces, and support reports",
+        caption: "More actions (F2): searchable CLI task launcher for auth tests, custom scan counts, capture tuning, diagnostic traces, and share-safe support reports (press Ctrl+K for the fuzzy Command Palette)."
       }
     ];
 

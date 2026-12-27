@@ -10,10 +10,13 @@
 # UnsealPassword) produced ZERO would-be-denials, then ran clean under enforce.
 # A policy gap here degrades face auth to the password (irlume never locks out),
 # so enforce is fail-safe; still soak new hardware/derivatives in complain
-# before trusting enforce there (drop in `flags=(complain)` below to do so).
+# before trusting enforce there: use `flags=(attach_disconnected,complain)`
+# below. Do NOT replace `flags=(attach_disconnected)` with `flags=(complain)`
+# alone, because systemd socket activation requires `attach_disconnected` (#1213).
 #
 # Reload:  apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed
-# Complain (per-box soak):  add `flags=(complain)` to the profile line + reload.
+# Complain (per-box soak):  change `flags=(attach_disconnected)` to
+# `flags=(attach_disconnected,complain)` + reload (never drop attach_disconnected, #1213).
 
 # AppArmor ABI: pin the OLDEST parser we support, not the newest.
 #
@@ -31,6 +34,11 @@
 abi <abi/3.0>,
 include <tunables/global>
 
+# attach_disconnected: systemd socket activation hands the daemon a listener
+# bound outside its mount namespace (PrivateTmp/ProtectSystem create one), so
+# the saved pathname is disconnected and every reply write fails without this
+# flag (#1213). For complain-mode soaks, keep attach_disconnected and use
+# `flags=(attach_disconnected,complain)`; never replace it with `flags=(complain)`.
 profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   include <abstractions/base>
   # uid→name lookups for SO_PEERCRED authz (/etc/nsswitch.conf, passwd, group).

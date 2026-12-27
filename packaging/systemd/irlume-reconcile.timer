@@ -1,6 +1,6 @@
 [Unit]
 Description=Periodically re-apply irlume face-auth PAM wiring if a distro update stripped it
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 
 [Timer]
 # Backstop for irlume-reconcile.path, which cannot see every kind of edit.

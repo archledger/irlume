@@ -186,7 +186,7 @@ irlume keyring status</code></pre>
 
           <h2 id="silverblue">Fedora Atomic (Silverblue and Kinoite)</h2>
           <p>
-            In August 2026 VM testing on Fedora Silverblue 44, layered installation via <code class="inline-code">rpm-ostree</code>, SELinux enforcing, <code class="inline-code">/etc/pam.d</code> wiring, password fallback, disable, and removal all passed, while live physical face grants on Silverblue/Kinoite remain unqualified. On Atomic hosts, Bitwarden's host polkit file requires layering because <code class="inline-code">/usr</code> is read-only. If you need zero-layering deployment into <code class="inline-code">/usr/local</code> and can accept no PAD models or TPM keyring unlock, see the <a class="inline-link" href="../../compare/">7-tool comparison</a> for <code class="inline-code">authFace</code>.
+            In August 2026 VM testing on Fedora Silverblue 44, layered installation via <code class="inline-code">rpm-ostree</code>, SELinux enforcing, <code class="inline-code">/etc/pam.d</code> wiring, password fallback, disable, and removal all passed, while live physical face grants on Silverblue/Kinoite remain unqualified. On Atomic hosts, Bitwarden's host polkit file requires layering because <code class="inline-code">/usr</code> is read-only. If you need zero-layering deployment into <code class="inline-code">/usr/local</code> and can accept no PAD models or TPM keyring unlock, see the <a class="inline-link" href="../../compare/">9-tool comparison</a> for <code class="inline-code">authFace</code>.
           </p>
 
           <h2 id="rollback">Disabling or removing cleanly</h2>

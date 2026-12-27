@@ -189,6 +189,9 @@ irlume doctor</code></pre>
           <p>
             Because NixOS owns <code class="inline-code">/etc/pam.d</code> declaratively, <code class="inline-code">irlume login enable</code> and <code class="inline-code">irlume login disable</code> refuse on NixOS. To turn off face auth, remove entries from <code class="inline-code">services.irlume.pam.services</code> and rebuild.
           </p>
+          <p>
+            Manage <code class="inline-code">/etc/irlume/settings.conf</code> declaratively via <code class="inline-code">environment.etc."irlume/settings.conf"</code> in <code class="inline-code">configuration.nix</code> and rebuild. When <code class="inline-code">settings.conf</code> is a declaratively managed symlink into <code class="inline-code">/nix/store</code>, <code class="inline-code">irlume config set</code> and <code class="inline-code">reset</code> refuse cleanly instead of failing with <code class="inline-code">EROFS</code>, while read-only <code class="inline-code">irlume config list</code> and <code class="inline-code">get</code> continue to inspect active settings.
+          </p>
 
           <h2 id="greetd">greetd, Hyprland, and keyring unlock</h2>
           <p>
@@ -211,7 +214,7 @@ irlume doctor</code></pre>
               <a class="related-guide-link" href="../desktops/">Desktops &amp; Bitwarden</a>
               <a class="related-guide-link" href="../tpm-keyring/">TPM keyring unlock</a>
               <a class="related-guide-link" href="../../hardware/">Validated IR cameras</a>
-              <a class="related-guide-link" href="../../compare/">Compare 7 Linux tools</a>
+              <a class="related-guide-link" href="../../compare/">Compare 9 Linux tools</a>
             </div>
           </div>
 

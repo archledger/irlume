@@ -168,7 +168,7 @@ irlume[debug]: verify 'x' total 1843ms
 
 - Dim/dark routes add `match(fusion)`, `match(ir-fallback)`, `liveness(ir-only/dark)`, and `match(ir/dark)`.
 - Set `IRLUME_SEQUENTIAL_CAPTURE=1` on `irlumed` to force RGB-then-IR capture order while isolating a camera issue regardless of stored capture qualification.
-- Presence grace retries (`grace:` lines) run up to 15 s for login/lock and 10 s for short privileged services (overridden by `IRLUME_GRACE_MS` `0` to `60000`, where `0` is one-shot; out-of-range values fall back to defaults). Only presence-class issues retry; hard spoof and below-threshold rejections settle immediately.
+- Presence grace retries (`grace:` lines) run up to 15 s for login/lock and 10 s for short privileged services (promoted to 15 s when `privileged_grouped_pad_evidence` runs grouped or concurrent PAD). Override with `IRLUME_GRACE_MS` or `grace_ms` in `/etc/irlume/settings.conf` (`IRLUME_GRACE_MS` > `settings.conf` `grace_ms` > defaults; `0` to `60000` ms, where `0` is one-shot and also disables the first-frame startup watchdog; out-of-range or unparseable values fall back to built-in per-service defaults). Only presence-class issues retry; hard spoof and below-threshold rejections settle immediately.
 - Grouped expiry or incomplete RGB PAD vote expiry reports `timed out` ("authentication timed out; use your password") while retaining measurements on the debug `attempt:` line. Missing/failed required PAD evidence or unmeasurable IR exposure reports `unavailable` ("face authentication unavailable; use your password"). Both count as terminal refusals.
 
 ## Exercising PAM locally (`pamtester`)

@@ -7,174 +7,142 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
-- Add `cameras.d` schema v3 `[capture].preferred_rgb_blc` (`"boost"`, `"keep"`,
-  or `"zero"` under strict `deny_unknown_fields` and ADR-0023 section 8
-  `artifact_sha256` evidence gating; rejected in schema v1/v2; `schema_version >= 4`
-  ignored cleanly as future data at `info`) and register `profile_rgb_blc`
-  (`IRLUME_PROFILE_RGB_BLC`, enum `auto | ignore`, default `auto`, live apply)
-  as the global rollback valve in `/etc/irlume/settings.conf` (23 registered
-  settings, 16 Camera Controls, 9 RGB Lighting with `[ Auto | Ignore ]`
-  segmented control in TUI **Camera Controls -> RGB Lighting**), wiring 5-tier
-  precedence (`rgb_blc=0` kill switch > `IRLUME_RGB_BLC_POLICY` >
+- Add a single typed `/etc/irlume/settings.conf` registry
+  (`irlume-common::settings`) covering all 23 registered settings (16 Camera
+  Controls: 9 RGB Lighting, 4 IR & Washout, 3 Hardware Policy; 7 Settings: 5
+  General & Security, 2 Performance & Cache) with atomic `remove_kv` /
+  `remove_kvs` helpers that preserve comments and unrelated keys while refusing
+  unreadable files and dangling symlinks; route live readers in `irlume-camera`,
+  `irlume-auth`, and `irlume-daemon` through the shared `IRLUME_*` env >
+  `settings.conf` > default precedence; add additive, non-secret
+  `Request::SettingsStatus` / `Response::SettingsStatus(SettingsSnapshot)`
+  daemon observation IPC (available during startup with automatic fallback on
+  older or unreachable daemons); and add the symmetric
+  `irlume config list|get|set|reset` CLI with `--section`, `--json` (Machine API
+  Contract 1), `--yes` security confirmation gates, `face_sensor_policy` gate
+  parity with `irlume auth sensor`, NixOS read-only symlink refusal,
+  env-override warnings, and restart guidance (`#1688`, `#1691`, `#1696`,
+  `#1698`).
+
+- Add full RGB backlight-compensation policy control, `cameras.d` schema v3 BLC
+  profiles, and RGB PAD (`liveness_vit`) diagnostics: register `rgb_blc`
+  (`IRLUME_RGB_BLC`, bool `1`/`0`, hard kill switch where `0` forces `keep`
+  with zero V4L2 BLC ioctls during RGB sessions even with debug logging
+  enabled), `rgb_blc_policy` (`IRLUME_RGB_BLC_POLICY`, enum
+  `auto | boost | keep | zero`, default `auto`, live apply, rejecting `off` /
+  `0` / `1` so `rgb_blc=off` never inverts between `keep` and `zero`), and
+  `profile_rgb_blc` (`IRLUME_PROFILE_RGB_BLC`, enum `auto | ignore`, default
+  `auto`, live apply) alongside `cameras.d` schema v3
+  `[capture].preferred_rgb_blc` (`"boost"`, `"keep"`, or `"zero"` under strict
+  `deny_unknown_fields` and ADR-0023 §8 `artifact_sha256` evidence gating;
+  rejected in v1/v2; `schema_version >= 4` ignored cleanly at `info`), wiring
+  5-tier precedence (`rgb_blc=0` kill switch > `IRLUME_RGB_BLC_POLICY` >
   `settings.conf rgb_blc_policy` > `cameras.d` v3 `preferred_rgb_blc` when
-  `profile_rgb_blc=auto` > compiled `auto`) and honest
-  `cameras.d profile preferred_rgb_blc=keep` provenance into `apply_blc`, and
-  extending `irlume doctor` (`camera-profiles`) and TUI Diagnostics to surface
-  schema v3 counts and active vs suppressed `preferred_rgb_blc` sources
-  (ADR-0023 amendment 2026-12-26).
+  `profile_rgb_blc=auto` > compiled `auto`), a mutation-gated closed-loop
+  `RgbBlcSettleTracker` (`0 ms` overhead when hardware is untouched; inspects
+  the last 3 `AE_WARMUP` frames and drains up to 6 extra frames / bounded
+  `300 ms` deadline when still ramping), a read-only `rgb_controls` pre-tuning
+  V4L2 snapshot in `IRLUME_LOG=debug` (with unified `camera_text`-sanitized
+  control guard/restore tracing) and additive `CameraRoleDiagnostic` fields in
+  `irlume camera diagnostics` (`--json`, `--concurrent`, `--compare-formats`,
+  and compact human output), `camera-profiles` doctor and TUI Diagnostics
+  reporting of schema v3 counts and active vs suppressed `preferred_rgb_blc`
+  sources, `--single-stream` / `--warmup <N>` / `--blc <auto|boost|keep|zero>`
+  diagnostic flags and sharpness/luma metrics in `rgb_burst_dump`, and RGB PAD
+  dim-room / front-lit tuning guidance in `docs/user/DEBUGGING.md` (ADR-0023
+  amendment 2026-12-26, `#1672`, `#1673`, `#1674`, `#1675`, `#1684`, `#1696`,
+  `#1698`).
 
-- Register `rgb_blc_policy` (`IRLUME_RGB_BLC_POLICY`, enum
-  `auto | boost | keep | zero`, default `auto`, live apply) in the typed
-  `/etc/irlume/settings.conf` registry (22 keys total) while keeping `rgb_blc`
-  (`IRLUME_RGB_BLC`, bool `1`/`0`) unchanged in Machine API Contract 1 as the
-  hard kill switch (`rgb_blc=0` forces `keep` with zero V4L2 BLC ioctls during
-  RGB sessions, even with debug logging enabled),
-  rejecting `off` (and `0`/`1`) on `rgb_blc_policy` so `rgb_blc=off` can never
-  invert between `keep` and `zero`, exposing the `[ Auto | Boost | Keep | Zero ]`
-  segmented control in TUI **Camera Controls -> RGB Lighting**, adding a
-  mutation-gated closed-loop RGB BLC settle tracker (`RgbBlcSettleTracker`:
-  `0 ms` overhead when hardware is untouched; inspects the last 3 `AE_WARMUP`
-  frames and drains up to 6 extra frames / bounded `300 ms` deadline when still
-  ramping), and adding backwards-compatible `--single-stream`, `--warmup <N>`,
-  and `--blc <auto|boost|keep|zero>` diagnostic flags with pre-/post-`STREAMON`
-  BLC read-back, best-effort `blc_restore` outcome reporting, and per-frame
-  center-crop luma, contrast, and 3x3 Laplacian sharpness metrics to
-  `rgb_burst_dump` (#1672).
-
-- Upgrade `irlume tui` with wide master-detail Inspector panes, zero-jank in-TUI
-  sheets, a 2x-resolution viewfinder, in-TUI auth coaching, fuzzy Command
-  Palette, and guided enrollment stepper:
-  - Add a shared scrollable 2-column hanging-indent `InspectorPane` widget
-    (mouse wheel scrolling, `Alt+Up`/`Alt+Down`, draggable vertical scrollbar,
-    1-column breathing gutter before the draggable split divider) wired into
-    wide-viewport master-detail splits on **Overview** (System summary & Recent
-    sign-ins while preserving the full-width Last Attempt banner), **Faces**
-    (Profile / Camera / Scan Inspector with 6-segment visual pose-coverage
-    heatbars `░▒▓█` + `N/6`, `NO_COLOR`-safe), **Login & Apps** (off-thread
-    read-only **Live PAM plan preview** via `pamwire::preview_plan_with_wants()`
-    alongside the fail-safe password fallback guarantee), **Cameras** (per-camera capture
-    latency `Sparkline` + `avg N ms` derived passively from retained
-    `LastAttempts` records), and **Diagnostics** (scrollable right-hand details
-    column).
-  - Add elevated in-TUI sheets clamped inside `modal_bounds` with drop shadows
-    and `[×]`/`Esc` dismissal under `crates/irlume-cli/src/tui/sheets/`:
-    `DoctorSheet` (Diagnostics `[d]` running passive camera-free `irlume doctor`
-    checks off-thread without opening `/dev/video*`, with `All`/`Fail`/`Warn`
-    filter chips, expandable remediation, and `[y]` gated OSC 52 copy fix
-    command; `[D]` remains confirmed root CLI handoff), `CameraDiagSheet` (Cameras `[d]`, `Ctrl+K`, and `F2` human
-    `camera diagnostics` routed through `ConfirmAct` disclosing camera open and
-    best-effort temporary session control restoration, guarded by active
-    capture checks, rendering side-by-side RGB/IR negotiated format, delivered
-    FPS gauges, startup/AE warmup, skew, pre-tuning RGB controls, and
-    rate-floor verdict while keeping `F2` `--concurrent` and
-    `--compare-formats` CLI routes), `SupportReportSheet` (Diagnostics `[s]`
-    async progress-to-result sheet showing saved `~/...` path, `[y]` copy path,
-    and scrollable share-safe preview), and `LogsDrawer` (Diagnostics `[w]`
-    off-thread `journalctl` stream bounded to 500 lines with
-    `All`/`ERR`/`WARN`/`INFO` pills, `/` inline filter, `Space` pause/follow,
-    `[y]` copy line, race-free child reaping on close/drop, and confirmed `[S]`
-    `sudo` handoff offered only on permission denied).
-  - Upgrade `FramingViewfinder` with a 2x-resolution `Canvas`
-    (`Marker::HalfBlock` in color, `Marker::Braille` under `NO_COLOR=1` and
-    `--high-contrast`, text-only on compact viewports and
-    `IRLUME_REDUCE_MOTION=1`), qualitative **Framing / Light / IR** `LineGauge`
-    telemetry strip, and dual-styled scan progress gauge + step dots (strictly
-    qualitative; never shows match scores, similarity values, PAD
-    probabilities, or numeric thresholds).
-  - Add the in-TUI `AuthTestSheet` (Faces `[t]`, `Ctrl+K`, and `F2`
-    "Test authentication for this account") backed by cancellable tier-aware
-    `Request::VerifyTest` (`verify_with_detailed_guidance_cancellable`),
-    confirming camera open, reusing `FramingViewfinder`, live 8-state
-    `AuthGuidance` badges, elapsed timer, `Esc` cancellation, and plain-word
-    verdict/reason while keeping `[i]` RGB recognition test compatible.
-  - Upgrade the `Ctrl+K` Command Palette with a zero-dependency fuzzy
-    subsequence scorer, highlighted match character spans, grouped categories
-    (`Recent`, `Sheets & Actions`, `Screens`, `Camera Controls`, `Preferences`),
-    right-aligned shortcut and `in-TUI`/`sudo`/`camera` badges, live `N / M`
-    count, draggable scrollbar, 2-line preview footer, and entries for all new
-    sheets; add the unified `WizardModal` multi-step progress stepper
-    (`1. Name` -> `2. Frame` -> `3. Capture` -> `4. Done`) to guided
-    enrollment.
-
-- Upgrade `irlume tui` input responsiveness, desktop mouse ergonomics, and CLI
-  parity:
-  - Add a modifier-aware global keyboard engine (`Ctrl+F` / `/` inline list
-    filter bar on Diagnostics, Cameras, Faces, Camera Controls, and
-    Preferences; `Ctrl+R` page refresh; `Ctrl+L` full-height Session history;
-    `Ctrl+Q` quit; `Alt+Left` / `Alt+Right` 32-entry screen navigation history
-    skipping hidden sections; `Shift+Tab` reverse navigation; `Shift+F10` /
-    `Alt+Enter` / `Menu` keyboard context popover), RAII-guarded terminal
-    protocol management (mouse capture, bracketed paste, `EnableFocusChange`
-    border dimming + focus-return live refresh, and capability-gated Kitty
-    keyboard `DISAMBIGUATE_ESCAPE_CODES` skipped on
-    `dumb`/`linux`/`vt*`/`TMUX`/`STY`, plus skipping bare OSC 11 probing inside
-    `TMUX`/`STY`).
-  - Replace the blocking 10-second post-suspend daemon reconnect sleep loop
-    with immediate TUI return and a non-blocking off-thread `Worker::Reconnect`
-    sweep (`Reconnecting to irlumed…`) plus active-only adaptive event-loop
-    tick timing (`66 ms` active / `150 ms` reduced motion / `250 ms` idle).
-  - Add a zero-dependency cursor-aware `TextInput` widget (`Left`/`Right`/
-    `Home`/`End`, `Ctrl+Left`/`Ctrl+Right` word navigation, `Backspace`/
-    `Delete`, `Ctrl+A`/`Ctrl+E`/`Ctrl+W`/`Ctrl+U`, mouse click-to-place
-    cursor, horizontal scrolling, control/bidi sanitization, bracketed paste)
-    wired across text modals (preserving masked `[Tab] Show/Hide` and zeroize),
-    `F2` More actions, `Ctrl+K` Command Palette, and the inline `/` filter bar.
-  - Add draggable vertical scrollbars on scrollable pages, dialogs, `F2` More
-    actions (plus `PgUp`/`PgDn`/`Home`/`End` pagination and live `N / M` match
-    counter), Session history, and Camera Controls; live draggable wide
-    master-detail split dividers clamped to `35..=70%`, persisted in `tui.toml`
-    as `split_ratio_pct`, with double-click reset; right-click and `Shift+F10` /
-    `Alt+Enter` context popovers on Faces, Cameras, Diagnostics, and Login &
-    Apps (all mutating/camera-opening items routed through confirmations, plus
-    safe gated OSC 52 CLI copy); and exact wrapped multi-line inline click
-    hitboxes on narrow `80x24` / `90x24` viewports.
-  - Add quit-while-running confirmation for active daemon tasks and guided
-    enrollment, Diagnostics on-page action rows for `a` (TPM Diagnostics),
-    `T` (Record 60s Trace), and `t` (Toggle Debug Logs with live ON/OFF state),
-    updated `?` Help layout, simulated-clock routing hygiene, and retirement of
-    the unused legacy `SC_DONE` screen.
-  - Add CLI parity for ADR-0045 camera diagnostics (`F2` human-readable
-    `camera diagnostics`, `--concurrent`, `--compare-formats`), off-thread
-    passive `camera-profiles` policy checks, Lenovo SMBIOS camera privacy
-    shutter guidance, and passive MIPI/ISP/IPU pipeline advisories when UVC
-    inventory is empty; Faces `[R]` generational scan refresh
-    (`Request::RefreshScan`); Cameras `[a]` secondary camera enrollment
-    (`enroll --add-camera`); and `F2` entries for `auth backend status`,
-    `auth backend preflight litert`, `trace summary`, `trace analyze`,
-    `split list`, `split status`, and confirmed `profiles delete --all`.
-
-- Add RGB PAD (`liveness_vit`) false-spoof and dim-room / front-lit camera
-  tuning troubleshooting guidance to `docs/user/DEBUGGING.md` (covering
-  `pad-vit: p_spoof` and `attempt:` debug logging, idle V4L2 control checks,
-  `IRLUME_RGB_BLC=0`, `IRLUME_RGB_FIXED_FRAMERATE=0`, `IRLUME_MODEL_CACHE=0`,
-  and the ADR-0013 / ADR-0019 fail-closed meaning of `IRLUME_PAD_VIT=0`) and
-  clarify the `IRLUME_RGB_BLC` and `IRLUME_RGB_FIXED_FRAMERATE` entries in
-  `docs/reference/CONFIGURATION.md` (#1672).
-
-- Register `ir_face_roi_proactive` (`IRLUME_IR_FACE_ROI_PROACTIVE`, default `1`,
-  live apply) in the typed `/etc/irlume/settings.conf` registry (21 keys total),
-  route `irlume-auth` proactive Round-1 Face-AE ROI gating through the shared
-  `IRLUME_IR_FACE_ROI_PROACTIVE` > `settings.conf` > default reader combined
-  with master `ir_face_roi`, and expose it in `irlume config` (CLI and Machine
-  API Contract 1) and TUI **Camera Controls -> IR & Washout** (ADR-0048
-  proactive amendment).
+- Launch the full `irlume.org` documentation hub, zero-telemetry static search,
+  GEO discovery files, setup guides, research hub, and 9-tool comparison matrix
+  (`#1679`, `#1682`, `#1697`): add `/docs/` with local search
+  (`search-index.js`, `search.js`), `/reference/`, `/troubleshooting/`, `/faq/`,
+  `/security/`, `/privacy/`, RFC 9116 `/.well-known/security.txt`, `/releases/`
+  plus Atom `/feed.xml`, `/research/` (IR photo spoofing, telemetry-free ONNX
+  Runtime, safe UVC MS-XU IR emitters, and TPM 2.0 sealing and FDE), six
+  distro/migration guides (`/guides/{fedora,arch,ubuntu,nixos,desktops,howdy-migration}/`),
+  `/compare/` comparing 9 active Linux face authentication tools (irlume,
+  Howdy, Gaze, Facelock v0.3.0, Ward v0.15.0, Visage, Biopass, Winky, and
+  authFace) alongside Wayland locker (`hyprlock`, `swaylock`, `gtklock`,
+  `waylock`, Omarchy) and measured hardware family notes, plus `llms.txt`,
+  `llms-full.txt`, static IndexNow verification, and automated post-deploy
+  IndexNow notification (`.github/workflows/indexnow.yml`,
+  `scripts/ci/notify-indexnow.py`).
 
 - Add the **Camera Controls** screen (`0`, `--page camera-controls`, `[o]` from
   Cameras) and upgrade **Preferences** (`8`, `--page settings`) in `irlume tui`
   using the shared `irlume-common::settings` registry and background daemon
-  `SettingsStatus` observation: dynamically render all 20 registered settings
-  (plus forward-compatible daemon keys on both Camera Controls and Preferences)
-  with clickable category sub-tabs, vertical scrollbars, inline toggle pills
-  and segmented controls, source and restart badges, a wide-viewport right-side
-  Inspector (with compact inline details at `90x24` and `80x24`), an on-demand
-  live RGB V4L2 controls snapshot (`[p] Inspect V4L2`, confirmed camera
-  diagnostics that briefly opens the camera and restores temporary session
-  controls on close, best-effort; does not write persistent config), NixOS read-only symlink
-  and inline `Restart irlumed` (`sudo systemctl restart irlumed`) banners,
-  local vs daemon `IRLUME_*` override guards, elevated shadow security/reset
-  confirmation modals delegating exclusively to `sudo irlume config set` /
-  `reset`, a `Ctrl+K` Command Palette shadow modal, and a right-click setting
-  Context Menu with safe OSC 52 CLI copy.
+  `SettingsStatus` observation: dynamically render all 23 registered settings
+  (16 Camera Controls including 9 RGB Lighting, plus 7 Settings and
+  forward-compatible daemon keys) with clickable category sub-tabs, vertical
+  scrollbars, inline toggle pills and segmented controls
+  (`[ Auto | Boost | Keep | Zero ]`, `[ Auto | Ignore ]`,
+  `[ Auto | RGB-first | Parallel ]`), source and restart badges, wide-viewport
+  Inspectors (with compact inline details at `90x24` and `80x24`), on-demand
+  live RGB V4L2 control snapshots (`[p] Inspect V4L2`, confirmed camera
+  diagnostics restoring temporary session controls best-effort on close),
+  NixOS read-only symlink and inline `Restart irlumed` banners, local vs daemon
+  `IRLUME_*` override guards, right-click setting Context Menus with safe OSC
+  52 CLI copy, and elevated confirmation modals delegating exclusively to
+  `sudo irlume config set` / `reset` (`#1690`, `#1691`, `#1696`, `#1698`).
+
+- Upgrade `irlume tui` with wide master-detail Inspectors, zero-jank in-TUI
+  sheets, a 2x-resolution viewfinder, in-TUI auth coaching, a fuzzy Command
+  Palette, and a guided enrollment stepper (`#1693`): add a shared scrollable
+  2-column hanging-indent `InspectorPane` wired into wide-viewport splits on
+  **Overview** (System summary & Recent sign-ins while preserving the
+  full-width Last Attempt banner), **Faces** (Profile / Camera / Scan Inspector
+  with 6-segment `NO_COLOR`-safe pose-coverage heatbars `░▒▓█` + `N/6`),
+  **Login & Apps** (off-thread read-only Live PAM plan preview), **Cameras**
+  (passive per-camera capture latency `Sparkline` + `avg N ms`), and
+  **Diagnostics**; add elevated `modal_bounds`-clamped sheets with drop shadows
+  (`DoctorSheet`, `CameraDiagSheet`, `SupportReportSheet`, `LogsDrawer`, and
+  cancellable tier-aware `AuthTestSheet` backed by `Request::VerifyTest`);
+  upgrade `FramingViewfinder` with a 2x-resolution `Canvas`
+  (`Marker::HalfBlock` in color, `Marker::Braille` under `NO_COLOR=1` and
+  `--high-contrast`, text-only on compact viewports and
+  `IRLUME_REDUCE_MOTION=1`), qualitative **Framing / Light / IR** `LineGauge`
+  telemetry, and a 4-step `WizardModal` enrollment stepper (`1. Name` ->
+  `2. Frame` -> `3. Capture` -> `4. Done`); and upgrade `Ctrl+K` Command
+  Palette with zero-dependency fuzzy subsequence scoring, highlighted match
+  spans, grouped categories (`Recent`, `Sheets & Actions`, `Screens`,
+  `Camera Controls`, `Preferences`), shortcut and `in-TUI`/`sudo`/`camera`
+  badges, live `N / M` count, draggable scrollbar, and 2-line preview footer.
+
+- Upgrade `irlume tui` input responsiveness, desktop mouse ergonomics, and CLI
+  parity (`#1692`): add a modifier-aware global keyboard engine (`Ctrl+F` / `/`
+  inline list filter bar, `Ctrl+R` page refresh, `Ctrl+L` Session history,
+  `Ctrl+Q` quit, `Alt+Left` / `Alt+Right` 32-entry screen history, `Shift+Tab`,
+  and `Shift+F10` / `Alt+Enter` / `Menu` context popovers), RAII-guarded
+  terminal protocol management (mouse capture, bracketed paste,
+  `EnableFocusChange` dimming + focus-return refresh, capability-gated Kitty
+  keyboard `DISAMBIGUATE_ESCAPE_CODES`, and skipping bare OSC 11 inside
+  `TMUX`/`STY`), non-blocking off-thread `Worker::Reconnect` sweeps with
+  adaptive event-loop ticks (`66 ms` active / `150 ms` reduced motion /
+  `250 ms` idle), a cursor-aware `TextInput` widget across modals/palettes/
+  filters, draggable vertical scrollbars and wide master-detail split dividers
+  clamped to `35..=70%` (persisted in `tui.toml` as `split_ratio_pct`,
+  double-click to reset), right-click context popovers, wrapped narrow-viewport
+  hitboxes, quit-while-running confirmation, Diagnostics action rows (`a`/`T`/
+  `t`), retirement of legacy `SC_DONE`, and CLI parity for ADR-0045 camera
+  diagnostics, passive `camera-profiles`, Lenovo SMBIOS shutter guidance,
+  passive MIPI/ISP advisories, Faces `[R]` scan refresh
+  (`Request::RefreshScan`), Cameras `[a]` secondary camera enrollment, and `F2`
+  routes (`auth backend status`/`preflight litert`, `trace summary`/`analyze`,
+  `split list`/`status`, and confirmed `profiles delete --all`).
+
+- Add adaptive TUI theming, modal elevation, and stacked toasts in
+  `irlume tui`: add a startup DA1-fenced OSC 11 background polarity probe with
+  `$COLORFGBG` fallback (skipped under `NO_COLOR=1`, `--high-contrast`, SSH
+  sessions, non-TTY streams, 16-color terminals, and
+  `TERM=dumb`/`linux`/`vt*`) selecting WCAG AA dark or light palettes on
+  TrueColor/256-color terminals while preserving `Color::Reset` under
+  `NO_COLOR=1` and 16-color terminals, add `--high-contrast` and `tui.toml`
+  `high_contrast = true`, upgrade modals with dimmed scrims, overlay drop
+  shadows, and height clamping above `Session activity`, replace single-toast
+  overlays with a three-card stack anchored inside the main pane, add vertical
+  list scrollbars on `Cameras` and `Faces`, and use calm elevated selection
+  surfaces with a `▎` accent bar (ADR-0030, `#1686`).
 
 - Add SunplusIT `400x400` `YUYV` to `340x340` `L8` IR center cropping for
   fd-verified `uvcvideo` cameras (`04f2:{b5ac,b5cf,b613,b615}` and
@@ -192,57 +160,23 @@ All notable changes to irlume are documented here. This project adheres to
   `split_capture::frame_contract_fault`, and inverting `IrMetadataCrop` back
   to raw `400x400` sensor coordinates when fitting or applying persisted
   `IrToRgbRegistration` matrices across upgrades and
-  `IRLUME_IR_SUNPLUS_CROP=0` rollbacks.
+  `IRLUME_IR_SUNPLUS_CROP=0` rollbacks (`#1689`).
 
 - Add proactive Round-1 native-IR UVC 1.50 Face-AE ROI for managed concurrent
-  authentication and `Request::VerifyTest` (`IRLUME_IR_FACE_ROI_PROACTIVE=0`
-  rollback valve, alongside master `IRLUME_IR_FACE_ROI=0`): on a clean
-  `RgbPadPending` Round 1 with passing IR PAD, single native-IR face in
-  `[0.12, 0.75]` `face_frac`, and raw clipping `<= 10%`, issue one
-  fire-and-forget `CT_REGION_OF_INTEREST` write between Round 1 and Round 2
-  without settling or clearing Vote 1, retained probes, or speculative state,
-  while allowing a subsequent clipped Round 2 to settle cleanly without
-  falsely tripping `roi_circuit_breaker=noop` (reusing the applied box via
-  `SettleExisting` + `refresh_pending_roi_settle_bbox` when within deadband
-  or re-aiming Write #2 when shifted), and add additive schema-8
-  `proactive: true` rendering (`Applied (proactive)`) in `irlume trace
-  summary` (ADR-0048 §1, §7, §8 proactive amendment, #1399).
-
-- Add a single typed `/etc/irlume/settings.conf` registry
-  (`irlume-common::settings`) covering the 20 shipped camera-control,
-  security, grace-window, and model-cache settings with atomic `remove_kv` /
-  `remove_kvs` helpers that preserve comments and unrelated keys while
-  refusing unreadable files and dangling symlinks; route live readers in
-  `irlume-camera`, `irlume-auth`, and `irlume-daemon` through the shared
-  `IRLUME_*` env > `settings.conf` > default precedence; add additive,
-  non-secret `Request::SettingsStatus` /
-  `Response::SettingsStatus(SettingsSnapshot)` daemon observation IPC
-  (available during startup with automatic fallback on older or unreachable
-  daemons); and add the symmetric `irlume config list|get|set|reset` CLI with
-  `--section`, `--json` (Machine API Contract 1), `--yes` security
-  confirmation gates, `face_sensor_policy` gate parity with `irlume auth
-  sensor`, NixOS read-only symlink refusal, env-override warnings, and
-  restart guidance.
-
-- Add adaptive TUI theming, modal elevation, and stacked toasts in
-  `irlume tui`: add a startup DA1-fenced OSC 11 background polarity probe
-  with `$COLORFGBG` fallback (skipped under `NO_COLOR=1`, `--high-contrast`,
-  SSH sessions, non-TTY streams, 16-color terminals, and
-  `TERM=dumb`/`linux`/`vt*`) selecting WCAG AA dark or light palettes on
-  TrueColor/256-color terminals while preserving `Color::Reset` under
-  `NO_COLOR=1` and 16-color terminals, add `--high-contrast` and `tui.toml`
-  `high_contrast = true`, upgrade modals with dimmed scrims, overlay drop
-  shadows, and height clamping above `Session activity`, replace single-toast
-  overlays with a three-card stack anchored inside the main pane, add
-  vertical list scrollbars on `Cameras` and `Faces`, and use calm elevated
-  selection surfaces with a `▎` accent bar (ADR-0030).
-
-- Surface strictly additive, share-safe pre-tuning `rgb_controls` snapshots on
-  `CameraRoleDiagnostic` in `irlume camera diagnostics` (`--json`,
-  `--concurrent`, `--compare-formats`, and compact single-line human output),
-  probing the seven tuned RGB V4L2 controls read-only before session control
-  writes and updating `schemas/machine-api-v1.schema.json`,
-  `docs/reference/MACHINE-API.md`, and `docs/reference/SCHEMAS.md` (#1672).
+  authentication and `Request::VerifyTest`, backed by the registered
+  `ir_face_roi_proactive` setting (`IRLUME_IR_FACE_ROI_PROACTIVE`, default `1`,
+  live apply, combined with master `ir_face_roi` and exposed in `irlume config`
+  and TUI **Camera Controls -> IR & Washout**): on a clean `RgbPadPending`
+  Round 1 with passing IR PAD, single native-IR face in `[0.12, 0.75]`
+  `face_frac`, and raw clipping `<= 10%`, issue one fire-and-forget
+  `CT_REGION_OF_INTEREST` write between Round 1 and Round 2 without settling or
+  clearing Vote 1, retained probes, or speculative state, while allowing a
+  subsequent clipped Round 2 to settle cleanly without falsely tripping
+  `roi_circuit_breaker=noop` (reusing the applied box via `SettleExisting` +
+  `refresh_pending_roi_settle_bbox` when within deadband or re-aiming Write #2
+  when shifted), and add additive schema-8 `proactive: true` rendering
+  (`Applied (proactive)`) in `irlume trace summary` (ADR-0048 §1, §7, §8
+  proactive amendment, `#1399`, `#1687`, `#1691`).
 
 - Add Realtek `340x374` to `340x340` native 8-bit greyscale IR trailing
   metadata-row stripping for fd-verified
@@ -258,7 +192,7 @@ All notable changes to irlume are documented here. This project adheres to
   `IrMetadataCrop` provenance checked fail-closed by `Frame` construction and
   `split_capture::frame_contract_fault` and inverted back to raw `340x374`
   sensor coordinates when fitting or applying persisted `IrToRgbRegistration`
-  matrices across upgrades and `IRLUME_IR_REALTEK_CROP=0` rollbacks.
+  matrices across upgrades and `IRLUME_IR_REALTEK_CROP=0` rollbacks (`#1680`).
 
 - Add ergonomic ADR-0032 split-pair discovery, guided authorization, and TUI
   visibility: add passive `split_pair_candidate_hint()` in `irlume-camera`
@@ -269,21 +203,8 @@ All notable changes to irlume are documented here. This project adheres to
   the existing `SplitMutationGuard` / `AddSplitAuthorization` RPC with
   explicit administrator confirmation and zero silent guard refresh (keeping
   `irlume split add` intact for scripted use), and surface read-only
-  daemon-reported `split_trust` status on the TUI `Cameras` view (#1030).
-
-- Add a read-only `rgb_controls` V4L2 snapshot module (`probe_rgb_controls`,
-  `format_rgb_control_snapshot`) logged once under `IRLUME_LOG=debug` before
-  RGB session tuning (zero V4L2 ioctls and zero allocations when debug tracing
-  is off), and extend `camera_text`-sanitized `dlog!` transition tracing to
-  all remaining RGB and IR V4L2 control guards and restores using accurate
-  write-accepted semantics (#1672).
-
-- Add an `IRLUME_RGB_BLC=0` rollback valve and `IRLUME_LOG=debug` trace
-  messages for `V4L2_CID_BACKLIGHT_COMPENSATION` tuning in RGB sessions,
-  leaving the control completely untouched with zero V4L2 ioctls when
-  disabled and logging skipped, applied, already-at-target, write-failed,
-  unconfirmed-undo, and restore-write transitions when debug tracing is enabled
-  (#1672).
+  daemon-reported `split_trust` status on the TUI `Cameras` view (`#1030`,
+  `#1685`).
 
 - Expand passive, read-only MIPI/ISP camera census detection across Intel,
   AMD, Qualcomm, and USBIO/LJCA platforms: add the four remaining verified
@@ -299,7 +220,7 @@ All notable changes to irlume are documented here. This project adheres to
   (`"class": "mipi_isp"`, optional `"platform"` in
   `schemas/machine-api-v1.schema.json` and `docs/reference/MACHINE-API.md`),
   and classify non-USB `amd_isp_capture` capture nodes as unsupported
-  `mipi_isp` instead of the UVC RGB convenience tier.
+  `mipi_isp` instead of the UVC RGB convenience tier (`#1671`).
 
 - Add safe hardware interoperability upgrades for vendor IR emitters and
   privacy shutters: descriptor-checked fallback in `irlume ir-setup` and
@@ -314,8 +235,8 @@ All notable changes to irlume are documented here. This project adheres to
   IR streams (`IRLUME_IR_FACEAUTH_REARM=0` rollback valve), and read-only
   passive Lenovo SMBIOS Type 11 camera shutter detection
   (`CAM_ST_NO`/`ME`/`EL`/`EA`, with matching AppArmor read rules) surfacing
-  advisory guidance in `irlume doctor` and `Error::PrivacyShutter` without
-  relaxing live `V4L2_CID_PRIVACY` checks.
+  advisory guidance in `sudo irlume doctor` and `Error::PrivacyShutter` without
+  relaxing live `V4L2_CID_PRIVACY` checks (`#1670`).
 
 - Add additive `startup_ms`, `ae_warmup_frames`, and `ae_warmup_ms` timing
   fields to `CameraStreamRateEvidence` (`irlume camera diagnostics` human output,
@@ -327,18 +248,18 @@ All notable changes to irlume are documented here. This project adheres to
   fleet qualification helper verifying fd-bound camera continuity across
   paired `YUYV` and `MJPG` captures and reporting startup/warmup latency,
   `PadVit` `p_spoof` drift, and cross-format ArcFace cosine similarity in a
-  share-safe summary (ADR-0045 §4, Phase 2, #1399).
+  share-safe summary (ADR-0045 §4, Phase 2, `#1399`, `#1668`).
 
-- Add the `IRLUME_PROFILE_RGB_FORMAT=0` rollback valve for ADR-0023 schema v2
-  `[capture].preferred_rgb_format` (falling through cleanly to automatic USB 2.0
-  `NV12` selection and the compiled `[YUYV, NV12, MJPG]` order while leaving
-  explicit `--rgb-format` overrides unaffected), passive `camera-profiles`
-  reporting in `irlume doctor` and `irlume doctor --json` (loaded v1/v2 counts,
-  ignored-file reasons, and RGB format preference source), actionable
-  `sudo irlume camera-tune` re-qualification guidance for `ContextChanged`
-  capture-mode reports, and an offline `yuyv_to_rgb` vs `mjpg_to_rgb` RGB
-  channel-order and full-range BT.601 parity unit test (ADR-0023 §8, ADR-0045
-  Phase 2).
+- Add the `IRLUME_PROFILE_RGB_FORMAT` (`0` / `ignore`, `profile_rgb_format`)
+  rollback valve for ADR-0023 schema v2 `[capture].preferred_rgb_format`
+  (falling through cleanly to automatic USB 2.0 `NV12` selection and the
+  compiled `[YUYV, NV12, MJPG]` order while leaving explicit `--rgb-format`
+  overrides unaffected), passive `camera-profiles` reporting in `irlume doctor`
+  and `irlume doctor --json` (loaded v1/v2/v3 counts, ignored-file reasons, and
+  RGB format preference source), actionable `sudo irlume camera-tune`
+  re-qualification guidance for `ContextChanged` capture-schedule reports, and
+  an offline `yuyv_to_rgb` vs `mjpg_to_rgb` RGB channel-order and full-range
+  BT.601 parity unit test (ADR-0023 §8, ADR-0045 Phase 2, `#1666`).
 
 - Add trace schema 8 ADR-0048 Face-AE ROI observability (`ir_face_roi`
   share-safe outcome event with optional settle frame counts and
@@ -347,18 +268,15 @@ All notable changes to irlume are documented here. This project adheres to
   `irlume trace analyze` ignores `ir_face_roi` outcome events and includes
   `IrFaceRoiSettle` in `stage_union_us` (a containing or merged timing block
   may hide the `IrFaceRoiSettle` label), while omitting both cleanly for
-  schema 7 and older subscribers (ADR-0008, ADR-0048 §8).
+  schema 7 and older subscribers (ADR-0008, ADR-0048 §8, `#1664`).
 
 ### Changed
 
-- Expand the `irlume.org` comparison matrix to 9 active Linux face
-  authentication tools (adding primary-source-verified Facelock v0.3.0 and Ward
-  v0.15.0 alongside cross-links in `llms.txt`, `llms-full.txt`, and local docs
-  search), add Wayland locker (`hyprlock`, `swaylock`, `gtklock`, `waylock`,
-  Omarchy) and measured hardware family notes, automate post-deploy IndexNow
-  notification (`.github/workflows/indexnow.yml`, `scripts/ci/notify-indexnow.py`),
-  and align the remaining Polkit policy `<vendor_url>` entries to
-  `https://irlume.org/`.
+- Point repository entry points, Cargo workspace and member crate metadata,
+  packaging recipes (Arch, Fedora, Debian/PPA, Nix, `nix/package-kcm.nix`,
+  `nix/module.nix`), Polkit policy `<vendor_url>` entries, systemd unit
+  `Documentation=` fields, and `CITATION.cff` `url` to `https://irlume.org/`
+  while keeping VCS and release downloads pinned to GitHub (`#1678`, `#1697`).
 
 - Change default RGB backlight compensation tuning (`rgb_blc_policy=auto`) to
   boost `V4L2_CID_BACKLIGHT_COMPENSATION` up to `min(2, maximum)` only on
@@ -366,7 +284,7 @@ All notable changes to irlume are documented here. This project adheres to
   hardware `GET_DEF >= 1` (or out-of-range `GET_DEF` such as `0xDFFF`)
   untouched to prevent `1 -> 2` AE overshoot and per-session RAII settle churn,
   while guarding `rgb_blc_policy=zero` on `minimum == 0` with existing RAII
-  `BlcRestore` restore-on-drop semantics (#1672).
+  `BlcRestore` restore-on-drop semantics (`#1672`, `#1696`).
 
 - Retain the freshest validated post-AE-warmup RGB tail during the ADR-0048
   Face-AE ROI settle drain (`drain_pair_for_roi_settle`) via
@@ -377,7 +295,7 @@ All notable changes to irlume are documented here. This project adheres to
   slow concurrent RGB streams (`#1399`, `04f2:b6bf`) while keeping IR strictly
   non-retaining so Sample 2 captures a fresh post-settle IR burst and clearing
   both rings on entry and on any error, cancellation, privacy refusal, or
-  unwind (ADR-0048 §7, amendment 2026-12-25).
+  unwind (ADR-0048 §7, amendment 2026-12-25, `#1667`).
 
 - Exit the ADR-0048 Face-AE ROI settle drain (`drain_pair_for_roi_settle`)
   early on `Grey8` streams once raw face ROI clipping drops to `<= 5%` and luma
@@ -385,7 +303,7 @@ All notable changes to irlume are documented here. This project adheres to
   pipeline-lag floor (`4` `Lit` frames with `UVCM`, or `3` 3-frame windows
   without `UVCM`), failing closed to the existing `12` `Lit` / `24` IR /
   `1,200 ms` ceilings on non-`Grey8` formats, persistent clipping, or inverted
-  strobe metadata (ADR-0048 §7).
+  strobe metadata (ADR-0048 §7, `#1665`).
 
 ### Security
 
@@ -396,7 +314,7 @@ All notable changes to irlume are documented here. This project adheres to
   selectors untouched, extract the pure `#![forbid(unsafe_code)]` ONNX
   protobuf wire walker into `irlume_common::onnx_proto`, and add `cargo-fuzz`
   targets, seeds, and CI coverage for `smbios_shutter`, `onnx_proto`, and
-  `camera_profiles` (`#159`, ADR-0023, ADR-0047).
+  `camera_profiles` (`#159`, ADR-0023, ADR-0047, `#1683`).
 
 - Enforce a compile-time `#159` vendor UVC Extension Unit and USB DFU
   bootloader safety denylist (`irlume_camera::xu_safety`) across emitter
@@ -414,9 +332,18 @@ All notable changes to irlume are documented here. This project adheres to
   Logitech BRIO device-reset XU (`{FFE52D21-8030-4E2C-82D9-F587D00540BD}`)
   selector `0x11` while leaving Microsoft's camera-control XU and isolated
   emitter controls (`{52182091-...}` selector `0x02`, `{26B8105A-...}` selector
-  `0x0E`) unaffected (`#159`).
+  `0x0E`) unaffected (`#159`, `#1669`).
 
 ### Fixed
+
+- Add human-readable `startup-timed-out` error wording in KDE System Settings
+  (`kcm/src/ui/labels.js` with `pagetest` coverage), document `session-busy`
+  and `keyring-token-armed` in the `MACHINE-API.md` error table, update
+  `CONFIGURATION.md`, `TRACING.md`, `NIXOS.md`, and `irlume.org` reference,
+  troubleshooting, hardware, and 9-tool comparison pages for `settings.conf` /
+  TUI / MIPI-ISP / RGB PAD parity, and warn against dropping
+  `attach_disconnected` when enabling AppArmor complain mode in
+  `packaging/apparmor/` (`#1213`).
 
 - Align Fedora and Nix packaging license metadata with shipped components:
   declare the Fedora SPDX conjunction (`GPL-3.0-or-later AND Apache-2.0 AND
@@ -428,7 +355,7 @@ All notable changes to irlume are documented here. This project adheres to
   `THIRD-PARTY-NOTICES`) with `%license`, change `nix/package.nix` from
   `lib.licenses.gpl3Only` to `lib.licenses.gpl3Plus` to match `Cargo.toml`
   and `nix/package-kcm.nix`, and guard both in
-  `scripts/check-packaging-parity.sh`.
+  `scripts/check-packaging-parity.sh` (`#1699`).
 
 - Fix TUI CLI-parity drift and responsive `80x24`/`90x24` rendering in
   `irlume tui`: handle `startup-timed-out` and `declined` in `auth test`
@@ -436,14 +363,14 @@ All notable changes to irlume are documented here. This project adheres to
   `require_eyes_open`, off-thread `debug-tracing`, and off-thread AppArmor
   checks in `Diagnostics` and `Faces`, gate `ONNX Runtime: loaded` when
   `Backend::LiteRt` is active, reuse `PACKAGED_ORT_PATHS` and `doctor`
-  capture-mode formatting without leaking raw snake_case tokens, pass real
+  capture-schedule formatting without leaking raw snake_case tokens, pass real
   in-flight loading state to `source_status`, replace stale `open Repair`
   labels, render distinct empty vs filled styling on the enrollment progress
   bar, protect `Cameras` status columns at `90x24`/`80x24` and pin the
   `Overview` primary CTA at `80x24`, adapt footer keycaps without needless
   ellipsis, map `⚠` activity entries to `Warning`, replace the ambiguous `▣`
   added-camera glyph with single-width `▪`, and add non-color status glyphs
-  while removing green styling from unknown hardware states (ADR-0030).
+  while removing green styling from unknown hardware states (ADR-0030, `#1686`).
 
 - Allow `irlumed` read-only access to `/usr/share/irlume/cameras.d/` and
   `/usr/share/irlume/cameras.d/*.toml` in both AppArmor profiles
@@ -452,17 +379,17 @@ All notable changes to irlume are documented here. This project adheres to
   read shipped profiles while confined `irlumed` failed; add `cameras.d/`
   documentation, cross-distro packaging wiring (Debian, PPA, Fedora, Arch,
   Arch nightly, Nix, and `scripts/install-host.sh`), packaging parity checks,
-  and CI `cameras.d/*.toml` contract validation (ADR-0023, ADR-0045).
+  and CI `cameras.d/*.toml` contract validation (ADR-0023, ADR-0045, `#1677`).
 
 - Add human-readable KDE System Settings titles for the `camera-profiles`,
   `rgb-usb-streaming`, and `capture-blocked` doctor checks in
   `kcm/src/ui/labels.js`, with KCM test assertions and an automated CI parity
   gate against `docs/reference/MACHINE-API.md` and
-  `schemas/machine-api-v1.schema.json`.
+  `schemas/machine-api-v1.schema.json` (`#1676`).
 
 - Pin both offline Debian builds (`--offline` and `--litert-capable`) to the
   signed `0.20.0` Debian donor so they reuse ONNX Runtime 1.32.0 and all seven
-  `models-v2` weights without manual `liveness_vit.onnx` pre-seeding.
+  `models-v2` weights without manual `liveness_vit.onnx` pre-seeding (`#1663`).
 
 ## [0.20.0] - 2026-12-24
 

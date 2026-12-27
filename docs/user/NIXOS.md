@@ -112,6 +112,19 @@ Control keywords are compared case-insensitively with whitespace trimmed, matchi
 
 Because NixOS generates `/etc/pam.d` declaratively on rebuild, `irlume login enable` and `irlume login disable` refuse on NixOS (with or without `--apply`), and `irlume login reconcile` is a no-op. Add or remove services under `services.irlume.pam.services` and rebuild. `irlume login status` and `irlume doctor` still inspect your stacks and point to that option.
 
+## Managing `/etc/irlume/settings.conf`
+
+When `/etc/irlume/settings.conf` is a declaratively managed symlink into `/nix/store` or `/etc/static` (or is read-only on NixOS), `irlume config set` and `irlume config reset` (and TUI **Camera Controls** / **Preferences** edits) refuse cleanly instead of failing with `EROFS`. Manage `/etc/irlume/settings.conf` declaratively through `environment.etc."irlume/settings.conf"` in `configuration.nix` and rebuild:
+
+```nix
+environment.etc."irlume/settings.conf".text = ''
+  rgb_blc_policy=auto
+  forbid_external_cameras=1
+'';
+```
+
+Read-only inspection (`irlume config list`, `irlume config get <key>`, and `irlume doctor`) still reads the active daemon and file state normally. See [Configuration reference](../reference/CONFIGURATION.md#etcirlumesettingsconf-keys) for all 23 registered keys.
+
 ## Password-verified retry recovery
 
 The Nix package and module stage the root-only verifier at `/run/irlume-recovery/irlume-password-verify` (`0700` root dir, `0755` helper) on daemon start and clean it up on stop. `/etc/pam.d/irlume-retry-reset` is installed as a root-owned `0644` file. This satisfies `irlumed`'s ancestry checks without exempting `/nix/store` (`1775`).

@@ -23,11 +23,23 @@ WORK_DIR="$(mktemp -d)"
 chmod 0700 "$WORK_DIR"
 
 ORT=""
+CLI_TARGET_DIR=""
+CLI_TARGET=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ort)
             [[ $# -ge 2 ]] || { echo "missing value for --ort" >&2; exit 2; }
             ORT="$2"
+            shift 2
+            ;;
+        --target-dir)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "missing value for --target-dir" >&2; exit 2; }
+            CLI_TARGET_DIR="$2"
+            shift 2
+            ;;
+        --target)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "missing value for --target" >&2; exit 2; }
+            CLI_TARGET="$2"
             shift 2
             ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -39,9 +51,506 @@ done
 }
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-for b in irlumed irlume irlume-password-verify libpam_irlume_view.so; do
-    [[ ! -L "$REPO/target/release/$b" && -f "$REPO/target/release/$b" ]] || {
-        echo "missing or non-regular $REPO/target/release/$b; build first" >&2
+
+# Verify a single existing directory is real (not a symlink), owned by root, and
+# neither group-writable nor world-writable ((mode & 0022) == 0).
+verify_single_trusted_dir() {
+    local dir="$1" label="${2:-$1}" uid="" mode_oct="" mode_val=0
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo "refusing symlink or non-directory at $dir (required for $label)" >&2
+        exit 1
+    fi
+    uid="$(stat -c %u -- "$dir")" || {
+        echo "failed to stat owner of $dir" >&2
+        exit 1
+    }
+    mode_oct="$(stat -c %a -- "$dir")" || {
+        echo "failed to stat mode of $dir" >&2
+        exit 1
+    }
+    mode_val=$((8#$mode_oct))
+    if (( uid != 0 )); then
+        echo "refusing non-root-owned directory $dir (uid $uid, mode $mode_oct; required for $label)" >&2
+        exit 1
+    fi
+    if (( (mode_val & 0022) != 0 )); then
+        cat >&2 <<EOF
+refusing group-writable or world-writable directory $dir (mode $mode_oct, uid $uid; required for $label).
+A non-root group member (for example 'staff' on Debian/Ubuntu where /usr/local is 2775 root:staff) could replace root-executed binaries, libraries, models, or desktop entries (local privilege escalation).
+Tighten ownership/mode to root-only (e.g. 'chown root:root "$dir" && chmod 0755 "$dir"') or install via a system package instead.
+EOF
+        exit 1
+    fi
+}
+
+# Walk every existing ancestor component from / down to target_dir and verify
+# none is a symlink, non-root-owned, or group/world-writable.
+verify_trusted_dir_chain() {
+    local target="$1" cur="" part=""
+    local -a parts=()
+    while [[ "$target" != "/" && "$target" == */ ]]; do
+        target="${target%/}"
+    done
+    if [[ "$target" != /* ]]; then
+        echo "expected absolute path for ancestor validation: $target" >&2
+        exit 1
+    fi
+    verify_single_trusted_dir "/" "$target"
+    IFS='/' read -r -a parts <<< "${target#/}"
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ ! -e "$cur" && ! -L "$cur" ]]; then
+            break
+        fi
+        verify_single_trusted_dir "$cur" "$target"
+    done
+}
+
+# Walk every ancestor component of a system library directory (such as a PAM
+# module directory) from / down to target. Allows legitimate merged-usr
+# root-owned symlinks on intermediate components (for example /usr/lib64 -> lib
+# or /lib -> usr/lib), verifying both the symlink owner (uid 0) and its resolved
+# target chain via verify_trusted_dir_chain. Always requires the leaf directory
+# itself to be a real non-symlink root-owned directory with (mode & 0022) == 0.
+verify_trusted_lib_dir_chain() {
+    local target="$1" label="${2:-$1}" cur="" part="" link_uid="" resolved=""
+    local -a parts=()
+    while [[ "$target" != "/" && "$target" == */ ]]; do
+        target="${target%/}"
+    done
+    if [[ -z "$target" || "$target" != /* ]]; then
+        echo "expected absolute library directory path: $target" >&2
+        exit 1
+    fi
+    verify_single_trusted_dir "/" "$label"
+    IFS='/' read -r -a parts <<< "${target#/}"
+    local i=0 last=$(( ${#parts[@]} - 1 ))
+    for (( i = 0; i < ${#parts[@]}; i++ )); do
+        part="${parts[$i]}"
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ -L "$cur" ]]; then
+            if (( i == last )); then
+                echo "refusing symlink at $cur (required for $label)" >&2
+                exit 1
+            fi
+            link_uid="$(stat -c %u -- "$cur")" || {
+                echo "failed to stat symlink owner of $cur" >&2
+                exit 1
+            }
+            if (( link_uid != 0 )); then
+                echo "refusing non-root-owned symlink $cur (uid $link_uid; required for $label)" >&2
+                exit 1
+            fi
+            if ! resolved="$(realpath -e -- "$cur")"; then
+                echo "refusing broken symlink $cur (required for $label)" >&2
+                exit 1
+            fi
+            verify_trusted_dir_chain "$resolved" "$label"
+        else
+            verify_single_trusted_dir "$cur" "$label"
+        fi
+    done
+    if ! resolved="$(realpath -e -- "$target")"; then
+        echo "failed to resolve library directory $target" >&2
+        exit 1
+    fi
+    verify_trusted_dir_chain "$resolved" "$label"
+}
+
+# Create missing components of a trusted directory chain at the requested mode
+# (default 0755) owned by root:root, re-verifying every component along the way.
+ensure_trusted_dir() {
+    local target="$1" mode="${2:-0755}" cur="" part=""
+    local -a parts=()
+    while [[ "$target" != "/" && "$target" == */ ]]; do
+        target="${target%/}"
+    done
+    verify_trusted_dir_chain "$target"
+    IFS='/' read -r -a parts <<< "${target#/}"
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ ! -e "$cur" && ! -L "$cur" ]]; then
+            if [[ "$cur" == "$target" ]]; then
+                install -d -m "$mode" "$cur"
+                chmod "$mode" "$cur"
+                if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+                    chown root:root "$cur"
+                fi
+            else
+                install -d -m 0755 "$cur"
+                chmod 0755 "$cur"
+                if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+                    chown root:root "$cur"
+                fi
+            fi
+        fi
+        verify_single_trusted_dir "$cur" "$target"
+    done
+}
+
+# Verify a candidate Cargo config file and its containing directories are not
+# symlinked, group/world-writable, under shared temp roots, or owned by an
+# untrusted uid. Fails closed for in-repo configs (is_repo=1); skips untrusted
+# ancestor/CARGO_HOME configs (is_repo=0) with a warning on stderr.
+check_trusted_cargo_config() {
+    local parent="$1" cargo_dir="$2" cfg="$3" is_repo="${4:-0}" repo_uid="$5"
+    local p="" uid="" mode_oct="" mode_val=0 reason=""
+    if (( ! is_repo )); then
+        if [[ "$parent" == "/tmp" || "$parent" == "/var/tmp" || "$parent" == "/dev/shm" ]]; then
+            reason="shared temporary ancestor $parent"
+        fi
+    fi
+    if [[ -z "$reason" && -n "$parent" ]]; then
+        if [[ -L "$parent" || ! -d "$parent" ]]; then
+            reason="symlink or non-directory $parent"
+        else
+            uid="$(stat -c %u -- "$parent" 2>/dev/null || echo "")"
+            mode_oct="$(stat -c %a -- "$parent" 2>/dev/null || echo "")"
+            if [[ -z "$uid" || -z "$mode_oct" ]]; then
+                reason="unstatable $parent"
+            else
+                mode_val=$((8#$mode_oct))
+                if (( (mode_val & 0022) != 0 )); then
+                    reason="group/world-writable $parent (mode $mode_oct)"
+                elif (( uid != 0 && uid != repo_uid )); then
+                    reason="untrusted owner uid $uid on $parent"
+                fi
+            fi
+        fi
+    fi
+    if [[ -z "$reason" ]]; then
+        for p in "$cargo_dir" "$cfg"; do
+            if [[ "$p" == "$cargo_dir" ]]; then
+                if [[ -L "$p" || ! -d "$p" ]]; then
+                    reason="symlink or non-directory $p"
+                    break
+                fi
+            else
+                if [[ -L "$p" || ! -f "$p" ]]; then
+                    reason="symlink or non-regular file $p"
+                    break
+                fi
+            fi
+            uid="$(stat -c %u -- "$p" 2>/dev/null || echo "")"
+            mode_oct="$(stat -c %a -- "$p" 2>/dev/null || echo "")"
+            if [[ -z "$uid" || -z "$mode_oct" ]]; then
+                reason="unstatable $p"
+                break
+            fi
+            mode_val=$((8#$mode_oct))
+            if (( (mode_val & 0022) != 0 )); then
+                reason="group/world-writable $p (mode $mode_oct)"
+                break
+            fi
+            if (( uid != 0 && uid != repo_uid )); then
+                reason="untrusted owner uid $uid on $p"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$reason" ]]; then
+        if (( is_repo )); then
+            echo "refusing untrusted in-repo Cargo config $cfg ($reason)" >&2
+            exit 1
+        fi
+        echo "skipping untrusted ancestor Cargo config $cfg ($reason)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Parse [build] target-dir and target from a Cargo config file.
+parse_cargo_config_file() {
+    local cfg="$1" out="" line=""
+    CFG_TARGET_DIR=""
+    CFG_BUILD_TARGET=""
+    CFG_MULTI_TARGET=0
+    [[ -f "$cfg" ]] || return 0
+    if [[ ! -r "$cfg" ]]; then
+        echo "unreadable Cargo config: $cfg" >&2
+        exit 1
+    fi
+    if ! out="$(awk -v sq="'" '
+        BEGIN {
+            in_root = 1
+            in_build = 0
+        }
+        function trim(s) {
+            sub(/^[ \t\r]+/, "", s)
+            sub(/[ \t\r]+$/, "", s)
+            return s
+        }
+        function strip_comment(s,   i, n, c, in_s, in_d, esc) {
+            n = length(s)
+            in_s = 0; in_d = 0; esc = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (in_d) {
+                    if (esc) { esc = 0; continue }
+                    if (c == "\\") { esc = 1; continue }
+                    if (c == "\"") { in_d = 0 }
+                } else if (in_s) {
+                    if (c == sq) { in_s = 0 }
+                } else {
+                    if (c == "\"") { in_d = 1 }
+                    else if (c == sq) { in_s = 1 }
+                    else if (c == "#") { return substr(s, 1, i - 1) }
+                }
+            }
+            return s
+        }
+        function parse_string(s,   n, q, i, c, esc, out) {
+            s = trim(s)
+            n = length(s)
+            if (n < 2) return ""
+            q = substr(s, 1, 1)
+            if ((q != "\"" && q != sq) || substr(s, n, 1) != q) return ""
+            if (n >= 3 && substr(s, 1, 3) == q q q) return ""
+            if (q == sq) {
+                out = substr(s, 2, n - 2)
+                if (index(out, sq) > 0) return ""
+                return out
+            }
+            out = ""
+            esc = 0
+            for (i = 2; i < n; i++) {
+                c = substr(s, i, 1)
+                if (esc) {
+                    if (c == "\"" || c == "\\") {
+                        out = out c
+                    } else {
+                        return ""
+                    }
+                    esc = 0
+                } else if (c == "\\") {
+                    esc = 1
+                } else if (c == "\"") {
+                    return ""
+                } else {
+                    out = out c
+                }
+            }
+            if (esc) return ""
+            return out
+        }
+        {
+            line = trim(strip_comment($0))
+            if (line == "") next
+            if (substr(line, 1, 1) == "[") {
+                in_root = 0
+                in_build = (line ~ /^\[[ \t]*build[ \t]*\]$/) ? 1 : 0
+                next
+            }
+            if (in_root) {
+                if (line ~ /^build[ \t]*\.[ \t]*(target-dir|target)[ \t]*=/ || line ~ /^build[ \t]*=[ \t]*\{/) {
+                    print "ERR:unsupported top-level build.* or inline build table syntax"
+                    exit 2
+                }
+                next
+            }
+            if (!in_build) next
+            if (match(line, /^(target-dir|target)[ \t]*=/)) {
+                key = trim(substr(line, 1, RLENGTH - 1))
+                val = trim(substr(line, RLENGTH + 1))
+                if (key == "target-dir") {
+                    parsed = parse_string(val)
+                    if (parsed == "") {
+                        print "ERR:malformed target-dir"
+                        exit 2
+                    }
+                    print "TARGET_DIR:" parsed
+                } else if (key == "target") {
+                    if (substr(val, 1, 1) == "[") {
+                        if (substr(val, length(val), 1) != "]") {
+                            print "ERR:multiline or malformed target array"
+                            exit 2
+                        }
+                        inner = trim(substr(val, 2, length(val) - 2))
+                        if (inner == "") next
+                        sub(/,[ \t]*$/, "", inner)
+                        if (index(inner, ",") > 0) {
+                            print "MULTI_TARGET:1"
+                        } else {
+                            parsed = parse_string(inner)
+                            if (parsed == "") {
+                                print "ERR:malformed target array entry"
+                                exit 2
+                            }
+                            print "TARGET:" parsed
+                        }
+                    } else {
+                        parsed = parse_string(val)
+                        if (parsed == "") {
+                            print "ERR:malformed target"
+                            exit 2
+                        }
+                        print "TARGET:" parsed
+                    }
+                }
+            }
+        }
+    ' "$cfg")"; then
+        echo "failed to parse [build] settings in $cfg ($out); pass --target-dir / --target explicitly" >&2
+        exit 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            TARGET_DIR:*) CFG_TARGET_DIR="${line#TARGET_DIR:}" ;;
+            TARGET:*) CFG_BUILD_TARGET="${line#TARGET:}" ;;
+            MULTI_TARGET:*) CFG_MULTI_TARGET=1 ;;
+        esac
+    done <<< "$out"
+}
+
+CARGO_BUILD_TARGET_EFFECTIVE=""
+CARGO_RELEASE_DIR=""
+resolve_cargo_release_dir() {
+    local target_dir="" target_triple="" multi_target=0
+    local walk="$REPO" cfg="" base_dir="" base_parent="" candidate="" triple=""
+    local repo_uid="" is_repo=0
+    local -a triple_hits=()
+
+    repo_uid="$(stat -c %u -- "$REPO")" || {
+        echo "failed to stat owner of $REPO" >&2
+        exit 1
+    }
+
+    if [[ -n "$CLI_TARGET_DIR" ]]; then
+        target_dir="$CLI_TARGET_DIR"
+    elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        target_dir="$CARGO_TARGET_DIR"
+    fi
+    if [[ -n "$CLI_TARGET" ]]; then
+        target_triple="$CLI_TARGET"
+    elif [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+        target_triple="$CARGO_BUILD_TARGET"
+    fi
+
+    if [[ -z "$target_dir" || ( -z "$target_triple" && "$multi_target" -eq 0 ) ]]; then
+        while :; do
+            is_repo=0
+            [[ "$walk" == "$REPO" ]] && is_repo=1
+            if [[ -L "$walk/.cargo" ]]; then
+                if (( is_repo )); then
+                    echo "refusing symlinked in-repo Cargo config dir $walk/.cargo" >&2
+                    exit 1
+                fi
+                echo "skipping symlinked ancestor Cargo config dir $walk/.cargo" >&2
+            elif [[ -d "$walk/.cargo" ]]; then
+                for cfg in "$walk/.cargo/config" "$walk/.cargo/config.toml"; do
+                    if [[ -e "$cfg" || -L "$cfg" ]]; then
+                        if ! check_trusted_cargo_config "$walk" "$walk/.cargo" "$cfg" "$is_repo" "$repo_uid"; then
+                            break
+                        fi
+                        parse_cargo_config_file "$cfg"
+                        if [[ -z "$target_dir" && -n "$CFG_TARGET_DIR" ]]; then
+                            if [[ "$CFG_TARGET_DIR" == /* ]]; then
+                                target_dir="$CFG_TARGET_DIR"
+                            else
+                                target_dir="$walk/$CFG_TARGET_DIR"
+                            fi
+                        fi
+                        if [[ -z "$target_triple" && "$multi_target" -eq 0 ]]; then
+                            if (( CFG_MULTI_TARGET )); then
+                                multi_target=1
+                            elif [[ -n "$CFG_BUILD_TARGET" ]]; then
+                                target_triple="$CFG_BUILD_TARGET"
+                            fi
+                        fi
+                        break
+                    fi
+                done
+            fi
+            if [[ -n "$target_dir" && ( -n "$target_triple" || "$multi_target" -ne 0 ) ]]; then
+                break
+            fi
+            [[ "$walk" == "/" ]] && break
+            walk="$(dirname "$walk")"
+        done
+    fi
+
+    if [[ -z "$target_dir" || ( -z "$target_triple" && "$multi_target" -eq 0 ) ]]; then
+        base_dir="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}"
+        if [[ -n "$base_dir" ]]; then
+            while [[ "$base_dir" != "/" && "$base_dir" == */ ]]; do
+                base_dir="${base_dir%/}"
+            done
+            if [[ -L "$base_dir" ]]; then
+                echo "skipping symlinked CARGO_HOME directory $base_dir" >&2
+            elif [[ -d "$base_dir" ]]; then
+                base_parent="$(dirname "$base_dir")"
+                for cfg in "$base_dir/config" "$base_dir/config.toml"; do
+                    if [[ -e "$cfg" || -L "$cfg" ]]; then
+                        if ! check_trusted_cargo_config "$base_parent" "$base_dir" "$cfg" 0 "$repo_uid"; then
+                            break
+                        fi
+                        parse_cargo_config_file "$cfg"
+                        if [[ -z "$target_dir" && -n "$CFG_TARGET_DIR" ]]; then
+                            if [[ "$CFG_TARGET_DIR" == /* ]]; then
+                                target_dir="$CFG_TARGET_DIR"
+                            else
+                                target_dir="$base_parent/$CFG_TARGET_DIR"
+                            fi
+                        fi
+                        if [[ -z "$target_triple" && "$multi_target" -eq 0 ]]; then
+                            if (( CFG_MULTI_TARGET )); then
+                                multi_target=1
+                            elif [[ -n "$CFG_BUILD_TARGET" ]]; then
+                                target_triple="$CFG_BUILD_TARGET"
+                            fi
+                        fi
+                        break
+                    fi
+                done
+            fi
+        fi
+    fi
+
+    if [[ -z "$target_dir" ]]; then
+        target_dir="$REPO/target"
+    elif [[ "$target_dir" != /* ]]; then
+        target_dir="$PWD/$target_dir"
+    fi
+    target_dir="${target_dir%/}"
+    [[ -n "$target_dir" ]] || target_dir="/"
+
+    if (( multi_target )) && [[ -z "$target_triple" ]]; then
+        echo "Cargo config specifies multiple [build].target triples; pass --target <triple> or CARGO_BUILD_TARGET=<triple>" >&2
+        exit 1
+    fi
+    if [[ -n "$target_triple" ]]; then
+        if [[ "$target_triple" == "." || "$target_triple" == ".." || ! "$target_triple" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid Cargo target triple '$target_triple'" >&2
+            exit 1
+        fi
+        CARGO_BUILD_TARGET_EFFECTIVE="$target_triple"
+        CARGO_RELEASE_DIR="$target_dir/$target_triple/release"
+        return 0
+    fi
+
+    for candidate in "$target_dir"/*/release/irlumed; do
+        [[ -e "$candidate" || -L "$candidate" ]] || continue
+        triple="$(basename "$(dirname "$(dirname "$candidate")")")"
+        triple_hits+=("$triple")
+    done
+    if (( ${#triple_hits[@]} > 0 )); then
+        if [[ -e "$target_dir/release/irlumed" || -L "$target_dir/release/irlumed" ]]; then
+            echo "ambiguous Cargo release artifacts in both $target_dir/release and target triple(s) (${triple_hits[*]}); pass --target <triple> or CARGO_BUILD_TARGET=<triple>, or remove stale artifacts" >&2
+            exit 1
+        fi
+        echo "missing $target_dir/release/irlumed; found target-specific artifacts for (${triple_hits[*]}); pass --target <triple> or CARGO_BUILD_TARGET=<triple>" >&2
+        exit 1
+    fi
+    CARGO_RELEASE_DIR="$target_dir/release"
+}
+
+resolve_cargo_release_dir
+for b in irlumed irlume irlume-password-verify libpam_irlume.so libpam_irlume_view.so; do
+    [[ ! -L "$CARGO_RELEASE_DIR/$b" && -f "$CARGO_RELEASE_DIR/$b" ]] || {
+        echo "missing or non-regular $CARGO_RELEASE_DIR/$b; build first" >&2
         exit 1
     }
 done
@@ -66,9 +575,13 @@ done
 # resolver (a truncated or wrong-architecture .so is still a regular file,
 # so -f alone would write a unit whose daemon cannot start); without a
 # loadable runtime, fall back to the ONNX conversion.
-TFLITE_PROBE="$REPO/target/release/examples/tflite_runtime_probe"
+TFLITE_PROBE="$CARGO_RELEASE_DIR/examples/tflite_runtime_probe"
 [[ ! -L "$TFLITE_PROBE" && -f "$TFLITE_PROBE" && -x "$TFLITE_PROBE" ]] || {
-    echo "missing $TFLITE_PROBE; build with: cargo build --release -p irlume-vision --example tflite_runtime_probe" >&2
+    if [[ -n "$CARGO_BUILD_TARGET_EFFECTIVE" ]]; then
+        echo "missing $TFLITE_PROBE; build with: cargo build --release --target $CARGO_BUILD_TARGET_EFFECTIVE -p irlume-vision --example tflite_runtime_probe" >&2
+    else
+        echo "missing $TFLITE_PROBE; build with: cargo build --release -p irlume-vision --example tflite_runtime_probe" >&2
+    fi
     exit 1
 }
 MESH_NAME="face_landmark.onnx"
@@ -183,6 +696,33 @@ parse_systemd_env_tokens() {
     return 0
 }
 
+# Unescape systemd literal %% -> % and refuse any other specifier (%p, %i, %t,
+# trailing %, etc.), matching crates/irlume-cli/src/uninstall/unit_environment.rs.
+resolve_systemd_specifiers() {
+    local input="$1"
+    local i=0 len=${#input} ch next out=""
+    RESOLVED_SPECIFIER_TEXT=""
+    while (( i < len )); do
+        ch="${input:i:1}"
+        if [[ "$ch" == "%" ]]; then
+            if (( i + 1 >= len )); then
+                return 1
+            fi
+            next="${input:i+1:1}"
+            if [[ "$next" != "%" ]]; then
+                return 1
+            fi
+            out+="%"
+            i=$((i + 2))
+        else
+            out+="$ch"
+            i=$((i + 1))
+        fi
+    done
+    RESOLVED_SPECIFIER_TEXT="$out"
+    return 0
+}
+
 # Unquote a systemd EnvironmentFile= assignment value (matching single or double
 # quotes, or unquoted text). Fails closed on unclosed quotes.
 parse_envfile_value() {
@@ -238,7 +778,7 @@ parse_envfile_value() {
 # EnvironmentFile= entries, updating UNIT_* and (for drop-ins) DROPIN_* state.
 inspect_systemd_unit_file() {
     local file="$1" is_dropin="${2:-0}"
-    local section="" line="" raw="" trimmed="" key="" val="" tok="" bs="\\"
+    local section="" line="" raw="" trimmed="" key="" val="" tok="" env_key="" env_val="" bs="\\"
     local continuing=0
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         raw="${raw%$'\r'}"
@@ -280,11 +820,29 @@ inspect_systemd_unit_file() {
                         exit 1
                     fi
                     for tok in "${PARSED_ENV_TOKENS[@]}"; do
-                        if [[ "$tok" == IRLUME_STATE_DIR=* ]]; then
-                            UNIT_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
-                            if (( is_dropin )); then
-                                DROPIN_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
-                                DROPIN_ENV_STATE_SOURCE="$file"
+                        if [[ "$tok" == *=* ]]; then
+                            env_key="${tok%%=*}"
+                            env_val="${tok#*=}"
+                            if ! resolve_systemd_specifiers "$env_key"; then
+                                echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= variable name in $file" >&2
+                                exit 1
+                            fi
+                            env_key="$RESOLVED_SPECIFIER_TEXT"
+                            if [[ "$env_key" == "IRLUME_STATE_DIR" ]]; then
+                                if ! resolve_systemd_specifiers "$env_val"; then
+                                    echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= IRLUME_STATE_DIR in $file" >&2
+                                    exit 1
+                                fi
+                                UNIT_ENV_STATE_DIR="$RESOLVED_SPECIFIER_TEXT"
+                                if (( is_dropin )); then
+                                    DROPIN_ENV_STATE_DIR="$RESOLVED_SPECIFIER_TEXT"
+                                    DROPIN_ENV_STATE_SOURCE="$file"
+                                fi
+                            fi
+                        elif [[ "$tok" == *%* ]]; then
+                            if ! resolve_systemd_specifiers "$tok"; then
+                                echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= in $file" >&2
+                                exit 1
                             fi
                         fi
                     done
@@ -320,6 +878,11 @@ inspect_systemd_env_file() {
     local spec="$1" optional=0 path="" raw="" line="" trimmed="" continuing=0 bs="\\"
     ENVFILE_SET_STATE_DIR=0
     ENVFILE_STATE_DIR=""
+    if ! resolve_systemd_specifiers "$spec"; then
+        echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in EnvironmentFile= value '$spec'" >&2
+        exit 1
+    fi
+    spec="$RESOLVED_SPECIFIER_TEXT"
     if [[ "$spec" == -* ]]; then
         optional=1
         spec="${spec#-}"
@@ -642,21 +1205,39 @@ EOF
     exit 1
 fi
 
+# Validate all privileged destination ancestor directories before writing any
+# binaries, libraries, models, desktop files, or units.
+verify_trusted_dir_chain /usr/local/bin
+verify_trusted_dir_chain /usr/local/share/irlume/onnxruntime
+verify_trusted_dir_chain /usr/local/share/irlume/models
+verify_trusted_dir_chain /usr/local/share/applications
+verify_trusted_dir_chain /usr/local/share/icons/hicolor/scalable/apps
+verify_trusted_dir_chain /usr/libexec
+verify_trusted_dir_chain /var/lib/irlume
+
+PREFLIGHT_PAM_MODULE_DIR=""
+for dir in /usr/lib64/security /usr/lib/security /usr/lib/x86_64-linux-gnu/security /lib/x86_64-linux-gnu/security; do
+    if [[ -f "$dir/pam_permit.so" ]]; then PREFLIGHT_PAM_MODULE_DIR="$dir"; break; fi
+done
+[[ -n "$PREFLIGHT_PAM_MODULE_DIR" ]] || { echo 'cannot locate the Linux-PAM module directory' >&2; exit 1; }
+verify_trusted_lib_dir_chain "$PREFLIGHT_PAM_MODULE_DIR" "$PREFLIGHT_PAM_MODULE_DIR/pam_irlume.so"
+
 # Stage a regular file via a temp file inside the destination directory and
 # atomic rename so reinstalling with an in-place or hardlinked source (e.g.
 # --ort /usr/local/share/irlume/onnxruntime/libonnxruntime.so) never unlinks
 # its own input before copying.
 stage_regular_file() {
-    local src="$1" dst="$2" dst_dir tmp
+    local src="$1" dst="$2" mode="${3:-0644}" dst_dir tmp
     if [[ ! -L "$dst" && -d "$dst" ]]; then
         echo "refusing unexpected directory at $dst" >&2
         exit 1
     fi
     dst_dir="$(dirname "$dst")"
+    verify_single_trusted_dir "$dst_dir" "$dst"
     tmp="$(mktemp "$dst_dir/.irlume-stage.XXXXXX")"
     TEMP_FILES+=("$tmp")
     cp -- "$src" "$tmp"
-    chmod 0644 "$tmp"
+    chmod "$mode" "$tmp"
     if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
         chown root:root "$tmp"
     fi
@@ -668,22 +1249,14 @@ stage_regular_file() {
 # /usr/local/share/irlume so the root daemon never loads from a user-writable
 # checkout or build directory.
 for dest_dir in /usr/local/share/irlume /usr/local/share/irlume/onnxruntime /usr/local/share/irlume/models; do
-    if [[ -L "$dest_dir" || ( -e "$dest_dir" && ! -d "$dest_dir" ) ]]; then
-        echo "refusing symlink or non-directory at $dest_dir" >&2
-        exit 1
-    fi
-    install -d -m0755 "$dest_dir"
-    chmod 0755 "$dest_dir"
-    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-        chown root:root "$dest_dir"
-    fi
+    ensure_trusted_dir "$dest_dir" 0755
 done
 
 INSTALLED_ORT="/usr/local/share/irlume/onnxruntime/libonnxruntime.so"
-stage_regular_file "$ORT" "$INSTALLED_ORT"
+stage_regular_file "$ORT" "$INSTALLED_ORT" 0644
 if [[ -f "$ORT_COMPANION" ]]; then
     dest_companion="/usr/local/share/irlume/onnxruntime/libonnxruntime_providers_shared.so"
-    stage_regular_file "$ORT_COMPANION" "$dest_companion"
+    stage_regular_file "$ORT_COMPANION" "$dest_companion" 0644
 fi
 
 INSTALL_MODELS=("${MODELS[@]}")
@@ -691,16 +1264,12 @@ if [[ "$MESH_NAME" == "face_landmarks_detector.tflite" ]]; then
     INSTALL_MODELS+=("$MESH_NAME")
 fi
 for m in "${INSTALL_MODELS[@]}"; do
-    stage_regular_file "$REPO/models/$m" "/usr/local/share/irlume/models/$m"
+    stage_regular_file "$REPO/models/$m" "/usr/local/share/irlume/models/$m" 0644
 done
 INSTALLED_MESH="/usr/local/share/irlume/models/$MESH_NAME"
 
 # Private machine state: root-owned 0700 /var/lib/irlume plus tmpfiles.d rules.
-if [[ -L /var/lib/irlume || ( -e /var/lib/irlume && ! -d /var/lib/irlume ) ]]; then
-    echo "refusing symlink or non-directory at /var/lib/irlume" >&2
-    exit 1
-fi
-install -d -m0700 /var/lib/irlume
+ensure_trusted_dir /var/lib/irlume 0700
 chmod 0700 /var/lib/irlume
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
     chown root:root /var/lib/irlume
@@ -715,18 +1284,29 @@ install -Dm0644 "$REPO/packaging/polkit/org.irlume.enroll.policy" \
 install -Dm0644 "$REPO/packaging/polkit/org.irlume.recovery-manage.policy" \
   /usr/share/polkit-1/actions/org.irlume.recovery-manage.policy
 printf "%s\n" "Enrollment and recovery management require polkit and a desktop or registered terminal authentication agent."
-install -d -m0755 /usr/local/bin
-install -m 0755 "$REPO/target/release/irlumed" "$REPO/target/release/irlume" /usr/local/bin/
-install -Dm0644 "$REPO/packaging/desktop/io.github.archledger.Irlume.desktop" /usr/local/share/applications/io.github.archledger.Irlume.desktop
-install -Dm0644 "$REPO/packaging/desktop/io.github.archledger.Irlume.svg" /usr/local/share/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg
-# Bind this local menu entry to the binary placed above, even when another
-# package is installed. The desktop supplies the terminal and user identity.
-sed -i \
+ensure_trusted_dir /usr/local/bin 0755
+stage_regular_file "$CARGO_RELEASE_DIR/irlumed" /usr/local/bin/irlumed 0755
+stage_regular_file "$CARGO_RELEASE_DIR/irlume" /usr/local/bin/irlume 0755
+# Stage the rewritten launcher inside private $WORK_DIR before installing so
+# sed never edits in place under /usr/local/share/applications. Bind this local
+# menu entry to the binary placed above, even when another package is installed.
+# The desktop supplies the terminal and user identity.
+staged_desktop="$WORK_DIR/io.github.archledger.Irlume.desktop"
+sed \
     -e 's|^Exec=irlume tui$|Exec=/usr/local/bin/irlume tui|' \
     -e 's|^TryExec=irlume$|TryExec=/usr/local/bin/irlume|' \
-    /usr/local/share/applications/io.github.archledger.Irlume.desktop
+    "$REPO/packaging/desktop/io.github.archledger.Irlume.desktop" > "$staged_desktop"
+grep -Fqx 'Exec=/usr/local/bin/irlume tui' "$staged_desktop" \
+    || { echo "failed to bind Exec in staged desktop entry" >&2; exit 1; }
+grep -Fqx 'TryExec=/usr/local/bin/irlume' "$staged_desktop" \
+    || { echo "failed to bind TryExec in staged desktop entry" >&2; exit 1; }
+ensure_trusted_dir /usr/local/share/applications 0755
+ensure_trusted_dir /usr/local/share/icons/hicolor/scalable/apps 0755
+stage_regular_file "$staged_desktop" /usr/local/share/applications/io.github.archledger.Irlume.desktop 0644
+stage_regular_file "$REPO/packaging/desktop/io.github.archledger.Irlume.svg" /usr/local/share/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg 0644
 
-install -Dm0755 "$REPO/target/release/irlume-password-verify" /usr/libexec/irlume-password-verify
+ensure_trusted_dir /usr/libexec 0755
+stage_regular_file "$CARGO_RELEASE_DIR/irlume-password-verify" /usr/libexec/irlume-password-verify 0755
 # Preserve administrator-owned recovery policy on subsequent development installs.
 if [[ ! -e /etc/pam.d/irlume-retry-reset ]]; then
     install -Dm0644 "$REPO/packaging/pam/irlume-retry-reset" /etc/pam.d/irlume-retry-reset
@@ -814,13 +1394,30 @@ for dir in /usr/lib64/security /usr/lib/security /usr/lib/x86_64-linux-gnu/secur
     if [[ -f "$dir/pam_permit.so" ]]; then PAM_MODULE_DIR="$dir"; break; fi
 done
 [[ -n "$PAM_MODULE_DIR" ]] || { echo 'cannot locate the Linux-PAM module directory' >&2; exit 1; }
-install -Dm0644 "$REPO/target/release/libpam_irlume_view.so" "$PAM_MODULE_DIR/pam_irlume_view.so"
-for unit in irlume-lightdm-prepare.service irlume-lightdm-refresh.service irlume-lightdm-refresh.path irlume-lightdm-refresh.timer; do
-    install -Dm0644 "$REPO/packaging/systemd/$unit" "/etc/systemd/system/$unit"
-    sed -i 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "/etc/systemd/system/$unit"
+for pam_pair in "libpam_irlume.so:pam_irlume.so" "libpam_irlume_view.so:pam_irlume_view.so"; do
+    pam_src="$CARGO_RELEASE_DIR/${pam_pair%%:*}"
+    pam_dst="$PAM_MODULE_DIR/${pam_pair#*:}"
+    if [[ ! -L "$pam_dst" && -d "$pam_dst" ]]; then
+        echo "refusing unexpected directory at $pam_dst" >&2
+        exit 1
+    fi
+    pam_tmp="$(mktemp "$PAM_MODULE_DIR/.irlume-pam.XXXXXX")"
+    if ! cp -- "$pam_src" "$pam_tmp" || ! chmod 0644 "$pam_tmp" \
+       || ! chown root:root "$pam_tmp" || ! mv -fT -- "$pam_tmp" "$pam_dst"; then
+        rm -f -- "$pam_tmp"
+        exit 1
+    fi
 done
-install -Dm0644 "$REPO/packaging/lightdm/50-irlume-pam.conf" /etc/systemd/system/lightdm.service.d/50-irlume-pam.conf
-sed -i 's|/usr/bin/irlume |/usr/local/bin/irlume |g' /etc/systemd/system/lightdm.service.d/50-irlume-pam.conf
+lightdm_stage_dir="${WORK_DIR:-$(mktemp -d)}"
+for unit in irlume-lightdm-prepare.service irlume-lightdm-refresh.service irlume-lightdm-refresh.path irlume-lightdm-refresh.timer; do
+    sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/systemd/$unit" > "$lightdm_stage_dir/$unit"
+    install -Dm0644 "$lightdm_stage_dir/$unit" "/etc/systemd/system/$unit"
+done
+sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/lightdm/50-irlume-pam.conf" > "$lightdm_stage_dir/50-irlume-pam.conf"
+install -Dm0644 "$lightdm_stage_dir/50-irlume-pam.conf" /etc/systemd/system/lightdm.service.d/50-irlume-pam.conf
+if [[ -z "${WORK_DIR:-}" ]]; then
+    rm -rf -- "$lightdm_stage_dir"
+fi
 
 systemctl daemon-reload
 if systemctl is-active --quiet irlumed.service; then

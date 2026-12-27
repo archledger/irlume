@@ -65,7 +65,6 @@ class DesktopIntegration(unittest.TestCase):
             "packaging/arch/PKGBUILD": "$pkgdir/usr/share",
             "packaging/ppa/debian/rules": "debian/irlume/usr/share",
             "nix/package.nix": "$out/share",
-            "scripts/install-host.sh": "/usr/local/share",
         }
         with tempfile.TemporaryDirectory(prefix="irlume-desktop-") as td:
             for lane, prefix in lanes.items():
@@ -83,6 +82,21 @@ class DesktopIntegration(unittest.TestCase):
                         subprocess.run([*args[:-2], str(ROOT / source), str(dest)], check=True)
                         self.assertEqual(dest.read_bytes(), (ROOT / source).read_bytes())
                         self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
+
+        # scripts/install-host.sh validates root-owned ancestors, stages the
+        # rewritten desktop entry inside private $WORK_DIR (never sed -i in
+        # /usr/local/share/applications), and atomically publishes both assets.
+        install_cmds = commands("scripts/install-host.sh")
+        self.assertIn("ensure_trusted_dir /usr/local/share/applications 0755", install_cmds)
+        self.assertIn("ensure_trusted_dir /usr/local/share/icons/hicolor/scalable/apps 0755", install_cmds)
+        self.assertIn(
+            f'stage_regular_file "$staged_desktop" /usr/local/share/applications/{DESKTOP} 0644',
+            install_cmds,
+        )
+        self.assertIn(
+            f'stage_regular_file "$REPO/packaging/desktop/{ICON}" /usr/local/share/icons/hicolor/scalable/apps/{ICON} 0644',
+            install_cmds,
+        )
 
     def test_debian_manifest_and_rpm_ownership_include_both_assets(self):
         manifest = (ROOT / "packaging/debian/nfpm.yaml").read_text()
@@ -102,20 +116,30 @@ class DesktopIntegration(unittest.TestCase):
         source = (ROOT / "scripts/install-host.sh").read_text()
         self.assertIn("s|^Exec=irlume tui$|Exec=/usr/local/bin/irlume tui|", source)
         self.assertIn("s|^TryExec=irlume$|TryExec=/usr/local/bin/irlume|", source)
+        # Never edit the live /usr/local/share/applications file in place.
+        install_cmds = commands("scripts/install-host.sh")
+        self.assertFalse(
+            any(line.startswith("sed -i ") and "/usr/local/share/applications" in line for line in install_cmds),
+            "install-host.sh must stage the rewritten .desktop in $WORK_DIR, not sed -i under /usr/local/share/applications",
+        )
 
         # Execute the installer's actual rewrite against a disposable file.
         with tempfile.TemporaryDirectory(prefix="irlume-local-launcher-") as td:
-            path = Path(td) / DESKTOP
-            path.write_bytes((ROOT / "packaging/desktop" / DESKTOP).read_bytes())
-            rewrite = [shlex.split(line) for line in commands("scripts/install-host.sh")
-                       if line.startswith("sed -i ") and line.endswith(DESKTOP)]
+            out_path = Path(td) / DESKTOP
+            rewrite = [shlex.split(line) for line in install_cmds
+                       if line.startswith("sed ") and f"packaging/desktop/{DESKTOP}" in line]
             self.assertEqual(len(rewrite), 1)
-            subprocess.run([*rewrite[0][:-1], str(path)], check=True)
+            sed_args = rewrite[0]
+            # Strip trailing redirection tokens (> "$staged_desktop") and feed the repo desktop file.
+            redir_idx = sed_args.index(">")
+            cmd = [*sed_args[:redir_idx - 1], str(ROOT / "packaging/desktop" / DESKTOP)]
+            res = subprocess.run(cmd, check=True, capture_output=True)
+            out_path.write_bytes(res.stdout)
             config = configparser.ConfigParser(interpolation=None)
-            config.read(path)
+            config.read(out_path)
             self.assertEqual(config["Desktop Entry"]["Exec"], "/usr/local/bin/irlume tui")
             self.assertEqual(config["Desktop Entry"]["TryExec"], "/usr/local/bin/irlume")
-            subprocess.run(["desktop-file-validate", str(path)], check=True)
+            subprocess.run(["desktop-file-validate", str(out_path)], check=True)
 
     def test_source_removal_matches_only_the_source_installer_assets(self):
         source = (ROOT / "crates/irlume-cli/src/uninstall.rs").read_text()

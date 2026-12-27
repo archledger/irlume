@@ -3,6 +3,7 @@
 # Copyright the irlume contributors.
 """Isolated bubblewrap regressions for scripts/deploy-keyring-unlock.sh."""
 
+import functools
 import os
 from pathlib import Path
 import shutil
@@ -48,11 +49,25 @@ def _mirror_top_path(cmd: list[str], path: str) -> None:
         cmd.extend(["--ro-bind", path, path])
 
 
+@functools.lru_cache(maxsize=1)
+def _bwrap_supports_overlay() -> bool:
+    res = subprocess.run(
+        ["bwrap", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = (res.stdout or "") + (res.stderr or "")
+    return "--overlay-src" in help_text and "--tmp-overlay" in help_text
+
+
 def _mount_lib_dir(
     cmd: list[str],
     host_dir: str,
     guest_dir: str,
     overrides: dict[str, tuple[str, Path]],
+    *,
+    need_root_dir: bool = False,
 ) -> None:
     """Mount a host library directory read-only while overlaying child targets safely."""
     host_path = Path(host_dir)
@@ -62,14 +77,22 @@ def _mount_lib_dir(
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
         return
 
-    if all((host_path / name).exists() for name in overrides):
+    if not overrides:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        return
+
+    all_overrides_exist = all(
+        (host_path / name).exists() and not (host_path / name).is_symlink()
+        for name in overrides
+    )
+    if not need_root_dir and all_overrides_exist:
         cmd.extend(["--ro-bind", host_dir, guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
         return
 
     entries = sorted(os.scandir(host_dir), key=lambda e: e.name)
-    if len(entries) <= 256:
+    if len(entries) <= 1500:
         cmd.extend(["--dir", guest_dir])
         for entry in entries:
             if entry.name in overrides:
@@ -81,13 +104,29 @@ def _mount_lib_dir(
                 cmd.extend(["--ro-bind", entry.path, target])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
-    else:
+    elif _bwrap_supports_overlay():
         cmd.extend(["--overlay-src", host_dir, "--tmp-overlay", guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    elif all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    else:
+        raise RuntimeError(
+            f"Cannot mount {guest_dir} with overrides {sorted(overrides)}: "
+            f"{host_dir} has {len(entries)} entries and bwrap lacks --overlay-src/--tmp-overlay"
+        )
 
 
-def _build_bwrap_sandbox(root: Path, fs: Path, *, uid: int = 0) -> list[str]:
+def _build_bwrap_sandbox(
+    root: Path,
+    fs: Path,
+    *,
+    uid: int = 0,
+    pam_security_symlink: str | None = None,
+    lib64_symlink_override: str | None = None,
+) -> list[str]:
     """Assemble a clean tmpfs-root bwrap filesystem without host mountpoint assumptions."""
     cmd = [
         "bwrap",
@@ -108,7 +147,17 @@ def _build_bwrap_sandbox(root: Path, fs: Path, *, uid: int = 0) -> list[str]:
     _mirror_top_path(cmd, "/bin")
     _mirror_top_path(cmd, "/sbin")
     _mirror_top_path(cmd, "/lib")
-    _mirror_top_path(cmd, "/lib64")
+    if (
+        (pam_security_symlink is not None or lib64_symlink_override is not None)
+        and os.path.exists("/lib64")
+        and os.path.realpath("/lib64") == os.path.realpath("/usr/lib64")
+    ):
+        # On Ubuntu/Debian, /lib64 -> usr/lib64 holds ld-linux-x86-64.so.2.
+        # Bind host's real /lib64 directory directly at /lib64 so the ELF
+        # dynamic linker stays reachable while /usr/lib64 carries the test override.
+        cmd.extend(["--ro-bind", os.path.realpath("/lib64"), "/lib64"])
+    else:
+        _mirror_top_path(cmd, "/lib64")
 
     lib_overrides: dict[str, tuple[str, Path]] = {
         "pam.d": ("--ro-bind", fs / "usr/lib/pam.d"),
@@ -116,13 +165,23 @@ def _build_bwrap_sandbox(root: Path, fs: Path, *, uid: int = 0) -> list[str]:
     lib64_overrides: dict[str, tuple[str, Path]] = {
         "security": ("--bind", fs / "usr/lib64/security"),
     }
-    if os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
-        lib_overrides.update(lib64_overrides)
+    if pam_security_symlink is not None:
+        # Mount a clean real /usr/lib64 whose leaf `security` entry is a symlink.
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        cmd.extend([
+            "--dir", "/usr/lib64",
+            "--symlink", pam_security_symlink, "/usr/lib64/security",
+        ])
+    elif lib64_symlink_override is not None:
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        cmd.extend(["--symlink", lib64_symlink_override, "/usr/lib64"])
+    elif os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
+        lib_overrides.update(lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides, need_root_dir=True)
         cmd.extend(["--symlink", os.readlink("/usr/lib64"), "/usr/lib64"])
     else:
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
-        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides, need_root_dir=True)
 
     py_real = Path(sys.executable).resolve()
     if len(py_real.parts) >= 2 and py_real.parts[1] not in ("usr", "bin", "sbin", "lib", "lib64", "tmp"):
@@ -139,20 +198,16 @@ def _build_bwrap_sandbox(root: Path, fs: Path, *, uid: int = 0) -> list[str]:
         "--ro-bind-try", "/etc/group", "/etc/group",
         "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf",
         "--bind", str(fs / "etc/pam.d"), "/etc/pam.d",
+        "--dir", "/var",
+        "--bind", str(fs / "var/lib"), "/var/lib",
         "--bind", str(root), str(root),
     ])
     return cmd
 
 
 class DeployKeyringUnlockTests(unittest.TestCase):
-    def _setup_env(self):
-        temp = tempfile.TemporaryDirectory(prefix="irlume-deploy-keyring-")
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        repo = root / "repo"
-        (repo / "scripts").mkdir(parents=True)
-        shutil.copy2(SCRIPT, repo / "scripts/deploy-keyring-unlock.sh")
-        (repo / "target/release").mkdir(parents=True)
+    def _populate_release_dir(self, release_dir: Path, *, tag: str = "synthetic") -> None:
+        release_dir.mkdir(parents=True, exist_ok=True)
         for binary in (
             "irlumed",
             "irlume",
@@ -160,9 +215,18 @@ class DeployKeyringUnlockTests(unittest.TestCase):
             "irlume-kwallet-init",
             "irlume-gkr-unlock",
         ):
-            p = repo / "target/release" / binary
-            p.write_bytes(f"synthetic {binary}\n".encode())
+            p = release_dir / binary
+            p.write_bytes(f"{tag} {binary}\n".encode())
             p.chmod(0o755)
+
+    def _setup_env(self):
+        temp = tempfile.TemporaryDirectory(prefix="irlume-deploy-keyring-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        repo = root / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copy2(SCRIPT, repo / "scripts/deploy-keyring-unlock.sh")
+        self._populate_release_dir(repo / "target/release", tag="synthetic")
         (repo / "packaging/selinux").mkdir(parents=True)
         (repo / "packaging/selinux/irlume.pp").write_bytes(b"synthetic pp\n")
 
@@ -173,11 +237,30 @@ class DeployKeyringUnlockTests(unittest.TestCase):
             "usr/local/bin",
             "usr/lib64/security",
             "usr/libexec/irlume",
+            "var/lib",
             "shims",
         ):
             (fs / rel).mkdir(parents=True, exist_ok=True)
+        for d in (
+            fs / "etc",
+            fs / "etc/pam.d",
+            fs / "usr",
+            fs / "usr/local",
+            fs / "usr/local/bin",
+            fs / "usr/lib64",
+            fs / "usr/lib64/security",
+            fs / "usr/libexec",
+            fs / "usr/libexec/irlume",
+            fs / "var",
+            fs / "var/lib",
+        ):
+            d.chmod(0o755)
         (fs / "usr/lib/pam.d/plasmalogin").write_text(VENDOR_PLASMALOGIN)
+        (fs / "usr/lib/pam.d/plasmalogin").chmod(0o644)
         (fs / "etc/pam.d/kde-fingerprint").write_text(LOCK_PAM)
+        (fs / "etc/pam.d/kde-fingerprint").chmod(0o644)
+        repo.chmod(0o755)
+        root.chmod(0o755)
 
         for name, body in {
             "semodule": "if [ \"$1\" = -l ]; then echo irlume; fi\nexit 0\n",
@@ -197,17 +280,29 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         *args: str,
         uid: int = 0,
         path_override: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        pam_security_symlink: str | None = None,
+        lib64_symlink_override: str | None = None,
     ):
         inner_path = (
             path_override
             if path_override is not None
             else f"{fs / 'shims'}:{os.environ.get('PATH', '/usr/bin:/bin')}"
         )
-        cmd = _build_bwrap_sandbox(root, fs, uid=uid) + [
+        cmd = _build_bwrap_sandbox(
+            root,
+            fs,
+            uid=uid,
+            pam_security_symlink=pam_security_symlink,
+            lib64_symlink_override=lib64_symlink_override,
+        ) + [
             "--setenv", "PATH", inner_path,
             "--setenv", "LC_ALL", "C",
-            "bash", str(repo / "scripts/deploy-keyring-unlock.sh"), *args,
         ]
+        if extra_env:
+            for k, v in extra_env.items():
+                cmd.extend(["--setenv", k, v])
+        cmd.extend(["bash", str(repo / "scripts/deploy-keyring-unlock.sh"), *args])
         return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
 
     def _plant_sentinel_binaries(self, fs: Path) -> dict[Path, bytes]:
@@ -227,8 +322,9 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         minimal = root / "minimal-bin"
         minimal.mkdir(exist_ok=True)
         for name in (
-            "awk", "basename", "bash", "cat", "chmod", "cmp", "cp", "dirname", "grep",
-            "install", "ls", "mktemp", "mv", "rm", "sed", "sh", "sha256sum", "sleep", "tail",
+            "awk", "basename", "bash", "cat", "chmod", "chown", "cmp", "cp", "dirname",
+            "grep", "id", "install", "ls", "mktemp", "mv", "readlink", "realpath", "rm",
+            "sed", "sh", "sha256sum", "sleep", "stat", "sync", "tail",
         ):
             if name in exclude:
                 continue
@@ -664,6 +760,456 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         rev2 = self._run(root2, repo2, fs2, "--revert")
         self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
         self.assertFalse(greeter2.exists())
+
+    def test_atomic_pam_publication_preserves_live_stack_on_failure_and_leaves_no_temp_files(self):
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        backup = fs / "etc/pam.d/plasmalogin.pre-irlume"
+        greeter.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+
+        # Log every `install` invocation: live PAM stacks must NEVER be written via `install`.
+        install_log = root / "install-calls.log"
+        real_install = shutil.which("install")
+        assert real_install is not None
+        (fs / "shims/install").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {install_log}\nexec {real_install} \"$@\"\n"
+        )
+        (fs / "shims/install").chmod(0o755)
+
+        res = self._run(root, repo, fs)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        if install_log.exists():
+            self.assertNotIn("/etc/pam.d/", install_log.read_text())
+        self.assertEqual(list((fs / "etc/pam.d").glob("*.irlume-tmp.*")), [])
+        self.assertEqual(os.stat(greeter).st_mode & 0o777, 0o644)
+        self.assertEqual(backup.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+
+        # Inject a failure when renaming onto /etc/pam.d/plasmalogin: original live file
+        # and backup must remain completely intact and no temp file left behind.
+        root2, repo2, fs2 = self._setup_env()
+        greeter2 = fs2 / "etc/pam.d/plasmalogin"
+        backup2 = fs2 / "etc/pam.d/plasmalogin.pre-irlume"
+        greeter2.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        (fs2 / "shims/mv").write_text(
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do last=\"$a\"; done\n"
+            "if [ \"$last\" = /etc/pam.d/plasmalogin ]; then exit 1; fi\n"
+            f"exec {real_mv} \"$@\"\n"
+        )
+        (fs2 / "shims/mv").chmod(0o755)
+        res2 = self._run(root2, repo2, fs2)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(greeter2.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertEqual(backup2.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertEqual(list((fs2 / "etc/pam.d").glob("*.irlume-tmp.*")), [])
+
+    def test_refuses_group_writable_or_symlink_usr_local_ancestors(self):
+        for label, rel, mode in (
+            ("usr_local_2775_staff", "usr/local", 0o2775),
+            ("usr_local_bin_0775", "usr/local/bin", 0o0775),
+            ("usr_local_0777", "usr/local", 0o0777),
+        ):
+            with self.subTest(case=label):
+                root, repo, fs = self._setup_env()
+                sentinels = self._plant_sentinel_binaries(fs)
+                os.chmod(fs / rel, mode)
+                res = self._run(root, repo, fs)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("group-writable or world-writable", res.stderr)
+                self.assertIn("local privilege escalation", res.stderr)
+                self.assertFalse((fs / "etc/pam.d/plasmalogin").exists())
+                for path, content in sentinels.items():
+                    self.assertEqual(path.read_bytes(), content)
+
+        # Symlink at /usr/local/bin must fail closed before mutating anything.
+        root_s, repo_s, fs_s = self._setup_env()
+        decoy = root_s / "bin-decoy"
+        decoy.mkdir()
+        shutil.rmtree(fs_s / "usr/local/bin")
+        (fs_s / "usr/local/bin").symlink_to(decoy)
+        res_s = self._run(root_s, repo_s, fs_s)
+        self.assertNotEqual(res_s.returncode, 0)
+        self.assertIn("refusing symlink", res_s.stderr)
+        self.assertEqual(list(decoy.iterdir()), [])
+
+    def test_selinux_revert_respects_deployment_ownership_and_surfaces_removal_errors(self):
+        # Case 1: Pre-existing irlume SELinux module (e.g. Fedora RPM) must NOT be removed by --revert.
+        root1, repo1, fs1 = self._setup_env()
+        se_log1 = root1 / "semodule.log"
+        (fs1 / "shims/semodule").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {se_log1}\n"
+            "if [ \"$1\" = -l ]; then echo irlume; fi\nexit 0\n"
+        )
+        (fs1 / "shims/semodule").chmod(0o755)
+        self.assertEqual(self._run(root1, repo1, fs1).returncode, 0)
+        marker1 = fs1 / "var/lib/irlume/.deploy-keyring-unlock-selinux-owned"
+        self.assertFalse(marker1.exists())
+        rev1 = self._run(root1, repo1, fs1, "--revert")
+        self.assertEqual(rev1.returncode, 0, rev1.stdout + rev1.stderr)
+        self.assertNotIn("-r irlume", se_log1.read_text())
+
+        # Case 2: Module installed by THIS script IS recorded and removed on --revert
+        # (and preserved across an idempotent re-deploy).
+        root2, repo2, fs2 = self._setup_env()
+        se_state2 = root2 / "semodule-loaded"
+        se_log2 = root2 / "semodule.log"
+        (fs2 / "shims/semodule").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {se_log2}\n"
+            f"if [ \"$1\" = -l ]; then [ -f {se_state2} ] && echo irlume; exit 0; fi\n"
+            f"if [ \"$1\" = -i ]; then touch {se_state2}; exit 0; fi\n"
+            f"if [ \"$1\" = -r ]; then rm -f {se_state2}; exit 0; fi\n"
+            "exit 0\n"
+        )
+        (fs2 / "shims/semodule").chmod(0o755)
+        marker2 = fs2 / "var/lib/irlume/.deploy-keyring-unlock-selinux-owned"
+        res2 = self._run(root2, repo2, fs2)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertTrue(marker2.is_file())
+        self.assertTrue(se_state2.exists())
+        # Idempotent re-deploy keeps the ownership marker intact.
+        res2b = self._run(root2, repo2, fs2)
+        self.assertEqual(res2b.returncode, 0, res2b.stdout + res2b.stderr)
+        self.assertTrue(marker2.is_file())
+        # Revert removes module and clears ownership marker.
+        rev2 = self._run(root2, repo2, fs2, "--revert")
+        self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
+        self.assertIn("-r irlume", se_log2.read_text())
+        self.assertFalse(se_state2.exists())
+        self.assertFalse(marker2.exists())
+
+        # Case 3: Genuine semodule -r failure fails loudly and retains marker.
+        root3, repo3, fs3 = self._setup_env()
+        marker3 = fs3 / "var/lib/irlume/.deploy-keyring-unlock-selinux-owned"
+        marker3.parent.mkdir(parents=True, exist_ok=True)
+        marker3.parent.chmod(0o700)
+        marker3.write_text("installed-by=deploy-keyring-unlock.sh\n")
+        (fs3 / "shims/semodule").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = -l ]; then echo irlume; exit 0; fi\n"
+            "if [ \"$1\" = -r ]; then echo 'policy store locked' >&2; exit 1; fi\n"
+            "exit 0\n"
+        )
+        (fs3 / "shims/semodule").chmod(0o755)
+        rev3 = self._run(root3, repo3, fs3, "--revert")
+        self.assertNotEqual(rev3.returncode, 0)
+        self.assertIn("failed to remove SELinux module", rev3.stderr)
+        self.assertIn("policy store locked", rev3.stderr)
+        self.assertTrue(marker3.is_file())
+
+        # Case 4: Owned marker present, but module already externally removed -> succeeds and clears marker.
+        root4, repo4, fs4 = self._setup_env()
+        marker4 = fs4 / "var/lib/irlume/.deploy-keyring-unlock-selinux-owned"
+        marker4.parent.mkdir(parents=True, exist_ok=True)
+        marker4.parent.chmod(0o700)
+        marker4.write_text("installed-by=deploy-keyring-unlock.sh\n")
+        (fs4 / "shims/semodule").write_text("#!/bin/sh\nexit 0\n")
+        (fs4 / "shims/semodule").chmod(0o755)
+        rev4 = self._run(root4, repo4, fs4, "--revert")
+        self.assertEqual(rev4.returncode, 0, rev4.stdout + rev4.stderr)
+        self.assertIn("already absent", rev4.stdout)
+        self.assertFalse(marker4.exists())
+
+    def test_comment_only_pam_files_and_unmanaged_wiring_ownership(self):
+        # Comment-only pam_irlume.so in lock and greeter stacks must NOT count as wired.
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        lock = fs / "etc/pam.d/kde-fingerprint"
+        commented_greeter = "# note: pam_irlume.so unseal example\n" + CUSTOM_ADMIN_PLASMALOGIN
+        commented_lock = "# note: pam_irlume.so wait could go here\n" + LOCK_PAM
+        greeter.write_text(commented_greeter)
+        lock.write_text(commented_lock)
+
+        # Revert before deploy must succeed cleanly without demanding backups.
+        rev0 = self._run(root, repo, fs, "--revert")
+        self.assertEqual(rev0.returncode, 0, rev0.stdout + rev0.stderr)
+        self.assertEqual(greeter.read_text(), commented_greeter)
+        self.assertEqual(lock.read_text(), commented_lock)
+
+        # Deploy must wire both stacks (not skip them!) and back up original comments.
+        res = self._run(root, repo, fs)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("auth     [success=1 default=ignore]   pam_irlume.so unseal defer_wallet", greeter.read_text())
+        self.assertIn("auth        sufficient    pam_irlume.so wait", lock.read_text())
+        self.assertEqual((fs / "etc/pam.d/plasmalogin.pre-irlume").read_text(), commented_greeter)
+        self.assertEqual((fs / "etc/pam.d/kde-fingerprint.pre-irlume").read_text(), commented_lock)
+
+        # Revert restores both original comment-bearing files byte-for-byte.
+        rev = self._run(root, repo, fs, "--revert")
+        self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
+        self.assertEqual(greeter.read_text(), commented_greeter)
+        self.assertEqual(lock.read_text(), commented_lock)
+
+        # Externally wired active pam_irlume.so (no deployment marker, no backup) is
+        # left untouched by both deploy and --revert.
+        root2, repo2, fs2 = self._setup_env()
+        lock2 = fs2 / "etc/pam.d/kde-fingerprint"
+        external_lock = "#%PAM-1.0\nauth sufficient pam_irlume.so wait\nauth substack fingerprint-auth\n"
+        lock2.write_text(external_lock)
+        res2 = self._run(root2, repo2, fs2)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(lock2.read_text(), external_lock)
+        self.assertFalse((fs2 / "etc/pam.d/kde-fingerprint.pre-irlume").exists())
+        rev2 = self._run(root2, repo2, fs2, "--revert")
+        self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
+        self.assertEqual(lock2.read_text(), external_lock)
+
+        # Deployment-owned lock file missing its backup MUST refuse --revert.
+        root3, repo3, fs3 = self._setup_env()
+        lock3 = fs3 / "etc/pam.d/kde-fingerprint"
+        self.assertEqual(self._run(root3, repo3, fs3).returncode, 0)
+        wired_lock3 = lock3.read_text()
+        (fs3 / "etc/pam.d/kde-fingerprint.pre-irlume").unlink()
+        rev3 = self._run(root3, repo3, fs3, "--revert")
+        self.assertNotEqual(rev3.returncode, 0)
+        self.assertIn("is missing; refusing to edit", rev3.stderr)
+        self.assertEqual(lock3.read_text(), wired_lock3)
+
+    def test_cargo_artifact_directory_binding(self):
+        # 1. CARGO_TARGET_DIR + CARGO_BUILD_TARGET installs bound binaries, ignoring stale target/release.
+        root, repo, fs = self._setup_env()
+        ext_target = root / "ext-target"
+        self._populate_release_dir(ext_target / "x86_64-unknown-linux-gnu/release", tag="bound")
+        res = self._run(
+            root, repo, fs,
+            extra_env={
+                "CARGO_TARGET_DIR": str(ext_target),
+                "CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((fs / "usr/local/bin/irlumed").read_bytes(), b"bound irlumed\n")
+        self.assertEqual((fs / "usr/lib64/security/pam_irlume.so").read_bytes(), b"bound libpam_irlume.so\n")
+
+        # 2. .cargo/config.toml [build] target-dir and target bind deployment artifacts.
+        root2, repo2, fs2 = self._setup_env()
+        ext_target2 = root2 / "cfg-target"
+        self._populate_release_dir(ext_target2 / "x86_64-unknown-linux-gnu/release", tag="cfgbound")
+        (repo2 / ".cargo").mkdir()
+        (repo2 / ".cargo").chmod(0o755)
+        (repo2 / ".cargo/config.toml").write_text(
+            f'[build]\ntarget-dir = "{ext_target2}"\ntarget = "x86_64-unknown-linux-gnu"\n'
+        )
+        (repo2 / ".cargo/config.toml").chmod(0o644)
+        res2 = self._run(root2, repo2, fs2)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual((fs2 / "usr/local/bin/irlume").read_bytes(), b"cfgbound irlume\n")
+
+        # 3. Ambiguous flat target/release + target/<triple>/release refuses without --target.
+        root3, repo3, fs3 = self._setup_env()
+        sentinels3 = self._plant_sentinel_binaries(fs3)
+        self._populate_release_dir(repo3 / "target/x86_64-unknown-linux-gnu/release", tag="triple")
+        res3 = self._run(root3, repo3, fs3)
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn("ambiguous Cargo release artifacts", res3.stderr)
+        for path, content in sentinels3.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        # 4. World-writable ancestor .cargo/config.toml is skipped (cannot hijack deploy).
+        root4, repo4, fs4 = self._setup_env()
+        nested = root4 / "untrusted-parent/nested-repo"
+        shutil.move(str(repo4), str(nested))
+        (root4 / "untrusted-parent/.cargo").mkdir(parents=True)
+        (root4 / "untrusted-parent/.cargo/config.toml").write_text(
+            '[build]\ntarget-dir = "/nonexistent-attacker-target"\n'
+        )
+        os.chmod(root4 / "untrusted-parent", 0o0777)
+        res4 = self._run(root4, nested, fs4)
+        self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
+        self.assertIn("skipping untrusted ancestor Cargo config", res4.stderr)
+        self.assertEqual((fs4 / "usr/local/bin/irlumed").read_bytes(), b"synthetic irlumed\n")
+
+        # 5. Malformed/unsupported Cargo config syntaxes and symlinked in-repo config fail closed.
+        for label, bad_cfg in (
+            ("top_level_dotted", 'build.target-dir = "/tmp/x"\n'),
+            ("inline_table", 'build = { target = "x86_64-unknown-linux-gnu" }\n'),
+            ("internal_quotes", '[build]\ntarget-dir = "/a" "b"\n'),
+        ):
+            with self.subTest(case=label):
+                root5, repo5, fs5 = self._setup_env()
+                (repo5 / ".cargo").mkdir()
+                (repo5 / ".cargo").chmod(0o755)
+                (repo5 / ".cargo/config.toml").write_text(bad_cfg)
+                (repo5 / ".cargo/config.toml").chmod(0o644)
+                res5 = self._run(root5, repo5, fs5)
+                self.assertNotEqual(res5.returncode, 0)
+                self.assertIn("failed to parse [build] settings", res5.stderr)
+
+        root6, repo6, fs6 = self._setup_env()
+        (repo6 / ".cargo").mkdir()
+        (repo6 / ".cargo").chmod(0o755)
+        real_cfg6 = root6 / "outside.toml"
+        real_cfg6.write_text('[build]\ntarget = "x86_64-unknown-linux-gnu"\n')
+        real_cfg6.chmod(0o644)
+        (repo6 / ".cargo/config.toml").symlink_to(real_cfg6)
+        res6 = self._run(root6, repo6, fs6)
+        self.assertNotEqual(res6.returncode, 0)
+        self.assertIn("refusing untrusted in-repo Cargo config", res6.stderr)
+
+        # 6. Relative target-dir in CARGO_HOME always resolves relative to dirname(CARGO_HOME),
+        # regardless of whether basename(CARGO_HOME) is ".cargo".
+        root7, repo7, fs7 = self._setup_env()
+        ch7 = root7 / "home7/.cargo"
+        ch7.mkdir(parents=True)
+        (root7 / "home7").chmod(0o755)
+        ch7.chmod(0o755)
+        (ch7 / "config.toml").write_text('[build]\ntarget-dir = "rel-target"\n')
+        (ch7 / "config.toml").chmod(0o644)
+        self._populate_release_dir(root7 / "home7/rel-target/release", tag="ch7")
+        res7 = self._run(root7, repo7, fs7, extra_env={"CARGO_HOME": str(ch7)})
+        self.assertEqual(res7.returncode, 0, res7.stdout + res7.stderr)
+        self.assertEqual((fs7 / "usr/local/bin/irlume").read_bytes(), b"ch7 irlume\n")
+
+        root8, repo8, fs8 = self._setup_env()
+        ch8 = root8 / "custom8/my-cargo-home"
+        ch8.mkdir(parents=True)
+        (root8 / "custom8").chmod(0o755)
+        ch8.chmod(0o755)
+        (ch8 / "config.toml").write_text('[build]\ntarget-dir = "rel-target"\n')
+        (ch8 / "config.toml").chmod(0o644)
+        self._populate_release_dir(root8 / "custom8/rel-target/release", tag="ch8-parent")
+        self._populate_release_dir(ch8 / "rel-target/release", tag="ch8-wrong-subdir")
+        res8 = self._run(root8, repo8, fs8, extra_env={"CARGO_HOME": str(ch8)})
+        self.assertEqual(res8.returncode, 0, res8.stdout + res8.stderr)
+        self.assertEqual((fs8 / "usr/local/bin/irlume").read_bytes(), b"ch8-parent irlume\n")
+
+        # 7. Cargo config precedence: extensionless `config` wins over `config.toml`
+        # in both `.cargo/` and `$CARGO_HOME/`.
+        root9, repo9, fs9 = self._setup_env()
+        (repo9 / ".cargo").mkdir()
+        (repo9 / ".cargo").chmod(0o755)
+        winner9 = root9 / "legacy-config-target"
+        self._populate_release_dir(winner9 / "release", tag="legacy-cfg")
+        (repo9 / ".cargo/config").write_text(f'[build]\ntarget-dir = "{winner9}"\n')
+        (repo9 / ".cargo/config").chmod(0o644)
+        (repo9 / ".cargo/config.toml").write_text('[build]\ntarget-dir = "/nonexistent-toml-loser"\n')
+        (repo9 / ".cargo/config.toml").chmod(0o644)
+        res9 = self._run(root9, repo9, fs9)
+        self.assertEqual(res9.returncode, 0, res9.stdout + res9.stderr)
+        self.assertEqual((fs9 / "usr/local/bin/irlume").read_bytes(), b"legacy-cfg irlume\n")
+
+        root10, repo10, fs10 = self._setup_env()
+        ch10 = root10 / "home10/.cargo"
+        ch10.mkdir(parents=True)
+        (root10 / "home10").chmod(0o755)
+        ch10.chmod(0o755)
+        self._populate_release_dir(root10 / "home10/legacy-rel/release", tag="ch10-legacy")
+        (ch10 / "config").write_text('[build]\ntarget-dir = "legacy-rel"\n')
+        (ch10 / "config").chmod(0o644)
+        (ch10 / "config.toml").write_text('[build]\ntarget-dir = "/nonexistent-toml-loser"\n')
+        (ch10 / "config.toml").chmod(0o644)
+        res10 = self._run(root10, repo10, fs10, extra_env={"CARGO_HOME": str(ch10)})
+        self.assertEqual(res10.returncode, 0, res10.stdout + res10.stderr)
+        self.assertEqual((fs10 / "usr/local/bin/irlume").read_bytes(), b"ch10-legacy irlume\n")
+
+    def test_pam_module_dir_ancestor_validation(self):
+        # 1. Group-writable /usr/lib64/security refuses before mutating binaries.
+        root1, repo1, fs1 = self._setup_env()
+        sentinels1 = self._plant_sentinel_binaries(fs1)
+        os.chmod(fs1 / "usr/lib64/security", 0o0775)
+        res1 = self._run(root1, repo1, fs1)
+        self.assertNotEqual(res1.returncode, 0)
+        self.assertIn("group-writable or world-writable", res1.stderr)
+        for path, content in sentinels1.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        # 2. Symlink at leaf /usr/lib64/security refuses.
+        root2, repo2, fs2 = self._setup_env()
+        res2 = self._run(
+            root2, repo2, fs2,
+            pam_security_symlink=str(fs2 / "usr/lib64/security"),
+        )
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("refusing symlink", res2.stderr)
+
+        # 3. Symlinked /usr/lib64 pointing into a group-writable directory refuses.
+        root3, repo3, fs3 = self._setup_env()
+        os.chmod(fs3 / "usr/lib64", 0o0775)
+        res3 = self._run(
+            root3, repo3, fs3,
+            lib64_symlink_override=str(fs3 / "usr/lib64"),
+        )
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn("group-writable or world-writable", res3.stderr)
+
+    def test_pam_directive_parser_edge_cases_and_mode_hardening(self):
+        # Active pam_irlume.so forms (-auth, bracketed control, backslash continuation) MUST be detected.
+        for label, lock_text in (
+            ("optional_dash_auth", "#%PAM-1.0\n-auth sufficient pam_irlume.so wait\nauth substack fingerprint-auth\n"),
+            ("bracketed_ctrl", "#%PAM-1.0\nauth [success=1 default=ignore] pam_irlume.so wait\nauth substack fingerprint-auth\n"),
+            ("backslash_continuation", "#%PAM-1.0\nauth sufficient \\\npam_irlume.so wait\nauth substack fingerprint-auth\n"),
+        ):
+            with self.subTest(active_case=label):
+                root, repo, fs = self._setup_env()
+                lock = fs / "etc/pam.d/kde-fingerprint"
+                lock.write_text(lock_text)
+                lock.chmod(0o644)
+                res = self._run(root, repo, fs)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                # Already active externally -> left untouched without backup.
+                self.assertEqual(lock.read_text(), lock_text)
+                self.assertFalse((fs / "etc/pam.d/kde-fingerprint.pre-irlume").exists())
+
+        # Non-matching forms (@include, include, substack, pam_irlume_view.so, bracketed mod) MUST NOT count as wired.
+        for label, lock_text in (
+            ("at_include", "#%PAM-1.0\n@include pam_irlume.so\nauth substack fingerprint-auth\n"),
+            ("include_ctrl", "#%PAM-1.0\nauth include pam_irlume.so\nauth substack fingerprint-auth\n"),
+            ("substack_ctrl", "#%PAM-1.0\nauth substack pam_irlume.so\nauth substack fingerprint-auth\n"),
+            ("pam_irlume_view", "#%PAM-1.0\nsession optional pam_irlume_view.so\nauth substack fingerprint-auth\n"),
+        ):
+            with self.subTest(non_match_case=label):
+                root, repo, fs = self._setup_env()
+                lock = fs / "etc/pam.d/kde-fingerprint"
+                lock.write_text(lock_text)
+                lock.chmod(0o644)
+                res = self._run(root, repo, fs)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("auth        sufficient    pam_irlume.so wait", lock.read_text())
+                self.assertTrue((fs / "etc/pam.d/kde-fingerprint.pre-irlume").is_file())
+
+        # Group-writable / world-writable live PAM files MUST be refused on apply and --revert.
+        for mode_val in (0o664, 0o666):
+            for mode_label, cli_args in (("apply", ()), ("revert", ("--revert",))):
+                with self.subTest(pam_mode=oct(mode_val), action=mode_label):
+                    root, repo, fs = self._setup_env()
+                    greeter = fs / "etc/pam.d/plasmalogin"
+                    greeter.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+                    os.chmod(greeter, mode_val)
+                    res = self._run(root, repo, fs, *cli_args)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("group-writable or world-writable PAM file", res.stderr)
+
+        # Restrictive 0600 live PAM file preserves 0600 on both backup and published live file.
+        root_m, repo_m, fs_m = self._setup_env()
+        greeter_m = fs_m / "etc/pam.d/plasmalogin"
+        lock_m = fs_m / "etc/pam.d/kde-fingerprint"
+        greeter_m.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        os.chmod(greeter_m, 0o600)
+        os.chmod(lock_m, 0o600)
+        res_m = self._run(root_m, repo_m, fs_m)
+        self.assertEqual(res_m.returncode, 0, res_m.stdout + res_m.stderr)
+        self.assertEqual(os.stat(greeter_m).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(fs_m / "etc/pam.d/plasmalogin.pre-irlume").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(lock_m).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(fs_m / "etc/pam.d/kde-fingerprint.pre-irlume").st_mode & 0o777, 0o600)
+
+        # Missing semodule when ownership marker exists fails in --revert preflight BEFORE mutating PAM!
+        root_s, repo_s, fs_s = self._setup_env()
+        greeter_s = fs_s / "etc/pam.d/plasmalogin"
+        greeter_s.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        greeter_s.chmod(0o644)
+        (fs_s / "shims/semodule").write_text("#!/bin/sh\nexit 0\n")
+        (fs_s / "shims/semodule").chmod(0o755)
+        self.assertEqual(self._run(root_s, repo_s, fs_s).returncode, 0)
+        wired_greeter_s = greeter_s.read_text()
+        no_semodule_path = self._make_minimal_path(root_s, fs_s, exclude={"semodule"})
+        rev_s = self._run(root_s, repo_s, fs_s, "--revert", path_override=no_semodule_path)
+        self.assertNotEqual(rev_s.returncode, 0)
+        self.assertIn("semodule is not installed", rev_s.stderr)
+        # Live PAM stack and backup MUST remain untouched because preflight aborted before mutation!
+        self.assertEqual(greeter_s.read_text(), wired_greeter_s)
+        self.assertTrue((fs_s / "etc/pam.d/plasmalogin.pre-irlume").is_file())
 
 
 if __name__ == "__main__":

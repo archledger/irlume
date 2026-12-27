@@ -3,6 +3,7 @@
 # Copyright the irlume contributors.
 """Isolated bubblewrap regressions for scripts/install-host.sh; never touch the host."""
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,13 @@ MODELS = (
     "liveness_vit.onnx",
     "flir.onnx",
 )
-BINS = ("irlumed", "irlume", "irlume-password-verify", "libpam_irlume_view.so")
+BINS = (
+    "irlumed",
+    "irlume",
+    "irlume-password-verify",
+    "libpam_irlume.so",
+    "libpam_irlume_view.so",
+)
 
 SHIM_BODY = r'''
 import json
@@ -138,11 +145,25 @@ def _mirror_top_path(cmd: list[str], path: str) -> None:
         cmd.extend(["--ro-bind", path, path])
 
 
+@functools.lru_cache(maxsize=1)
+def _bwrap_supports_overlay() -> bool:
+    res = subprocess.run(
+        ["bwrap", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = (res.stdout or "") + (res.stderr or "")
+    return "--overlay-src" in help_text and "--tmp-overlay" in help_text
+
+
 def _mount_lib_dir(
     cmd: list[str],
     host_dir: str,
     guest_dir: str,
     overrides: dict[str, tuple[str, Path]],
+    *,
+    need_root_dir: bool = False,
 ) -> None:
     """Mount a host library directory read-only while overlaying child targets safely."""
     host_path = Path(host_dir)
@@ -152,14 +173,22 @@ def _mount_lib_dir(
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
         return
 
-    if all((host_path / name).exists() for name in overrides):
+    if not overrides:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        return
+
+    all_overrides_exist = all(
+        (host_path / name).exists() and not (host_path / name).is_symlink()
+        for name in overrides
+    )
+    if not need_root_dir and all_overrides_exist:
         cmd.extend(["--ro-bind", host_dir, guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
         return
 
     entries = sorted(os.scandir(host_dir), key=lambda e: e.name)
-    if len(entries) <= 256:
+    if len(entries) <= 1500:
         cmd.extend(["--dir", guest_dir])
         for entry in entries:
             if entry.name in overrides:
@@ -171,13 +200,28 @@ def _mount_lib_dir(
                 cmd.extend(["--ro-bind", entry.path, target])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
-    else:
+    elif _bwrap_supports_overlay():
         cmd.extend(["--overlay-src", host_dir, "--tmp-overlay", guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    elif all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    else:
+        raise RuntimeError(
+            f"Cannot mount {guest_dir} with overrides {sorted(overrides)}: "
+            f"{host_dir} has {len(entries)} entries and bwrap lacks --overlay-src/--tmp-overlay"
+        )
 
 
-def _build_bwrap_sandbox(root: Path, fs: Path) -> list[str]:
+def _build_bwrap_sandbox(
+    root: Path,
+    fs: Path,
+    *,
+    pam_security_symlink: str | None = None,
+    lib64_symlink_override: str | None = None,
+) -> list[str]:
     """Assemble a clean tmpfs-root bwrap filesystem that needs no host /etc or /usr/share targets."""
     cmd = [
         "bwrap",
@@ -199,19 +243,39 @@ def _build_bwrap_sandbox(root: Path, fs: Path) -> list[str]:
     _mirror_top_path(cmd, "/bin")
     _mirror_top_path(cmd, "/sbin")
     _mirror_top_path(cmd, "/lib")
-    _mirror_top_path(cmd, "/lib64")
+    if (
+        (pam_security_symlink is not None or lib64_symlink_override is not None)
+        and os.path.exists("/lib64")
+        and os.path.realpath("/lib64") == os.path.realpath("/usr/lib64")
+    ):
+        # On Ubuntu/Debian, /lib64 -> usr/lib64 holds ld-linux-x86-64.so.2.
+        # Bind host's real /lib64 directory directly at /lib64 so the ELF
+        # dynamic linker stays reachable while /usr/lib64 carries the test override.
+        cmd.extend(["--ro-bind", os.path.realpath("/lib64"), "/lib64"])
+    else:
+        _mirror_top_path(cmd, "/lib64")
 
     lib_overrides: dict[str, tuple[str, Path]] = {}
     lib64_overrides: dict[str, tuple[str, Path]] = {
         "security": ("--bind", fs / "usr/lib64/security"),
     }
-    if os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
-        lib_overrides.update(lib64_overrides)
+    if pam_security_symlink is not None:
+        # Mount a clean real /usr/lib64 whose leaf `security` entry is a symlink.
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        cmd.extend([
+            "--dir", "/usr/lib64",
+            "--symlink", pam_security_symlink, "/usr/lib64/security",
+        ])
+    elif lib64_symlink_override is not None:
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        cmd.extend(["--symlink", lib64_symlink_override, "/usr/lib64"])
+    elif os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
+        lib_overrides.update(lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides, need_root_dir=True)
         cmd.extend(["--symlink", os.readlink("/usr/lib64"), "/usr/lib64"])
     else:
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
-        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides, need_root_dir=True)
 
     # Bind host python prefix if it lives outside /usr (e.g. hosted toolcache).
     py_real = Path(sys.executable).resolve()
@@ -243,27 +307,90 @@ def _build_bwrap_sandbox(root: Path, fs: Path) -> list[str]:
 
 
 class InstallHostTests(unittest.TestCase):
-    def _build_fixture_repo(self, base: Path) -> Path:
-        repo = base / "repo"
+    def _populate_release_dir(
+        self,
+        release_dir: Path,
+        *,
+        tag: str = "synthetic",
+        omit_bins: set[str] | None = None,
+        probe_exit: int = 1,
+        probe_marker: Path | None = None,
+    ) -> None:
+        (release_dir / "examples").mkdir(parents=True, exist_ok=True)
+        real_sleep = shutil.which("sleep")
+        assert real_sleep is not None, "sleep executable required for MainPID exe fixture"
+        omit = omit_bins or set()
+        for name in BINS:
+            if name in omit:
+                continue
+            p = release_dir / name
+            if name == "irlumed":
+                shutil.copy2(real_sleep, p)
+            else:
+                p.write_bytes(f"{tag} {name}\n".encode())
+            p.chmod(0o755)
+        probe = release_dir / "examples/tflite_runtime_probe"
+        if probe_marker is not None:
+            probe.write_text(f"#!/bin/sh\necho {tag} > {probe_marker}\nexit {probe_exit}\n")
+        else:
+            probe.write_text(f"#!/bin/sh\nexit {probe_exit}\n")
+        probe.chmod(0o755)
+
+    def _build_fixture_repo(
+        self,
+        base: Path,
+        *,
+        repo_subdir: str = "repo",
+        omit_bins: set[str] | None = None,
+        target_triple: str | None = None,
+        external_target_dir: Path | None = None,
+        plant_stale_flat: bool = False,
+        cargo_config: str | None = None,
+        cargo_config_legacy: str | None = None,
+        cargo_config_symlink: bool = False,
+        probe_marker: Path | None = None,
+    ) -> Path:
+        repo = base / repo_subdir
         (repo / "scripts").mkdir(parents=True)
+        for p in (base, *repo.parents, repo):
+            if p == base or base in p.parents:
+                p.chmod(0o755)
         shutil.copy2(INSTALLER, repo / "scripts/install-host.sh")
         shutil.copytree(ROOT / "packaging", repo / "packaging")
         (repo / "cameras.d").mkdir()
         (repo / "cameras.d/README.md").write_text("docs\n")
         (repo / "cameras.d/04f2-b6bf.toml").write_text("schema_version = 1\n")
-        (repo / "target/release/examples").mkdir(parents=True)
-        real_sleep = shutil.which("sleep")
-        assert real_sleep is not None, "sleep executable required for MainPID exe fixture"
-        for name in BINS:
-            p = repo / "target/release" / name
-            if name == "irlumed":
-                shutil.copy2(real_sleep, p)
+        target_root = external_target_dir if external_target_dir is not None else (repo / "target")
+        release_dir = (
+            target_root / target_triple / "release"
+            if target_triple is not None
+            else target_root / "release"
+        )
+        self._populate_release_dir(
+            release_dir,
+            tag="bound",
+            omit_bins=omit_bins,
+            probe_marker=probe_marker,
+        )
+        if plant_stale_flat:
+            self._populate_release_dir(repo / "target/release", tag="stale")
+        if cargo_config is not None or cargo_config_legacy is not None:
+            (repo / ".cargo").mkdir(parents=True, exist_ok=True)
+            (repo / ".cargo").chmod(0o755)
+        if cargo_config is not None:
+            cfg_path = repo / ".cargo/config.toml"
+            if cargo_config_symlink:
+                target_cfg = base / "symlinked-cargo-config.toml"
+                target_cfg.write_text(cargo_config)
+                target_cfg.chmod(0o644)
+                cfg_path.symlink_to(target_cfg)
             else:
-                p.write_bytes(f"synthetic {name}\n".encode())
-            p.chmod(0o755)
-        probe = repo / "target/release/examples/tflite_runtime_probe"
-        probe.write_text("#!/bin/sh\nexit 1\n")
-        probe.chmod(0o755)
+                cfg_path.write_text(cargo_config)
+                cfg_path.chmod(0o644)
+        if cargo_config_legacy is not None:
+            legacy_cfg_path = repo / ".cargo/config"
+            legacy_cfg_path.write_text(cargo_config_legacy)
+            legacy_cfg_path.chmod(0o644)
         (repo / "models").mkdir()
         for name in MODELS:
             (repo / "models" / name).write_bytes(f"model {name}\n".encode())
@@ -292,11 +419,81 @@ class InstallHostTests(unittest.TestCase):
         populate_var_lib_state: bool = False,
         var_lib_files: dict[str, str] | None = None,
         ort_mode: str = "external",
+        omit_bins: set[str] | None = None,
+        dir_modes: dict[str, int] | None = None,
+        dir_symlinks: list[str] | None = None,
+        target_triple: str | None = None,
+        use_external_target_dir: bool = False,
+        plant_stale_flat: bool = False,
+        cargo_config: str | None = None,
+        cargo_config_legacy: str | None = None,
+        cargo_config_symlink: bool = False,
+        ancestor_cargo_config: tuple[str, int, str] | None = None,
+        cargo_home_rel: str | None = None,
+        cargo_home_config: str | None = None,
+        cargo_home_config_legacy: str | None = None,
+        cargo_home_rel_target_dir: str | None = None,
+        repo_subdir: str = "repo",
+        pam_security_symlink: str | None = None,
+        lib64_symlink_override: str | None = None,
+        extra_args: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
+        with_tflite_so: bool = False,
     ):
         temp = tempfile.TemporaryDirectory(prefix="irlume-install-host-")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        repo = self._build_fixture_repo(root)
+        ext_target = (root / "ext-cargo-target") if use_external_target_dir else None
+        probe_marker = root / "probe-ran.txt" if with_tflite_so else None
+        rendered_cargo_cfg = (
+            cargo_config.format(root=root, ext_target=ext_target)
+            if cargo_config is not None
+            else None
+        )
+        rendered_cargo_cfg_legacy = (
+            cargo_config_legacy.format(root=root, ext_target=ext_target)
+            if cargo_config_legacy is not None
+            else None
+        )
+        repo = self._build_fixture_repo(
+            root,
+            repo_subdir=repo_subdir,
+            omit_bins=omit_bins,
+            target_triple=target_triple,
+            external_target_dir=ext_target,
+            plant_stale_flat=plant_stale_flat,
+            cargo_config=rendered_cargo_cfg,
+            cargo_config_legacy=rendered_cargo_cfg_legacy,
+            cargo_config_symlink=cargo_config_symlink,
+            probe_marker=probe_marker,
+        )
+        if ancestor_cargo_config is not None:
+            anc_rel, anc_mode, anc_text = ancestor_cargo_config
+            anc_dir = root / anc_rel
+            anc_dir.mkdir(parents=True, exist_ok=True)
+            (anc_dir / ".cargo").mkdir(parents=True, exist_ok=True)
+            (anc_dir / ".cargo").chmod(0o755)
+            anc_cfg = anc_dir / ".cargo/config.toml"
+            anc_cfg.write_text(anc_text.format(root=root, ext_target=ext_target))
+            anc_cfg.chmod(0o644)
+            os.chmod(anc_dir, anc_mode)
+        cargo_home_dir = None
+        if cargo_home_rel is not None:
+            cargo_home_dir = root / cargo_home_rel
+            cargo_home_dir.mkdir(parents=True, exist_ok=True)
+            for p in (*cargo_home_dir.parents, cargo_home_dir):
+                if p == root or root in p.parents:
+                    p.chmod(0o755)
+            if cargo_home_config is not None:
+                ch_cfg = cargo_home_dir / "config.toml"
+                ch_cfg.write_text(cargo_home_config.format(root=root, ext_target=ext_target))
+                ch_cfg.chmod(0o644)
+            if cargo_home_config_legacy is not None:
+                ch_legacy = cargo_home_dir / "config"
+                ch_legacy.write_text(cargo_home_config_legacy.format(root=root, ext_target=ext_target))
+                ch_legacy.chmod(0o644)
+            if cargo_home_rel_target_dir is not None:
+                self._populate_release_dir(root / cargo_home_rel_target_dir / "release", tag="cargo-home-rel")
 
         ort_dir = root / "ort"
         ort_dir.mkdir()
@@ -335,7 +532,28 @@ class InstallHostTests(unittest.TestCase):
             "sys-aa",
             "shims",
         ):
-            (fs / rel).mkdir(parents=True, exist_ok=True)
+            p = fs / rel
+            p.mkdir(parents=True, exist_ok=True)
+        for d in (
+            fs / "usr",
+            fs / "usr/local",
+            fs / "usr/local/bin",
+            fs / "usr/local/libexec",
+            fs / "usr/local/share",
+            fs / "usr/libexec",
+            fs / "usr/share",
+            fs / "usr/share/polkit-1",
+            fs / "usr/share/polkit-1/actions",
+            fs / "usr/share/irlume",
+            fs / "usr/lib64",
+            fs / "usr/lib64/security",
+            fs / "var",
+            fs / "var/lib",
+        ):
+            d.chmod(0o755)
+        if with_tflite_so:
+            (fs / "usr/share/irlume/tflite").mkdir(parents=True, exist_ok=True)
+            (fs / "usr/share/irlume/tflite/libtensorflowlite_c.so").write_bytes(b"synthetic tflite\n")
         (fs / "usr/lib64/security/pam_permit.so").write_bytes(b"synthetic pam_permit\n")
         (fs / "sys-aa/enabled").write_text("Y\n" if apparmor_enabled else "N\n")
         real_sleep = shutil.which("sleep")
@@ -374,6 +592,25 @@ class InstallHostTests(unittest.TestCase):
         elif dest_symlink == "var_lib_irlume":
             (fs / "var/lib/irlume").symlink_to(root)
 
+        if dir_symlinks:
+            decoy = root / "symlink-decoy"
+            decoy.mkdir(exist_ok=True)
+            for rel in dir_symlinks:
+                p = fs / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if p.exists() or p.is_symlink():
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                p.symlink_to(decoy)
+
+        if dir_modes:
+            for rel, mode in dir_modes.items():
+                p = fs / rel
+                p.mkdir(parents=True, exist_ok=True)
+                os.chmod(p, mode)
+
         if existing_unit_state_dir is not None:
             legacy_dir = root / existing_unit_state_dir
             legacy_dir.mkdir(parents=True, exist_ok=True)
@@ -408,9 +645,11 @@ class InstallHostTests(unittest.TestCase):
                 ef.write_text(content.format(root=root))
         if populate_var_lib_state:
             (fs / "var/lib/irlume").mkdir(parents=True, exist_ok=True)
+            (fs / "var/lib/irlume").chmod(0o700)
             (fs / "var/lib/irlume/profiles.json").write_text('{"profiles":[]}\n')
         if var_lib_files:
             (fs / "var/lib/irlume").mkdir(parents=True, exist_ok=True)
+            (fs / "var/lib/irlume").chmod(0o700)
             for rel_name, content in var_lib_files.items():
                 dest_p = fs / "var/lib/irlume" / rel_name
                 dest_p.parent.mkdir(parents=True, exist_ok=True)
@@ -442,8 +681,19 @@ class InstallHostTests(unittest.TestCase):
         sleep_shim.write_text("#!/bin/sh\nexit 0\n")
         sleep_shim.chmod(0o755)
 
-        bwrap_cmd = _build_bwrap_sandbox(root, fs) + [
+        rendered_extra_args = [
+            a.format(root=root, ext_target=ext_target) for a in (extra_args or [])
+        ]
+        rendered_pam_sym = pam_security_symlink.format(root=root) if pam_security_symlink else None
+        rendered_lib64_sym = lib64_symlink_override.format(root=root) if lib64_symlink_override else None
+        bwrap_cmd = _build_bwrap_sandbox(
+            root,
+            fs,
+            pam_security_symlink=rendered_pam_sym,
+            lib64_symlink_override=rendered_lib64_sym,
+        ) + [
             "bash", str(repo / "scripts/install-host.sh"), "--ort", str(ort_arg),
+            *rendered_extra_args,
         ]
         env = {
             "PATH": f"{fs / 'shims'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
@@ -451,6 +701,11 @@ class InstallHostTests(unittest.TestCase):
             "TEST_STATE": str(state_path),
             "LC_ALL": "C",
         }
+        if cargo_home_dir is not None:
+            env["CARGO_HOME"] = str(cargo_home_dir)
+        if extra_env:
+            for k, v in extra_env.items():
+                env[k] = v.format(root=root, ext_target=ext_target)
         proc = subprocess.run(bwrap_cmd, env=env, capture_output=True, text=True, timeout=30)
         calls = json.loads(calls_path.read_text()) if calls_path.exists() else []
         state = json.loads(state_path.read_text())
@@ -533,6 +788,25 @@ class InstallHostTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(sec.returncode, 0, sec.stdout + sec.stderr)
+
+        # Both PAM modules are installed (0644) without modifying /etc/pam.d/* greeter stacks.
+        pam_auth = fs / "usr/lib64/security/pam_irlume.so"
+        pam_view = fs / "usr/lib64/security/pam_irlume_view.so"
+        self.assertEqual(pam_auth.read_bytes(), b"bound libpam_irlume.so\n")
+        self.assertEqual(stat.S_IMODE(pam_auth.stat().st_mode), 0o644)
+        self.assertEqual(pam_view.read_bytes(), b"bound libpam_irlume_view.so\n")
+        self.assertEqual(stat.S_IMODE(pam_view.stat().st_mode), 0o644)
+        self.assertEqual(sorted(p.name for p in (fs / "etc/pam.d").iterdir()), ["irlume-retry-reset"])
+
+        # Desktop entry was staged with rewritten /usr/local/bin paths and icon installed at 0644.
+        desktop = fs / "usr/local/share/applications/io.github.archledger.Irlume.desktop"
+        desktop_text = desktop.read_text()
+        self.assertIn("Exec=/usr/local/bin/irlume tui\n", desktop_text)
+        self.assertIn("TryExec=/usr/local/bin/irlume\n", desktop_text)
+        self.assertEqual(stat.S_IMODE(desktop.stat().st_mode), 0o644)
+        icon = fs / "usr/local/share/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg"
+        self.assertEqual(icon.read_bytes(), (ROOT / "packaging/desktop/io.github.archledger.Irlume.svg").read_bytes())
+        self.assertEqual(stat.S_IMODE(icon.stat().st_mode), 0o644)
 
         # Fresh install uses enable --now, not restart
         self.assertIn(["systemctl", "daemon-reload"], calls)
@@ -942,6 +1216,311 @@ class InstallHostTests(unittest.TestCase):
         )
         self.assertNotEqual(proc_activating_stuck.returncode, 0)
         self.assertIn("did not reach active state", proc_activating_stuck.stderr)
+
+    def test_refuses_missing_libpam_irlume_so(self):
+        proc, fs, calls, _ = self._run_installer(
+            apparmor_enabled=False,
+            omit_bins={"libpam_irlume.so"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("libpam_irlume.so", proc.stderr)
+        self.assertFalse((fs / "usr/lib64/security/pam_irlume.so").exists())
+        self.assertFalse((fs / "usr/lib64/security/pam_irlume_view.so").exists())
+        self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+    def test_refuses_group_writable_or_symlink_usr_local_ancestors(self):
+        for label, rel, mode in (
+            ("usr_local_2775_staff", "usr/local", 0o2775),
+            ("usr_local_bin_0775", "usr/local/bin", 0o0775),
+            ("usr_local_share_0777", "usr/local/share", 0o0777),
+            ("usr_local_share_apps_0775", "usr/local/share/applications", 0o0775),
+            ("usr_local_share_icons_0775", "usr/local/share/icons", 0o0775),
+        ):
+            with self.subTest(case=label):
+                proc, fs, calls, _ = self._run_installer(
+                    apparmor_enabled=False,
+                    dir_modes={rel: mode},
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("group-writable or world-writable", proc.stderr)
+                self.assertIn("local privilege escalation", proc.stderr)
+                self.assertFalse((fs / "usr/local/bin/irlumed").exists())
+                self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+        for label, rel in (
+            ("applications_symlink", "usr/local/share/applications"),
+            ("icons_symlink", "usr/local/share/icons"),
+        ):
+            with self.subTest(case=label):
+                proc, fs, calls, _ = self._run_installer(
+                    apparmor_enabled=False,
+                    dir_symlinks=[rel],
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("refusing symlink", proc.stderr)
+                self.assertFalse((fs / "usr/local/bin/irlumed").exists())
+                self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+    def test_legacy_state_guard_rejects_systemd_specifiers_and_unescapes_double_percent(self):
+        for label, unit_text in (
+            ("unit_env_percent_p", '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/%p-legacy"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("unit_env_percent_i", '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/%i-legacy"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("unit_env_percent_t", '[Service]\nEnvironment="IRLUME_STATE_DIR=%t/irlume"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("unit_env_trailing_percent", '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/irlume%"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("unit_env_key_specifier", '[Service]\nEnvironment="%p_STATE_DIR=/var/lib/custom"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("envfile_optional_percent_p", '[Service]\nEnvironmentFile=-/etc/%p/irlume.env\nExecStart=/usr/local/bin/irlumed\n'),
+        ):
+            with self.subTest(case=label):
+                proc, _, calls, _ = self._run_installer(
+                    already_active=True,
+                    apparmor_enabled=False,
+                    existing_unit_text=unit_text,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unresolved systemd specifier", proc.stderr)
+                self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+        # Unrelated Environment= assignments carrying systemd specifiers must not
+        # block installation when IRLUME_STATE_DIR has no unresolved specifier.
+        proc_unrelated, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="SERVICE_NAME=%p"\n'
+                'Environment="IRLUME_STATE_DIR=/var/lib/irlume" "OTHER_TAG=%i"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertEqual(proc_unrelated.returncode, 0, proc_unrelated.stderr)
+
+        # Drop-in with unresolved specifier must also fail closed.
+        proc_dropin, _, calls_dropin, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_text="[Service]\nExecStart=/usr/local/bin/irlumed\n",
+            dropin_files={
+                "10-spec.conf": '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/%p-dropin"\n',
+            },
+        )
+        self.assertNotEqual(proc_dropin.returncode, 0)
+        self.assertIn("unresolved systemd specifier", proc_dropin.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_dropin)
+
+        # Escaped %% unescapes to literal % and detects real legacy state in that directory.
+        proc_esc, _, calls_esc, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-100%-state",
+            populate_legacy_state=True,
+            populate_var_lib_state=False,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="IRLUME_STATE_DIR={root}/legacy-100%%-state"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertNotEqual(proc_esc.returncode, 0)
+        self.assertIn("would be stranded", proc_esc.stderr)
+        self.assertIn("legacy-100%-state", proc_esc.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_esc)
+
+        # Once that literal % legacy state is migrated, %% succeeds cleanly.
+        proc_esc_ok, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-100%-state",
+            populate_legacy_state=True,
+            populate_var_lib_state=True,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="IRLUME_STATE_DIR={root}/legacy-100%%-state"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertEqual(proc_esc_ok.returncode, 0, proc_esc_ok.stderr)
+
+    def test_cargo_artifact_directory_binding(self):
+        # 1. CARGO_TARGET_DIR + CARGO_BUILD_TARGET installs bound binaries and runs bound probe,
+        # ignoring stale flat $REPO/target/release artifacts.
+        proc_env, fs_env, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            use_external_target_dir=True,
+            plant_stale_flat=True,
+            with_tflite_so=True,
+            extra_env={
+                "CARGO_TARGET_DIR": "{ext_target}",
+                "CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu",
+            },
+        )
+        self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+        self.assertEqual((fs_env / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+        self.assertEqual((fs_env / "usr/lib64/security/pam_irlume.so").read_bytes(), b"bound libpam_irlume.so\n")
+        self.assertEqual((fs_env.parent / "probe-ran.txt").read_text().strip(), "bound")
+
+        # 2. .cargo/config.toml [build] target-dir and target bind both binaries and probe.
+        proc_cfg, fs_cfg, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            use_external_target_dir=True,
+            plant_stale_flat=True,
+            with_tflite_so=True,
+            cargo_config='[build]\ntarget-dir = "{ext_target}"\ntarget = "x86_64-unknown-linux-gnu"\n',
+        )
+        self.assertEqual(proc_cfg.returncode, 0, proc_cfg.stderr)
+        self.assertEqual((fs_cfg / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+        self.assertEqual((fs_cfg.parent / "probe-ran.txt").read_text().strip(), "bound")
+
+        # 3. Explicit --target-dir and --target CLI flags work under sudo (no env needed).
+        proc_cli, fs_cli, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            use_external_target_dir=True,
+            plant_stale_flat=True,
+            extra_args=["--target-dir", "{ext_target}", "--target", "x86_64-unknown-linux-gnu"],
+        )
+        self.assertEqual(proc_cli.returncode, 0, proc_cli.stderr)
+        self.assertEqual((fs_cli / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+
+        # 4. Ambiguous checkout with both flat target/release and target/<triple>/release refuses.
+        proc_amb, _, calls_amb, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            plant_stale_flat=True,
+        )
+        self.assertNotEqual(proc_amb.returncode, 0)
+        self.assertIn("ambiguous Cargo release artifacts", proc_amb.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_amb)
+
+    def test_pam_module_dir_merged_usr_and_ancestor_validation(self):
+        # 1. Group-writable PAM module directory must fail closed before writing anything.
+        proc_gw, fs_gw, calls_gw, _ = self._run_installer(
+            apparmor_enabled=False,
+            dir_modes={"usr/lib64/security": 0o0775},
+        )
+        self.assertNotEqual(proc_gw.returncode, 0)
+        self.assertIn("group-writable or world-writable", proc_gw.stderr)
+        self.assertFalse((fs_gw / "usr/local/bin/irlumed").exists())
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_gw)
+
+        # 2. Symlink at leaf PAM module directory (/usr/lib64/security) must fail closed.
+        proc_leaf_sym, fs_leaf, calls_leaf, _ = self._run_installer(
+            apparmor_enabled=False,
+            pam_security_symlink="{root}/fs/usr/lib64/security",
+        )
+        self.assertNotEqual(proc_leaf_sym.returncode, 0)
+        self.assertIn("refusing symlink", proc_leaf_sym.stderr)
+        self.assertFalse((fs_leaf / "usr/local/bin/irlumed").exists())
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_leaf)
+
+        # 3. Intermediate /usr/lib64 symlink pointing into a group-writable directory must fail closed.
+        proc_bad_target, fs_bt, calls_bt, _ = self._run_installer(
+            apparmor_enabled=False,
+            dir_modes={"usr/lib64": 0o0775},
+            lib64_symlink_override="{root}/fs/usr/lib64",
+        )
+        self.assertNotEqual(proc_bad_target.returncode, 0)
+        self.assertIn("group-writable or world-writable", proc_bad_target.stderr)
+        self.assertFalse((fs_bt / "usr/local/bin/irlumed").exists())
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_bt)
+
+    def test_cargo_config_security_and_edge_cases(self):
+        # 1. World-writable ancestor .cargo/config.toml must be skipped (cannot hijack install).
+        proc_anc, fs_anc, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            repo_subdir="untrusted-parent/repo",
+            ancestor_cargo_config=(
+                "untrusted-parent",
+                0o0777,
+                '[build]\ntarget-dir = "/nonexistent-attacker-target"\n',
+            ),
+        )
+        self.assertEqual(proc_anc.returncode, 0, proc_anc.stderr)
+        self.assertIn("skipping untrusted ancestor Cargo config", proc_anc.stderr)
+        self.assertEqual((fs_anc / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+
+        # 2. Symlinked in-repo .cargo/config.toml must fail closed.
+        proc_sym, _, calls_sym, _ = self._run_installer(
+            apparmor_enabled=False,
+            cargo_config='[build]\ntarget = "x86_64-unknown-linux-gnu"\n',
+            cargo_config_symlink=True,
+        )
+        self.assertNotEqual(proc_sym.returncode, 0)
+        self.assertIn("refusing untrusted in-repo Cargo config", proc_sym.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_sym)
+
+        # 3. Unsupported top-level build.*, inline build table, and unescaped internal quotes fail closed.
+        for label, bad_cfg in (
+            ("top_level_dotted", 'build.target-dir = "/tmp/x"\n'),
+            ("top_level_inline_table", 'build = {{ target = "x86_64-unknown-linux-gnu" }}\n'),
+            ("unescaped_internal_quotes", '[build]\ntarget-dir = "/a" "b"\n'),
+        ):
+            with self.subTest(case=label):
+                proc_bad, _, calls_bad, _ = self._run_installer(
+                    apparmor_enabled=False,
+                    cargo_config=bad_cfg,
+                )
+                self.assertNotEqual(proc_bad.returncode, 0)
+                self.assertIn("failed to parse [build] settings", proc_bad.stderr)
+                self.assertNotIn(["systemctl", "daemon-reload"], calls_bad)
+
+        # 4. Closer multi-target config must not be shadowed by an ancestor single-target config.
+        proc_multi, _, calls_multi, _ = self._run_installer(
+            apparmor_enabled=False,
+            repo_subdir="trusted-parent/repo",
+            cargo_config='[build]\ntarget = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]\n',
+            ancestor_cargo_config=(
+                "trusted-parent",
+                0o0755,
+                '[build]\ntarget = "x86_64-unknown-linux-gnu"\n',
+            ),
+        )
+        self.assertNotEqual(proc_multi.returncode, 0)
+        self.assertIn("multiple [build].target triples", proc_multi.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_multi)
+
+        # 5. Relative target-dir in CARGO_HOME always resolves relative to dirname(CARGO_HOME),
+        # regardless of whether basename(CARGO_HOME) is ".cargo".
+        proc_ch1, fs_ch1, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            cargo_home_rel="home-dotcargo/.cargo",
+            cargo_home_config='[build]\ntarget-dir = "rel-target"\n',
+            cargo_home_rel_target_dir="home-dotcargo/rel-target",
+        )
+        self.assertEqual(proc_ch1.returncode, 0, proc_ch1.stderr)
+        self.assertEqual((fs_ch1 / "usr/local/bin/irlume").read_bytes(), b"cargo-home-rel irlume\n")
+
+        proc_ch2, fs_ch2, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            cargo_home_rel="custom-parent/custom-cargo-home",
+            cargo_home_config='[build]\ntarget-dir = "rel-target"\n',
+            cargo_home_rel_target_dir="custom-parent/rel-target",
+        )
+        self.assertEqual(proc_ch2.returncode, 0, proc_ch2.stderr)
+        self.assertEqual((fs_ch2 / "usr/local/bin/irlume").read_bytes(), b"cargo-home-rel irlume\n")
+
+        # 6. Cargo config precedence: extensionless `config` wins over `config.toml`
+        # in both `.cargo/` and `$CARGO_HOME/`.
+        proc_prec1, fs_prec1, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            use_external_target_dir=True,
+            cargo_config_legacy='[build]\ntarget-dir = "{ext_target}"\ntarget = "x86_64-unknown-linux-gnu"\n',
+            cargo_config='[build]\ntarget-dir = "/nonexistent-toml-loser"\n',
+        )
+        self.assertEqual(proc_prec1.returncode, 0, proc_prec1.stderr)
+        self.assertEqual((fs_prec1 / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+
+        proc_prec2, fs_prec2, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            cargo_home_rel="prec-home/.cargo",
+            cargo_home_config_legacy='[build]\ntarget-dir = "legacy-target"\n',
+            cargo_home_config='[build]\ntarget-dir = "/nonexistent-toml-loser"\n',
+            cargo_home_rel_target_dir="prec-home/legacy-target",
+        )
+        self.assertEqual(proc_prec2.returncode, 0, proc_prec2.stderr)
+        self.assertEqual((fs_prec2 / "usr/local/bin/irlume").read_bytes(), b"cargo-home-rel irlume\n")
 
 
 if __name__ == "__main__":

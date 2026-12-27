@@ -212,7 +212,7 @@ pub fn classify(req: &Request) -> Class {
     }
 }
 
-/// Why a camera request was turned away, in words a client can show.
+/// Why a request was turned away, in words a client can show.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
     /// An authentication is queued or running, so the camera belongs to it.
@@ -221,8 +221,10 @@ pub enum Refusal {
     /// resolve, is queued or running: that account's live status shows the
     /// work as unknown, and one refusal for both says nothing more.
     Busy,
-    /// This uid already has a camera operation queued or running.
+    /// This uid already has a camera or auth operation queued or running.
     AlreadyHoldsSlot,
+    /// This uid already has a non-camera (`Plain` or `Status`) request queued or running.
+    AlreadyHoldsPlainSlot,
     /// The arbiter is closed: the worker has drained and exited, so a queued
     /// job would never be taken. Unreachable while the accept loop lives
     /// (close() runs after it ends), but the doc above promises a refusal is
@@ -238,6 +240,9 @@ impl Refusal {
             Refusal::Busy => "camera busy: other work is in progress; retry in a moment",
             Refusal::AlreadyHoldsSlot => {
                 "camera busy: this account already has a camera operation in flight"
+            }
+            Refusal::AlreadyHoldsPlainSlot => {
+                "daemon busy: this account already has a request in flight; retry in a moment"
             }
             Refusal::ShuttingDown => "the daemon is shutting down; retry after it restarts",
         }
@@ -466,7 +471,7 @@ impl<T> Arbiter<T> {
             // behind slow TPM/storage operations.
             Class::Plain | Class::Status => {
                 if uid != 0 && inner.plain_slots.contains(&uid) {
-                    return Err(Refusal::AlreadyHoldsSlot);
+                    return Err(Refusal::AlreadyHoldsPlainSlot);
                 }
                 if uid != 0 {
                     inner.plain_slots.push(uid);
@@ -1130,9 +1135,14 @@ mod tests {
     fn non_root_plain_is_capped_to_one_slot_and_root_plain_is_prioritized() {
         let a = arb();
         assert_eq!(a.submit(Class::Plain, 1000, "u1000-p1"), Ok(()));
-        assert_eq!(
-            a.submit(Class::Plain, 1000, "u1000-p2"),
-            Err(Refusal::AlreadyHoldsSlot)
+        let plain_refusal = a
+            .submit(Class::Plain, 1000, "u1000-p2")
+            .expect_err("second Plain job for same non-root uid must refuse");
+        assert_eq!(plain_refusal, Refusal::AlreadyHoldsPlainSlot);
+        assert!(
+            !plain_refusal.message().contains("camera"),
+            "Plain refusal must not mention camera: {}",
+            plain_refusal.message()
         );
         assert_eq!(a.submit(Class::Plain, 1001, "u1001-p1"), Ok(()));
         assert_eq!(a.submit(Class::Plain, 0, "root-p1"), Ok(()));

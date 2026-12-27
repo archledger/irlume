@@ -1599,7 +1599,13 @@ fn main() {
             }
         }
     };
-    let socket_identity = capture_socket_identity(&listener, &socket);
+    let socket_identity = match capture_socket_identity(&listener, &socket) {
+        Ok(id) => id,
+        Err(e) => {
+            jout_err!("irlumed: {e}; refusing to run without socket watchdog");
+            std::process::exit(1);
+        }
+    };
     // The mode goes on with the bind, not at the accept loop: a socket that
     // exists but is 0600 refuses exactly the non-root clients this early bind
     // exists to admit. The reasoning for 0666 is at the accept loop below.
@@ -2708,7 +2714,10 @@ enum SocketWatchStatus {
     TransientError(std::io::Error),
 }
 
-fn capture_socket_identity(listener: &UnixListener, fallback_path: &str) -> Option<SocketIdentity> {
+fn capture_socket_identity(
+    listener: &UnixListener,
+    fallback_path: &str,
+) -> Result<Option<SocketIdentity>, String> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let path = listener
         .local_addr()
@@ -2716,17 +2725,21 @@ fn capture_socket_identity(listener: &UnixListener, fallback_path: &str) -> Opti
         .and_then(|addr| addr.as_pathname().map(std::path::Path::to_path_buf))
         .unwrap_or_else(|| std::path::PathBuf::from(fallback_path));
     if path.as_os_str().is_empty() {
-        return None;
+        return Ok(None);
     }
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("cannot stat listener socket {}: {e}", path.display()))?;
     if !meta.file_type().is_socket() {
-        return None;
+        return Err(format!(
+            "listener path {} is not a Unix socket",
+            path.display()
+        ));
     }
-    Some(SocketIdentity {
+    Ok(Some(SocketIdentity {
         path,
         dev: meta.dev(),
         ino: meta.ino(),
-    })
+    }))
 }
 
 fn check_socket_identity(expected: &SocketIdentity) -> SocketWatchStatus {
@@ -25588,7 +25601,8 @@ mod tests {
 
         // Even when configured fallback differs, identity records the actual bound path.
         let id = capture_socket_identity(&listener, "/nonexistent/configured.sock")
-            .expect("capture socket identity");
+            .expect("capture socket identity")
+            .expect("bound listener must have a pathname");
         assert_eq!(id.path, real_path);
         assert!(matches!(
             check_socket_identity(&id),
@@ -25601,6 +25615,23 @@ mod tests {
             check_socket_identity(&id),
             SocketWatchStatus::ReplacedOrGone
         ));
+        // If the bound socket is unlinked before capture_socket_identity runs,
+        // startup must fail instead of silently disabling the watchdog.
+        let missing_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
+            .expect_err("unlinked listener socket must error");
+        assert!(missing_err.contains("cannot stat"), "{missing_err}");
+
+        // If the bound pathname is replaced by a regular file before capture,
+        // startup must fail instead of silently disabling the watchdog.
+        std::fs::write(&real_path, b"not-a-socket").unwrap();
+        let non_socket_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
+            .expect_err("regular file at listener pathname must error");
+        assert!(
+            non_socket_err.contains("not a Unix socket"),
+            "{non_socket_err}"
+        );
+        std::fs::remove_file(&real_path).unwrap();
+
         let _replacement = UnixListener::bind(&real_path).unwrap();
         assert!(
             matches!(

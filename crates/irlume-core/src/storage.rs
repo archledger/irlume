@@ -1619,6 +1619,19 @@ fn save_in(
     ) -> irlume_common::Result<Option<template_key::WriteKey>>,
     publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
 ) -> irlume_common::Result<()> {
+    save_in_with_key_dir_sync(store, e, resolve_key, publish, sync_directory)
+}
+
+fn save_in_with_key_dir_sync(
+    store: EnrollmentStore,
+    e: &Enrollment,
+    resolve_key: impl FnOnce(
+        &str,
+        &mut Account<'_>,
+    ) -> irlume_common::Result<Option<template_key::WriteKey>>,
+    publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
+    sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> irlume_common::Result<()> {
     validate_enrollment_registration(e)?;
     let _state = template_key::UserStateLock::acquire_in(store, &e.user, false)?;
     let dir = store.primary_dir();
@@ -1647,6 +1660,21 @@ fn save_in(
             ),
         };
         return Err(irlume_common::Error::Policy(detail));
+    }
+    // A prior deletion may have unlinked `<user>.deleting` in VFS and failed
+    // `sync_dir(key_dir)`. Make its absence durable before publishing a new
+    // primary enrollment so power loss cannot resurrect the pending-deletion
+    // marker beside the new enrollment. Only a missing `key_dir` skips sync.
+    let key_dir = store.key_dir();
+    match sync_dir(&key_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(irlume_common::Error::Io(format!(
+                "sync {}: {err}",
+                key_dir.display()
+            )));
+        }
     }
     let uid = account.uid_to_record(Record::Enrollment, e.uid.or(e.loaded_for))?;
     validate_scope(store, &e.user, e, uid)?;
@@ -2113,7 +2141,7 @@ fn delete_with(
     delete_in(HYBRID, user, None, &mut sync_dir, || Ok(()))
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingScopedDeletion {
     #[serde(default)]
@@ -2254,18 +2282,26 @@ impl EnrollmentStore {
             return Ok(None);
         };
         Account::new(user).require(Record::Enrollment, pending.uid)?;
-        if profile != pending.profile.as_deref() {
-            let msg = match pending.profile.as_deref() {
-                Some(recorded) => format!(
-                    "deletion of profile '{recorded}' is still pending; retry deleting '{recorded}'"
-                ),
-                None => "an account-level face deletion is still pending; retry forgetting the recognizer or removing face data".into(),
-            };
-            return Err(irlume_common::Error::Protocol(msg));
-        }
+        check_pending_deletion_scope(profile, pending.profile.as_deref())?;
         check()?;
         finish_delete_unlocked(self, user, pending, &marker, true, &mut sync_directory).map(Some)
     }
+}
+
+fn check_pending_deletion_scope(
+    requested: Option<&str>,
+    recorded: Option<&str>,
+) -> irlume_common::Result<()> {
+    if requested != recorded {
+        let msg = match recorded {
+            Some(recorded) => format!(
+                "deletion of profile '{recorded}' is still pending; retry deleting '{recorded}'"
+            ),
+            None => "an account-level face deletion is still pending; retry forgetting the recognizer or removing face data".into(),
+        };
+        return Err(irlume_common::Error::Protocol(msg));
+    }
+    Ok(())
 }
 
 fn delete_in(
@@ -2282,9 +2318,13 @@ fn delete_in(
     let mut pending = match read_pending_scoped_deletion(&marker)? {
         Some(existing) => {
             account.require(Record::Enrollment, existing.uid)?;
+            check_pending_deletion_scope(profile, existing.profile.as_deref())?;
             existing
         }
-        None => PendingScopedDeletion::default(),
+        None => PendingScopedDeletion {
+            profile: profile.map(str::to_owned),
+            ..PendingScopedDeletion::default()
+        },
     };
     let primary_path = store.primary_path(user);
     let primary_present =
@@ -2294,9 +2334,6 @@ fn delete_in(
     }
     let camera_store = delete_camera_store_unlocked(store, user, sync_dir)?;
     pending.camera_store |= camera_store;
-    if pending.profile.is_none() {
-        pending.profile = profile.map(str::to_owned);
-    }
     if primary_present {
         pending.enrollment = true;
         write_pending_scoped_deletion(&marker, &pending)?;
@@ -2827,6 +2864,116 @@ mod tests {
             |_, _| panic!("must not fall through to first_save over a dangling key symlink"),
         );
         assert!(key_err.is_err());
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_in_refuses_scope_mismatch_while_primary_is_still_present() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(crate::test_tmp_dir("delete-scope-mismatch-with-primary"));
+        let _uid = crate::account::remember("u", 4100);
+        let (primary, _, _, _) = plant_account_state(&dir);
+        let marker = scoped_deletion_record_path(HYBRID, "u");
+        let pending = PendingScopedDeletion {
+            enrollment: true,
+            camera_store: false,
+            profile: None,
+            uid: Some(4100),
+        };
+        write_pending_scoped_deletion(&marker, &pending).unwrap();
+
+        // A profile-scoped deletion must refuse with Error::Protocol and leave
+        // both the marker (`profile: None`) and the primary enrollment untouched.
+        let err = HYBRID
+            .delete_profile_with_guard("u", "Face Profile 1", || Ok(()))
+            .expect_err("profile deletion must refuse an account-level pending marker");
+        assert!(
+            matches!(err, irlume_common::Error::Protocol(_)),
+            "expected Protocol error, got: {err:?}"
+        );
+        assert!(err.to_string().contains("account-level"), "{err}");
+        assert!(primary.is_file(), "primary must remain intact on refusal");
+        assert_eq!(
+            read_pending_scoped_deletion(&marker).unwrap(),
+            Some(pending),
+            "pending marker must not be mutated into a profile-scoped marker"
+        );
+
+        // Retrying with the matching account-level scope succeeds cleanly.
+        let deleted = HYBRID
+            .delete_with_guard("u", || Ok(()))
+            .expect("matching account-level retry must succeed");
+        assert!(deleted.enrollment);
+        assert!(!primary.exists());
+        assert!(!marker.exists());
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_in_syncs_key_dir_before_publishing_after_pending_marker_unlink() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(crate::test_tmp_dir("save-syncs-key-dir"));
+        let (primary, _, _, _) = plant_account_state(&dir);
+        let marker = scoped_deletion_record_path(HYBRID, "u");
+        let key_dir = HYBRID.key_dir();
+
+        // Simulate a deletion that unlinks `<user>.deleting` in VFS and then
+        // fails the final `sync_dir(key_dir)`.
+        let mut fail_marker_sync = |sync_target: &Path| {
+            if sync_target == key_dir && !marker.exists() {
+                Err(std::io::Error::other("simulated key_dir sync failure"))
+            } else {
+                sync_directory(sync_target)
+            }
+        };
+        let del_err = delete_in(HYBRID, "u", None, &mut fail_marker_sync, || Ok(()))
+            .expect_err("simulated marker-unlink key_dir sync error must fail deletion");
+        assert!(del_err.to_string().contains("sync"), "{del_err}");
+        assert!(!primary.exists());
+        assert!(!marker.exists());
+
+        // While `key_dir` sync still fails, `save_in` must refuse to publish a
+        // fresh enrollment so power loss cannot resurrect `<user>.deleting`.
+        let mut fresh = sample();
+        fresh.user = "u".into();
+        let save_err = save_in_with_key_dir_sync(
+            HYBRID,
+            &fresh,
+            |_, _| Ok(None),
+            |_path, _bytes| panic!("publisher must not run while key_dir sync fails"),
+            |sync_target| {
+                assert_eq!(sync_target, key_dir);
+                Err(std::io::Error::other("key_dir still failing sync"))
+            },
+        )
+        .expect_err("save_in must propagate key_dir sync errors");
+        assert!(save_err.to_string().contains("sync"), "{save_err}");
+        assert!(
+            !primary.exists(),
+            "primary must not be published while key_dir sync fails"
+        );
+
+        // Once `key_dir` sync succeeds, publishing the new enrollment succeeds.
+        save_in_with_key_dir_sync(
+            HYBRID,
+            &fresh,
+            |_, _| Ok(None),
+            |path, bytes| {
+                irlume_common::write_atomic_reporting(path, bytes, 0o600)
+                    .map_err(|e| irlume_common::Error::Io(e.to_string()))
+            },
+            sync_directory,
+        )
+        .expect("save_in must succeed once key_dir sync succeeds");
+        assert!(primary.is_file());
 
         std::env::remove_var("IRLUME_STATE_DIR");
         let _ = fs::remove_dir_all(&dir);

@@ -1642,3 +1642,96 @@ fn remove_camera_group_refuses_wrong_scope_and_unknown_groups() {
     assert!(refused.to_string().contains("no camera group"), "{refused}");
     s.engine.begin_attempt();
 }
+
+#[test]
+fn subsequent_group_mutation_recovers_interrupted_journal_instead_of_overwriting_it() {
+    let _g = env_guard();
+    let sandbox = Sandbox::new("interrupted-journal-mutation");
+    let (enr, _) = pad_matching_fixture(0.2, false);
+    let primary = sandbox.write_primary("pad-contract", &enr);
+    let primary_digest = irlume_common::sha256_hex(&primary);
+    let secondary_path = secondary_store_path("pad-contract");
+    std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();
+
+    // Simulate a crash after durable intent journal write for group A,
+    // before the secondary store itself was published.
+    let group_a_pair = GroupPair::Ordinary {
+        rgb: Some("046d:desk".into()),
+        ir: Some("046d:desk-ir".into()),
+    };
+    let pending_store = SecondaryStore {
+        format_version: SECONDARY_STORE_VERSION,
+        owner: "pad-contract".into(),
+        generation: 1,
+        primary_snapshot_sha256: primary_digest.clone(),
+        groups: vec![SecondaryGroup {
+            id: CameraGroupId::new("cam-046d-desk".into()).unwrap(),
+            pair: group_a_pair,
+            profiles: vec![desk_profile_payload()],
+            ir_to_rgb_registration: None,
+        }],
+    };
+    let pending_bytes = serde_json::to_vec(&pending_store).unwrap();
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+    let intent = irlume_core::multi_camera::commit::CommitIntent {
+        format_version: irlume_core::multi_camera::commit::INTENT_FORMAT_VERSION,
+        generation: 1,
+        primary_snapshot_sha256: primary_digest,
+        new_secondary_b64: encode_base64(&pending_bytes),
+    };
+    let intent_path = irlume_core::multi_camera::commit::intent_path_for(&secondary_path);
+    std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+    assert!(!secondary_path.exists());
+
+    // Now perform a subsequent camera-group addition as the FIRST operation
+    // after the crash, without any explicit resolve_commit call beforehand.
+    let group_b_pair = GroupPair::Ordinary {
+        rgb: Some("046d:dock".into()),
+        ir: Some("046d:dock-ir".into()),
+    };
+    let added = publish_camera_group(
+        "pad-contract",
+        &group_b_pair,
+        "cam-046d-dock",
+        &desk_profile_payload(),
+        &enr,
+        &mint(
+            "pad-contract",
+            EnrollmentOperation::add_group("cam-046d-dock".into(), &group_b_pair),
+        ),
+        1_000_300,
+    )
+    .expect("subsequent mutation must recover the pending journal first");
+    assert_eq!(added, "cam-046d-dock");
+    assert!(!intent_path.exists());
+
+    let final_store = irlume_core::multi_camera::load_secondary(&secondary_path)
+        .unwrap()
+        .expect("committed secondary store");
+    assert_eq!(final_store.generation, 2);
+    let ids: Vec<&str> = final_store.groups.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["cam-046d-desk", "cam-046d-dock"]);
+}

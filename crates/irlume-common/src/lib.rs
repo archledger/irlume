@@ -3413,6 +3413,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// modules concurrently.
 #[cfg(test)]
 pub(crate) mod testenv {
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -3421,6 +3424,68 @@ pub(crate) mod testenv {
         // A panic under the lock (failed assert) must not cascade into every
         // later env test; the env itself is per-test state, not shared data.
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return a base directory short enough that joining `max_suffix_bytes`
+    /// stays under Linux's 108-byte `sockaddr_un::sun_path` limit, falling
+    /// back from a deep `TMPDIR` to `/tmp` (or `/dev/shm`).
+    pub(crate) fn short_socket_base(max_suffix_bytes: usize) -> PathBuf {
+        const SUN_PATH_MAX: usize = 108;
+        let fits =
+            |base: &Path| base.as_os_str().as_bytes().len() + 1 + max_suffix_bytes < SUN_PATH_MAX;
+        let env_tmp = std::env::temp_dir();
+        if fits(&env_tmp) {
+            return env_tmp;
+        }
+        let tmp = PathBuf::from("/tmp");
+        if tmp.is_dir() && fits(&tmp) {
+            return tmp;
+        }
+        let shm = PathBuf::from("/dev/shm");
+        assert!(
+            shm.is_dir() && fits(&shm),
+            "no short base directory fits unix socket path ({max_suffix_bytes} suffix bytes)"
+        );
+        shm
+    }
+
+    /// Private `0700` temporary directory for test Unix sockets, auto-removed
+    /// on drop and guaranteed short enough for `sun_path` even under deep `TMPDIR`.
+    pub(crate) struct ShortSocketDir {
+        path: PathBuf,
+    }
+
+    impl ShortSocketDir {
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ShortSocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) fn short_socket_dir(tag: &str, max_suffix_bytes: usize) -> ShortSocketDir {
+        let dir_name = format!("il-{tag}-XXXXXX");
+        let base = short_socket_base(dir_name.len() + 1 + max_suffix_bytes);
+        let template = base.join(&dir_name);
+        let mut bytes = CString::new(template.as_os_str().as_bytes())
+            .expect("short socket dir template has no interior NUL")
+            .into_bytes_with_nul();
+        // SAFETY: `mkdtemp` takes a writable NUL-terminated buffer ending in `XXXXXX`.
+        let ptr = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        assert!(
+            !ptr.is_null(),
+            "mkdtemp({}) failed: {}",
+            template.display(),
+            std::io::Error::last_os_error()
+        );
+        let path = PathBuf::from(OsStr::from_bytes(
+            bytes.strip_suffix(&[0]).expect("NUL terminator"),
+        ));
+        ShortSocketDir { path }
     }
 }
 

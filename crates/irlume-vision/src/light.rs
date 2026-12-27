@@ -27,7 +27,10 @@ fn apply_luma_map(chip: &mut [u8], new_y: &[f32]) {
         if max_ch == 0 {
             continue;
         }
-        let y = luma(px[0], px[1], px[2]).max(1.0);
+        // `max_ch > 0` guarantees `y >= 0.114 > 0.0`. Do not clamp `y` up to
+        // `1.0`, or near-black colored pixels such as `[0, 0, 1]` shrink under
+        // identity transforms (`new_y == y` => `gain < 1`).
+        let y = luma(px[0], px[1], px[2]);
         let headroom = 255.0 / f32::from(max_ch);
         let gain = (new_y[i] / y).clamp(0.0, MAX_LUMA_GAIN.min(headroom));
         for pc in px.iter_mut() {
@@ -262,5 +265,24 @@ mod tests {
         let before = c.clone();
         clahe(&mut c, 112, 8, 3.0);
         assert_ne!(before, c, "CLAHE should modify a gradient");
+    }
+
+    #[test]
+    fn gamma_identity_preserves_low_luma_non_black_pixels() {
+        for initial in [
+            [0u8, 0, 0],
+            [0, 0, 1],
+            [0, 0, 2],
+            [1, 0, 0],
+            [0, 1, 0],
+            [1, 0, 1],
+        ] {
+            let mut px = initial;
+            gamma(&mut px, 1.0);
+            assert_eq!(
+                px, initial,
+                "gamma(1.0) must be an identity transform on low-luma pixel {initial:?}"
+            );
+        }
     }
 }

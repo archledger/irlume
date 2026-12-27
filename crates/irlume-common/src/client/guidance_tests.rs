@@ -149,11 +149,8 @@ fn guidance_observes_progress_before_result_and_keeps_one_deadline() {
 #[test]
 fn verify_with_guidance_falls_back_to_authenticate_on_bad_request() {
     let _guard = crate::testenv::lock();
-    let path = std::env::temp_dir().join(format!(
-        "irlume-guidance-fallback-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let sock_dir = crate::testenv::short_socket_dir("gf", 16);
+    let path = sock_dir.path().join("g.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let prev = std::env::var_os("IRLUME_SOCKET");
     std::env::set_var("IRLUME_SOCKET", &path);
@@ -228,11 +225,8 @@ fn verify_with_guidance_does_not_retry_other_errors_or_after_guidance() {
             "bad request",
         ),
     ] {
-        let path = std::env::temp_dir().join(format!(
-            "irlume-guidance-noretry-{}-{name}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let sock_dir = crate::testenv::short_socket_dir("gnr", 16);
+        let path = sock_dir.path().join("g.sock");
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let prev = std::env::var_os("IRLUME_SOCKET");
@@ -457,11 +451,8 @@ fn accept_within(listener: &UnixListener, timeout: Duration) -> UnixStream {
 #[test]
 fn verify_with_detailed_guidance_falls_back_once_and_accepts_coarse_daemon() {
     let _guard = crate::testenv::lock();
-    let path = std::env::temp_dir().join(format!(
-        "irlume-detailed-guidance-fallback-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let sock_dir = crate::testenv::short_socket_dir("dgf", 16);
+    let path = sock_dir.path().join("g.sock");
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let prev = std::env::var_os("IRLUME_SOCKET");
@@ -635,9 +626,8 @@ fn authenticate_with_brightness_boost_round_trips_and_rejects_non_opt_in() {
         io::ErrorKind::InvalidInput
     );
 
-    let path =
-        std::env::temp_dir().join(format!("irlume-boost-client-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sock_dir = crate::testenv::short_socket_dir("bc", 16);
+    let path = sock_dir.path().join("b.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let prev = std::env::var_os("IRLUME_SOCKET");
     std::env::set_var("IRLUME_SOCKET", &path);

@@ -170,36 +170,77 @@ const SAVE_STAGING_TAG: &str = "tmp";
 /// journal ([`commit::publish_with_intent`]).
 const COMMIT_STAGING_TAG: &str = "commit-tmp";
 
+/// Per-process monotonic counter so each staging attempt uses a fresh name.
+static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Removes an owned staging file on drop unless disarmed after rename.
+pub(crate) struct StagingFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// The file a writer stages `path`'s new bytes in before renaming it over
-/// `path`: `.<file name>.<tag>-<pid>` in the same directory. A crash, or a
-/// failed write or sync, before the rename leaves it behind with those
-/// bytes, which are plaintext embeddings on a host without a TPM.
+/// `path`: `.<file name>.<tag>-<pid>-<seq>` in the same directory. A crash
+/// before the rename leaves it behind with those bytes, which are plaintext
+/// embeddings on a host without a TPM; in-process pre-rename errors unlink it
+/// via [`StagingFileGuard`].
 fn staging_path(path: &Path, tag: &str) -> PathBuf {
     let name = path
         .file_name()
         .map_or_else(|| "secondary".into(), |n| n.to_string_lossy().into_owned());
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     path.parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!(".{name}.{tag}-{}", std::process::id()))
+        .join(format!(".{name}.{tag}-{}-{seq}", std::process::id()))
 }
 
 /// Whether `name`, an entry of the directory of the store at `store`, is a
 /// staging file a writer of that store or of its commit journal left behind
-/// ([`staging_path`], any process id). Another account's files never match:
-/// the file name must be followed by exactly one staging tag and a decimal
-/// process id.
+/// ([`staging_path`], any process id, with or without the per-attempt
+/// sequence suffix). Another account's files never match: the file name must
+/// be followed by exactly one staging tag and a decimal process id (plus an
+/// optional decimal sequence number).
 pub(crate) fn is_staging_file_of(store: &Path, name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     let journal = commit::intent_path_for(store);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let staged_by = |file: &str, tag: &str| {
         name.strip_prefix('.')
             .and_then(|rest| rest.strip_prefix(file))
             .and_then(|rest| rest.strip_prefix('.'))
             .and_then(|rest| rest.strip_prefix(tag))
             .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|suffix| {
+                let mut parts = suffix.split('-');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(pid), None, None) => digits(pid),
+                    (Some(pid), Some(seq), None) => digits(pid) && digits(seq),
+                    _ => false,
+                }
+            })
     };
     let (Some(store), Some(journal)) = (
         store.file_name().and_then(std::ffi::OsStr::to_str),
@@ -654,12 +695,18 @@ pub fn load_secondary(path: &Path) -> Result<Option<SecondaryStore>, SecondarySt
 }
 
 impl crate::backend_enrollment::EnrollmentStore {
-    /// Load a secondary store with only its namespace's template key.
+    /// Load a secondary store with only its namespace's template key,
+    /// completing any leftover commit journal first so callers always observe
+    /// committed state.
     ///
     /// # Errors
-    /// Returns pending-removal, key, parsing or I/O errors.
+    /// Returns pending-removal, journal recovery, key, parsing or I/O errors.
     pub fn load_secondary(self, user: &str) -> Result<Option<SecondaryStore>, SecondaryStoreError> {
         self.require_available(user).map_err(key_unavailable)?;
+        commit::resolve_in(self, user).map_err(|error| match error {
+            commit::CommitError::Store(e) => e,
+            commit::CommitError::Io(detail) => SecondaryStoreError::Io(detail),
+        })?;
         load_secondary_with_source(
             &self.secondary_path(user),
             &mut crate::template_key::RequestTemplateKey::for_store(self),
@@ -1019,22 +1066,22 @@ pub(crate) fn save_secondary_with_key(
     std::fs::create_dir_all(dir).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
     let temp = staging_path(path, SAVE_STAGING_TAG);
     use std::io::Write;
-    let write_all = |temp: &Path| -> std::io::Result<()> {
-        // Owner-only regardless of umask (ADR-0024 s1.2 permission clause).
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
-    };
-    write_all(&temp).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    std::fs::rename(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        SecondaryStoreError::Io(error.to_string())
-    })?;
+    // Owner-only regardless of umask (ADR-0024 s1.2 permission clause).
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
+    let mut guard = StagingFileGuard::new(temp);
+    file.write_all(&bytes)
+        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
+    drop(file);
+    std::fs::rename(guard.path(), path)
+        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
+    guard.disarm();
     let dir_file =
         std::fs::File::open(dir).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
     dir_file
@@ -1722,10 +1769,25 @@ mod tests {
                 staged.display()
             );
         }
+        for legacy in [
+            ".alice.json.tmp-1",
+            ".alice.json.commit-tmp-42",
+            ".alice.json.intent.commit-tmp-42",
+        ] {
+            assert!(is_staging_file_of(store, std::ffi::OsStr::new(legacy)));
+        }
+        assert_ne!(
+            staging_path(store, SAVE_STAGING_TAG),
+            staging_path(store, SAVE_STAGING_TAG),
+            "consecutive staging attempts must use distinct filenames"
+        );
         for name in [
             "alice.json",
             "alice.json.intent",
             ".alice.json.tmp-",
+            ".alice.json.tmp-1-",
+            ".alice.json.tmp-1-2-3",
+            ".alice.json.tmp-1-a",
             ".alice.json.tmp-12a",
             ".alice.json.tmp-1.swp",
             ".alice.json.intent.tmp-x",

@@ -517,7 +517,9 @@ pub(crate) mod tests {
             cli.display()
         );
         for dir in ["trusted", "pam", "units", "lock"] {
-            std::fs::create_dir(fixture.0.join(dir)).unwrap();
+            let path = fixture.0.join(dir);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::copy(&exe, fixture.0.join("trusted/irlumed")).unwrap();
         std::fs::copy(&cli, fixture.0.join("trusted/irlume")).unwrap();

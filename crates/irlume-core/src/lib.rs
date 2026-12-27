@@ -44,6 +44,20 @@ pub mod tpm;
 pub mod tpm_credential;
 pub mod tpm_pcrlock;
 
+/// Fallible file-presence check using `symlink_metadata`, so dangling symlinks
+/// and metadata errors (such as `EACCES` or `ENOTDIR`) are surfaced instead of
+/// collapsed to `false`.
+///
+/// # Errors
+/// Returns any `symlink_metadata` I/O error other than `NotFound`.
+pub fn path_present(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// A per-process-unique `/tmp` path for a test that writes to a state dir. A
 /// fixed path collides across users on a shared host: a CI run as one user
 /// leaves the dir owned by them, so a later run as a different user gets EACCES

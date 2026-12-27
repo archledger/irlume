@@ -191,14 +191,14 @@ pub(crate) fn name_for_record_writer(uid: u32) -> Option<String> {
     }
 }
 
-/// Resolve a username to its home directory via NSS.
+/// Resolve a username to its home directory and UID in one NSS lookup so
+/// keyring probes can enforce exact target-user ownership on every walked path
+/// component.
 ///
-/// Needed for the KDE wallet path: the wallet salt lives under the user's home,
-/// and the derivation has to read the SAME file `pam_kwallet5` derives against.
-/// Guessing `/home/<name>` would silently derive the wrong key for anyone whose
-/// home is elsewhere, which is exactly the population (LDAP, systemd-homed) the
-/// reentrant NSS lookups here exist to serve.
-pub fn home_for_name(name: &str) -> Option<std::path::PathBuf> {
+/// Needed for the KDE wallet / GNOME keyring path: guessing `/home/<name>`
+/// would silently look in the wrong directory for anyone whose home is
+/// elsewhere (LDAP, systemd-homed).
+pub fn home_and_uid_for_name(name: &str) -> Option<(std::path::PathBuf, u32)> {
     #[cfg(test)]
     if let Some(home) = HOME_STAND_IN.with(|stand_in| {
         stand_in
@@ -207,12 +207,16 @@ pub fn home_for_name(name: &str) -> Option<std::path::PathBuf> {
             .filter(|(account, _)| account == name)
             .map(|(_, home)| home.clone())
     }) {
-        return Some(home);
+        // Stand-in fixtures are created by the running test process.
+        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+        return Some((home, unsafe { libc::geteuid() }));
     }
     match lookup(Query::Name(name.into())) {
         Lookup::Found {
-            home: Some(home), ..
-        } if !home.is_empty() => Some(home.into()),
+            uid,
+            home: Some(home),
+            ..
+        } if !home.is_empty() => Some((home.into(), uid)),
         _ => None,
     }
 }
@@ -292,7 +296,7 @@ fn native_lookup(query: Query) -> Lookup {
 #[cfg(test)]
 thread_local! {
     static LOOKUP_PROBE: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((false, 0)) };
-    /// An account and the home [`home_for_name`] reports for it on this
+    /// An account and the home [`home_and_uid_for_name`] reports for it on this
     /// thread while a test has set one, so a dispatch test can give the
     /// account a GNOME login keyring without reading or writing a real home.
     pub(crate) static HOME_STAND_IN: std::cell::RefCell<Option<(String, std::path::PathBuf)>> =

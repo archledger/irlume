@@ -261,12 +261,10 @@ fn connect_now(path: &Path) -> io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::{CString, OsStr};
     use std::os::unix::{
         fs::{chown, PermissionsExt as _},
         net::UnixListener,
     };
-    use std::path::PathBuf;
 
     #[test]
     fn backend_status_replies_only_to_one_passive_frame() {
@@ -337,20 +335,8 @@ mod tests {
 
     #[test]
     fn backend_status_query_refuses_before_it_connects() {
-        let template = std::env::temp_dir().join("irlume-status-query-XXXXXX");
-        let mut template = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: mkdtemp receives a writable, NUL-terminated template.
-        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
-        let dir = PathBuf::from(OsStr::from_bytes(template.strip_suffix(&[0]).unwrap()));
-        struct Private(PathBuf);
-        impl Drop for Private {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let held = Private(dir.clone());
+        let held = crate::testenv::short_socket_dir("bsq", 16);
+        let dir = held.path().to_path_buf();
         let owner = std::fs::metadata(&dir).unwrap().uid();
         let endpoint = dir.join("status.sock");
         // The listener stands where the endpoint must be. Whether it saw a

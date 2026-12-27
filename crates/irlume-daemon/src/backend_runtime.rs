@@ -527,9 +527,7 @@ fn bind_status(path: &Path, owner: u32) -> io::Result<UnixListener> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::ffi::{CStr, CString, OsStr};
     use std::io::{BufRead as _, BufReader, Write as _};
-    use std::os::unix::ffi::OsStrExt as _;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -968,35 +966,27 @@ mod tests {
     /// A private directory from `mkdtemp` with a listener for the status
     /// loop. Its owner stands in for root through the `owner` argument.
     struct StatusFixture {
+        _guard: crate::test_support::ShortSocketDir,
         dir: PathBuf,
         listener: UnixListener,
     }
 
     impl StatusFixture {
         fn new() -> Self {
-            let template = std::env::temp_dir().join("irlume-backend-status-XXXXXX");
-            let mut template = CString::new(template.as_os_str().as_bytes())
-                .unwrap()
-                .into_bytes_with_nul();
-            // SAFETY: mkdtemp receives a writable, NUL-terminated template.
-            assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
-            let dir = PathBuf::from(OsStr::from_bytes(
-                CStr::from_bytes_with_nul(&template).unwrap().to_bytes(),
-            ));
+            let guard = crate::test_support::short_socket_dir("bs");
+            let dir = guard.path().to_path_buf();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             let listener = UnixListener::bind(dir.join("status.sock")).unwrap();
             listener.set_nonblocking(true).unwrap();
-            Self { dir, listener }
+            Self {
+                _guard: guard,
+                dir,
+                listener,
+            }
         }
 
         fn path(&self) -> PathBuf {
             self.dir.join("status.sock")
-        }
-    }
-
-    impl Drop for StatusFixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 

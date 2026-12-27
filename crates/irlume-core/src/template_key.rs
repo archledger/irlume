@@ -162,8 +162,20 @@ impl UserStateLock {
         if create {
             let dir_existed = dir.try_exists().unwrap_or(false);
             if dir_existed {
-                irlume_common::create_dir_all_durable(&dir)
-                    .map_err(|error| Error::Io(error.to_string()))?;
+                // `.locks` only holds advisory flock files; verify the existing
+                // directory without following symlinks and without re-fsyncing
+                // ancestors (so callers with a mode-0300 state_dir can still
+                // acquire the lock before durable state writes run).
+                #[cfg(unix)]
+                {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(
+                            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                        .open(&dir)
+                        .map_err(|error| Error::Io(error.to_string()))?;
+                }
             } else {
                 irlume_common::create_dir_all_durable_mode(&dir, 0o700)
                     .map_err(|error| Error::Io(error.to_string()))?;

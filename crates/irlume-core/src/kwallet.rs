@@ -360,14 +360,41 @@ fn has_gnome_login_keyring_owned(home: &Path, expected_uid: Option<u32>) -> bool
         == EntryCheck::Present
 }
 
-fn oo7_keeps_keyrings_owned(home: &Path, expected_uid: Option<u32>) -> bool {
-    let KeyringsDir::Verified(dir_fd, owner_uid) = open_verified_keyrings_dir(home, expected_uid)
-    else {
-        return false;
+/// Outcome of verifying whether oo7 keeps a user's keyrings below `home`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Oo7KeyringStatus {
+    /// Verified walk confirmed neither `v1/` nor `login.keyring.migrated` is
+    /// present (or `.local/share/keyrings` itself does not exist).
+    Absent,
+    /// Verified walk found a real, owner-matched `v1/` directory or
+    /// `login.keyring.migrated` regular file.
+    Present,
+    /// Verification rejected the keyrings path or an oo7 marker (symlink,
+    /// wrong type, wrong owner UID, unsafe mode, or I/O error) without
+    /// following symlinks.
+    Rejected,
+}
+
+fn oo7_status_owned(home: &Path, expected_uid: Option<u32>) -> Oo7KeyringStatus {
+    let (dir_fd, owner_uid) = match open_verified_keyrings_dir(home, expected_uid) {
+        KeyringsDir::Verified(dir_fd, owner_uid) => (dir_fd, owner_uid),
+        KeyringsDir::Absent => return Oo7KeyringStatus::Absent,
+        KeyringsDir::Rejected => return Oo7KeyringStatus::Rejected,
     };
-    verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR) == EntryCheck::Present
-        || verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG)
-            == EntryCheck::Present
+    let v1 = verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR);
+    let migrated =
+        verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG);
+    if v1 == EntryCheck::Present || migrated == EntryCheck::Present {
+        Oo7KeyringStatus::Present
+    } else if v1 == EntryCheck::Rejected || migrated == EntryCheck::Rejected {
+        Oo7KeyringStatus::Rejected
+    } else {
+        Oo7KeyringStatus::Absent
+    }
+}
+
+fn oo7_keeps_keyrings_owned(home: &Path, expected_uid: Option<u32>) -> bool {
+    oo7_status_owned(home, expected_uid) == Oo7KeyringStatus::Present
 }
 
 fn detect_kind_owned(
@@ -443,6 +470,14 @@ pub fn oo7_keeps_keyrings(home: &Path) -> bool {
 #[must_use]
 pub fn oo7_keeps_keyrings_for_uid(home: &Path, uid: u32) -> bool {
     oo7_keeps_keyrings_owned(home, Some(uid))
+}
+
+/// As [`oo7_keeps_keyrings_for_uid`], distinguishing genuinely absent oo7
+/// markers from rejected paths or symlinked/invalid markers so callers that
+/// enforce fail-closed guards do not treat rejected oo7 markers as absent.
+#[must_use]
+pub fn oo7_status_for_uid(home: &Path, uid: u32) -> Oo7KeyringStatus {
+    oo7_status_owned(home, Some(uid))
 }
 
 /// Whether `home/.local/share/keyrings/login.keyring` is a real regular file
@@ -887,6 +922,28 @@ mod tests {
             detect_kind_for_uid(&h_kde_only, other_uid, true),
             SecretKind::LoginPassword,
             "wrong-UID home even without .local/share/keyrings must be Rejected"
+        );
+        // 9. `oo7_status_for_uid` distinguishes genuinely absent markers from
+        //    symlinked/rejected oo7 markers without following symlinks.
+        assert_eq!(
+            oo7_status_for_uid(&h_real, my_uid),
+            Oo7KeyringStatus::Absent,
+            "verified keyrings dir with only login.keyring must report Absent oo7 status"
+        );
+        assert_eq!(
+            oo7_status_for_uid(&h_kde_only, my_uid),
+            Oo7KeyringStatus::Absent,
+            "genuinely absent .local/share/keyrings must report Absent oo7 status"
+        );
+        assert_eq!(
+            oo7_status_for_uid(&h_oo7, my_uid),
+            Oo7KeyringStatus::Rejected,
+            "symlinked v1/migrated markers must report Rejected oo7 status"
+        );
+        assert_eq!(
+            oo7_status_for_uid(&h_mid, my_uid),
+            Oo7KeyringStatus::Rejected,
+            "symlinked .local/share/keyrings must report Rejected oo7 status"
         );
 
         let _ = std::fs::remove_dir_all(&base);

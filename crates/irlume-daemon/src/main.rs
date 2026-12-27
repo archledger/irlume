@@ -12558,25 +12558,47 @@ fn dispatch_after_authorization(
                 // oo7 opens the login keyring with the login password, and the
                 // re-key that completes a token arm speaks only to
                 // gnome-keyring. Detection already declines such a home; this
-                // catches a client that asked for the kind explicitly.
-                if home_and_uid.as_ref().is_some_and(|(h, uid)| {
-                    irlume_core::kwallet::oo7_keeps_keyrings_for_uid(h, *uid)
-                }) {
-                    // An arm without a forced kind is refused too while a
-                    // token is armed; it cannot bypass the retention policy.
-                    let next = if already_token {
-                        "GNOME token disarm is currently unavailable; keep its envelope. \
-                         Do not replace it with a different kind"
-                            .to_string()
-                    } else {
-                        "Arm without forcing a kind".to_string()
-                    };
-                    let refusal = format!(
-                        "oo7 keeps '{user}'s login keyring and opens it with the login \
-                         password, which a token cannot replace; nothing was changed. {next}."
-                    );
-                    jout_notice!("irlumed: SealPassword: refused for '{user}': {refusal}");
-                    return Response::Error(refusal);
+                // catches a client that asked for the kind explicitly and also
+                // fails closed when an oo7 marker or keyrings path is rejected
+                // (without following symlinks).
+                match home_and_uid
+                    .as_ref()
+                    .map(|(h, uid)| irlume_core::kwallet::oo7_status_for_uid(h, *uid))
+                {
+                    Some(irlume_core::kwallet::Oo7KeyringStatus::Present) => {
+                        // An arm without a forced kind is refused too while a
+                        // token is armed; it cannot bypass the retention policy.
+                        let next = if already_token {
+                            "GNOME token disarm is currently unavailable; keep its envelope. \
+                             Do not replace it with a different kind"
+                                .to_string()
+                        } else {
+                            "Arm without forcing a kind".to_string()
+                        };
+                        let refusal = format!(
+                            "oo7 keeps '{user}'s login keyring and opens it with the login \
+                             password, which a token cannot replace; nothing was changed. {next}."
+                        );
+                        jout_notice!("irlumed: SealPassword: refused for '{user}': {refusal}");
+                        return Response::Error(refusal);
+                    }
+                    Some(irlume_core::kwallet::Oo7KeyringStatus::Rejected) => {
+                        let next = if already_token {
+                            "GNOME token disarm is currently unavailable; keep its envelope. \
+                             Do not replace it with a different kind"
+                                .to_string()
+                        } else {
+                            "Arm without forcing a kind".to_string()
+                        };
+                        let refusal = format!(
+                            "cannot verify whether oo7 keeps '{user}'s login keyring because \
+                             the keyring path or oo7 marker failed ownership/type verification; \
+                             nothing was changed. {next}."
+                        );
+                        jout_notice!("irlumed: SealPassword: refused for '{user}': {refusal}");
+                        return Response::Error(refusal);
+                    }
+                    Some(irlume_core::kwallet::Oo7KeyringStatus::Absent) | None => {}
                 }
                 // The re-key that completes a token arm CREATES the login
                 // keyring when none exists, keyed to the token, rather than
@@ -25675,6 +25697,43 @@ mod tests {
                 "symlinked login.keyring must be treated as absent: {msg}"
             ),
             other => panic!("symlinked login.keyring must refuse token arm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seal_password_refuses_forced_gnome_token_when_oo7_marker_is_symlinked() {
+        use std::os::unix::fs::symlink;
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("seal-oo7-symlink-rejected");
+        let _no_tpm = NoTpm::install();
+        let outside_dir = sb.dir.join("outside-v1");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let home = sb.dir.join("home-dave");
+        let kr = home.join(".local/share/keyrings");
+        std::fs::create_dir_all(&kr).unwrap();
+        std::fs::write(kr.join("login.keyring"), b"real keyring").unwrap();
+        symlink(&outside_dir, kr.join("v1")).unwrap();
+        crate::users::HOME_STAND_IN.with(|h| *h.borrow_mut() = Some(("dave".into(), home)));
+        let _clear = ClearHomeStandIn;
+
+        let resp = dispatch(
+            Request::SealPassword {
+                user: "dave".into(),
+                password: irlume_common::SecretBytes::new(b"hunter2".to_vec()),
+                kind: Some(irlume_common::KeyringSecretKind::GnomeKeyringToken),
+                wallet_salt: None,
+                wallet_salt_checked: true,
+            },
+            &peer(0),
+            &mut e,
+        );
+        match resp {
+            Response::Error(msg) => assert!(
+                msg.contains("cannot verify whether oo7 keeps"),
+                "symlinked v1 alongside valid login.keyring must fail closed: {msg}"
+            ),
+            other => panic!("symlinked oo7 marker must refuse forced token arm, got {other:?}"),
         }
     }
 

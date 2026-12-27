@@ -77,13 +77,16 @@ impl App {
         if self.is_first_run() && !has_failure {
             return ("e", "Enroll Face");
         }
-        let needs_attention = has_failure || self.repair.iter().any(|c| c.sev == Sev::Warn);
-        if needs_attention {
+        if has_failure {
             ("d", "Open Diagnostics")
-        } else if self.caps.rgb && self.enrolled_known() != Some(true) {
+        } else if self.caps.rgb && self.enrolled_known() == Some(false) {
             ("e", "Enroll Face")
         } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
             ("w", "Connect Login")
+        } else if self.repair.iter().any(|c| c.sev == Sev::Warn) {
+            ("d", "Open Diagnostics")
+        } else if self.enrolled_known().is_none() {
+            ("r", "Refresh Status")
         } else if self.caps.rgb {
             ("i", "Test Recognition (RGB)")
         } else {
@@ -125,7 +128,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ not connected", Style::new().dim()),
+                Some(false) => Span::styled("○ not connected", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_KEYRING => match ok {
@@ -136,7 +139,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ not armed", Style::new().dim()),
+                Some(false) => Span::styled("○ not armed", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_RECOVERY => match self.recovery {
@@ -160,7 +163,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().warn))
                 }
-                Some(_) => Span::styled("○ not set", Style::new().dim()),
+                Some(_) => Span::styled("○ not set", th().muted_style()),
             },
             SC_FINGERPRINT => match ok {
                 Some(true) => {
@@ -168,7 +171,7 @@ impl App {
                     let noun = if count == 1 { "finger" } else { "fingers" };
                     Span::styled(format!("● {count} {noun}"), Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ none enrolled", Style::new().dim()),
+                Some(false) => Span::styled("○ none enrolled", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_REPAIR => {
@@ -411,7 +414,7 @@ impl App {
                     let style = if index == 0 {
                         Style::new()
                     } else {
-                        Style::new().dim()
+                        th().muted_style()
                     };
                     clip_line(Line::from(Span::styled(text, style)), full_width)
                 })
@@ -471,7 +474,7 @@ impl App {
         )));
         lines.push(Line::from(Span::styled(
             format!("  {detail}"),
-            Style::new().dim(),
+            th().muted_style(),
         )));
         if show_checklist {
             let focused_key = self.focused_action().map(|(key, _)| key);
@@ -488,7 +491,7 @@ impl App {
             } else if !overlay_open && self.is_hovered(dismiss_rect) {
                 hover_style()
             } else {
-                Style::new().dim()
+                th().muted_style()
             };
             if hdr_y < area.y.saturating_add(area.height) {
                 self.hit(dismiss_rect, Click::Key(KeyCode::Char('x')));
@@ -641,7 +644,7 @@ impl App {
         if method_label && !hub_scrolled {
             lines.push(Line::from(Span::styled(
                 "  Recommended method",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         if show_rec_value {
@@ -652,25 +655,35 @@ impl App {
             lines.truncate(avail_h.saturating_sub(1));
         }
         let action_y = area.y.saturating_add(lines.len() as u16);
-        let action_rect = Rect::new(area.x, action_y, area.width, 1);
+        let key_chip = format!(" {key} ");
+        let key_w = u16::try_from(Line::raw(key_chip.as_str()).width()).unwrap_or(3);
+        let label_w = u16::try_from(Line::raw(label).width()).unwrap_or(0);
+        let cta_w = key_w
+            .saturating_add(1)
+            .saturating_add(label_w)
+            .min(area.width.saturating_sub(2));
+        let action_rect = Rect::new(area.x.saturating_add(2), action_y, cta_w, 1);
         let action_hovered = !overlay_open
             && action_y < area.y.saturating_add(area.height)
+            && action_rect.width > 0
             && self.is_hovered(action_rect);
-        if action_y < area.y.saturating_add(area.height) {
+        if action_y < area.y.saturating_add(area.height) && action_rect.width > 0 {
             self.hit(
                 action_rect,
                 Click::Key(footer_keycode(key).expect("overview actions use one key")),
             );
         }
         lines.push(Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                format!("  {key} "),
+                key_chip,
                 if action_hovered {
                     button_hover_style()
                 } else {
                     th().chip
                 },
             ),
+            Span::raw(" "),
             Span::styled(
                 label,
                 if action_hovered {
@@ -732,7 +745,13 @@ impl App {
             ("hardware unobserved".to_string(), theme.muted_style())
         };
         let profiles_val = if !self.profiles_loaded {
-            ("checking…".to_string(), Style::new().fg(theme.warn))
+            if self.profiles_load.is_some() {
+                ("checking…".to_string(), Style::new().fg(theme.warn))
+            } else if !self.daemon_up {
+                ("unknown (daemon stopped)".to_string(), theme.muted_style())
+            } else {
+                ("unavailable".to_string(), theme.muted_style())
+            }
         } else if self.profiles.is_empty() {
             ("none enrolled".to_string(), theme.muted_style())
         } else {

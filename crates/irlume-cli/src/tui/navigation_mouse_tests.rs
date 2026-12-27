@@ -101,6 +101,9 @@ fn handoff_listener_navigates_and_ignores_non_navigation_messages() {
     // (observed as the guided-enrollment test's sequence check failing).
     let _socket = dead_socket();
     let mut app = test_app();
+    app.caps.rgb = true;
+    app.reported_caps.rgb = true;
+    app.recompute_visible();
     inert_workers(&mut app);
     let name = format!("irlume-tui-test-{}", std::process::id());
     let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
@@ -369,6 +372,7 @@ fn clicking_a_footer_action_label_fires_its_key() {
         rgb: true,
     };
     app.daemon_up = true;
+    app.profiles_loaded = true;
     let area = Rect::new(0, 0, 120, 40);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
@@ -478,7 +482,11 @@ fn profile_ir_guidance_renders_and_mouse_rows_follow_scrolled_heights() {
             for line in crate::profile_ir::lines(&app.profiles[0]) {
                 assert!(text.contains(&line), "missing {line}: {text}");
             }
-            assert!(text.contains("[a] Improve Recognition with an IR camera."));
+            assert!(text.contains("Improve Recognition with an IR camera."));
+            assert!(
+                !text.contains("[a] Improve Recognition"),
+                "prose must not embed raw hotkey brackets: {text}"
+            );
         }
         let mut checked = 0;
         for (rect, click) in app.click_targets.borrow().iter() {

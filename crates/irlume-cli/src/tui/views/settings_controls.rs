@@ -726,12 +726,17 @@ impl App {
         let pref_usable = self
             .preferences
             .filter(|_| self.source_usable(Source::Preferences));
-        if let Some(pref) = pref_usable {
-            if key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden {
-                return Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
-            }
-            if key == SettingKey::EnforceBiopolicy && pref.biopolicy_overridden {
-                return Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+        let pref_authoritative = self.settings_origin != Some(SettingsOrigin::Daemon)
+            || self.preferences_strictly_newer_than_settings()
+            || self.settings_snapshot.is_none();
+        if pref_authoritative {
+            if let Some(pref) = pref_usable {
+                if key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden {
+                    return Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
+                }
+                if key == SettingKey::EnforceBiopolicy && pref.biopolicy_overridden {
+                    return Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+                }
             }
         }
         // Only `PrivilegedFaceConsent` and `EnforceBiopolicy` carry explicit
@@ -1551,12 +1556,12 @@ impl App {
         let row_height: u16 = if list_pane.height >= 8 { 2 } else { 1 };
         let visible_capacity = usize::from(list_pane.height / row_height).max(1);
         let show_scrollbar =
-            total_rows > visible_capacity && list_pane.width > 4 && list_pane.height >= 2;
+            total_rows > visible_capacity && list_pane.width > 5 && list_pane.height >= 2;
         let list_draw_area = if show_scrollbar {
             Rect::new(
                 list_pane.x,
                 list_pane.y,
-                list_pane.width.saturating_sub(1),
+                list_pane.width.saturating_sub(2),
                 list_pane.height,
             )
         } else {
@@ -1918,9 +1923,15 @@ impl App {
             None
         };
 
-        // Build right-aligned control spans and their relative widths.
-        let (control_spans, control_clicks, control_w) =
-            self.build_setting_control_widget(key, &obs, row_bg);
+        // Build right-aligned control spans and their relative widths, switching
+        // to a compact single-value toggle pill before any segment can clip.
+        let (control_spans, control_clicks, control_w) = self
+            .build_setting_control_widget_for_width(
+                key,
+                &obs,
+                row_bg,
+                Some(width.saturating_sub(14)),
+            );
 
         let lead = if is_selected {
             Span::styled(
@@ -2009,20 +2020,21 @@ impl App {
         }
 
         // Register specific control hitboxes FIRST (on_click matches first hit!),
-        // then the broader row selection hitbox, plus right-click row hit.
+        // skipping any segment that does not fit completely inside `rect` so no
+        // clipped ellipsis cell is ever clickable, then the broader row hitbox.
         for (rel_start, rel_end, click) in control_clicks {
-            let x = rect
-                .x
-                .saturating_add(control_start)
-                .saturating_add(rel_start);
-            let max_end = rect.right();
-            if x < max_end {
-                let w = rel_end
-                    .saturating_sub(rel_start)
-                    .min(max_end.saturating_sub(x));
-                if w > 0 {
-                    self.hit(Rect::new(x, rect.y, w, 1), click);
-                }
+            let start_col = control_start.saturating_add(rel_start);
+            let end_col = control_start.saturating_add(rel_end);
+            if end_col <= rect.width && end_col > start_col {
+                self.hit(
+                    Rect::new(
+                        rect.x.saturating_add(start_col),
+                        rect.y,
+                        end_col.saturating_sub(start_col),
+                        1,
+                    ),
+                    click,
+                );
             }
         }
         self.hit(rect, Click::SettingSelect(row_idx));
@@ -2057,12 +2069,14 @@ impl App {
         }
     }
 
-    /// Build right-aligned toggle pill or segmented control spans + relative click hitboxes.
-    pub(in crate::tui) fn build_setting_control_widget(
+    /// Build right-aligned toggle pill or segmented control spans + relative click hitboxes,
+    /// optionally falling back to a compact pill when `max_width` cannot fit all segments.
+    fn build_setting_control_widget_for_width(
         &self,
         key: SettingKey,
         obs: &SettingObservation,
         row_bg: Option<Color>,
+        max_width: Option<usize>,
     ) -> (Vec<Span<'static>>, Vec<(u16, u16, Click)>, usize) {
         let theme = th();
         if let Some(segments) = setting_segments(key) {
@@ -2080,6 +2094,34 @@ impl App {
                 );
             }
             let current = obs.effective_value.as_deref().unwrap_or("");
+            let full_w: usize = 2
+                + segments.len().saturating_sub(1)
+                + segments
+                    .iter()
+                    .map(|&(label, _)| Line::raw(label).width() + 2)
+                    .sum::<usize>();
+            if max_width.is_some_and(|cap| full_w > cap) {
+                let active_label = segments
+                    .iter()
+                    .find_map(|&(label, canonical)| {
+                        let is_active = if canonical.is_empty() {
+                            obs.effective_value.is_none() && obs.source == SettingSource::Default
+                        } else {
+                            current == canonical
+                        };
+                        is_active.then_some(label)
+                    })
+                    .or_else(|| segments.first().map(|&(label, _)| label))
+                    .unwrap_or("?");
+                let text = format!("[ ▸ {active_label} ]");
+                let w = Line::raw(text.as_str()).width() as u16;
+                let style = theme.pill_active_style();
+                return (
+                    vec![Span::styled(text, style)],
+                    vec![(0, w, Click::SettingToggle(key))],
+                    usize::from(w),
+                );
+            }
             let mut spans = Vec::new();
             let mut clicks = Vec::new();
             let mut col = 0u16;
@@ -2355,21 +2397,64 @@ impl App {
             )));
         }
 
-        let expanded = if include_v4l2 {
-            self.cam_ctrl_details_expanded
-        } else {
-            self.settings_details_expanded
-        };
         let para = Paragraph::new(lines).wrap(Wrap { trim: true });
-        let scroll_y = if expanded {
-            let needed = para.line_count(top_area.width);
-            needed
-                .saturating_sub(usize::from(top_area.height))
-                .min(u16::MAX as usize) as u16
+        let full_h = para.line_count(top_area.width);
+        let has_bar = full_h > usize::from(top_area.height) && top_area.width >= 5;
+        let text_w = if has_bar {
+            top_area.width.saturating_sub(2)
         } else {
-            0
+            top_area.width
         };
-        f.render_widget(para.scroll((scroll_y, 0)), top_area);
+        let total_h = para.line_count(text_w);
+        let max_scroll = total_h
+            .saturating_sub(usize::from(top_area.height))
+            .min(usize::from(u16::MAX)) as u16;
+        let scroll = self.inspector_scroll.min(max_scroll);
+        let insp_bounds = Rect::new(area.x, top_area.y, area.width, top_area.height);
+        self.inspector_view
+            .set((self.screen, insp_bounds, scroll, max_scroll));
+        f.render_widget(
+            para.scroll((scroll, 0)),
+            Rect::new(top_area.x, top_area.y, text_w, top_area.height),
+        );
+        if has_bar && max_scroll > 0 && top_area.height > 0 {
+            let track = Rect::new(
+                top_area.right().saturating_sub(1),
+                top_area.y,
+                1,
+                top_area.height,
+            );
+            let mut sb_state = ScrollbarState::new(usize::from(max_scroll).saturating_add(1))
+                .position(usize::from(scroll));
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::new().fg(theme.accent))
+                .track_style(theme.muted_style());
+            f.render_stateful_widget(bar, track, &mut sb_state);
+            self.register_drag(
+                track,
+                DragTarget::PageScrollbar {
+                    kind: ScrollbarKind::Inspector,
+                    track,
+                    max: usize::from(max_scroll),
+                },
+            );
+            let h = track.height;
+            for row in 0..h {
+                let target = if h <= 1 {
+                    0
+                } else {
+                    ((u32::from(row) * u32::from(max_scroll)) / u32::from(h - 1)) as u16
+                };
+                self.hit(
+                    Rect::new(track.x, track.y.saturating_add(row), 1, 1),
+                    Click::ScrollInspector(target),
+                );
+            }
+        }
 
         if let Some(v_area) = v4l2_area {
             self.draw_v4l2_inspector_panel(f, v_area);
@@ -2529,7 +2614,7 @@ impl App {
                 ]),
                 usize::from(width),
             ));
-            if self.cam_ctrl_details_expanded || self.settings_details_expanded {
+            if self.current_settings_details_expanded() {
                 let next = self.setting_next_value(key);
                 lines.push(clip_line(
                     Line::from(Span::styled(
@@ -2559,6 +2644,14 @@ impl App {
         lines
     }
 
+    fn current_settings_details_expanded(&self) -> bool {
+        match self.screen {
+            SC_SETTINGS => self.settings_details_expanded,
+            SC_CAMERA_CONTROLS => self.cam_ctrl_details_expanded,
+            _ => false,
+        }
+    }
+
     fn compact_inspector_strip_height(
         &self,
         main_area: Rect,
@@ -2570,7 +2663,7 @@ impl App {
         if max_strip == 0 {
             return 0;
         }
-        if !self.cam_ctrl_details_expanded {
+        if !self.current_settings_details_expanded() {
             return 3u16.min(max_strip);
         }
         let lines = self.compact_inspector_lines(main_area.width, selected_key, selected_extra);
@@ -2679,10 +2772,11 @@ impl App {
         } else if area.width >= 98 {
             36
         } else {
-            30
+            28
         };
-        let (main_area, inspector_area) = self.wide_split_layout(area, 90, inspector_w);
+        let (left_area, inspector_area) = self.wide_split_layout(area, 90, inspector_w);
         let wide = inspector_area.is_some();
+        let main_area = Self::split_left_with_gutter(left_area, wide);
 
         let keys = self.settings_section_keys();
         let extra_obs = self.extra_settings_observations();
@@ -2720,7 +2814,17 @@ impl App {
             self.source_status(Source::Preferences)
         )));
 
-        if let Some((line, hits)) = self.build_readonly_banner_row(main_area.width) {
+        // In wide split mode, `draw_page_paragraph_rects` reserves 2 cols at
+        // the right of `main_area` when scrolling (1 blank gap + 1 scrollbar
+        // track, keeping the split-divider gutter blank), so build banners,
+        // sub-tabs, and inline controls to match.
+        let row_w = if wide && main_area.width > 8 {
+            main_area.width.saturating_sub(2)
+        } else {
+            main_area.width
+        };
+
+        if let Some((line, hits)) = self.build_readonly_banner_row(row_w) {
             let row = lines.len();
             lines.push(line);
             for (s, e, click) in hits {
@@ -2731,7 +2835,7 @@ impl App {
                 });
             }
         }
-        if let Some((line, hits)) = self.build_restart_banner_row(main_area.width) {
+        if let Some((line, hits)) = self.build_restart_banner_row(row_w) {
             let row = lines.len();
             lines.push(line);
             for (s, e, click) in hits {
@@ -2742,12 +2846,12 @@ impl App {
                 });
             }
         }
-        if let Some((line, _)) = self.build_settings_origin_row(main_area.width) {
+        if let Some((line, _)) = self.build_settings_origin_row(row_w) {
             lines.push(line);
         }
 
         // Sub-tabs bar (`All`, `General & Security`, `Performance & Cache`) + `[R]` Reset.
-        let (tab_line, tab_hits) = self.build_settings_subtabs_row(main_area.width);
+        let (tab_line, tab_hits) = self.build_settings_subtabs_row(row_w);
         let tab_row = lines.len();
         lines.push(tab_line);
         for (s, e, click) in tab_hits {
@@ -2948,16 +3052,19 @@ impl App {
                 Some(false) => " · off (default)",
                 None => " · settings unavailable",
             };
+            let bio_overridden = self.biopolicy_override_active();
             let bio_prefix = Span::raw(format!("{lead}state  "));
             let bio_badge = setting_badge(bio);
             let bio_row = lines.len();
-            let bio_start = bio_prefix.width() as u16;
-            let bio_end = bio_start.saturating_add(bio_badge.width() as u16);
-            inline_targets.push(PageTarget {
-                line: bio_row,
-                columns: Some((bio_start, bio_end)),
-                click: Click::Key(KeyCode::Char('b')),
-            });
+            if !bio_overridden {
+                let bio_start = bio_prefix.width() as u16;
+                let bio_end = bio_start.saturating_add(bio_badge.width() as u16);
+                inline_targets.push(PageTarget {
+                    line: bio_row,
+                    columns: Some((bio_start, bio_end)),
+                    click: Click::Key(KeyCode::Char('b')),
+                });
+            }
             lines.push(Line::from(vec![
                 bio_prefix,
                 bio_badge,
@@ -2981,30 +3088,30 @@ impl App {
                 "  Restricts keyring release to Login/Elevation; password always stays available.",
                 muted,
             )));
-            let local_bio_override = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some();
-            if state.biopolicy_overridden || local_bio_override {
+            if bio_overridden {
                 lines.push(Line::raw(if state.biopolicy_overridden {
                     "  Daemon environment override controls biopolicy; the saved value has no effect."
                 } else {
                     "  Local environment override; daemon policy may differ. Remove it before changing this setting."
                 }));
+            } else {
+                let bio_unavailable = format!(
+                    "state unavailable; open {} to check the daemon",
+                    self.screen_title(SC_REPAIR)
+                );
+                push_page_actions(
+                    &mut lines,
+                    &mut page_actions,
+                    &[(
+                        "b",
+                        match bio {
+                            Some(true) => "turn it off (sudo)",
+                            Some(false) => "turn it on (sudo; asks first)",
+                            None => bio_unavailable.as_str(),
+                        },
+                    )],
+                );
             }
-            let bio_unavailable = format!(
-                "state unavailable; open {} to check the daemon",
-                self.screen_title(SC_REPAIR)
-            );
-            push_page_actions(
-                &mut lines,
-                &mut page_actions,
-                &[(
-                    "b",
-                    match bio {
-                        Some(true) => "turn it off (sudo)",
-                        Some(false) => "turn it on (sudo; asks first)",
-                        None => bio_unavailable.as_str(),
-                    },
-                )],
-            );
         }
 
         // Dynamic registry rows for all remaining `SettingSection::Settings` keys
@@ -3037,7 +3144,7 @@ impl App {
                 let row = lines.len();
                 let is_sel = selected_key == Some(key);
                 let (line, ctrl_hits) =
-                    self.build_inline_settings_registry_line(key, main_area.width, is_sel);
+                    self.build_inline_settings_registry_line(key, row_w, is_sel);
                 lines.push(line);
                 for (s, e, click) in ctrl_hits {
                     inline_targets.push(PageTarget {
@@ -3200,8 +3307,13 @@ impl App {
         let def = key.def();
         let obs = self.setting_observation(key);
         let row_bg = (is_selected && theme.uses_surface_elevation()).then_some(theme.bg_selected);
-        let (ctrl_spans, ctrl_clicks, ctrl_w) =
-            self.build_setting_control_widget(key, &obs, row_bg);
+        let w = usize::from(width);
+        let (ctrl_spans, ctrl_clicks, ctrl_w) = self.build_setting_control_widget_for_width(
+            key,
+            &obs,
+            row_bg,
+            Some(w.saturating_sub(12)),
+        );
         let (badge_txt, badge_color, badge_bold) = source_badge_parts(obs.source);
         let mut badge_style = Style::new().fg(badge_color);
         if badge_bold {
@@ -3212,7 +3324,6 @@ impl App {
         }
         let restart_pill =
             (def.apply_mode == SettingApplyMode::RestartRequired).then_some("restart");
-        let w = usize::from(width);
         let lead = if is_selected {
             Span::styled(
                 if theme.uses_surface_elevation() {
@@ -3284,8 +3395,10 @@ impl App {
             .into_iter()
             .filter_map(|(s, e, c)| {
                 let start = ctrl_start.saturating_add(s);
-                let end = ctrl_start.saturating_add(e).min(width);
-                (start < width && end > start).then_some((start, end, c))
+                let end = ctrl_start.saturating_add(e);
+                // Register only complete visible segments; never attach a click
+                // region to a clipped tail or ellipsis.
+                (end <= width && end > start).then_some((start, end, c))
             })
             .collect();
         (line, clicks)
@@ -3326,7 +3439,7 @@ impl App {
         let theme = th();
         let title = format!(
             " {} ",
-            fit_columns(menu.key.as_str(), usize::from(width.saturating_sub(4)))
+            clip_columns(menu.key.as_str(), usize::from(width.saturating_sub(4)))
         );
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)

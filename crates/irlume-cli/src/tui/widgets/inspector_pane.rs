@@ -489,13 +489,13 @@ impl App {
         }
 
         // First layout at full inner width; if overflowing and wide enough for a
-        // 1-column scrollbar, re-layout 1 column narrower so text never touches
-        // the scrollbar thumb.
+        // 1-column blank gutter + 1-column scrollbar, re-layout 2 columns
+        // narrower so text never touches the scrollbar thumb.
         let mut rows = flatten_items(&spec.items, spec.label_width, usize::from(inner.width));
         let needs_scroll = rows.len() > usize::from(inner.height);
-        let has_bar = needs_scroll && inner.width >= 4;
+        let has_bar = needs_scroll && inner.width >= 5;
         let text_w = if has_bar {
-            inner.width.saturating_sub(1)
+            inner.width.saturating_sub(2)
         } else {
             inner.width
         };
@@ -514,7 +514,7 @@ impl App {
         let visible_h = if more_below && spec.show_overflow_ellipsis && inner.height > 1 {
             let room = inner.height.saturating_sub(1);
             f.render_widget(
-                Paragraph::new(Span::styled("  …", Style::new().dim())),
+                Paragraph::new(Span::styled("  …", th().muted_style())),
                 Rect::new(inner.x, inner.y.saturating_add(room), text_w, 1),
             );
             room
@@ -623,7 +623,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(th().accent))
-                .track_style(Style::new().dim());
+                .track_style(th().muted_style());
             f.render_stateful_widget(bar, track, &mut sb_state);
             self.register_drag(
                 track,

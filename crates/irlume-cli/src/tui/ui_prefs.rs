@@ -8,10 +8,9 @@
 //! credentials, or biometric data, and fails open to Simple Mode defaults when
 //! missing, oversized, non-regular, or malformed.
 
-use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum file size accepted for `tui.toml` (prevents unbounded reads).
@@ -35,46 +34,98 @@ pub(super) struct UiPrefs {
 }
 
 /// Resolve the user's UI preference file path, or `None` when disabled or
-/// running with elevated root privileges over another user's home directory
-/// without an explicit `IRLUME_TUI_CONFIG` override.
+/// running with elevated root privileges over another user's environment.
 pub(super) fn resolve_path() -> Option<PathBuf> {
+    // SAFETY: `libc::geteuid` is an infallible read-only syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    resolve_path_for_euid(euid)
+}
+
+/// True only for clean absolute paths (leading `/`, at least one normal
+/// component, and no `..` parent traversals or Windows-style prefixes).
+fn is_clean_absolute_path(path: &Path) -> bool {
+    let mut is_abs = false;
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::Normal(_) => has_normal = true,
+            Component::ParentDir | Component::Prefix(_) => return false,
+        }
+    }
+    is_abs && has_normal
+}
+
+fn resolve_path_for_euid(euid: libc::uid_t) -> Option<PathBuf> {
+    if euid == 0 {
+        // When running as root, never honor caller-supplied `IRLUME_TUI_CONFIG`
+        // or arbitrary `XDG_CONFIG_HOME`/`HOME` values (e.g. `su` without `-`,
+        // `cd /etc && IRLUME_TUI_CONFIG=hosts su`, or `sudo`), matching
+        // `launch.rs`'s fail-closed root runtime policy.
+        if running_elevated_for_other_user(0, None)
+            || std::env::var_os("IRLUME_TUI_CONFIG").is_some()
+            || std::env::var_os("XDG_CONFIG_HOME").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("HOME").as_deref() != Some(std::ffi::OsStr::new("/root"))
+        {
+            return None;
+        }
+        return Some(PathBuf::from("/root/.config/irlume/tui.toml"));
+    }
     if let Some(explicit) = std::env::var_os("IRLUME_TUI_CONFIG") {
         if explicit.is_empty() {
             return None;
         }
-        return Some(PathBuf::from(explicit));
+        let target = PathBuf::from(explicit);
+        if !is_clean_absolute_path(&target) {
+            return None;
+        }
+        return Some(target);
     }
-    let (base_dir, target) = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    let target = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            let base = PathBuf::from(xdg);
-            let target = base.join("irlume").join("tui.toml");
-            (base, target)
+            PathBuf::from(xdg).join("irlume").join("tui.toml")
         } else {
             let home = PathBuf::from(std::env::var_os("HOME")?);
             if home.as_os_str().is_empty() {
                 return None;
             }
-            let target = home.join(".config").join("irlume").join("tui.toml");
-            (home, target)
+            home.join(".config").join("irlume").join("tui.toml")
         }
     } else {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         if home.as_os_str().is_empty() {
             return None;
         }
-        let target = home.join(".config").join("irlume").join("tui.toml");
-        (home, target)
+        home.join(".config").join("irlume").join("tui.toml")
     };
-    if running_elevated_for_other_user(&base_dir) {
+    if !is_clean_absolute_path(&target) {
         return None;
     }
     Some(target)
 }
 
-fn running_elevated_for_other_user(base_dir: &Path) -> bool {
-    // SAFETY: `libc::geteuid` is an infallible read-only syscall with no preconditions.
-    let is_root = unsafe { libc::geteuid() == 0 };
-    if !is_root {
+fn has_non_root_existing_ancestor(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return true;
+    }
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.uid() != 0 {
+                return true;
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn running_elevated_for_other_user(euid: libc::uid_t, base_dir: Option<&Path>) -> bool {
+    if euid != 0 {
         return false;
     }
     if ["SUDO_USER", "DOAS_USER", "PKEXEC_UID"]
@@ -85,31 +136,70 @@ fn running_elevated_for_other_user(base_dir: &Path) -> bool {
     }
     // Catch `su` (without `-`) or custom privilege wrappers where euid is 0
     // while `$XDG_CONFIG_HOME` / `$HOME` belongs to a non-root account.
-    if std::fs::symlink_metadata(base_dir).is_ok_and(|meta| meta.uid() != 0) {
-        return true;
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() && has_non_root_existing_ancestor(Path::new(&xdg)) {
+            return true;
+        }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() && std::fs::symlink_metadata(home).is_ok_and(|meta| meta.uid() != 0) {
+        if !home.is_empty() && has_non_root_existing_ancestor(Path::new(&home)) {
+            return true;
+        }
+    }
+    if let Some(dir) = base_dir {
+        if has_non_root_existing_ancestor(dir) {
             return true;
         }
     }
     false
 }
 
-/// Load preferences from `path`; missing, symlinked, non-regular, oversized,
+/// Load preferences from `path` via an `openat`/`O_NOFOLLOW` verified ancestor
+/// walk; missing, relative, symlinked, foreign-owned, non-regular, oversized,
 /// unreadable, or malformed inputs fail open to `UiPrefs::default()` (Simple Mode).
 pub(super) fn load(path: &Path) -> UiPrefs {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    // SAFETY: `libc::geteuid` is an infallible read-only syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    load_for_euid(path, euid)
+}
+
+fn load_for_euid(path: &Path, euid: libc::uid_t) -> UiPrefs {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    let Some(file_name) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
     else {
         return UiPrefs::default();
     };
+    let Ok(c_target) = CString::new(file_name) else {
+        return UiPrefs::default();
+    };
+    let Some(parent_path) = path.parent() else {
+        return UiPrefs::default();
+    };
+    let Ok(parent_fd) = open_verified_parent(parent_path, euid) else {
+        return UiPrefs::default();
+    };
+    // SAFETY: `parent_fd` is a live verified directory fd and `c_target` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_target.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return UiPrefs::default();
+    }
+    // SAFETY: `openat` returned a newly opened, owned descriptor.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     let Ok(meta) = file.metadata() else {
         return UiPrefs::default();
     };
-    if !meta.is_file() || meta.len() > MAX_PREFS_BYTES {
+    if !meta.is_file() || meta.uid() != euid || meta.len() > MAX_PREFS_BYTES {
         return UiPrefs::default();
     }
     let mut raw = Vec::new();
@@ -199,10 +289,191 @@ pub(super) fn format(prefs: UiPrefs) -> String {
     out
 }
 
-/// Atomically persist `prefs` to `path` via an exclusively created (`O_CREAT |
-/// O_EXCL | O_NOFOLLOW`, `0o600`) sibling temp file and rename, cleaning up
-/// the temp file on any write or rename failure.
+/// Verify an existing directory ancestor opened with `O_DIRECTORY | O_NOFOLLOW`.
+/// For root (`euid == 0`), every existing ancestor must be owned by root and
+/// must not be group- or world-writable. For non-root users, every existing
+/// ancestor must be owned by either `euid` or root, and world-writable
+/// directories without the sticky bit are rejected regardless of owner.
+fn verify_ancestor_dir(dir: &std::fs::File, euid: libc::uid_t) -> std::io::Result<libc::uid_t> {
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "UI preferences ancestor is not a directory",
+        ));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if euid == 0 {
+        if uid != 0 || (mode & 0o022) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "UI preferences ancestor fails root ownership or mode check",
+            ));
+        }
+    } else {
+        if uid != euid && uid != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "UI preferences ancestor is owned by another user",
+            ));
+        }
+        if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "UI preferences ancestor is world-writable without sticky bit",
+            ));
+        }
+    }
+    Ok(uid)
+}
+
+/// Walk `parent` component-by-component with `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+/// verifying owner UID and mode on every existing component, optionally creating
+/// missing leaf directories (`mkdirat(..., 0o700)`), and returning an open fd to
+/// the verified parent directory owned by `euid` and not world-writable (or
+/// group-writable when `euid == 0`).
+fn walk_verified_parent(
+    parent: &Path,
+    euid: libc::uid_t,
+    create_missing: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut normal_segments: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut is_absolute = false;
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => is_absolute = true,
+            Component::CurDir => {}
+            Component::Normal(seg) => normal_segments.push(seg),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UI preferences path must not contain parent-dir traversals",
+                ));
+            }
+        }
+    }
+    if !is_absolute {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UI preferences path must be absolute",
+        ));
+    }
+
+    let mut cur = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open("/")?;
+    let mut cur_uid = verify_ancestor_dir(&cur, euid)?;
+
+    for seg in normal_segments {
+        let cseg = CString::new(seg.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UI preferences path segment contains NUL byte",
+            )
+        })?;
+        // SAFETY: `cur` is a live open directory fd and `cseg` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cseg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `openat` returned a newly opened, owned descriptor.
+            let next = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            let next_uid = verify_ancestor_dir(&next, euid)?;
+            if cur_uid == euid && next_uid != euid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "UI preferences child directory has unexpected owner",
+                ));
+            }
+            cur = next;
+            cur_uid = next_uid;
+            continue;
+        }
+        let open_err = std::io::Error::last_os_error();
+        if !create_missing || open_err.kind() != std::io::ErrorKind::NotFound {
+            return Err(open_err);
+        }
+        // Create the missing leaf directory relative to the already-verified parent fd.
+        // SAFETY: `cur` is a live verified directory fd and `cseg` is NUL-terminated.
+        let mk_rc = unsafe { libc::mkdirat(cur.as_raw_fd(), cseg.as_ptr(), 0o700) };
+        if mk_rc != 0 {
+            let mk_err = std::io::Error::last_os_error();
+            if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(mk_err);
+            }
+        }
+        // SAFETY: `cur` is a live verified directory fd and `cseg` is NUL-terminated.
+        let created_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                cseg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if created_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a newly opened, owned descriptor.
+        let next = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(created_fd) });
+        let next_uid = verify_ancestor_dir(&next, euid)?;
+        if next_uid != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "created UI preferences directory is not owned by caller",
+            ));
+        }
+        cur = next;
+        cur_uid = next_uid;
+    }
+
+    let final_meta = cur.metadata()?;
+    let forbidden_bits = if euid == 0 { 0o022 } else { 0o002 };
+    if !final_meta.is_dir() || final_meta.uid() != euid || (final_meta.mode() & forbidden_bits) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "UI preferences parent directory fails ownership or mode check",
+        ));
+    }
+    Ok(cur)
+}
+
+fn open_verified_parent(parent: &Path, euid: libc::uid_t) -> std::io::Result<std::fs::File> {
+    walk_verified_parent(parent, euid, false)
+}
+
+fn open_or_create_verified_parent(
+    parent: &Path,
+    euid: libc::uid_t,
+) -> std::io::Result<std::fs::File> {
+    walk_verified_parent(parent, euid, true)
+}
+
+/// Atomically persist `prefs` to `path` via an `openat`/`O_NOFOLLOW` ancestor
+/// walk, an exclusively created (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`)
+/// sibling temp file, and `renameat`, cleaning up the temp file on failure.
 pub(super) fn save(path: &Path, prefs: UiPrefs) -> std::io::Result<()> {
+    // SAFETY: `libc::geteuid` is an infallible read-only syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    save_for_euid(path, prefs, euid)
+}
+
+fn save_for_euid(path: &Path, prefs: UiPrefs, euid: libc::uid_t) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
     let Some(file_name) = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -213,34 +484,51 @@ pub(super) fn save(path: &Path, prefs: UiPrefs) -> std::io::Result<()> {
             "UI preferences path must name a file",
         ));
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+    let c_target = CString::new(file_name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UI preferences filename contains NUL byte",
+        )
+    })?;
+    let parent_path = path.parent().unwrap_or_else(|| Path::new(""));
+    let parent_fd = open_or_create_verified_parent(parent_path, euid)?;
+
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let payload = format(prefs);
     let mut created = None;
     for _ in 0..16 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                created = Some((candidate, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+        let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+        let c_tmp = CString::new(tmp_name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid temporary UI preferences filename",
+            )
+        })?;
+        // SAFETY: `parent_fd` is a live verified directory fd, `c_tmp` is NUL-terminated,
+        // and mode `0o600` is supplied for `O_CREAT`.
+        let fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `openat` returned a newly opened, owned descriptor.
+            let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            created = Some((c_tmp, file));
+            break;
         }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(err);
     }
-    let (tmp, mut file) = created.ok_or_else(|| {
+    let (c_tmp, mut file) = created.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "could not allocate unique temp file for UI preferences",
@@ -248,13 +536,251 @@ pub(super) fn save(path: &Path, prefs: UiPrefs) -> std::io::Result<()> {
     })?;
     if let Err(err) = file.write_all(payload.as_bytes()) {
         drop(file);
-        let _ = std::fs::remove_file(&tmp);
+        // SAFETY: `parent_fd` is a live directory fd and `c_tmp` is NUL-terminated.
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
         return Err(err);
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    // SAFETY: `parent_fd` is a live verified directory fd and both names are NUL-terminated.
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `parent_fd` is a live directory fd and `c_tmp` is NUL-terminated.
+        unsafe {
+            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_path_ignores_explicit_config_when_elevated_for_other_user() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            "IRLUME_TUI_CONFIG",
+            "SUDO_USER",
+            "DOAS_USER",
+            "PKEXEC_UID",
+            "HOME",
+            "XDG_CONFIG_HOME",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect();
+        for &name in &vars {
+            std::env::remove_var(name);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-ui-prefs-elev-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("custom.toml");
+
+        // 1. SUDO_USER + IRLUME_TUI_CONFIG as root must return None.
+        std::env::set_var("IRLUME_TUI_CONFIG", &cfg);
+        std::env::set_var("SUDO_USER", "alice");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "elevated root with SUDO_USER must ignore IRLUME_TUI_CONFIG"
+        );
+        std::env::remove_var("SUDO_USER");
+
+        // 2. Non-root HOME (`su` without `-`) + IRLUME_TUI_CONFIG as root must return None.
+        // SAFETY: geteuid is infallible and read-only.
+        let current_uid = unsafe { libc::geteuid() };
+        if current_uid != 0 {
+            std::env::set_var("HOME", &dir);
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root inheriting non-root HOME must ignore IRLUME_TUI_CONFIG"
+            );
+            std::env::remove_var("HOME");
+
+            // Even with root HOME, IRLUME_TUI_CONFIG must NEVER be honored as root
+            // (blocks `su` without `-` targeting `/etc/hosts` or relative `hosts`).
+            std::env::set_var("HOME", "/root");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root with IRLUME_TUI_CONFIG under non-root dir must return None"
+            );
+            std::env::set_var("IRLUME_TUI_CONFIG", "/etc/hosts");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root with IRLUME_TUI_CONFIG=/etc/hosts must return None"
+            );
+            std::env::set_var("IRLUME_TUI_CONFIG", "hosts");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root with relative IRLUME_TUI_CONFIG=hosts must return None"
+            );
+            std::env::remove_var("IRLUME_TUI_CONFIG");
+            std::env::set_var("XDG_CONFIG_HOME", "/etc");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root with arbitrary XDG_CONFIG_HOME must return None"
+            );
+            std::env::remove_var("XDG_CONFIG_HOME");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                Some(PathBuf::from("/root/.config/irlume/tui.toml")),
+                "clean root login shell uses only /root/.config/irlume/tui.toml"
+            );
+            std::env::set_var("HOME", "/tmp");
+            assert_eq!(
+                resolve_path_for_euid(0),
+                None,
+                "root with non-/root HOME must return None"
+            );
+            std::env::set_var("IRLUME_TUI_CONFIG", &cfg);
+        }
+
+        // 3. Ordinary non-root user honours clean absolute IRLUME_TUI_CONFIG,
+        //    but rejects relative or parent-traversing paths.
+        assert_eq!(resolve_path_for_euid(current_uid), Some(cfg.clone()));
+        std::env::set_var("IRLUME_TUI_CONFIG", "relative/tui.toml");
+        assert_eq!(resolve_path_for_euid(current_uid), None);
+        std::env::set_var("IRLUME_TUI_CONFIG", "/tmp/../etc/tui.toml");
+        assert_eq!(resolve_path_for_euid(current_uid), None);
+        assert!(has_non_root_existing_ancestor(Path::new("relative")));
+        assert!(has_non_root_existing_ancestor(Path::new("")));
+
+        for (name, val) in saved {
+            match val {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_rejects_symlink_ancestors_and_foreign_owners_without_creating_leaves() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-ui-prefs-walk-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target_dir = dir.join("real");
+        std::fs::create_dir(&target_dir).unwrap();
+        let link_dir = dir.join("link");
+        symlink(&target_dir, &link_dir).unwrap();
+
+        // 1. Symlinked ancestor must fail on both save AND load without creating nested leaf dirs.
+        let via_link = link_dir.join("nested").join("tui.toml");
+        assert!(
+            save(&via_link, UiPrefs::default()).is_err(),
+            "save must refuse symlink ancestor"
+        );
+        assert!(
+            !target_dir.join("nested").exists(),
+            "save must not create leaf dir through symlink ancestor"
+        );
+        let real_cfg = target_dir.join("tui.toml");
+        save(
+            &real_cfg,
+            UiPrefs {
+                advanced: true,
+                ..UiPrefs::default()
+            },
+        )
+        .expect("real save");
+        assert_eq!(
+            load(&link_dir.join("tui.toml")),
+            UiPrefs::default(),
+            "load must fail open through symlinked parent dir"
+        );
+
+        // 2. Relative paths and parent traversal `..` must be rejected.
+        assert!(
+            save(Path::new("relative/tui.toml"), UiPrefs::default()).is_err(),
+            "save must refuse relative path"
+        );
+        let traversal = dir.join("sub").join("..").join("tui.toml");
+        assert!(
+            save(&traversal, UiPrefs::default()).is_err(),
+            "save must refuse parent-dir traversal"
+        );
+
+        // 3. World-writable non-sticky directory (even caller-owned) must be rejected on save and load.
+        let ww_dir = dir.join("world-writable");
+        std::fs::create_dir(&ww_dir).unwrap();
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_cfg = ww_dir.join("tui.toml");
+        assert!(
+            save(&ww_cfg, UiPrefs::default()).is_err(),
+            "save must refuse world-writable parent dir"
+        );
+        std::fs::write(&ww_cfg, "mode = \"advanced\"\n").unwrap();
+        assert_eq!(
+            load(&ww_cfg),
+            UiPrefs::default(),
+            "load must fail open for file in world-writable parent dir"
+        );
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 4. Simulated root (euid == 0) must refuse non-root-owned ancestor without creating leaf.
+        // SAFETY: geteuid is infallible and read-only.
+        let current_uid = unsafe { libc::geteuid() };
+        if current_uid != 0 {
+            let under_user = dir.join("root-must-not-create").join("tui.toml");
+            assert!(
+                save_for_euid(&under_user, UiPrefs::default(), 0).is_err(),
+                "simulated root save must refuse non-root ancestor"
+            );
+            assert!(
+                !dir.join("root-must-not-create").exists(),
+                "simulated root save must not create leaf under non-root ancestor"
+            );
+            assert_eq!(
+                load_for_euid(&real_cfg, 0),
+                UiPrefs::default(),
+                "simulated root load must fail open on non-root file"
+            );
+        }
+
+        // 5. Clean nested leaf creation succeeds with 0o600 file and 0o700 dir.
+        let clean = dir.join("deep").join("irlume").join("tui.toml");
+        let prefs = UiPrefs {
+            advanced: true,
+            checklist_dismissed: true,
+            high_contrast: false,
+            split_ratio_pct: Some(50),
+        };
+        save(&clean, prefs).expect("clean nested save succeeds");
+        assert_eq!(load(&clean), prefs);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

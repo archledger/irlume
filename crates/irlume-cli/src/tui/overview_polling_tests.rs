@@ -494,16 +494,26 @@ fn long_overview_lines_end_in_an_ellipsis_and_rows_stay_clickable() {
             screen[usize::from(rect.y)]
         );
     }
-    let (_, action) = app.overview_primary();
+    let (key, action) = app.overview_primary();
     let pane = hubs[0].0;
+    let expected_w = u16::try_from(key.len() + 2 + 1 + action.len())
+        .unwrap()
+        .min(pane.width.saturating_sub(2));
     let chip = targets
         .iter()
         .find_map(|(rect, click)| {
-            (matches!(click, Click::Key(_)) && rect.x == pane.x && rect.width == pane.width)
+            (matches!(click, Click::Key(_))
+                && rect.x == pane.x.saturating_add(2)
+                && rect.width == expected_w
+                && rect.y > pane.y)
                 .then_some(*rect)
         })
-        .expect("the recommended action is clickable");
+        .expect("the recommended action is clickable on its exact chip+label rect");
     assert!(screen[usize::from(chip.y)].contains(action), "{text}");
+    assert!(
+        chip.right() < pane.right(),
+        "blank whitespace to the right of the primary CTA must not be clickable: chip={chip:?} pane={pane:?}"
+    );
     let (row, index) = hubs[0];
     app.on_click(row.x, row.y, Rect::new(0, 0, 120, 40));
     assert_eq!(app.screen, rows[index].2);
@@ -569,15 +579,22 @@ fn at_80x24_the_attempt_block_keeps_the_recommended_action_on_screen() {
             rows.iter().any(|row| row == recommended.trim()),
             "{rows:#?}"
         );
-        let (_, action) = app.overview_primary();
+        let (key, action) = app.overview_primary();
+        let expected_w = u16::try_from(key.len() + 2 + 1 + action.len())
+            .unwrap()
+            .min(pane.width.saturating_sub(2));
         let chip = targets
             .iter()
             .find_map(|(rect, click)| {
-                (matches!(click, Click::Key(_)) && rect.x == pane.x && rect.width == pane.width)
+                (matches!(click, Click::Key(_))
+                    && rect.x == pane.x.saturating_add(2)
+                    && rect.width == expected_w
+                    && rect.y > pane.y)
                     .then_some(*rect)
             })
-            .expect("the recommended action is clickable");
+            .expect("the recommended action is clickable on its exact chip+label rect");
         assert!(screen[usize::from(chip.y)].contains(action), "{text}");
+        assert!(chip.right() < pane.right());
     }
 }
 

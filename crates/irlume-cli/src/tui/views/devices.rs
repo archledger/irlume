@@ -27,7 +27,7 @@ impl App {
             CameraRole::Unknown => "role unknown (enrollment not observed yet)".into(),
             other => other.label().to_string(),
         };
-        let mut lines = vec![section(&format!("{} — {role_text}", camera_row_name(p)))];
+        let mut lines = vec![section(&format!("{} - {role_text}", camera_row_name(p)))];
         // The full binding identity when the daemon sends it; the legacy
         // vid:pid alone from an older daemon, whose serial state is then
         // unknown rather than "none".
@@ -49,14 +49,14 @@ impl App {
             // predates the field.
             (None, Some(id)) if p.serial_present => Span::styled(
                 format!("{id} · serial present (shown to root only)"),
-                Style::new().dim(),
+                th().muted_style(),
             ),
             (None, Some(id)) => Span::styled(
                 format!("{id} · no serial reported (none, or an older daemon)"),
-                Style::new().dim(),
+                th().muted_style(),
             ),
             (None, None) => {
-                Span::styled("no USB descriptor readable".to_string(), Style::new().dim())
+                Span::styled("no USB descriptor readable".to_string(), th().muted_style())
             }
         };
         lines.push(state_row("identity", 12, identity));
@@ -119,10 +119,10 @@ impl App {
                             "not enrolled for this account · make it the daemon's camera, then add it with {add}"
                         )
                     },
-                    Style::new().dim(),
+                    th().muted_style(),
                 )
             }
-            CameraRole::Unknown => Span::styled("unknown".to_string(), Style::new().dim()),
+            CameraRole::Unknown => Span::styled("unknown".to_string(), th().muted_style()),
         };
         lines.push(state_row("enrolled", 12, enrolled));
         let privacy = if p.privacy && self.source_usable(Source::CameraPrivacy) {
@@ -283,13 +283,13 @@ impl App {
         ])
         .areas(list_area);
         let show_scrollbar = shown_count > usize::from(rows_area.height)
-            && rows_area.width > 3
+            && rows_area.width > 5
             && rows_area.height >= 2;
         let list_draw_area = if show_scrollbar {
             Rect::new(
                 rows_area.x,
                 rows_area.y,
-                rows_area.width.saturating_sub(1),
+                rows_area.width.saturating_sub(2),
                 rows_area.height,
             )
         } else {
@@ -339,7 +339,7 @@ impl App {
                         } else {
                             "Current camera inventory unavailable; no hardware absence is inferred."
                         },
-                        Style::new().dim(),
+                        th().muted_style(),
                     )));
                 }
             }
@@ -347,15 +347,12 @@ impl App {
         } else if filtered_indices.is_empty() {
             vec![ListItem::new(Span::styled(
                 "No cameras match the active filter (press Esc to clear).",
-                Style::new().dim(),
+                th().muted_style(),
             ))]
         } else {
             // Name, role, kind, then the one status that matters right now
             // (ADR-0029). Nodes and USB ids live in the details panel.
-            let external_blocked = self
-                .preferences
-                .filter(|_| self.source_usable(Source::Preferences))
-                .and_then(|state| state.forbid_external_cameras);
+            let external_blocked = self.preference_state().forbid_external_cameras;
             filtered_indices
                 .iter()
                 .map(|&idx| {
@@ -400,35 +397,35 @@ impl App {
                         Span::styled(
                             format!("{} ", fit_columns(&role_text, role_w.saturating_sub(1))),
                             match role {
-                                CameraRole::Unenrolled | CameraRole::Unknown => Style::new().dim(),
+                                CameraRole::Unenrolled | CameraRole::Unknown => th().muted_style(),
                                 _ => Style::new().fg(theme.accent),
                             },
                         ),
                     ];
                     if kind_w > 0 {
-                        spans.push(Span::styled(format!("{kind:<kind_w$}"), Style::new().dim()));
+                        spans.push(Span::styled(format!("{kind:<kind_w$}"), th().muted_style()));
                     }
                     spans.push(if priv_on {
                         Span::styled("⚠ privacy ON", Style::new().fg(theme.err))
                     } else if !p.fixed && external_blocked == Some(true) {
                         // The daemon refuses every non-fixed camera under
                         // this policy: "ready" would be a false promise.
-                        Span::styled("○ blocked by policy", Style::new().dim())
+                        Span::styled("○ blocked by policy", th().muted_style())
                     } else if !p.fixed && external_blocked.is_none() {
                         Span::styled("◐ policy unobserved", Style::new().fg(theme.warn))
                     } else if matches!(role, CameraRole::Unenrolled) {
                         // An unenrolled pair cannot sign in: "ready"
                         // would contradict the refusal it would get.
-                        Span::styled("○ cannot sign in", Style::new().dim())
+                        Span::styled("○ cannot sign in", th().muted_style())
                     } else if matches!(role, CameraRole::Unknown) {
-                        Span::styled("◐ role unknown", Style::new().dim())
+                        Span::styled("◐ role unknown", th().muted_style())
                     } else if stale {
                         Span::styled("⚠ inactive (primary changed)", Style::new().fg(theme.warn))
                     } else if no_usable_scans {
                         // The enrollment matches this camera but holds no
                         // template the loaded recognizer can use: the
                         // daemon refuses before capture, so not "ready".
-                        Span::styled("○ no usable scans", Style::new().dim())
+                        Span::styled("○ no usable scans", th().muted_style())
                     } else if !self.source_usable(Source::CameraPrivacy) {
                         Span::styled("◐ privacy unobserved", Style::new().fg(theme.warn))
                     } else {
@@ -464,7 +461,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(theme.accent))
-                .track_style(Style::new().dim());
+                .track_style(th().muted_style());
             f.render_stateful_widget(bar, rows_area, &mut bar_state);
             let track = Rect::new(
                 rows_area.right().saturating_sub(1),
@@ -503,7 +500,7 @@ impl App {
         let (active, active_style) = if self.health.is_none() {
             (
                 "unknown (observation unavailable; see Diagnostics)".to_string(),
-                Style::new().dim(),
+                th().muted_style(),
             )
         } else {
             let ok = Style::new().fg(th().ok).add_modifier(Modifier::BOLD);
@@ -513,7 +510,7 @@ impl App {
                 (false, true) => (format!("{air} (IR only)"), ok),
                 (false, false) => (
                     "no camera reported by daemon".to_string(),
-                    Style::new().dim(),
+                    th().muted_style(),
                 ),
             }
         };
@@ -541,7 +538,7 @@ impl App {
             {
                 Span::styled(
                     "measured on a previous pair; press c to inspect this one".to_string(),
-                    Style::new().dim(),
+                    th().muted_style(),
                 )
             }
             Some(observed) => Span::raw(format!(
@@ -561,7 +558,7 @@ impl App {
                     Style::new().fg(th().warn),
                 )
             }
-            None => Span::styled("not fetched yet".to_string(), Style::new().dim()),
+            None => Span::styled("not fetched yet".to_string(), th().muted_style()),
         };
         let details_for = |p: &irlume_common::CameraPairInfo, with_actions: bool| {
             let configured = argb == p.rgb && air == p.ir;
@@ -569,14 +566,14 @@ impl App {
             // The schedule observation belongs to the configured pair;
             // another camera's details do not borrow it.
             lines.push(Line::from(vec![
-                Span::styled("  capture schedule  ", Style::new().dim()),
+                Span::styled("  capture schedule  ", th().muted_style()),
                 if configured {
                     capture.clone()
                 } else {
                     Span::styled(
                         "measured for the configured pair only; use this camera (u) to qualify it"
                             .to_string(),
-                        Style::new().dim(),
+                        th().muted_style(),
                     )
                 },
             ]));
@@ -590,14 +587,14 @@ impl App {
                         lines.push(state_row(
                             "runtime ctx",
                             12,
-                            Span::styled(ctx.clone(), Style::new().dim()),
+                            Span::styled(ctx.clone(), th().muted_style()),
                         ));
                     }
                     if let Some(ctx) = &observed.qualification_context {
                         lines.push(state_row(
                             "qualify ctx",
                             12,
-                            Span::styled(ctx.clone(), Style::new().dim()),
+                            Span::styled(ctx.clone(), th().muted_style()),
                         ));
                     }
                 }
@@ -655,49 +652,49 @@ impl App {
             }
         }
         let mut lines = vec![Line::from(vec![
-            Span::styled("  configured ", Style::new().dim()),
+            Span::styled("  configured ", th().muted_style()),
             Span::styled(active, active_style),
         ])];
         if let Some(p) = selected_pair {
             if p.rgb != argb || p.ir != air {
                 lines.push(Line::from(vec![
-                    Span::styled("  selected ", Style::new().dim()),
+                    Span::styled("  selected ", th().muted_style()),
                     Span::styled(camera_row_name(p), Style::new()),
                     Span::styled("   [u] to use it", Style::new().fg(th().accent)),
                 ]));
             }
         }
         lines.push(Line::from(vec![
-            Span::styled("  capture history  ", Style::new().dim()),
+            Span::styled("  capture history  ", th().muted_style()),
             capture,
         ]));
         // Read-only split-pair trust summary from daemon Health (ADR-0032
         // amendment 2026-10-13). Never exposes privileged device paths,
         // serials, or USB topology and adds no mutation controls.
         let split_pairs = match self.health.as_ref().map(|h| h.split_trust) {
-            None => Span::styled("◐ unobserved (see Diagnostics)", Style::new().dim()),
+            None => Span::styled("◐ unobserved (see Diagnostics)", th().muted_style()),
             Some(Some(true)) => Span::styled(
                 "⚠ experimental (sudo irlume split status)",
                 Style::new().fg(th().warn),
             ),
             Some(Some(false)) => {
-                Span::styled("○ disabled (sudo irlume split setup)", Style::new().dim())
+                Span::styled("○ disabled (sudo irlume split setup)", th().muted_style())
             }
-            Some(None) => Span::styled("◐ unsupported (older daemon)", Style::new().dim()),
+            Some(None) => Span::styled("◐ unsupported (older daemon)", th().muted_style()),
         };
         lines.push(Line::from(vec![
-            Span::styled("  split pairs      ", Style::new().dim()),
+            Span::styled("  split pairs      ", th().muted_style()),
             split_pairs,
         ]));
         lines.push(Line::raw(""));
         lines.push(section("IR emitter (850nm)"));
         lines.push(Line::from(Span::styled(
             "  Setting this up writes to your camera. It uses only the controls",
-            Style::new().dim(),
+            th().muted_style(),
         )));
         lines.push(Line::from(Span::styled(
             "  your camera's USB descriptor documents; this setup runs on request.",
-            Style::new().dim(),
+            th().muted_style(),
         )));
         lines.push(Line::raw(
             "  Authentication and automatic qualification may use the emitter.",
@@ -1012,7 +1009,7 @@ impl App {
             (Some(n), _) => Span::styled(format!("● {n}"), Style::new().fg(th().ok)),
             (None, true) => Span::styled("● present (unnamed)", Style::new().fg(th().ok)),
             // Observed absence is ✕, not ○: nothing is switched off here.
-            (None, false) => Span::styled("✕ none detected", Style::new().dim()),
+            (None, false) => Span::styled("✕ none detected", th().muted_style()),
         };
         let enrolled = if !self.source_usable(Source::Fingerprint) {
             Span::styled(
@@ -1020,7 +1017,7 @@ impl App {
                 Style::new().fg(th().warn),
             )
         } else if self.fp.enrolled.is_empty() {
-            Span::styled("none".to_string(), Style::new().dim())
+            Span::styled("none".to_string(), th().muted_style())
         } else {
             Span::styled(
                 format!(
@@ -1045,7 +1042,7 @@ impl App {
         if self.fp.available {
             lines.push(Line::from(Span::styled(
                 "  Uses stock fprintd + pam_fprintd. The active method determines whether face is enabled.",
-                Style::new().dim(),
+                th().muted_style(),
             )));
             // Per-surface coverage (#155), the same table `fingerprint status`
             // prints: which prompts a finger actually answers, over the same
@@ -1056,18 +1053,18 @@ impl App {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
                     "  Where a finger can answer the prompt (per the PAM service path):",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
                 for (_, label, reaches) in &self.fp_coverage {
                     let mark = if *reaches {
                         Span::styled("● ", Style::new().fg(th().ok))
                     } else {
-                        Span::styled("○ ", Style::new().dim())
+                        Span::styled("○ ", th().muted_style())
                     };
                     lines.push(Line::from(vec![
                         Span::raw("    "),
                         mark,
-                        Span::styled((*label).to_string(), Style::new().dim()),
+                        Span::styled((*label).to_string(), th().muted_style()),
                     ]));
                 }
             }
@@ -1092,7 +1089,7 @@ impl App {
         } else {
             lines.push(Line::from(Span::styled(
                 "  No usable reader on this device; fingerprint unavailable.",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         self.draw_action_paragraph(f, area, lines, &page_actions);

@@ -67,7 +67,7 @@ pub(in crate::tui) fn render_sheet_frame(
     let theme = th();
     let max_title = usize::from(rect.width.saturating_sub(10)).max(6);
     let mut blk = Block::bordered()
-        .title(format!(" {} ", fit_columns(title, max_title)))
+        .title(format!(" {} ", clip_columns(title, max_title)))
         .border_type(BorderType::Rounded)
         .border_style(theme.active_border_style())
         .padding(ratatui::widgets::Padding::horizontal(1))

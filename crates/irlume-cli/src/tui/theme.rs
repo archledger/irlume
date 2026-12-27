@@ -295,13 +295,16 @@ impl Theme {
     }
 
     /// Overlay drop shadow for elevated modals. Emits zero color SGR codes on
-    /// `NO_COLOR`, `Ansi16`, `AnsiFallback`, and `--high-contrast`.
+    /// `NO_COLOR`, `Ansi16`, `AnsiFallback`, and `--high-contrast` (and omits
+    /// `Modifier::DIM` in `--high-contrast`).
     pub(super) fn modal_shadow(self) -> Shadow {
         let style = if self.uses_surface_elevation() {
             Style::new()
                 .bg(self.bg_shadow)
                 .fg(self.muted)
                 .add_modifier(Modifier::DIM)
+        } else if self.high_contrast {
+            Style::new()
         } else {
             Style::new().add_modifier(Modifier::DIM)
         };
@@ -650,8 +653,9 @@ pub(super) fn with_test_theme<T>(theme: Theme, f: impl FnOnce() -> T) -> T {
 /// Dim rendered cells outside an open modal so the dialog separates cleanly.
 /// On TrueColor/256-color terminals with known polarity, applies a calm scrim
 /// (`bg_scrim` + `muted`) so bright background text never bleeds into modal
-/// borders; on `NO_COLOR`, `Ansi16`, and `--high-contrast`, uses `Modifier::DIM`
-/// only with `Color::Reset` (zero color SGR codes).
+/// borders; on `NO_COLOR` and `Ansi16`, uses `Modifier::DIM` only with
+/// `Color::Reset` (zero color SGR codes); in `--high-contrast`, strips
+/// `BOLD | REVERSED` without emitting `Modifier::DIM`.
 pub(super) fn dim_backdrop(f: &mut Frame, modal: Rect) {
     let theme = th();
     let scrim = theme.uses_surface_elevation();
@@ -663,7 +667,9 @@ pub(super) fn dim_backdrop(f: &mut Frame, modal: Rect) {
                 continue;
             }
             let cell = &mut buf[(x, y)];
-            cell.modifier.insert(Modifier::DIM);
+            if !theme.high_contrast {
+                cell.modifier.insert(Modifier::DIM);
+            }
             cell.modifier.remove(Modifier::BOLD | Modifier::REVERSED);
             if scrim {
                 cell.set_bg(theme.bg_scrim);

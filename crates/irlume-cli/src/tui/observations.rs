@@ -1288,11 +1288,12 @@ impl App {
     }
 
     /// The record does not advance the daemon's state revision, so an
-    /// attempt made at the lock screen while the TUI is open reaches the
-    /// Overview only by asking again: every 15 s while it is shown and idle.
+    /// attempt made at the lock screen while the TUI is open reaches Overview
+    /// and the Cameras latency sparkline only by asking again: every 15 s
+    /// while either screen is shown and idle.
     pub(super) fn attempts_refresh_due(&self, now: Instant) -> bool {
         self.background_idle()
-            && self.screen == SC_WELCOME
+            && matches!(self.screen, SC_WELCOME | SC_CAMERAS)
             && self.attempts_load.is_none()
             && self
                 .freshness

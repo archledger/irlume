@@ -108,6 +108,14 @@ impl App {
         crate::consent::overridden() || self.preference_state().consent_overridden
     }
 
+    pub(in crate::tui) fn biopolicy_override_active(&self) -> bool {
+        irlume_common::settings::active_env_var(
+            irlume_common::settings::SettingKey::EnforceBiopolicy,
+        )
+        .is_some()
+            || self.preference_state().biopolicy_overridden
+    }
+
     pub(in crate::tui) fn draw_settings(&self, f: &mut Frame, area: Rect) {
         self.draw_settings_upgraded(f, area);
     }
@@ -342,7 +350,7 @@ impl App {
                 },
                 Style::new().fg(th().err).add_modifier(Modifier::BOLD),
             ),
-            Some(_) => Span::styled("○ plaintext at rest", Style::new().dim()),
+            Some(_) => Span::styled("○ plaintext at rest", th().muted_style()),
             None => unknown(),
         };
         let rec = match self.recovery {
@@ -350,7 +358,7 @@ impl App {
                 "● set",
                 Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
             ),
-            Some(_) => Span::styled("○ not set", Style::new().dim()),
+            Some(_) => Span::styled("○ not set", th().muted_style()),
             None => unknown(),
         };
         let mut lines = vec![
@@ -366,11 +374,11 @@ impl App {
             Line::raw(""),
             Line::from(Span::styled(
                 "  A recovery passphrase backs up the face-template key, the manual",
-                Style::new().dim(),
+                th().muted_style(),
             )),
             Line::from(Span::styled(
                 "  backstop after a TPM clear, firmware/dbx update, or disk move.",
-                Style::new().dim(),
+                th().muted_style(),
             )),
             Line::raw(""),
         ]);
@@ -425,7 +433,7 @@ impl App {
                 "● armed",
                 Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
             ),
-            Some(false) => Span::styled("○ not armed", Style::new().dim()),
+            Some(false) => Span::styled("○ not armed", th().muted_style()),
             None => Span::styled(
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Wallet)),
                 Style::new().fg(th().warn),
@@ -435,7 +443,7 @@ impl App {
         let mut lines = vec![
             section("TPM keyring unlock"),
             Line::raw(format!("  wallet {}", self.source_status(Source::Wallet))),
-            Line::from(vec![Span::raw("  state    "), status]),
+            Line::from(vec![Span::raw("  state     "), status]),
         ];
         // WHAT is sealed, not just whether something is. A GNOME token means
         // this user's password no longer opens that keyring on its own, which
@@ -455,9 +463,9 @@ impl App {
                 None => ("unreported by this daemon", ""),
             };
             lines.push(Line::from(vec![
-                Span::raw("  sealed   "),
+                Span::raw("  sealed    "),
                 Span::raw(what.to_string()),
-                Span::styled(note.to_string(), Style::new().dim()),
+                Span::styled(note.to_string(), th().muted_style()),
             ]));
             if let Some(notice) = self.token_upgrade_notice() {
                 lines.push(Line::from(Span::styled(
@@ -488,7 +496,7 @@ impl App {
             };
             lines.push(Line::from(vec![
                 Span::raw("  PCR check "),
-                Span::styled(drift, Style::new().dim()),
+                Span::styled(drift, th().muted_style()),
             ]));
         }
         // The envelope's policy tier when the daemon reports it, in words:
@@ -502,20 +510,20 @@ impl App {
                 seal_tier_label(p).unwrap_or_else(|| {
                     "tier not recognized; full text under current observations".into()
                 }),
-                Style::new().dim(),
+                th().muted_style(),
             ),
             (None, None) => Span::styled(
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Wallet)),
                 Style::new().fg(th().warn),
             ),
-            (None, Some(true)) => Span::styled("policy unreported by daemon", Style::new().dim()),
+            (None, Some(true)) => Span::styled("policy unreported by daemon", th().muted_style()),
             (None, Some(false)) => {
-                Span::styled("not armed; tier decided at arm time", Style::new().dim())
+                Span::styled("not armed; tier decided at arm time", th().muted_style())
             }
         };
         lines.extend([
             Line::from(vec![
-                Span::raw("  TPM      "),
+                Span::raw("  TPM       "),
                 if !self.source_usable(Source::Machine) {
                     Span::styled(
                         if self
@@ -537,7 +545,7 @@ impl App {
                     Span::styled("✕ none", Style::new().fg(th().err))
                 },
             ]),
-            Line::from(vec![Span::raw("  binding  "), binding]),
+            Line::from(vec![Span::raw("  binding   "), binding]),
         ]);
         // A fact above that reads unknown says why; its remedy is this
         // action row (ADR-0030 §1.6). `r` here re-reads the wallet and the
@@ -548,20 +556,20 @@ impl App {
         if self.caps.ir_pair {
             lines.push(Line::from(Span::styled(
                 "  At a face login the daemon unseals that secret and delivers it,",
-                Style::new().dim(),
+                th().muted_style(),
             )));
             lines.push(Line::from(Span::styled(
                 "  so your wallet opens with no prompt.",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         } else if self.fp_present {
             lines.push(Line::from(Span::styled(
                 "  At a fingerprint login the daemon unseals that secret (ADR-0003)",
-                Style::new().dim(),
+                th().muted_style(),
             )));
             lines.push(Line::from(Span::styled(
                 "  and delivers it, so your wallet opens with no prompt.",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         lines.push(Line::raw(""));
@@ -573,19 +581,19 @@ impl App {
             if tier2 {
                 lines.push(Line::from(Span::styled(
                     "  Tier 2 seal (survives kernel updates). After a firmware or Secure",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
                 lines.push(Line::from(Span::styled(
                     "  Boot change, the boot measurements move; refreshing the pcrlock",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
                 lines.push(Line::from(Span::styled(
                     "  policy keeps face unlock working (no re-arm needed).",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
                 lines.push(Line::from(Span::styled(
                     "  Resealing re-binds the same password to the current TPM state.",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
@@ -594,7 +602,7 @@ impl App {
                 )));
                 lines.push(Line::from(Span::styled(
                     "    resealing re-binds to the current PCRs with the same password.",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
             }
             // The action row's labels are short; the prose says what re-arm
@@ -602,7 +610,7 @@ impl App {
             if self.keyring_kind == Some(irlume_common::KeyringSecretKind::LoginPassword) {
                 lines.push(Line::from(Span::styled(
                     "  Re-arm after a login password change so the new password is sealed.",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )));
             }
         } else if self.keyring_armed == Some(false) {
@@ -616,7 +624,7 @@ impl App {
             };
             lines.push(Line::from(Span::styled(
                 format!("  Not armed; {how} login won't open your wallet yet."),
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         lines.push(Line::raw(""));
@@ -710,7 +718,7 @@ impl App {
                         items.push(InspectorItem::Text {
                             line: Line::from(Span::styled(
                                 "  no check selected",
-                                Style::new().dim(),
+                                th().muted_style(),
                             )),
                             indent: 2,
                             action: None,
@@ -748,12 +756,12 @@ impl App {
         if self.repair.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  No checks have run yet.",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         } else if filtering && visible_checks.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  No checks match the active filter (press Esc to clear).",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         for &i in &visible_checks {
@@ -805,15 +813,15 @@ impl App {
         };
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled("  platform  ", Style::new().dim()),
+            Span::styled("  platform  ", th().muted_style()),
             Span::styled(tpm_text, tpm_style),
-            Span::styled(" · ", Style::new().dim()),
+            Span::styled(" · ", th().muted_style()),
             Span::styled(
                 format!("{} Secure Boot {}", sb.0, sb.1),
                 Style::new().fg(sb.2),
             ),
-            Span::styled(" · ", Style::new().dim()),
-            Span::styled(self.probes.boot_mode.clone(), Style::new().dim()),
+            Span::styled(" · ", th().muted_style()),
+            Span::styled(self.probes.boot_mode.clone(), th().muted_style()),
         ]));
         // The seal is pcrlock NV where provisioned, else literal PCR-7 (see
         // irlume-core/src/tpm.rs `seal`); a signed PCR-11 seal is only what an
@@ -824,7 +832,7 @@ impl App {
         // it does not know when the wallet state itself went unobserved.
         if self.advanced {
             lines.push(Line::from(vec![
-                Span::styled("  PCR policy ", Style::new().dim()),
+                Span::styled("  PCR policy ", th().muted_style()),
                 Span::styled(
                     if let Some(p) = &self.keyring_policy {
                         p.clone()
@@ -837,7 +845,7 @@ impl App {
                     } else {
                         "unknown (wallet state not observed)".to_string()
                     },
-                    Style::new().dim(),
+                    th().muted_style(),
                 ),
             ]));
         }
@@ -952,7 +960,7 @@ impl App {
                 } else {
                     KeyCode::Char('w')
                 };
-                let badge = Span::styled("[ ○ not wired ]", Style::new().dim());
+                let badge = Span::styled("[ ○ not wired ]", th().muted_style());
                 let start = prefix.width() as u16;
                 let end = start.saturating_add(badge.width() as u16);
                 switch_targets.push(PageTarget {
@@ -967,7 +975,7 @@ impl App {
         if !absent.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("  Not installed: {}", absent.join(", ")),
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         // The #200 advisory, same walk as `login status`: a wired greeter
@@ -994,7 +1002,7 @@ impl App {
             let sel = match self.pam_cache.selinux {
                 Some(true) => Span::styled("● loaded", Style::new().fg(th().ok)),
                 Some(false) => Span::styled("✕ not loaded", Style::new().fg(th().err)),
-                None => Span::styled("unknown (needs root)", Style::new().dim()),
+                None => Span::styled("unknown (needs root)", th().muted_style()),
             };
             lines.push(Line::from(vec![
                 Span::raw(format!("  {:<16}", "SELinux module")),
@@ -1014,7 +1022,7 @@ impl App {
                 )),
                 Some(l) if l.contains("(complain)") => Some(Span::styled(
                     "◐ profile loaded in complain mode (not enforcing)",
-                    Style::new().dim(),
+                    th().muted_style(),
                 )),
                 Some(_) => Some(Span::styled(
                     "● daemon confined (enforce)",
@@ -1026,7 +1034,7 @@ impl App {
                     } else {
                         Span::styled(
                             "active; irlume unconfined (profile optional)",
-                            Style::new().dim(),
+                            th().muted_style(),
                         )
                     })
                 }
@@ -1045,30 +1053,30 @@ impl App {
         if secure_face {
             lines.push(Line::from(Span::styled(
                 "  supported greeter: face can TPM-unseal password for a configured wallet",
-                Style::new().dim(),
+                th().muted_style(),
             )));
             lines.push(Line::from(Span::styled(
                 "  lock screen: face verification only, no wallet release",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         } else if self.observed_webcam_only() {
             lines.push(Line::from(Span::styled(
                 "  greeter (RGB-only): face is not accepted for login",
-                Style::new().dim(),
+                th().muted_style(),
             )));
             lines.push(Line::from(Span::styled(
                 "  face is only for supported lock screens after you sign in",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         } else {
             lines.push(Line::from(Span::styled(
                 "  tier unknown (observation unavailable); password remains the fallback",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         lines.push(Line::from(Span::styled(
             "  always fail-safe to the password: no lockout.",
-            Style::new().dim(),
+            th().muted_style(),
         )));
         lines.push(Line::raw(""));
         lines.push(section("Change (root)"));
@@ -1107,7 +1115,7 @@ impl App {
         if !self.heavy_known {
             lines.push(Line::from(Span::styled(
                 "  Bitwarden status unknown (background observation pending)",
-                Style::new().dim(),
+                th().muted_style(),
             )));
         }
         if self.bitwarden_setup_needed() {
@@ -1146,7 +1154,7 @@ impl App {
                 lines.push(Line::from(vec![
                     Span::raw("  Bitwarden   "),
                     Span::styled("● polkit action installed", Style::new().fg(th().ok)),
-                    Span::styled(hint, Style::new().dim()),
+                    Span::styled(hint, th().muted_style()),
                 ]));
             }
             Some(crate::bitwarden::TuiState::SnapMissing) => {
@@ -1156,7 +1164,7 @@ impl App {
                     Span::styled("○ snap action missing", Style::new().fg(th().warn)),
                     Span::styled(
                         "  run: sudo snap connect bitwarden:polkit",
-                        Style::new().dim(),
+                        th().muted_style(),
                     ),
                 ]));
             }
@@ -1173,7 +1181,7 @@ impl App {
             if show_wallet {
                 let wallet_state = match self.keyring_armed {
                     Some(true) => Span::styled("● armed", Style::new().fg(th().ok)),
-                    Some(false) => Span::styled("○ not armed", Style::new().dim()),
+                    Some(false) => Span::styled("○ not armed", th().muted_style()),
                     None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
                 };
                 let btn_lbl = if self.keyring_armed == Some(true) {
@@ -1212,7 +1220,7 @@ impl App {
                         "⚠ passphrase set · not encrypted",
                         Style::new().fg(th().warn),
                     ),
-                    Some(_) => Span::styled("○ not set", Style::new().dim()),
+                    Some(_) => Span::styled("○ not set", th().muted_style()),
                     None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
                 };
                 let btn_lbl = if self.simple_recovery_needs_restore() {
@@ -1436,7 +1444,7 @@ impl App {
         items.push(InspectorItem::Section("Fail-safe guarantee".into()));
         items.push(InspectorItem::Text {
             line: Line::from(Span::styled(
-                "  Password login always remains available as a fallback. No lockout can occur.",
+                "  Password login stays wired as the fallback when face verification fails or is unavailable.",
                 Style::new().fg(theme.ok),
             )),
             indent: 2,
@@ -1446,7 +1454,7 @@ impl App {
         if !self.pam_plan.as_ref().is_some_and(|p| p.is_nixos) {
             items.push(InspectorItem::Text {
                 line: Line::from(Span::styled(
-                    "  Every change writes a reversible transaction; [x] Un-wire restores the previous state.",
+                    "  Disconnect removes managed irlume PAM wiring across configured scopes.",
                     theme.muted_style(),
                 )),
                 indent: 2,

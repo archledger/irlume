@@ -198,12 +198,13 @@ impl CameraDiagSheet {
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
         let max = self.max_scroll.get();
+        let cur = self.scroll.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-            self.scroll = self.scroll.saturating_sub(step);
+            self.scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
-            self.scroll = self.scroll.saturating_add(step).min(max);
+            self.scroll = cur.saturating_add(step).min(max);
         }
     }
 }
@@ -700,9 +701,9 @@ impl App {
                     let extra_p = Paragraph::new(extra_lines).wrap(Wrap { trim: false });
                     let full_h =
                         u16::try_from(extra_p.line_count(extra_area.width)).unwrap_or(u16::MAX);
-                    let needs_sb = full_h > extra_area.height && extra_area.width > 2;
+                    let needs_sb = full_h > extra_area.height && extra_area.width > 4;
                     let extra_text_w = if needs_sb {
-                        extra_area.width.saturating_sub(1).max(1)
+                        extra_area.width.saturating_sub(2).max(1)
                     } else {
                         extra_area.width
                     };
@@ -743,9 +744,9 @@ impl App {
                     let para = Paragraph::new(all_lines).wrap(Wrap { trim: false });
                     let full_h =
                         u16::try_from(para.line_count(content_area.width)).unwrap_or(u16::MAX);
-                    let needs_sb = full_h > content_area.height && content_area.width > 2;
+                    let needs_sb = full_h > content_area.height && content_area.width > 4;
                     let text_w = if needs_sb {
-                        content_area.width.saturating_sub(1).max(1)
+                        content_area.width.saturating_sub(2).max(1)
                     } else {
                         content_area.width
                     };
@@ -807,7 +808,7 @@ pub(super) fn draw_sheet_scrollbar<F>(
         .track_symbol(Some("│"))
         .thumb_symbol("█")
         .thumb_style(Style::new().fg(th().accent))
-        .track_style(Style::new().dim());
+        .track_style(th().muted_style());
     f.render_stateful_widget(bar, track, &mut state);
     app.register_drag(
         track,

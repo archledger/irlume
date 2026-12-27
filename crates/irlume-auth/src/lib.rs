@@ -162,6 +162,12 @@ pub struct Engine {
     gate: LivenessGate,
     rgb_dev: String,
     ir_dev: String,
+    /// Sanitized camera location and RGB path captured when the active request
+    /// establishes its final camera selection (including secondary or split
+    /// routing), preserved across `CameraRequestScope` teardown so attempt
+    /// history attributes the request to the camera that actually ran.
+    last_request_camera: Option<Option<irlume_camera::CameraLocation>>,
+    last_request_rgb_dev: Option<String>,
     /// Smart-Auto: true when a real RGB+IR Hello camera is present. False = an
     /// RGB-only device → face runs in CONVENIENCE tier (lock-screen unlock only,
     /// RGB-only liveness, never releases credentials / logs in / elevates).
@@ -2733,6 +2739,7 @@ impl Engine {
     /// per-attempt admission).
     fn begin_capture_setup(&mut self) {
         self.capture_setup_started = Some(std::time::Instant::now());
+        self.record_selected_camera();
     }
 
     /// Report the `CaptureSetup` interval once, from the route that first
@@ -6191,6 +6198,8 @@ impl Engine {
             gate: LivenessGate::new(),
             rgb_dev: irlume_camera::DEFAULT_RGB_DEVICE.into(),
             ir_dev: irlume_camera::DEFAULT_IR_DEVICE.into(),
+            last_request_camera: None,
+            last_request_rgb_dev: None,
             ir_available,
             secondary_attempt: None,
             #[cfg(feature = "ir-only-evaluation")]
@@ -6393,6 +6402,12 @@ impl Engine {
     /// Checks run outside driver calls, inference and profile writes.
     pub fn set_stop_signal(&mut self, signal: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
         self.stop_requested = Some(signal);
+    }
+
+    /// Whether a higher-priority request (such as authentication) has asked the
+    /// current worker operation to yield.
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested.as_ref().is_some_and(|signal| signal())
     }
 
     /// Supply cancellation of the current request, separately from scheduler
@@ -6702,6 +6717,35 @@ impl Engine {
     /// The selected RGB camera device path.
     pub fn rgb_device(&self) -> &str {
         &self.rgb_dev
+    }
+
+    /// Clear the per-request selected camera snapshot before starting a new
+    /// request.
+    pub fn reset_last_request_camera(&mut self) {
+        self.last_request_camera = None;
+        self.last_request_rgb_dev = None;
+    }
+
+    /// Capture the sanitized camera location for the engine's current active
+    /// RGB endpoint.
+    pub(crate) fn record_selected_camera(&mut self) {
+        self.last_request_rgb_dev = Some(self.rgb_dev.clone());
+        self.last_request_camera = Some(camera_location(&self.rgb_dev));
+    }
+
+    /// The sanitized camera location established during the most recent request
+    /// after account-based secondary or split camera selection. Returns `None`
+    /// if no request camera selection has been recorded since the last reset.
+    #[must_use]
+    pub fn last_request_camera(&self) -> Option<Option<irlume_camera::CameraLocation>> {
+        self.last_request_camera.clone()
+    }
+
+    /// The RGB device path established during the most recent request camera
+    /// selection.
+    #[must_use]
+    pub fn last_request_rgb_device(&self) -> Option<&str> {
+        self.last_request_rgb_dev.as_deref()
     }
 
     /// Switch the active camera pair at runtime (TUI camera picker). The next
@@ -12659,7 +12703,9 @@ impl Engine {
         self.check_request_active()?;
         let candidates: Vec<String> = match restrict {
             Some(u) => vec![u.to_string()],
-            None => self.enrollment_store.list_users(),
+            None => self.enrollment_store.try_list_users().map_err(|error| {
+                irlume_common::Error::Io(format!("could not list enrollments: {error}"))
+            })?,
         };
         for user in candidates {
             // A stop seen while listing or comparing must not start a load.
@@ -22899,6 +22945,58 @@ mod engine_tests {
         std::env::set_var("IRLUME_METHOD_CONF", dir.join("no-method-conf"));
         let err = s.engine.identify().unwrap_err();
         assert!(err.to_string().contains("no camera found"), "{err}");
+        teardown_sandbox(&dir);
+    }
+
+    #[test]
+    fn match_identification_surfaces_enrollment_directory_errors() {
+        let _g = env_guard();
+        let mut s = shared();
+        let dir = state_sandbox("identify-dir-err");
+        let not_a_dir = dir.join("state-file");
+        std::fs::write(&not_a_dir, b"not a directory").unwrap();
+        std::env::set_var("IRLUME_STATE_DIR", &not_a_dir);
+        let probe = vec![0.1f32; 512];
+        let err = s
+            .engine
+            .match_identification(&probe, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, irlume_common::Error::Io(_)),
+            "unreadable enrollment dir must propagate Io error instead of silent no-match, got {err:?}"
+        );
+        teardown_sandbox(&dir);
+    }
+
+    #[test]
+    fn last_request_camera_retains_selected_camera_after_scope_drop() {
+        let _g = env_guard();
+        let dir = state_sandbox("last-req-cam");
+        let mut s = shared();
+        let orig_rgb = s.engine.rgb_device().to_owned();
+        let orig_ir = s.engine.ir_device().to_owned();
+        s.engine
+            .set_devices("/dev/video-standing-rgb", "/dev/video-standing-ir");
+        s.engine.reset_last_request_camera();
+        assert!(s.engine.last_request_rgb_device().is_none());
+        {
+            let mut scope = s.engine.prepare_camera_request().unwrap();
+            scope.rgb_dev = "/dev/video-secondary-rgb".into();
+            scope.ir_dev = "/dev/video-secondary-ir".into();
+            scope.record_selected_camera();
+            assert_eq!(scope.rgb_device(), "/dev/video-secondary-rgb");
+        }
+        assert_eq!(
+            s.engine.rgb_device(),
+            "/dev/video-standing-rgb",
+            "standing device must restore on scope drop"
+        );
+        assert_eq!(
+            s.engine.last_request_rgb_device(),
+            Some("/dev/video-secondary-rgb"),
+            "last_request_rgb_device must retain the selected secondary camera after scope drop"
+        );
+        s.engine.set_devices(&orig_rgb, &orig_ir);
         teardown_sandbox(&dir);
     }
 

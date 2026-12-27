@@ -1635,7 +1635,8 @@ fn save_in_with_key_dir_sync(
     validate_enrollment_registration(e)?;
     let _state = template_key::UserStateLock::acquire_in(store, &e.user, false)?;
     let dir = store.primary_dir();
-    fs::create_dir_all(&dir).map_err(|er| irlume_common::Error::Io(er.to_string()))?;
+    irlume_common::create_dir_all_durable(&dir)
+        .map_err(|er| irlume_common::Error::Io(er.to_string()))?;
     let path = store.primary_path(&e.user);
     // The uid this enrollment belongs to: the one it records, or else the uid
     // of the account its load was for (`loaded_for`). The write keeps it, and
@@ -1646,21 +1647,7 @@ fn save_in_with_key_dir_sync(
     // resolved the enrollment keeps the one it has, and one without a uid is
     // not written. The key is chosen against the same resolution.
     let mut account = Account::new(&e.user);
-    let pending_marker = scoped_deletion_record_path(store, &e.user);
-    if let Some(pending) = read_pending_scoped_deletion(&pending_marker)? {
-        account.require(Record::Enrollment, pending.uid)?;
-        let detail = match pending.profile.as_deref() {
-            Some(profile) => format!(
-                "deletion of profile '{profile}' for '{}' is still pending; retry deleting '{profile}' before saving new enrollment data",
-                e.user
-            ),
-            None => format!(
-                "a face deletion for '{}' is still pending; finish the pending deletion before saving new enrollment data",
-                e.user
-            ),
-        };
-        return Err(irlume_common::Error::Policy(detail));
-    }
+    reject_if_pending_scoped_deletion_with(store, &e.user, &mut account)?;
     // A prior deletion may have unlinked `<user>.deleting` in VFS and failed
     // `sync_dir(key_dir)`. Make its absence durable before publishing a new
     // primary enrollment so power loss cannot resurrect the pending-deletion
@@ -1832,6 +1819,30 @@ impl EnrollmentStore {
             .map(|snapshot| snapshot.map(|snapshot| snapshot.enrollment))
     }
 
+    /// Like [`Self::load`], but bounds waiting on the per-account state lock by
+    /// `timeout` so startup maintenance cannot block indefinitely behind a held
+    /// lock.
+    ///
+    /// # Errors
+    /// As [`load`].
+    pub fn try_load_bounded(
+        self,
+        user: &str,
+        timeout: std::time::Duration,
+    ) -> irlume_common::Result<template_key::BoundedOutcome<Option<Enrollment>>> {
+        let Some(_state) =
+            template_key::UserStateLock::try_acquire_in_bounded(self, user, true, timeout)?
+        else {
+            return Ok(template_key::BoundedOutcome::Contended);
+        };
+        self.snapshot_locked_in(user, template_key::KeyLoadPolicy::Upgrade)
+            .map(|snapshot| {
+                template_key::BoundedOutcome::Completed(
+                    snapshot.map(|snapshot| snapshot.enrollment),
+                )
+            })
+    }
+
     /// Read only this store's primary without moving the sealed key.
     ///
     /// # Errors
@@ -1870,6 +1881,15 @@ impl EnrollmentStore {
         } else {
             template_key::UserStateLock::acquire_in(self, user, true)?
         };
+        self.snapshot_locked_in(user, policy)
+    }
+
+    fn snapshot_locked_in(
+        self,
+        user: &str,
+        policy: template_key::KeyLoadPolicy,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        reject_if_pending_scoped_deletion(self, user)?;
         let path = self.primary_path(user);
         let data = match fs::read(&path) {
             Ok(data) => data,
@@ -2152,19 +2172,23 @@ pub(crate) struct PendingScopedDeletion {
     pub(crate) profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user: Option<String>,
 }
 
 /// Durable marker for an in-progress scoped account deletion: lives beside the
 /// namespace's replacement record in `store.key_dir()` so a failure after
-/// unlinking the primary enrollment remains resumable under the account lock.
+/// committing deletion intent remains resumable under the account lock.
 pub(crate) fn scoped_deletion_record_path(store: EnrollmentStore, user: &str) -> PathBuf {
     store.key_dir().join(format!("{user}.deleting"))
 }
 
+const MAX_PENDING_DELETION_BYTES: u64 = 64 * 1024;
+
 pub(crate) fn read_pending_scoped_deletion(
     path: &Path,
 ) -> irlume_common::Result<Option<PendingScopedDeletion>> {
-    match fs::read(path) {
+    match crate::envelope::read_bounded(path, MAX_PENDING_DELETION_BYTES) {
         Ok(bytes) => serde_json::from_slice::<PendingScopedDeletion>(&bytes)
             .map(Some)
             .map_err(|e| {
@@ -2185,12 +2209,42 @@ pub(crate) fn read_pending_scoped_deletion(
     }
 }
 
+pub(crate) fn reject_if_pending_scoped_deletion(
+    store: EnrollmentStore,
+    user: &str,
+) -> irlume_common::Result<()> {
+    let mut account = Account::new(user);
+    reject_if_pending_scoped_deletion_with(store, user, &mut account)
+}
+
+fn reject_if_pending_scoped_deletion_with(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+) -> irlume_common::Result<()> {
+    let pending_marker = scoped_deletion_record_path(store, user);
+    if let Some(pending) = read_pending_scoped_deletion(&pending_marker)? {
+        account.require(Record::Enrollment, pending.uid)?;
+        let detail = match pending.profile.as_deref() {
+            Some(profile) => format!(
+                "deletion of profile '{profile}' for '{user}' is still pending; retry deleting '{profile}' before continuing"
+            ),
+            None => format!(
+                "a face deletion for '{user}' is still pending; finish the pending deletion before continuing"
+            ),
+        };
+        return Err(irlume_common::Error::Policy(detail));
+    }
+    Ok(())
+}
+
 fn write_pending_scoped_deletion(
     path: &Path,
     record: &PendingScopedDeletion,
 ) -> irlume_common::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
+    irlume_common::create_dir_all_durable_mode(dir, 0o700)
+        .map_err(|e| irlume_common::Error::Io(e.to_string()))?;
     let json =
         serde_json::to_vec(record).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
     irlume_common::write_0600_atomic(path, &json)
@@ -2281,10 +2335,21 @@ impl EnrollmentStore {
         let Some(pending) = read_pending_scoped_deletion(&marker)? else {
             return Ok(None);
         };
-        Account::new(user).require(Record::Enrollment, pending.uid)?;
+        let mut account = Account::new(user);
+        account.require(Record::Enrollment, pending.uid)?;
         check_pending_deletion_scope(profile, pending.profile.as_deref())?;
+        validate_delete_ownership_unlocked(self, user, &mut account)?;
         check()?;
-        finish_delete_unlocked(self, user, pending, &marker, true, &mut sync_directory).map(Some)
+        finish_delete_unlocked(
+            self,
+            user,
+            pending,
+            &marker,
+            true,
+            &mut account,
+            &mut sync_directory,
+        )
+        .map(Some)
     }
 }
 
@@ -2304,6 +2369,197 @@ fn check_pending_deletion_scope(
     Ok(())
 }
 
+/// Validate on-disk UID ownership of a JSON artifact before scoped deletion
+/// writes `<user>.deleting` or unlinks any file. Refuses symbolic links,
+/// non-regular non-directory nodes, malformed JSON, and UID mismatches.
+/// Directories are tolerated here because `remove_file` cannot unlink them.
+fn validate_artifact_uid_for_delete(
+    path: &Path,
+    max_bytes: u64,
+    record: Record,
+    account: &mut Account<'_>,
+) -> irlume_common::Result<()> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(irlume_common::Error::Io(format!(
+                "refusing symbolic link at {}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(irlume_common::Error::Io(format!(
+                "open {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| irlume_common::Error::Io(format!("stat {}: {e}", path.display())))?;
+    if meta.is_dir() {
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(irlume_common::Error::Io(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(irlume_common::Error::Io(format!(
+            "{} exceeds maximum size",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| irlume_common::Error::Io(format!("read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(irlume_common::Error::Io(format!(
+            "{} exceeds maximum size",
+            path.display()
+        )));
+    }
+    let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(doc) => doc,
+        Err(e) => {
+            let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+            if record == Record::Enrollment || trimmed == Some(b'{') {
+                return Err(irlume_common::Error::Io(format!(
+                    "parse {}: {e}",
+                    path.display()
+                )));
+            }
+            // Non-JSON sentinel bytes on a template-key or recovery path cannot
+            // hold a valid UID-bound envelope written by irlume; treat as unbound.
+            return Ok(());
+        }
+    };
+    if record == Record::Enrollment && !doc.is_object() {
+        return Err(irlume_common::Error::Io(format!(
+            "parse {}: expected JSON object",
+            path.display()
+        )));
+    }
+    match doc.get("uid") {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(value) => {
+            let uid = value
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| {
+                    irlume_common::Error::Io(format!("invalid uid field in {}", path.display()))
+                })?;
+            account.require(record, Some(uid))
+        }
+    }
+}
+
+/// Mirror `backend_enrollment.rs` UID ownership validation across primary,
+/// template-key, and recovery envelopes before committing scoped deletion.
+fn validate_delete_ownership_unlocked(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+) -> irlume_common::Result<()> {
+    validate_artifact_uid_for_delete(
+        &store.primary_path(user),
+        RECOVERY_PRIMARY_MAX_BYTES,
+        Record::Enrollment,
+        account,
+    )?;
+    validate_artifact_uid_for_delete(
+        &store.key_path(user),
+        crate::envelope::MAX_ENVELOPE_BYTES,
+        Record::TemplateKey,
+        account,
+    )?;
+    validate_artifact_uid_for_delete(
+        &store.recovery_path(user),
+        crate::recovery::MAX_RECOVERY_FILE_BYTES,
+        Record::Recovery,
+        account,
+    )?;
+    Ok(())
+}
+
+fn camera_artifacts_present_unlocked(
+    namespace: EnrollmentStore,
+    user: &str,
+) -> irlume_common::Result<bool> {
+    let store = namespace.secondary_path(user);
+    let dir = store.parent().unwrap_or_else(|| Path::new("."));
+    let intent = crate::multi_camera::commit::intent_path_for(&store);
+    if crate::path_present(&intent).map_err(|e| irlume_common::Error::Io(e.to_string()))?
+        || crate::path_present(&store).map_err(|e| irlume_common::Error::Io(e.to_string()))?
+    {
+        return Ok(true);
+    }
+    Ok(!camera_staging_files(&store, dir)?.is_empty())
+}
+
+/// Reconcile leftover `.<user>.deleting.tmp.<pid>.<seq>` staging files under
+/// the account lock. Only staging files whose parsed record matches `user` and
+/// `account` are unlinked and synced; unverifiable or foreign-UID staging files
+/// fail closed.
+fn cleanup_pending_deletion_stages_unlocked(
+    marker: &Path,
+    user: &str,
+    account: &mut Account<'_>,
+    sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> irlume_common::Result<()> {
+    let dir = marker.parent().unwrap_or_else(|| Path::new("."));
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(irlume_common::Error::Io(format!(
+                "list {}: {e}",
+                dir.display()
+            )));
+        }
+    };
+    let mut stages = Vec::new();
+    for entry in entries {
+        let stage = entry
+            .map_err(|e| irlume_common::Error::Io(format!("list {}: {e}", dir.display())))?
+            .path();
+        if crate::backend_enrollment::is_atomic_stage_of(marker, &stage) {
+            stages.push(stage);
+        }
+    }
+    for stage in stages {
+        let Some(staged) = read_pending_scoped_deletion(&stage)? else {
+            continue;
+        };
+        if staged.user.as_deref().is_some_and(|u| u != user) {
+            return Err(irlume_common::Error::Policy(format!(
+                "pending deletion staging file {} belongs to another account",
+                stage.display()
+            )));
+        }
+        if account.current_uid().is_some() && staged.uid.is_none() {
+            return Err(irlume_common::Error::Policy(format!(
+                "pending deletion staging file {} is missing owner uid",
+                stage.display()
+            )));
+        }
+        account.require(Record::Enrollment, staged.uid)?;
+        let _ = remove_file_and_sync_dir(&stage, sync_dir)?;
+    }
+    Ok(())
+}
+
 fn delete_in(
     store: EnrollmentStore,
     user: &str,
@@ -2315,7 +2571,8 @@ fn delete_in(
     check()?;
     let mut account = Account::new(user);
     let marker = scoped_deletion_record_path(store, user);
-    let mut pending = match read_pending_scoped_deletion(&marker)? {
+    let existing_marker = read_pending_scoped_deletion(&marker)?;
+    let mut pending = match existing_marker {
         Some(existing) => {
             account.require(Record::Enrollment, existing.uid)?;
             check_pending_deletion_scope(profile, existing.profile.as_deref())?;
@@ -2323,22 +2580,40 @@ fn delete_in(
         }
         None => PendingScopedDeletion {
             profile: profile.map(str::to_owned),
+            user: Some(user.to_owned()),
             ..PendingScopedDeletion::default()
         },
     };
+    validate_delete_ownership_unlocked(store, user, &mut account)?;
     let primary_path = store.primary_path(user);
     let primary_present =
         crate::path_present(&primary_path).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
-    if primary_present && pending.uid.is_none() {
-        pending.uid = account.uid_to_record(Record::Enrollment, None)?;
-    }
-    let camera_store = delete_camera_store_unlocked(store, user, sync_dir)?;
-    pending.camera_store |= camera_store;
-    if primary_present {
-        pending.enrollment = true;
+    let camera_present = camera_artifacts_present_unlocked(store, user)?;
+    let key_present = crate::path_present(&store.key_path(user))
+        .map_err(|e| irlume_common::Error::Io(e.to_string()))?;
+    let recovery_present = crate::path_present(&store.recovery_path(user))
+        .map_err(|e| irlume_common::Error::Io(e.to_string()))?;
+    let has_marker =
+        crate::path_present(&marker).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
+
+    if primary_present || camera_present || key_present || recovery_present || has_marker {
+        pending.enrollment |= primary_present;
+        pending.camera_store |= camera_present;
+        if pending.user.is_none() {
+            pending.user = Some(user.to_owned());
+        }
+        if pending.uid.is_none() {
+            pending.uid = account.uid_to_record(Record::Enrollment, None)?;
+        }
+        // Persist the pending deletion intent BEFORE the first destructive
+        // mutation so secondary camera removal cannot occur without a durable
+        // recovery marker and retries preserve what was removed.
         write_pending_scoped_deletion(&marker, &pending)?;
+        finish_delete_unlocked(store, user, pending, &marker, true, &mut account, sync_dir)
+    } else {
+        cleanup_pending_deletion_stages_unlocked(&marker, user, &mut account, sync_dir)?;
+        Ok(Deleted::default())
     }
-    finish_delete_unlocked(store, user, pending, &marker, false, sync_dir)
 }
 
 fn finish_delete_unlocked(
@@ -2347,6 +2622,7 @@ fn finish_delete_unlocked(
     mut pending: PendingScopedDeletion,
     marker: &Path,
     clean_camera_store: bool,
+    account: &mut Account<'_>,
     sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
 ) -> irlume_common::Result<Deleted> {
     if clean_camera_store {
@@ -2358,6 +2634,7 @@ fn finish_delete_unlocked(
     template_key::forget_key_in_with(store, user, sync_dir)?;
     template_key::forget_recovery_in_with(store, user, sync_dir)?;
     let _ = remove_file_and_sync_dir(marker, sync_dir)?;
+    cleanup_pending_deletion_stages_unlocked(marker, user, account, sync_dir)?;
     Ok(Deleted {
         enrollment: pending.enrollment,
         camera_store: pending.camera_store,
@@ -2501,23 +2778,47 @@ pub fn list_users() -> Vec<String> {
     list_users_at(&state_dir())
 }
 
+/// Fallible [`list_users`] against the active state directory.
+///
+/// # Errors
+/// Returns any I/O error other than `NotFound` when opening the state directory
+/// or reading its entries.
+pub fn try_list_users() -> std::io::Result<Vec<String>> {
+    try_list_users_at(&state_dir())
+}
+
 /// [`list_users`] against an explicit state directory, for callers that sweep
 /// state the process environment does not carry (the uninstaller's
 /// source-install roots under `~/.local/share/irlume`).
 pub fn list_users_at(dir: &Path) -> Vec<String> {
+    try_list_users_at(dir).unwrap_or_default()
+}
+
+/// Fallible [`list_users_at`]: returns `Ok(Vec::new())` only when `dir` does
+/// not exist (`ErrorKind::NotFound`), and propagates directory-open or
+/// entry-read errors instead of silently returning a partial user set.
+///
+/// # Errors
+/// Returns any I/O error other than `NotFound` when opening `dir` or reading
+/// an entry from it.
+pub fn try_list_users_at(dir: &Path) -> std::io::Result<Vec<String>> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let mut users = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    users.push(stem.to_string());
-                }
+    for ent in rd {
+        let ent = ent?;
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                users.push(stem.to_string());
             }
         }
     }
     users.sort();
-    users
+    Ok(users)
 }
 
 #[cfg(test)]
@@ -2724,7 +3025,9 @@ mod tests {
             .unwrap(),
             Deleted {
                 enrollment: true,
-                camera_store: false
+                // The durable pending deletion marker persisted before the
+                // first unlink preserves that secondary camera data was removed.
+                camera_store: true
             }
         );
         assert_eq!(synced.first(), Some(&cameras));
@@ -2883,6 +3186,7 @@ mod tests {
             camera_store: false,
             profile: None,
             uid: Some(4100),
+            user: Some("u".into()),
         };
         write_pending_scoped_deletion(&marker, &pending).unwrap();
 
@@ -7687,5 +7991,306 @@ mod tests {
         };
         assert_eq!(saturated.max_generation_in(space_a), u32::MAX);
         assert_eq!(saturated.next_generation_in(space_a), u32::MAX);
+    }
+
+    #[test]
+    fn try_list_users_at_distinguishes_missing_dir_from_io_errors() {
+        let dir = PathBuf::from(crate::test_tmp_dir("try-list-users-at"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(try_list_users_at(&dir.join("absent")).unwrap().is_empty());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alice.json"), b"{}").unwrap();
+        fs::write(dir.join("bob.json"), b"{}").unwrap();
+        assert_eq!(
+            try_list_users_at(&dir).unwrap(),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+
+        // A regular file where a directory is expected must return Err (ENOTDIR),
+        // never silently return an empty list.
+        let file = dir.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(
+            try_list_users_at(&file).is_err(),
+            "non-directory must propagate an I/O error"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_scoped_deletion_blocks_snapshot_loads_and_writes_before_secondary_unlink() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(crate::test_tmp_dir("delete-before-secondary"));
+        let _uid = crate::account::remember("u", 4100);
+        let (primary, store, journal, _) = plant_account_state(&dir);
+        let marker = scoped_deletion_record_path(HYBRID, "u");
+
+        // Block journal unlink with a directory so delete_camera_store_unlocked fails.
+        fs::remove_file(&journal).unwrap();
+        fs::create_dir_all(journal.join("blocker")).unwrap();
+        let err = HYBRID
+            .delete_profile_with_guard("u", "Face Profile 1", || Ok(()))
+            .expect_err("journal removal failure must fail deletion");
+        assert!(err.to_string().contains("remove"), "{err}");
+
+        // The pending deletion marker MUST already be durably present BEFORE
+        // secondary removal ran, and snapshot loads MUST fail closed while it exists.
+        let recorded = read_pending_scoped_deletion(&marker)
+            .unwrap()
+            .expect("pending deletion marker must be written before secondary removal");
+        assert!(recorded.enrollment);
+        assert!(recorded.camera_store);
+        assert_eq!(recorded.uid, Some(4100));
+        assert!(primary.is_file(), "primary remains on disk");
+        assert!(store.is_file(), "secondary remains on disk");
+
+        for load_result in [
+            HYBRID.load_snapshot("u").map(|_| ()),
+            HYBRID.load_snapshot_read_only("u").map(|_| ()),
+            HYBRID.load("u").map(|_| ()),
+        ] {
+            let load_err = load_result
+                .expect_err("snapshot_in must refuse to load while pending deletion exists");
+            assert!(load_err.to_string().contains("still pending"), "{load_err}");
+        }
+
+        // Clearing the journal blocker lets resume finish cleanly.
+        fs::remove_dir_all(&journal).unwrap();
+        let resumed = HYBRID
+            .resume_pending_deletion_with_guard("u", Some("Face Profile 1"), || Ok(()))
+            .unwrap()
+            .expect("pending deletion should resume");
+        assert!(resumed.enrollment);
+        assert!(resumed.camera_store);
+        assert!(!primary.exists());
+        assert!(!store.exists());
+        assert!(!marker.exists());
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_in_refuses_reassigned_uid_recovery_envelope_before_unlinking_anything() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(crate::test_tmp_dir("delete-uid-recovery-guard"));
+        let (primary, store, _journal, _) = plant_account_state(&dir);
+        let recovery = HYBRID.recovery_path("u");
+        let mut envelope =
+            crate::recovery::wrap(b"valid passphrase for recovery test", &[0x55; 32]).unwrap();
+        envelope.uid = Some(4100);
+        fs::write(&recovery, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        // Username "u" is now reassigned to UID 4101 while primary & template key
+        // are legacy unbound (uid: None) and recovery is bound to UID 4100.
+        let _reassigned = crate::account::remember("u", 4101);
+        let err = HYBRID
+            .delete_with_guard("u", || Ok(()))
+            .expect_err("reassigned UID must not delete prior UID's recovery envelope");
+        assert!(err.to_string().contains("4100"), "{err}");
+        assert!(primary.is_file(), "primary must not be unlinked on refusal");
+        assert!(store.is_file(), "secondary must not be unlinked on refusal");
+        assert!(
+            recovery.is_file(),
+            "recovery must not be unlinked on refusal"
+        );
+        assert!(
+            !scoped_deletion_record_path(HYBRID, "u").exists(),
+            "pending marker must not be written on refusal"
+        );
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_litert_uid_replacement_creates_missing_template_keys_dir_durably() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let dir = PathBuf::from(crate::test_tmp_dir("litert-plaintext-replace"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+        let litert = EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt);
+
+        // First enrollment by UID 4100 on no-TPM LiteRT: creates primary dir only,
+        // NOT litert-v1/template-keys/.
+        {
+            let _orig = crate::account::remember("u", 4100);
+            let mut enr = sample();
+            enr.user = "u".into();
+            enr.uid = Some(4100);
+            for scan in &mut enr.profiles[0].scans {
+                scan.embed_space = Some("embed:litert-fixture".into());
+            }
+            litert.save(&enr).unwrap();
+        }
+        assert!(
+            !litert.key_dir().exists(),
+            "plaintext LiteRT save should not pre-create litert-v1/template-keys"
+        );
+
+        // UID 4101 replaces UID 4100's enrollment on no-TPM LiteRT.
+        {
+            let _next = crate::account::remember("u", 4101);
+            let mut enr = sample();
+            enr.user = "u".into();
+            enr.uid = Some(4101);
+            for scan in &mut enr.profiles[0].scans {
+                scan.embed_space = Some("embed:litert-fixture".into());
+            }
+            litert
+                .save(&enr)
+                .expect("plaintext LiteRT UID replacement must create key_dir instead of ENOENT");
+            let loaded = litert.load("u").unwrap().expect("replacement must load");
+            assert_eq!(loaded.uid, Some(4101));
+        }
+        assert!(litert.key_dir().is_dir());
+        assert_eq!(
+            fs::metadata(litert.key_dir()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_bounded_returns_contended_while_lock_is_held_and_loads_after_release() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let dir = PathBuf::from(crate::test_tmp_dir("bounded-load-lock"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", dir.join("template-keys"));
+
+        let mut enr = sample();
+        enr.user = "u".into();
+        HYBRID.save(&enr).unwrap();
+
+        let held = template_key::UserStateLock::acquire_raw("u").unwrap();
+        let started = std::time::Instant::now();
+        let outcome = HYBRID
+            .try_load_bounded("u", std::time::Duration::from_millis(80))
+            .unwrap();
+        assert!(matches!(outcome, template_key::BoundedOutcome::Contended));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
+
+        let loaded = HYBRID
+            .try_load_bounded("u", std::time::Duration::from_millis(200))
+            .unwrap();
+        assert!(matches!(
+            loaded,
+            template_key::BoundedOutcome::Completed(Some(ref e)) if e.user == "u"
+        ));
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_scoped_deletion_blocks_template_key_move_and_secondary_commit_and_non_object_json_rejected(
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let dir = PathBuf::from(crate::test_tmp_dir("pending-del-consistency"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", dir.join("template-keys"));
+
+        // 1. Non-object valid JSON (e.g. `null`, `[]`, `123`) on primary
+        //    enrollment must be rejected by validate_artifact_uid_for_delete.
+        let mut account = Account::new("u");
+        let primary = HYBRID.primary_path("u");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        for bad in [&b"null"[..], b"[]", b"123", b"\"str\""] {
+            fs::write(&primary, bad).unwrap();
+            let err = validate_artifact_uid_for_delete(
+                &primary,
+                RECOVERY_PRIMARY_MAX_BYTES,
+                Record::Enrollment,
+                &mut account,
+            )
+            .expect_err("non-object JSON enrollment must be rejected");
+            assert!(err.to_string().contains("expected JSON object"), "{err}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // 2. Plant a pending scoped deletion marker + dummy template key +
+        //    secondary intent journal; verify move_template_key,
+        //    try_move_template_key_bounded, commit::prepare_in, and
+        //    commit::resolve_in all fail closed.
+        let marker = scoped_deletion_record_path(HYBRID, "u");
+        write_pending_scoped_deletion(
+            &marker,
+            &PendingScopedDeletion {
+                enrollment: true,
+                camera_store: true,
+                profile: None,
+                uid: None,
+                user: Some("u".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(marker.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let key_path = HYBRID.key_path("u");
+        fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        fs::write(&key_path, b"{}").unwrap();
+        let err = HYBRID
+            .move_template_key("u")
+            .expect_err("move_template_key must refuse during pending deletion");
+        assert!(err.to_string().contains("still pending"), "{err}");
+        let err = HYBRID
+            .try_move_template_key_bounded("u", std::time::Duration::from_millis(100))
+            .expect_err("try_move_template_key_bounded must refuse during pending deletion");
+        assert!(err.to_string().contains("still pending"), "{err}");
+
+        let secondary_path = HYBRID.secondary_path("u");
+        fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();
+        let intent_path = crate::multi_camera::commit::intent_path_for(&secondary_path);
+        fs::write(&intent_path, b"{}").unwrap();
+        let err = crate::multi_camera::commit::resolve_in(HYBRID, "u")
+            .expect_err("commit::resolve_in must refuse during pending deletion");
+        assert!(err.to_string().contains("still pending"), "{err}");
+
+        let digest = "0".repeat(64);
+        let store = crate::multi_camera::SecondaryStore {
+            format_version: crate::multi_camera::SECONDARY_STORE_VERSION,
+            owner: "u".into(),
+            generation: 1,
+            primary_snapshot_sha256: digest.clone(),
+            groups: Vec::new(),
+        };
+        let err = crate::multi_camera::commit::prepare_in(HYBRID, &secondary_path, &store, &digest)
+            .err()
+            .expect("commit::prepare_in must refuse during pending deletion");
+        assert!(err.to_string().contains("still pending"), "{err}");
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

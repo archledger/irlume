@@ -95,6 +95,42 @@ fn bounded(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const LOGIND_SERVICE: &str = "org.freedesktop.login1";
+
+fn get_session_by_pid_message(pid: u32) -> Result<Message, &'static str> {
+    // AppArmor checks the message destination, not every name the peer owns.
+    // Address the allowed well-known name; send() pins reply.sender() to the
+    // unique owner resolved before this request.
+    Ok(Message::new_method_call(
+        LOGIND_SERVICE,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "GetSessionByPID",
+    )
+    .map_err(|_| REFUSED)?
+    .append1(pid))
+}
+
+fn session_properties_message(path: &str) -> Result<Message, &'static str> {
+    Ok(Message::new_method_call(
+        LOGIND_SERVICE,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+    )
+    .map_err(|_| REFUSED)?
+    .append1("org.freedesktop.login1.Session"))
+}
+
+fn verify_reply(mut reply: Message, expected_sender: &str) -> Result<Message, &'static str> {
+    if reply.sender().as_deref() != Some(expected_sender) {
+        return Err(REFUSED);
+    }
+    reply.as_result().map_err(|_| REFUSED)?;
+    Ok(reply)
+}
+
 fn observe(peer: &Peer) -> Result<Session, &'static str> {
     #[cfg(test)]
     if let Some(result) = super::tests::shared_greeter::session_result(peer) {
@@ -110,23 +146,20 @@ fn observe(peer: &Peer) -> Result<Session, &'static str> {
     };
     send(
         &channel,
-        call(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "Hello",
-        )?,
+        call(DBUS_SERVICE, "/org/freedesktop/DBus", DBUS_SERVICE, "Hello")?,
+        DBUS_SERVICE,
         deadline,
     )?;
     let owner: String = send(
         &channel,
         call(
-            "org.freedesktop.DBus",
+            DBUS_SERVICE,
             "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
+            DBUS_SERVICE,
             "GetNameOwner",
         )?
-        .append1("org.freedesktop.login1"),
+        .append1(LOGIND_SERVICE),
+        DBUS_SERVICE,
         deadline,
     )?
     .read1()
@@ -138,26 +171,17 @@ fn observe(peer: &Peer) -> Result<Session, &'static str> {
         .ok()
         .filter(|pid| *pid != 0)
         .ok_or(REFUSED)?;
-    let path: dbus::Path<'static> = send(
-        &channel,
-        call(
-            &owner,
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "GetSessionByPID",
-        )?
-        .append1(pid),
-        deadline,
-    )?
-    .read1()
-    .map_err(|_| REFUSED)?;
+    let path: dbus::Path<'static> =
+        send(&channel, get_session_by_pid_message(pid)?, &owner, deadline)?
+            .read1()
+            .map_err(|_| REFUSED)?;
     if !path.starts_with("/org/freedesktop/login1/session/") || path.len() > 256 {
         return Err(REFUSED);
     }
     let properties: PropMap = send(
         &channel,
-        call(&owner, &path, "org.freedesktop.DBus.Properties", "GetAll")?
-            .append1("org.freedesktop.login1.Session"),
+        session_properties_message(&path)?,
+        &owner,
         deadline,
     )?
     .read1()
@@ -165,7 +189,12 @@ fn observe(peer: &Peer) -> Result<Session, &'static str> {
     session_from_properties(owner, path.to_string(), &properties)
 }
 
-fn send(channel: &Channel, message: Message, deadline: Instant) -> Result<Message, &'static str> {
+fn send(
+    channel: &Channel,
+    message: Message,
+    expected_sender: &str,
+    deadline: Instant,
+) -> Result<Message, &'static str> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or(REFUSED)?;
@@ -178,7 +207,7 @@ fn send(channel: &Channel, message: Message, deadline: Instant) -> Result<Messag
     if Instant::now() >= deadline {
         return Err(REFUSED);
     }
-    Ok(reply)
+    verify_reply(reply, expected_sender)
 }
 
 fn session_from_properties(
@@ -334,5 +363,40 @@ mod tests {
         let mut props = properties();
         props.insert("TimestampMonotonic".into(), Variant(Box::new(0u64)));
         assert!(!decode(props).unwrap().permits(1000));
+    }
+
+    #[test]
+    fn logind_calls_address_well_known_service_and_verify_reply_sender_and_result() {
+        let mut session_call = get_session_by_pid_message(4242).unwrap();
+        assert_eq!(
+            session_call.destination().as_deref(),
+            Some(LOGIND_SERVICE),
+            "AppArmor requires addressing well-known org.freedesktop.login1"
+        );
+        session_call.set_serial(1);
+        let props_call = session_properties_message("/org/freedesktop/login1/session/_32").unwrap();
+        assert_eq!(
+            props_call.destination().as_deref(),
+            Some(LOGIND_SERVICE),
+            "AppArmor requires addressing well-known org.freedesktop.login1"
+        );
+
+        let mut ok_reply = session_call.method_return();
+        ok_reply.set_sender(Some(dbus::strings::BusName::new(":1.42").unwrap()));
+        assert!(verify_reply(ok_reply, ":1.42").is_ok());
+
+        let mut wrong_sender = session_call.method_return();
+        wrong_sender.set_sender(Some(dbus::strings::BusName::new(":1.99").unwrap()));
+        assert!(verify_reply(wrong_sender, ":1.42").is_err());
+
+        let missing_sender = session_call.method_return();
+        assert!(verify_reply(missing_sender, ":1.42").is_err());
+
+        let mut err_reply = session_call.error(
+            &dbus::strings::ErrorName::new("org.freedesktop.DBus.Error.Failed").unwrap(),
+            c"denied",
+        );
+        err_reply.set_sender(Some(dbus::strings::BusName::new(":1.42").unwrap()));
+        assert!(verify_reply(err_reply, ":1.42").is_err());
     }
 }

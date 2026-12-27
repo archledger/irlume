@@ -555,14 +555,16 @@ fn apply_kv_updates(existing: &str, updates: &[(&str, &str)]) -> String {
 /// in bytes (64 KiB). Matches `split_schema::MAX_FILE_BYTES`.
 pub(crate) const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 
-/// Read `path` as raw bytes only when it is a regular file of at most
-/// `max_bytes`.
+/// Read `path` as raw bytes only when it is a regular file (never following a
+/// symlink at the leaf) of at most `max_bytes`.
 ///
-/// Opened non-blocking so a FIFO without a writer answers at once instead of
-/// blocking the reader (irlumed at start, before any camera is chosen); a
-/// directory keeps `IsADirectory`, any other non-regular file is refused with
-/// `InvalidInput`, and a file larger than `max_bytes` is refused with
-/// `InvalidData` without allocating past `max_bytes + 1`.
+/// Opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` so a FIFO without a writer
+/// answers at once instead of blocking and a symbolic link at `path` is refused
+/// instead of followed; a directory keeps `IsADirectory`, any other non-regular
+/// file or live symlink is refused with `InvalidInput`, a dangling symlink
+/// preserves `NotFound` for callers that pair it with [`no_dangling_link_on`],
+/// and a file larger than `max_bytes` is refused with `InvalidData` without
+/// allocating past `max_bytes + 1`.
 pub(crate) fn read_regular_file_bytes(
     path: &std::path::Path,
     max_bytes: usize,
@@ -571,8 +573,23 @@ pub(crate) fn read_regular_file_bytes(
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                if let Err(meta_err) = std::fs::metadata(path) {
+                    if meta_err.kind() == std::io::ErrorKind::NotFound {
+                        return meta_err;
+                    }
+                }
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a symbolic link, not followed",
+                )
+            } else {
+                e
+            }
+        })?;
     let meta = file.metadata()?;
     if meta.is_dir() {
         return Err(std::io::Error::new(
@@ -3860,6 +3877,49 @@ mod split_conf_tests {
             !super::no_dangling_link_on(&blocker.join("cameras.conf")),
             "non-NotFound symlink_metadata error (ENOTDIR) must fail closed"
         );
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_symlink_at_settings_conf_is_not_followed_and_reports_unreadable() {
+        let _g = crate::testenv::lock();
+        let base =
+            std::env::temp_dir().join(format!("irlume-cfg-live-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("outside-target.conf");
+        std::fs::write(
+            &target,
+            "privileged_face_consent=0\nface_sensor_policy=ir-only-experimental\n",
+        )
+        .unwrap();
+        let settings = base.join(super::SETTINGS_CONF);
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &base);
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        let read_err = super::read_regular_file(&settings)
+            .expect_err("read_regular_file must not follow a live symlink");
+        assert_eq!(read_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let snap = crate::SettingsSnapshot::observe();
+        assert_eq!(snap.file_state, crate::SettingsFileState::Unreadable);
+        assert_eq!(
+            super::observe_face_sensor_policy(),
+            super::FaceSensorPolicyObservation::Unreadable
+        );
+        assert!(
+            super::privileged_face_consent_required(),
+            "live symlink at settings.conf must fail closed to consent required"
+        );
+        assert!(
+            super::write_kv(super::SETTINGS_CONF, "rgb_blc", "0").is_err(),
+            "write_kv must refuse to rewrite a live symlink"
+        );
+        assert_eq!(std::fs::read_link(&settings).unwrap(), target);
 
         std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&base);

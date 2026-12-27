@@ -37,9 +37,10 @@ struct Inner {
     /// `shared_revision` plus its own account's count, so its revision does
     /// not move for another account's work ([`Inner::revision_for`]).
     account_revisions: BTreeMap<u32, AccountRevision>,
-    /// Waiting counts by kind and by whose operation it is, so a reader's
-    /// view can relabel another account's without miscounting.
-    waiting: BTreeMap<(LiveOperationKind, Owner), u64>,
+    /// Waiting counts by kind, owner, and whether the operation is
+    /// camera/auth work (`blocks_camera = true`) vs `Class::Plain` no-capture
+    /// work (`blocks_camera = false`).
+    waiting: BTreeMap<(LiveOperationKind, Owner, bool), u64>,
     worker: Option<Worker>,
     background: Vec<Worker>,
     available: bool,
@@ -48,6 +49,7 @@ struct Worker {
     id: OperationId,
     kind: LiveOperationKind,
     owner: Owner,
+    blocks_camera: bool,
     started_ms: u64,
     cancelled: bool,
 }
@@ -138,13 +140,32 @@ impl Inner {
     }
     /// Whether the view of the peer with uid `peer_uid` shows work it may
     /// not see, as `Unknown`, running or waiting.
+    #[cfg(test)]
     fn shows_unknown_work(&self, peer_uid: u32) -> bool {
         let hidden = |owner: Owner| !owner.visible_to(peer_uid);
         self.worker
             .as_ref()
             .is_some_and(|worker| hidden(worker.owner))
             || self.background.iter().any(|task| hidden(task.owner))
-            || self.waiting.keys().any(|&(_, owner)| hidden(owner))
+            || self.waiting.keys().any(|&(_, owner, _)| hidden(owner))
+    }
+    /// Whether another account (or unresolved owner) has camera or
+    /// authentication work running or waiting. Non-capture `Class::Plain`
+    /// work (`blocks_camera = false`) never trips this check, preventing a
+    /// non-seat user from starving another account's camera operations.
+    fn shows_unknown_camera_work(&self, peer_uid: u32) -> bool {
+        let hidden = |owner: Owner| !owner.visible_to(peer_uid);
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.blocks_camera && hidden(worker.owner))
+            || self
+                .background
+                .iter()
+                .any(|task| task.blocks_camera && hidden(task.owner))
+            || self
+                .waiting
+                .keys()
+                .any(|&(_, owner, blocks_camera)| blocks_camera && hidden(owner))
     }
 }
 const CREATED: u8 = 0;
@@ -173,6 +194,7 @@ struct Registration {
     kind: LiveOperationKind,
     /// Whose operation it is (`OperationScope::owner`).
     owner: Owner,
+    blocks_camera: bool,
     changes_state: bool,
     lane: Lane,
     // Only accessed under state.inner; Atomic supplies interior mutability for
@@ -220,6 +242,7 @@ impl LiveState {
     }
     /// `owner` is whose operation it is, as its diagnostic scope records it;
     /// see [`LiveState::snapshot_for`].
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         id: OperationId,
@@ -227,7 +250,30 @@ impl LiveState {
         changes_state: bool,
         owner: Owner,
     ) -> LiveGuard {
-        self.register_in_lane(id, kind, changes_state, owner, Lane::Worker)
+        let blocks_camera = matches!(
+            kind,
+            LiveOperationKind::Authentication
+                | LiveOperationKind::WalletAuthentication
+                | LiveOperationKind::Enrollment
+                | LiveOperationKind::Framing
+                | LiveOperationKind::Identification
+                | LiveOperationKind::CameraEnumeration
+                | LiveOperationKind::CameraDiagnostics
+                | LiveOperationKind::CaptureQualification
+        );
+        self.register_with_camera_blocking(id, kind, changes_state, owner, blocks_camera)
+    }
+    /// Register a worker operation with explicit `blocks_camera` classification
+    /// (`true` for `Class::Auth` and `Class::Camera`, `false` for `Class::Plain`).
+    pub(crate) fn register_with_camera_blocking(
+        &self,
+        id: OperationId,
+        kind: LiveOperationKind,
+        changes_state: bool,
+        owner: Owner,
+        blocks_camera: bool,
+    ) -> LiveGuard {
+        self.register_in_lane(id, kind, changes_state, owner, blocks_camera, Lane::Worker)
     }
     fn register_in_lane(
         &self,
@@ -235,6 +281,7 @@ impl LiveState {
         kind: LiveOperationKind,
         changes_state: bool,
         owner: Owner,
+        blocks_camera: bool,
         lane: Lane,
     ) -> LiveGuard {
         LiveGuard(Arc::new(Registration {
@@ -242,6 +289,7 @@ impl LiveState {
             id,
             kind,
             owner,
+            blocks_camera,
             changes_state,
             lane,
             phase: AtomicU8::new(CREATED),
@@ -253,6 +301,7 @@ impl LiveState {
             LiveOperationKind::CaptureQualification,
             true,
             Owner::Daemon,
+            true,
             Lane::Background,
         )
     }
@@ -297,7 +346,7 @@ impl LiveState {
             }
         });
         let mut waiting = BTreeMap::<LiveOperationKind, u64>::new();
-        for (&(kind, owner), &count) in &inner.waiting {
+        for (&(kind, owner, _), &count) in &inner.waiting {
             let row = waiting
                 .entry(visible_kind(kind, owner, peer_uid))
                 .or_default();
@@ -342,11 +391,17 @@ impl LiveState {
     }
     /// Whether the peer with uid `peer_uid` reads work in live status as
     /// `Unknown`: another account's, or one that did not resolve, running or
-    /// waiting. The daemon refuses such a peer's camera work then, as it does
-    /// while an authentication is pending, so the refusal tells it nothing
-    /// its live status does not ([`crate::arbiter::Refusal::Busy`]).
+    /// waiting.
+    #[cfg(test)]
     pub(crate) fn shows_unknown_work(&self, peer_uid: u32) -> bool {
         self.lock().shows_unknown_work(peer_uid)
+    }
+    /// Whether the peer with uid `peer_uid` cannot see camera or authentication
+    /// work that is running or waiting for another account or an unresolved
+    /// owner. `Class::Plain` no-capture work is excluded so non-seat accounts
+    /// cannot starve another account's camera work.
+    pub(crate) fn shows_unknown_camera_work(&self, peer_uid: u32) -> bool {
+        self.lock().shows_unknown_camera_work(peer_uid)
     }
 }
 /// The kind the peer with uid `peer_uid` reads for an operation: its own
@@ -397,7 +452,7 @@ impl LiveGuard {
         }
         let count = inner
             .waiting
-            .entry((self.0.kind, self.0.owner))
+            .entry((self.0.kind, self.0.owner, self.0.blocks_camera))
             .or_default();
         if let Some(next) = count.checked_add(1) {
             *count = next;
@@ -409,7 +464,7 @@ impl LiveGuard {
     pub(crate) fn running(&self) {
         let mut inner = self.0.state.lock();
         match self.0.phase.load(Ordering::Relaxed) {
-            WAITING => remove_waiter(&mut inner, self.0.kind, self.0.owner),
+            WAITING => remove_waiter(&mut inner, self.0.kind, self.0.owner, self.0.blocks_camera),
             CREATED => {}
             _ => return,
         }
@@ -434,6 +489,7 @@ impl LiveGuard {
             id: self.0.id,
             kind: self.0.kind,
             owner: self.0.owner,
+            blocks_camera: self.0.blocks_camera,
             started_ms: self.0.state.0.clock.now_ms(),
             cancelled: false,
         };
@@ -464,11 +520,11 @@ impl LiveGuard {
         self.0.finish();
     }
 }
-fn remove_waiter(inner: &mut Inner, kind: LiveOperationKind, owner: Owner) {
-    match inner.waiting.get_mut(&(kind, owner)) {
+fn remove_waiter(inner: &mut Inner, kind: LiveOperationKind, owner: Owner, blocks_camera: bool) {
+    match inner.waiting.get_mut(&(kind, owner, blocks_camera)) {
         Some(count) if *count > 1 => *count -= 1,
         Some(_) => {
-            inner.waiting.remove(&(kind, owner));
+            inner.waiting.remove(&(kind, owner, blocks_camera));
         }
         None => inner.available = false,
     }
@@ -477,7 +533,7 @@ impl Registration {
     fn finish(&self) {
         let mut inner = self.state.lock();
         match self.phase.swap(FINISHED, Ordering::Relaxed) {
-            WAITING => remove_waiter(&mut inner, self.kind, self.owner),
+            WAITING => remove_waiter(&mut inner, self.kind, self.owner, self.blocks_camera),
             phase @ (RUNNING | UNTRACKED) => {
                 if phase == RUNNING {
                     match self.lane {
@@ -1221,5 +1277,36 @@ mod tests {
         assert_eq!(readers(), [false, true, false]);
         running.finish();
         assert_eq!(readers(), [false, false, false]);
+    }
+
+    #[test]
+    fn non_capture_plain_work_does_not_trigger_unknown_camera_work() {
+        use LiveOperationKind as K;
+        let (state, _) = setup();
+        let plain = state.register_with_camera_blocking(
+            OperationId::from_bytes([10; 16]),
+            K::WalletAuthentication,
+            false,
+            Owner::Account(2_000),
+            false,
+        );
+        plain.running();
+        // Still masked as Unknown in snapshot_for, but must not refuse uid 1000's camera work.
+        assert!(state.shows_unknown_work(1_000));
+        assert!(!state.shows_unknown_camera_work(1_000));
+        plain.finish();
+
+        let camera = state.register_with_camera_blocking(
+            OperationId::from_bytes([11; 16]),
+            K::Enrollment,
+            true,
+            Owner::Account(2_000),
+            true,
+        );
+        camera.waiting();
+        assert!(state.shows_unknown_camera_work(1_000));
+        assert!(!state.shows_unknown_camera_work(2_000));
+        assert!(!state.shows_unknown_camera_work(0));
+        camera.finish();
     }
 }

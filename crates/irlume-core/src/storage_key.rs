@@ -2296,8 +2296,12 @@ fn load_record() -> Record {
 }
 
 fn save_record(record: &Record) -> Result<()> {
+    let path = record_path();
+    if let Some(parent) = path.parent() {
+        irlume_common::create_dir_all_durable(parent).map_err(|e| Error::Io(e.to_string()))?;
+    }
     let bytes = serde_json::to_vec_pretty(record).map_err(|e| Error::Protocol(e.to_string()))?;
-    irlume_common::write_0600_atomic(&record_path(), &bytes).map_err(|e| Error::Io(e.to_string()))
+    irlume_common::write_0600_atomic(&path, &bytes).map_err(|e| Error::Io(e.to_string()))
 }
 
 #[cfg(test)]

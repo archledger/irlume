@@ -713,6 +713,24 @@ impl crate::backend_enrollment::EnrollmentStore {
         )
     }
 
+    /// Resolve any pending secondary-camera intent journal for `user` in this
+    /// namespace, then load the secondary store using `key_for`.
+    ///
+    /// # Errors
+    /// Returns pending-removal, journal recovery, key, parsing or I/O errors.
+    pub fn load_secondary_with_key_resolver(
+        self,
+        user: &str,
+        key_for: impl Fn(&str) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError>,
+    ) -> Result<Option<SecondaryStore>, SecondaryStoreError> {
+        self.require_available(user).map_err(key_unavailable)?;
+        commit::resolve_in(self, user).map_err(|error| match error {
+            commit::CommitError::Store(e) => e,
+            commit::CommitError::Io(detail) => SecondaryStoreError::Io(detail),
+        })?;
+        load_secondary_resolved(&self.secondary_path(user), key_for)
+    }
+
     /// Resolve this namespace's existing secondary-store key without writing it.
     ///
     /// # Errors
@@ -1063,7 +1081,8 @@ pub(crate) fn save_secondary_with_key(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     // Writers create the store's directory before publication (the fixed
     // location sits in a `cameras/` subdirectory legacy code never made).
-    std::fs::create_dir_all(dir).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
+    irlume_common::create_dir_all_durable(dir)
+        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
     let temp = staging_path(path, SAVE_STAGING_TAG);
     use std::io::Write;
     // Owner-only regardless of umask (ADR-0024 s1.2 permission clause).

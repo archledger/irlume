@@ -844,6 +844,10 @@ APPARMOR_RUNTIME_RULES=(
   "/var/cache/ r,"
   "/var/cache/irlume/ rw,"
   "/var/cache/irlume/** rwk,"
+  # Inspect open descriptor flags/metadata on the daemon's own descriptors.
+  "owner @{PROC}/@{pid}/fdinfo/[0-9]* r,"
+  # NETLINK_SOCK_DIAG listener verification at socket-activated startup.
+  "network netlink raw,"
   # Verified O_PATH/fstat GNOME keyring backend detection (kwallet.rs):
   # strictly read-only directory walk and leaf stat on the three fixed markers.
   "/home/ r,"
@@ -1001,6 +1005,27 @@ for lane in packaging/tmpfiles.d/irlume.conf nix/module.nix; do
     fail=1
   fi
 done
+PAM_LOCK_TMPFILES_RULE="f /run/lock/irlume-pam.lock 0600 root root -"
+for lane in packaging/tmpfiles.d/irlume.conf nix/module.nix; do
+  if uncommented "$lane" | grep -F -- "$PAM_LOCK_TMPFILES_RULE" >/dev/null; then
+    printf '  ok    %-34s %s\n' "PAM lock tmpfiles rule" "$lane"
+  else
+    printf '  MISS  %-34s %s\n' "PAM lock tmpfiles rule" "$lane"
+    fail=1
+  fi
+done
+if uncommented packaging/systemd/irlumed.service | grep -Fqx "RestartPreventExitStatus=75"; then
+  printf '  ok    %-34s %s\n' "stale-socket restart guard" "packaging/systemd/irlumed.service"
+else
+  printf '  MISS  %-34s %s\n' "stale-socket restart guard" "packaging/systemd/irlumed.service"
+  fail=1
+fi
+if uncommented nix/module.nix | grep -Fq "RestartPreventExitStatus = 75;"; then
+  printf '  ok    %-34s %s\n' "stale-socket restart guard" "nix/module.nix"
+else
+  printf '  MISS  %-34s %s\n' "stale-socket restart guard" "nix/module.nix"
+  fail=1
+fi
 CACHE_CLEANUP_MARKERS=(
   "packaging/debian/postremove.sh|/var/cache/irlume"
   "packaging/ppa/debian/postrm|/var/cache/irlume"

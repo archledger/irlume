@@ -28,6 +28,11 @@ Environment="IRLUME_SOCKET=/run/irlume.sock"
 # Each request selects its account within that root; no HOME-derived state path.
 Restart=on-failure
 RestartSec=2
+# Exit status 75 (EX_TEMPFAIL) means the socket-activated listener fd inherited
+# from irlumed.socket no longer matches /run/irlume.sock (deleted or replaced).
+# Restarting irlumed.service alone hands back the same stale fd in a tight loop;
+# stop cleanly so an operator or unit restart can rebind irlumed.socket.
+RestartPreventExitStatus=75
 # Wedged-capture watchdog (issue #141). Cooperative cancellation covers every
 # capture that reaches a yield point; a capture stuck inside a V4L2 call or an
 # inference session has none, and an authentication queued behind it would wait

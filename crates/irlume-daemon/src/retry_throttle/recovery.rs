@@ -14,6 +14,10 @@ const REFUSED: &str = "password verification failed or was cancelled; retry stat
 const UNCONFIRMED: &str = "retry reset was not confirmed; inspect retry status before trying again";
 const BLOCKED: &str =
     "retry reset is rate limited; use your password for normal login or ask an administrator";
+const SECRET_BLOCKED: &str =
+    "too many recent password or passphrase verification attempts; wait and try again or ask an administrator";
+const SECRET_UNAVAILABLE: &str =
+    "secret verification throttle state unavailable; ask an administrator to check /var/lib/irlume/retry";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +139,14 @@ impl Recovery {
             self.account.uid
         ))
     }
+    fn secret_path(&self, dir: &File, scope: SecretScope) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/self/fd/{}/{}.{}.json",
+            dir.as_raw_fd(),
+            self.account.uid,
+            scope.suffix()
+        ))
+    }
     fn read(&self, dir: &File) -> io::Result<Attempts> {
         let a = match self.store.read_bytes(dir, &self.path(dir))? {
             Some(b) => serde_json::from_slice(&b).map_err(|_| invalid())?,
@@ -143,16 +155,19 @@ impl Recovery {
         a.validate(&self.account)?;
         Ok(a)
     }
-    fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
+    fn commit_at(&self, path: &Path, a: &Attempts) -> io::Result<()> {
         a.validate(&self.account)?;
         let bytes = serde_json::to_vec(a).map_err(|_| invalid())?;
         if bytes.len() > MAX_RECORD as usize {
             return Err(invalid());
         }
-        match (self.writer)(&self.path(dir), &bytes, 0o600)? {
+        match (self.writer)(path, &bytes, 0o600)? {
             AtomicWrite::Durable => Ok(()),
             AtomicWrite::VisibleNotDurable(e) => Err(e),
         }
+    }
+    fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
+        self.commit_at(&self.path(dir), a)
     }
     pub(crate) fn status(&self) -> Result<Status, &'static str> {
         self.status_inner().map_err(|_| UNAVAILABLE)
@@ -248,9 +263,189 @@ impl Recovery {
         }
         self.commit(&dir, &Attempts::empty(&self.account))
             .map_err(|_| UNCONFIRMED)?;
+        if admin {
+            let empty = Attempts::empty(&self.account);
+            for scope in SecretScope::ALL {
+                if !active() {
+                    return Err(UNCONFIRMED);
+                }
+                let path = self.secret_path(&dir, scope);
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(meta) if meta.is_file() => {
+                        self.commit_at(&path, &empty).map_err(|_| UNCONFIRMED)?;
+                    }
+                    Ok(_) | Err(_) => return Err(UNCONFIRMED),
+                }
+            }
+        }
         if !active() {
             return Err(UNCONFIRMED);
         }
         Ok(())
+    }
+}
+
+/// Independent secret-verification scopes so verifying one secret (e.g. a
+/// login password) can never reset the failure budget of another secret (e.g.
+/// a recovery passphrase or a GNOME keyring token wrap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretScope {
+    /// Login password verification during `SealPassword` (and token rearm).
+    Seal,
+    /// Token recovery-wrap verification during `ReleaseTokenForDisarm`.
+    Disarm,
+    /// Recovery passphrase verification during `RecoveryRestore`.
+    Recovery,
+}
+
+impl SecretScope {
+    const ALL: [Self; 3] = [Self::Seal, Self::Disarm, Self::Recovery];
+
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Seal => "secret-seal",
+            Self::Disarm => "secret-disarm",
+            Self::Recovery => "secret-recovery",
+        }
+    }
+}
+
+/// Durable per-account secret-verification rate limit and cooldown, reusing
+/// [`Attempts`]'s crash-safe pessimistic-reservation state machine and the
+/// per-account retry operation lock.
+pub(crate) struct SecretVerification {
+    store: Store,
+    account: Account,
+    scope: SecretScope,
+    clock: Clock,
+    writer: Writer,
+    _operation: RetryLock,
+}
+
+impl SecretVerification {
+    pub(crate) fn for_user(user: &str, scope: SecretScope) -> Result<Self, &'static str> {
+        let a = account(user).map_err(|_| SECRET_UNAVAILABLE)?;
+        Self::begin(
+            production_store().map_err(|_| SECRET_UNAVAILABLE)?,
+            a,
+            scope,
+            linux_clock,
+            write_atomic_reporting,
+        )
+        .map_err(|_| SECRET_UNAVAILABLE)
+    }
+
+    fn begin(
+        store: Store,
+        account: Account,
+        scope: SecretScope,
+        clock: Clock,
+        writer: Writer,
+    ) -> io::Result<Self> {
+        let operation = store.operation(&account)?;
+        Ok(Self {
+            store,
+            account,
+            scope,
+            clock,
+            writer,
+            _operation: operation,
+        })
+    }
+
+    fn now(&self) -> io::Result<Tick> {
+        let t = (self.clock)()?;
+        if !valid_boot(&t.boot) {
+            return Err(invalid());
+        }
+        Ok(t)
+    }
+
+    fn path(&self, dir: &File) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/self/fd/{}/{}.{}.json",
+            dir.as_raw_fd(),
+            self.account.uid,
+            self.scope.suffix()
+        ))
+    }
+
+    fn read(&self, dir: &File) -> io::Result<Attempts> {
+        let a = match self.store.read_bytes(dir, &self.path(dir))? {
+            Some(b) => serde_json::from_slice(&b).map_err(|_| invalid())?,
+            None => Attempts::empty(&self.account),
+        };
+        a.validate(&self.account)?;
+        Ok(a)
+    }
+
+    fn commit(&self, dir: &File, a: &Attempts) -> io::Result<()> {
+        a.validate(&self.account)?;
+        let bytes = serde_json::to_vec(a).map_err(|_| invalid())?;
+        if bytes.len() > MAX_RECORD as usize {
+            return Err(invalid());
+        }
+        match (self.writer)(&self.path(dir), &bytes, 0o600)? {
+            AtomicWrite::Durable => Ok(()),
+            AtomicWrite::VisibleNotDurable(e) => Err(e),
+        }
+    }
+
+    /// Check cooldown/limit and durably charge one pending verification attempt
+    /// before executing password/passphrase cryptographic verification.
+    pub(crate) fn reserve_attempt(&self) -> Result<(), &'static str> {
+        let dir = self.store.lock().map_err(|_| SECRET_UNAVAILABLE)?;
+        let mut a = self.read(&dir).map_err(|_| SECRET_UNAVAILABLE)?;
+        let now = self.now().map_err(|_| SECRET_UNAVAILABLE)?;
+        if a.settle(&now).map_err(|_| SECRET_UNAVAILABLE)? {
+            self.commit(&dir, &a).map_err(|_| SECRET_UNAVAILABLE)?;
+        }
+        if a.failures >= LIMIT || a.cooldown.is_some() {
+            return Err(SECRET_BLOCKED);
+        }
+        a.failures += 1;
+        a.pending = true;
+        self.commit(&dir, &a).map_err(|_| SECRET_UNAVAILABLE)
+    }
+
+    /// Settle a failed verification attempt, arming the 30-second cooldown once
+    /// `DELAY_AFTER` failures have accumulated.
+    pub(crate) fn record_failure(&self) {
+        let Ok(dir) = self.store.lock() else {
+            return;
+        };
+        let Ok(mut a) = self.read(&dir) else {
+            return;
+        };
+        let Ok(now) = self.now() else {
+            return;
+        };
+        if let Ok(true) = a.settle(&now) {
+            let _ = self.commit(&dir, &a);
+        }
+    }
+
+    /// Clear failures for this scope after cryptographic verification succeeds.
+    pub(crate) fn record_success(&self) {
+        let Ok(dir) = self.store.lock() else {
+            return;
+        };
+        let _ = self.commit(&dir, &Attempts::empty(&self.account));
+    }
+
+    /// Best-effort durable clear of `scope` for `user` after a privileged root
+    /// completion of the corresponding operation.
+    pub(crate) fn clear_for_user(user: &str, scope: SecretScope) {
+        let Ok(gate) = Self::for_user(user, scope) else {
+            return;
+        };
+        let Ok(dir) = gate.store.lock() else {
+            return;
+        };
+        let path = gate.path(&dir);
+        if matches!(std::fs::symlink_metadata(&path), Ok(meta) if meta.is_file()) {
+            let _ = gate.commit(&dir, &Attempts::empty(&gate.account));
+        }
     }
 }

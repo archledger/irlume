@@ -102,11 +102,60 @@ impl TrustedLibrary {
     }
 }
 
+/// Whether a `/proc/self/uid_map` text describes a single-UID unprivileged
+/// user namespace (such as `bwrap --unshare-user --uid 0 --gid 0`), where
+/// virtual UID `0` maps strictly to one non-root host UID (`len == 1`).
+///
+/// Fails closed (`false`) on empty, multi-line, malformed, overflowing, or
+/// zero-length maps, on host root (`0 0 4294967295`), on root-mapped
+/// containers (`0 0 65536` or `0 0 1`), on multi-UID user namespaces
+/// (`0 100000 65536`), and on nested mappings where `inside != 0`.
+fn is_single_uid_unprivileged_userns_in_map(uid_map: &str) -> bool {
+    let mut lines = uid_map.lines();
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let mut fields = line.split_ascii_whitespace();
+    let (Some(inside), Some(outside), Some(len), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    if ![inside, outside, len]
+        .iter()
+        .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (Ok(inside), Ok(outside), Ok(len)) = (
+        inside.parse::<u32>(),
+        outside.parse::<u32>(),
+        len.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    inside == 0 && outside > 0 && len == 1
+}
+
 /// Return `Some(0)` when the effective UID is root (`0`), enabling strict
-/// root-only library trust checks; return `None` for unprivileged processes.
+/// root-only library trust checks; return `None` for unprivileged processes
+/// and for single-UID unprivileged user namespaces (`0 <non-zero> 1`, where
+/// the process holds no host root privilege and host root-owned paths appear
+/// as `overflowuid`).
 pub(crate) fn root_trust_uid() -> Option<u32> {
     // SAFETY: geteuid takes no arguments and cannot fail.
-    (unsafe { libc::geteuid() } == 0).then_some(0)
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    if std::fs::read_to_string("/proc/self/uid_map")
+        .is_ok_and(|uid_map| is_single_uid_unprivileged_userns_in_map(&uid_map))
+    {
+        return None;
+    }
+    Some(0)
 }
 
 enum PathStep {
@@ -780,5 +829,44 @@ mod tests {
             .expect_err("2775 setgid group-writable ancestor must be refused")
             .message();
         assert!(err.contains("group/world-writable"), "{err}");
+    }
+
+    #[test]
+    fn single_uid_unprivileged_userns_uid_map_detection_fails_closed() {
+        // Exact single-UID unprivileged userns (bwrap --unshare-user --uid 0).
+        assert!(is_single_uid_unprivileged_userns_in_map(
+            "         0       1001          1\n"
+        ));
+        assert!(is_single_uid_unprivileged_userns_in_map("0 1000 1"));
+
+        // Must fail closed (false -> keep strict root trust enforcement) for
+        // host root, root-mapped containers, multi-UID userns, nested non-zero
+        // mappings, and any empty/malformed/overflowing map.
+        for must_enforce in [
+            "         0          0 4294967295\n", // host root
+            "0 0 65536\n",                        // root-mapped container
+            "0 0 1\n",                            // single-UID mapped to host root
+            "0 100000 65536\n",                   // multi-UID userns container
+            "0 1001 2\n",                         // len > 1
+            "0 1001 1\n1 100000 65535\n",         // multi-line map
+            "\n0 1001 1\n",                       // leading blank line
+            "0 1001 1\n\n",                       // trailing blank line
+            "1000 0 1\n",                         // nested non-root mapping
+            "1000 1001 1\n",                      // inside != 0
+            "",                                   // empty
+            "   \n",                              // whitespace only
+            "0 1001 0\n",                         // zero length
+            "0 4294967296 1\n",                   // u32 overflow
+            "0 +1001 1\n",                        // non-digit sign prefix
+            "0 -1 1\n",                           // negative number
+            "0 1001\n",                           // too few fields
+            "0 1001 1 extra\n",                   // too many fields
+            "not a uid map\n",                    // garbage
+        ] {
+            assert!(
+                !is_single_uid_unprivileged_userns_in_map(must_enforce),
+                "expected fail-closed false for uid_map {must_enforce:?}"
+            );
+        }
     }
 }

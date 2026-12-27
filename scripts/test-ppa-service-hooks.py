@@ -437,6 +437,10 @@ class PpaServiceHookTests(unittest.TestCase):
                 # behavior; this assertion covers only the changed pair.
                 self.assertFalse(any(event["unit"] in (DAEMON, SOCKET)
                                      for event in state["activation_order"]))
+                # Host AppArmor parser and unrooted host systemd-tmpfiles must
+                # never run against an offline DPKG_ROOT target.
+                self.assertFalse(any(call[0] == "apparmor_parser" for call in state["calls"]), state["calls"])
+                self.assertNotIn(["systemd-tmpfiles", "--create", "irlume.conf"], state["calls"])
 
     def test_remove_stops_every_unit_and_respects_policy(self):
         for policy in (0, 101):

@@ -109,14 +109,16 @@ class Packaging(unittest.TestCase):
             self.assertIn("ExecStartPost=-/usr/local/bin/irlume login lightdm-managed-commit lightdm.service", dropin)
 
     def test_session_module_is_installed_in_every_fhs_lane(self):
-        for lane, relative in (("packaging/fedora/irlume.spec", "usr/lib64/security/pam_irlume_view.so"),
-                               ("packaging/arch/PKGBUILD", "usr/lib/security/pam_irlume_view.so"),
-                               ("packaging/ppa/debian/rules", "usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so")):
+        for lane, expected_src, relative in (
+            ("packaging/fedora/irlume.spec", "target/release/libpam_irlume_view.so", "usr/lib64/security/pam_irlume_view.so"),
+            ("packaging/arch/PKGBUILD", "target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so", "usr/lib/security/pam_irlume_view.so"),
+            ("packaging/ppa/debian/rules", "target/release/libpam_irlume_view.so", "usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so"),
+        ):
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as temp:
                 payload = Path(temp) / "module.so"
                 payload.write_bytes(b"synthetic module payload")
                 text = (ROOT / lane).read_text().replace("\\\n", " ")
-                commands = [line.strip() for line in text.splitlines() if line.strip().startswith("install ") and "target/release/libpam_irlume_view.so" in line]
+                commands = [line.strip() for line in text.splitlines() if line.strip().startswith("install ") and expected_src in line]
                 self.assertEqual(len(commands), 1)
                 command = commands[0].replace("%{buildroot}", temp).replace("%{_libdir}", "/usr/lib64")
                 command = command.replace("$pkgdir", temp).replace("debian/irlume/usr/", temp + "/usr/")

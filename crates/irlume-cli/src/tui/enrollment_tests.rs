@@ -2209,7 +2209,24 @@ fn enrollment_direction_uses_one_fresh_sample() {
     .unwrap();
     app.poll();
     assert_eq!(app.enroll.as_ref().unwrap().count, Some(2));
-    assert!(render(&app).contains("((o))"));
+    // HalfBlock color canvas omits the legacy ASCII `((o))` overlay so it does
+    // not collide with the drawn head circle; monochrome/Braille fallback keeps it.
+    let color = theme::Theme::resolve(
+        theme::ThemePolarity::Dark,
+        theme::ColorDepth::TrueColor,
+        false,
+    );
+    theme::with_test_theme(color, || {
+        assert!(!render(&app).contains("((o))"));
+    });
+    let mono = theme::Theme::resolve(
+        theme::ThemePolarity::Dark,
+        theme::ColorDepth::Monochrome,
+        false,
+    );
+    theme::with_test_theme(mono, || {
+        assert!(render(&app).contains("((o))"));
+    });
 }
 
 #[test]
@@ -2217,104 +2234,111 @@ fn enrollment_viewfinder_clears_and_preserves_text_fallback() {
     use irlume_common::FramingPosition;
 
     let _guard = dead_socket();
-    let mut app = test_app();
-    app.screen = SC_PROFILES;
-    let (tx, enroll) = fake_enroll(0, 4);
-    app.enroll = Some(enroll);
-    let at = Instant::now();
-    app.clock_override = Some(at);
-    let update = |position| WMsg::Viewfinder {
-        position,
-        sampled_at: at,
-    };
-    let marker = Some(FramingPosition {
-        x: 5,
-        y: 5,
-        size: 2,
-    });
-    let wide = |app: &App| draw_text_at(app, 120, 40);
-    let present = |text: &str| text.contains("((o))");
-    let cue = |guidance, viewfinder| WMsg::Cue {
-        report: PositionReport {
-            viewfinder,
-            ..good_report(guidance)
-        },
-        sampled_at: at,
-    };
-
-    tx.send(cue("Lift your chin", None)).unwrap();
-    app.poll();
-    assert!(
-        wide(&app).contains("Framing guide"),
-        "keep the panel before a sample"
+    let mono = theme::Theme::resolve(
+        theme::ThemePolarity::Dark,
+        theme::ColorDepth::Monochrome,
+        false,
     );
-    assert!(!present(&wide(&app)), "older daemon has no geometry");
-    assert!(wide(&app).contains("Lift your chin"));
-
-    tx.send(cue("Lift your chin", marker)).unwrap();
-    app.poll();
-    assert!(present(&wide(&app)));
-    assert!(wide(&app).contains("Lift your chin"));
-
-    let compact = draw_text_at(&app, 80, 24);
-    assert!(!compact.contains("Framing guide"));
-    assert!(compact.contains("Lift your chin"));
-    assert!(compact.contains("cancel enrollment"));
-    app.clock_override = Some(at + Duration::from_secs(2));
-    assert!(wide(&app).contains("Framing guide"));
-    assert!(
-        !present(&wide(&app)),
-        "widening does not restore stale geometry"
-    );
-    app.clock_override = Some(at);
-
-    app.reduce_motion = true;
-    assert!(!wide(&app).contains("Framing guide"));
-    assert!(wide(&app).contains("Lift your chin"));
-    app.reduce_motion = false;
-
-    tx.send(WMsg::Count(2)).unwrap();
-    tx.send(update(marker)).unwrap();
-    app.poll();
-    assert!(wide(&app).contains("Hold still · 2"));
-    assert!(present(&wide(&app)));
-    app.clock_override = Some(at + Duration::from_secs(2));
-    assert!(!present(&wide(&app)), "expired marker");
-    app.clock_override = Some(at);
-
-    for position in [
-        None,
-        Some(FramingPosition {
-            x: 20,
+    theme::with_test_theme(mono, || {
+        let mut app = test_app();
+        app.screen = SC_PROFILES;
+        let (tx, enroll) = fake_enroll(0, 4);
+        app.enroll = Some(enroll);
+        let at = Instant::now();
+        app.clock_override = Some(at);
+        let update = |position| WMsg::Viewfinder {
+            position,
+            sampled_at: at,
+        };
+        let marker = Some(FramingPosition {
+            x: 5,
             y: 5,
             size: 2,
-        }),
-    ] {
-        tx.send(update(position)).unwrap();
+        });
+        let wide = |app: &App| draw_text_at(app, 120, 40);
+        let present = |text: &str| text.contains("((o))");
+        let cue = |guidance, viewfinder| WMsg::Cue {
+            report: PositionReport {
+                viewfinder,
+                ..good_report(guidance)
+            },
+            sampled_at: at,
+        };
+
+        tx.send(cue("Lift your chin", None)).unwrap();
+        app.poll();
+        assert!(
+            wide(&app).contains("Framing guide"),
+            "keep the panel before a sample"
+        );
+        assert!(!present(&wide(&app)), "older daemon has no geometry");
+        assert!(wide(&app).contains("Lift your chin"));
+
+        tx.send(cue("Lift your chin", marker)).unwrap();
+        app.poll();
+        assert!(present(&wide(&app)));
+        assert!(wide(&app).contains("Lift your chin"));
+
+        let compact = draw_text_at(&app, 80, 24);
+        assert!(!compact.contains("Framing guide"));
+        assert!(compact.contains("Lift your chin"));
+        assert!(compact.contains("cancel enrollment"));
+        app.clock_override = Some(at + Duration::from_secs(2));
+        assert!(wide(&app).contains("Framing guide"));
+        assert!(
+            !present(&wide(&app)),
+            "widening does not restore stale geometry"
+        );
+        app.clock_override = Some(at);
+
+        app.reduce_motion = true;
+        assert!(!wide(&app).contains("Framing guide"));
+        assert!(wide(&app).contains("Lift your chin"));
+        app.reduce_motion = false;
+
+        tx.send(WMsg::Count(2)).unwrap();
+        tx.send(update(marker)).unwrap();
+        app.poll();
+        assert!(wide(&app).contains("Hold still · 2"));
+        assert!(present(&wide(&app)));
+        app.clock_override = Some(at + Duration::from_secs(2));
+        assert!(!present(&wide(&app)), "expired marker");
+        app.clock_override = Some(at);
+
+        for position in [
+            None,
+            Some(FramingPosition {
+                x: 20,
+                y: 5,
+                size: 2,
+            }),
+        ] {
+            tx.send(update(position)).unwrap();
+            app.poll();
+            assert!(!present(&wide(&app)));
+            assert!(wide(&app).contains("Framing guide"), "target stays visible");
+        }
+
+        tx.send(WMsg::Stall("synthetic timeout".into())).unwrap();
         app.poll();
         assert!(!present(&wide(&app)));
-        assert!(wide(&app).contains("Framing guide"), "target stays visible");
-    }
+        assert!(wide(&app).contains("not answering"));
 
-    tx.send(WMsg::Stall("synthetic timeout".into())).unwrap();
-    app.poll();
-    assert!(!present(&wide(&app)));
-    assert!(wide(&app).contains("not answering"));
+        tx.send(cue("Ready", marker)).unwrap();
+        app.poll();
+        assert!(present(&wide(&app)));
+        tx.send(WMsg::Authorizing).unwrap();
+        app.poll();
+        assert!(wide(&app).contains("Framing guide"));
+        assert!(!present(&wide(&app)));
 
-    tx.send(cue("Ready", marker)).unwrap();
-    app.poll();
-    assert!(present(&wide(&app)));
-    tx.send(WMsg::Authorizing).unwrap();
-    app.poll();
-    assert!(wide(&app).contains("Framing guide"));
-    assert!(!present(&wide(&app)));
-
-    app.on_key(KeyCode::Esc);
-    assert!(app.enroll.is_none());
-    app.on_key(KeyCode::Enter);
-    assert!(!wide(&app).contains("Framing guide"));
-    drain_loads(&mut app);
-    wait_live_done(&mut app);
+        app.on_key(KeyCode::Esc);
+        assert!(app.enroll.is_none());
+        app.on_key(KeyCode::Enter);
+        assert!(!wide(&app).contains("Framing guide"));
+        drain_loads(&mut app);
+        wait_live_done(&mut app);
+    });
 }
 
 #[test]

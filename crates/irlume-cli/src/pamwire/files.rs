@@ -12,7 +12,7 @@
 
 use super::grammar::*;
 use super::stanzas::*;
-use super::{lock_surface_for, vendor_gone_service, Svc, FP_GREETERS, GREETERS, POLKIT, SUDO};
+use super::{vendor_gone_service, Svc, ALL_LOCK_SURFACES, FP_GREETERS, GREETERS, POLKIT, SUDO};
 use std::path::{Path, PathBuf};
 
 pub(super) fn read(p: &str) -> Result<String, String> {
@@ -29,10 +29,257 @@ pub(super) fn read_optional(p: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Maximum PAM stack file size accepted by bounded raw-byte scans, matching
+/// [`super::SESSION_STACK_MAX_BYTES`] (64 KiB).
+pub(super) const PAM_STACK_MAX_BYTES: usize = super::SESSION_STACK_MAX_BYTES;
+
+/// Bounded raw-byte reader for PAM stack files.
+///
+/// 1. `lstat` first so genuinely absent files return `Ok(None)` while dangling
+///    symlinks return `Err` (failing closed rather than appearing absent).
+/// 2. Pin the resolved target with `O_PATH | O_CLOEXEC`, verify it is a regular
+///    file of at most 64 KiB (never opening a FIFO or device node).
+/// 3. Reopen `/proc/self/fd/<fd>` with `O_NONBLOCK | O_CLOEXEC`, confirm
+///    `(dev, ino)` identity matches, and read at most `PAM_STACK_MAX_BYTES + 1`
+///    bytes, refusing oversized files.
+pub(super) fn read_pam_bytes_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("dangling or vanished PAM stack: {e}"),
+                )
+            } else {
+                e
+            }
+        })?;
+    let meta = pinned.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "PAM stack is not a regular file",
+        ));
+    }
+    if meta.len() > PAM_STACK_MAX_BYTES as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "PAM stack exceeds 64 KiB",
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "PAM stack identity changed",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(PAM_STACK_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > PAM_STACK_MAX_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "PAM stack exceeds 64 KiB",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Join Linux-PAM backslash line continuations (`\` + optional trailing
+/// horizontal whitespace + optional `\r` + `\n`) on non-comment lines in raw
+/// bytes, matching `_pam_line_assemble` so split module names such as
+/// `auth sufficient pam_\\\nirlume.so` are seen whole.
+fn join_pam_continuations(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut logical = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut continuing = false;
+    for raw in bytes.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let before_nul = line.split(|&b| b == 0).next().unwrap_or(line);
+        if !continuing {
+            let trimmed = trim_ascii_start(before_nul);
+            if trimmed.is_empty() || trimmed[0] == b'#' {
+                continue;
+            }
+        }
+        let rtrimmed = trim_ascii_end(before_nul);
+        if !before_nul.contains(&b'#') {
+            if let Some(prefix) = rtrimmed.strip_suffix(b"\\") {
+                current.extend_from_slice(prefix);
+                continuing = true;
+                continue;
+            }
+        }
+        current.extend_from_slice(before_nul);
+        logical.push(std::mem::take(&mut current));
+        continuing = false;
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
+fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn trim_ascii_end(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_last() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn is_pam_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r')
+}
+
+/// Extract the 3rd PAM field (`module-path`) from a logical non-comment line
+/// when the type and control (word or `[...]`) tokenize cleanly. Returns `None`
+/// for malformed/unclosed bracket lines so callers can apply a bounded fallback.
+fn extract_raw_module_path(code: &[u8]) -> Option<&[u8]> {
+    let s = trim_ascii_start(code);
+    if s.is_empty() || s[0] == b'@' {
+        return Some(b"");
+    }
+    // Field 1: type (e.g. `auth`, `-session`).
+    let type_end = s.iter().position(|&b| is_pam_ws(b))?;
+    let after_type = trim_ascii_start(&s[type_end..]);
+    if after_type.is_empty() {
+        return Some(b"");
+    }
+    // Field 2: control (either `[...]` or a single token).
+    let after_control = if after_type[0] == b'[' {
+        let close = after_type[1..].iter().position(|&b| b == b']')?;
+        trim_ascii_start(&after_type[close + 2..])
+    } else {
+        let ctrl_end = after_type.iter().position(|&b| is_pam_ws(b))?;
+        trim_ascii_start(&after_type[ctrl_end..])
+    };
+    if after_control.is_empty() {
+        return Some(b"");
+    }
+    // Field 3: module-path (libpam also accepts bracketed module paths).
+    if after_control[0] == b'[' {
+        let close = after_control[1..].iter().position(|&b| b == b']')?;
+        return Some(&after_control[1..close + 1]);
+    }
+    let mod_end = after_control
+        .iter()
+        .position(|&b| is_pam_ws(b))
+        .unwrap_or(after_control.len());
+    Some(&after_control[..mod_end])
+}
+
+/// Boundary-checked fallback for malformed/unparseable raw lines: matches
+/// `module_name` only when preceded by start-of-slice, ASCII whitespace, or `/`
+/// and followed by end-of-slice, ASCII whitespace, NUL, or `#`.
+fn bytes_contain_module_boundary(code: &[u8], module_name: &[u8]) -> bool {
+    let len = module_name.len();
+    if len == 0 || code.len() < len {
+        return false;
+    }
+    for i in 0..=code.len() - len {
+        if &code[i..i + len] != module_name {
+            continue;
+        }
+        let left_ok = i == 0 || is_pam_ws(code[i - 1]) || matches!(code[i - 1], b'/' | b'[');
+        let right_ok = i + len == code.len()
+            || is_pam_ws(code[i + len])
+            || matches!(code[i + len], 0 | b'#' | b']');
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect raw bytes of a PAM stack for any active reference to `pam_irlume.so`.
+///
+/// For valid UTF-8 without line continuations or unparseable lines, delegates
+/// directly to [`content_has_module`]. For non-UTF-8 stacks (such as Latin-1
+/// comments) or backslash-continued lines, joins PAM continuations in raw bytes
+/// and matches exact `pam_irlume.so` module filename boundaries so malformed
+/// UTF-8 or split lines never mask a live rule, while unrelated modules
+/// (`pam_irlume_view.so`, `pam_irlume.so.disabled`) and arguments
+/// (`pam_exec.so /usr/local/bin/audit-pam_irlume`) never false-positive.
+pub(super) fn bytes_have_module(bytes: &[u8]) -> bool {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if !has_line_continuation(text) && unreadable_line(text).is_none() {
+            return content_has_module(text);
+        }
+    }
+    join_pam_continuations(bytes).iter().any(|logical| {
+        let trimmed = trim_ascii_start(logical);
+        if trimmed.is_empty() || trimmed[0] == b'#' {
+            return false;
+        }
+        let code = match trimmed.iter().position(|&b| b == b'#') {
+            Some(pos) => &trimmed[..pos],
+            None => trimmed,
+        };
+        if let Ok(code_str) = std::str::from_utf8(code) {
+            if unreadable_line(code_str).is_none() {
+                return super::grammar::irlume_rule(code_str).is_some();
+            }
+        }
+        match extract_raw_module_path(code) {
+            Some(module_path) => {
+                let basename = module_path
+                    .rsplit(|&b| b == b'/')
+                    .next()
+                    .unwrap_or(module_path);
+                basename == MODULE.as_bytes()
+            }
+            None => bytes_contain_module_boundary(code, MODULE.as_bytes()),
+        }
+    })
+}
+
+/// Check whether `p` references `pam_irlume.so`, using bounded `O_PATH` /
+/// `O_NONBLOCK` raw-byte reads so non-UTF-8 PAM comments never mask a wired
+/// rule and FIFOs / oversized files never hang or exhaust memory. Returns
+/// `Ok(false)` only when the path is genuinely absent; dangling symlinks and
+/// other I/O errors are returned as `Err` so fail-closed callers
+/// (`any_stack_wired`) never treat an unreadable stack as unwired.
+pub(super) fn file_has_module_checked(p: &Path) -> std::io::Result<bool> {
+    match read_pam_bytes_bounded(p)? {
+        Some(bytes) => Ok(bytes_have_module(&bytes)),
+        None => Ok(false),
+    }
+}
+
 pub(super) fn file_has_module(p: &Path) -> bool {
-    std::fs::read_to_string(p)
-        .map(|c| content_has_module(&c))
-        .unwrap_or(false)
+    file_has_module_checked(p).unwrap_or(false)
 }
 
 pub(super) fn file_is_created_override(p: &Path) -> bool {
@@ -101,21 +348,19 @@ pub(crate) fn is_managed_path(path: &str) -> bool {
     )
 }
 
-/// Testable core of [`is_managed_path`], so the rollback test can pin the
-/// KDE fallback without reading the host filesystem (the live call would
-/// reject `/etc/pam.d/kde` on an Omarchy or Cinnamon box where the
-/// dynamic chooser picks a different lock surface).
-pub(crate) fn is_managed_path_for(omarchy: bool, cinnamon: bool, path: &str) -> bool {
+/// Testable core of [`is_managed_path`]. Includes every supported lock surface
+/// (KDE, Cinnamon, Omarchy) so a disable or rollback across a desktop
+/// transition can always manage and restore any previously wired lock stack.
+pub(crate) fn is_managed_path_for(_omarchy: bool, _cinnamon: bool, path: &str) -> bool {
     let bare = path.strip_suffix(BACKUP).unwrap_or(path);
     // Built from the same lists the wiring uses, so a surface added there is
-    // restorable without anyone remembering to update a second list. The
-    // lock surface goes through the same dynamic chooser the wiring walks.
-    let (lock_svc, _) = lock_surface_for(omarchy, cinnamon);
+    // restorable without anyone remembering to update a second list.
     GREETERS
         .iter()
         .chain(FP_GREETERS.iter())
+        .chain(ALL_LOCK_SURFACES.iter().map(|(svc, _)| *svc))
         .map(|s| s.etc)
-        .chain([lock_svc.etc, POLKIT.etc, SUDO.etc])
+        .chain([POLKIT.etc, SUDO.etc])
         .any(|managed| managed == bare)
 }
 

@@ -150,17 +150,20 @@ impl Bed {
 
     fn run_args(&self, args: &[&str], tools: &[&str]) -> std::process::Output {
         support::assert_system_command_isolation(&self.root, tools);
+        let pam_security = support::stub_pam_security_dir(&self.root);
+        let mut hidden = vec![
+            "/usr/lib/pam.d",
+            "/usr/share/lightdm",
+            "/usr/share/omarchy",
+            "/etc/xdg/lightdm",
+        ];
+        hidden.extend_from_slice(&support::PAM_SECURITY_DIRS);
         let mut command = support::isolated_root_command(
             &self.root,
             env!("CARGO_BIN_EXE_irlume"),
             args,
             tools,
-            &[
-                "/usr/lib/pam.d",
-                "/usr/share/lightdm",
-                "/usr/share/omarchy",
-                "/etc/xdg/lightdm",
-            ],
+            &hidden,
             &[
                 (&self.root.join("pam"), "/etc/pam.d"),
                 (&self.root.join("lightdm"), "/etc/lightdm"),
@@ -168,6 +171,7 @@ impl Bed {
                 (&self.root.join("vendor"), "/usr/lib/pam.d"),
                 (&self.root.join("view"), "/run/irlume-lightdm"),
                 (&self.root.join("cfg"), "/etc/irlume"),
+                (&pam_security, "/usr/lib/security"),
             ],
         );
         command
@@ -544,6 +548,33 @@ fn prepare_view_with_delay(
     let module = bed.root.join("pam_irlume_view.so");
     std::fs::copy(session_module(), &module)
         .expect("the CLI's session-module dependency must be built");
+    // Normalize fixture permissions so `lightdm-prestart`'s real `mode & 0o022 == 0`
+    // security check is independent of the test runner's umask (e.g. `umask 0002`).
+    std::fs::set_permissions(&bed.root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in [
+        "pam",
+        "vendor",
+        "view",
+        "lightdm",
+        "units",
+        "units/system",
+        "cfg",
+    ] {
+        let dir_path = bed.root.join(dir);
+        if dir_path.is_dir() {
+            std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for entry in std::fs::read_dir(&dir_path).unwrap().flatten() {
+                let p = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.is_file() {
+                        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
     bed.run_args(
         &[
             "login",

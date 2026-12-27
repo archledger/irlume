@@ -29,6 +29,9 @@ pub(super) enum ProfilesOutcome {
 pub(super) struct PamCache {
     /// `(label, present, wired)` per service, as `login status` reports.
     pub(super) rows: Vec<(String, bool, bool)>,
+    /// Observed PAM wiring mode per entry in `rows` (`face-first`, `on-demand`,
+    /// `keyring`, `verify`, or `None` when unwired or absent).
+    pub(super) row_modes: Vec<Option<&'static str>>,
     /// `/sys/fs/selinux` existed at refresh time (Fedora-family).
     pub(super) selinux_present: bool,
     /// SELinux module state when present (`None` = needs root to tell).
@@ -271,8 +274,10 @@ impl Probes {
             },
             method: irlume_core::policy::method().as_str().to_string(),
         };
+        let pam_status = crate::pamwire::status_report_with_modes();
         let pam_cache = PamCache {
-            rows: crate::pamwire::status_report(),
+            rows: pam_status.rows,
+            row_modes: pam_status.modes,
             selinux_present: std::path::Path::new("/sys/fs/selinux").exists(),
             selinux: crate::pamwire::selinux_state(),
             apparmor_enabled: std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
@@ -1288,11 +1293,12 @@ impl App {
     }
 
     /// The record does not advance the daemon's state revision, so an
-    /// attempt made at the lock screen while the TUI is open reaches the
-    /// Overview only by asking again: every 15 s while it is shown and idle.
+    /// attempt made at the lock screen while the TUI is open reaches Overview
+    /// and the Cameras latency sparkline only by asking again: every 15 s
+    /// while either screen is shown and idle.
     pub(super) fn attempts_refresh_due(&self, now: Instant) -> bool {
         self.background_idle()
-            && self.screen == SC_WELCOME
+            && matches!(self.screen, SC_WELCOME | SC_CAMERAS)
             && self.attempts_load.is_none()
             && self
                 .freshness

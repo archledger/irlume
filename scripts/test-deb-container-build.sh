@@ -139,8 +139,10 @@ for mode in --offline --litert-capable; do
 done
 echo 'PASS: both offline builds require the signed 0.20.0 donor digest before extraction.'
 
-# Verify standard build-deb.sh binds CARGO_TARGET_DIR to $REPO/target and
-# checks the glibc floor across all seven shipped Rust artifacts (not just 4).
+# Verify standard build-deb.sh binds CARGO_TARGET_DIR and --target
+# x86_64-unknown-linux-gnu, ignores stale flat target/release/ binaries,
+# rejects unsupported CARGO_BUILD_TARGET, and checks the glibc floor across
+# all seven shipped Rust artifacts (not just 4).
 std="$tmp/std-repo"
 mkdir -p "$std/packaging/debian" "$std/scripts" "$std/target/release" "$tmp/std-bin" "$tmp/external-target"
 cp -- "$repo/packaging/debian/"{build-deb.sh,nfpm.yaml} "$std/packaging/debian/"
@@ -160,10 +162,26 @@ EOF
 cat > "$tmp/std-bin/cargo" <<'EOF'
 #!/bin/sh
 printf '%s\n' "${CARGO_TARGET_DIR:-<unset>}" > "$TEST_CARGO_TARGET_LOG"
-mkdir -p "$CARGO_TARGET_DIR/release"
+printf '%s\n' "$*" > "$TEST_CARGO_ARGS_LOG"
+target="${CARGO_BUILD_TARGET:-}"
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--target" ]; then
+        target="$arg"
+        prev=""
+    elif [ "$arg" = "--target" ]; then
+        prev="--target"
+    fi
+done
+if [ -n "$target" ]; then
+    outdir="$CARGO_TARGET_DIR/$target/release"
+else
+    outdir="$CARGO_TARGET_DIR/release"
+fi
+mkdir -p "$outdir"
 for a in irlume irlumed libpam_irlume.so libpam_irlume_view.so \
          irlume-kwallet-init irlume-gkr-unlock irlume-password-verify; do
-    printf 'fresh\n' > "$CARGO_TARGET_DIR/release/$a"
+    printf 'fresh\n' > "$outdir/$a"
 done
 EOF
 cat > "$tmp/std-bin/objdump" <<'EOF'
@@ -186,25 +204,46 @@ exit 42
 EOF
 chmod +x "$tmp/std-bin"/{nfpm,cargo,objdump,curl}
 
-# All 7 artifacts within 2.35 -> binds CARGO_TARGET_DIR, overwrites stale target, passes floor check.
+# All 7 artifacts within 2.35 with explicit native CARGO_BUILD_TARGET and stale
+# flat target/release/ artifacts -> compiles into target/x86_64-unknown-linux-gnu/release,
+# checks those fresh artifacts, and never consumes stale flat files.
 rc=0
 PATH="$tmp/std-bin:$PATH" CARGO_TARGET_DIR="$tmp/external-target" \
-    TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
+    CARGO_BUILD_TARGET="x86_64-unknown-linux-gnu" \
+    TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_CARGO_ARGS_LOG="$tmp/cargo-args.log" \
+    TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
     bash "$std/packaging/debian/build-deb.sh" > "$tmp/std-ok.log" 2>&1 || rc=$?
 [ "$rc" -eq 42 ] || { echo "FAIL: expected stop at curl after floor check, got rc=$rc" >&2; cat "$tmp/std-ok.log" >&2; exit 1; }
 grep -Fx "$std/target" "$tmp/cargo-target.log"
-grep -Fx 'fresh' "$std/target/release/irlumed"
+grep -Fq -- '--target x86_64-unknown-linux-gnu' "$tmp/cargo-args.log"
+grep -Fx 'fresh' "$std/target/x86_64-unknown-linux-gnu/release/irlumed"
+grep -Fx 'stale' "$std/target/release/irlumed"
 grep -Fx 'glibc floor ok: binaries need 2.35, package declares >= 2.35' "$tmp/std-ok.log"
 for artifact in irlume irlumed libpam_irlume.so libpam_irlume_view.so \
                 irlume-kwallet-init irlume-gkr-unlock irlume-password-verify; do
-    grep -Fx "$std/target/release/$artifact" "$tmp/objdump-args.log" \
+    grep -Fx "$std/target/x86_64-unknown-linux-gnu/release/$artifact" "$tmp/objdump-args.log" \
       || { echo "FAIL: objdump did not check $artifact" >&2; exit 1; }
 done
+
+# An incompatible CARGO_BUILD_TARGET must be refused before invoking cargo.
+rm -f "$tmp/cargo-target.log"
+if PATH="$tmp/std-bin:$PATH" CARGO_TARGET_DIR="$tmp/external-target" \
+    CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu" \
+    TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_CARGO_ARGS_LOG="$tmp/cargo-args.log" \
+    TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
+    bash "$std/packaging/debian/build-deb.sh" > "$tmp/std-bad-target.log" 2>&1; then
+    echo "FAIL: unsupported CARGO_BUILD_TARGET was not rejected" >&2
+    exit 1
+fi
+grep -F 'unsupported CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu' "$tmp/std-bad-target.log" \
+  || { cat "$tmp/std-bad-target.log" >&2; exit 1; }
+test ! -e "$tmp/cargo-target.log"
 
 # Each of the three previously omitted artifacts exceeding GLIBC_2.35 must fail the build.
 for high in libpam_irlume_view.so irlume-kwallet-init irlume-gkr-unlock; do
     if PATH="$tmp/std-bin:$PATH" CARGO_TARGET_DIR="$tmp/external-target" \
-        TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
+        TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_CARGO_ARGS_LOG="$tmp/cargo-args.log" \
+        TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
         TEST_HIGH_GLIBC_ARTIFACT="$high" \
         bash "$std/packaging/debian/build-deb.sh" > "$tmp/std-high.log" 2>&1; then
         echo "FAIL: $high with GLIBC_2.38 was not rejected" >&2
@@ -213,4 +252,4 @@ for high in libpam_irlume_view.so irlume-kwallet-init irlume-gkr-unlock; do
     grep -F 'binaries need glibc 2.38 but nfpm.yaml declares libc6 (>= 2.35)' "$tmp/std-high.log" \
       || { cat "$tmp/std-high.log" >&2; exit 1; }
 done
-echo 'PASS: Debian standard build binds CARGO_TARGET_DIR and enforces glibc floor across all 7 Rust artifacts.'
+echo 'PASS: Debian standard build binds CARGO_TARGET_DIR and --target and enforces glibc floor across all 7 Rust artifacts.'

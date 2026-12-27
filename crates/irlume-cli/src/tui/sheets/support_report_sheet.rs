@@ -114,12 +114,13 @@ impl SupportReportSheet {
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
         let max = self.max_scroll.get();
+        let cur = self.scroll.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-            self.scroll = self.scroll.saturating_sub(step);
+            self.scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
-            self.scroll = self.scroll.saturating_add(step).min(max);
+            self.scroll = cur.saturating_add(step).min(max);
         }
     }
 }
@@ -410,8 +411,15 @@ impl App {
                 )));
                 scroll_lines.extend(out.preview_lines.iter().map(|l| Line::raw(l.clone())));
 
-                let text_w = preview_area.width.saturating_sub(1).max(1);
                 let para = Paragraph::new(scroll_lines).wrap(Wrap { trim: false });
+                let full_h =
+                    u16::try_from(para.line_count(preview_area.width.max(1))).unwrap_or(u16::MAX);
+                let needs_sb = full_h > preview_area.height && preview_area.width > 4;
+                let text_w = if needs_sb {
+                    preview_area.width.saturating_sub(2).max(1)
+                } else {
+                    preview_area.width.max(1)
+                };
                 let total_h = u16::try_from(para.line_count(text_w)).unwrap_or(u16::MAX);
                 let max_s = total_h.saturating_sub(preview_area.height);
                 sheet.max_scroll.set(max_s);

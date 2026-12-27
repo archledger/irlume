@@ -793,19 +793,18 @@ fn write_config_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<
     }
 }
 
-/// Set and remove config keys in ONE atomic publish: removals delete every
-/// line carrying the key (an empty value only reads back as absent and would
-/// leave the key present), sets behave as [`write_kvs`]. Creates the file at
-/// 0600 if absent.
+/// Set and remove config keys in ONE atomic publish, preserving the
+/// distinction between a confirmed durable publish and a publish whose
+/// `rename(2)` succeeded before its parent-directory `fsync(2)` failed.
 ///
 /// # Errors
-/// As [`write_kvs`], plus `InvalidInput` if any key appears in both `set` and
-/// `remove`.
-pub fn publish_kv_changes(
+/// As [`write_kvs_reporting`], plus `InvalidInput` if any key appears in both
+/// `set` and `remove`.
+pub fn publish_kv_changes_reporting(
     file: &str,
     set: &[(&str, &str)],
     remove: &[&str],
-) -> std::io::Result<()> {
+) -> std::io::Result<crate::AtomicWrite> {
     let path = config_path(file);
     check_updates(&path, set)?;
     check_remove_keys(&path, remove)?;
@@ -823,10 +822,7 @@ pub fn publish_kv_changes(
     }
     let existing = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path).is_ok() =>
-        {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !no_dangling_link_on(&path) => {
             return Err(std::io::Error::new(
                 e.kind(),
                 format!(
@@ -849,7 +845,26 @@ pub fn publish_kv_changes(
         }
     };
     let out = apply_kv_changes(&existing, set, remove);
-    write_config_atomic(&path, out.as_bytes())
+    write_config_atomic_reporting(&path, out.as_bytes())
+}
+
+/// Set and remove config keys in ONE atomic publish: removals delete every
+/// line carrying the key (an empty value only reads back as absent and would
+/// leave the key present), sets behave as [`write_kvs`]. Creates the file at
+/// 0600 if absent.
+///
+/// # Errors
+/// As [`write_kvs`], plus `InvalidInput` if any key appears in both `set` and
+/// `remove`.
+pub fn publish_kv_changes(
+    file: &str,
+    set: &[(&str, &str)],
+    remove: &[&str],
+) -> std::io::Result<()> {
+    match publish_kv_changes_reporting(file, set, remove)? {
+        crate::AtomicWrite::Durable => Ok(()),
+        crate::AtomicWrite::VisibleNotDurable(e) => Err(e),
+    }
 }
 
 /// Remove one or more keys from `file` while already holding its [`ConfigLock`],
@@ -873,25 +888,13 @@ pub fn remove_kvs_locked(file: &str, keys: &[&str], _lock: &ConfigLock) -> std::
     }
     let existing = match read_regular_file(&path) {
         Ok(text) => text,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path).is_ok() =>
-        {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "{} is a symbolic link to a file that does not exist; refusing to replace \
-                     the link",
-                    path.display()
-                ),
-            ))
-        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !no_dangling_link_on(&path) {
                 return Err(std::io::Error::new(
                     e.kind(),
                     format!(
-                        "{} has a dangling symbolic link on its path; refusing to modify",
+                        "{} is a symbolic link to a file that does not exist; refusing to replace \
+                         the link",
                         path.display()
                     ),
                 ));
@@ -990,10 +993,7 @@ pub fn write_kvs_reporting(
         // A dangling symbolic link reads as NotFound too, but the name exists:
         // publishing would replace the link, for example one to a volume not
         // mounted yet, with a file holding only these keys.
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path).is_ok() =>
-        {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !no_dangling_link_on(&path) => {
             return Err(std::io::Error::new(
                 e.kind(),
                 format!(
@@ -1560,10 +1560,7 @@ pub fn observe_camera_conf() -> CameraConfObservation {
         // The name itself exists and only its target is missing: a dangling
         // symlink, for example to a volume not mounted yet. A pinned host must
         // not read as fresh because of that (ADR-0029 §4).
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path).is_ok() =>
-        {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !no_dangling_link_on(&path) => {
             unreadable(&e)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => CameraConfObservation {
@@ -1827,7 +1824,11 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
 pub fn no_dangling_link_on(path: &std::path::Path) -> bool {
     path.ancestors()
         .filter(|p| !p.as_os_str().is_empty())
-        .all(|p| std::fs::symlink_metadata(p).is_err() || std::fs::metadata(p).is_ok())
+        .all(|p| match std::fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(_) => std::fs::metadata(p).is_ok(),
+        })
 }
 
 #[cfg(test)]
@@ -3816,5 +3817,51 @@ mod split_conf_tests {
         let got = parse_camera_conf("split_generation2=3\n");
         assert_eq!(got.split, SplitConfObservation::None);
         assert_eq!(got.ignored.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_ancestor_config_dir_is_unreadable_and_refused_for_writes() {
+        let _g = crate::testenv::lock();
+        let base = std::env::temp_dir().join(format!(
+            "irlume-cfg-dangling-ancestor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dangling_root = base.join("config-link");
+        let missing_target = base.join("unmounted-target");
+        std::os::unix::fs::symlink(&missing_target, &dangling_root).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dangling_root);
+
+        let obs = super::observe_camera_conf();
+        assert!(
+            matches!(obs.selection, CameraSelectionObservation::Unreadable { .. }),
+            "dangling ancestor dir must read as Unreadable, not Fresh: {obs:?}"
+        );
+        assert!(
+            super::write_kvs_reporting(super::CAMERAS_CONF, &[("rgb", "/dev/video0")]).is_err(),
+            "write_kvs_reporting must refuse dangling ancestor config dir"
+        );
+        assert!(
+            super::publish_kv_changes_reporting(
+                super::CAMERAS_CONF,
+                &[("rgb", "/dev/video0")],
+                &[],
+            )
+            .is_err(),
+            "publish_kv_changes_reporting must refuse dangling ancestor config dir"
+        );
+        // A regular file standing in as a parent directory produces ENOTDIR on
+        // symlink_metadata; `no_dangling_link_on` must fail closed (`false`).
+        let blocker = base.join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        assert!(
+            !super::no_dangling_link_on(&blocker.join("cameras.conf")),
+            "non-NotFound symlink_metadata error (ENOTDIR) must fail closed"
+        );
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

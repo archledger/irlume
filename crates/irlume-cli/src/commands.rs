@@ -2121,7 +2121,7 @@ pub fn diag(args: &[String]) -> ExitCode {
 /// True when this system plausibly runs SELinux: the policy mountpoint
 /// exists or the tooling is installed. Neither being true (plain Arch, most
 /// minimal containers) means the module questions have no meaningful answer.
-fn selinux_present() -> bool {
+pub(crate) fn selinux_present() -> bool {
     if std::path::Path::new("/sys/fs/selinux").exists() {
         return true;
     }
@@ -2347,6 +2347,7 @@ pub(crate) fn resolve_model_candidate(filename: &str, env_var: &str) -> Option<M
     let bases = [
         "/usr/share/irlume/models",
         "/usr/lib/irlume/models",
+        "/usr/local/share/irlume/models",
         "models",
     ]
     .into_iter()
@@ -2400,9 +2401,11 @@ fn ort_on_disk(exists: impl Fn(&str) -> bool) -> bool {
         "/usr/lib/libonnxruntime.so",
         "/usr/lib/x86_64-linux-gnu/libonnxruntime.so",
     ];
+    const SOURCE_ORTS: &[&str] = &["/usr/local/share/irlume/onnxruntime/libonnxruntime.so"];
     DISTRO_ORTS
         .iter()
         .chain(irlume_common::PACKAGED_ORT_PATHS.iter())
+        .chain(SOURCE_ORTS.iter())
         .any(|p| exists(p))
 }
 
@@ -4953,5 +4956,12 @@ mod policy_tests {
                 None => assert_eq!(resolved, std::path::PathBuf::from(tool.basename())),
             }
         }
+    }
+
+    #[test]
+    fn source_install_ort_path_is_recognized_by_ort_on_disk() {
+        assert!(super::ort_on_disk(|p| {
+            p == "/usr/local/share/irlume/onnxruntime/libonnxruntime.so"
+        }));
     }
 }

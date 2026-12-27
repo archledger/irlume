@@ -221,7 +221,9 @@ fn faces_has_uniform_selection_clickable_actions_and_no_prose_keys() {
         "Faces tips must not embed keys in prose:\n{text}"
     );
     assert!(
-        text.contains("[e] enroll") && text.contains("[a] improve") && text.contains("[n] rename"),
+        text.contains("[e] Enroll Face")
+            && text.contains("[a] Improve")
+            && text.contains("[n] Rename"),
         "Faces should provide explicit clickable action row:\n{text}"
     );
     // Verify the selected profile row uses a cohesive highlight (uniform elevated
@@ -292,8 +294,21 @@ fn login_and_apps_folds_absent_greeters_into_one_summary_line() {
         "absent display managers must not occupy separate rows:\n{text}"
     );
     assert!(
-        text.contains("Not installed: gdm-password, lightdm, greetd"),
-        "absent display managers should fold into one summary line:\n{text}"
+        text.contains("▸ 3 uninstalled hidden"),
+        "absent display managers should fold into one interactive disclosure row:\n{text}"
+    );
+    // Expanding the disclosure row reveals all 3 uninstalled display managers.
+    let toggle_rect = target_rect(&app, |c| matches!(c, Click::TogglePamUninstalled))
+        .expect("clickable uninstalled disclosure row");
+    app.on_click(toggle_rect.x, toggle_rect.y, Rect::new(0, 0, 104, 30));
+    term.draw(|f| app.draw(f)).unwrap();
+    let expanded = rendered(&term);
+    assert!(
+        expanded.contains("▾ 3 uninstalled shown")
+            && expanded.contains("gdm-password")
+            && expanded.contains("lightdm")
+            && expanded.contains("greetd"),
+        "expanding disclosure row must reveal uninstalled display managers:\n{expanded}"
     );
 }
 

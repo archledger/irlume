@@ -4028,7 +4028,7 @@ fn wave3_doctor_sheet_footer_renders_untruncated_esc_close() {
     let wide = draw_text_at(&app, 120, 40);
     assert!(
         wide.contains(
-            "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close"
+            "↑↓ select · Enter expand · Alt+↑↓ detail · 1-4 filter · y copy fix · r re-run · Esc close"
         ),
         "120x40 DoctorSheet footer must render full untruncated hint:\n{wide}"
     );
@@ -4424,5 +4424,1028 @@ fn wave3_doctor_sheet_expanding_bottom_visible_row_keeps_selection_in_view() {
     assert!(
         resized.contains(&marker),
         "selected row {marker} must remain visible after viewport shrink:\n{resized}"
+    );
+}
+
+#[test]
+fn c5_02_sheets_and_context_menus_render_unbroken_top_borders() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use irlume_common::settings::SettingKey;
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    // 1. Sheet frame (DoctorSheet) must have unbroken `─` fill between title and `[×]`.
+    let mut app = visual_fixture(SC_WELCOME);
+    app.doctor_sheet = Some(DoctorSheet::from_checks(
+        "alice",
+        vec![DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform",
+            state: DoctorState::Pass,
+            detail: Some("Arch Linux".into()),
+        })],
+    ));
+    let wide = draw_text_at(&app, 120, 36);
+    let top_row = wide
+        .lines()
+        .find(|line| line.contains("╭ Full Diagnostics (alice) "))
+        .expect("DoctorSheet top border row");
+    assert!(
+        top_row.contains("╭ Full Diagnostics (alice) ──") && top_row.contains("── [×] ╮"),
+        "DoctorSheet top border must use unbroken horizontal line, not right-padded spaces:\n{top_row}"
+    );
+
+    // 2. Settings context menu must have unbroken `─` fill after its short title.
+    app.doctor_sheet = None;
+    app.screen = SC_CAMERA_CONTROLS;
+    app.context_menu = Some(ContextMenuState {
+        key: SettingKey::RgbBlc,
+        anchor_x: 10,
+        anchor_y: 8,
+        selected: 0,
+    });
+    let menu_text = draw_text_at(&app, 120, 36);
+    let menu_top = menu_text
+        .lines()
+        .find(|line| line.contains("╭ rgb_blc "))
+        .expect("settings context menu top row");
+    assert!(
+        menu_top.contains("╭ rgb_blc ──") && menu_top.contains("──╮"),
+        "settings context menu top border must be unbroken:\n{menu_top}"
+    );
+
+    // 3. Page context menu must have unbroken `─` fill after its title.
+    app.context_menu = None;
+    app.page_context_menu = Some(PageContextMenu {
+        title: "Alice".into(),
+        anchor_x: 12,
+        anchor_y: 10,
+        selected: 0,
+        items: vec![PageContextMenuItem::key("Rename", "n", 'n')],
+    });
+    let page_menu_text = draw_text_at(&app, 120, 36);
+    let page_top = page_menu_text
+        .lines()
+        .find(|line| line.contains("╭ Alice "))
+        .expect("page context menu top row");
+    assert!(
+        page_top.contains("╭ Alice ──") && page_top.contains("──╮"),
+        "page context menu top border must be unbroken:\n{page_top}"
+    );
+}
+
+#[test]
+fn c5_03_logs_drawer_ignores_multiline_systemd_hint_continuations() {
+    use sheets::logs_drawer::{classify_journalctl_stderr_line, LogStreamMsg};
+    use std::sync::atomic::AtomicBool;
+
+    let saw_hint = AtomicBool::new(false);
+    let saw_hard_perm = AtomicBool::new(false);
+    let saw_err = AtomicBool::new(false);
+
+    let line1 = classify_journalctl_stderr_line(
+        "Hint: You are currently not seeing messages from other users and the system.",
+        &saw_hint,
+        &saw_hard_perm,
+        &saw_err,
+    );
+    assert!(matches!(line1, Some(LogStreamMsg::PermissionDenied(_))));
+    assert!(!saw_hard_perm.load(Ordering::Relaxed));
+
+    let line2 = classify_journalctl_stderr_line(
+        "Users in groups 'adm', 'systemd-journal', 'wheel' can see all messages.",
+        &saw_hint,
+        &saw_hard_perm,
+        &saw_err,
+    );
+    assert!(
+        line2.is_none(),
+        "second Hint continuation line must not emit a fatal Error"
+    );
+
+    let line3 = classify_journalctl_stderr_line(
+        "Pass -q to turn off this notice.",
+        &saw_hint,
+        &saw_hard_perm,
+        &saw_err,
+    );
+    assert!(
+        line3.is_none(),
+        "third Hint continuation line must not emit a fatal Error"
+    );
+
+    // Genuine non-hint error AFTER a non-fatal Hint notice must still surface.
+    let real_err = classify_journalctl_stderr_line(
+        "Failed to iterate journal: Input/output error",
+        &saw_hint,
+        &saw_hard_perm,
+        &saw_err,
+    );
+    assert!(
+        matches!(real_err, Some(LogStreamMsg::Error(_))),
+        "genuine error after non-fatal Hint must still emit LogStreamMsg::Error"
+    );
+
+    // Hard permission denial AFTER a preceding nonfatal Hint must still emit the hard-denial message.
+    let seq_hint = AtomicBool::new(false);
+    let seq_hard = AtomicBool::new(false);
+    let seq_err = AtomicBool::new(false);
+    let first_hint = classify_journalctl_stderr_line(
+        "Hint: You are currently not seeing messages from other users and the system.",
+        &seq_hint,
+        &seq_hard,
+        &seq_err,
+    );
+    assert!(matches!(first_hint, Some(LogStreamMsg::PermissionDenied(_))));
+    let follow_hard = classify_journalctl_stderr_line(
+        "Failed to open system journal: Permission denied",
+        &seq_hint,
+        &seq_hard,
+        &seq_err,
+    );
+    assert!(
+        matches!(
+            follow_hard,
+            Some(LogStreamMsg::PermissionDenied(ref m)) if m.contains("Permission denied")
+        ),
+        "hard permission denial after nonfatal Hint must still emit PermissionDenied"
+    );
+    assert!(seq_hard.load(Ordering::Relaxed));
+
+    // Hard permission denial sets saw_hard_perm and suppresses redundant stderr errors.
+    let hard_hint = AtomicBool::new(false);
+    let hard_perm = AtomicBool::new(false);
+    let hard_err = AtomicBool::new(false);
+    let hard1 = classify_journalctl_stderr_line(
+        "Failed to open system journal: Permission denied",
+        &hard_hint,
+        &hard_perm,
+        &hard_err,
+    );
+    assert!(matches!(hard1, Some(LogStreamMsg::PermissionDenied(_))));
+    assert!(hard_perm.load(Ordering::Relaxed));
+    let hard2 = classify_journalctl_stderr_line(
+        "some trailing stderr detail",
+        &hard_hint,
+        &hard_perm,
+        &hard_err,
+    );
+    assert!(hard2.is_none());
+
+    // Feed through a live LogsDrawer receiver and confirm no ERROR banner/title.
+    let (tx, rx) = mpsc::sync_channel(8);
+    if let Some(msg) = line1 {
+        tx.send(msg).unwrap();
+    }
+    tx.send(LogStreamMsg::Line(sheets::logs_drawer::LogEntry::parse(
+        "Dec 27 05:00:00 host irlumed[1]: INFO authentication ok",
+    )))
+    .unwrap();
+    let mut drawer = LogsDrawer::from_receiver(rx);
+    drawer.poll();
+    assert!(drawer.permission_denied.is_some());
+    assert!(drawer.stream_error.is_none());
+
+    let mut app = test_app();
+    app.logs_drawer = Some(drawer);
+    let rendered_drawer = draw_text_at(&app, 110, 30);
+    assert!(
+        rendered_drawer.contains("Authentication Logs (LIVE)"),
+        "drawer must stay LIVE rather than ERROR:\n{rendered_drawer}"
+    );
+    assert!(
+        !rendered_drawer.contains("Log stream error"),
+        "drawer must not display fake stream error banner:\n{rendered_drawer}"
+    );
+}
+
+#[test]
+fn c5_04_preferences_biopolicy_override_hides_controls_warns_and_ignores_empty_env() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+    std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.screen = SC_SETTINGS;
+    app.preferences = Some(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+        privileged_face_consent: Some(true),
+        enforce_biopolicy: Some(true),
+        consent_overridden: false,
+        biopolicy_overridden: true,
+        forbid_external_cameras: Some(false),
+    });
+    app.mark_fixture_observations_fresh(Instant::now());
+    app.recompute_visible();
+
+    let text = draw_text_at(&app, 120, 54);
+    assert!(
+        text.contains("Daemon environment override controls biopolicy"),
+        "override explanation must render:\n{text}"
+    );
+    assert!(
+        !text.contains("[b] turn it off"),
+        "overridden biopolicy must not render actionable [b] row:\n{text}"
+    );
+    assert!(
+        !app.click_targets
+            .borrow()
+            .iter()
+            .any(|(_, click)| matches!(click, Click::Key(KeyCode::Char('b')))),
+        "overridden biopolicy must not register clickable 'b' targets"
+    );
+    assert!(
+        !app.screen_actions().iter().any(|(k, _)| *k == "b"),
+        "overridden biopolicy must be omitted from screen_actions() / footer / F6"
+    );
+
+    app.on_key(KeyCode::Char('b'));
+    assert!(app.confirm.is_none(), "pressing 'b' while overridden must not open confirm");
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.kind == ToastKind::Warn && t.message.contains("biopolicy")),
+        "pressing 'b' while overridden must surface a warning toast: {:?}",
+        app.toasts
+    );
+
+    // Empty local env var must NOT be treated as an active override.
+    std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "");
+    app.preferences.as_mut().unwrap().biopolicy_overridden = false;
+    app.toasts.clear();
+    let text_empty = draw_text_at(&app, 120, 54);
+    assert!(
+        text_empty.contains("[b] Biopolicy"),
+        "empty IRLUME_ENFORCE_BIOPOLICY=\"\" must not disable biopolicy action:\n{text_empty}"
+    );
+    app.on_key(KeyCode::Char('b'));
+    assert!(
+        matches!(app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::Biopolicy(false))))),
+        "empty IRLUME_ENFORCE_BIOPOLICY=\"\" must allow confirmation modal"
+    );
+
+    match saved {
+        Some(v) => std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", v),
+        None => std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY"),
+    }
+}
+
+#[test]
+fn c5_05_overview_primary_aligns_with_headline_under_advisory_warnings() {
+    let mut app = live_test_app();
+    app.daemon_up = true;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["s1"])];
+    app.probes_landed = true;
+    app.probes.login_wired = false;
+    app.probes.face_login_wired = Some(false);
+    app.repair = vec![Check {
+        label: "Secure Boot".into(),
+        sev: Sev::Warn,
+        detail: "advisory".into(),
+        fix: Fix::None,
+    }];
+
+    // Enrolled + unwired + benign advisory => primary CTA must match "Finish login setup".
+    assert_eq!(app.overview_primary(), ("w", "Connect Login"));
+    let text = draw_text_at(&app, 120, 34);
+    assert!(text.contains("Finish login setup"), "{text}");
+    assert!(text.contains("Connect Login"), "{text}");
+
+    // Once login is wired, the advisory warning promotes Diagnostics.
+    app.probes.login_wired = true;
+    app.probes.face_login_wired = Some(true);
+    assert_eq!(app.overview_primary(), ("d", "Open Diagnostics"));
+
+    // Hard failure still takes top priority even when login is unwired.
+    app.probes.login_wired = false;
+    app.probes.face_login_wired = Some(false);
+    app.repair.push(Check {
+        label: "Daemon".into(),
+        sev: Sev::Fail,
+        detail: "failed".into(),
+        fix: Fix::None,
+    });
+    assert_eq!(app.overview_primary(), ("d", "Open Diagnostics"));
+
+    // Unobserved profiles (profiles_loaded = false) with no warnings must not recommend Enroll.
+    let mut unobserved = live_test_app();
+    unobserved.daemon_up = true;
+    unobserved.caps.rgb = true;
+    unobserved.profiles_loaded = false;
+    unobserved.profiles.clear();
+    unobserved.repair.clear();
+    assert_eq!(unobserved.overview_primary(), ("r", "Refresh Status"));
+}
+
+#[test]
+fn c5_06_high_contrast_emits_zero_modifier_dim_across_all_screens_sheets_and_modals() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use irlume_common::settings::SettingKey;
+    use sheets::doctor_sheet::DoctorCheckRow;
+    use sheets::support_report_sheet::SupportReportOutcome;
+
+    let hc = theme::Theme::resolve(
+        theme::ThemePolarity::Dark,
+        theme::ColorDepth::Monochrome,
+        true,
+    );
+    assert!(hc.high_contrast);
+
+    let assert_zero_dim = |label: &str, app: &App| {
+        let mut term = Terminal::new(TestBackend::new(130, 36)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                assert!(
+                    !cell.modifier.contains(Modifier::DIM),
+                    "{label}: cell ({x},{y}) '{}' leaked Modifier::DIM in --high-contrast",
+                    cell.symbol()
+                );
+            }
+        }
+    };
+
+    theme::with_test_theme(hc, || {
+        // Every screen (focused and unfocused window).
+        for screen in [
+            SC_WELCOME,
+            SC_PROFILES,
+            SC_KEYRING,
+            SC_RECOVERY,
+            SC_PAM,
+            SC_REPAIR,
+            SC_CAMERAS,
+            SC_CAMERA_CONTROLS,
+            SC_SETTINGS,
+        ] {
+            let mut app = visual_fixture(screen);
+            app.advanced = true;
+            app.recompute_visible();
+            assert_zero_dim(&format!("screen {screen}"), &app);
+            app.window_focused = false;
+            assert_zero_dim(&format!("unfocused screen {screen}"), &app);
+        }
+
+        // All 6 sheets + modals + context menus + enrollment progress bar.
+        let mut app = visual_fixture(SC_WELCOME);
+        app.advanced = true;
+        app.recompute_visible();
+
+        app.doctor_sheet = Some(DoctorSheet::from_checks(
+            "alice",
+            vec![DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "platform",
+                state: DoctorState::Pass,
+                detail: Some("Arch Linux".into()),
+            })],
+        ));
+        assert_zero_dim("DoctorSheet", &app);
+        app.doctor_sheet = None;
+
+        app.auth_test_sheet = Some(AuthTestSheet::from_state(
+            "alice",
+            sheets::auth_test_sheet::AuthTestState::Running {
+                started: app.now(),
+                guidance: Some(irlume_common::AuthGuidance::CenterFace),
+            },
+        ));
+        assert_zero_dim("AuthTestSheet", &app);
+        app.auth_test_sheet = None;
+
+        app.camera_diag_sheet = Some(CameraDiagSheet::from_running(app.now()));
+        assert_zero_dim("CameraDiagSheet", &app);
+        app.camera_diag_sheet = None;
+
+        app.logs_drawer = Some(LogsDrawer::from_entries(
+            &(0..30)
+                .map(|i| format!("Dec 27 05:00:{i:02} host irlumed[1]: INFO line {i}"))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            None,
+        ));
+        assert_zero_dim("LogsDrawer", &app);
+        app.logs_drawer = None;
+
+        app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+            display_path: "~/irlume-support.txt".into(),
+            copy_path: Some("/home/alice/irlume-support.txt".into()),
+            notice: "ok".into(),
+            after_report: "share".into(),
+            durability_warning: None,
+            preview_lines: (0..30).map(|i| format!("line {i}")).collect(),
+        }));
+        assert_zero_dim("SupportReportSheet", &app);
+        app.support_report_sheet = None;
+
+        app.toggle_command_palette();
+        assert_zero_dim("CommandPalette", &app);
+        app.palette = None;
+
+        app.show_help = true;
+        assert_zero_dim("HelpModal", &app);
+        app.show_help = false;
+
+        app.show_live = true;
+        assert_zero_dim("F4LiveModal", &app);
+        app.show_live = false;
+
+        app.more_actions = Some((String::new(), 0));
+        assert_zero_dim("MoreActionsModal", &app);
+        app.more_actions = None;
+
+        app.confirm = Some((
+            "Proceed?".into(),
+            "Confirm",
+            ConfirmAct::Sus(Suspend::LoginEnable),
+        ));
+        assert_zero_dim("ConfirmModal", &app);
+        app.confirm = None;
+
+        app.context_menu = Some(ContextMenuState {
+            key: SettingKey::RgbBlc,
+            anchor_x: 10,
+            anchor_y: 8,
+            selected: 0,
+        });
+        assert_zero_dim("ContextMenu", &app);
+        app.context_menu = None;
+
+        let (_tx, enroll) = fake_enroll(3, 10);
+        app.screen = SC_PROFILES;
+        app.enroll = Some(enroll);
+        assert_zero_dim("EnrollmentProgress", &app);
+        app.enroll = None;
+    });
+}
+
+#[test]
+fn c5_07_handoff_defers_while_camera_sheet_or_dialog_owns_ui_and_pam_copy_is_accurate() {
+    use std::io::Write as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.caps.rgb = true;
+    app.reported_caps.rgb = true;
+    app.recompute_visible();
+    inert_workers(&mut app);
+
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-c5-07-handoff-{}-{}",
+        std::process::id(),
+        app_unique_tag()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("h.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    app.handoff_listener = Some(listener);
+
+    let send = |payload: &str| {
+        let mut s = UnixStream::connect(&sock_path).unwrap();
+        s.write_all(payload.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+    };
+
+    // 1. Active AuthTestSheet defers navigation and retains only the latest destination.
+    app.screen = SC_PROFILES;
+    app.auth_test_sheet = Some(AuthTestSheet::from_state(
+        "alice",
+        sheets::auth_test_sheet::AuthTestState::Running {
+            started: app.now(),
+            guidance: Some(irlume_common::AuthGuidance::CenterFace),
+        },
+    ));
+    send("goto:cameras\n");
+    send("goto:settings\n");
+    app.drain_handoff();
+    assert!(
+        app.auth_test_sheet.is_some(),
+        "handoff must not interrupt an active AuthTestSheet"
+    );
+    assert_eq!(app.screen, SC_PROFILES);
+    assert_eq!(
+        app.pending_handoff,
+        Some(SC_SETTINGS),
+        "only the latest deferred destination is retained"
+    );
+
+    // Closing the sheet lets drain_handoff apply the deferred destination.
+    app.auth_test_sheet = None;
+    app.drain_handoff();
+    assert_eq!(app.screen, SC_SETTINGS);
+    assert_eq!(app.pending_handoff, None);
+
+    // 2. Confirmation modal also defers handoff until dismissed, and applying clears non-blocking overlays.
+    app.confirm = Some((
+        "Confirm?".into(),
+        "Confirm",
+        ConfirmAct::Sus(Suspend::LoginEnable),
+    ));
+    app.show_help = true;
+    send("goto:recovery\n");
+    app.drain_handoff();
+    assert!(app.confirm.is_some());
+    assert_eq!(app.screen, SC_SETTINGS);
+    assert_eq!(app.pending_handoff, Some(SC_RECOVERY));
+    app.confirm = None;
+    app.poll();
+    assert_eq!(app.screen, SC_RECOVERY);
+    assert_eq!(app.pending_handoff, None);
+    assert!(!app.show_help, "handoff navigation must dismiss non-blocking overlays");
+
+    // 2b. Unavailable screen (fingerprint without reader) logs reason instead of flashing.
+    send("goto:fingerprint\n");
+    app.drain_handoff();
+    assert_eq!(
+        app.screen, SC_RECOVERY,
+        "unavailable handoff target must not flash off the current screen"
+    );
+    assert!(
+        app.activity
+            .iter()
+            .any(|(_, msg)| msg.contains("fingerprint") && msg.contains("no fingerprint reader")),
+        "unavailable handoff target must log hidden_section_reason"
+    );
+
+    // 2c. In-flight V4L2 inspect task defers handoff navigation.
+    let (_v4l2_tx, v4l2_rx) = mpsc::channel();
+    app.v4l2_inspect_load = Some(v4l2_rx);
+    assert!(app.handoff_navigation_deferred());
+    app.v4l2_inspect_load = None;
+
+    // 2d. A newer immediate Goto(B) after a dialog closes supersedes an older
+    //     queued pending_handoff = Some(A) instead of snapping back to A.
+    app.confirm = Some((
+        "Confirm?".into(),
+        "Confirm",
+        ConfirmAct::Sus(Suspend::LoginEnable),
+    ));
+    send("goto:settings\n");
+    app.drain_handoff();
+    assert_eq!(app.pending_handoff, Some(SC_SETTINGS));
+    app.confirm = None;
+    send("goto:cameras\n");
+    app.drain_handoff();
+    assert_eq!(
+        app.screen, SC_CAMERAS,
+        "newer immediate handoff must supersede stale queued pending_handoff"
+    );
+    assert_eq!(
+        app.pending_handoff, None,
+        "stale pending_handoff must be cleared when superseded"
+    );
+
+    // 3. Login & Apps Inspector copy describes Disconnect accurately without raw [x] or "No lockout".
+    let mut pam_app = visual_fixture(SC_PAM);
+    pam_app.pam_plan = Some(crate::pamwire::PamPlanPreview {
+        is_nixos: false,
+        surfaces: Vec::new(),
+        unreadable: Vec::new(),
+    });
+    let pam_text = draw_text_at(&pam_app, 130, 38);
+    assert!(
+        pam_text.contains("Disconnect removes managed irlume PAM")
+            && pam_text.contains("wiring across configured scopes."),
+        "Login & Apps Inspector must describe Disconnect accurately:\n{pam_text}"
+    );
+    assert!(
+        !pam_text.contains("No lockout can occur"),
+        "Login & Apps Inspector must not make unconditional lockout claim:\n{pam_text}"
+    );
+    assert!(
+        !pam_text.contains("reversible transaction") && !pam_text.contains("[x] Disconnect"),
+        "Login & Apps Inspector must not promise transaction rollback or embed raw [x] in prose:\n{pam_text}"
+    );
+
+    drain_loads(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c5_08_p2_interactions_and_polish_regressions() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use irlume_common::settings::SettingSource;
+    use sheets::doctor_sheet::DoctorCheckRow;
+    use sheets::support_report_sheet::SupportReportOutcome;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let _sock = dead_socket();
+
+    // 1. VM2-B9: Cameras screen schedules Worker::Attempts and reads preference_state().
+    let mut due_app = test_app();
+    due_app.screen = SC_CAMERAS;
+    assert!(
+        due_app.attempts_refresh_due(Instant::now()),
+        "SC_CAMERAS must schedule Worker::Attempts refresh"
+    );
+    let mut cam_app = visual_fixture(SC_CAMERAS);
+    cam_app.preferences = None;
+    cam_app.settings_origin = Some(irlume_common::client::SettingsOrigin::Daemon);
+    let mut snap = synthetic_settings_snapshot();
+    if let Some(obs) = snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == "forbid_external_cameras")
+    {
+        obs.source = SettingSource::File;
+        obs.file_value = Some("1".into());
+        obs.effective_value = Some("1".into());
+    }
+    cam_app.settings_snapshot = Some(snap);
+    cam_app.pairs = vec![irlume_common::CameraPairInfo {
+        name: Some("USB BRIO".into()),
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: None,
+        fixed: false,
+        privacy: false,
+        identity: None,
+        serial_present: false,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    }];
+    cam_app.mark_fixture_observations_fresh(cam_app.now());
+    let cam_text = draw_text_at(&cam_app, 120, 32);
+    assert!(
+        cam_text.contains("blocked by policy"),
+        "Cameras screen must read forbid_external_cameras via preference_state():\n{cam_text}"
+    );
+
+    // 2. VM2-B10: Overview Inspector does not stick on "checking…" when daemon stopped & no load.
+    let mut stopped_app = test_app();
+    stopped_app.daemon_up = false;
+    stopped_app.profiles_loaded = false;
+    stopped_app.profiles_load = None;
+    stopped_app.advanced = true;
+    stopped_app.recompute_visible();
+    let stopped_text = draw_text_at(&stopped_app, 130, 36);
+    assert!(
+        stopped_text.contains("unknown (daemon stopped)"),
+        "stopped daemon with idle profiles_load must not show 'checking…':\n{stopped_text}"
+    );
+    assert!(!stopped_text.contains("profiles  checking"), "{stopped_text}");
+
+    // 3. VM2-B11 / OC3-B11: CommandPalette wraps 2-line preview cleanly without 1-line clip.
+    let mut pal_app = visual_fixture(SC_WELCOME);
+    pal_app.toggle_command_palette();
+    if let Some(pal) = pal_app.palette.as_mut() {
+        pal.query = "Auth Test".into();
+        pal.selected = 0;
+    }
+    let pal_text = draw_text_at(&pal_app, 100, 30);
+    assert!(
+        pal_text.contains("Open the live verification coaching overlay honoring your login sensor")
+            && pal_text.contains("policy (asks first)."),
+        "CommandPalette 2-line wrapped preview must show full Auth Test description:\n{pal_text}"
+    );
+
+    // 4. OC3-B3: Clicking visible letter action while editing filter ends editing without typing into filter.
+    let mut flt_app = visual_fixture(SC_REPAIR);
+    flt_app.open_filter_bar();
+    flt_app.on_key(KeyCode::Char('d'));
+    assert!(flt_app.filter_bar_editing());
+    assert_eq!(flt_app.active_filter_query(), Some("d"));
+    let area = Rect::new(0, 0, 120, 34);
+    let _ = draw_text_at(&flt_app, area.width, area.height);
+    let r_rect = flt_app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| {
+            (matches!(click, Click::Key(KeyCode::Char('r'))) && rect.y >= 4).then_some(*rect)
+        })
+        .expect("Recheck action clickable on Diagnostics");
+    flt_app.on_click(r_rect.x, r_rect.y, area);
+    assert!(
+        !flt_app.filter_bar_editing(),
+        "clicking page action must end filter editing"
+    );
+    assert_eq!(
+        flt_app.active_filter_query(),
+        Some("d"),
+        "clicking [r] must preserve query 'd' instead of appending 'r'"
+    );
+    drain_loads(&mut flt_app);
+    wait_live_done(&mut flt_app);
+
+    // 5. OC3-B4: LogsDrawer Follow mode synchronizes selected_line() after filter round-trip.
+    let mut log_lines: Vec<String> = (0..30)
+        .map(|i| format!("Dec 27 05:00:{i:02} host irlumed[1]: INFO event {i}"))
+        .collect();
+    log_lines[5] = "Dec 27 05:00:05 host irlumed[1]: ERROR lone error".into();
+    let refs: Vec<&str> = log_lines.iter().map(String::as_str).collect();
+    let mut drawer = LogsDrawer::from_entries(&refs, None);
+    assert!(drawer.following);
+    drawer.set_level_filter(LogLevelFilter::Err);
+    assert_eq!(
+        drawer.selected_line(),
+        Some("Dec 27 05:00:05 host irlumed[1]: ERROR lone error")
+    );
+    drawer.set_level_filter(LogLevelFilter::All);
+    assert_eq!(
+        drawer.selected_line(),
+        Some("Dec 27 05:00:29 host irlumed[1]: INFO event 29"),
+        "returning to All while following must sync selection to newest entry"
+    );
+
+    // 6. OC3-B5: clip_columns(0) returns empty; narrow dragged Preferences pane never clips clickable segments.
+    assert_eq!(clip_columns("Auth Grace Window", 0), "");
+    let mut pref_app = camera_controls_app();
+    pref_app.screen = SC_SETTINGS;
+    pref_app.split_ratio_pct = Some(35);
+    let pref_text = draw_text_at(&pref_app, 118, 24);
+    assert!(
+        !pref_text.contains("[ Def | 10s | 15s | 20s | 3…"),
+        "narrow dragged Preferences pane must switch to compact control instead of clipping:\n{pref_text}"
+    );
+    for (rect, click) in pref_app.click_targets.borrow().iter() {
+        if matches!(click, Click::SettingSet(_, _) | Click::SettingToggle(_)) {
+            assert!(
+                rect.right() <= 118,
+                "setting control hitbox {rect:?} must stay completely inside pane"
+            );
+        }
+    }
+
+    // Custom non-preset value (e.g. grace_ms=7500) in narrow compact pill must render the
+    // formatted effective value (`[ ▸ 7.5s ]`), never falsely falling back to `[ ▸ Def ]`.
+    if let Some(snap) = pref_app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap.settings.iter_mut().find(|s| s.key == "grace_ms") {
+            obs.source = SettingSource::File;
+            obs.file_value = Some("7500".into());
+            obs.effective_value = Some("7500".into());
+        }
+    }
+    pref_app.settings_tab = SettingsControlsTab::PerformanceCache;
+    let custom_grace_text = draw_text_at(&pref_app, 118, 36);
+    assert!(
+        custom_grace_text.contains("[ ▸ 7.5s ]"),
+        "narrow compact pill must show actual custom grace_ms=7500 value:\n{custom_grace_text}"
+    );
+    assert!(
+        !custom_grace_text.contains("[ ▸ Def ]"),
+        "narrow compact pill must not fall back to Def for custom grace_ms=7500:\n{custom_grace_text}"
+    );
+
+    // 7. OC3-B6: Settings Inspectors support continuous scrolling via inspector_view and Alt+Down/Up.
+    let mut insp_app = camera_controls_app();
+    insp_app.screen = SC_CAMERA_CONTROLS;
+    insp_app.activity_open = true;
+    insp_app.cam_ctrl_sel = 1; // rgb_blc_policy (long description)
+    let _ = draw_text_at(&insp_app, 118, 24);
+    let (sc, bounds, scroll0, max0) = insp_app.inspector_view.get();
+    assert_eq!(sc, SC_CAMERA_CONTROLS);
+    assert!(bounds.width > 0 && bounds.height > 0, "inspector_view bounds must be populated");
+    assert!(max0 >= 2, "short Inspector must overflow enough to test intermediate scroll: max={max0}");
+    assert_eq!(scroll0, 0);
+    insp_app.on_key_event(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(insp_app.inspector_scroll, 1, "Alt+Down must step smoothly to offset 1");
+    insp_app.on_key_event(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(insp_app.inspector_scroll, 2, "Alt+Down must step smoothly to offset 2");
+    insp_app.on_key_event(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(insp_app.inspector_scroll, 1, "Alt+Up must step smoothly back to offset 1");
+
+    // 8. OC3-B8: DoctorSheet counts and filters Unknown separately from Warn.
+    let mut doc_sheet = DoctorSheet::from_checks(
+        "alice",
+        vec![
+            DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "pass_check",
+                state: DoctorState::Pass,
+                detail: Some("ok".into()),
+            }),
+            DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "warn_check",
+                state: DoctorState::Warn,
+                detail: Some("advisory".into()),
+            }),
+            DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "unk_check",
+                state: DoctorState::Unknown,
+                detail: Some("needs root".into()),
+            }),
+        ],
+    );
+    assert_eq!(doc_sheet.counts(), (1, 1, 0, 1, 0));
+    doc_sheet.set_filter(DoctorFilter::Warn);
+    assert_eq!(doc_sheet.filtered_indices(), vec![1]);
+    doc_sheet.set_filter(DoctorFilter::Unknown);
+    assert_eq!(doc_sheet.filtered_indices(), vec![2]);
+
+    // 9. OC3-B9: Sheet scroll offsets normalize against reduced max_scroll after resize.
+    let mut sr_sheet = SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "~/r.txt".into(),
+        copy_path: None,
+        notice: "ok".into(),
+        after_report: "share".into(),
+        durability_warning: None,
+        preview_lines: (0..40).map(|i| format!("line {i}")).collect(),
+    });
+    sr_sheet.max_scroll.set(20);
+    sr_sheet.scroll = 20;
+    // Simulate viewport enlargement reducing max_scroll to 5.
+    sr_sheet.max_scroll.set(5);
+    sr_sheet.scroll_by(-1);
+    assert_eq!(
+        sr_sheet.scroll, 4,
+        "single upward scroll after enlargement must decrement from clamped max (5 -> 4)"
+    );
+
+    let mut doc_resize = DoctorSheet::from_checks("alice", vec![]);
+    doc_resize.detail_max_scroll.set(12);
+    doc_resize.detail_scroll = 12;
+    doc_resize.detail_max_scroll.set(3);
+    doc_resize.scroll_detail_by(-1);
+    assert_eq!(doc_resize.detail_scroll, 2);
+
+    // 10. OC3-B12: Failed Suspend::Uninstall keeps TUI open with error; success sets quit = true.
+    let mut fail_uninst = test_app();
+    fail_uninst.mock_sudo_status = Some(Box::new(|_| Ok(std::process::ExitStatus::from_raw(256))));
+    fail_uninst.run_suspended_action(Suspend::Uninstall);
+    assert!(
+        !fail_uninst.quit,
+        "failed uninstall must keep TUI open so user sees error modal"
+    );
+    assert!(fail_uninst.error.is_some());
+    drain_loads(&mut fail_uninst);
+    wait_live_done(&mut fail_uninst);
+
+    let mut ok_uninst = test_app();
+    ok_uninst.mock_sudo_status = Some(Box::new(|_| Ok(std::process::ExitStatus::from_raw(0))));
+    ok_uninst.run_suspended_action(Suspend::Uninstall);
+    assert!(ok_uninst.quit, "successful uninstall must set quit = true");
+    drain_loads(&mut ok_uninst);
+    wait_live_done(&mut ok_uninst);
+
+    // 11. VM2-B12: Wallet labels align at 12 cols and Advanced toast fits cleanly without clipping.
+    let mut wallet_app = visual_fixture(SC_KEYRING);
+    wallet_app.keyring_armed = Some(true);
+    let wallet_text = draw_text_at(&wallet_app, 120, 34);
+    assert!(wallet_text.contains("  state     "), "{wallet_text}");
+    assert!(wallet_text.contains("  sealed    "), "{wallet_text}");
+    assert!(wallet_text.contains("  PCR check "), "{wallet_text}");
+    assert!(wallet_text.contains("  TPM       "), "{wallet_text}");
+    assert!(wallet_text.contains("  binding   "), "{wallet_text}");
+
+    let mut mode_app = test_app();
+    mode_app.set_advanced(true, false);
+    let toast_msg = &mode_app.toasts.back().expect("mode toast").message;
+    assert!(
+        toast_msg.len() <= 50,
+        "Advanced-mode toast must fit comfortably without clipping: {toast_msg:?}"
+    );
+
+    // 12. Security review M7/M8: newer daemon SettingsSnapshot wins over stale PreferencesState override;
+    //     compact strip expansion scopes strictly to the current screen's flag.
+    let mut ov_app = camera_controls_app();
+    let t_old = ov_app.now();
+    let t_new = t_old + Duration::from_secs(5);
+    ov_app.preferences = Some(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+        privileged_face_consent: Some(true),
+        enforce_biopolicy: Some(true),
+        consent_overridden: false,
+        biopolicy_overridden: true,
+        forbid_external_cameras: Some(false),
+    });
+    ov_app.preferences_observed_at = Some(t_old);
+    ov_app.settings_observed_at = Some(t_new);
+    ov_app.settings_origin = Some(irlume_common::client::SettingsOrigin::Daemon);
+    let bio_obs = ov_app.setting_observation(irlume_common::settings::SettingKey::EnforceBiopolicy);
+    assert_eq!(
+        ov_app.daemon_env_override(irlume_common::settings::SettingKey::EnforceBiopolicy, &bio_obs),
+        None,
+        "strictly newer daemon SettingsSnapshot must not be overridden by stale PreferencesState"
+    );
+
+    ov_app.screen = SC_CAMERA_CONTROLS;
+    ov_app.cam_ctrl_details_expanded = false;
+    ov_app.settings_details_expanded = true;
+    let narrow_cam = draw_text_at(&ov_app, 80, 24);
+    assert!(
+        !narrow_cam.contains("CLI: sudo irlume config"),
+        "SC_SETTINGS expansion flag must not expand SC_CAMERA_CONTROLS compact strip:\n{narrow_cam}"
+    );
+
+    // 13. Overview Inspector Profiles fallback matches DaemonReach::Starting and AccessDenied.
+    let mut reach_app = test_app();
+    reach_app.daemon_up = false;
+    reach_app.profiles_loaded = false;
+    reach_app.profiles_load = None;
+    reach_app.advanced = true;
+    reach_app.recompute_visible();
+
+    reach_app.daemon_reach = crate::commands::DaemonReach::Starting;
+    let starting_text = draw_text_at(&reach_app, 130, 36);
+    assert!(
+        starting_text.contains("unknown (daemon starting)"),
+        "Starting daemon must show matching Profiles fallback:\n{starting_text}"
+    );
+
+    reach_app.daemon_reach = crate::commands::DaemonReach::AccessDenied;
+    let denied_text = draw_text_at(&reach_app, 130, 36);
+    assert!(
+        denied_text.contains("unknown (access denied)"),
+        "AccessDenied daemon must show matching Profiles fallback:\n{denied_text}"
+    );
+
+    // 14. Settings Inspector scroll resets to 0 on `f` tab switch, inline filter, right-click, and scrollbar click.
+    let mut reset_app = camera_controls_app();
+    reset_app.screen = SC_CAMERA_CONTROLS;
+    reset_app.inspector_scroll = 4;
+    reset_app.on_key(KeyCode::Char('f'));
+    assert_eq!(reset_app.inspector_scroll, 0, "'f' on Camera Controls must reset inspector_scroll");
+
+    reset_app.screen = SC_SETTINGS;
+    reset_app.inspector_scroll = 4;
+    reset_app.on_key(KeyCode::Char('f'));
+    assert_eq!(reset_app.inspector_scroll, 0, "'f' on Preferences must reset inspector_scroll");
+
+    reset_app.screen = SC_CAMERA_CONTROLS;
+    reset_app.cam_ctrl_tab = CameraControlsTab::All;
+    reset_app.inspector_scroll = 4;
+    reset_app.open_filter_bar();
+    reset_app.on_key(KeyCode::Char('i'));
+    assert_eq!(reset_app.inspector_scroll, 0, "inline filter change must reset inspector_scroll");
+    reset_app.clear_filter_bar();
+
+    let cam_area = Rect::new(0, 0, 120, 24);
+    reset_app.cam_ctrl_sel = 0;
+    let _ = draw_text_at(&reset_app, cam_area.width, cam_area.height);
+    let second_row_hit = reset_app
+        .setting_row_hits
+        .borrow()
+        .iter()
+        .find(|(_, _, idx)| *idx == 1)
+        .map(|(rect, _, _)| *rect)
+        .expect("second camera control row hit");
+    reset_app.inspector_scroll = 4;
+    reset_app.on_right_click(second_row_hit.x, second_row_hit.y, cam_area);
+    assert_eq!(reset_app.cam_ctrl_sel, 1);
+    assert_eq!(
+        reset_app.inspector_scroll, 0,
+        "right-clicking another setting must reset inspector_scroll"
+    );
+    reset_app.context_menu = None;
+
+    let sb_click = reset_app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| {
+            matches!(click, Click::ScrollCameraControls(pos) if *pos != reset_app.cam_ctrl_sel)
+                .then_some(*rect)
+        })
+        .expect("Camera Controls scrollbar click target");
+    reset_app.inspector_scroll = 4;
+    reset_app.on_click(sb_click.x, sb_click.y, cam_area);
+    assert_eq!(
+        reset_app.inspector_scroll, 0,
+        "Camera Controls scrollbar jump to another setting must reset inspector_scroll"
+    );
+
+    // 15. Wide overflowing Diagnostics preserves single-line fix tags without double-wrapping.
+    let mut diag_app = live_test_app();
+    diag_app.advanced = true;
+    diag_app.recompute_visible();
+    diag_app.screen = SC_REPAIR;
+    diag_app.repair = (0..18)
+        .map(|i| Check {
+            label: format!("Check {i:02}"),
+            sev: Sev::Warn,
+            detail: "long diagnostic detail text that reaches right up to the available row width"
+                .into(),
+            fix: Fix::Root(RootFix::RestartDaemon),
+        })
+        .collect();
+    let diag_text = draw_text_at(&diag_app, 120, 24);
+    assert!(
+        diag_text
+            .lines()
+            .any(|l| l.contains("Check 00") && l.contains("[ Fix (sudo) ]")),
+        "wide overflowing Diagnostics check row must keep fix tag on a single line:\n{diag_text}"
+    );
+
+    // 16. Narrow short Faces (74x8) still renders the short account-sharing fact line even when tips overflow.
+    let mut short_faces = test_app();
+    short_faces.daemon_up = true;
+    short_faces.profiles_loaded = true;
+    short_faces.profiles = vec![profile("Alice", &["s1"])];
+    let short_area = Rect::new(0, 0, 74, 8);
+    let mut short_term =
+        Terminal::new(TestBackend::new(short_area.width, short_area.height)).unwrap();
+    short_term
+        .draw(|f| short_faces.draw_profiles(f, short_area))
+        .unwrap();
+    let short_text = rendered(&short_term);
+    assert!(
+        short_text.contains("One profile per person sharing this Linux account (up to 3)."),
+        "short narrow Faces (74x8) must still render account-sharing fact line:\n{short_text}"
     );
 }

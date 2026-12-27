@@ -40,6 +40,24 @@ pub struct Published {
     pub digest: String,
 }
 
+/// Outcome of [`publish_split_reporting`]: either confirmed durable on disk,
+/// or atomically visible in `cameras.conf` via `rename(2)` with an unconfirmed
+/// parent-directory sync (in which case retention and high-water cleanup are
+/// deferred until durability is confirmed).
+#[derive(Debug)]
+pub enum SplitPublishOutcome {
+    /// Both the generation file and `cameras.conf` are durably published.
+    Durable(Published),
+    /// `cameras.conf` is atomically visible to readers, but syncing its parent
+    /// directory failed; post-commit retention was deferred.
+    VisibleNotDurable {
+        /// The generation and digest now visible in `cameras.conf`.
+        published: Published,
+        /// The parent-directory sync error.
+        sync_error: std::io::Error,
+    },
+}
+
 /// Why a publication was refused.
 #[derive(Debug)]
 pub enum PublishError {
@@ -282,27 +300,34 @@ fn split_keys_in(obs: &config::CameraConfObservation) -> Option<(u64, String, Op
     }
 }
 
-fn list_generations(dir: &Path) -> Vec<(u64, PathBuf)> {
+fn list_generations(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(n) = parse_generation_name(name) {
-                    out.push((n, entry.path()));
-                }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(n) = parse_generation_name(name) {
+                out.push((n, entry.path()));
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Delete writer temporaries only. Generations are the retention's job.
 fn sweep_temps(dir: &Path) -> std::io::Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         if entry.file_name().to_str().is_some_and(is_writer_temp) {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -317,12 +342,15 @@ fn sweep_temps(dir: &Path) -> std::io::Result<()> {
 /// generation and everything below it is left for publication-time retention
 /// (the predecessor is only known there).
 fn sweep_dir(dir: &Path, referenced: Option<u64>) -> std::io::Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let mut temps = Vec::new();
     let mut orphans = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -356,9 +384,13 @@ fn sweep_dir(dir: &Path, referenced: Option<u64>) -> std::io::Result<()> {
 }
 
 /// Delete every generation file except `keep` (ADR-0032 §4.1.5). Failures are
-/// harmless and retried at the next publication.
+/// harmless and retried at the next publication, and an incomplete directory
+/// listing skips retention instead of deleting against partial state.
 fn retain_only(dir: &Path, keep: &[u64]) {
-    for (n, path) in list_generations(dir) {
+    let Ok(generations) = list_generations(dir) else {
+        return;
+    };
+    for (n, path) in generations {
         if !keep.contains(&n) {
             let _ = std::fs::remove_file(path);
         }
@@ -407,11 +439,46 @@ pub fn sweep_split_artifacts() -> std::io::Result<()> {
 ///
 /// # Errors
 /// [`PublishError`] when `cameras.conf` is unreadable or malformed, the
-/// records violate the schema, or an I/O step fails.
+/// records violate the schema, or an I/O step fails (including an unconfirmed
+/// parent-directory sync). Callers that need to distinguish a visible rename
+/// with an unconfirmed directory sync from a pre-rename refusal should call
+/// [`publish_split_reporting`].
 pub fn publish_split(
     records: &[AuthorizationRecord],
     selected: Option<&SplitPairKey>,
 ) -> Result<Published, PublishError> {
+    match publish_split_reporting(records, selected)? {
+        SplitPublishOutcome::Durable(published) => Ok(published),
+        SplitPublishOutcome::VisibleNotDurable { sync_error, .. } => {
+            Err(PublishError::Io(sync_error))
+        }
+    }
+}
+
+/// Publish one coherent generation + selection state (ADR-0032 §4.1.3),
+/// preserving the distinction between a confirmed durable publish and a
+/// post-rename directory-sync failure.
+///
+/// When `cameras.conf` becomes atomically visible via `rename(2)` but syncing
+/// its parent directory fails, post-commit retention and `.high-water` removal
+/// are deferred until a subsequent durable publish confirms durability.
+///
+/// # Errors
+/// [`PublishError`] when `cameras.conf` is unreadable or malformed, the
+/// records violate the schema, or any step before `cameras.conf` becomes
+/// visible fails.
+pub fn publish_split_reporting(
+    records: &[AuthorizationRecord],
+    selected: Option<&SplitPairKey>,
+) -> Result<SplitPublishOutcome, PublishError> {
+    publish_split_with(records, selected, config::publish_kv_changes_reporting)
+}
+
+fn publish_split_with(
+    records: &[AuthorizationRecord],
+    selected: Option<&SplitPairKey>,
+    publish_kv: impl FnOnce(&str, &[(&str, &str)], &[&str]) -> std::io::Result<crate::AtomicWrite>,
+) -> Result<SplitPublishOutcome, PublishError> {
     let _guard = config::lock_exclusive(config::CAMERAS_CONF).map_err(PublishError::Io)?;
     let obs = config::observe_camera_conf();
     if matches!(
@@ -446,6 +513,7 @@ pub fn publish_split(
             return Err(PublishError::Schema(SchemaError::InvalidField));
         }
     }
+    let generations = list_generations(&dir).map_err(PublishError::Io)?;
     if records.is_empty() {
         // Removal of the last record drops the split keys entirely; the just
         // de-referenced generation counts as the predecessor and is kept.
@@ -454,9 +522,9 @@ pub fn publish_split(
         // generation number can ever be reused (ADR-0032 §4.1.3, §4.1.5).
         let high_water = read_high_water(&dir)?;
         let keep: Vec<u64> = predecessor.into_iter().collect();
-        let dropped_max = list_generations(&dir)
-            .into_iter()
-            .map(|(n, _)| n)
+        let dropped_max = generations
+            .iter()
+            .map(|(n, _)| *n)
             .filter(|n| !keep.contains(n))
             .max();
         if let Some(dropped) = dropped_max {
@@ -470,21 +538,32 @@ pub fn publish_split(
             )
             .map_err(PublishError::Io)?;
         }
-        config::publish_kv_changes(
+        let outcome = publish_kv(
             config::CAMERAS_CONF,
             &[],
             &["split_generation", "split_digest", "split_pair"],
         )
         .map_err(PublishError::Io)?;
-        retain_only(&dir, &keep);
-        return Ok(Published {
+        let published = Published {
             generation: predecessor.unwrap_or_default(),
             digest: String::new(),
-        });
+        };
+        return match outcome {
+            crate::AtomicWrite::Durable => {
+                retain_only(&dir, &keep);
+                Ok(SplitPublishOutcome::Durable(published))
+            }
+            crate::AtomicWrite::VisibleNotDurable(sync_error) => {
+                Ok(SplitPublishOutcome::VisibleNotDurable {
+                    published,
+                    sync_error,
+                })
+            }
+        };
     }
 
     let high_water = read_high_water(&dir)?;
-    let highest = list_generations(&dir).into_iter().map(|(n, _)| n).max();
+    let highest = generations.iter().map(|(n, _)| *n).max();
     let n = highest
         .into_iter()
         .chain(predecessor)
@@ -514,23 +593,34 @@ pub fn publish_split(
     } else {
         &[]
     };
-    config::publish_kv_changes(config::CAMERAS_CONF, &set, remove).map_err(PublishError::Io)?;
-    let mut keep = vec![n];
-    if let Some(p) = predecessor {
-        if p != n {
-            keep.push(p);
-        }
-    }
-    retain_only(&dir, &keep);
-    if high_water.is_some_and(|hw| n > hw) {
-        // Now that `n` (> high_water) is durably referenced in `cameras.conf`
-        // and present on disk, the temporary high-water floor is superseded.
-        let _ = std::fs::remove_file(dir.join(HIGH_WATER_FILE));
-    }
-    Ok(Published {
+    let outcome = publish_kv(config::CAMERAS_CONF, &set, remove).map_err(PublishError::Io)?;
+    let published = Published {
         generation: n,
         digest,
-    })
+    };
+    match outcome {
+        crate::AtomicWrite::Durable => {
+            let mut keep = vec![n];
+            if let Some(p) = predecessor {
+                if p != n {
+                    keep.push(p);
+                }
+            }
+            retain_only(&dir, &keep);
+            if high_water.is_some_and(|hw| n > hw) {
+                // Now that `n` (> high_water) is durably referenced in `cameras.conf`
+                // and present on disk, the temporary high-water floor is superseded.
+                let _ = std::fs::remove_file(dir.join(HIGH_WATER_FILE));
+            }
+            Ok(SplitPublishOutcome::Durable(published))
+        }
+        crate::AtomicWrite::VisibleNotDurable(sync_error) => {
+            Ok(SplitPublishOutcome::VisibleNotDurable {
+                published,
+                sync_error,
+            })
+        }
+    }
 }
 
 fn record_matches(record: &AuthorizationRecord, key: &SplitPairKey) -> bool {
@@ -816,6 +906,7 @@ mod tests {
         let published = publish_split(&[record("e:5", "f:6")], None).expect("publication");
         assert_eq!(published.generation, 5, "4 must not be reused");
         let names: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -848,6 +939,7 @@ mod tests {
             publish_split(&[record("a:1", "b:2")], None).expect("publication");
         }
         let names: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -859,7 +951,12 @@ mod tests {
     fn the_first_publication_has_no_predecessor() {
         let env = env();
         publish_split(&[record("a:1", "b:2")], None).expect("publication");
-        assert_eq!(list_generations(&env.dir.join(GENERATION_DIR)).len(), 1);
+        assert_eq!(
+            list_generations(&env.dir.join(GENERATION_DIR))
+                .unwrap()
+                .len(),
+            1
+        );
         drop(env);
     }
 
@@ -1563,6 +1660,7 @@ mod tests {
         let published = publish_split(&[record("g:7", "h:8")], None).expect("publication");
         assert_eq!(published.generation, 4);
         let names: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -1587,6 +1685,7 @@ mod tests {
         .unwrap();
         sweep_split_artifacts().expect("sweep");
         let names: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -1652,6 +1751,7 @@ mod tests {
 
         sweep_split_artifacts().expect("start sweep");
         let after_sweep: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -1671,6 +1771,7 @@ mod tests {
             "swept generations 4 and 5 must never be reused"
         );
         let after_publish: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .unwrap()
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -1742,7 +1843,11 @@ mod tests {
         // orphan 4.conf, so its number must be persisted in .high-water first.
         publish_split(&[], None).expect("empty publish");
         let dir = env.dir.join(GENERATION_DIR);
-        let remaining: Vec<u64> = list_generations(&dir).into_iter().map(|(n, _)| n).collect();
+        let remaining: Vec<u64> = list_generations(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(remaining, vec![3], "predecessor 3 stays, orphan 4 dropped");
         assert_eq!(
             std::fs::read_to_string(dir.join(HIGH_WATER_FILE)).unwrap(),
@@ -1771,7 +1876,7 @@ mod tests {
         // Second empty publish has no predecessor in cameras.conf, so it drops
         // 1.conf after recording 1 in .high-water.
         publish_split(&[], None).expect("second empty publish");
-        assert!(list_generations(&dir).is_empty());
+        assert!(list_generations(&dir).unwrap().is_empty());
         assert_eq!(
             std::fs::read_to_string(dir.join(HIGH_WATER_FILE)).unwrap(),
             "1\n"
@@ -1893,6 +1998,61 @@ mod tests {
 
         sweep_split_artifacts().expect("uncontended sweep succeeds");
         assert!(!temp.exists(), "temp file swept once lock is released");
+        drop(env);
+    }
+
+    #[test]
+    fn list_generations_propagates_read_dir_errors_instead_of_returning_empty() {
+        let env = env();
+        let file_not_dir = env.dir.join("not-a-dir");
+        std::fs::write(&file_not_dir, b"blocking").unwrap();
+        let err = list_generations(&file_not_dir)
+            .expect_err("non-directory must fail instead of returning empty");
+        assert_ne!(err.kind(), ErrorKind::NotFound);
+        drop(env);
+    }
+
+    #[test]
+    fn visible_not_durable_split_publish_reports_visibility_and_defers_retention() {
+        let env = env();
+        let dir = env.dir.join(GENERATION_DIR);
+        let first = publish_split(&[record("a:1", "b:2")], None).expect("gen 1");
+        let second = publish_split(&[record("a:1", "b:3")], None).expect("gen 2");
+        assert_eq!(first.generation, 1);
+        assert_eq!(second.generation, 2);
+        // Plant an explicit .high-water floor to confirm VisibleNotDurable
+        // keeps it until a durable commit succeeds.
+        std::fs::write(dir.join(HIGH_WATER_FILE), b"2\n").unwrap();
+
+        let outcome = publish_split_with(&[record("a:1", "b:4")], None, |file, set, remove| {
+            // Perform the actual atomic rename, then report sync failure.
+            config::publish_kv_changes(file, set, remove)?;
+            Ok(crate::AtomicWrite::VisibleNotDurable(
+                std::io::Error::other("simulated parent fsync error"),
+            ))
+        })
+        .expect("VisibleNotDurable must not be reported as a refusal");
+
+        match outcome {
+            SplitPublishOutcome::VisibleNotDurable {
+                published,
+                sync_error,
+            } => {
+                assert_eq!(published.generation, 3);
+                assert!(sync_error
+                    .to_string()
+                    .contains("simulated parent fsync error"));
+            }
+            SplitPublishOutcome::Durable(_) => panic!("expected VisibleNotDurable"),
+        }
+        // Readers observe generation 3 already, while gen 1 and .high-water
+        // stay on disk because retention was deferred.
+        assert!(matches!(
+            read_split(),
+            SplitReadState::Valid { generation: 3, .. }
+        ));
+        assert!(dir.join(generation_name(1)).exists());
+        assert!(dir.join(HIGH_WATER_FILE).exists());
         drop(env);
     }
 }

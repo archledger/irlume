@@ -4,8 +4,8 @@
 //! In-TUI interactive Full Diagnostics inspector sheet (`DoctorSheet`).
 //!
 //! Elevates Diagnostics `[d]` off-thread via `doctor_report::Mode::Collect`
-//! without leaving the alternate screen. Supports `All` / `Fail` / `Warn`
-//! filter chips, keyboard + mouse-wheel scrolling, expandable check diagnosis
+//! without leaving the alternate screen. Supports `All` / `Fail` / `Warn` /
+//! `Unknown` filter chips, keyboard + mouse-wheel scrolling, expandable check diagnosis
 //! & remediation, and gated OSC 52 copy of suggested fix commands.
 
 use super::super::*;
@@ -23,16 +23,18 @@ pub(in crate::tui) enum DoctorFilter {
     All,
     Fail,
     Warn,
+    Unknown,
 }
 
 impl DoctorFilter {
-    pub(in crate::tui) const ALL: [Self; 3] = [Self::All, Self::Fail, Self::Warn];
+    pub(in crate::tui) const ALL: [Self; 4] = [Self::All, Self::Fail, Self::Warn, Self::Unknown];
 
     pub(in crate::tui) const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Fail => "Fail",
             Self::Warn => "Warn",
+            Self::Unknown => "Unknown",
         }
     }
 
@@ -40,15 +42,17 @@ impl DoctorFilter {
         match self {
             Self::All => Self::Fail,
             Self::Fail => Self::Warn,
-            Self::Warn => Self::All,
+            Self::Warn => Self::Unknown,
+            Self::Unknown => Self::All,
         }
     }
 
     pub(in crate::tui) const fn prev(self) -> Self {
         match self {
-            Self::All => Self::Warn,
+            Self::All => Self::Unknown,
             Self::Fail => Self::All,
             Self::Warn => Self::Fail,
+            Self::Unknown => Self::Warn,
         }
     }
 }
@@ -90,19 +94,67 @@ impl DoctorCheckRow {
     }
 }
 
-fn is_safe_cli_fix(candidate: &str) -> bool {
-    let has_shell_meta = candidate.chars().any(|c| {
-        matches!(
-            c,
-            '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '(' | ')' | '\'' | '"' | '\\'
-        )
-    });
-    !has_shell_meta
+fn has_shell_metacharacters(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '<' | '>'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '`'
+                    | '$'
+                    | '\n'
+                    | '\r'
+                    | '('
+                    | ')'
+                    | '\''
+                    | '"'
+                    | '\\'
+            )
+    })
+}
+
+pub(in crate::tui) fn is_safe_cli_fix(candidate: &str) -> bool {
+    !has_shell_metacharacters(candidate)
         && (candidate.starts_with("irlume ")
             || candidate.starts_with("sudo ")
             || candidate.starts_with("systemctl ")
             || candidate.starts_with("journalctl ")
             || candidate.starts_with("faillock "))
+}
+
+/// Extract a strictly safe, copyable CLI command from a `Fix::Manual` advisory.
+///
+/// Rejects prose-only strings and any input containing shell metacharacters,
+/// backticks, or newlines (so English warnings citing destructive commands in
+/// backticks are never extracted as runnable fixes).
+pub(in crate::tui) fn extract_manual_cli_fix(text: &str) -> Option<String> {
+    if has_shell_metacharacters(text) {
+        return None;
+    }
+    let trimmed = text.trim();
+    if is_safe_cli_fix(trimmed) {
+        return Some(printable(trimmed));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [
+        "fix:",
+        "clear it:",
+        "enable it:",
+        "enforce it:",
+        "re-wire with:",
+        "restore the packaged build with:",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let candidate = trimmed[pos + marker.len()..].trim().trim_end_matches('.');
+            if is_safe_cli_fix(candidate) {
+                return Some(printable(candidate));
+            }
+        }
+    }
+    None
 }
 
 /// Extract a share-safe suggested CLI fix command from a doctor check's detail
@@ -530,9 +582,8 @@ impl DoctorSheet {
             .filter(|(_, row)| match self.filter {
                 DoctorFilter::All => true,
                 DoctorFilter::Fail => row.state == DoctorState::Fail,
-                DoctorFilter::Warn => {
-                    matches!(row.state, DoctorState::Warn | DoctorState::Unknown)
-                }
+                DoctorFilter::Warn => row.state == DoctorState::Warn,
+                DoctorFilter::Unknown => row.state == DoctorState::Unknown,
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -639,29 +690,32 @@ impl DoctorSheet {
 
     pub(in crate::tui) fn scroll_detail_by(&mut self, delta: isize) {
         let max = self.detail_max_scroll.get();
+        let cur = self.detail_scroll.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-            self.detail_scroll = self.detail_scroll.saturating_sub(step);
+            self.detail_scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
-            self.detail_scroll = self.detail_scroll.saturating_add(step).min(max);
+            self.detail_scroll = cur.saturating_add(step).min(max);
         }
     }
 
-    pub(in crate::tui) fn counts(&self) -> (usize, usize, usize, usize) {
+    pub(in crate::tui) fn counts(&self) -> (usize, usize, usize, usize, usize) {
         let mut pass = 0;
         let mut fail = 0;
         let mut warn = 0;
+        let mut unknown = 0;
         let mut info = 0;
         for row in &self.checks {
             match row.state {
                 DoctorState::Pass => pass += 1,
                 DoctorState::Fail => fail += 1,
-                DoctorState::Warn | DoctorState::Unknown => warn += 1,
+                DoctorState::Warn => warn += 1,
+                DoctorState::Unknown => unknown += 1,
                 DoctorState::Info => info += 1,
             }
         }
-        (pass, warn, fail, info)
+        (pass, warn, fail, unknown, info)
     }
 }
 
@@ -830,6 +884,11 @@ impl App {
                     sheet.set_filter(DoctorFilter::Warn);
                 }
             }
+            KeyCode::Char('4') => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.set_filter(DoctorFilter::Unknown);
+                }
+            }
             KeyCode::Char('y') => {
                 let cmd = self
                     .doctor_sheet
@@ -874,7 +933,7 @@ impl App {
             return;
         }
         let theme = th();
-        let (pass, warn, fail, info) = sheet.counts();
+        let (pass, warn, fail, unknown, info) = sheet.counts();
         let show_detail = sheet.expanded || inner.height >= 14;
         let detail_h = if show_detail {
             if sheet.expanded {
@@ -894,7 +953,7 @@ impl App {
         ])
         .areas(inner);
 
-        // Filter chips row (`All` / `Fail` / `Warn`).
+        // Filter chips row (`All` / `Fail` / `Warn` / `Unknown`).
         let mut chip_x = chip_row.x;
         let mut chip_spans = Vec::new();
         for (idx, filter) in DoctorFilter::ALL.iter().copied().enumerate() {
@@ -902,6 +961,7 @@ impl App {
                 DoctorFilter::All => sheet.checks.len(),
                 DoctorFilter::Fail => fail,
                 DoctorFilter::Warn => warn,
+                DoctorFilter::Unknown => unknown,
             };
             let text = format!(" {}: {} ({count}) ", idx + 1, filter.label());
             let w = u16::try_from(Line::raw(text.as_str()).width()).unwrap_or(10);
@@ -913,11 +973,11 @@ impl App {
             );
             let active = sheet.filter == filter;
             let style = if active {
-                selected_style()
+                theme.pill_active_style()
             } else if self.is_hovered(chip_rect) {
-                hover_style()
+                theme.chrome_pill_hover_style()
             } else {
-                theme.muted_style()
+                theme.pill_inactive_style()
             };
             if chip_rect.width > 0 {
                 self.hit(chip_rect, Click::DoctorFilter(filter));
@@ -945,15 +1005,23 @@ impl App {
                 Style::new().fg(theme.err),
             ))
         } else {
-            Line::from(vec![
+            let mut summary_spans = vec![
                 Span::styled(format!("{pass} pass"), Style::new().fg(theme.ok)),
                 Span::raw("  "),
                 Span::styled(format!("{warn} warn"), Style::new().fg(theme.warn)),
                 Span::raw("  "),
                 Span::styled(format!("{fail} fail"), Style::new().fg(theme.err)),
-                Span::raw("  "),
-                Span::styled(format!("{info} info"), theme.muted_style()),
-            ])
+            ];
+            if unknown > 0 {
+                summary_spans.push(Span::raw("  "));
+                summary_spans.push(Span::styled(
+                    format!("{unknown} unknown"),
+                    Style::new().fg(theme.warn),
+                ));
+            }
+            summary_spans.push(Span::raw("  "));
+            summary_spans.push(Span::styled(format!("{info} info"), theme.muted_style()));
+            Line::from(summary_spans)
         };
         f.render_widget(Paragraph::new(summary_line), summary_row);
 
@@ -986,9 +1054,9 @@ impl App {
         } else {
             let max_off = filtered.len().saturating_sub(list_h);
             let offset = sheet.sync_scroll_for_height(filtered.len(), list_h);
-            let show_bar = max_off > 0 && list_area.width > 4;
+            let show_bar = max_off > 0 && list_area.width > 5;
             let text_w = usize::from(if show_bar {
-                list_area.width.saturating_sub(1)
+                list_area.width.saturating_sub(2)
             } else {
                 list_area.width
             });
@@ -1051,7 +1119,7 @@ impl App {
                     .track_symbol(Some("│"))
                     .thumb_symbol("█")
                     .thumb_style(Style::new().fg(theme.accent))
-                    .track_style(Style::new().dim());
+                    .track_style(theme.muted_style());
                 f.render_stateful_widget(bar, track, &mut sb);
                 self.register_drag(
                     track,
@@ -1088,10 +1156,12 @@ impl App {
                         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let body = sel
-                    .detail
-                    .as_deref()
-                    .unwrap_or("No additional details reported.");
+                let body = sel.detail.as_deref().unwrap_or(match sel.state {
+                    DoctorState::Unknown => {
+                        "Observation unavailable (may require administrator privileges or a running daemon)."
+                    }
+                    _ => "No additional details reported.",
+                });
                 dlines.push(Line::raw(body.to_string()));
                 if let Some(cmd) = &sel.fix_command {
                     dlines.push(Line::from(vec![
@@ -1110,9 +1180,9 @@ impl App {
             let detail_p = Paragraph::new(dlines).wrap(Wrap { trim: false });
             let full_h =
                 u16::try_from(detail_p.line_count(d_inner_probe.width.max(1))).unwrap_or(u16::MAX);
-            let needs_sb = full_h > d_inner_probe.height && d_inner_probe.width > 2;
+            let needs_sb = full_h > d_inner_probe.height && d_inner_probe.width > 4;
             let text_w = if needs_sb {
-                d_inner_probe.width.saturating_sub(1).max(1)
+                d_inner_probe.width.saturating_sub(2).max(1)
             } else {
                 d_inner_probe.width.max(1)
             };
@@ -1160,9 +1230,9 @@ impl App {
         }
 
         // Footer bar.
-        const FOOTER_FULL: &str = "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close";
+        const FOOTER_FULL: &str = "↑↓ select · Enter expand · Alt+↑↓ detail · 1-4 filter · y copy fix · r re-run · Esc close";
         const FOOTER_COMPACT: &str =
-            "↑↓ select · Enter expand · 1-3 filter · y copy · r re-run · Esc close";
+            "↑↓ select · Enter expand · 1-4 filter · y copy · r re-run · Esc close";
         let footer_text = if usize::from(footer_row.width) >= FOOTER_FULL.chars().count() {
             FOOTER_FULL
         } else {

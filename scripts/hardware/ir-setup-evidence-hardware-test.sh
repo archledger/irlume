@@ -41,6 +41,7 @@ ORT=${ORT_DYLIB_PATH:-$(systemctl cat irlumed 2>/dev/null |
     sed -n 's/^Environment="\?ORT_DYLIB_PATH=\([^"]*\)"\?$/\1/p' | head -1)}
 
 daemon_pid=""
+packaged_was_active=""
 unit=""
 control_needs_restore=no
 initial_cur=""
@@ -127,7 +128,7 @@ cleanup() {
             *) echo "refusing to remove unexpected state path $STATE" >&2; cleanup_status=1 ;;
         esac
     fi
-    if [ "$cleanup_status" -eq 0 ] && [ "$packaged_was_active" = active ]; then
+    if [ "$cleanup_status" -eq 0 ] && [ "${packaged_was_active:-}" = active ]; then
         if systemctl start irlumed && systemctl is-active --quiet irlumed; then
             echo "  (packaged irlumed: active)"
         else
@@ -156,7 +157,47 @@ trap 'exit 143' TERM HUP
 [ -e "$IR" ] && [ -e "$RGB" ] || { echo "refusing: camera node is absent"; exit 2; }
 case "$CLASS" in transition|device-default|no-xu) ;; *) echo "unknown class: $CLASS"; exit 2 ;; esac
 
-mkdir -p "$LOCKS"
+prepare_private_dir() {
+    local dir="$1" label="${2:-private directory}" mode owner expected_uid
+    expected_uid="$(id -u)" || {
+        echo "refusing: failed to determine effective uid for $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+        echo "refusing: $label $dir is not a real directory" >&2
+        return 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        mkdir -m 0700 "$dir" || {
+            echo "refusing: failed to create $label $dir" >&2
+            return 1
+        }
+    fi
+    chmod 0700 "$dir" || {
+        echo "refusing: failed to tighten permissions on $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo "refusing: $label $dir is not a real directory after setup" >&2
+        return 1
+    fi
+    mode="$(stat -c %a "$dir")" || {
+        echo "refusing: failed to stat $label $dir" >&2
+        return 1
+    }
+    owner="$(stat -c %u "$dir")" || {
+        echo "refusing: failed to stat owner of $label $dir" >&2
+        return 1
+    }
+    if [[ "$mode" != "700" || "$owner" != "$expected_uid" ]]; then
+        echo "refusing: $label $dir has mode $mode owner $owner (expected 700 uid $expected_uid)" >&2
+        return 1
+    fi
+}
+
+prepare_private_dir "$OUT" "transcript directory" || exit 2
+prepare_private_dir "$STATE" "private state directory" || exit 2
+prepare_private_dir "$LOCKS" "emitter lock directory" || exit 2
 if [ -d /var/lib/irlume/models-thirdparty ]; then
     ln -s /var/lib/irlume/models-thirdparty "$STATE/models-thirdparty"
 fi
@@ -173,7 +214,11 @@ start_private() { # tag, metadata-disabled(0|1)
     local tag=$1 no_meta=$2
     local -a extra=()
     stop_private
+    prepare_private_dir "$LOCKS" "emitter lock directory" || return 1
     [ "$no_meta" = 1 ] && extra+=(IRLUME_NO_ILLUM_META=1)
+    if [[ -n "$ORT" ]]; then
+        extra+=(ORT_DYLIB_PATH="$ORT")
+    fi
     env IRLUME_SOCKET="$SOCK" \
         IRLUME_STATE_DIR="$STATE" \
         IRLUME_IR_EMITTER_CONF="$CONF" \
@@ -186,7 +231,7 @@ start_private() { # tag, metadata-disabled(0|1)
         IRLUME_MODEL="$MODELS/glintr100.onnx" \
         IRLUME_MESH_MODEL="$MODELS/face_landmark.onnx" \
         IRLUME_BLAZE_MODEL="$MODELS/blaze_face_short_range.onnx" \
-        ${ORT:+ORT_DYLIB_PATH="$ORT"} "${extra[@]}" \
+        "${extra[@]}" \
         "$DAEMON" >"$OUT/daemon-$tag.log" 2>&1 &
     daemon_pid=$!
     for _ in $(seq 1 1800); do

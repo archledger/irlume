@@ -4345,3 +4345,49 @@ fn disarm_request_does_not_fall_back_to_legacy_delete() {
     assert!(error.contains("newer irlumed"), "{error}");
     assert_eq!(run.forgets, ["DisarmKeyring testuser"]);
 }
+
+#[test]
+fn decode_os_args_rejects_non_utf8_and_machine_route_skips_option_values() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // Non-UTF-8 argument returns Err with machine-output detection preserved.
+    let (cmd, _lossy) = super::decode_os_args(vec![
+        OsString::from("login"),
+        OsString::from("status"),
+        OsString::from("--json"),
+        OsString::from_vec(vec![b'a', 0xff]),
+    ])
+    .expect_err("invalid UTF-8 must error, never panic");
+    assert_eq!(cmd, Some("login.status"));
+
+    // Option values matching subcommand names must not hijack Machine API routing.
+    let args: Vec<String> = ["login", "verify", "--transaction-id", "plan", "--json"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let (cmd, _) = super::machine_route(&args).expect("should route to login.verify");
+    assert_eq!(cmd, "login.verify");
+
+    let args2: Vec<String> = ["login", "rollback", "--transaction-id", "status", "--json"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let (cmd2, _) = super::machine_route(&args2).expect("should route to login.rollback");
+    assert_eq!(cmd2, "login.rollback");
+
+    // `--json` after `--` is positional, not a Machine API flag.
+    let after_dd: Vec<String> = ["status", "--", "--json"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    assert!(super::machine_route(&after_dd).is_none());
+
+    // Missing value before `--json` still routes to Machine API so JSON usage-error fires.
+    let missing_val: Vec<String> = ["profiles", "list", "--user", "--json"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let (cmd3, _) = super::machine_route(&missing_val).expect("should route to profiles.list");
+    assert_eq!(cmd3, "profiles.list");
+}

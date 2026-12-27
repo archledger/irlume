@@ -819,6 +819,7 @@ APPARMOR_RUNTIME_RULES=(
   "/dev/tpmrm[0-9] rw,"
   "/dev/tpm[0-9] rw,"
   "/run/lock/irlume/tpm-raw-conversation rw,"
+  "/run/lock/irlume/.tpm-raw-conversation.tmp-[0-9]*-[0-9]* rw,"
   # The camera gate for a non-root account reads logind's seat state; a
   # profile without these refuses every non-root capture.
   "/run/systemd/seats/ r,"
@@ -843,6 +844,16 @@ APPARMOR_RUNTIME_RULES=(
   "/var/cache/ r,"
   "/var/cache/irlume/ rw,"
   "/var/cache/irlume/** rwk,"
+  # Verified O_PATH/fstat GNOME keyring backend detection (kwallet.rs):
+  # strictly read-only directory walk and leaf stat on the three fixed markers.
+  "/home/ r,"
+  "/home/*/ r,"
+  "/home/*/.local/ r,"
+  "/home/*/.local/share/ r,"
+  "/home/*/.local/share/keyrings/ r,"
+  "/home/*/.local/share/keyrings/login.keyring r,"
+  "/home/*/.local/share/keyrings/login.keyring.migrated r,"
+  "/home/*/.local/share/keyrings/v1/ r,"
 )
 APPARMOR_DBUS_RULES=(
   "dbus (send) bus=system path=/org/freedesktop/login1 interface=org.freedesktop.DBus.Properties member=Get peer=(name=org.freedesktop.login1),"

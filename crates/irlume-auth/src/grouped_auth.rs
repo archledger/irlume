@@ -1169,10 +1169,10 @@ impl Engine {
             // The whole sequential RGB batch is the capture: reported at its
             // endpoint whether or not it succeeded, so the sequential envelope
             // covers this no-IR route's production batch (#1147).
-            emit_trace_stage_ms(
+            emit_batch_phase(
                 diagnostics,
-                irlume_common::diagnostics::TraceStage::SequentialRgbSample,
-                started.elapsed().as_millis(),
+                irlume_camera::SequentialBatchPhase::RgbSample,
+                started.elapsed(),
             );
             let frames = frames.map_err(Err)?;
             irlume_common::dlog!(
@@ -1300,10 +1300,10 @@ impl Engine {
         if frames.is_ok() {
             self.arm_finalization();
         }
-        emit_trace_stage_ms(
+        emit_batch_phase(
             diagnostics,
-            irlume_common::diagnostics::TraceStage::SequentialRgbSample,
-            started.elapsed().as_millis(),
+            irlume_camera::SequentialBatchPhase::RgbSample,
+            started.elapsed(),
         );
         let frames = frames.map_err(Err)?;
         irlume_common::dlog!(

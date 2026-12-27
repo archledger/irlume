@@ -115,6 +115,34 @@ fn fsync_dir(dir: &Path) -> Result<(), CommitError> {
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_WRITE_TARGET: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn ensure_no_intent_journal(intent_path: &Path) -> Result<(), CommitError> {
+    match std::fs::symlink_metadata(intent_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(CommitError::Io(
+            "unresolved secondary commit journal is present; resolve it before publishing".into(),
+        )),
+        Err(error) => Err(CommitError::Io(format!(
+            "could not inspect secondary commit journal: {error}"
+        ))),
+    }
+}
+
+fn optional_file_digest(path: &Path) -> Result<Option<String>, CommitError> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            Ok(Some(irlume_common::sha256_hex(&bytes)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(CommitError::Io(error.to_string())),
+    }
+}
+
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), CommitError> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -125,14 +153,29 @@ fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), CommitError> {
         .mode(0o600)
         .open(&temp)
         .map_err(|e| CommitError::Io(e.to_string()))?;
+    let mut guard = super::StagingFileGuard::new(temp);
+    #[cfg(test)]
+    {
+        let inject_fail = FAIL_WRITE_TARGET.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_deref() == Some(path) {
+                slot.take();
+                true
+            } else {
+                false
+            }
+        });
+        if inject_fail {
+            return Err(CommitError::Io("injected staging write failure".into()));
+        }
+    }
     file.write_all(bytes)
         .map_err(|e| CommitError::Io(e.to_string()))?;
     file.sync_all()
         .map_err(|e| CommitError::Io(e.to_string()))?;
-    std::fs::rename(&temp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        CommitError::Io(e.to_string())
-    })?;
+    drop(file);
+    std::fs::rename(guard.path(), path).map_err(|e| CommitError::Io(e.to_string()))?;
+    guard.disarm();
     fsync_dir(dir)
 }
 
@@ -288,6 +331,8 @@ fn prepare_with_intent_key(
         serde_json::to_vec(&intent).map_err(|e| CommitError::Io(e.to_string()))?,
     );
     let intent_path = intent_path_for(secondary_path);
+    ensure_no_intent_journal(&intent_path)?;
+    let source_secondary_digest = optional_file_digest(secondary_path)?;
     Ok(PreparedSecondaryCommit {
         namespace: crate::backend_enrollment::EnrollmentStore::HYBRID,
         owner: new_store.owner.clone(),
@@ -296,6 +341,7 @@ fn prepare_with_intent_key(
         bytes,
         journal,
         key_context: None,
+        source_secondary_digest,
     })
 }
 
@@ -329,6 +375,7 @@ pub struct PreparedSecondaryCommit {
     bytes: zeroize::Zeroizing<Vec<u8>>,
     journal: zeroize::Zeroizing<Vec<u8>>,
     key_context: Option<(PathBuf, String)>,
+    source_secondary_digest: Option<String>,
 }
 
 impl PreparedSecondaryCommit {
@@ -388,6 +435,8 @@ impl PreparedSecondaryCommit {
                 ));
             }
         }
+        ensure_no_intent_journal(&self.intent_path)
+            .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
         publication(AccountSecondaryPublication {
             commit: self,
             _state: &state,
@@ -400,6 +449,12 @@ impl PreparedSecondaryCommit {
     /// A persistence error may leave an already authorized recoverable intent.
     /// Camera admission must not be rechecked between intent and store writes.
     pub fn publish(self) -> Result<(), CommitError> {
+        ensure_no_intent_journal(&self.intent_path)?;
+        if optional_file_digest(&self.secondary_path)? != self.source_secondary_digest {
+            return Err(CommitError::Io(
+                "secondary store changed after commit preparation".into(),
+            ));
+        }
         durable_write(&self.intent_path, &self.journal)?;
         // Commit point: the durable rename of the new store.
         durable_write(&self.secondary_path, &self.bytes)?;
@@ -1288,8 +1343,7 @@ mod tests {
         fixture.prepare("alice", 1).publish().unwrap();
         let before = std::fs::read(&path).unwrap();
         let prepared = fixture.prepare("alice", 2);
-        let staging = super::super::staging_path(&path, super::super::COMMIT_STAGING_TAG);
-        std::fs::write(&staging, b"block store staging only").unwrap();
+        FAIL_WRITE_TARGET.with(|slot| *slot.borrow_mut() = Some(path.clone()));
         let mut entered = false;
         let result = prepared.with_account_publication("alice", |publication| {
             entered = true;
@@ -1304,7 +1358,17 @@ mod tests {
             intent_path_for(&path).is_file(),
             "already admitted intent must survive error"
         );
-        std::fs::remove_file(staging).unwrap();
+        // The RAII staging guard removed the failed staging file, and unique
+        // per-attempt names prevent same-process recovery from colliding.
+        let leftover_staging: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| super::super::is_staging_file_of(&path, &entry.file_name()))
+            .collect();
+        assert!(
+            leftover_staging.is_empty(),
+            "pre-rename error must remove owned staging file: {leftover_staging:?}"
+        );
         assert_eq!(resolve_commit(&path).unwrap(), CommitResolution::Completed);
         assert_eq!(
             super::super::load_secondary_with_key(&path, Some(&[0x51; 32]))
@@ -1312,6 +1376,52 @@ mod tests {
                 .unwrap()
                 .generation,
             2
+        );
+    }
+
+    #[test]
+    fn account_publication_refuses_unexpected_intent_journal_and_source_drift() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fixture = AccountFixture::new("account-unexpected-journal");
+        let path = super::super::secondary_store_path("alice");
+        fixture.prepare("alice", 1).publish().unwrap();
+
+        // An unexpected intent journal appearing after preparation must block
+        // publication under the final account lock without overwriting it.
+        let prepared = fixture.prepare("alice", 2);
+        let intent_path = intent_path_for(&path);
+        std::fs::write(&intent_path, b"pending-journal-sentinel").unwrap();
+        let mut entered = false;
+        let result = prepared.with_account_publication("alice", |publication| {
+            entered = true;
+            publication.publish().map_err(commit_error)
+        });
+        assert!(
+            !entered,
+            "unexpected intent journal must refuse before callback"
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&intent_path).unwrap(),
+            b"pending-journal-sentinel"
+        );
+        std::fs::remove_file(&intent_path).unwrap();
+
+        // A secondary-store change after preparation must refuse publish().
+        let stale = fixture.prepare("alice", 2);
+        fixture.prepare("alice", 3).publish().unwrap();
+        let result = stale.with_account_publication("alice", |publication| {
+            publication.publish().map_err(commit_error)
+        });
+        assert!(result.is_err(), "stale prepared commit must refuse publish");
+        assert_eq!(
+            super::super::load_secondary_with_key(&path, Some(&[0x51; 32]))
+                .unwrap()
+                .unwrap()
+                .generation,
+            3
         );
     }
 

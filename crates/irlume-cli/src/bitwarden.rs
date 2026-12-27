@@ -163,7 +163,7 @@ fn passwd_home_until(
     deadline: std::time::Instant,
 ) -> std::io::Result<PathBuf> {
     let out = irlume_common::process::output_until(
-        std::process::Command::new(helper).args(["passwd", user]),
+        std::process::Command::new(helper).args(["passwd", "--", user]),
         deadline,
     )?;
     if out.status.success() {
@@ -220,7 +220,7 @@ pub(crate) fn passwd_home(user: &str) -> Option<PathBuf> {
     } else {
         std::process::Command::new(SystemCommand::Getent.basename())
     };
-    let out = cmd.args(["passwd", user]).output().ok()?;
+    let out = cmd.args(["passwd", "--", user]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -506,10 +506,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("irlume-bitwarden-nss-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let helper = dir.join("getent");
-        std::fs::write(&helper, "#!/bin/sh\ncase \"$2\" in\n slow) exec /bin/sleep 5;;\n missing) exit 2;;\n malformed) printf 'garbage\\n';;\n *) printf '%s:x:1000:1000::/srv/relocated:/bin/sh\\n' \"$2\";;\nesac\n").unwrap();
+        std::fs::write(&helper, "#!/bin/sh\n[ \"$1\" = \"passwd\" ] && [ \"$2\" = \"--\" ] || exit 64\ncase \"$3\" in\n slow) exec /bin/sleep 5;;\n missing) exit 2;;\n malformed) printf 'garbage\\n';;\n *) printf '%s:x:1000:1000::/srv/relocated:/bin/sh\\n' \"$3\";;\nesac\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let valid =
             super::passwd_home_until(&helper, "testuser", Instant::now() + Duration::from_secs(1));
+        let leading_dash =
+            super::passwd_home_until(&helper, "-V", Instant::now() + Duration::from_secs(1));
         let missing =
             super::passwd_home_until(&helper, "missing", Instant::now() + Duration::from_secs(1));
         let malformed = super::passwd_home_until(
@@ -522,6 +524,7 @@ mod tests {
         let elapsed = started.elapsed();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(valid.unwrap(), Path::new("/srv/relocated"));
+        assert_eq!(leading_dash.unwrap(), Path::new("/srv/relocated"));
         assert!(missing.is_err());
         assert!(malformed.is_err());
         assert_eq!(slow.unwrap_err().kind(), std::io::ErrorKind::TimedOut);

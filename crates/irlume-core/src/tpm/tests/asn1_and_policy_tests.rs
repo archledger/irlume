@@ -977,6 +977,185 @@ fn no_lock_directory_means_no_marker_and_no_recovery() {
     assert!(path.is_none());
 }
 
+#[test]
+fn marker_helpers_reject_symlinks_writable_dirs_and_fifos_and_write_0600_atomically() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let base = std::path::PathBuf::from(crate::test_tmp_dir("tpm-marker-hardened"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Symlink directory (with and without trailing slash) must be refused.
+    let link_dir = base.join("link-dir");
+    let real_dir = base.join("real-dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let err = open_verified_marker_dir(&link_dir).unwrap_err();
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+        "symlink marker dir must fail with ELOOP or ENOTDIR, got: {err}"
+    );
+    let trailing_link_dir = std::path::PathBuf::from(format!("{}/", link_dir.display()));
+    let err = open_verified_marker_dir(&trailing_link_dir).unwrap_err();
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+        "trailing-slash symlink marker dir must fail without following, got: {err}"
+    );
+
+    // Symlinked ancestor directory and non-sticky writable ancestor must be refused.
+    let ancestor_link = base.join("ancestor-link");
+    let ancestor_real = base.join("ancestor-real");
+    let nested_leaf = ancestor_real.join("leaf");
+    std::fs::create_dir_all(&nested_leaf).unwrap();
+    std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&nested_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&ancestor_real, &ancestor_link).unwrap();
+    let err = open_verified_marker_dir(&ancestor_link.join("leaf")).unwrap_err();
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+        "symlinked ancestor dir must fail, got: {err}"
+    );
+    let writable_ancestor = base.join("writable-ancestor");
+    let writable_ancestor_leaf = writable_ancestor.join("leaf");
+    std::fs::create_dir_all(&writable_ancestor_leaf).unwrap();
+    std::fs::set_permissions(&writable_ancestor, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::set_permissions(
+        &writable_ancestor_leaf,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let err = open_verified_marker_dir(&writable_ancestor_leaf).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // Relative paths and `..` traversals must be rejected before opening.
+    assert_eq!(
+        open_verified_marker_dir(std::path::Path::new("relative/dir"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        open_verified_marker_dir(&real_dir.join("../real-dir"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // Group-writable leaf directory must be refused.
+    let writable_dir = base.join("writable-dir");
+    std::fs::create_dir_all(&writable_dir).unwrap();
+    std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let err = open_verified_marker_dir(&writable_dir).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // Verified directory: round-trip write -> 0600 regular file -> read -> unlinkat on drop.
+    let dir_fd = open_verified_marker_dir(&real_dir).expect("verified 0700 dir");
+    assert_eq!(read_verified_marker(&dir_fd).unwrap(), None);
+    let content = format_marker(&[0x0200_0001, 0x8000_0000]);
+    let marker_id = write_verified_marker(&dir_fd, content.as_bytes()).expect("atomic 0600 write");
+    let marker = real_dir.join(MARKER_FILENAME);
+    let mode = std::fs::symlink_metadata(&marker).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600, "marker file must be created 0600");
+    assert_eq!(
+        read_verified_marker(&dir_fd).unwrap().as_deref(),
+        Some(content.as_str())
+    );
+    // Dropping a RawConversation with a mismatched inode must NOT unlink a newer marker.
+    drop(RawConversation {
+        dir_fd: open_verified_marker_dir(&real_dir).unwrap(),
+        marker_id: (marker_id.0, marker_id.1.wrapping_add(1)),
+    });
+    assert!(
+        marker.exists(),
+        "RawConversation drop must not unlink a marker with a different inode"
+    );
+    // Matching inode unlinks cleanly on drop.
+    drop(RawConversation {
+        dir_fd: open_verified_marker_dir(&real_dir).unwrap(),
+        marker_id,
+    });
+    assert!(
+        !marker.exists(),
+        "RawConversation drop must unlinkat marker when inode matches"
+    );
+
+    // Pre-existing colliding temp file at the next sequence number must retry cleanly.
+    let next_seq = MARKER_TEMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+    let colliding = real_dir.join(format!(
+        ".{MARKER_FILENAME}.tmp-{}-{next_seq}",
+        std::process::id()
+    ));
+    std::fs::write(&colliding, b"stale-temp").unwrap();
+    let retried_id = write_verified_marker(&dir_fd, b"0x80000002\n")
+        .expect("EEXIST on colliding temp filename must retry with incremented seq");
+    assert_eq!(
+        read_verified_marker(&dir_fd).unwrap().as_deref(),
+        Some("0x80000002\n")
+    );
+    assert!(
+        colliding.exists(),
+        "retried write must leave unrelated pre-existing file untouched"
+    );
+    std::fs::remove_file(&colliding).unwrap();
+    drop(RawConversation {
+        dir_fd: open_verified_marker_dir(&real_dir).unwrap(),
+        marker_id: retried_id,
+    });
+    assert!(!marker.exists());
+
+    // Source invariant: TpmContext must declare `_conversation` before `ctx`
+    // so Rust drops the marker while `/dev/tpm0` is still held open.
+    let tpm_src = include_str!("../../tpm.rs");
+    let struct_start = tpm_src
+        .find("pub(crate) struct TpmContext {")
+        .expect("TpmContext definition");
+    let struct_body = &tpm_src[struct_start..struct_start + 500];
+    let conv_pos = struct_body
+        .find("_conversation: Option<RawConversation>")
+        .expect("_conversation field");
+    let ctx_pos = struct_body.find("ctx: Context").expect("ctx field");
+    assert!(
+        conv_pos < ctx_pos,
+        "TpmContext must declare `_conversation` before `ctx` so the marker drops before the TPM handle"
+    );
+
+    // Symlink at marker leaf pointing to a canary must fail with ELOOP on read
+    // and never overwrite the canary on atomic renameat.
+    let canary = base.join("canary.txt");
+    std::fs::write(&canary, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&canary, &marker).unwrap();
+    let read_err = read_verified_marker(&dir_fd).unwrap_err();
+    assert_eq!(read_err.raw_os_error(), Some(libc::ELOOP), "{read_err}");
+    write_verified_marker(&dir_fd, b"0x80000001\n").expect("renameat replaces symlink safely");
+    assert_eq!(std::fs::read(&canary).unwrap(), b"untouched");
+    assert!(std::fs::symlink_metadata(&marker)
+        .unwrap()
+        .file_type()
+        .is_file());
+    std::fs::remove_file(&marker).unwrap();
+
+    // FIFO at marker leaf must fail non-blockingly on read.
+    let fifo_c = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `fifo_c` is a valid NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let fifo_err = read_verified_marker(&dir_fd).unwrap_err();
+    assert_eq!(
+        fifo_err.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{fifo_err}"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // Oversized marker must be rejected by bounded read.
+    std::fs::write(&marker, vec![b'0'; MARKER_MAX_BYTES + 1]).unwrap();
+    let big_err = read_verified_marker(&dir_fd).unwrap_err();
+    assert_eq!(big_err.kind(), std::io::ErrorKind::InvalidData, "{big_err}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The crash-recovery path, for real, with the ownership rule: first a
 /// foreign raw client leaves an HMAC session loaded and exits; then a child
 /// on the production path records the marker (the foreign session is in
@@ -995,6 +1174,11 @@ fn a_raw_open_sweeps_handles_a_dead_process_left_loaded() {
     let marker_dir = std::path::PathBuf::from(crate::test_tmp_dir("tpm-marker"));
     let _ = std::fs::remove_dir_all(&marker_dir);
     std::fs::create_dir_all(&marker_dir).expect("marker dir");
+    std::fs::set_permissions(
+        &marker_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("marker dir 0700");
     std::env::remove_var("IRLUME_TCTI");
     std::env::set_var("IRLUME_TPM_MARKER_DIR", &marker_dir);
     let marker = marker_dir.join("tpm-raw-conversation");

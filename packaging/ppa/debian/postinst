@@ -3,21 +3,23 @@ set -e
 
 case "$1" in
     configure)
-        # Create the setgid lock directory (#542) BEFORE debhelper starts or
-        # restarts the unit below: the first lock the daemon creates sets the
-        # group it will keep, and a fresh install has had no boot to apply the
-        # tmpfiles.d rule yet.
-        systemd-tmpfiles --create irlume.conf || true
-        # Load the AppArmor profile (enforces, soak-validated - see the profile
-        # header). Runs before the debhelper-inserted section starts or restarts
-        # the unit, so the daemon is confined at exec time on both fresh install
-        # and upgrade. (Do not write the debhelper token inside this comment: it
-        # is substituted at build time and would split the comment.)
-        if command -v apparmor_parser >/dev/null 2>&1; then
-            if ! apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed; then
-                echo "irlume: WARNING: the AppArmor profile did not load." >&2
-                echo "irlume: irlumed may run unconfined. Report the parser error above at" >&2
-                echo "irlume: https://github.com/archledger/irlume/issues/new/choose" >&2
+        if [ -z "${DPKG_ROOT:-}" ]; then
+            # Create the setgid lock directory (#542) BEFORE debhelper starts or
+            # restarts the unit below: the first lock the daemon creates sets the
+            # group it will keep, and a fresh install has had no boot to apply the
+            # tmpfiles.d rule yet.
+            systemd-tmpfiles --create irlume.conf || true
+            # Load the AppArmor profile (enforces, soak-validated - see the profile
+            # header). Runs before the debhelper-inserted section starts or restarts
+            # the unit, so the daemon is confined at exec time on both fresh install
+            # and upgrade. (Do not write the debhelper token inside this comment: it
+            # is substituted at build time and would split the comment.)
+            if command -v apparmor_parser >/dev/null 2>&1; then
+                if ! apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed; then
+                    echo "irlume: WARNING: the AppArmor profile did not load." >&2
+                    echo "irlume: irlumed may run unconfined. Report the parser error above at" >&2
+                    echo "irlume: https://github.com/archledger/irlume/issues/new/choose" >&2
+                fi
             fi
         fi
         cat <<'MSG'

@@ -2087,3 +2087,183 @@ fn fedora_cosmic_vendor_service_materializes_and_removes_only_its_override() {
     );
     assert_eq!(std::fs::read_to_string(&vendor).unwrap(), fixture);
 }
+
+#[test]
+fn pam_module_installed_in_checks_regular_files_across_security_dirs() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (root, _guard) = scratch("pam-module-installed");
+    assert!(!pam_module_installed_in(&root));
+
+    // A directory or broken symlink named pam_irlume.so does not count.
+    let sec = root.join("usr/lib/security");
+    std::fs::create_dir_all(sec.join(MODULE)).unwrap();
+    assert!(!pam_module_installed_in(&root));
+    std::fs::remove_dir(sec.join(MODULE)).unwrap();
+    std::os::unix::fs::symlink(root.join("missing.so"), sec.join(MODULE)).unwrap();
+    assert!(!pam_module_installed_in(&root));
+    std::fs::remove_file(sec.join(MODULE)).unwrap();
+
+    // Empty (0-byte) or world-writable file does not count.
+    let empty_mod = sec.join(MODULE);
+    std::fs::write(&empty_mod, b"").unwrap();
+    assert!(!pam_module_installed_in(&root));
+    std::fs::write(&empty_mod, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&empty_mod, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!pam_module_installed_in(&root));
+    std::fs::remove_file(&empty_mod).unwrap();
+
+    // `/usr/local/lib/security` and expected_uid checks work.
+    let local_sec = root.join("usr/local/lib/security");
+    std::fs::create_dir_all(&local_sec).unwrap();
+    let local_mod = local_sec.join(MODULE);
+    std::fs::write(&local_mod, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&local_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let my_uid = std::fs::metadata(&local_mod).unwrap().uid();
+    assert!(pam_module_installed_in_for_uid(&root, Some(my_uid)));
+    assert!(!pam_module_installed_in_for_uid(
+        &root,
+        Some(my_uid.wrapping_add(1))
+    ));
+    std::fs::remove_file(&local_mod).unwrap();
+
+    // Multiarch directory (Debian/Ubuntu) counts when it holds a regular file.
+    let multiarch = root.join("usr/lib/x86_64-linux-gnu/security");
+    std::fs::create_dir_all(&multiarch).unwrap();
+    let ma_mod = multiarch.join(MODULE);
+    std::fs::write(&ma_mod, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&ma_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(pam_module_installed_in(&root));
+}
+
+#[test]
+fn wire_service_disable_reports_not_installed_when_etc_and_vendor_absent() {
+    let (root, _guard) = scratch("disable-not-installed");
+    let etc = root.join("etc/pam.d/gdm-fingerprint");
+    let vendor = root.join("usr/lib/pam.d/gdm-fingerprint");
+    let wire = |c: &str| wire_greeter_impl(c, true, true, true);
+
+    for v in [None, Some(leak(&vendor))] {
+        let svc = Svc {
+            etc: leak(&etc),
+            vendor: v,
+        };
+        let out = wire_service(&svc, false, false, &wire).unwrap();
+        assert_eq!(
+            out.change,
+            PlannedChange::NotInstalled,
+            "absent service must be NotInstalled on disable, never NotWired: {out}"
+        );
+    }
+}
+
+#[test]
+fn parse_login_args_validates_flags_and_rejects_contradictions() {
+    let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+    assert!(parse_login_args(Some("enable"), &s(&["login", "enable"])).is_ok());
+    assert!(parse_login_args(Some("enable"), &s(&["login", "enable", "--apply"])).is_ok());
+    assert!(parse_login_args(
+        Some("enable"),
+        &s(&["login", "enable", "--apply", "--dry-run"])
+    )
+    .is_err());
+    assert!(parse_login_args(Some("enable"), &s(&["login", "enable", "--dry-run"])).is_err());
+    assert!(parse_login_args(
+        Some("disable"),
+        &s(&["login", "disable", "--apply", "--dry-run"])
+    )
+    .is_err());
+    assert!(parse_login_args(Some("enable"), &s(&["login", "enable", "--unknown"])).is_err());
+    assert!(parse_login_args(Some("status"), &s(&["login", "status", "--apply"])).is_err());
+    assert!(parse_login_args(Some("reconcile"), &s(&["login", "reconcile", "--apply"])).is_err());
+}
+
+#[test]
+fn restore_login_recipes_at_preserves_independent_newer_entries() {
+    use crate::logintx::LoginRecipesBefore;
+    let (root, _guard) = scratch("recipes-drift-unit");
+    let path = root.join("etc/irlume/login-recipes.json");
+    let sddm = recipe::RecordedRecipe {
+        service: "sddm".into(),
+        face: true,
+        keyring: false,
+        ondemand: true,
+    };
+    let plasma = recipe::RecordedRecipe {
+        service: "plasmalogin".into(),
+        face: true,
+        keyring: true,
+        ondemand: true,
+    };
+    // Current file holds both tx1's sddm and an independent newer plasmalogin.
+    recipe::restore_recipes(&path, Some(&[sddm.clone(), plasma.clone()])).unwrap();
+
+    restore_login_recipes_at(
+        &path,
+        &LoginRecipesBefore::Absent,
+        Some(&LoginRecipesBefore::Present {
+            entries: vec![sddm],
+        }),
+        false,
+        &["sddm"],
+    )
+    .unwrap();
+
+    assert_eq!(
+        recipe::snapshot_recipes_state(&path),
+        LoginRecipesBefore::Present {
+            entries: vec![plasma.clone()],
+        }
+    );
+
+    // When `before` was Invalid and `touched_surfaces` is empty, valid current
+    // entries must be preserved untouched (both drifted and non-drifted paths).
+    for expected_after in [
+        Some(LoginRecipesBefore::Absent),
+        Some(LoginRecipesBefore::Present {
+            entries: vec![plasma.clone()],
+        }),
+    ] {
+        restore_login_recipes_at(
+            &path,
+            &LoginRecipesBefore::Invalid,
+            expected_after.as_ref(),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            recipe::snapshot_recipes_state(&path),
+            LoginRecipesBefore::Present {
+                entries: vec![plasma.clone()],
+            }
+        );
+    }
+}
+
+#[test]
+fn selinux_module_state_for_distinguishes_non_selinux_from_needs_root() {
+    assert_eq!(
+        selinux_module_state_for(false, false, None),
+        SelinuxModuleState::NotPresent
+    );
+    assert_eq!(
+        selinux_module_state_for(false, true, None),
+        SelinuxModuleState::NotPresent
+    );
+    assert_eq!(
+        selinux_module_state_for(true, false, None),
+        SelinuxModuleState::NeedsRoot
+    );
+    assert_eq!(
+        selinux_module_state_for(true, true, None),
+        SelinuxModuleState::Unknown
+    );
+    assert_eq!(
+        selinux_module_state_for(true, true, Some(true)),
+        SelinuxModuleState::Loaded
+    );
+    assert_eq!(
+        selinux_module_state_for(true, true, Some(false)),
+        SelinuxModuleState::NotLoaded
+    );
+}

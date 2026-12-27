@@ -63,7 +63,7 @@ fn settings_has_no_gesture_controls_or_actions() {
     let mut app = test_app();
     app.screen = SC_SETTINGS;
     let text = draw_text(&app);
-    assert!(text.contains("Face authentication at privileged prompts"));
+    assert!(text.contains("Require Confirmation"));
     for removed in [
         "head gesture",
         "keyring gesture",
@@ -101,6 +101,9 @@ fn handoff_listener_navigates_and_ignores_non_navigation_messages() {
     // (observed as the guided-enrollment test's sequence check failing).
     let _socket = dead_socket();
     let mut app = test_app();
+    app.caps.rgb = true;
+    app.reported_caps.rgb = true;
+    app.recompute_visible();
     inert_workers(&mut app);
     let name = format!("irlume-tui-test-{}", std::process::id());
     let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
@@ -369,6 +372,7 @@ fn clicking_a_footer_action_label_fires_its_key() {
         rgb: true,
     };
     app.daemon_up = true;
+    app.profiles_loaded = true;
     let area = Rect::new(0, 0, 120, 40);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
@@ -478,7 +482,11 @@ fn profile_ir_guidance_renders_and_mouse_rows_follow_scrolled_heights() {
             for line in crate::profile_ir::lines(&app.profiles[0]) {
                 assert!(text.contains(&line), "missing {line}: {text}");
             }
-            assert!(text.contains("[a] Improve Recognition with an IR camera."));
+            assert!(text.contains("Improve Recognition with an IR camera."));
+            assert!(
+                !text.contains("[a] Improve Recognition"),
+                "prose must not embed raw hotkey brackets: {text}"
+            );
         }
         let mut checked = 0;
         for (rect, click) in app.click_targets.borrow().iter() {
@@ -672,7 +680,7 @@ fn full_diagnostics_as_administrator_asks_first_then_runs_doctor_as_root() {
     app.advanced = true;
     app.screen = SC_REPAIR;
     assert!(
-        draw_text(&app).contains("doctor as administrator"),
+        draw_text(&app).contains("Doctor (sudo)"),
         "the page's action rows offer it too"
     );
     app.on_key(KeyCode::Char('D'));
@@ -1087,10 +1095,10 @@ fn page_actions_wallet_and_recovery_click_existing_safe_flows() {
     app.screen = SC_KEYRING;
     app.keyring_armed = Some(true);
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
-    click_text(&mut app, "[a] re-arm");
+    click_text(&mut app, "[a] Re-arm");
     assert!(matches!(app.input, Some((_, _, Pending::KeyringPw(_)))));
     app.on_key(KeyCode::Esc);
-    click_text(&mut app, "[b] reseal");
+    click_text(&mut app, "[b] Reseal");
     assert!(
         matches!(&app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::MoreAction(invocation)))) if invocation.action.args == ["reseal"])
     );
@@ -1099,18 +1107,18 @@ fn page_actions_wallet_and_recovery_click_existing_safe_flows() {
         "the CLI must select the correct seal recovery path first"
     );
     app.on_key(KeyCode::Esc);
-    click_text(&mut app, "[f] forget");
+    click_text(&mut app, "[f] Forget");
     assert!(app.confirm.is_some());
     assert!(app.op.is_none(), "forget must wait for confirmation");
     app.on_key(KeyCode::Esc);
     app.screen = SC_RECOVERY;
-    click_text(&mut app, "[s] set passphrase");
+    click_text(&mut app, "[s] Set Passphrase");
     assert!(app.input.is_some());
     app.on_key(KeyCode::Esc);
-    click_text(&mut app, "[t] restore");
+    click_text(&mut app, "[t] Restore");
     assert!(app.input.is_some());
     app.on_key(KeyCode::Esc);
-    click_text(&mut app, "[f] forget");
+    click_text(&mut app, "[f] Forget");
     assert!(app.confirm.is_some());
     assert!(app.op.is_none());
 }
@@ -1132,22 +1140,22 @@ fn page_actions_explicit_rows_cover_other_pages_without_launching_operations() {
         (
             SC_CAMERAS,
             vec![
-                ("[s] set up", 's'),
-                ("[t] tune", 't'),
-                ("[p] list units", 'p'),
+                ("[s] IR Emitter", 's'),
+                ("[t] Tune Capture", 't'),
+                ("[p] List Units", 'p'),
             ],
         ),
         (
             SC_REPAIR,
             vec![
-                ("[f] fix selected", 'f'),
-                ("[r] re-check", 'r'),
-                ("[d] doctor", 'd'),
-                ("[w] watch logs", 'w'),
+                ("[f] Fix Selected", 'f'),
+                ("[r] Re-check", 'r'),
+                ("[d] Doctor", 'd'),
+                ("[w] Watch Logs", 'w'),
             ],
         ),
         (SC_SETTINGS, vec![("[p]", 'p'), ("[b]", 'b')]),
-        (SC_KEYRING, vec![("[p] refresh pcrlock", 'p')]),
+        (SC_KEYRING, vec![("[p] Refresh pcrlock", 'p')]),
     ] {
         let mut app = test_app();
         app.advanced = true;
@@ -1192,7 +1200,7 @@ fn page_actions_wrapped_scrolled_rows_and_blank_space_have_correct_targets() {
     let mut term = Terminal::new(TestBackend::new(40, 16)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     for _ in 0..200 {
-        if rendered(&term).contains("Show full status") {
+        if rendered(&term).contains("Show Full Status") {
             break;
         }
         app.on_scroll(20, 5, area, 1);
@@ -1203,7 +1211,7 @@ fn page_actions_wrapped_scrolled_rows_and_blank_space_have_correct_targets() {
         .lines()
         .enumerate()
         .find_map(|(y, line)| {
-            line.find("Show full status")
+            line.find("Show Full Status")
                 .map(|at| (y, line[..at].chars().count()))
         })
         .unwrap_or_else(|| {
@@ -1287,11 +1295,11 @@ fn page_actions_scrolled_diagnostic_row_selects_the_visible_check() {
 #[test]
 fn page_actions_login_clicks_reuse_wiring_and_unwire_confirmation() {
     for (label, key) in [
-        ("Wire login + lock", 'w'),
-        ("Wire face-sudo", 'u'),
-        ("Wire app prompts", 'p'),
-        ("Un-wire everything", 'x'),
-        ("Show full status", 's'),
+        ("Connect Login", 'w'),
+        ("Wire Sudo", 'u'),
+        ("Wire Apps", 'p'),
+        ("Unwire All", 'x'),
+        ("Show Full Status", 's'),
     ] {
         let mut app = test_app();
         app.screen = SC_PAM;

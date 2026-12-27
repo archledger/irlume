@@ -272,6 +272,28 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Upgrade `irlume tui` across all major screens to a cohesive desktop-GUI-grade
+  visual system built on calm elevated surfaces (`bg_elevated`/`bg_selected`,
+  zero left-edge stripes, WCAG AA dark/light button and chrome tokens, zero
+  `Modifier::DIM` in `--high-contrast`, and zero new dependencies): add shared
+  wrapping tactile `ActionBar` (`Primary` / `Secondary` / `Destructive` buttons
+  with exact per-button hitboxes and `F6` focus parity) and single-layer
+  elevated `status_card` widgets; upgrade **Overview** with a Hero Readiness
+  Card and clickable 2x2 Interactive Subsystem Tile Grid (Faces pose coverage
+  heatbar, Login & Apps surface pills, Wallet arm/tier state, and Diagnostics
+  segmented health bar); upgrade **Faces** with qualitative capture-readiness
+  gauges and a tactile toolbar; add a live 3-node **TPM Unlock Pipeline** card
+  and wide Inspector guide to **Password Wallet**, a 3-slot **Recovery Vault**
+  card and wide Inspector guide to **Recovery**, a structured **PAM integration
+  matrix** with an interactive collapsible uninstalled-surfaces disclosure row
+  to **Login & Apps**, a proportional segmented Health Summary Bar with
+  clickable category filter pills (`c`), inline `[ Fix ]` badges, and Inspector
+  `Copy Command` button to **Diagnostics**, 2-line **Camera Pair Topology
+  Cards** and labeled Capture Latency Sparkline (`latest`, `avg`, sample count)
+  to **Cameras**, and unify all 7 **Preferences** controls onto **Camera
+  Controls**' 2-line row grammar including positive **Require Confirmation**
+  and env-locked **Enforce Biopolicy**.
+
 - Point repository entry points, Cargo workspace and member crate metadata,
   packaging recipes (Arch, Fedora, Debian/PPA, Nix, `nix/package-kcm.nix`,
   `nix/module.nix`), Polkit policy `<vendor_url>` entries, systemd unit
@@ -367,19 +389,113 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden `irlumed`, `irlume-core`, `irlume-common`, `irlume-auth`,
+  `irlume-vision`, and `irlume-gkr-unlock` durability, security boundaries, and
+  startup/IPC reliability: resolve outstanding secondary-camera intent journals
+  before mutating and guard publication under lock against unexpected journals
+  or source drift (using unique per-attempt staging filenames with RAII cleanup);
+  supervise `irlume-startup` completion and use fallible socket-watchdog thread
+  creation so startup failures exit cleanly instead of remaining `"starting"`
+  indefinitely; cap non-root peers to one in-flight `Class::Auth` and
+  `Class::Plain` job in `Arbiter`, prioritize `uid 0` ahead of non-root peers,
+  block non-root preemption of root or other-UID work, and withdraw all
+  abandoned queued jobs; eliminate root symlink existence oracles on
+  `~/.local/share/keyrings/*` in `SealPassword` via full `/` to leaf
+  `O_PATH`/`O_NOFOLLOW` ancestor walks + pinned UID verification, and move
+  `keyring.exists()` strictly after `drop_privileges` in `irlume-gkr-unlock`;
+  harden `RawConversation` `/run/lock/irlume/tpm-raw-conversation` with
+  drop-before-TPM-close ordering, `(st_dev, st_ino)` unlink verification, full
+  `O_NOFOLLOW` ancestor walks, and bounded `EEXIST` retry; make last-profile
+  scoped deletion (`DeleteProfile` and `ForgetRecognizer`) UID-bound and
+  resumable with parent-directory `fsync`s and `DeleteAllFaceData` cleanup;
+  propagate `read_dir` errors and `VisibleNotDurable` split-publish visibility;
+  replace `.exists()`/`.try_exists()` storage checks with fail-closed
+  `symlink_metadata` probes and fix `no_dangling_link_on` on non-`NotFound`
+  errors; harden newly exported cold ONNX staging files (`fchmod 0400` inside
+  verified `0700` staging dir) so builds under `umask 0002` succeed; handle
+  `WouldBlock`/`POLLERR`/`POLLHUP`/`POLLNVAL` in `accept_next` and track actual
+  socket `(path, st_dev, st_ino)` in the watchdog; match `NameHasNoOwner` on
+  `dbus 0.9.12` errors in `lid_state`; record sequential grouped capture
+  durations in attempt records; preserve `[0, 0, 1]` at identity `gamma(1.0)`;
+  and distinguish no-camera (`CameraUnavailable`) from RGB-only convenience
+  refusals.
+
+- Harden CLI PAM wiring, non-UTF-8 PAM uninstall safety, `doctor` diagnostics,
+  and Machine API rollback/error handling (`#1713`): replace UTF-8-only PAM
+  reference scans with bounded `O_PATH`/`O_NONBLOCK` raw-byte inspection
+  (`read_pam_bytes_bounded`) that joins backslash continuations and enforces
+  exact `pam_irlume.so` filename boundaries so `irlume uninstall` refuses to
+  delete `pam_irlume.so` while any non-UTF-8 or wrapped `/etc/pam.d/*` stack
+  still loads it; verify `pam_irlume.so` across `/usr/local/lib*/security` and
+  Debian/Fedora multiarch security paths via `O_PATH` before reopening; keep
+  `irlume doctor` ONNX Runtime probing fail-closed by walking root-owned
+  non-writable directories with `O_NOFOLLOW` and `dlopen("/proc/self/fd/<fd>")`;
+  pin `LC_ALL=C` on `systemctl` probes and use observed `privileged_face_consent`
+  in Polkit doctor output; guard `busctl --user` directly on `is_root()` and
+  pin `skipped_tree_keyring` / `linked_root_store` symlink resolution with
+  `openat(..., O_PATH | O_NOFOLLOW)` + `readlinkat`; stop `login rollback --json`
+  from emitting trailing NUL bytes, validate `sidecar.path` before snapshotting,
+  keep `restore_login_recipes_at` non-destructive on untouched invalid recipe
+  files, preflight Omarchy unwire targets/backups under `lock_pam`, and fix
+  `--json` error routing after value-taking flags.
+
+- Harden `irlume tui` config/launch security and fix visual, interaction, and
+  `--high-contrast` bugs (`#1711`): fail closed on `IRLUME_TUI_CONFIG` /
+  `XDG_CONFIG_HOME` / non-`/root` `HOME` when running as `euid 0` and enforce
+  `openat`/`O_NOFOLLOW` ancestor walks on both `ui_prefs::load` and `save`;
+  restrict root `XDG_RUNTIME_DIR` to `/run/user/0`, move single-instance
+  handoff from the abstract Unix namespace to a `/proc/self/fd`-pinned pathname
+  socket inside the verified `0700` guard directory with fail-closed mutual
+  `SO_PEERCRED` verification, and clean up the socket under `flock` on drop;
+  truncate floating sheet and context-menu titles without right-padding so top
+  borders render unbroken; ignore multi-line systemd `journalctl` permission
+  `Hint:` continuations in `LogsDrawer` while still surfacing genuine stderr
+  errors and non-zero exits; disable `EnforceBiopolicy` controls and
+  `screen_actions()` when overridden by daemon env (using `active_env_var` and
+  freshness-checked snapshots); align `Overview` primary CTA with its headline
+  and unobserved-profile state; eliminate all `Modifier::DIM` leaks in
+  `--high-contrast` mode; defer second-instance handoff while foreground sheets
+  or tasks own the UI and dismiss overlays cleanly; fix Login & Apps Inspector
+  copy, Overview CTA hitbox, `HalfBlock` viewfinder reticle/shoulder framing,
+  `Cameras` attempt-latency refresh, disconnected `profiles` status, 2-line
+  wrapped `CommandPalette` preview, 1-column scrollbar gutters, `DoctorSheet`
+  separate `Unknown` count/filter, continuous Settings Inspector scrolling,
+  filter-editing pointer clicks, resize scroll clamping, and `Suspend::Uninstall`
+  exit/error handling.
+
+- Harden host installers, keyring-unlock deployment, Debian/Arch/PPA packaging
+  hooks, and hardware/CI harnesses (`#1709`): preflight all prerequisites and
+  conflicting backups before mutating binaries or PAM stacks in
+  `scripts/deploy-keyring-unlock.sh` (with strict CLI argument parsing and
+  marker/vendor/drift verification on `--revert`); harden `scripts/install-host.sh`
+  with full systemd unit/drop-in/`EnvironmentFile=` `IRLUME_STATE_DIR` inspection
+  (refusing globs and lingering drop-ins), entry-by-entry migration verification,
+  atomic staging for `--ort` and models so in-place reinstalls cannot delete
+  their own inputs, and bounded `MainPID` polling across `systemd-executor` /
+  pre-exec `systemd`; pass `--target x86_64-unknown-linux-gnu` consistently
+  across Debian and Arch build recipes and pin explicit `umask: 0022` /
+  `file_info` modes in `nfpm*.yaml` (updating `test-package-upgrade*.py` for
+  `0644` `pam_irlume.so`); guard Ubuntu PPA fallback recovery so replacements
+  are verified before purging only broken states, preserve held Debian packages,
+  and normalize relative `TMPDIR` in `scripts/install.sh`; guard `DPKG_ROOT` in
+  `packaging/ppa/debian/postinst` and surface AppArmor load failures in
+  `packaging/arch/irlume.install`; and harden private `0700` directories and
+  `O_NOFOLLOW` preflight/dependency checks in hardware scripts and
+  `scripts/ci/isolated-cli.py`.
+
 - Harden camera profile scanning, emitter lock directory defaults, PAM `wait`
-  deadline enforcement, and `fprintd` helper invocation: propagate mid-scan
-  `read_dir` I/O errors in `irlume-camera` profile loading instead of silently
-  returning partial scans (and set deterministic `0644` fixture modes so camera
-  profile tests pass under `umask 0002`); tighten the fallback `/run/lock/irlume`
-  directory creation mode in `emitter_journal` from `0755` to `0700`; stop PAM
-  `wait` mode from starting an extra daemon request or sleeping dead tail time
-  once `remaining <= WAIT_RETRY_GAP` while preserving `PAM_IGNORE` password
-  fallback; and harden `irlume-fingerprint` helper lookup with root-confined
-  component-by-component `lstat` resolution (honoring NixOS sticky `1775`
-  `/nix/store` ancestors while rejecting non-sticky group-writable ancestors),
-  dynamic username/finger validation, and `--` option separators on
-  `fprintd-enroll` and `fprintd-verify`.
+  deadline enforcement, and `fprintd` helper invocation (`#1710`): propagate
+  mid-scan `read_dir` I/O errors in `irlume-camera` profile loading instead of
+  silently returning partial scans (and set deterministic `0644` fixture modes
+  so camera profile tests pass under `umask 0002`); tighten the fallback
+  `/run/lock/irlume` directory creation mode in `emitter_journal` from `0755`
+  to `0700`; stop PAM `wait` mode from starting an extra daemon request or
+  sleeping dead tail time once `remaining <= WAIT_RETRY_GAP` while preserving
+  `PAM_IGNORE` password fallback; and harden `irlume-fingerprint` helper lookup
+  with root-confined component-by-component `lstat` resolution (honoring NixOS
+  sticky `1775` `/nix/store` ancestors while rejecting non-sticky
+  group-writable ancestors), dynamic username/finger validation, and `--`
+  option separators on `fprintd-enroll` and `fprintd-verify`.
 
 - Fix login transaction rollback safety, Machine API contract parity,
   fingerprint listing error handling, and LightDM service-change reconciliation

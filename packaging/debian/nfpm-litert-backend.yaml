@@ -23,32 +23,89 @@ overrides:
     depends:
       - irlume=${IRLUME_LITERT_PACKAGE_VERSION}
       - ${IRLUME_LITERT_CAPABILITY}
+umask: 0022
 contents:
   - src: runtime/libtensorflowlite_c.so
     dst: /usr/lib/irlume/litert-v1/libtensorflowlite_c.so
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/face_detection_yunet_2023mar_float32.tflite
     dst: /usr/share/irlume/litert-v1/face_detection_yunet_2023mar_float32.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/glintr100_float32.tflite
     dst: /usr/share/irlume/litert-v1/glintr100_float32.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/face_landmarks_detector.tflite
     dst: /usr/share/irlume/litert-v1/face_landmarks_detector.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/blaze_face_short_range_float32.tflite
     dst: /usr/share/irlume/litert-v1/blaze_face_short_range_float32.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/liveness_vit_float32.tflite
     dst: /usr/share/irlume/litert-v1/liveness_vit_float32.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/flir_float32.tflite
     dst: /usr/share/irlume/litert-v1/flir_float32.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: models/payload-abi
     dst: /usr/share/irlume/litert-v1/payload-abi
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/PREVIEW-NOTICES.md
     dst: /usr/share/doc/irlume-litert-backend/PREVIEW-NOTICES.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/SOURCE-AND-VERIFICATION.md
     dst: /usr/share/doc/irlume-litert-backend/SOURCE-AND-VERIFICATION.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/runtime-notices.tar.gz
     dst: /usr/share/doc/irlume-litert-backend/runtime-notices.tar.gz
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/runtime.spdx.json
     dst: /usr/share/doc/irlume-litert-backend/runtime.spdx.json
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/PROVENANCE
     dst: /usr/share/doc/irlume-litert-backend/PROVENANCE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: docs/SHA256SUMS
     dst: /usr/share/doc/irlume-litert-backend/SHA256SUMS
+    file_info:
+      mode: 0644
+      owner: root
+      group: root

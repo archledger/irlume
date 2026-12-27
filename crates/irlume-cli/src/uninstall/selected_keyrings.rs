@@ -168,11 +168,26 @@ mod tests {
     const KDE: &str = r#"{"version":1,"pcrs":[],"public":"","private":"","secret":"KdeWalletKey"}"#;
 
     fn fixture(name: &str) -> (PathBuf, u32) {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir =
             std::env::temp_dir().join(format!("irlume-selected-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let uid = std::fs::metadata(&dir).unwrap().uid();
         (dir, uid)
+    }
+
+    fn mkdir_owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn write_owner_only(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]
@@ -183,8 +198,8 @@ mod tests {
         };
         let (root, uid) = fixture("two-attempts");
         let store = root.join("custom");
-        std::fs::create_dir(&store).unwrap();
-        std::fs::write(store.join("alice.json"), PASSWORD).unwrap();
+        mkdir_owner_only(&store);
+        write_owner_only(&store.join("alice.json"), PASSWORD);
         let unit = root.join("etc/systemd/system/irlumed.service");
         let vendor = root.join("usr/lib/systemd/system/irlumed.service");
         for path in [&unit, &vendor] {
@@ -281,9 +296,9 @@ mod tests {
     fn environment_selected_store_survives_unit_removal_and_disarms_unenrolled_accounts() {
         let (root, uid) = fixture("disarm");
         let store = root.join("custom");
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("alice.json"), PASSWORD).unwrap();
-        std::fs::write(store.join("bob.json"), KDE).unwrap();
+        mkdir_owner_only(&store);
+        write_owner_only(&store.join("alice.json"), PASSWORD);
+        write_owner_only(&store.join("bob.json"), KDE);
         let unit = root.join("etc/systemd/system/irlumed.service");
         std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
         std::fs::write(
@@ -322,7 +337,7 @@ mod tests {
             "not an envelope",
             r#"{"version":1,"pcrs":[7],"public":"","private":"","secret":"GnomeKeyringToken"}"#,
         ] {
-            std::fs::write(dir.join("alice.json"), data).unwrap();
+            write_owner_only(&dir.join("alice.json"), data);
             let (count, left) = disarm(&held, uid);
             assert_eq!(count, 0);
             assert!(left.iter().any(|s| s.contains(dir.to_str().unwrap())));
@@ -351,7 +366,7 @@ mod tests {
     fn environment_selected_store_refuses_foreign_owners_links_and_replacements() {
         let (root, uid) = fixture("identity");
         let dir = root.join("keys");
-        std::fs::create_dir(&dir).unwrap();
+        mkdir_owner_only(&dir);
         let dirs = vec![dir.clone()];
         assert!(hold(&dirs, uid.wrapping_add(1)).is_err());
         let held = hold(&dirs, uid).unwrap();

@@ -958,9 +958,10 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
 
-    /// A per-test socket path in the temp dir (kept short: sun_path is 108 bytes).
+    /// A per-test socket path in a short temp base (kept short: sun_path is 108 bytes).
     fn sock(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("irlume-cl-{tag}-{}.sock", std::process::id()));
+        let name = format!("il-cl-{tag}-{}.sock", std::process::id());
+        let p = testenv::short_socket_base(name.len()).join(name);
         let _ = std::fs::remove_file(&p);
         p
     }

@@ -20,7 +20,7 @@ fn overview_prioritizes_status_and_next_action() {
     app.probes.login_wired = true;
     let text = draw_text(&app);
     assert!(text.contains("Face unlock is ready"));
-    assert!(text.contains("Status"));
+    assert!(text.contains("● Ready"));
     assert!(text.contains("1 profile(s), 2 scan(s)"));
     assert!(
         text.contains("Face (IR)"),
@@ -220,13 +220,13 @@ fn overview_leads_with_the_surface_camera_name_and_plain_cause() {
         "Last unlock · 2 h ago · Synthetic Desk Camera · refused: not recognized as an enrolled face · 1.2 s",
         "{rows:#?}"
     );
-    // The existing headline and status rows follow the block.
+    // The hero readiness card and interactive subsystem tiles follow the block.
     let headline = rows
         .iter()
         .position(|row| row.contains("Irlume needs attention") || row.contains("Checking"))
         .expect("headline");
-    assert_eq!(headline, 2, "{rows:#?}");
-    assert!(rows.iter().any(|row| row.starts_with("Status")));
+    assert!((2..=3).contains(&headline), "{rows:#?}");
+    assert!(rows.iter().any(|row| row.contains("Faces") || row.contains("Health & Help")));
     assert_no_matcher_vocabulary(&rows);
 }
 
@@ -466,12 +466,12 @@ fn long_overview_lines_end_in_an_ellipsis_and_rows_stay_clickable() {
     let rows = overview_content(&app, area.width, area.height);
     let detail = rows
         .iter()
-        .find(|row| row.starts_with("Current daemon work state"))
+        .find(|row| row.contains("Current daemon work state"))
         .expect("the headline's detail");
-    assert!(detail.ends_with('…'), "a cut line must say so: {rows:#?}");
+    assert!(detail.contains('…'), "a cut line must say so: {rows:#?}");
 
-    // The status rows and the action chip moved down by the block; each
-    // click target still sits on its own row.
+    // The subsystem tiles and the hero CTA moved down by the block; each
+    // click target still sits on its own card/button rect.
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     let text = rendered(&term);
@@ -490,20 +490,28 @@ fn long_overview_lines_end_in_an_ellipsis_and_rows_stay_clickable() {
         let (label, _, _) = rows[*index];
         assert!(
             screen[usize::from(rect.y)].contains(label),
-            "status row {label} is not under its target: {}",
+            "status tile {label} is not under its target: {}",
             screen[usize::from(rect.y)]
         );
     }
-    let (_, action) = app.overview_primary();
+    let (key, action) = app.overview_primary();
     let pane = hubs[0].0;
+    let expected_w = u16::try_from(key.len() + 2 + 1 + action.len()).unwrap();
     let chip = targets
         .iter()
         .find_map(|(rect, click)| {
-            (matches!(click, Click::Key(_)) && rect.x == pane.x && rect.width == pane.width)
+            (matches!(click, Click::Key(_))
+                && rect.width == expected_w
+                && rect.y < pane.y
+                && rect.y > 2)
                 .then_some(*rect)
         })
-        .expect("the recommended action is clickable");
+        .expect("the recommended action is clickable on its exact chip+label rect in the Hero Card");
     assert!(screen[usize::from(chip.y)].contains(action), "{text}");
+    assert!(
+        chip.right() < 116,
+        "blank whitespace to the right of the primary CTA must not be clickable: chip={chip:?}"
+    );
     let (row, index) = hubs[0];
     app.on_click(row.x, row.y, Rect::new(0, 0, 120, 40));
     assert_eq!(app.screen, rows[index].2);
@@ -569,15 +577,22 @@ fn at_80x24_the_attempt_block_keeps_the_recommended_action_on_screen() {
             rows.iter().any(|row| row == recommended.trim()),
             "{rows:#?}"
         );
-        let (_, action) = app.overview_primary();
+        let (key, action) = app.overview_primary();
+        let expected_w = u16::try_from(key.len() + 2 + 1 + action.len())
+            .unwrap()
+            .min(pane.width.saturating_sub(2));
         let chip = targets
             .iter()
             .find_map(|(rect, click)| {
-                (matches!(click, Click::Key(_)) && rect.x == pane.x && rect.width == pane.width)
+                (matches!(click, Click::Key(_))
+                    && rect.x == pane.x.saturating_add(2)
+                    && rect.width == expected_w
+                    && rect.y > pane.y)
                     .then_some(*rect)
             })
-            .expect("the recommended action is clickable");
+            .expect("the recommended action is clickable on its exact chip+label rect");
         assert!(screen[usize::from(chip.y)].contains(action), "{text}");
+        assert!(chip.right() < pane.right());
     }
 }
 
@@ -864,7 +879,7 @@ fn profiles_screen_renders_empty_state_and_scan_tree() {
     app.profiles_loaded = true;
     let text = draw_text(&app);
     assert!(text.contains("No face profiles yet"));
-    assert!(text.contains("Press [e] to enroll"));
+    assert!(text.contains("[e] Enroll Face"), "{text}");
     app.profiles = vec![profile("Alice", &["scan-a", "scan-b"])];
     let text = draw_text(&app);
     assert!(

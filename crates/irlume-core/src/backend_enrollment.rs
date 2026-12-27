@@ -212,6 +212,7 @@ enum Artifact {
     Primary,
     Recovery,
     TemplateKey,
+    PendingScopedDeletion,
     Stage,
     RemovalRecord,
     Account,
@@ -219,13 +220,14 @@ enum Artifact {
     Layout,
 }
 
-const REMOVAL_ARTIFACTS: [Artifact; 6] = [
+const REMOVAL_ARTIFACTS: [Artifact; 7] = [
     Artifact::SecondaryJournal,
     Artifact::Secondary,
     Artifact::ReplacementJournal,
     Artifact::Primary,
     Artifact::Recovery,
     Artifact::TemplateKey,
+    Artifact::PendingScopedDeletion,
 ];
 
 fn refusal(cause: RemovalCause, artifact: Artifact) -> Error {
@@ -246,6 +248,7 @@ fn refusal(cause: RemovalCause, artifact: Artifact) -> Error {
         Artifact::Primary => "primary enrollment",
         Artifact::Recovery => "recovery envelope",
         Artifact::TemplateKey => "template key",
+        Artifact::PendingScopedDeletion => "pending scoped deletion",
         Artifact::Stage => "staging file",
         Artifact::RemovalRecord => "removal record",
         Artifact::Account => "account identity",
@@ -438,7 +441,7 @@ impl EnrollmentStore {
         durable_sync(&marker).map_err(|_| marker_refusal(RemovalCause::Durability))
     }
 
-    fn removal_paths(self, user: &str) -> [PathBuf; 6] {
+    fn removal_paths(self, user: &str) -> [PathBuf; 7] {
         let secondary = self.secondary_path(user);
         [
             crate::multi_camera::commit::intent_path_for(&secondary),
@@ -447,6 +450,7 @@ impl EnrollmentStore {
             self.primary_path(user),
             self.recovery_path(user),
             self.key_path(user),
+            storage::scoped_deletion_record_path(self, user),
         ]
     }
 
@@ -477,6 +481,22 @@ impl EnrollmentStore {
                 Artifact::ReplacementJournal,
             ));
         }
+        let pending_scoped = if artifact_present(&paths[6], Artifact::PendingScopedDeletion)? {
+            let pending = storage::read_pending_scoped_deletion(&paths[6])
+                .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::PendingScopedDeletion))?
+                .ok_or_else(|| {
+                    refusal(RemovalCause::Unreadable, Artifact::PendingScopedDeletion)
+                })?;
+            if pending.uid != Some(uid) {
+                return Err(refusal(
+                    RemovalCause::Ownership,
+                    Artifact::PendingScopedDeletion,
+                ));
+            }
+            Some(pending)
+        } else {
+            None
+        };
         let stages = removal_stages(&paths)?;
         if files.is_empty() && stages.is_empty() {
             return Ok(files);
@@ -486,6 +506,46 @@ impl EnrollmentStore {
         else {
             if artifact_present(&paths[3], Artifact::Primary)? {
                 return Err(refusal(RemovalCause::Ownership, Artifact::Primary));
+            }
+            if pending_scoped.is_some() {
+                // An interrupted scoped deletion already proved ownership of the
+                // primary enrollment and recorded `uid` before unlinking it.
+                // Secondary stores were unlinked before the primary, so any
+                // surviving secondary store/journal without primary stays orphaned;
+                // remaining key/recovery files must still prove matching UID.
+                if artifact_present(&paths[0], Artifact::SecondaryJournal)? {
+                    return Err(refusal(RemovalCause::Orphaned, Artifact::SecondaryJournal));
+                }
+                if artifact_present(&paths[1], Artifact::Secondary)? {
+                    return Err(refusal(RemovalCause::Orphaned, Artifact::Secondary));
+                }
+                if artifact_present(&paths[5], Artifact::TemplateKey)? {
+                    let sealed = crate::envelope::SealedEnvelope::load(&paths[5])
+                        .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::TemplateKey))?;
+                    if sealed.uid != Some(uid) {
+                        return Err(refusal(RemovalCause::Ownership, Artifact::TemplateKey));
+                    }
+                }
+                if template_key::stored_recovery(self, user)
+                    .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Recovery))?
+                    .is_some_and(|envelope| envelope.uid != Some(uid))
+                {
+                    return Err(refusal(RemovalCause::Ownership, Artifact::Recovery));
+                }
+                for stage in stages {
+                    let Some(digest) = file_digest(&stage, Artifact::Stage)? else {
+                        return Err(refusal(RemovalCause::Unreadable, Artifact::Stage));
+                    };
+                    if !files.iter().any(|(path, hash)| {
+                        path.parent() == stage.parent()
+                            && *hash == digest
+                            && is_atomic_stage_of(path, &stage)
+                    }) {
+                        return Err(refusal(RemovalCause::Ownership, Artifact::Stage));
+                    }
+                    files.push((stage, digest));
+                }
+                return Ok(files);
             }
             let artifact = REMOVAL_ARTIFACTS
                 .into_iter()
@@ -575,7 +635,7 @@ impl EnrollmentStore {
     }
 }
 
-fn removal_stages(paths: &[PathBuf; 6]) -> Result<Vec<PathBuf>> {
+fn removal_stages(paths: &[PathBuf; 7]) -> Result<Vec<PathBuf>> {
     let refuse = || refusal(RemovalCause::Unreadable, Artifact::Stage);
     let cam_dir = paths[1].parent().ok_or_else(refuse)?;
     let mut stages = storage::camera_staging_files(&paths[1], cam_dir).map_err(|_| refuse())?;
@@ -1176,5 +1236,56 @@ mod tests {
             assert!(!store.key_path(USER).exists());
             assert!(!store.recovery_path(USER).exists());
         }
+    }
+
+    #[test]
+    fn delete_account_enrollments_cleans_up_pending_scoped_deletion_for_same_uid_only() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _fixture = Fixture::new("backend-pending-scoped-delete");
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+
+        // Save an enrollment and simulate an interrupted scoped deletion that
+        // already unlinked the primary file while leaving `{user}.deleting` and
+        // a UID-bound recovery envelope behind.
+        hybrid.save(&enrollment("embed:hybrid-fixture")).unwrap();
+        let recovery = hybrid.recovery_path(USER);
+        fs::create_dir_all(&recovery).unwrap();
+        hybrid
+            .delete_profile_with_guard(USER, "default", || Ok(()))
+            .expect_err("recovery directory blocks unlink, leaving pending scoped marker");
+        let marker = storage::scoped_deletion_record_path(hybrid, USER);
+        assert!(marker.is_file(), "pending scoped deletion marker present");
+        assert!(
+            !hybrid.primary_path(USER).exists(),
+            "primary already unlinked"
+        );
+        // Replace recovery blocker with a UID-owned recovery envelope.
+        fs::remove_dir(&recovery).unwrap();
+        let mut envelope =
+            crate::recovery::wrap(b"valid passphrase for recovery test", &[0x42; 32]).unwrap();
+        envelope.uid = Some(UID);
+        fs::write(&recovery, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        // A different UID must be refused with Ownership before touching anything.
+        {
+            let _other = account::remember(USER, UID + 1);
+            let err = hybrid
+                .delete_account_enrollments(USER)
+                .expect_err("other UID must not delete another account's pending deletion");
+            assert!(err.to_string().contains("pending scoped deletion"), "{err}");
+            assert!(marker.is_file());
+            assert!(recovery.is_file());
+        }
+
+        // The owning UID completes account-wide deletion cleanly without Orphaned.
+        hybrid
+            .delete_account_enrollments(USER)
+            .expect("owning UID cleans up interrupted scoped deletion");
+        assert!(!marker.exists(), "pending scoped marker must be removed");
+        assert!(!recovery.exists(), "remaining recovery must be removed");
     }
 }

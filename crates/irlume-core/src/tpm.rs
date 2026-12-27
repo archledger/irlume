@@ -116,10 +116,13 @@ fn tpm_err<E: std::fmt::Display>(e: E) -> Error {
 /// device it also carries the conversation marker (see [`RawConversation`]),
 /// which is removed when the context is dropped on any normal exit.
 pub(crate) struct TpmContext {
-    ctx: Context,
+    // Declared BEFORE `ctx` so Rust's field drop order unlinks the crash
+    // marker while `/dev/tpm0` is still held open exclusively, preventing a
+    // concurrent opener from racing on the marker file.
     _conversation: Option<RawConversation>,
+    ctx: Context,
     // Counts this context in `OPEN_CONTEXTS` while it lives (#1320). Last, so
-    // the count falls after the transport and the marker are gone.
+    // the count falls after the marker and transport are gone.
     #[cfg(test)]
     _counted: CountedContext,
 }
@@ -234,8 +237,8 @@ fn open_context_from(
                 None
             };
             Ok(TpmContext {
-                ctx,
                 _conversation: conversation,
+                ctx,
                 #[cfg(test)]
                 _counted: CountedContext::new(),
             })
@@ -301,6 +304,11 @@ fn loaded_handle_numbers(ctx: &mut Context) -> Result<Vec<u32>> {
     Ok(numbers)
 }
 
+const MARKER_FILENAME: &str = "tpm-raw-conversation";
+const MARKER_FILENAME_C: &std::ffi::CStr = c"tpm-raw-conversation";
+const MARKER_MAX_BYTES: usize = 64 * 1024;
+static MARKER_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The marker of one raw-device conversation. Handles loaded through
 /// `/dev/tpm0` belong to the chip, not to a process: nothing frees them if the
 /// loading process dies mid-conversation (the kernel reclaims only
@@ -314,40 +322,370 @@ fn loaded_handle_numbers(ctx: &mut Context) -> Result<Vec<u32>> {
 /// handles that appeared after that record are irlume's leaks and get flushed.
 ///
 /// The marker lives on tmpfs under the daemon's lock directory, so a reboot
-/// (which also resets the chip) clears it. Where the directory is missing or
-/// not writable the conversation runs without a marker and without a sweep;
-/// the raw device is still used, and only the crash recovery is lost.
+/// (which also resets the chip) clears it. Where the directory is missing,
+/// untrusted, or not writable the conversation runs without a marker and
+/// without a sweep; the raw device is still used, and only the crash recovery
+/// is lost.
 struct RawConversation {
-    path: std::path::PathBuf,
+    dir_fd: std::os::fd::OwnedFd,
+    marker_id: (libc::dev_t, libc::ino_t),
 }
 
 impl RawConversation {
     /// Recover from a predecessor's crash if its marker is present, then
-    /// record this conversation's starting state. `None` when no marker can be
-    /// kept (no lock directory): the raw device is used without recovery.
+    /// record this conversation's starting state. `None` when no verified
+    /// marker directory is available: the raw device is used without recovery.
     fn begin(ctx: &mut Context) -> Result<Option<Self>> {
-        let Some(path) = marker_path() else {
-            return Ok(None);
+        let dir = marker_dir_path();
+        let display_path = dir.join(MARKER_FILENAME);
+        let dir_fd = match open_verified_marker_dir(&dir) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                note_marker_unavailable_once(&display_path);
+                return Ok(None);
+            }
         };
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            sweep_after_crash(ctx, &parse_marker(&text))?;
+        match read_verified_marker(&dir_fd) {
+            Ok(Some(text)) => sweep_after_crash(ctx, &parse_marker(&text))?,
+            Ok(None) => {}
+            Err(_) => {
+                note_marker_unavailable_once(&display_path);
+                return Ok(None);
+            }
         }
         let loaded = loaded_handle_numbers(ctx)?;
-        if std::fs::write(&path, format_marker(&loaded)).is_err() {
-            note_marker_unavailable_once(&path);
+        let Ok(marker_id) = write_verified_marker(&dir_fd, format_marker(&loaded).as_bytes())
+        else {
+            note_marker_unavailable_once(&display_path);
             return Ok(None);
-        }
-        Ok(Some(Self { path }))
+        };
+        Ok(Some(Self { dir_fd, marker_id }))
     }
 }
 
 impl Drop for RawConversation {
     fn drop(&mut self) {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         // Every load in this module is paired with a flush on success and
         // error paths, so on a normal exit nothing of ours is left loaded and
         // the marker has served its purpose. A crash skips this, on purpose.
-        let _ = std::fs::remove_file(&self.path);
+        // Verify `(st_dev, st_ino)` matches the marker we published before
+        // unlinking so we never remove a replacement marker written later.
+        // SAFETY: `self.dir_fd` is a verified open directory fd and
+        // `MARKER_FILENAME_C` is a static NUL-terminated single filename.
+        let raw = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                MARKER_FILENAME_C.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return;
+        }
+        // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+        let entry_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let Ok(st) = marker_fstat(entry_fd.as_raw_fd()) else {
+            return;
+        };
+        drop(entry_fd);
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_dev, st.st_ino) != self.marker_id
+        {
+            return;
+        }
+        // SAFETY: `self.dir_fd` is a verified open directory fd and
+        // `MARKER_FILENAME_C` is a valid NUL-terminated single path component.
+        unsafe {
+            libc::unlinkat(self.dir_fd.as_raw_fd(), MARKER_FILENAME_C.as_ptr(), 0);
+        }
     }
+}
+
+fn marker_fstat(fd: libc::c_int) -> std::io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` provides writable storage for `fstat` and is assumed
+    // initialized only when `fstat` returns 0.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn marker_owner_trusted(st_uid: libc::uid_t, euid: libc::uid_t) -> bool {
+    if euid == 0 {
+        st_uid == 0
+    } else {
+        st_uid == 0 || st_uid == euid
+    }
+}
+
+fn open_verified_marker_dir(dir: &std::path::Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TPM marker directory path must be absolute",
+        ));
+    }
+    let mut parts = Vec::new();
+    for component in dir.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TPM marker directory path must not contain parent traversals",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TPM marker directory path must not be root",
+        ));
+    }
+
+    // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+
+    // SAFETY: `c"/"` is a static NUL-terminated path and `O_PATH` takes no mode.
+    let raw_root = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_root` is a newly created descriptor owned exclusively here.
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+    let root_st = marker_fstat(cur_fd.as_raw_fd())?;
+    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || root_st.st_uid != 0
+        || (root_st.st_mode & 0o022) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "TPM marker root directory failed trust verification",
+        ));
+    }
+
+    let last_idx = parts.len() - 1;
+    for (idx, part) in parts.into_iter().enumerate() {
+        let comp_c = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TPM marker directory path component contains a NUL byte",
+            )
+        })?;
+        // SAFETY: `cur_fd` is an open directory fd and `comp_c` is a valid
+        // NUL-terminated single path component (no slashes or `..`).
+        let raw_next = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                comp_c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_next < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+        let st = marker_fstat(next_fd.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TPM marker path component is not a directory",
+            ));
+        }
+        if !marker_owner_trusted(st.st_uid, euid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TPM marker directory ancestry has an untrusted owner",
+            ));
+        }
+        let writable = (st.st_mode & 0o022) != 0;
+        let sticky = (st.st_mode & libc::S_ISVTX) != 0;
+        if idx == last_idx {
+            if writable {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "TPM marker directory is group- or world-writable",
+                ));
+            }
+        } else if writable && !sticky {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TPM marker ancestor directory is non-sticky group- or world-writable",
+            ));
+        }
+        cur_fd = next_fd;
+    }
+
+    Ok(cur_fd)
+}
+
+fn read_verified_marker(dir_fd: &std::os::fd::OwnedFd) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    // SAFETY: `dir_fd` is a verified open directory fd and `MARKER_FILENAME_C`
+    // is a static NUL-terminated single filename.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            MARKER_FILENAME_C.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let st = marker_fstat(file.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "TPM marker is not a regular file",
+        ));
+    }
+    // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if !marker_owner_trusted(st.st_uid, euid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "TPM marker has an untrusted owner",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((MARKER_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MARKER_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "TPM marker exceeds maximum allowed size",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 TPM marker")
+    })?;
+    Ok(Some(text))
+}
+
+fn write_verified_marker(
+    dir_fd: &std::os::fd::OwnedFd,
+    content: &[u8],
+) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    const MAX_TEMP_ATTEMPTS: usize = 32;
+    let mut opened = None;
+    let mut last_err = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let seq = MARKER_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(".{MARKER_FILENAME}.tmp-{}-{seq}", std::process::id());
+        let tmp_c = CString::new(tmp_name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "temporary TPM marker filename contains NUL",
+            )
+        })?;
+        // SAFETY: `dir_fd` is a verified open directory fd, `tmp_c` is a valid
+        // NUL-terminated single filename, and `0o600` is passed as `mode_t`.
+        let raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::mode_t,
+            )
+        };
+        if raw >= 0 {
+            // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+            opened = Some((
+                tmp_c,
+                std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) }),
+            ));
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            last_err = Some(err);
+            continue;
+        }
+        return Err(err);
+    }
+    let (tmp_c, mut file) = match opened {
+        Some(pair) => pair,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exhausted temporary TPM marker filenames",
+                )
+            }));
+        }
+    };
+    let unlink_temp = || {
+        // SAFETY: `dir_fd` is open and `tmp_c` is a valid single filename.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+    };
+    // SAFETY: `file` holds a valid open file descriptor.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        drop(file);
+        unlink_temp();
+        return Err(err);
+    }
+    if let Err(err) = file.write_all(content) {
+        drop(file);
+        unlink_temp();
+        return Err(err);
+    }
+    let st = match marker_fstat(file.as_raw_fd()) {
+        Ok(st) => st,
+        Err(err) => {
+            drop(file);
+            unlink_temp();
+            return Err(err);
+        }
+    };
+    drop(file);
+    // SAFETY: `dir_fd` is open and both `tmp_c` and `MARKER_FILENAME_C` are
+    // valid NUL-terminated single filenames inside it.
+    if unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_c.as_ptr(),
+            dir_fd.as_raw_fd(),
+            MARKER_FILENAME_C.as_ptr(),
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        unlink_temp();
+        return Err(err);
+    }
+    Ok((st.st_dev, st.st_ino))
 }
 
 /// Flush the handles a crashed predecessor left loaded: those loaded now that
@@ -390,13 +728,21 @@ fn handles_to_flush(loaded: &[u32], prior: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Marker file location: `IRLUME_TPM_MARKER_DIR` (tests, containers) or the
-/// daemon's tmpfs lock directory. `None` when the directory does not exist.
-fn marker_path() -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("IRLUME_TPM_MARKER_DIR")
+fn marker_dir_path() -> std::path::PathBuf {
+    std::env::var_os("IRLUME_TPM_MARKER_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/run/lock/irlume"));
-    dir.is_dir().then(|| dir.join("tpm-raw-conversation"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/run/lock/irlume"))
+}
+
+/// Marker file location: `IRLUME_TPM_MARKER_DIR` (tests, containers) or the
+/// daemon's tmpfs lock directory. `None` when the directory does not exist or
+/// fails ownership/mode verification.
+#[cfg(test)]
+fn marker_path() -> Option<std::path::PathBuf> {
+    let dir = marker_dir_path();
+    open_verified_marker_dir(&dir)
+        .ok()
+        .map(|_| dir.join(MARKER_FILENAME))
 }
 
 fn format_marker(handles: &[u32]) -> String {

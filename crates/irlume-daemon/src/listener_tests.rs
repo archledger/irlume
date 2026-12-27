@@ -27,7 +27,7 @@ fn identity(fd: i32) -> (u64, u64) {
 }
 
 struct ActivationSocket {
-    dir: PathBuf,
+    _dir: crate::test_support::ShortSocketDir,
     path: PathBuf,
     fd: Option<OwnedFd>,
     identity: (u64, u64),
@@ -37,9 +37,8 @@ struct ActivationSocket {
 impl ActivationSocket {
     // Call only after test_support::isolated has entered the dedicated child.
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("irlume-listener-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("activation.sock");
+        let dir = crate::test_support::short_socket_dir("act");
+        let path = dir.path().join("activation.sock");
         let listener = UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -67,7 +66,7 @@ impl ActivationSocket {
         assert!(!socket_activated(), "a fresh child must not be activated");
         println!("fixture proved non-CLOEXEC fd3; socket={identity:?}; status={status_flags}");
         Self {
-            dir,
+            _dir: dir,
             path,
             fd: Some(fd),
             identity,
@@ -83,12 +82,6 @@ impl ActivationSocket {
         // Transfer ownership to the production adoption call, without duping
         // or changing the descriptor's close-on-exec state along the way.
         assert_eq!(self.fd.take().unwrap().into_raw_fd(), ACTIVATION_FD);
-    }
-}
-
-impl Drop for ActivationSocket {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

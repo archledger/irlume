@@ -2631,6 +2631,46 @@ fn checked_pam_writes_and_backup_restore_refuse_symlinks_and_concurrent_edits() 
 }
 
 #[test]
+fn checked_backup_owner_allows_non_root_plan_against_root_pam_dir() {
+    assert_eq!(files::expected_backup_owner_uid_for(0, 0), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(0, 1000), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(1000, 0), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(1000, 1000), Ok(1000));
+    assert!(files::expected_backup_owner_uid_for(1000, 2000).is_err());
+
+    let (dir, _guard) = scratch("checked-backup-owner");
+    let bak = dir.join(format!("sudo{BACKUP}"));
+    file_at(&bak, "original stack\n", 0o644);
+    let my_uid = effective_uid();
+
+    assert_eq!(
+        files::read_checked_backup_with_euid(&bak, my_uid)
+            .unwrap()
+            .as_deref(),
+        Some("original stack\n")
+    );
+    if my_uid != 0 {
+        let root_err = files::read_checked_backup_with_euid(&bak, 0)
+            .expect_err("root caller must refuse non-root backup even in non-root dir");
+        assert!(root_err.contains("not uid 0"), "{root_err}");
+        let foreign_uid = if my_uid == u32::MAX { 1 } else { my_uid + 1 };
+        let foreign_err = files::read_checked_backup_with_euid(&bak, foreign_uid)
+            .expect_err("non-root caller must refuse backup in another non-root user's dir");
+        assert!(
+            foreign_err.contains("parent directory is owned by uid"),
+            "{foreign_err}"
+        );
+    } else {
+        assert_eq!(
+            files::read_checked_backup_with_euid(&bak, 1000)
+                .unwrap()
+                .as_deref(),
+            Some("original stack\n")
+        );
+    }
+}
+
+#[test]
 fn enable_permitted_refuses_when_daemon_caps_not_established() {
     let err =
         enable_permitted(true, false).expect_err("unestablished daemon caps must refuse enable");

@@ -1546,10 +1546,68 @@ fn write_private_bytes_checked_as(
     )
 }
 
+/// Expected owner uid for reading a `.pre-irlume` backup given the caller's
+/// effective uid and the backup's parent directory owner uid.
+///
+/// Root (`euid == 0`) always requires root-owned (`0`) backups. An
+/// unprivileged caller planning against a root-owned PAM directory such as
+/// `/etc/pam.d` also expects root-owned (`0`) backups so non-root `login plan`
+/// matches root `login apply`; inside a caller-owned directory (unit tests),
+/// the caller's own uid is expected. Any other non-root directory owner fails
+/// closed.
+pub(super) fn expected_backup_owner_uid_for(euid: u32, parent_uid: u32) -> Result<u32, String> {
+    if euid == 0 || parent_uid == 0 {
+        Ok(0)
+    } else if parent_uid == euid {
+        Ok(euid)
+    } else {
+        Err(format!(
+            "parent directory is owned by uid {parent_uid}, not root or uid {euid}"
+        ))
+    }
+}
+
+fn expected_backup_owner_uid(bak: &Path, euid: u32) -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if euid == 0 {
+        return Ok(0);
+    }
+    let parent = bak
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+    let parent_uid = if parent_meta.uid() == 0 && parent_meta.file_type().is_symlink() {
+        // Follow a root-owned directory symlink (e.g. NixOS `/etc/pam.d`) only
+        // when its resolved target directory is also root-owned.
+        let target_meta =
+            std::fs::metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+        if !target_meta.is_dir() {
+            return Err(format!("{} is not a directory", parent.display()));
+        }
+        target_meta.uid()
+    } else {
+        parent_meta.uid()
+    };
+    expected_backup_owner_uid_for(euid, parent_uid)
+        .map_err(|reason| format!("{}: {reason}", bak.display()))
+}
+
 /// Read a `.pre-irlume` backup file safely without following symlinks,
-/// verifying that it is a single-linked regular file owned by the effective
-/// uid (`0` in production). Returns `Ok(None)` when the backup does not exist.
+/// verifying that it is a single-linked regular file owned by the trusted
+/// installation owner (uid `0` when running as root or inspecting a root-owned
+/// PAM directory such as `/etc/pam.d`, or the effective uid inside an
+/// unprivileged caller-owned directory). Returns `Ok(None)` when the backup
+/// does not exist.
 pub(super) fn read_checked_backup(bak: &Path) -> Result<Option<String>, String> {
+    read_checked_backup_with_euid(bak, super::effective_uid())
+}
+
+pub(super) fn read_checked_backup_with_euid(
+    bak: &Path,
+    euid: u32,
+) -> Result<Option<String>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let Some(identity) = inspect_target(bak)? else {
@@ -1579,7 +1637,7 @@ pub(super) fn read_checked_backup(bak: &Path) -> Result<Option<String>, String> 
             bak.display()
         ));
     }
-    let expected_uid = super::effective_uid();
+    let expected_uid = expected_backup_owner_uid(bak, euid)?;
     if meta.uid() != expected_uid {
         return Err(format!(
             "{} is owned by uid {}, not uid {expected_uid}; refusing to restore it",

@@ -143,38 +143,12 @@ impl App {
         lines
     }
 
-    /// Responsive column widths `(name_w, role_w, kind_w)` for the Cameras
-    /// table. Reserves `>= 20` columns at `90x24` and `>= 16` columns on
-    /// narrower panes for `Status` so `⚠ privacy ON` and `● ready` stay whole
-    /// while long camera names ellipsize first.
-    pub(in crate::tui) fn camera_column_widths(
-        total_width: usize,
-        wide: bool,
-    ) -> (usize, usize, usize) {
-        let avail = total_width.saturating_sub(3); // leading " ● " / "▎● " marker
-        let kind_w = if !wide && total_width >= 86 { 10 } else { 0 };
-        let status_min = if total_width >= 60 { 20 } else { 16 };
-        let budget = avail.saturating_sub(kind_w + status_min);
-        let role_w = if budget >= 49 {
-            22
-        } else if budget >= 38 {
-            19
-        } else if budget >= 30 {
-            16
-        } else {
-            budget / 2
-        };
-        let name_w = budget.saturating_sub(role_w).clamp(8, 27);
-        (name_w, role_w, kind_w)
-    }
-
     pub(in crate::tui) fn draw_cameras(&self, f: &mut Frame, area: Rect) {
         // Wide terminals get the selected camera's details in a right-hand
         // column, always; narrower ones keep the Enter panel below the list.
         let (left_area, details_area) = self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
         let wide = details_area.is_some();
         let area = Self::split_left_with_gutter(left_area, wide);
-        let mut page_actions = Vec::new();
         // The active pair comes from the daemon's Health, NOT from
         // select_pair(): that helper falls through to discovery when no
         // explicit pair is configured, and discovery opens every node. This
@@ -264,13 +238,21 @@ impl App {
             Vec::new()
         };
         let mipi_lines: usize = wrapped_mipi.iter().map(Vec::len).sum();
-        let list_rows = shown_count
+        // Camera pairs render as 2-line topology cards (`Name [Role] ... Status`
+        // + `├─ RGB /dev/videoX   └─ IR /dev/videoY · built-in`).
+        let pair_card_lines = shown_count.saturating_mul(2);
+        let list_rows = pair_card_lines
             .max(inventory.map_or(0, |value| value.candidates.len()))
             .max(mipi_lines)
             .max(1) as u16
             + 1;
+        let max_list_h = if area.height >= 12 {
+            area.height.saturating_sub(6)
+        } else {
+            area.height.saturating_sub(1).max(1)
+        };
         let [list_area, info_area] = Layout::vertical([
-            Constraint::Length((list_rows + 1).min(area.height.saturating_sub(1).max(1))),
+            Constraint::Length((list_rows + 1).min(max_list_h).max(2.min(area.height))),
             Constraint::Min(0),
         ])
         .areas(area);
@@ -282,9 +264,9 @@ impl App {
             Constraint::Min(1),
         ])
         .areas(list_area);
-        let show_scrollbar = shown_count > usize::from(rows_area.height)
-            && rows_area.width > 5
-            && rows_area.height >= 2;
+        let visible_pair_slots = usize::from(rows_area.height / 2).max(1);
+        let show_scrollbar =
+            shown_count > visible_pair_slots && rows_area.width > 5 && rows_area.height >= 2;
         let list_draw_area = if show_scrollbar {
             Rect::new(
                 rows_area.x,
@@ -296,7 +278,6 @@ impl App {
             rows_area
         };
         let row_width = usize::from(list_draw_area.width);
-        let (name_w, role_w, kind_w) = Self::camera_column_widths(row_width, wide);
         let theme = th();
 
         // ---- selectable list of trusted (physical) Hello camera pairs ----
@@ -328,18 +309,13 @@ impl App {
                         v.push(ListItem::new(text));
                     }
                 } else {
-                    // Only claim "none" when the daemon actually said so. An
-                    // unanswered ListCameras (daemon down, busy with a capture,
-                    // or older than the request) is not an observation, and
-                    // printing "no camera found" for it contradicted the active
-                    // pair shown right below (#187).
                     v.push(ListItem::new(Span::styled(
                         if inventory.is_some() {
                             "No UVC candidates in the current passive inventory; other camera backends are not covered."
                         } else {
                             "Current camera inventory unavailable; no hardware absence is inferred."
                         },
-                        th().muted_style(),
+                        theme.muted_style(),
                     )));
                 }
             }
@@ -347,91 +323,118 @@ impl App {
         } else if filtered_indices.is_empty() {
             vec![ListItem::new(Span::styled(
                 "No cameras match the active filter (press Esc to clear).",
-                th().muted_style(),
+                theme.muted_style(),
             ))]
         } else {
-            // Name, role, kind, then the one status that matters right now
-            // (ADR-0029). Nodes and USB ids live in the details panel.
+            // 2-line Camera Pair Topology Cards:
+            // Line 1: `● Built-in Camera  [Primary]` + right-aligned status pill
+            // Line 2: `  ├─ RGB /dev/video0   └─ IR /dev/video2  · built-in`
             let external_blocked = self.preference_state().forbid_external_cameras;
+            let elevated = theme.uses_surface_elevation();
             filtered_indices
                 .iter()
                 .map(|&idx| {
                     let p = &pairs[idx];
                     let selected = idx == self.cam_sel;
                     let active = p.rgb == argb && p.ir == air;
-                    let kind = if p.fixed { "built-in" } else { "external" };
+                    let kind = if p.fixed { "built-in" } else { "external USB" };
                     let priv_on = p.privacy && self.source_usable(Source::CameraPrivacy);
                     let role = self.camera_role(p);
-                    let role_text = match role {
-                        CameraRole::Secondary(index) => format!("Added camera #{index}"),
-                        other => other.label().to_string(),
+                    let role_badge = match role {
+                        CameraRole::Primary => "[Primary camera]".to_string(),
+                        CameraRole::Secondary(index) => format!("[Added camera #{index}]"),
+                        CameraRole::Unenrolled => "[not enrolled]".to_string(),
+                        CameraRole::Unknown => "[role unknown]".to_string(),
                     };
-                    // A group whose store is stale cannot authenticate until
-                    // it is re-authorized (ADR-0024 §1.1): the row says so
-                    // instead of "ready".
                     let stale = matches!(role, CameraRole::Secondary(index)
                         if self.camera_groups.get(index - 1).is_some_and(|group| group.stale));
                     let no_usable_scans = self.no_usable_scans_for(role);
-                    let lead = if selected && theme.uses_surface_elevation() {
+                    let status_span = if priv_on {
+                        Span::styled(
+                            "⚠ privacy ON",
+                            Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
+                        )
+                    } else if !p.fixed && external_blocked == Some(true) {
+                        Span::styled("○ blocked by policy", theme.muted_style())
+                    } else if !p.fixed && external_blocked.is_none() {
+                        Span::styled("◐ policy unobserved", Style::new().fg(theme.warn))
+                    } else if matches!(role, CameraRole::Unenrolled) {
+                        Span::styled("○ cannot sign in", theme.muted_style())
+                    } else if matches!(role, CameraRole::Unknown) {
+                        Span::styled("◐ role unknown", theme.muted_style())
+                    } else if stale {
+                        Span::styled("⚠ inactive (primary changed)", Style::new().fg(theme.warn))
+                    } else if no_usable_scans {
+                        Span::styled("○ no usable scans", theme.muted_style())
+                    } else if !self.source_usable(Source::CameraPrivacy) {
+                        Span::styled("◐ privacy unobserved", Style::new().fg(theme.warn))
+                    } else {
+                        Span::styled(
+                            "● ready",
+                            Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                        )
+                    };
+                    let lead = if selected && elevated {
                         Span::styled("▎", Style::new().fg(theme.accent))
                     } else {
                         Span::raw(" ")
                     };
-                    let mut spans = vec![
-                        lead,
-                        Span::styled(
-                            if active { "● " } else { "○ " },
-                            Style::new().fg(if active { theme.ok } else { Color::Reset }),
-                        ),
-                        Span::styled(
-                            format!(
-                                "{} ",
-                                fit_columns(&camera_row_name(p), name_w.saturating_sub(1))
-                            ),
-                            if active {
-                                Style::new().add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::new()
-                            },
-                        ),
-                        Span::styled(
-                            format!("{} ", fit_columns(&role_text, role_w.saturating_sub(1))),
-                            match role {
-                                CameraRole::Unenrolled | CameraRole::Unknown => th().muted_style(),
-                                _ => Style::new().fg(theme.accent),
-                            },
-                        ),
-                    ];
-                    if kind_w > 0 {
-                        spans.push(Span::styled(format!("{kind:<kind_w$}"), th().muted_style()));
-                    }
-                    spans.push(if priv_on {
-                        Span::styled("⚠ privacy ON", Style::new().fg(theme.err))
-                    } else if !p.fixed && external_blocked == Some(true) {
-                        // The daemon refuses every non-fixed camera under
-                        // this policy: "ready" would be a false promise.
-                        Span::styled("○ blocked by policy", th().muted_style())
-                    } else if !p.fixed && external_blocked.is_none() {
-                        Span::styled("◐ policy unobserved", Style::new().fg(theme.warn))
-                    } else if matches!(role, CameraRole::Unenrolled) {
-                        // An unenrolled pair cannot sign in: "ready"
-                        // would contradict the refusal it would get.
-                        Span::styled("○ cannot sign in", th().muted_style())
-                    } else if matches!(role, CameraRole::Unknown) {
-                        Span::styled("◐ role unknown", th().muted_style())
-                    } else if stale {
-                        Span::styled("⚠ inactive (primary changed)", Style::new().fg(theme.warn))
-                    } else if no_usable_scans {
-                        // The enrollment matches this camera but holds no
-                        // template the loaded recognizer can use: the
-                        // daemon refuses before capture, so not "ready".
-                        Span::styled("○ no usable scans", th().muted_style())
-                    } else if !self.source_usable(Source::CameraPrivacy) {
-                        Span::styled("◐ privacy unobserved", Style::new().fg(theme.warn))
+                    let dot = Span::styled(
+                        if active { "● " } else { "○ " },
+                        Style::new().fg(if active { theme.ok } else { Color::Reset }),
+                    );
+                    let role_style = match role {
+                        CameraRole::Unenrolled | CameraRole::Unknown => theme.muted_style(),
+                        _ => Style::new().fg(theme.accent),
+                    };
+                    let status_w = status_span.width();
+                    let role_w = Line::raw(&role_badge).width();
+                    let name_budget = if row_width < 60 {
+                        // On very narrow panes (< 60 cols), preserve the camera
+                        // name so the clipped status pill shows a styled `…`.
+                        row_width.saturating_sub(3 + role_w + 2 + 12).max(16)
                     } else {
-                        Span::styled("● ready", Style::new().fg(theme.ok))
-                    });
-                    ListItem::new(clip_line(Line::from(spans), row_width))
+                        row_width
+                            .saturating_sub(3 + role_w + 2 + status_w + 2)
+                            .max(8)
+                    };
+                    let name_fit = clip_columns(&camera_row_name(p), name_budget);
+                    let mut line1_spans = vec![
+                        lead,
+                        dot,
+                        Span::styled(name_fit, Style::new().add_modifier(Modifier::BOLD)),
+                        Span::raw("  "),
+                        Span::styled(role_badge, role_style),
+                    ];
+                    let left1_w: usize = line1_spans.iter().map(Span::width).sum();
+                    let pad1 = row_width.saturating_sub(left1_w + status_w);
+                    if pad1 > 0 {
+                        line1_spans.push(Span::raw(" ".repeat(pad1)));
+                    } else {
+                        line1_spans.push(Span::raw(" "));
+                    }
+                    line1_spans.push(status_span);
+                    let line1 = clip_line(Line::from(line1_spans), row_width);
+
+                    let lead2 = if selected && elevated {
+                        Span::styled("▎", Style::new().fg(theme.accent))
+                    } else {
+                        Span::raw(" ")
+                    };
+                    let branch_text = if row_width >= 56 {
+                        format!(
+                            "  ├─ RGB {}   └─ IR {}  · {kind}",
+                            printable(&p.rgb),
+                            printable(&p.ir)
+                        )
+                    } else {
+                        format!("  ├─ {}  └─ {}", printable(&p.rgb), printable(&p.ir))
+                    };
+                    let line2 = clip_line(
+                        Line::from(vec![lead2, Span::styled(branch_text, theme.muted_style())]),
+                        row_width,
+                    );
+                    ListItem::new(vec![line1, line2])
                 })
                 .collect()
         };
@@ -450,9 +453,7 @@ impl App {
             &mut st,
         );
         if show_scrollbar {
-            let max_pos = filtered_indices
-                .len()
-                .saturating_sub(usize::from(rows_area.height));
+            let max_pos = filtered_indices.len().saturating_sub(visible_pair_slots);
             let mut bar_state =
                 ScrollbarState::new(max_pos.saturating_add(1)).position(st.offset().min(max_pos));
             let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -461,7 +462,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(theme.accent))
-                .track_style(th().muted_style());
+                .track_style(theme.muted_style());
             f.render_stateful_widget(bar, rows_area, &mut bar_state);
             let track = Rect::new(
                 rows_area.right().saturating_sub(1),
@@ -478,20 +479,16 @@ impl App {
                 },
             );
         }
-        for i in 0..filtered_indices
-            .len()
-            .saturating_sub(st.offset())
-            .min(list_draw_area.height as usize)
-        {
-            let real_idx = filtered_indices[i + st.offset()];
-            let row_rect = Rect::new(
-                list_draw_area.x,
-                list_draw_area.y.saturating_add(i as u16),
-                list_draw_area.width,
-                1,
-            );
+        let mut card_y = list_draw_area.y;
+        for &real_idx in filtered_indices.iter().skip(st.offset()) {
+            let card_h = 2u16;
+            if card_y.saturating_add(card_h) > list_draw_area.bottom() {
+                break;
+            }
+            let row_rect = Rect::new(list_draw_area.x, card_y, list_draw_area.width, card_h);
             self.hit(row_rect, Click::Select(real_idx));
             self.register_page_row_hit(row_rect, PageRowHit::CameraPair(real_idx));
+            card_y = card_y.saturating_add(card_h);
         }
 
         // Health carries the daemon's cached device observation. Client-side
@@ -560,20 +557,23 @@ impl App {
             }
             None => Span::styled("not fetched yet".to_string(), th().muted_style()),
         };
+        let bar_w = if wide && info_area.width > 8 {
+            info_area.width.saturating_sub(2)
+        } else {
+            info_area.width
+        };
         let details_for = |p: &irlume_common::CameraPairInfo, with_actions: bool| {
             let configured = argb == p.rgb && air == p.ir;
             let mut lines = self.camera_details_lines(p, configured);
-            // The schedule observation belongs to the configured pair;
-            // another camera's details do not borrow it.
             lines.push(Line::from(vec![
-                Span::styled("  capture schedule  ", th().muted_style()),
+                Span::styled("  capture schedule  ", theme.muted_style()),
                 if configured {
                     capture.clone()
                 } else {
                     Span::styled(
                         "measured for the configured pair only; use this camera (u) to qualify it"
                             .to_string(),
-                        th().muted_style(),
+                        theme.muted_style(),
                     )
                 },
             ]));
@@ -587,43 +587,38 @@ impl App {
                         lines.push(state_row(
                             "runtime ctx",
                             12,
-                            Span::styled(ctx.clone(), th().muted_style()),
+                            Span::styled(ctx.clone(), theme.muted_style()),
                         ));
                     }
                     if let Some(ctx) = &observed.qualification_context {
                         lines.push(state_row(
                             "qualify ctx",
                             12,
-                            Span::styled(ctx.clone(), th().muted_style()),
+                            Span::styled(ctx.clone(), theme.muted_style()),
                         ));
                     }
                 }
             }
-            let mut actions = Vec::new();
+            let mut targets = Vec::new();
             if with_actions {
                 lines.push(Line::raw(""));
-                push_page_actions(
-                    &mut lines,
-                    &mut actions,
-                    &[
-                        (
-                            "u",
-                            "always use this camera (writes /etc/irlume/cameras.conf)",
-                        ),
-                        ("a", "add as secondary camera (asks first)"),
-                        ("s", "set up IR emitter"),
-                        (
-                            "d",
-                            "camera diagnostics (asks first; restores session controls)",
-                        ),
-                        ("t", "tune capture (holds the camera ~1 min)"),
-                        ("p", "list emitter units (writes nothing)"),
-                        ("o", "open Camera Controls (RGB/IR tuning & V4L2 inspect)"),
-                        ("esc", "back to the list"),
-                    ],
-                );
+                let buttons = vec![
+                    if configured {
+                        widgets::ActionButton::secondary("u", "Use Camera")
+                    } else {
+                        widgets::ActionButton::primary("u", "Use Camera")
+                    },
+                    widgets::ActionButton::secondary("a", "Add Secondary"),
+                    widgets::ActionButton::secondary("s", "IR Emitter"),
+                    widgets::ActionButton::secondary("d", "Diagnostics"),
+                    widgets::ActionButton::secondary("t", "Tune Capture"),
+                    widgets::ActionButton::secondary("p", "List Units"),
+                    widgets::ActionButton::secondary("o", "Controls"),
+                    widgets::ActionButton::secondary("esc", "Back"),
+                ];
+                self.push_action_bar_lines(&mut lines, &mut targets, &buttons, bar_w, 2, false);
             }
-            (lines, actions)
+            (lines, targets)
         };
         let selected_pair = filtered_indices
             .contains(&self.cam_sel)
@@ -639,88 +634,75 @@ impl App {
             );
             self.draw_inspector_pane(f, details_area, spec);
         }
-        // Enter opens the full panel below the list in either layout: on a
-        // wide terminal it is the readable, scrollable copy of the column
-        // (a short window clips the column) with the camera's actions, so
-        // the state Esc closes is always one the person can see.
         if self.cam_details {
             if let Some(p) = selected_pair {
-                let (lines, actions) = details_for(p, true);
-                page_actions = actions;
-                self.draw_action_paragraph(f, info_area, lines, &page_actions);
+                let (lines, targets) = details_for(p, true);
+                self.draw_page_paragraph(f, info_area, lines, &targets, None);
                 return;
             }
         }
         let mut lines = vec![Line::from(vec![
-            Span::styled("  configured ", th().muted_style()),
+            Span::styled("  configured ", theme.muted_style()),
             Span::styled(active, active_style),
         ])];
+        let selected_unconfigured = selected_pair.is_some_and(|p| p.rgb != argb || p.ir != air);
         if let Some(p) = selected_pair {
             if p.rgb != argb || p.ir != air {
                 lines.push(Line::from(vec![
-                    Span::styled("  selected ", th().muted_style()),
-                    Span::styled(camera_row_name(p), Style::new()),
-                    Span::styled("   [u] to use it", Style::new().fg(th().accent)),
+                    Span::styled("  selected   ", theme.muted_style()),
+                    Span::styled(
+                        camera_row_name(p),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    ),
                 ]));
             }
         }
         lines.push(Line::from(vec![
-            Span::styled("  capture history  ", th().muted_style()),
+            Span::styled("  capture history  ", theme.muted_style()),
             capture,
         ]));
-        // Read-only split-pair trust summary from daemon Health (ADR-0032
-        // amendment 2026-10-13). Never exposes privileged device paths,
-        // serials, or USB topology and adds no mutation controls.
         let split_pairs = match self.health.as_ref().map(|h| h.split_trust) {
-            None => Span::styled("◐ unobserved (see Diagnostics)", th().muted_style()),
+            None => Span::styled("◐ unobserved (see Diagnostics)", theme.muted_style()),
             Some(Some(true)) => Span::styled(
                 "⚠ experimental (sudo irlume split status)",
-                Style::new().fg(th().warn),
+                Style::new().fg(theme.warn),
             ),
             Some(Some(false)) => {
-                Span::styled("○ disabled (sudo irlume split setup)", th().muted_style())
+                Span::styled("○ disabled (sudo irlume split setup)", theme.muted_style())
             }
-            Some(None) => Span::styled("◐ unsupported (older daemon)", th().muted_style()),
+            Some(None) => Span::styled("◐ unsupported (older daemon)", theme.muted_style()),
         };
         lines.push(Line::from(vec![
-            Span::styled("  split pairs      ", th().muted_style()),
+            Span::styled("  split pairs      ", theme.muted_style()),
             split_pairs,
         ]));
+        if !wide {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  IR emitter (850nm): setup writes documented UVC controls on request; F4 shows known work.",
+                theme.muted_style(),
+            )));
+        }
         lines.push(Line::raw(""));
-        lines.push(section("IR emitter (850nm)"));
-        lines.push(Line::from(Span::styled(
-            "  Setting this up writes to your camera. It uses only the controls",
-            th().muted_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "  your camera's USB descriptor documents; this setup runs on request.",
-            th().muted_style(),
-        )));
-        lines.push(Line::raw(
-            "  Authentication and automatic qualification may use the emitter.",
-        ));
-        lines.push(Line::raw(
-            "  F4 shows known current work; it does not prove physical camera power.",
-        ));
-        push_page_actions(
-            &mut lines,
-            &mut page_actions,
-            &[
-                ("a", "add selected pair as secondary camera (asks first)"),
-                ("r", "refresh the camera list"),
-                ("c", "inspect capture qualification (asks first)"),
-                (
-                    "d",
-                    "camera diagnostics (asks first; restores session controls)",
-                ),
-                ("s", "set up emitter"),
-                ("t", "tune capture (holds the camera ~1 min)"),
-                ("p", "list units (writes nothing)"),
-                ("o", "open Camera Controls (RGB/IR tuning & V4L2 inspect)"),
-            ],
-        );
-        // Borderless (no box-in-box); the content panel is the only frame.
-        self.draw_action_paragraph(f, info_area, lines, &page_actions);
+        let mut targets = Vec::new();
+        let mut cam_buttons = Vec::new();
+        if selected_unconfigured {
+            cam_buttons.push(widgets::ActionButton::primary("u", "Use Camera"));
+            cam_buttons.push(widgets::ActionButton::secondary("o", "Camera Controls"));
+        } else {
+            cam_buttons.push(widgets::ActionButton::primary("o", "Camera Controls"));
+        }
+        cam_buttons.extend([
+            widgets::ActionButton::secondary("a", "Add Secondary"),
+            widgets::ActionButton::secondary("r", "Refresh"),
+            widgets::ActionButton::secondary("c", "Qualification"),
+            widgets::ActionButton::secondary("d", "Diagnostics"),
+            widgets::ActionButton::secondary("s", "IR Emitter"),
+            widgets::ActionButton::secondary("t", "Tune Capture"),
+            widgets::ActionButton::secondary("p", "List Units"),
+        ]);
+        self.push_action_bar_lines(&mut lines, &mut targets, &cam_buttons, bar_w, 2, false);
+        self.draw_page_paragraph(f, info_area, lines, &targets, None);
     }
 
     /// Chronological `capture_ms` latency samples from already-populated
@@ -978,20 +960,32 @@ impl App {
         } else {
             let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
             let avg = (sum / (samples.len() as u128)) as u64;
-            let max_ms = samples.iter().copied().max().unwrap_or(avg);
+            let latest = samples.last().copied().unwrap_or(avg);
             let n = samples.len();
+            let noun = if n == 1 { "sample" } else { "samples" };
             items.push(InspectorItem::Sparkline {
                 label: "latency".into(),
                 samples,
-                summary: format!("avg {avg} ms · max {max_ms} ms ({n} samples)"),
+                summary: format!("latest {latest} ms · avg {avg} ms ({n} {noun})"),
             });
         }
+
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("IR emitter (850nm)".into()));
+        items.push(InspectorItem::Text {
+            line: Line::from(Span::styled(
+                "  IR emitter setup writes only documented UVC extension controls on request. Authentication and qualification may fire the emitter; F4 shows known work.",
+                theme.muted_style(),
+            )),
+            indent: 2,
+            action: None,
+            required: false,
+        });
 
         widgets::InspectorSpec::new(items).with_label_width(10)
     }
 
     pub(in crate::tui) fn draw_fingerprint(&self, f: &mut Frame, area: Rect) {
-        let mut page_actions = Vec::new();
         if !self.fp_known {
             self.draw_action_paragraph(
                 f,
@@ -1001,7 +995,7 @@ impl App {
                     Line::raw("  reader   unknown (waiting for background observation)"),
                     Line::raw("  enrolled unknown"),
                 ],
-                &page_actions,
+                &[],
             );
             return;
         }
@@ -1039,16 +1033,12 @@ impl App {
             ),
             Line::raw(""),
         ];
+        let mut targets = Vec::new();
         if self.fp.available {
             lines.push(Line::from(Span::styled(
                 "  Uses stock fprintd + pam_fprintd. The active method determines whether face is enabled.",
                 th().muted_style(),
             )));
-            // Per-surface coverage (#155), the same table `fingerprint status`
-            // prints: which prompts a finger actually answers, over the same
-            // search path libpam uses (machine then vendor, #208).
-            // Shown only when at least one surface reaches the module; a
-            // face-only box would render a column of ✗ noise.
             if self.fp_coverage.iter().any(|(_, _, reaches)| *reaches) {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
@@ -1069,29 +1059,20 @@ impl App {
                 }
             }
             lines.push(Line::raw(""));
-            push_page_actions(
-                &mut lines,
-                &mut page_actions,
-                &[
-                    ("a", "enroll a finger"),
-                    ("t", "test a finger"),
-                    ("x", "wipe all"),
-                ],
-            );
-            push_page_actions(
-                &mut lines,
-                &mut page_actions,
-                &[
-                    ("e", "enable fingerprint login (sudo)"),
-                    ("d", "remove from login"),
-                ],
-            );
+            let fp_buttons = vec![
+                widgets::ActionButton::primary("a", "enroll a finger"),
+                widgets::ActionButton::secondary("t", "test a finger"),
+                widgets::ActionButton::secondary("e", "enable fingerprint login"),
+                widgets::ActionButton::secondary("d", "remove from login"),
+                widgets::ActionButton::destructive("x", "wipe all"),
+            ];
+            self.push_action_bar_lines(&mut lines, &mut targets, &fp_buttons, area.width, 2, false);
         } else {
             lines.push(Line::from(Span::styled(
                 "  No usable reader on this device; fingerprint unavailable.",
                 th().muted_style(),
             )));
         }
-        self.draw_action_paragraph(f, area, lines, &page_actions);
+        self.draw_page_paragraph(f, area, lines, &targets, None);
     }
 }

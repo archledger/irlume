@@ -294,6 +294,209 @@ impl Theme {
         }
     }
 
+    /// Calm elevated chrome pill style for top-bar badges (`irlume`, mode
+    /// selector, Exit) and footer keycaps. Uses `bg_elevated` + `accent` on
+    /// TrueColor/Ansi256 terminals with known polarity, preserving high-visibility
+    /// `REVERSED | BOLD` on `Ansi16`, `Monochrome`, and `--high-contrast`.
+    pub(super) fn chrome_pill_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new()
+                .bg(self.bg_elevated)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            self.chip
+        }
+    }
+
+    /// Active chrome pill style (e.g. selected Simple/Advanced mode segment).
+    pub(super) fn chrome_pill_active_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new()
+                .bg(self.bg_selected)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            self.chip
+        }
+    }
+
+    /// Hovered chrome pill style.
+    pub(super) fn chrome_pill_hover_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new()
+                .bg(self.bg_hover)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            self.button_hover_style()
+        }
+    }
+
+    /// Single-layer elevated card background fill.
+    pub(super) fn card_surface_style(self) -> Style {
+        if self.uses_surface_elevation() {
+            Style::new().bg(self.bg_elevated)
+        } else {
+            Style::new()
+        }
+    }
+
+    /// Primary call-to-action button style (WCAG AA >= 4.5:1 across dark/light).
+    pub(super) fn btn_primary_style(self, hovered: bool) -> Style {
+        let mut style = match (self.depth, self.polarity, self.high_contrast) {
+            (ColorDepth::TrueColor, ThemePolarity::Dark, false) => Style::new()
+                .fg(Color::Rgb(24, 27, 30))
+                .bg(Color::Rgb(61, 174, 233))
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::TrueColor, ThemePolarity::Light, false) => Style::new()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(11, 105, 163))
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::Ansi256, ThemePolarity::Dark, false) => Style::new()
+                .fg(Color::Indexed(234))
+                .bg(self.accent)
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::Ansi256, ThemePolarity::Light, false) => Style::new()
+                .fg(Color::Indexed(231))
+                .bg(self.accent)
+                .add_modifier(Modifier::BOLD),
+            _ if hovered => self.button_hover_style(),
+            _ if self.depth == ColorDepth::Monochrome => {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            }
+            _ => Style::new()
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        };
+        if hovered {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    /// Secondary tactile button surface and label style.
+    pub(super) fn btn_secondary_style(self, hovered: bool) -> Style {
+        if self.uses_surface_elevation() {
+            let bg = if hovered {
+                self.bg_hover
+            } else {
+                self.bg_elevated
+            };
+            let mut style = Style::new().bg(bg);
+            if hovered {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            }
+            style
+        } else if hovered {
+            self.hover_style()
+        } else if self.high_contrast {
+            Style::new().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        }
+    }
+
+    /// Secondary tactile button keycap accent style.
+    pub(super) fn btn_secondary_key_style(self, hovered: bool) -> Style {
+        if self.uses_surface_elevation() {
+            let bg = if hovered {
+                self.bg_hover
+            } else {
+                self.bg_elevated
+            };
+            let mut style = Style::new()
+                .bg(bg)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD);
+            if hovered {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            style
+        } else if hovered {
+            self.hover_style()
+        } else {
+            Style::new().fg(self.accent).add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Secondary tactile button surface style when placed inside an elevated
+    /// card (`bg_elevated`), stepping up to `bg_hover` at rest and `bg_selected`
+    /// on hover so the button stays visually distinct from the card fill.
+    pub(super) fn btn_secondary_on_card_style(self, hovered: bool) -> Style {
+        if self.uses_surface_elevation() {
+            let bg = if hovered {
+                self.bg_selected
+            } else {
+                self.bg_hover
+            };
+            let mut style = Style::new().bg(bg);
+            if hovered {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            }
+            style
+        } else {
+            self.btn_secondary_style(hovered)
+        }
+    }
+
+    /// Secondary tactile button keycap accent style when placed inside an
+    /// elevated card (`bg_elevated`).
+    pub(super) fn btn_secondary_on_card_key_style(self, hovered: bool) -> Style {
+        if self.uses_surface_elevation() {
+            let bg = if hovered {
+                self.bg_selected
+            } else {
+                self.bg_hover
+            };
+            let mut style = Style::new()
+                .bg(bg)
+                .fg(self.accent)
+                .add_modifier(Modifier::BOLD);
+            if hovered {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            style
+        } else {
+            self.btn_secondary_key_style(hovered)
+        }
+    }
+
+    /// Destructive action button style (WCAG AA >= 4.5:1 across dark/light).
+    pub(super) fn btn_destructive_style(self, hovered: bool) -> Style {
+        let mut style = match (self.depth, self.polarity, self.high_contrast) {
+            (ColorDepth::TrueColor, ThemePolarity::Dark, false) => Style::new()
+                .fg(Color::Rgb(252, 165, 165))
+                .bg(Color::Rgb(69, 26, 26))
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::TrueColor, ThemePolarity::Light, false) => Style::new()
+                .fg(Color::Rgb(198, 40, 40))
+                .bg(Color::Rgb(253, 232, 232))
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::Ansi256, ThemePolarity::Dark, false) => Style::new()
+                .fg(Color::Indexed(210))
+                .bg(Color::Indexed(52))
+                .add_modifier(Modifier::BOLD),
+            (ColorDepth::Ansi256, ThemePolarity::Light, false) => Style::new()
+                .fg(Color::Indexed(124))
+                .bg(Color::Indexed(224))
+                .add_modifier(Modifier::BOLD),
+            _ if hovered => Style::new()
+                .fg(self.err)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            _ => Style::new().fg(self.err).add_modifier(Modifier::BOLD),
+        };
+        if hovered {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    /// Non-interactive disabled button style (never emits `Modifier::DIM` in `--high-contrast`).
+    pub(super) fn btn_disabled_style(self) -> Style {
+        self.muted_style()
+    }
+
     /// Overlay drop shadow for elevated modals. Emits zero color SGR codes on
     /// `NO_COLOR`, `Ansi16`, `AnsiFallback`, and `--high-contrast` (and omits
     /// `Modifier::DIM` in `--high-contrast`).
@@ -956,6 +1159,53 @@ mod tests {
                 border_ratio >= 3.0,
                 "{label}: border_muted on base contrast {border_ratio:.2}:1 < 3.0:1"
             );
+
+            for (btn_name, style) in [
+                ("btn_primary", theme.btn_primary_style(false)),
+                ("btn_destructive", theme.btn_destructive_style(false)),
+                ("chrome_pill", theme.chrome_pill_style()),
+                ("chrome_pill_active", theme.chrome_pill_active_style()),
+                ("btn_secondary_key", theme.btn_secondary_key_style(false)),
+                (
+                    "btn_secondary_key_hover",
+                    theme.btn_secondary_key_style(true),
+                ),
+                (
+                    "btn_secondary_on_card_key",
+                    theme.btn_secondary_on_card_key_style(false),
+                ),
+                (
+                    "btn_secondary_on_card_key_hover",
+                    theme.btn_secondary_on_card_key_style(true),
+                ),
+            ] {
+                let fg = style.fg.map(color_to_rgb).unwrap_or(default_text);
+                let bg = style.bg.map(color_to_rgb).unwrap_or(base);
+                let ratio = wcag_contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{label}: {btn_name} {fg:?} on {bg:?} contrast {ratio:.2}:1 < 4.5:1"
+                );
+            }
+            for (btn_name, style) in [
+                ("btn_secondary", theme.btn_secondary_style(false)),
+                ("btn_secondary_hover", theme.btn_secondary_style(true)),
+                (
+                    "btn_secondary_on_card",
+                    theme.btn_secondary_on_card_style(false),
+                ),
+                (
+                    "btn_secondary_on_card_hover",
+                    theme.btn_secondary_on_card_style(true),
+                ),
+            ] {
+                let bg = style.bg.map(color_to_rgb).unwrap_or(base);
+                let ratio = wcag_contrast(default_text, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{label}: {btn_name} default_text on {bg:?} contrast {ratio:.2}:1 < 4.5:1"
+                );
+            }
         }
     }
 

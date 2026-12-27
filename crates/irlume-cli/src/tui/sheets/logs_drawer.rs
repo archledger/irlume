@@ -1254,11 +1254,11 @@ impl App {
             );
             let active = drawer.level_filter == level;
             let style = if active {
-                selected_style()
+                theme.pill_active_style()
             } else if self.is_hovered(p_rect) {
-                hover_style()
+                theme.chrome_pill_hover_style()
             } else {
-                theme.muted_style()
+                theme.pill_inactive_style()
             };
             if p_rect.width > 0 {
                 self.hit(p_rect, Click::LogsLevel(level));

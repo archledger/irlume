@@ -1047,7 +1047,11 @@ fn wave1_stacked_toasts_stay_inside_main_pane_and_dismiss_independently() {
                         && rect.bottom() <= activity_area.y,
                     "{w}x{h}: toast {rect:?} must stay strictly inside main_pane {main_pane:?} above activity {activity_area:?}"
                 );
-                assert_eq!(buf[(rect.x, rect.y)].symbol(), "▎");
+                assert_ne!(
+                    buf[(rect.x, rect.y)].symbol(),
+                    "▎",
+                    "elevated toasts must not use a colored left-edge stripe"
+                );
                 assert_eq!(buf[(rect.x, rect.y)].bg, dark.bg_elevated);
             }
         }

@@ -262,10 +262,13 @@ pub(super) fn draw_canvas_guide(
     } else {
         Style::new().fg(t.muted)
     };
-    let border = Block::bordered()
+    let mut border = Block::bordered()
         .title(" Framing guide ")
         .title_alignment(Alignment::Center)
         .border_style(border_style);
+    if t.uses_surface_elevation() {
+        border = border.style(t.card_surface_style());
+    }
     let inside = border.inner(area);
     frame.render_widget(border, area);
 
@@ -386,6 +389,20 @@ pub(super) fn draw_qualitative_telemetry_strip(
     }
     let t = theme::th();
     let mono = t.depth == ColorDepth::Monochrome;
+    let elevated = t.uses_surface_elevation();
+    if elevated {
+        frame.render_widget(Block::new().style(t.card_surface_style()), area);
+    }
+    let inner = if elevated && area.width >= 38 {
+        Rect::new(
+            area.x + 1,
+            area.y,
+            area.width.saturating_sub(2),
+            area.height,
+        )
+    } else {
+        area
+    };
     let [framing_col, _, light_col, _, ir_col] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(2),
@@ -393,7 +410,7 @@ pub(super) fn draw_qualitative_telemetry_strip(
         Constraint::Length(2),
         Constraint::Fill(1),
     ])
-    .areas(area);
+    .areas(inner);
 
     let (f_lbl, f_ratio, f_col) = if !report.face {
         ("Framing: No face", 0.05, t.muted)
@@ -430,16 +447,20 @@ pub(super) fn draw_qualitative_telemetry_strip(
         (light_col, l_lbl, l_ratio, l_col),
         (ir_col, ir_lbl, ir_ratio, ir_color),
     ] {
-        let filled = if mono {
-            Style::default()
+        let mut filled = if mono || t.high_contrast {
+            Style::default().add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(color)
         };
-        let unfilled = if mono {
+        let mut unfilled = if mono || t.high_contrast {
             Style::default()
         } else {
             t.muted_style()
         };
+        if elevated {
+            filled = filled.bg(t.bg_elevated);
+            unfilled = unfilled.bg(t.bg_elevated);
+        }
         let gauge = LineGauge::default()
             .ratio(safe_ratio(ratio))
             .filled_symbol("━")
@@ -569,10 +590,13 @@ pub(super) fn draw_auth_viewfinder(
     } else {
         Style::new().fg(status_color)
     };
-    let border = Block::bordered()
+    let mut border = Block::bordered()
         .title(" Live viewfinder ")
         .title_alignment(Alignment::Center)
         .border_style(border_style);
+    if t.uses_surface_elevation() {
+        border = border.style(t.card_surface_style());
+    }
     let inside = border.inner(box_rect);
     frame.render_widget(border, box_rect);
 
@@ -623,14 +647,23 @@ pub(super) fn draw_auth_viewfinder(
     // Honest coaching status line below canvas - never synthesizes sensor-
     // specific RGB/IR telemetry that VerifyTest does not report.
     if strip_row.width >= 18 {
-        let guide_style = if mono {
+        let elevated = t.uses_surface_elevation();
+        if elevated {
+            frame.render_widget(Block::new().style(t.card_surface_style()), strip_row);
+        }
+        let mut guide_style = if mono || t.high_contrast {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(status_color).add_modifier(Modifier::BOLD)
         };
+        let mut muted_style = t.muted_style();
+        if elevated {
+            guide_style = guide_style.bg(t.bg_elevated);
+            muted_style = muted_style.bg(t.bg_elevated);
+        }
         let strip = Line::from(vec![
             Span::styled(format!("Guide: {badge}"), guide_style),
-            Span::styled("  ·  sensor telemetry unobserved", t.muted_style()),
+            Span::styled("  ·  sensor telemetry unobserved", muted_style),
         ]);
         frame.render_widget(
             Paragraph::new(strip).alignment(Alignment::Center),

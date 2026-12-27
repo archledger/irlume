@@ -1227,10 +1227,10 @@ fn settings_consent_reflects_policy_and_cannot_hide_an_override() {
 fn interface_preferences_state_text_uses_semantic_colors() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let monochrome = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    for (observed, label, color) in [
-        (Some(true), "ON", Color::Green),
-        (Some(false), "OFF", Color::Reset),
-        (None, "UNKNOWN", Color::Yellow),
+    for (observed, color) in [
+        (Some(true), Color::Green),
+        (Some(false), Color::Reset),
+        (None, Color::Yellow),
     ] {
         let mut app = test_app();
         let mut state = preference_fixture(observed.unwrap_or(false));
@@ -1244,19 +1244,61 @@ fn interface_preferences_state_text_uses_semantic_colors() {
         let mut term = Terminal::new(TestBackend::new(120, 60)).unwrap();
         term.draw(|f| app.draw_settings(f, f.area())).unwrap();
         let text = rendered(&term);
-        for row_label in ["IR-only:", "Hands-free:", "  state  "] {
+        for (row_label, token, expected_color) in [
+            (
+                "› Face Sensor Policy",
+                match observed {
+                    Some(true) => "IR-only",
+                    Some(false) => "Dual",
+                    None => "pending",
+                },
+                match observed {
+                    None => Color::Yellow,
+                    Some(_) => Color::Reset,
+                },
+            ),
+            (
+                "Require Confirmation",
+                match observed {
+                    Some(true) => "OFF",
+                    Some(false) => "ON",
+                    None => "?",
+                },
+                match observed {
+                    Some(true) => Color::Reset,
+                    Some(false) => Color::Green,
+                    None => Color::Yellow,
+                },
+            ),
+            (
+                "Enforce Biopolicy",
+                match observed {
+                    Some(true) => "ON",
+                    Some(false) => "OFF",
+                    None => "?",
+                },
+                color,
+            ),
+        ] {
             let (y, line) = text
                 .lines()
                 .enumerate()
                 .find(|(_, l)| l.contains(row_label))
-                .unwrap();
-            let byte = line.find(label).unwrap();
-            let x = line[..byte].chars().count() as u16;
+                .unwrap_or_else(|| panic!("missing row {row_label}:\n{text}"));
+            let left_col = line.split('│').next().unwrap_or(line);
+            let byte = left_col
+                .rfind(token)
+                .unwrap_or_else(|| panic!("missing token {token:?} in {left_col:?}"));
+            let x = left_col[..byte].chars().count() as u16;
             let cell = &term.backend().buffer()[(x, y as u16)];
-            let expected = if monochrome { Color::Reset } else { color };
+            let expected = if monochrome {
+                Color::Reset
+            } else {
+                expected_color
+            };
             assert_eq!(
                 cell.fg, expected,
-                "{row_label} {label} must color the state text"
+                "{row_label} {token} must color the state text"
             );
             assert!(
                 cell.modifier.contains(Modifier::BOLD),
@@ -1296,7 +1338,7 @@ fn interface_keyboard_focus_reaches_last_wrapped_page_action() {
     term.draw(|f| app.draw(f)).unwrap();
     let text = rendered(&term);
     assert!(
-        text.contains("Show full status"),
+        text.contains("Show Full Status"),
         "focused action must scroll into view: {text}"
     );
     assert!(!app.activity_open);
@@ -1671,11 +1713,21 @@ fn preferences_daemon_state_drives_rendering_and_keyboard_mouse_toggles() {
         app.preferences = Some(preference_fixture(true));
         let text = draw_text(&app);
         assert!(text.contains("daemon observed"), "{text}");
-        assert!(row_with(&text, "IR-only:").contains("ON"), "{text}");
-        assert!(row_with(&text, "Hands-free:").contains("ON"), "{text}");
-        assert!(text.contains("[ ● ON ] · ENFORCING"), "{text}");
+        assert!(
+            row_with(&text, "› Face Sensor Policy").contains("IR-only"),
+            "{text}"
+        );
+        assert!(
+            row_with(&text, "Require Confirmation").contains("[ ○ OFF ]"),
+            "{text}"
+        );
+        assert!(
+            row_with(&text, "Enforce Biopolicy").contains("[ ● ON ]"),
+            "{text}"
+        );
+        assert!(text.contains("ENFORCING"), "{text}");
         if mouse {
-            click_text(&mut app, "[o] turn IR-only off");
+            click_text(&mut app, "[o] Sensor Policy");
         } else {
             app.on_key(KeyCode::Char('o'));
         }
@@ -1688,7 +1740,7 @@ fn preferences_daemon_state_drives_rendering_and_keyboard_mouse_toggles() {
         app.suspend = None;
         app.preferences = Some(preference_fixture(false));
         if mouse {
-            click_text(&mut app, "[o] turn IR-only on");
+            click_text(&mut app, "[o] Sensor Policy");
         } else {
             app.on_key(KeyCode::Char('o'));
         }
@@ -1713,8 +1765,8 @@ fn preferences_unknown_and_daemon_overrides_never_guess_or_write() {
     state.enforce_biopolicy = None;
     app.preferences = Some(state);
     let text = draw_text(&app);
-    assert!(row_with(&text, "IR-only:").contains("UNKNOWN"));
-    assert!(row_with(&text, "Hands-free:").contains("UNKNOWN"));
+    assert!(row_with(&text, "› Face Sensor Policy").contains("pending"));
+    assert!(row_with(&text, "Require Confirmation").contains("[ ◐ ? ]"));
     for key in ['i', 'p', 'b'] {
         app.on_key(KeyCode::Char(key));
         assert!(app.confirm.is_none() && app.suspend.is_none());
@@ -2335,9 +2387,15 @@ fn the_biopolicy_row_reads_every_value_the_daemon_calls_on() {
         .unwrap();
         let text = draw_text(&app);
         assert!(
-            text.contains("turn it off"),
-            "enforce_biopolicy={on:?} is ON to the daemon, so the row must offer OFF: {text}"
+            row_with(&text, "Enforce Biopolicy").contains("[ ● ON ]"),
+            "enforce_biopolicy={on:?} is ON to the daemon, so the row must show ON: {text}"
         );
+        app.on_key(KeyCode::Char('b'));
+        assert!(
+            matches!(app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::Biopolicy(false))))),
+            "enforce_biopolicy={on:?} is ON to the daemon, so pressing [b] must offer Disable"
+        );
+        app.confirm = None;
     }
     for off in ["0", "false", "no", "off"] {
         std::fs::write(
@@ -2354,9 +2412,15 @@ fn the_biopolicy_row_reads_every_value_the_daemon_calls_on() {
         .unwrap();
         let text = draw_text(&app);
         assert!(
-            text.contains("turn it on"),
-            "enforce_biopolicy={off:?} is OFF, so the row must offer ON: {text}"
+            row_with(&text, "Enforce Biopolicy").contains("[ ○ OFF ]"),
+            "enforce_biopolicy={off:?} is OFF, so the row must show OFF: {text}"
         );
+        app.on_key(KeyCode::Char('b'));
+        assert!(
+            matches!(app.confirm, Some((_, _, ConfirmAct::Sus(Suspend::Biopolicy(true))))),
+            "enforce_biopolicy={off:?} is OFF, so pressing [b] must offer Enable"
+        );
+        app.confirm = None;
     }
 
     match old {

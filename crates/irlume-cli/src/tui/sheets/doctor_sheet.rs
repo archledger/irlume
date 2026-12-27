@@ -94,19 +94,67 @@ impl DoctorCheckRow {
     }
 }
 
-fn is_safe_cli_fix(candidate: &str) -> bool {
-    let has_shell_meta = candidate.chars().any(|c| {
-        matches!(
-            c,
-            '<' | '>' | ';' | '|' | '&' | '`' | '$' | '\n' | '\r' | '(' | ')' | '\'' | '"' | '\\'
-        )
-    });
-    !has_shell_meta
+fn has_shell_metacharacters(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '<' | '>'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '`'
+                    | '$'
+                    | '\n'
+                    | '\r'
+                    | '('
+                    | ')'
+                    | '\''
+                    | '"'
+                    | '\\'
+            )
+    })
+}
+
+pub(in crate::tui) fn is_safe_cli_fix(candidate: &str) -> bool {
+    !has_shell_metacharacters(candidate)
         && (candidate.starts_with("irlume ")
             || candidate.starts_with("sudo ")
             || candidate.starts_with("systemctl ")
             || candidate.starts_with("journalctl ")
             || candidate.starts_with("faillock "))
+}
+
+/// Extract a strictly safe, copyable CLI command from a `Fix::Manual` advisory.
+///
+/// Rejects prose-only strings and any input containing shell metacharacters,
+/// backticks, or newlines (so English warnings citing destructive commands in
+/// backticks are never extracted as runnable fixes).
+pub(in crate::tui) fn extract_manual_cli_fix(text: &str) -> Option<String> {
+    if has_shell_metacharacters(text) {
+        return None;
+    }
+    let trimmed = text.trim();
+    if is_safe_cli_fix(trimmed) {
+        return Some(printable(trimmed));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [
+        "fix:",
+        "clear it:",
+        "enable it:",
+        "enforce it:",
+        "re-wire with:",
+        "restore the packaged build with:",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let candidate = trimmed[pos + marker.len()..].trim().trim_end_matches('.');
+            if is_safe_cli_fix(candidate) {
+                return Some(printable(candidate));
+            }
+        }
+    }
+    None
 }
 
 /// Extract a share-safe suggested CLI fix command from a doctor check's detail
@@ -925,11 +973,11 @@ impl App {
             );
             let active = sheet.filter == filter;
             let style = if active {
-                selected_style()
+                theme.pill_active_style()
             } else if self.is_hovered(chip_rect) {
-                hover_style()
+                theme.chrome_pill_hover_style()
             } else {
-                theme.muted_style()
+                theme.pill_inactive_style()
             };
             if chip_rect.width > 0 {
                 self.hit(chip_rect, Click::DoctorFilter(filter));

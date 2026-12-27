@@ -903,13 +903,16 @@ impl App {
         .areas(inner);
         // The only primary action stays visible even with a one-line guidance
         // viewport. Its hit region is the rendered button, not blank row space.
-        let button = Line::from(Span::styled(" [e] Scan my face ", th().chip));
+        let button_text = " [e] Scan my face ";
+        let button_w = u16::try_from(Line::raw(button_text).width()).unwrap_or(u16::MAX);
         let button_area = Rect::new(
             button_area.x,
             button_area.y,
-            button_area.width.min(button.width() as u16),
+            button_area.width.min(button_w),
             button_area.height,
         );
+        let hovered = !self.any_overlay_open() && self.is_hovered(button_area);
+        let button = Line::from(Span::styled(button_text, th().btn_primary_style(hovered)));
         f.render_widget(Paragraph::new(button), button_area);
         self.hit(button_area, Click::Key(KeyCode::Char('e')));
         let camera = if self.caps.ir_pair {
@@ -1169,7 +1172,11 @@ impl App {
         // Slim one-line title bar. On a wide terminal the sidebar shows position;
         // on a narrow terminal a compact N/M location keeps orientation without
         // presenting the persistent settings app as a wizard.
-        let mut left = vec![Span::styled(" irlume ", th().chip), Span::raw("  ")];
+        let theme = th();
+        let mut left = vec![
+            Span::styled(" irlume ", theme.chrome_pill_style()),
+            Span::raw("  "),
+        ];
         if (60..SIDEBAR_MIN_COLS).contains(&area.width) {
             left.push(Span::styled(
                 format!(
@@ -1180,17 +1187,17 @@ impl App {
                         .map_or(1, |p| p + 1),
                     self.visible.len()
                 ),
-                th().muted_style(),
+                theme.muted_style(),
             ));
         }
         left.push(Span::styled(
             self.screen_title(self.screen),
-            Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ));
         let overlay_open = self.any_overlay_open();
         // Give the page title, mode toggle pill, account name, and Exit
         // separate rectangles so nothing overwrites on compact terminals.
-        let exit_span = Span::styled(" ✕ Exit (q) ", th().chip);
+        let exit_span = Span::styled(" ✕ Exit (q) ", theme.chrome_pill_style());
         let exit_width = (exit_span.width() as u16).min(area.width);
         let exit = Rect::new(
             area.right().saturating_sub(exit_width),
@@ -1211,25 +1218,25 @@ impl App {
             let sep_rect = Rect::new(simple_rect.right(), area.y, 1, area.height);
             let adv_rect = Rect::new(sep_rect.right(), area.y, ADV_LBL.len() as u16, area.height);
             let simple_style = if !self.advanced {
-                th().chip
+                theme.chrome_pill_active_style()
             } else if !overlay_open && self.is_hovered(simple_rect) {
                 hover_style()
             } else {
-                th().muted_style()
+                theme.muted_style()
             };
             let adv_style = if self.advanced {
-                th().chip
+                theme.chrome_pill_active_style()
             } else if !overlay_open && self.is_hovered(adv_rect) {
                 hover_style()
             } else {
-                th().muted_style()
+                theme.muted_style()
             };
             f.render_widget(
                 Paragraph::new(Span::styled(SIMPLE_LBL, simple_style)),
                 simple_rect,
             );
             f.render_widget(
-                Paragraph::new(Span::styled("│", th().muted_style())),
+                Paragraph::new(Span::styled("│", theme.muted_style())),
                 sep_rect,
             );
             f.render_widget(Paragraph::new(Span::styled(ADV_LBL, adv_style)), adv_rect);
@@ -1251,14 +1258,14 @@ impl App {
         f.render_widget(Paragraph::new(title), title_area);
         f.render_widget(
             Paragraph::new(account)
-                .style(th().muted_style())
+                .style(theme.muted_style())
                 .right_aligned(),
             account_area,
         );
         let exit_style = if !overlay_open && self.is_hovered(exit) {
-            button_hover_style()
+            theme.chrome_pill_hover_style()
         } else {
-            th().chip
+            theme.chrome_pill_style()
         };
         f.render_widget(
             Paragraph::new(Span::styled(" ✕ Exit (q) ", exit_style)),
@@ -1473,6 +1480,17 @@ impl App {
                         bounds.width,
                         bounds.height.saturating_add(2),
                     )
+                } else if !bounds.is_empty() && area.width >= 4 {
+                    // Place the full-width scrollbar in the inner right padding
+                    // column (`area.right() - 2`) aligned vertically to `bounds`,
+                    // keeping a 1-col inner gap from content and leaving the
+                    // outer rounded border (`│` / `╮` / `╯`) untouched.
+                    let right_track_x = area.right().saturating_sub(2);
+                    let w = right_track_x.saturating_sub(bounds.x).saturating_add(1);
+                    let top_y = bounds.y.max(area.y.saturating_add(1));
+                    let bottom_y = bounds.bottom().min(area.bottom().saturating_sub(1));
+                    let h = bottom_y.saturating_sub(top_y);
+                    Rect::new(bounds.x, top_y.saturating_sub(1), w, h.saturating_add(2))
                 } else {
                     area
                 };
@@ -2174,6 +2192,7 @@ impl App {
         } else {
             ["[Esc] Close", "[Home]", "[End]"]
         };
+        let theme = th();
         let mut x = controls.x;
         for (label, key) in labels
             .into_iter()
@@ -2181,7 +2200,12 @@ impl App {
         {
             let width = (label.len() as u16).min(controls.right().saturating_sub(x));
             let button = Rect::new(x, controls.y, width, controls.height);
-            f.render_widget(Paragraph::new(label).style(selected_style()), button);
+            let style = if self.is_hovered(button) {
+                theme.chrome_pill_hover_style()
+            } else {
+                theme.chrome_pill_style()
+            };
+            f.render_widget(Paragraph::new(label).style(style), button);
             self.hit(button, Click::DialogKey(key));
             x = x
                 .saturating_add(width)
@@ -2191,7 +2215,8 @@ impl App {
     }
 
     pub(super) fn draw_footer(&self, f: &mut Frame, area: Rect) {
-        let key = |k: &str| Span::styled(format!(" {k} "), th().chip);
+        let theme = th();
+        let key = |k: &str| Span::styled(format!(" {k} "), theme.chrome_pill_style());
         // These controls replay the same state-specific keys as the keyboard.
         // Leaving a generic operation does not retract its daemon request.
         if self.enroll.is_some()
@@ -2220,7 +2245,7 @@ impl App {
             ]);
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(th().inactive_border_style());
+                .border_style(theme.inactive_border_style());
             let inner = block.inner(area);
             let width = (line.width().min(u16::MAX as usize) as u16).min(inner.width);
             f.render_widget(block, area);
@@ -2232,14 +2257,21 @@ impl App {
         }
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(th().inactive_border_style());
+            .border_style(theme.inactive_border_style());
         let inner = block.inner(area);
         let narrow = area.width < SIDEBAR_MIN_COLS;
         let tight = inner.width < 88;
         let control = |key: &str, label: &str, primary: bool, compact_gap: bool| {
             let display = label.trim_end_matches('…');
+            let key_style = if primary && self.focused_action().is_some() {
+                theme.selected_style()
+            } else if primary {
+                theme.chrome_pill_active_style()
+            } else {
+                theme.chrome_pill_style()
+            };
             Line::from(vec![
-                Span::styled(format!(" {key} "), th().chip),
+                Span::styled(format!(" {key} "), key_style),
                 Span::styled(
                     if display.is_empty() {
                         " ".to_string()
@@ -2629,16 +2661,16 @@ impl App {
         let theme = th();
         let max_cards = usize::from(inner.height).min(MAX_VISIBLE_TOASTS);
         let bottom_y = inner.bottom().saturating_sub(1);
-        let max_card_w = inner.width.min(60);
+        let max_card_w = inner.width.min(72);
         for (slot, toast) in toasts.into_iter().rev().take(max_cards).enumerate() {
             let (glyph, sev_color) = match toast.kind {
                 ToastKind::Info => ("✓", theme.ok),
                 ToastKind::Warn => ("⚠", theme.warn),
                 ToastKind::Error => ("✗", theme.err),
             };
-            let max_msg_w = usize::from(max_card_w.saturating_sub(10)).max(6);
+            let max_msg_w = usize::from(max_card_w.saturating_sub(9)).max(6);
             let trimmed = clip_columns(&printable(&toast.message), max_msg_w);
-            let full_text = format!("▎ {glyph} {trimmed}  [×] ");
+            let full_text = format!(" {glyph} {trimmed}  [×] ");
             let w = (Line::raw(&full_text).width() as u16).min(inner.width);
             let y = bottom_y.saturating_sub(slot as u16);
             let x = inner.right().saturating_sub(w);
@@ -2648,12 +2680,11 @@ impl App {
             let line = if theme.uses_surface_elevation() {
                 let bg = theme.bg_elevated;
                 let close_style = if self.is_hovered(close_rect) {
-                    button_hover_style()
+                    theme.chrome_pill_hover_style()
                 } else {
                     Style::new().fg(theme.muted).bg(bg)
                 };
                 Line::from(vec![
-                    Span::styled("▎", Style::new().fg(sev_color).bg(bg)),
                     Span::styled(
                         format!(" {glyph} "),
                         Style::new()
@@ -2672,7 +2703,7 @@ impl App {
                 };
                 Line::from(vec![
                     Span::styled(
-                        format!("▎ {glyph} {trimmed} "),
+                        format!(" {glyph} {trimmed} "),
                         Style::new()
                             .fg(sev_color)
                             .add_modifier(Modifier::REVERSED | Modifier::BOLD),

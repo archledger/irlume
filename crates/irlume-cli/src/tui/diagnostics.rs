@@ -145,7 +145,11 @@ impl App {
                 Fix::None,
             ));
             self.repair = v;
-            self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
+            if self.diagnostics_filtered() {
+                self.clamp_selection_to_filter();
+            } else {
+                self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
+            }
             return;
         }
 
@@ -982,20 +986,46 @@ impl App {
         }
 
         self.repair = v;
-        if self.screen == SC_REPAIR && self.active_filter_query().is_some() {
+        if self.diagnostics_filtered() {
             self.clamp_selection_to_filter();
         } else if self.repair_sel >= self.repair.len().max(1) {
             self.repair_sel = self.repair.len().saturating_sub(1);
         }
     }
 
+    /// True when the Diagnostics list is filtered by either an inline `/`
+    /// query or a non-`All` category tab.
+    pub(super) fn diagnostics_filtered(&self) -> bool {
+        self.screen == SC_REPAIR
+            && (self.active_filter_query().is_some() || self.repair_tab != DiagnosticsTab::All)
+    }
+
+    /// Safe runnable CLI command for the currently selected visible Diagnostics
+    /// check, respecting active inline and category filters.
+    pub(super) fn selected_diagnostic_copy_command(&self) -> Option<String> {
+        if self.diagnostics_filtered() && !self.filtered_repair_indices().contains(&self.repair_sel)
+        {
+            return None;
+        }
+        self.repair
+            .get(self.repair_sel)
+            .and_then(|check| diagnostic_copy_command(check, &self.user))
+    }
+
+    /// Copy the currently selected visible Diagnostics check's safe CLI command
+    /// via OSC 52, logging a clear note if none is selected or copyable.
+    pub(super) fn copy_selected_diagnostic_command(&mut self) {
+        if let Some(cmd) = self.selected_diagnostic_copy_command() {
+            self.copy_cli_command_osc52(&cmd);
+        } else {
+            self.log('·', "no copyable CLI command on the selected check");
+        }
+    }
+
     /// Apply the selected Repair check's fix: daemon fixes run in-place; root
     /// fixes suspend to a sudo prompt; manual fixes echo the command to Activity.
     pub(super) fn apply_fix(&mut self, idx: usize) {
-        if self.screen == SC_REPAIR
-            && self.active_filter_query().is_some()
-            && !self.filtered_repair_indices().contains(&idx)
-        {
+        if self.diagnostics_filtered() && !self.filtered_repair_indices().contains(&idx) {
             self.log('·', "no matching check is selected to fix");
             return;
         }
@@ -1078,24 +1108,69 @@ impl App {
     }
 }
 
-/// One Diagnostics row (ADR-0030 §2): status glyph, name, the diagnosis
-/// cut to the row with an ellipsis (§1.7) and, in words, whether a fix
-/// exists; the fix's key is on its action row and in the bottom bar
-/// (§1.4). An open row leaves its diagnosis to the lines under it. The
-/// selected row is padded to `width` so its highlight spans the row.
-pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool) -> Line<'static> {
+/// Share-safe runnable CLI command string for a diagnostic check, used by the
+/// Inspector `[y] Copy Command` control and `y` shortcut.
+///
+/// Prose-only `Fix::Manual` advice and any manual string containing shell
+/// metacharacters, backticks, or newlines return `None` so copying never turns
+/// English advice into unintended shell execution.
+pub(super) fn diagnostic_copy_command(check: &Check, user: &str) -> Option<String> {
+    match &check.fix {
+        Fix::Manual(text) => sheets::doctor_sheet::extract_manual_cli_fix(text),
+        Fix::Root(root) => Some(match root {
+            RootFix::RestartDaemon => {
+                "sudo systemctl enable irlumed && sudo systemctl restart irlumed".to_string()
+            }
+            RootFix::RestartFprintd => "sudo systemctl restart fprintd".to_string(),
+            RootFix::LoginEnable => "sudo irlume login enable --apply".to_string(),
+            RootFix::FingerprintAdd => format!(
+                "irlume fingerprint add --user {}",
+                crate::enroll_cmd::shell_single_quote(user)
+            ),
+            RootFix::LoginReconcile => "sudo irlume login reconcile".to_string(),
+            RootFix::SelinuxLoad => "sudo irlume selinux load".to_string(),
+            RootFix::DisableDebugLogs => "sudo irlume logs debug off".to_string(),
+        }),
+        Fix::Action(action) => {
+            let mut cmd = String::new();
+            if action.root {
+                cmd.push_str("sudo ");
+            }
+            cmd.push_str("irlume");
+            for arg in action.args {
+                cmd.push(' ');
+                cmd.push_str(arg);
+            }
+            if action.per_user {
+                cmd.push_str(" --user ");
+                cmd.push_str(&crate::enroll_cmd::shell_single_quote(user));
+            }
+            Some(cmd)
+        }
+        Fix::Goto(_) | Fix::None => None,
+    }
+}
+
+/// Render one Diagnostics row and return the exact column range `(start, end)`
+/// of its inline clickable `[ Fix ]` badge when the check has a runnable fix.
+pub(super) fn repair_row_with_fix_cols(
+    check: &Check,
+    width: usize,
+    open: bool,
+    selected: bool,
+) -> (Line<'static>, Option<(u16, u16)>) {
     let (icon, color) = match check.sev {
         Sev::Ok => ("●", th().ok),
         Sev::Warn => ("⚠", th().warn),
         Sev::Fail => ("✕", th().err),
         Sev::Unknown => ("◐", th().warn),
     };
-    let tag = match &check.fix {
-        Fix::None => "",
+    let actionable = matches!(check.fix, Fix::Root(_) | Fix::Goto(_) | Fix::Action(_));
+    let fix_badge = match &check.fix {
+        Fix::Root(_) => " [ Fix (sudo) ]",
+        Fix::Goto(_) | Fix::Action(_) => " [ Fix ]",
         Fix::Manual(_) => " · manual",
-        Fix::Root(_) => " · fix (sudo)",
-        Fix::Goto(_) => " · fix",
-        Fix::Action(_) => " · guided action",
+        Fix::None => "",
     };
     let label = if open {
         format!("{:<19}", check.label)
@@ -1123,23 +1198,49 @@ pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool
         ),
         Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
     ];
+    let badge_w = Span::raw(fix_badge).width();
     if !open {
         // Measured, not assumed: a name longer than 19 cells never pushes
         // the tag off the row.
-        let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(tag).width();
+        let used = spans.iter().map(Span::width).sum::<usize>() + badge_w;
         spans.push(Span::styled(
             clip_columns(&check.detail, width.saturating_sub(used)),
             theme.muted_style(),
         ));
     }
-    spans.push(Span::styled(tag, Style::new().fg(theme.accent)));
+    let fix_cols = if actionable && !fix_badge.is_empty() {
+        let prefix_w: usize = spans.iter().map(Span::width).sum();
+        let start = prefix_w.saturating_add(1); // skip leading separator space
+        let end = prefix_w.saturating_add(badge_w);
+        let badge_style = if theme.uses_surface_elevation() {
+            theme.btn_secondary_key_style(false)
+        } else {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            fix_badge.trim_start().to_string(),
+            badge_style,
+        ));
+        (end <= width && end > start).then(|| {
+            (
+                u16::try_from(start).unwrap_or(u16::MAX),
+                u16::try_from(end).unwrap_or(u16::MAX),
+            )
+        })
+    } else if !fix_badge.is_empty() {
+        spans.push(Span::styled(fix_badge, Style::new().fg(theme.accent)));
+        None
+    } else {
+        None
+    };
     let mut line = clip_line(Line::from(spans), width);
     if selected {
         let pad = width.saturating_sub(line.width());
         line.spans.push(Span::raw(" ".repeat(pad)));
         line = line.style(list_selection_style());
     }
-    line
+    (line, fix_cols)
 }
 
 /// What a Diagnostics row opens to, in place and in the details column

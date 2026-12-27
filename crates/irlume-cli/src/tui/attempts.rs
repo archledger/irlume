@@ -336,7 +336,7 @@ pub(super) fn record_lines(
 /// or without a `spare_row` for the camera. `reply` is the installed
 /// answer; with none installed the block is checking, or unavailable when
 /// the last request got no answer (`failed`).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "one pure view of the pane's inputs"
 )]

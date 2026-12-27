@@ -73,6 +73,7 @@ fn test_app() -> App {
         screen: SC_WELCOME,
         sel: 0,
         handoff_listener: None,
+        pending_handoff: None,
         launch_destination: None,
         profiles: Vec::new(),
         camera_groups: Vec::new(),

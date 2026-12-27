@@ -716,6 +716,9 @@ impl LogsDrawer {
         if len == 0 {
             self.selected = 0;
             self.scroll = 0;
+        } else if self.following {
+            self.selected = len - 1;
+            self.scroll = len.saturating_sub(h);
         } else {
             self.selected = self.selected.min(len - 1);
             if self.selected < self.scroll {
@@ -725,6 +728,33 @@ impl LogsDrawer {
             }
             self.scroll = self.scroll.min(len.saturating_sub(h));
         }
+    }
+
+    /// Apply a filter mutation while synchronizing selection: when Follow is
+    /// enabled, jump selection and scroll offset to the latest matching entry;
+    /// when paused, preserve the previously selected record identity if still
+    /// present in the filtered view.
+    pub(in crate::tui) fn apply_filter_change(&mut self, mutate: impl FnOnce(&mut Self)) {
+        let prev_entry = (!self.following)
+            .then(|| self.filtered_indices().get(self.selected).copied())
+            .flatten();
+        mutate(self);
+        if !self.following {
+            if let Some(entry_idx) = prev_entry {
+                if let Some(pos) = self
+                    .filtered_indices()
+                    .iter()
+                    .position(|&idx| idx == entry_idx)
+                {
+                    self.selected = pos;
+                }
+            }
+        }
+        self.clamp_view();
+    }
+
+    pub(in crate::tui) fn set_level_filter(&mut self, level: LogLevelFilter) {
+        self.apply_filter_change(|d| d.level_filter = level);
     }
 
     pub(in crate::tui) fn move_selection(&mut self, delta: isize) {
@@ -780,13 +810,56 @@ impl LogsDrawer {
     }
 }
 
-fn looks_like_journal_permission_denied(text: &str) -> bool {
+fn looks_like_journal_hard_permission_denied(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("insufficient permissions")
         || lower.contains("permission denied")
-        || lower.contains("not seeing messages from other users and the system")
         || lower.contains("failed to open system journal")
         || lower.contains("eacces")
+}
+
+/// Systemd `journalctl` emits non-fatal multi-line `Hint:` notices for
+/// unprivileged desktop users (`not seeing messages from other users...`,
+/// `Users in groups ...`, `Pass -q to turn off ...`, `See man:journalctl...`)
+/// while continuing to stream the user's own logs. Never misclassify these as
+/// fatal stream errors, and keep them distinct from hard permission failures so
+/// genuine subsequent stderr errors or non-zero exits are still surfaced.
+fn looks_like_journal_perm_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not seeing messages from other users and the system")
+        || lower.contains("users in groups")
+        || lower.contains("pass -q to turn off")
+        || lower.contains("see man:journalctl")
+}
+
+pub(in crate::tui) fn classify_journalctl_stderr_line(
+    trimmed: &str,
+    saw_perm_hint: &AtomicBool,
+    saw_hard_perm_denied: &AtomicBool,
+    saw_err_w: &AtomicBool,
+) -> Option<LogStreamMsg> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = strip_bidi_controls(&printable(trimmed));
+    if looks_like_journal_hard_permission_denied(&clean) {
+        if !saw_hard_perm_denied.swap(true, Ordering::Relaxed) {
+            return Some(LogStreamMsg::PermissionDenied(clean));
+        }
+        return None;
+    }
+    if looks_like_journal_perm_hint(&clean) {
+        if !saw_perm_hint.swap(true, Ordering::Relaxed)
+            && !saw_hard_perm_denied.load(Ordering::Relaxed)
+        {
+            return Some(LogStreamMsg::PermissionDenied(clean));
+        }
+        return None;
+    }
+    if !saw_hard_perm_denied.load(Ordering::Relaxed) && !saw_err_w.swap(true, Ordering::Relaxed) {
+        return Some(LogStreamMsg::Error(clean));
+    }
+    None
 }
 
 fn run_journalctl_worker(
@@ -854,8 +927,10 @@ fn run_journalctl_worker(
     // and non-permission errors surface promptly without unbounded memory growth.
     let tx_err = tx.clone();
     let stop_err = Arc::clone(&stop);
-    let saw_perm_denied = Arc::new(AtomicBool::new(false));
-    let saw_perm_err = Arc::clone(&saw_perm_denied);
+    let saw_perm_hint = Arc::new(AtomicBool::new(false));
+    let saw_perm_hint_w = Arc::clone(&saw_perm_hint);
+    let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
+    let saw_hard_perm_w = Arc::clone(&saw_hard_perm_denied);
     let saw_err_msg = Arc::new(AtomicBool::new(false));
     let saw_err_w = Arc::clone(&saw_err_msg);
     let stderr_handle = stderr.map(|err_pipe| {
@@ -868,15 +943,13 @@ fn run_journalctl_worker(
                         Ok(None) | Err(_) => break,
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let clean = strip_bidi_controls(&printable(trimmed));
-                            if looks_like_journal_permission_denied(&clean) {
-                                saw_perm_err.store(true, Ordering::Relaxed);
-                                let _ = tx_err.try_send(LogStreamMsg::PermissionDenied(clean));
-                            } else if !saw_err_w.swap(true, Ordering::Relaxed) {
-                                let _ = tx_err.try_send(LogStreamMsg::Error(clean));
+                            if let Some(msg) = classify_journalctl_stderr_line(
+                                trimmed,
+                                &saw_perm_hint_w,
+                                &saw_hard_perm_w,
+                                &saw_err_w,
+                            ) {
+                                let _ = tx_err.try_send(msg);
                             }
                         }
                     }
@@ -923,7 +996,7 @@ fn run_journalctl_worker(
     if !stop.load(Ordering::SeqCst) {
         if let Some(status) = exit_status {
             if !status.success()
-                && !saw_perm_denied.load(Ordering::Relaxed)
+                && !saw_hard_perm_denied.load(Ordering::Relaxed)
                 && !saw_err_msg.load(Ordering::Relaxed)
             {
                 let _ = tx.try_send(LogStreamMsg::Error(format!(
@@ -968,9 +1041,10 @@ impl App {
                 KeyCode::Esc => {
                     if let Some(d) = self.logs_drawer.as_mut() {
                         if !d.filter_query.is_empty() {
-                            d.filter_query.clear();
-                            d.filter_cursor.set(widgets::TextCursor::default());
-                            d.clamp_view();
+                            d.apply_filter_change(|drawer| {
+                                drawer.filter_query.clear();
+                                drawer.filter_cursor.set(widgets::TextCursor::default());
+                            });
                         } else {
                             d.filter_active = false;
                         }
@@ -983,10 +1057,24 @@ impl App {
                 }
                 _ => {
                     if let Some(d) = self.logs_drawer.as_mut() {
+                        let prev_entry = (!d.following)
+                            .then(|| d.filtered_indices().get(d.selected).copied())
+                            .flatten();
                         let mut cur = d.filter_cursor.get();
                         let outcome = cur.handle_key(&mut d.filter_query, code, mods, 128);
                         d.filter_cursor.set(cur);
                         if outcome == widgets::text_input::EditOutcome::Changed {
+                            if !d.following {
+                                if let Some(entry_idx) = prev_entry {
+                                    if let Some(pos) = d
+                                        .filtered_indices()
+                                        .iter()
+                                        .position(|&idx| idx == entry_idx)
+                                    {
+                                        d.selected = pos;
+                                    }
+                                }
+                            }
                             d.clamp_view();
                         }
                     }
@@ -1003,9 +1091,10 @@ impl App {
                     .is_some_and(|d| !d.filter_query.is_empty());
                 if had_query {
                     if let Some(d) = self.logs_drawer.as_mut() {
-                        d.filter_query.clear();
-                        d.filter_cursor.set(widgets::TextCursor::default());
-                        d.clamp_view();
+                        d.apply_filter_change(|drawer| {
+                            drawer.filter_query.clear();
+                            drawer.filter_cursor.set(widgets::TextCursor::default());
+                        });
                     }
                 } else {
                     self.close_logs_drawer();
@@ -1063,32 +1152,28 @@ impl App {
             }
             KeyCode::Tab => {
                 if let Some(d) = self.logs_drawer.as_mut() {
-                    d.level_filter = d.level_filter.next();
-                    d.clamp_view();
+                    let next = d.level_filter.next();
+                    d.set_level_filter(next);
                 }
             }
             KeyCode::Char('1') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
-                    d.level_filter = LogLevelFilter::All;
-                    d.clamp_view();
+                    d.set_level_filter(LogLevelFilter::All);
                 }
             }
             KeyCode::Char('2') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
-                    d.level_filter = LogLevelFilter::Err;
-                    d.clamp_view();
+                    d.set_level_filter(LogLevelFilter::Err);
                 }
             }
             KeyCode::Char('3') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
-                    d.level_filter = LogLevelFilter::Warn;
-                    d.clamp_view();
+                    d.set_level_filter(LogLevelFilter::Warn);
                 }
             }
             KeyCode::Char('4') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
-                    d.level_filter = LogLevelFilter::Info;
-                    d.clamp_view();
+                    d.set_level_filter(LogLevelFilter::Info);
                 }
             }
             KeyCode::Char('y') => {
@@ -1332,9 +1417,9 @@ impl App {
             } else {
                 drawer.scroll.min(max_off)
             };
-            let show_bar = max_off > 0 && list_area.width > 4;
+            let show_bar = max_off > 0 && list_area.width > 5;
             let text_w = usize::from(if show_bar {
-                list_area.width.saturating_sub(1)
+                list_area.width.saturating_sub(2)
             } else {
                 list_area.width
             });
@@ -1377,7 +1462,7 @@ impl App {
                     .track_symbol(Some("│"))
                     .thumb_symbol("█")
                     .thumb_style(Style::new().fg(theme.accent))
-                    .track_style(Style::new().dim());
+                    .track_style(theme.muted_style());
                 f.render_stateful_widget(bar, track, &mut sb);
                 self.register_drag(
                     track,

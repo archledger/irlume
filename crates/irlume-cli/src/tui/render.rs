@@ -167,12 +167,12 @@ impl App {
         }
         let clamped_sel = selected.min(matches.len().saturating_sub(1));
         let max_off = matches.len().saturating_sub(page_h);
-        let show_scrollbar = max_off > 0 && rows[1].width > 3 && rows[1].height >= 2;
+        let show_scrollbar = max_off > 0 && rows[1].width > 5 && rows[1].height >= 2;
         let list_area = if show_scrollbar {
             Rect::new(
                 rows[1].x,
                 rows[1].y,
-                rows[1].width.saturating_sub(1),
+                rows[1].width.saturating_sub(2),
                 rows[1].height,
             )
         } else {
@@ -233,7 +233,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(theme.accent))
-                .track_style(Style::new().dim());
+                .track_style(theme.muted_style());
             f.render_stateful_widget(bar, track, &mut sb_state);
             self.register_drag(
                 track,
@@ -801,7 +801,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .title(format!(
                 " {} ",
-                fit_columns(&menu.title, usize::from(width.saturating_sub(4)))
+                clip_columns(&menu.title, usize::from(width.saturating_sub(4)))
             ))
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
@@ -1025,7 +1025,7 @@ impl App {
                 SidebarRow::Blank => Line::raw(""),
                 SidebarRow::Group(name) => Line::from(Span::styled(
                     format!(" {name}"),
-                    Style::new().dim().add_modifier(Modifier::BOLD),
+                    th().muted_style().add_modifier(Modifier::BOLD),
                 )),
                 SidebarRow::Nav(s) if s == self.screen => {
                     let digit = section_digit(s)
@@ -1033,7 +1033,7 @@ impl App {
                         .unwrap_or_else(|| " ".into());
                     Line::from(vec![
                         Span::styled("▎", Style::new().fg(th().accent)),
-                        Span::styled(digit, Style::new().dim()),
+                        Span::styled(digit, th().muted_style()),
                         Span::styled(
                             self.sidebar_nav_label(s),
                             Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
@@ -1047,7 +1047,7 @@ impl App {
                     let style = if hovered_idx == Some(idx) {
                         hover_style()
                     } else {
-                        Style::new().dim()
+                        th().muted_style()
                     };
                     Line::from(Span::styled(
                         format!("{prefix}{}", self.sidebar_nav_label(s)),
@@ -1106,6 +1106,8 @@ impl App {
     pub(super) fn focus_border_style(&self) -> Style {
         if self.window_focused {
             th().active_border_style()
+        } else if th().high_contrast {
+            Style::new()
         } else {
             Style::new().dim()
         }
@@ -1178,7 +1180,7 @@ impl App {
                         .map_or(1, |p| p + 1),
                     self.visible.len()
                 ),
-                Style::new().dim(),
+                th().muted_style(),
             ));
         }
         left.push(Span::styled(
@@ -1213,21 +1215,21 @@ impl App {
             } else if !overlay_open && self.is_hovered(simple_rect) {
                 hover_style()
             } else {
-                Style::new().dim()
+                th().muted_style()
             };
             let adv_style = if self.advanced {
                 th().chip
             } else if !overlay_open && self.is_hovered(adv_rect) {
                 hover_style()
             } else {
-                Style::new().dim()
+                th().muted_style()
             };
             f.render_widget(
                 Paragraph::new(Span::styled(SIMPLE_LBL, simple_style)),
                 simple_rect,
             );
             f.render_widget(
-                Paragraph::new(Span::styled("│", Style::new().dim())),
+                Paragraph::new(Span::styled("│", th().muted_style())),
                 sep_rect,
             );
             f.render_widget(Paragraph::new(Span::styled(ADV_LBL, adv_style)), adv_rect);
@@ -1249,7 +1251,7 @@ impl App {
         f.render_widget(Paragraph::new(title), title_area);
         f.render_widget(
             Paragraph::new(account)
-                .style(Style::new().dim())
+                .style(th().muted_style())
                 .right_aligned(),
             account_area,
         );
@@ -1463,19 +1465,17 @@ impl App {
             );
         }
         if screen == self.screen && max > 0 {
-            let scrollbar_frame = if screen == SC_SETTINGS
-                && !bounds.is_empty()
-                && bounds.right() < area.right().saturating_sub(4)
-            {
-                Rect::new(
-                    bounds.x,
-                    bounds.y.saturating_sub(1),
-                    bounds.width.saturating_add(1),
-                    bounds.height.saturating_add(2),
-                )
-            } else {
-                area
-            };
+            let scrollbar_frame =
+                if !bounds.is_empty() && bounds.right() < area.right().saturating_sub(4) {
+                    Rect::new(
+                        bounds.x,
+                        bounds.y.saturating_sub(1),
+                        bounds.width,
+                        bounds.height.saturating_add(2),
+                    )
+                } else {
+                    area
+                };
             self.draw_vertical_scrollbar(
                 f,
                 scrollbar_frame,
@@ -1621,16 +1621,35 @@ impl App {
         targets: &[PageTarget],
         reveal: Option<std::ops::Range<usize>>,
     ) -> Vec<Option<Rect>> {
-        let heights: Vec<u16> = lines
-            .iter()
-            .map(|line| {
-                Paragraph::new(line.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(area.width)
-                    .min(u16::MAX as usize) as u16
-            })
-            .collect();
-        let total = heights.iter().fold(0u16, |sum, h| sum.saturating_add(*h));
+        let measure = |width: u16| -> (Vec<u16>, u16) {
+            let heights: Vec<u16> = lines
+                .iter()
+                .map(|line| {
+                    Paragraph::new(line.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width)
+                        .min(u16::MAX as usize) as u16
+                })
+                .collect();
+            let total = heights.iter().fold(0u16, |sum, h| sum.saturating_add(*h));
+            (heights, total)
+        };
+        let (mut heights, mut total) = measure(area.width);
+        // Inside wide split panes (`bounds.right() < frame.right() - 4`), the
+        // vertical scrollbar renders at `area.right() - 1` so the 1-col gutter
+        // before the split divider stays blank; reserve 2 cols (1 blank gap +
+        // 1 scrollbar track) when content overflows. Full-width pages already
+        // have the content block's 2-col right padding before the border track.
+        let split_pane = area.right() < f.area().right().saturating_sub(4);
+        let draw_width = if split_pane && total > area.height && area.width > 8 {
+            let narrowed = area.width.saturating_sub(2);
+            let (narrow_heights, narrow_total) = measure(narrowed);
+            heights = narrow_heights;
+            total = narrow_total;
+            narrowed
+        } else {
+            area.width
+        };
         let max = total.saturating_sub(area.height);
         let (screen, _, old_scroll, _) = self.page_view.get();
         let mut scroll = if screen == self.screen {
@@ -1691,7 +1710,7 @@ impl App {
                 let rect = Rect::new(
                     area.x,
                     y,
-                    area.width,
+                    draw_width,
                     height.saturating_sub(skipped).min(area.bottom() - y),
                 );
                 rendered_rects[index] = Some(rect);
@@ -1715,11 +1734,11 @@ impl App {
                             self.hit(rect, target.click);
                         }
                         // Cells are exact on a line drawn as one row (fast path).
-                        Some((start, end)) if height == 1 && start < area.width => {
+                        Some((start, end)) if height == 1 && start < draw_width => {
                             let target_rect = Rect::new(
                                 area.x.saturating_add(start),
                                 rect.y,
-                                end.min(area.width).saturating_sub(start),
+                                end.min(draw_width).saturating_sub(start),
                                 1,
                             );
                             let same_focused_cols = focused.is_some_and(|t| {
@@ -1891,7 +1910,7 @@ impl App {
             // The last row says there is more; Enter opens it on the page.
             let room = inner.height.saturating_sub(1);
             f.render_widget(
-                Paragraph::new(Span::styled("  …", Style::new().dim())),
+                Paragraph::new(Span::styled("  …", th().muted_style())),
                 Rect::new(inner.x, inner.y.saturating_add(room), inner.width, 1),
             );
             room
@@ -1994,7 +2013,7 @@ impl App {
         if self.activity.is_empty() {
             f.render_widget(
                 Paragraph::new("No actions recorded in this TUI session.")
-                    .style(Style::new().dim()),
+                    .style(th().muted_style()),
                 inner,
             );
             return;
@@ -2018,7 +2037,7 @@ impl App {
                     '✓' => Style::new().fg(th().ok),
                     '✗' => Style::new().fg(th().err),
                     '!' | '⚠' => Style::new().fg(th().warn),
-                    _ => Style::new().dim(),
+                    _ => th().muted_style(),
                 };
                 Line::styled(self.activity.summary(start + offset, inner.width), gs)
             })
@@ -2089,7 +2108,7 @@ impl App {
         f.render_widget(
             Paragraph::new(scope)
                 .wrap(Wrap { trim: false })
-                .style(Style::new().dim()),
+                .style(th().muted_style()),
             context,
         );
         let status = if let Some(op) = &self.op {
@@ -2126,7 +2145,7 @@ impl App {
                     .track_symbol(Some("│"))
                     .thumb_symbol("█")
                     .thumb_style(Style::new().fg(th().accent))
-                    .track_style(Style::new().dim());
+                    .track_style(th().muted_style());
                 f.render_stateful_widget(bar, track, &mut sb_state);
                 self.register_drag(
                     track,
@@ -2201,7 +2220,7 @@ impl App {
             ]);
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(Style::new().dim());
+                .border_style(th().inactive_border_style());
             let inner = block.inner(area);
             let width = (line.width().min(u16::MAX as usize) as u16).min(inner.width);
             f.render_widget(block, area);
@@ -2481,14 +2500,14 @@ impl App {
         } else if title == "⚠ Problem" && hint_area.height > 0 {
             let hint_rect = Rect::new(hint_area.x, hint_area.y, hint_area.width, 1);
             f.render_widget(
-                Paragraph::new("[Esc] dismiss · arrows scroll").style(Style::new().dim()),
+                Paragraph::new("[Esc] dismiss · arrows scroll").style(th().muted_style()),
                 hint_rect,
             );
         } else if max_scroll > 0 {
             let hint = Rect::new(inner.x, button_area.y.saturating_sub(1), inner.width, 1)
                 .intersection(inner);
             f.render_widget(
-                Paragraph::new("↑↓ / PgUp/Dn / wheel: read more").style(Style::new().dim()),
+                Paragraph::new("↑↓ / PgUp/Dn / wheel: read more").style(th().muted_style()),
                 hint,
             );
         }
@@ -2551,7 +2570,7 @@ impl App {
             .track_symbol(Some("│"))
             .thumb_symbol("█")
             .thumb_style(Style::new().fg(th().accent))
-            .track_style(Style::new().dim());
+            .track_style(th().muted_style());
         f.render_stateful_widget(bar, track, &mut state);
         let is_modal = matches!(
             kind,
@@ -2724,6 +2743,9 @@ pub(super) fn footer_keycode(k: &str) -> Option<KeyCode> {
 /// terminal cells, not characters: a wide (CJK, emoji) name takes two
 /// cells per character and is clipped accordingly.
 pub(super) fn clip_columns(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     let cells = |s: &str| Span::raw(s.to_owned()).width();
     if cells(text) <= width {
         return text.to_owned();
@@ -2923,7 +2945,7 @@ pub(super) fn onoff(on: bool) -> Span<'static> {
             Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("○ no", Style::new().dim())
+        Span::styled("○ no", th().muted_style())
     }
 }
 
@@ -2971,7 +2993,7 @@ pub(super) fn push_page_action(
         Style::new().fg(th().accent),
     )];
     if !detail.is_empty() {
-        spans.push(Span::styled(format!("  {detail}"), Style::new().dim()));
+        spans.push(Span::styled(format!("  {detail}"), th().muted_style()));
     }
     lines.push(Line::from(spans));
 }
@@ -3116,7 +3138,7 @@ pub(super) fn count_badge(
                 Style::new().fg(th().warn),
             );
         }
-        return Span::styled("○ none", Style::new().dim());
+        return Span::styled("○ none", th().muted_style());
     }
     match live {
         Some(0) => Span::styled(
@@ -3143,7 +3165,11 @@ pub(super) fn enrollment_progress_line(
     let filled = (captured.saturating_mul(width) / total.max(1)).min(width);
     let empty = width.saturating_sub(filled);
     let theme = th();
-    let muted_style = Style::new().fg(theme.muted).add_modifier(Modifier::DIM);
+    let muted_style = if theme.high_contrast {
+        Style::new()
+    } else {
+        Style::new().fg(theme.muted).add_modifier(Modifier::DIM)
+    };
     let filled_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let mut spans = vec![Span::styled("[", muted_style)];
     if filled > 0 {
@@ -3177,7 +3203,7 @@ pub(super) fn draw_enrollment_panel(
     let detail = if detail.is_empty() {
         Line::from(Span::styled(
             "Embeddings only · no photos saved",
-            Style::new().dim(),
+            th().muted_style(),
         ))
     } else {
         Line::raw(detail)

@@ -846,9 +846,11 @@ impl App {
             }
             KeyCode::Esc if self.screen == SC_CAMERA_CONTROLS && self.cam_ctrl_details_expanded => {
                 self.cam_ctrl_details_expanded = false;
+                self.inspector_scroll = 0;
             }
             KeyCode::Esc if self.screen == SC_SETTINGS && self.settings_details_expanded => {
                 self.settings_details_expanded = false;
+                self.inspector_scroll = 0;
             }
             KeyCode::Esc => self.go_home(),
             KeyCode::Char('/') => self.open_filter_bar(),
@@ -1382,6 +1384,7 @@ impl App {
                     self.cam_ctrl_sel.min(len.saturating_sub(1))
                 };
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             SC_SETTINGS => {
                 let len = self.settings_section_row_count();
@@ -1391,6 +1394,7 @@ impl App {
                     self.settings_sel.min(len.saturating_sub(1))
                 };
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             _ => {}
         }
@@ -1889,6 +1893,7 @@ impl App {
                 self.cam_ctrl_tab = self.cam_ctrl_tab.next();
                 self.cam_ctrl_sel = 0;
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
             (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
@@ -1911,6 +1916,11 @@ impl App {
             }
             (SC_CAMERA_CONTROLS, KeyCode::Enter) => {
                 self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+                self.inspector_scroll = if self.cam_ctrl_details_expanded {
+                    u16::MAX
+                } else {
+                    0
+                };
             }
             // Profiles.
             (SC_PROFILES, KeyCode::Char('e')) => self.begin_enroll(),
@@ -2186,8 +2196,15 @@ impl App {
                 if !self.guard_settings_writable("enforce_biopolicy") {
                     return;
                 }
-                if self.preference_state().biopolicy_overridden || std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some() {
-                    self.log('·', "An environment override controls biopolicy; remove it before changing the saved setting.");
+                if self.biopolicy_override_active() {
+                    self.log(
+                        '·',
+                        "An environment override controls biopolicy; remove it before changing the saved setting.",
+                    );
+                    self.show_toast_kind(
+                        "Environment override controls biopolicy; remove it first",
+                        ToastKind::Warn,
+                    );
                     return;
                 }
                 let Some(on) = self.preference_state().enforce_biopolicy else {
@@ -2220,6 +2237,7 @@ impl App {
                 self.settings_tab = self.settings_tab.next();
                 self.settings_sel = 0;
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
@@ -2241,6 +2259,11 @@ impl App {
             }
             (SC_SETTINGS, KeyCode::Enter) => {
                 self.settings_details_expanded = !self.settings_details_expanded;
+                self.inspector_scroll = if self.settings_details_expanded {
+                    u16::MAX
+                } else {
+                    0
+                };
                 if self.settings_details_expanded {
                     self.settings_reveal.set(true);
                 }
@@ -3365,20 +3388,30 @@ impl App {
                     ScrollbarKind::CameraControls => {
                         let total = self.camera_controls_row_count();
                         if total > 0 {
+                            let next = pos.min(total.saturating_sub(1));
                             self.cam_ctrl_scroll.set(pos.min(max));
-                            self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                            if self.cam_ctrl_sel != next {
+                                self.cam_ctrl_sel = next;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::CamerasList => {
                         let visible = self.filtered_camera_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.cam_sel = real;
+                            if self.cam_sel != real {
+                                self.cam_sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::FacesList => {
                         let visible = self.filtered_face_row_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.sel = real;
+                            if self.sel != real {
+                                self.sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::Inspector => {
@@ -3961,8 +3994,7 @@ impl App {
                 }
                 Some(Click::LogsLevel(level)) if !self.dialog_open() => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
-                        drawer.level_filter = level;
-                        drawer.clamp_view();
+                        drawer.set_level_filter(level);
                     }
                 }
                 Some(Click::LogsRow(idx)) if !self.dialog_open() => {
@@ -4182,6 +4214,28 @@ impl App {
                 self.action_focus = None;
                 self.action_reveal.set(false);
             }
+            // End inline filter editing before dispatching pointer-selected
+            // page actions so letter hotkeys execute instead of typing into
+            // the filter box, while preserving the active filter query and
+            // keeping filter text-field clicks and clearing separate.
+            if self.filter_bar_editing()
+                && !matches!(
+                    c,
+                    Click::TextField {
+                        kind: TextFieldKind::FilterBar,
+                        ..
+                    } | Click::ClearFilter
+                )
+            {
+                if let Some(fb) = self.filter_bar.as_mut() {
+                    if fb.input.is_empty() {
+                        self.filter_bar = None;
+                    } else {
+                        fb.editing = false;
+                    }
+                }
+                self.clamp_selection_to_filter();
+            }
             match c {
                 Click::Key(kc) => self.on_key(kc),
                 Click::DialogKey(_)
@@ -4219,8 +4273,12 @@ impl App {
                 Click::ScrollCameraControls(pos) => {
                     let total = self.camera_controls_row_count();
                     if total > 0 {
+                        let next = pos.min(total.saturating_sub(1));
                         self.cam_ctrl_scroll.set(pos);
-                        self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                        if self.cam_ctrl_sel != next {
+                            self.cam_ctrl_sel = next;
+                            self.inspector_scroll = 0;
+                        }
                     }
                 }
                 Click::TextField {
@@ -4237,11 +4295,13 @@ impl App {
                     self.cam_ctrl_tab = tab;
                     self.cam_ctrl_sel = 0;
                     self.cam_ctrl_scroll.set(0);
+                    self.inspector_scroll = 0;
                 }
                 Click::SettingsTab(tab) => {
                     self.settings_tab = tab;
                     self.settings_sel = 0;
                     self.settings_reveal.set(true);
+                    self.inspector_scroll = 0;
                 }
                 Click::SettingSelect(idx) => match self.screen {
                     SC_CAMERA_CONTROLS => {
@@ -4249,8 +4309,14 @@ impl App {
                         if idx < len {
                             if self.cam_ctrl_sel == idx {
                                 self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+                                self.inspector_scroll = if self.cam_ctrl_details_expanded {
+                                    u16::MAX
+                                } else {
+                                    0
+                                };
                             } else {
                                 self.cam_ctrl_sel = idx;
+                                self.inspector_scroll = 0;
                             }
                         }
                     }
@@ -4259,11 +4325,17 @@ impl App {
                         if idx < len {
                             if self.settings_sel == idx {
                                 self.settings_details_expanded = !self.settings_details_expanded;
+                                self.inspector_scroll = if self.settings_details_expanded {
+                                    u16::MAX
+                                } else {
+                                    0
+                                };
                                 if self.settings_details_expanded {
                                     self.settings_reveal.set(true);
                                 }
                             } else {
                                 self.settings_sel = idx;
+                                self.inspector_scroll = 0;
                             }
                         }
                     }
@@ -4659,50 +4731,96 @@ impl App {
                     ("s", "Show Status"),
                 ],
             },
-            SC_SETTINGS if self.consent_override_active() && self.restart_needed => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("x", "Restart irlumed…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS if self.consent_override_active() => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS if self.restart_needed => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("p", "Privileged consent…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("x", "Restart irlumed…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("p", "Privileged consent…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
+            SC_SETTINGS => match (
+                self.consent_override_active(),
+                self.biopolicy_override_active(),
+                self.restart_needed,
+            ) {
+                (true, true, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, true, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, false, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, false, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, true, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, true, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, false, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, false, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+            },
             _ => &[("r", "Refresh Status")],
         }
     }

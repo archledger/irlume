@@ -367,24 +367,49 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden `irlume tui` config/launch security and fix visual, interaction, and
+  `--high-contrast` bugs: fail closed on `IRLUME_TUI_CONFIG` /
+  `XDG_CONFIG_HOME` / non-`/root` `HOME` when running as `euid 0` and enforce
+  `openat`/`O_NOFOLLOW` ancestor walks on both `ui_prefs::load` and `save`;
+  restrict root `XDG_RUNTIME_DIR` to `/run/user/0`, move single-instance
+  handoff from the abstract Unix namespace to a `/proc/self/fd`-pinned pathname
+  socket inside the verified `0700` guard directory with fail-closed mutual
+  `SO_PEERCRED` verification, and clean up the socket under `flock` on drop;
+  truncate floating sheet and context-menu titles without right-padding so top
+  borders render unbroken; ignore multi-line systemd `journalctl` permission
+  `Hint:` continuations in `LogsDrawer` while still surfacing genuine stderr
+  errors and non-zero exits; disable `EnforceBiopolicy` controls and
+  `screen_actions()` when overridden by daemon env (using `active_env_var` and
+  freshness-checked snapshots); align `Overview` primary CTA with its headline
+  and unobserved-profile state; eliminate all `Modifier::DIM` leaks in
+  `--high-contrast` mode; defer second-instance handoff while foreground sheets
+  or tasks own the UI and dismiss overlays cleanly; fix Login & Apps Inspector
+  copy, Overview CTA hitbox, `HalfBlock` viewfinder reticle/shoulder framing,
+  `Cameras` attempt-latency refresh, disconnected `profiles` status, 2-line
+  wrapped `CommandPalette` preview, 1-column scrollbar gutters, `DoctorSheet`
+  separate `Unknown` count/filter, continuous Settings Inspector scrolling,
+  filter-editing pointer clicks, resize scroll clamping, and `Suspend::Uninstall`
+  exit/error handling.
+
 - Harden host installers, keyring-unlock deployment, Debian/Arch/PPA packaging
-  hooks, and hardware/CI harnesses: preflight all prerequisites and conflicting
-  backups before mutating binaries or PAM stacks in `scripts/deploy-keyring-unlock.sh`
-  (with strict CLI argument parsing and marker/vendor/drift verification on
-  `--revert`); harden `scripts/install-host.sh` with full systemd unit/drop-in/
-  `EnvironmentFile=` `IRLUME_STATE_DIR` inspection (refusing globs and lingering
-  drop-ins), entry-by-entry migration verification, atomic staging for `--ort`
-  and models so in-place reinstalls cannot delete their own inputs, and bounded
-  `MainPID` polling across `systemd-executor` / pre-exec `systemd`; pass
-  `--target x86_64-unknown-linux-gnu` consistently across Debian and Arch build
-  recipes and pin explicit `umask: 0022` / `file_info` modes in `nfpm*.yaml`
-  (updating `test-package-upgrade*.py` for `0644` `pam_irlume.so`); guard
-  Ubuntu PPA fallback recovery so replacements are verified before purging only
-  broken states, preserve held Debian packages, and normalize relative `TMPDIR`
-  in `scripts/install.sh`; guard `DPKG_ROOT` in `packaging/ppa/debian/postinst`
-  and surface AppArmor load failures in `packaging/arch/irlume.install`; and
-  harden private `0700` directories and `O_NOFOLLOW` preflight/dependency checks
-  in hardware scripts and `scripts/ci/isolated-cli.py`.
+  hooks, and hardware/CI harnesses (`#1709`): preflight all prerequisites and
+  conflicting backups before mutating binaries or PAM stacks in
+  `scripts/deploy-keyring-unlock.sh` (with strict CLI argument parsing and
+  marker/vendor/drift verification on `--revert`); harden `scripts/install-host.sh`
+  with full systemd unit/drop-in/`EnvironmentFile=` `IRLUME_STATE_DIR` inspection
+  (refusing globs and lingering drop-ins), entry-by-entry migration verification,
+  atomic staging for `--ort` and models so in-place reinstalls cannot delete
+  their own inputs, and bounded `MainPID` polling across `systemd-executor` /
+  pre-exec `systemd`; pass `--target x86_64-unknown-linux-gnu` consistently
+  across Debian and Arch build recipes and pin explicit `umask: 0022` /
+  `file_info` modes in `nfpm*.yaml` (updating `test-package-upgrade*.py` for
+  `0644` `pam_irlume.so`); guard Ubuntu PPA fallback recovery so replacements
+  are verified before purging only broken states, preserve held Debian packages,
+  and normalize relative `TMPDIR` in `scripts/install.sh`; guard `DPKG_ROOT` in
+  `packaging/ppa/debian/postinst` and surface AppArmor load failures in
+  `packaging/arch/irlume.install`; and harden private `0700` directories and
+  `O_NOFOLLOW` preflight/dependency checks in hardware scripts and
+  `scripts/ci/isolated-cli.py`.
 
 - Harden camera profile scanning, emitter lock directory defaults, PAM `wait`
   deadline enforcement, and `fprintd` helper invocation (`#1710`): propagate

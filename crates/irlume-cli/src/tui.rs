@@ -45,7 +45,7 @@ use irlume_common::backend::{Backend, SelectionError};
 use irlume_common::backend_platform::Tier;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
@@ -1625,6 +1625,10 @@ struct App {
     /// Polled each event-loop tick for handoff navigation from a later
     /// `irlume tui` launch.
     handoff_listener: Option<std::os::unix::net::UnixListener>,
+    /// At most one deferred second-instance `goto:<page>` destination queued
+    /// while an active foreground camera sheet, prompt, or confirmation owns
+    /// the UI. Applied automatically once the UI becomes idle.
+    pending_handoff: Option<usize>,
     /// A pending deep-link destination (`--page` or a handoff): (screen the
     /// TUI started on, requested screen). Applied by `recompute_visible`
     /// once the requested screen is actually visible; ANY user input
@@ -2001,6 +2005,13 @@ struct App {
     quit: bool,
 }
 
+/// Run the interactive `irlume tui` terminal application.
+///
+/// # Errors
+///
+/// Returns an `std::io::Error` if command-line launch arguments are invalid,
+/// stdout/stdin is not an interactive terminal, terminal initialization or
+/// raw-mode setup fails, or drawing/event polling encounters an I/O failure.
 pub fn run(args: &[String]) -> std::io::Result<()> {
     use std::io::IsTerminal;
     // Argument errors come first so `irlume tui --page bogus` prints usage
@@ -2039,18 +2050,13 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
             "irlume tui needs an interactive terminal (TTY). Run it directly in a terminal.",
         ));
     }
-    let handoff_listener = match guard {
-        Some(guard) => {
-            let listener = guard.listener().try_clone()?;
-            // The guard must outlive the terminal session: its flock IS the
-            // single-instance property, so it is intentionally never dropped
-            // (the kernel releases both the flock and the abstract socket when
-            // the process exits).
-            std::mem::forget(guard);
-            Some(listener)
-        }
+    let handoff_listener = match guard.as_ref() {
+        Some(guard) => Some(guard.listener().try_clone()?),
         None => None,
     };
+    // Keep `guard` alive for the entire TUI session so `flock` stays held and
+    // `Guard::drop` unlinks the pathname socket cleanly on exit.
+    let _guard = guard;
     let mut terminal = ratatui::init();
     let mut app = App::new(crate::user_arg(args));
     app.handoff_listener = handoff_listener;
@@ -2145,6 +2151,7 @@ impl App {
             screen,
             sel: 0,
             handoff_listener: None,
+            pending_handoff: None,
             launch_destination: None,
             profiles: Vec::new(),
             camera_groups: Vec::new(),
@@ -2732,6 +2739,17 @@ impl App {
             })
     }
 
+    /// True when an active foreground camera sheet, daemon task, enrollment,
+    /// typed prompt, confirmation, or error modal owns the UI and a
+    /// second-instance handoff navigation must be deferred until idle.
+    pub(super) fn handoff_navigation_deferred(&self) -> bool {
+        self.blocking_modal_open()
+            || self.camera_diag_sheet.is_some()
+            || self.auth_test_sheet.is_some()
+            || self.enroll.is_some()
+            || self.daemon_task_running()
+    }
+
     /// Close any open Wave 3 sheet/drawer, cancelling and reaping any worker
     /// process cleanly and preserving any in-flight passive doctor or
     /// support-report generation in its background receiver.
@@ -2855,9 +2873,9 @@ impl App {
             self.log('·', msg);
             self.show_toast(
                 if self.advanced {
-                    "Advanced mode (click Simple or press v to simplify)"
+                    "Advanced mode enabled (press v for Simple)"
                 } else {
-                    "Simple mode (click Advanced or press v for full tools)"
+                    "Simple mode enabled (press v for Advanced)"
                 },
                 false,
             );

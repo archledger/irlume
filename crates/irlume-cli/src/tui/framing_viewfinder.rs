@@ -315,16 +315,16 @@ pub(super) fn draw_canvas_guide(
         .x_bounds([-100.0, 100.0])
         .y_bounds([-100.0, 100.0])
         .paint(move |ctx| {
-            // Centered target reticle brackets.
+            // Centered target reticle brackets widened cleanly around head + shoulders.
             for (x0, y0, x1, y1) in [
-                (-44.0, 68.0, -24.0, 68.0),
-                (-44.0, 68.0, -44.0, 44.0),
-                (44.0, 68.0, 24.0, 68.0),
-                (44.0, 68.0, 44.0, 44.0),
-                (-44.0, -68.0, -24.0, -68.0),
-                (-44.0, -68.0, -44.0, -44.0),
-                (44.0, -68.0, 24.0, -68.0),
-                (44.0, -68.0, 44.0, -44.0),
+                (-56.0, 74.0, -36.0, 74.0),
+                (-56.0, 74.0, -56.0, 50.0),
+                (56.0, 74.0, 36.0, 74.0),
+                (56.0, 74.0, 56.0, 50.0),
+                (-56.0, -74.0, -36.0, -74.0),
+                (-56.0, -74.0, -56.0, -50.0),
+                (56.0, -74.0, 36.0, -74.0),
+                (56.0, -74.0, 56.0, -50.0),
             ] {
                 ctx.draw(&CanvasLine {
                     x1: x0,
@@ -335,19 +335,20 @@ pub(super) fn draw_canvas_guide(
                 });
             }
             if show_face {
-                // Head oval/circle + subtle shoulder line.
+                // Head oval/circle + subtle shoulder line seated cleanly inside
+                // the bottom corner brackets without colliding with the reticle.
                 ctx.draw(&Circle {
                     x: cx,
                     y: cy + 8.0,
                     radius,
                     color: head_color,
                 });
-                let sh_y = (cy - radius - 14.0).max(-88.0);
-                let sh_w = (radius * 1.45).min(78.0);
+                let sh_y = (cy - radius - 10.0).max(-64.0);
+                let sh_w = (radius * 1.15).min(38.0);
                 ctx.draw(&CanvasLine {
-                    x1: (cx - sh_w).max(-92.0),
+                    x1: (cx - sh_w).max(-48.0),
                     y1: sh_y,
-                    x2: (cx + sh_w).min(92.0),
+                    x2: (cx + sh_w).min(48.0),
                     y2: sh_y,
                     color: head_color,
                 });
@@ -355,16 +356,19 @@ pub(super) fn draw_canvas_guide(
         });
     frame.render_widget(canvas, inside);
 
-    // Overlay crisp coarse FramingPosition marker when present so mirrored
-    // position semantics stay unambiguous even at 33x9.
-    if let Some(p) = position.filter(|p| p.in_bounds()) {
-        if area.width == WIDTH && area.height == HEIGHT {
-            let marker_style = if mono {
-                Style::default()
-            } else {
-                Style::new().fg(head_color).add_modifier(Modifier::BOLD)
-            };
-            draw_position_marker(frame.buffer_mut(), inside, p, marker_style);
+    // Keep the legacy ASCII `(o)` marker strictly for monochrome/Braille
+    // fallback; on HalfBlock canvases the rendered head circle already shows
+    // live position without stamping ASCII text across the center.
+    if marker != Marker::HalfBlock {
+        if let Some(p) = position.filter(|p| p.in_bounds()) {
+            if area.width == WIDTH && area.height == HEIGHT {
+                let marker_style = if mono {
+                    Style::default()
+                } else {
+                    Style::new().fg(head_color).add_modifier(Modifier::BOLD)
+                };
+                draw_position_marker(frame.buffer_mut(), inside, p, marker_style);
+            }
         }
     }
 }
@@ -581,14 +585,14 @@ pub(super) fn draw_auth_viewfinder(
         .y_bounds([-100.0, 100.0])
         .paint(move |ctx| {
             for (x0, y0, x1, y1) in [
-                (-46.0, 70.0, -24.0, 70.0),
-                (-46.0, 70.0, -46.0, 44.0),
-                (46.0, 70.0, 24.0, 70.0),
-                (46.0, 70.0, 46.0, 44.0),
-                (-46.0, -70.0, -24.0, -70.0),
-                (-46.0, -70.0, -46.0, -44.0),
-                (46.0, -70.0, 24.0, -70.0),
-                (46.0, -70.0, 46.0, -44.0),
+                (-56.0, 74.0, -36.0, 74.0),
+                (-56.0, 74.0, -56.0, 50.0),
+                (56.0, 74.0, 36.0, 74.0),
+                (56.0, 74.0, 56.0, 50.0),
+                (-56.0, -74.0, -36.0, -74.0),
+                (-56.0, -74.0, -56.0, -50.0),
+                (56.0, -74.0, 36.0, -74.0),
+                (56.0, -74.0, 56.0, -50.0),
             ] {
                 ctx.draw(&CanvasLine {
                     x1: x0,
@@ -604,12 +608,12 @@ pub(super) fn draw_auth_viewfinder(
                 radius,
                 color: head_color,
             });
-            let sh_y = (cy - radius - 14.0).max(-88.0);
-            let sh_w = (radius * 1.4).min(78.0);
+            let sh_y = (cy - radius - 10.0).max(-64.0);
+            let sh_w = (radius * 1.15).min(38.0);
             ctx.draw(&CanvasLine {
-                x1: (cx - sh_w).max(-92.0),
+                x1: (cx - sh_w).max(-48.0),
                 y1: sh_y,
-                x2: (cx + sh_w).min(92.0),
+                x2: (cx + sh_w).min(48.0),
                 y2: sh_y,
                 color: head_color,
             });

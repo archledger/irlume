@@ -1129,7 +1129,7 @@ pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool
         let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(tag).width();
         spans.push(Span::styled(
             clip_columns(&check.detail, width.saturating_sub(used)),
-            Style::new().dim(),
+            theme.muted_style(),
         ));
     }
     spans.push(Span::styled(tag, Style::new().fg(theme.accent)));
@@ -1155,7 +1155,7 @@ pub(super) fn repair_details(
     let mut lines = vec![Line::raw(format!("  {}", check.detail))];
     let mut actions = Vec::new();
     let manual = matches!(check.fix, Fix::Manual(_)).then_some(lines.len());
-    let note = |text: &str| Line::from(Span::styled(format!("  {text}"), Style::new().dim()));
+    let note = |text: &str| Line::from(Span::styled(format!("  {text}"), th().muted_style()));
     match &check.fix {
         Fix::None => lines.push(note(match check.sev {
             Sev::Unknown => "This check has not completed; wait or re-check.",
@@ -1168,7 +1168,7 @@ pub(super) fn repair_details(
             }
         })),
         Fix::Manual(cmd) => lines.push(Line::from(vec![
-            Span::styled("  manual: ", Style::new().dim()),
+            Span::styled("  manual: ", th().muted_style()),
             Span::raw(cmd.clone()),
         ])),
         _ if !with_actions => {}

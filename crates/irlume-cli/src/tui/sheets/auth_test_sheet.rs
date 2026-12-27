@@ -522,12 +522,28 @@ impl App {
                     true,
                     self.reduce_motion,
                 );
+                let cancel_label = " [ Cancel ] ";
+                let cancel_w = u16::try_from(cancel_label.len())
+                    .unwrap_or(12)
+                    .min(footer_row.width);
+                let cancel_rect = Rect::new(footer_row.x, footer_row.y, cancel_w, 1);
+                let cancel_style = if self.is_hovered(cancel_rect) {
+                    button_hover_style()
+                } else {
+                    theme.chrome_pill_style()
+                };
+                if cancel_rect.width > 0 {
+                    self.hit(cancel_rect, Click::DialogKey(KeyCode::Esc));
+                }
                 f.render_widget(
                     Paragraph::new(clip_line(
-                        Line::from(Span::styled(
-                            "Esc cancel & close · no password released",
-                            theme.muted_style(),
-                        )),
+                        Line::from(vec![
+                            Span::styled(cancel_label, cancel_style),
+                            Span::styled(
+                                " Esc cancel & close · no password released",
+                                theme.muted_style(),
+                            ),
+                        ]),
                         usize::from(footer_row.width),
                     )),
                     footer_row,

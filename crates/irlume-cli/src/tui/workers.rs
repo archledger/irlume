@@ -642,6 +642,7 @@ impl App {
                             // names no store; otherwise it must be the same one.
                             if self.screen != SC_PROFILES
                                 || self.any_overlay_open()
+                                || self.filter_bar.is_some()
                                 || self.daemon_task_running()
                                 || self.enroll.is_some()
                             {
@@ -1024,6 +1025,10 @@ impl App {
             self.reconnect_next_probe = None;
             self.reconnect_load = None;
             self.freshness.cycle_mut(Worker::Reconnect).abort();
+            if self.profiles_load.is_none() && matches!(self.resume_enroll, Some(ResumeEnroll::New))
+            {
+                self.refresh_profiles();
+            }
             self.resume_parked_enrollment();
             return;
         }
@@ -1172,30 +1177,66 @@ impl App {
         Ok(())
     }
 
-    /// A parked enrollment resumes exactly once: only if the daemon now
-    /// answers (the fix worked); otherwise drop it; the error banner from
-    /// the failed sudo step explains what happened.
-    pub(super) fn resume_parked_enrollment(&mut self) {
-        if let Some(r) = self.resume_enroll.take() {
-            if self.daemon_up {
-                if matches!(r, ResumeEnroll::New) {
-                    // The name prompt binds the store the restarted daemon
-                    // lists, so it opens when that profile load lands (#1450).
-                    self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
-                    self.screen = SC_PROFILES;
-                    self.log('✓', "daemon is up; waiting for the face list");
-                } else if self.resume_enroll_generation.take() == self.profile_generation {
-                    self.screen = SC_PROFILES;
-                    self.log('✓', "daemon is up; continuing enrollment");
-                    match r {
-                        ResumeEnroll::New => self.begin_enroll(),
-                        ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
-                        ResumeEnroll::Named(n) => self.start_enroll_named(n),
-                    }
-                } else {
-                    self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
-                }
+    /// Cancel any parked enrollment continuation (both pre-reconnect and
+    /// post-reconnect profile-load continuation) when the user navigates away
+    /// or begins another interaction.
+    pub(super) fn cancel_parked_enrollment(&mut self, reason: Option<&str>) {
+        let had_parked =
+            self.resume_enroll.take().is_some() || self.resume_new_enroll_on_load.take().is_some();
+        self.resume_enroll_generation = None;
+        if had_parked {
+            if let Some(msg) = reason {
+                self.log('·', msg);
             }
+        }
+    }
+
+    /// A parked enrollment resumes exactly once: only if the daemon now
+    /// answers (the fix worked) AND the user has not navigated away, opened an
+    /// overlay, or started another operation; otherwise drop it.
+    pub(super) fn resume_parked_enrollment(&mut self) {
+        let Some(r) = self.resume_enroll.take() else {
+            return;
+        };
+        let parked_generation = self.resume_enroll_generation.take();
+        if !self.daemon_up {
+            return;
+        }
+        if self.screen != SC_REPAIR
+            || self.any_overlay_open()
+            || self.filter_bar.is_some()
+            || self.daemon_task_running()
+            || self.enroll.is_some()
+            || self.suspend.is_some()
+        {
+            self.log(
+                '·',
+                "paused enrollment not resumed: another page or action is open; begin enrollment again from Faces",
+            );
+            return;
+        }
+        if matches!(r, ResumeEnroll::New) {
+            // The name prompt binds the store the restarted daemon
+            // lists, so it opens when that profile load lands (#1450).
+            self.resume_new_enroll_on_load = Some(parked_generation);
+            self.action_focus = None;
+            self.action_reveal.set(false);
+            self.filter_bar = None;
+            self.screen = SC_PROFILES;
+            self.log('✓', "daemon is up; waiting for the face list");
+        } else if parked_generation == self.profile_generation {
+            self.action_focus = None;
+            self.action_reveal.set(false);
+            self.filter_bar = None;
+            self.screen = SC_PROFILES;
+            self.log('✓', "daemon is up; continuing enrollment");
+            match r {
+                ResumeEnroll::New => self.begin_enroll(),
+                ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
+                ResumeEnroll::Named(n) => self.start_enroll_named(n),
+            }
+        } else {
+            self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
         }
     }
 
@@ -1337,34 +1378,310 @@ impl App {
         }
     }
 
-    /// Absolute path to the running binary, for re-invoking ourselves as root
-    /// instead of whatever `irlume` PATH resolves to (a running TUI must not
-    /// shell out to a different, older installed build for its privileged half).
-    /// When `/proc/self/exe` is unavailable or points at an unlinked inode
-    /// (" (deleted)" after an in-session upgrade), probes fixed system prefixes
-    /// and never resolves bare `"irlume"` through `PATH`.
-    pub(super) fn self_exe() -> String {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(current) = std::env::current_exe()
-            .ok()
+    const SELF_EXE_FALLBACK_CANDIDATES: [&'static str; 3] = [
+        "/usr/bin/irlume",
+        "/usr/local/bin/irlume",
+        "/run/current-system/sw/bin/irlume",
+    ];
+
+    /// Resolve `relative` inside `root` via fd-anchored `openat(..., O_PATH |
+    /// O_NOFOLLOW | O_CLOEXEC)` and `readlinkat`, enforcing root confinement
+    /// and a 16-hop symlink cap (mirroring `irlume-fingerprint`'s policy):
+    /// - Strict `uid == expected_root_uid && (mode & 0o022) == 0` on the direct
+    ///   parent of every symlink hop and of the final regular executable (so
+    ///   non-sticky group-writable dirs like Debian/Ubuntu `2775 root:staff`
+    ///   `/usr/local/bin` are rejected).
+    /// - Strictly higher intermediate ancestors (and `root` itself) may have
+    ///   group write only when protected by the sticky bit (`(mode & 0o002) ==
+    ///   0 && ((mode & 0o020) == 0 || (mode & 0o1000) != 0)`), supporting
+    ///   NixOS `1775 root:nixbld` `/nix/store` while rejecting `2775`
+    ///   ancestors.
+    /// - Every symlink hop must be owned by `expected_root_uid` and stay
+    ///   confined under `root`.
+    /// - Returns the canonical, symlink-free path under `root` for a regular
+    ///   executable owned by `expected_root_uid` with `(mode & 0o022) == 0`
+    ///   and `(mode & 0o111) != 0`.
+    pub(super) fn resolve_trusted_executable_in(
+        root: &std::path::Path,
+        relative: &std::path::Path,
+        expected_root_uid: u32,
+    ) -> Option<std::path::PathBuf> {
+        use std::collections::VecDeque;
+        use std::ffi::{CString, OsString};
+        use std::fs::{File, Metadata, OpenOptions};
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::path::{Component, Path, PathBuf};
+
+        const MAX_SYMLINK_HOPS: usize = 16;
+        const MAX_PENDING_STEPS: usize = 256;
+
+        enum PathStep {
+            Parent,
+            Normal(OsString),
+        }
+
+        fn dir_mode_strict(meta: &Metadata, expected_uid: u32) -> bool {
+            meta.file_type().is_dir() && meta.uid() == expected_uid && (meta.mode() & 0o022) == 0
+        }
+
+        fn dir_mode_ancestor(meta: &Metadata, expected_uid: u32) -> bool {
+            let mode = meta.mode();
+            meta.file_type().is_dir()
+                && meta.uid() == expected_uid
+                && (mode & 0o002) == 0
+                && ((mode & 0o020) == 0 || (mode & 0o1000) != 0)
+        }
+
+        fn parse_relative_steps(path: &Path) -> Option<Vec<PathStep>> {
+            let mut steps = Vec::new();
+            for comp in path.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => steps.push(PathStep::Parent),
+                    Component::Normal(name) => steps.push(PathStep::Normal(name.to_os_string())),
+                    Component::RootDir | Component::Prefix(_) => return None,
+                }
+            }
+            Some(steps)
+        }
+
+        fn open_at_no_follow(dir: &File, name: &CString, flags: libc::c_int) -> Option<File> {
+            // SAFETY: `dir` stays open for the call, `name` is a valid
+            // NUL-terminated CString, and O_PATH takes no mode argument.
+            let fd =
+                unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: `fd` was just returned as a fresh owned descriptor by `openat`.
+            Some(unsafe { File::from_raw_fd(fd) })
+        }
+
+        fn read_link_at_fd(link_fd: &File) -> Option<PathBuf> {
+            let mut buf = vec![0u8; 4096];
+            // SAFETY: `link_fd` is an open O_PATH|O_NOFOLLOW symlink descriptor,
+            // `c""` is a valid empty NUL-terminated pathname (Linux >= 2.6.39),
+            // and `buf` is valid for writes up to `buf.len()` bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    link_fd.as_raw_fd(),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 || (n as usize) >= buf.len() {
+                return None;
+            }
+            buf.truncate(n as usize);
+            Some(PathBuf::from(OsString::from_vec(buf)))
+        }
+
+        let root_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root)
+            .ok()?;
+        let root_meta = root_file.metadata().ok()?;
+        if !dir_mode_ancestor(&root_meta, expected_root_uid) {
+            return None;
+        }
+
+        let initial_steps = parse_relative_steps(relative)?;
+        if initial_steps.is_empty() {
+            return None;
+        }
+
+        let mut pending: VecDeque<PathStep> = VecDeque::from(initial_steps);
+        let mut rel_parts: Vec<OsString> = Vec::new();
+        let mut dirs: Vec<(File, Metadata)> = vec![(root_file, root_meta)];
+        let mut hops: usize = 0;
+
+        while let Some(step) = pending.pop_front() {
+            match step {
+                PathStep::Parent => {
+                    if rel_parts.is_empty() {
+                        return None;
+                    }
+                    rel_parts.pop();
+                    dirs.pop();
+                }
+                PathStep::Normal(part) => {
+                    let c_name = CString::new(part.as_bytes()).ok()?;
+                    let entry_fd = {
+                        let (parent_fd, _) = dirs.last()?;
+                        open_at_no_follow(parent_fd, &c_name, libc::O_PATH | libc::O_NOFOLLOW)?
+                    };
+                    let meta = entry_fd.metadata().ok()?;
+                    let parent_meta = &dirs.last()?.1;
+                    let ft = meta.file_type();
+
+                    if ft.is_symlink() {
+                        if !dir_mode_strict(parent_meta, expected_root_uid) {
+                            return None;
+                        }
+                        if meta.uid() != expected_root_uid {
+                            return None;
+                        }
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = read_link_at_fd(&entry_fd)?;
+                        if target.as_os_str().is_empty() {
+                            return None;
+                        }
+                        let target_steps = if target.is_absolute() {
+                            let stripped = target.strip_prefix(root).ok()?;
+                            rel_parts.clear();
+                            dirs.truncate(1);
+                            parse_relative_steps(stripped)?
+                        } else {
+                            parse_relative_steps(&target)?
+                        };
+                        if pending.len().saturating_add(target_steps.len()) > MAX_PENDING_STEPS {
+                            return None;
+                        }
+                        for target_step in target_steps.into_iter().rev() {
+                            pending.push_front(target_step);
+                        }
+                    } else if ft.is_dir() {
+                        if pending.is_empty() {
+                            return None;
+                        }
+                        if !dir_mode_ancestor(&meta, expected_root_uid) {
+                            return None;
+                        }
+                        rel_parts.push(part);
+                        dirs.push((entry_fd, meta));
+                    } else if ft.is_file() {
+                        if !pending.is_empty() {
+                            return None;
+                        }
+                        if !dir_mode_strict(parent_meta, expected_root_uid) {
+                            return None;
+                        }
+                        let mode = meta.mode();
+                        if meta.uid() != expected_root_uid
+                            || (mode & 0o022) != 0
+                            || (mode & 0o111) == 0
+                        {
+                            return None;
+                        }
+                        let mut out = root.to_path_buf();
+                        for p in &rel_parts {
+                            out.push(p);
+                        }
+                        out.push(&part);
+                        return Some(out);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Resolve a trusted executable for privileged (`sudo`) invocation:
+    /// validates `current_exe` itself through `resolve_trusted_executable_in`
+    /// before falling back to verified fixed system candidates, returning a
+    /// canonical symlink-free path or `None` (fail-closed).
+    pub(super) fn resolve_privileged_self_exe_from(
+        current_exe: Option<std::path::PathBuf>,
+        root: &std::path::Path,
+        candidates: &[&str],
+        expected_root_uid: u32,
+    ) -> Option<String> {
+        if let Some(current) = current_exe {
+            let not_deleted = current.to_str().is_some_and(|s| !s.ends_with(" (deleted)"));
+            if not_deleted {
+                if let Ok(rel) = current.strip_prefix(root) {
+                    if let Some(canonical) =
+                        Self::resolve_trusted_executable_in(root, rel, expected_root_uid)
+                    {
+                        if let Some(path_str) = canonical.to_str() {
+                            return Some(path_str.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for candidate in candidates {
+            let Ok(rel) = std::path::Path::new(candidate).strip_prefix("/") else {
+                continue;
+            };
+            if let Some(canonical) =
+                Self::resolve_trusted_executable_in(root, rel, expected_root_uid)
+            {
+                if let Some(path_str) = canonical.to_str() {
+                    return Some(path_str.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve an executable for unprivileged same-UID child invocations:
+    /// prefers an existing non-deleted `current_exe` (preserving developer
+    /// builds under `target/`), falling back to verified fixed system prefixes.
+    pub(super) fn self_exe_from(
+        current_exe: Option<std::path::PathBuf>,
+        root: &std::path::Path,
+        candidates: &[&str],
+        expected_root_uid: u32,
+    ) -> Option<String> {
+        if let Some(current) = current_exe
             .filter(|p| p.exists())
             .and_then(|p| p.to_str().map(String::from))
             .filter(|s| !s.ends_with(" (deleted)"))
         {
-            return current;
+            return Some(current);
         }
-        for candidate in [
-            "/usr/bin/irlume",
-            "/usr/local/bin/irlume",
-            "/run/current-system/sw/bin/irlume",
-        ] {
-            if std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        for candidate in candidates {
+            let Ok(rel) = std::path::Path::new(candidate).strip_prefix("/") else {
+                continue;
+            };
+            if let Some(canonical) =
+                Self::resolve_trusted_executable_in(root, rel, expected_root_uid)
             {
-                return candidate.to_string();
+                if let Some(path_str) = canonical.to_str() {
+                    return Some(path_str.to_string());
+                }
             }
         }
-        "/usr/bin/irlume".to_string()
+        None
+    }
+
+    fn resolve_privileged_self_exe() -> std::io::Result<String> {
+        Self::resolve_privileged_self_exe_from(
+            std::env::current_exe().ok(),
+            std::path::Path::new("/"),
+            &Self::SELF_EXE_FALLBACK_CANDIDATES,
+            0,
+        )
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "trusted root-owned irlume executable not found",
+            )
+        })
+    }
+
+    /// Absolute path to the running binary for unprivileged same-UID child
+    /// invocations (preferring `/proc/self/exe` and falling back to verified
+    /// fixed system prefixes, never bare `"irlume"` through `PATH`).
+    pub(super) fn self_exe() -> String {
+        Self::self_exe_from(
+            std::env::current_exe().ok(),
+            std::path::Path::new("/"),
+            &Self::SELF_EXE_FALLBACK_CANDIDATES,
+            0,
+        )
+        .unwrap_or_else(|| "/usr/bin/irlume".to_string())
     }
 
     fn resolve_system_command(
@@ -1390,7 +1707,13 @@ impl App {
     ) -> std::io::Result<String> {
         use irlume_common::platform::SystemCommand;
         match program {
-            "irlume" => Ok(Self::self_exe()),
+            "irlume" => {
+                if allow_missing_default {
+                    Ok(Self::self_exe())
+                } else {
+                    Self::resolve_privileged_self_exe()
+                }
+            }
             "systemctl" => Self::resolve_system_command(
                 SystemCommand::Systemctl,
                 "/usr/bin/systemctl",

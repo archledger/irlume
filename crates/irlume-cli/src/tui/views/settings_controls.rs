@@ -503,14 +503,17 @@ impl App {
                 .as_ref()
                 .and_then(|snap| snap.get(key))
             {
-                // When talking to an older daemon (pre-SettingsStatus), local
-                // file reads may show root-only keys as Unreadable even though
-                // daemon `PreferencesState` reported them via `Health`. Prefer
-                // daemon `PreferencesState` for those keys instead of
-                // contradicting it.
+                // When talking to an older daemon (pre-SettingsStatus) or a local
+                // fallback snapshot, local file reads cannot see daemon systemd
+                // drop-ins and may reflect the unprivileged TUI client's own env
+                // vars. Prefer usable daemon `PreferencesState` for daemon-gated
+                // security preferences and any locally unreadable/overridden keys.
                 let prefer_legacy_over_local = self.settings_origin != Some(SettingsOrigin::Daemon)
                     && pref_covers_key
-                    && (Self::setting_observation_unknown(obs)
+                    && (matches!(
+                        key,
+                        SettingKey::PrivilegedFaceConsent | SettingKey::EnforceBiopolicy
+                    ) || Self::setting_observation_unknown(obs)
                         || pref_usable.is_some_and(|pref| {
                             (key == SettingKey::PrivilegedFaceConsent && pref.consent_overridden)
                                 || (key == SettingKey::EnforceBiopolicy
@@ -539,17 +542,23 @@ impl App {
             env_overridden: false,
             fail_closed: false,
         };
-        // Overlay local process env var if set while snapshot has not arrived yet.
-        if let Some(env_name) = irlume_common::settings::active_env_var(key) {
-            obs.source = SettingSource::EnvOverride;
-            obs.env_overridden = true;
-            obs.active_env_var = Some(env_name.to_owned());
-            if let Ok(raw) = std::env::var(env_name) {
-                if let Ok(canonical) = def.validate_and_canonicalize(&raw) {
-                    obs.effective_value = Some(canonical);
+        // Overlay local process env var only when usable daemon
+        // `PreferencesState` does not already provide an authoritative value
+        // for this key (a local unprivileged env override is surfaced
+        // separately via `local_env_override` / `[env locked]` so the switch
+        // never contradicts the daemon's enforced state).
+        if !pref_covers_key {
+            if let Some(env_name) = irlume_common::settings::active_env_var(key) {
+                obs.source = SettingSource::EnvOverride;
+                obs.env_overridden = true;
+                obs.active_env_var = Some(env_name.to_owned());
+                if let Ok(raw) = std::env::var(env_name) {
+                    if let Ok(canonical) = def.validate_and_canonicalize(&raw) {
+                        obs.effective_value = Some(canonical);
+                    }
                 }
+                return obs;
             }
-            return obs;
         }
         // Overlay usable daemon `PreferencesState` for the legacy preference keys
         // when `settings_snapshot` is absent, older, or locally unreadable.
@@ -840,8 +849,9 @@ impl App {
     /// preferences (`PrivilegedFaceConsent`, `EnforceBiopolicy`), via either
     /// daemon `SettingsStatus` or usable daemon `PreferencesState`.
     fn daemon_security_preferences_observed(&self) -> bool {
-        self.settings_origin == Some(SettingsOrigin::Daemon)
-            || self.source_usable(Source::Preferences)
+        self.daemon_up
+            && (self.settings_origin == Some(SettingsOrigin::Daemon)
+                || (self.source_usable(Source::Preferences) && self.preferences.is_some()))
     }
 
     /// Block `PrivilegedFaceConsent` and `EnforceBiopolicy` mutations when
@@ -1050,12 +1060,10 @@ impl App {
             self.show_toast_kind(msg, ToastKind::Warn);
             return;
         }
-        if let ConfigResetTarget::Key(key) = target {
+        for &key in &affected_keys {
             if !self.guard_daemon_security_available(key) {
                 return;
             }
-        }
-        for &key in &affected_keys {
             let obs = self.setting_observation(key);
             if !self.guard_daemon_security_env_override(key, &obs) {
                 return;
@@ -3171,14 +3179,18 @@ impl App {
         );
         let rendered_rects = self.draw_page_paragraph_rects(f, main_area, lines, &targets, reveal);
 
-        // Map rendered editable setting lines into exact screen-space
-        // `setting_row_hits` (tracking wrapped visual heights and scroll offsets).
+        // Map rendered editable setting lines (both the primary line and its
+        // description line) into exact screen-space `setting_row_hits`
+        // (tracking wrapped visual heights and scroll offsets).
         {
             let mut hits_ref = self.setting_row_hits.borrow_mut();
-            for (line_idx, _, key_opt, sel_idx) in row_key_lines {
+            for (line_idx, end_idx, key_opt, sel_idx) in row_key_lines {
                 if let Some(key) = key_opt {
-                    if let Some(Some(rect)) = rendered_rects.get(line_idx) {
-                        hits_ref.push((*rect, key, sel_idx));
+                    let row_end = line_idx.saturating_add(2).min(end_idx);
+                    for rendered_line in line_idx..row_end {
+                        if let Some(Some(rect)) = rendered_rects.get(rendered_line) {
+                            hits_ref.push((*rect, key, sel_idx));
+                        }
                     }
                 }
             }
@@ -3317,14 +3329,11 @@ impl App {
                     None => "unknown",
                 };
                 if env_locked {
-                    let src = if pref_state.consent_overridden
-                        && self.source_usable(Source::Preferences)
-                    {
-                        "Daemon environment override"
+                    if pref_state.consent_overridden && self.source_usable(Source::Preferences) {
+                        format!("Daemon environment override: privileged {mode}")
                     } else {
-                        "Local environment override"
-                    };
-                    format!("{src}: privileged {mode}")
+                        format!("Local environment override (daemon: privileged {mode})")
+                    }
                 } else {
                     match pref_state.privileged_face_consent {
                         Some(true) => {
@@ -3341,19 +3350,22 @@ impl App {
             }
             SettingKey::EnforceBiopolicy => {
                 if env_locked {
-                    let src = if pref_state.biopolicy_overridden
-                        && self.source_usable(Source::Preferences)
-                    {
-                        "Daemon environment override"
+                    if pref_state.biopolicy_overridden && self.source_usable(Source::Preferences) {
+                        let tag = match pref_state.enforce_biopolicy {
+                            Some(true) => " (ENFORCING)",
+                            Some(false) => " (OFF)",
+                            None => "",
+                        };
+                        format!("Daemon environment override controls biopolicy{tag}")
                     } else {
-                        "Local environment override"
-                    };
-                    let tag = if pref_state.enforce_biopolicy == Some(true) {
-                        " (ENFORCING)"
-                    } else {
-                        ""
-                    };
-                    format!("{src} controls biopolicy{tag}")
+                        match pref_state.enforce_biopolicy {
+                            Some(true) => {
+                                "Local environment override (daemon: ENFORCING)".to_string()
+                            }
+                            Some(false) => "Local environment override (daemon: OFF)".to_string(),
+                            None => "Local environment override".to_string(),
+                        }
+                    }
                 } else {
                     match pref_state.enforce_biopolicy {
                         Some(true) => "ENFORCING: restricts keyring release to login/elevation; password stays available".to_string(),

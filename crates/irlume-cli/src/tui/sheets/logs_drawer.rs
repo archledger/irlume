@@ -710,6 +710,28 @@ impl LogsDrawer {
         self.entries.get(idx).map(|e| e.text.as_str())
     }
 
+    /// Recompute the visible list scroll offset for `list_h` rows so the
+    /// current selection stays inside the viewport when paused across terminal
+    /// resizes (following `DoctorSheet::sync_scroll_for_height`).
+    pub(in crate::tui) fn sync_scroll_for_height(&self, len: usize, list_h: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let h = list_h.max(1);
+        let max_off = len.saturating_sub(h);
+        if self.following {
+            return max_off;
+        }
+        let sel = self.selected.min(len.saturating_sub(1));
+        let mut off = self.scroll.min(max_off);
+        if sel < off {
+            off = sel;
+        } else if sel >= off + h {
+            off = sel + 1 - h;
+        }
+        off.min(max_off)
+    }
+
     pub(in crate::tui) fn clamp_view(&mut self) {
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
@@ -781,6 +803,7 @@ impl LogsDrawer {
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
+        self.scroll = self.sync_scroll_for_height(len, h);
         if delta < 0 {
             self.following = false;
             self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
@@ -1412,11 +1435,7 @@ impl App {
             );
         } else {
             let max_off = filtered.len().saturating_sub(list_h);
-            let offset = if drawer.following {
-                max_off
-            } else {
-                drawer.scroll.min(max_off)
-            };
+            let offset = drawer.sync_scroll_for_height(filtered.len(), list_h);
             let show_bar = max_off > 0 && list_area.width > 5;
             let text_w = usize::from(if show_bar {
                 list_area.width.saturating_sub(2)

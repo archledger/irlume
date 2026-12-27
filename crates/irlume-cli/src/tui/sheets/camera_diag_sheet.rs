@@ -229,33 +229,53 @@ pub(in crate::tui) fn format_fps_floor(flr: f64) -> String {
     }
 }
 
-fn role_verdict_label(role: &CameraRoleDiagnostic) -> (&'static str, bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoleRateVerdict {
+    Pass,
+    Fail,
+    Missing,
+    Unknown,
+}
+
+fn role_rate_verdict(role: &CameraRoleDiagnostic) -> RoleRateVerdict {
     match role.state.as_str() {
-        "measured" if role.evidence.as_ref().is_none_or(|e| e.meets_floor) => {
-            ("PASS (meets floor)", true)
-        }
-        "measured" | "fail" => ("FAIL (under floor)", false),
-        "missing" => ("missing", false),
-        _ => ("unknown / error", false),
+        "measured" => match role.evidence.as_ref() {
+            Some(ev) if ev.meets_floor => RoleRateVerdict::Pass,
+            Some(_) => RoleRateVerdict::Fail,
+            None => RoleRateVerdict::Unknown,
+        },
+        "fail" => RoleRateVerdict::Fail,
+        "missing" => RoleRateVerdict::Missing,
+        _ => RoleRateVerdict::Unknown,
     }
+}
+
+fn role_verdict_label(role: &CameraRoleDiagnostic) -> (&'static str, RoleRateVerdict) {
+    let verdict = role_rate_verdict(role);
+    let label = match verdict {
+        RoleRateVerdict::Pass => "PASS (meets floor)",
+        RoleRateVerdict::Fail => "FAIL (under floor)",
+        RoleRateVerdict::Missing => "missing",
+        RoleRateVerdict::Unknown => "unknown (no rate evidence)",
+    };
+    (label, verdict)
 }
 
 fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'static>> {
     let theme = th();
-    let (verdict, ok) = role_verdict_label(role);
-    let verdict_style = if ok {
-        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD)
-    } else if role.state == "missing" {
-        theme.muted_style()
-    } else {
-        Style::new().fg(theme.err).add_modifier(Modifier::BOLD)
+    let (verdict_text, verdict) = role_verdict_label(role);
+    let verdict_style = match verdict {
+        RoleRateVerdict::Pass => Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+        RoleRateVerdict::Missing => theme.muted_style(),
+        RoleRateVerdict::Unknown => Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+        RoleRateVerdict::Fail => Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
     };
     let mut lines = vec![Line::from(vec![
         Span::styled(
             format!("{title}  "),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(verdict, verdict_style),
+        Span::styled(verdict_text, verdict_style),
     ])];
     let Some(ev) = &role.evidence else {
         lines.push(Line::from(Span::styled(
@@ -555,9 +575,25 @@ impl App {
                     )),
                 ];
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
+                let cancel_label = " [ Cancel ] ";
+                let cancel_w = u16::try_from(cancel_label.len())
+                    .unwrap_or(12)
+                    .min(footer_row.width);
+                let cancel_rect = Rect::new(footer_row.x, footer_row.y, cancel_w, 1);
+                let cancel_style = if self.is_hovered(cancel_rect) {
+                    button_hover_style()
+                } else {
+                    theme.chrome_pill_style()
+                };
+                if cancel_rect.width > 0 {
+                    self.hit(cancel_rect, Click::DialogKey(KeyCode::Esc));
+                }
                 f.render_widget(
                     Paragraph::new(clip_line(
-                        Line::from(Span::styled("Esc cancel & close", theme.muted_style())),
+                        Line::from(vec![
+                            Span::styled(cancel_label, cancel_style),
+                            Span::styled(" Esc cancel & close", theme.muted_style()),
+                        ]),
                         usize::from(footer_row.width),
                     )),
                     footer_row,
@@ -585,15 +621,21 @@ impl App {
                 );
             }
             CameraDiagState::Ready(report) => {
-                let rgb_ok = report.rgb.state == "measured"
-                    && report.rgb.evidence.as_ref().is_none_or(|e| e.meets_floor);
-                let ir_measured = report.ir.state == "measured"
-                    && report.ir.evidence.as_ref().is_none_or(|e| e.meets_floor);
+                let rgb_verdict = role_rate_verdict(&report.rgb);
+                let ir_verdict = role_rate_verdict(&report.ir);
+                let rgb_ok = rgb_verdict == RoleRateVerdict::Pass;
+                let ir_measured = ir_verdict == RoleRateVerdict::Pass;
                 let ir_ok = !report.ir.known || ir_measured;
+                let any_fail = rgb_verdict == RoleRateVerdict::Fail
+                    || (report.ir.known && ir_verdict == RoleRateVerdict::Fail);
+                let any_unknown = rgb_verdict == RoleRateVerdict::Unknown
+                    || (report.ir.known && ir_verdict == RoleRateVerdict::Unknown);
                 let (pill, pill_col) = if rgb_ok && ir_ok {
                     ("● RATE FLOOR PASSED", theme.ok)
                 } else if rgb_ok || ir_measured {
                     ("⚠ PARTIAL / DEGRADED", theme.warn)
+                } else if !any_fail && any_unknown {
+                    ("◐ UNKNOWN / UNVERIFIED", theme.warn)
                 } else {
                     ("✕ FAILED", theme.err)
                 };

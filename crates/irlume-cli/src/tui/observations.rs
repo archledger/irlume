@@ -611,6 +611,7 @@ impl App {
             Source::Machine => {
                 self.probes_landed = false;
                 self.pam_cache = PamCache::default();
+                self.probes.debug_tracing = DebugTracingState::Unprobed;
             }
             Source::FingerprintReader => {
                 if self.fp_known {
@@ -632,6 +633,15 @@ impl App {
     pub(super) fn invalidate_source(&mut self, source: Source) {
         self.freshness.observation_mut(source).invalidate();
         self.clear_source(source);
+    }
+
+    /// Observed daemon debug-tracing state, gated on a usable `Source::Machine`
+    /// observation so invalidated probes never present stale ON/OFF state.
+    pub(in crate::tui) fn debug_tracing_state(&self) -> DebugTracingState {
+        if !self.source_usable(Source::Machine) {
+            return DebugTracingState::Unprobed;
+        }
+        self.probes.debug_tracing
     }
 
     pub(super) fn invalidate_v4l2_inspect(&mut self) {

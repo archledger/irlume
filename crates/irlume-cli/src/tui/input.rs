@@ -120,7 +120,7 @@ impl App {
         }
 
         // Global Ctrl+K Command Palette toggle (when no blocking modal, sheet,
-        // or active daemon/enrollment flow owns the screen).
+        // enrollment result, or active daemon/enrollment flow owns the screen).
         if ctrl
             && !alt
             && matches!(code, KeyCode::Char('k' | 'K'))
@@ -128,7 +128,13 @@ impl App {
             && !self.active_sheet_open()
             && !self.daemon_task_running()
             && self.enroll.is_none()
+            && !(self.enrollment_result.is_some() && self.enrollment_result_is_exposed())
         {
+            if self.confirm.is_none() && self.suspend.is_none() {
+                self.cancel_parked_enrollment(Some(
+                    "paused enrollment cancelled: opened Command Palette",
+                ));
+            }
             self.more_actions = None;
             self.sections = None;
             self.page_context_menu = None;
@@ -214,6 +220,11 @@ impl App {
             && self.page_context_menu.is_none()
             && !self.active_sheet_open()
         {
+            if self.confirm.is_none() && self.suspend.is_none() {
+                self.cancel_parked_enrollment(Some(
+                    "paused enrollment cancelled: opened live status details",
+                ));
+            }
             self.show_live = true;
             return;
         }
@@ -474,6 +485,11 @@ impl App {
         // so those can't swallow it.
         if self.input.is_none() && !self.filter_bar_editing() {
             if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) && !self.dialog_open() {
+                if self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some(
+                        "paused enrollment cancelled: opened activity history",
+                    ));
+                }
                 self.activity_history_open = true;
                 self.activity.follow();
                 return;
@@ -481,6 +497,11 @@ impl App {
             if !ctrl && !alt {
                 match code {
                     KeyCode::Char('L') if !self.dialog_open() => {
+                        if self.confirm.is_none() && self.suspend.is_none() {
+                            self.cancel_parked_enrollment(Some(
+                                "paused enrollment cancelled: opened activity history",
+                            ));
+                        }
                         self.activity_history_open = true;
                         self.activity.follow();
                         return;
@@ -564,31 +585,40 @@ impl App {
             }
             return;
         }
-        if let Some((_, buf, pending)) = self.input.as_mut() {
-            match code {
-                KeyCode::Esc if !ctrl && !alt => {
-                    // Wipe a half-typed password/passphrase on cancel.
-                    if pending.masked() {
-                        use zeroize::Zeroize;
-                        buf.zeroize();
+        if self.input.is_some() {
+            let mut hit_limit = false;
+            if let Some((_, buf, pending)) = self.input.as_mut() {
+                match code {
+                    KeyCode::Esc if !ctrl && !alt => {
+                        // Wipe a half-typed password/passphrase on cancel.
+                        if pending.masked() {
+                            use zeroize::Zeroize;
+                            buf.zeroize();
+                        }
+                        self.input_reveal = false;
+                        self.input_cursor.set(TextCursor::default());
+                        self.input = None;
                     }
-                    self.input_reveal = false;
-                    self.input_cursor.set(TextCursor::default());
-                    self.input = None;
+                    KeyCode::Tab if !ctrl && !alt && pending.masked() => {
+                        self.input_reveal = !self.input_reveal;
+                    }
+                    KeyCode::Enter if !ctrl && !alt => {
+                        self.input_reveal = false;
+                        self.input_cursor.set(TextCursor::default());
+                        self.submit_input();
+                    }
+                    _ => {
+                        let mut cursor = self.input_cursor.get();
+                        let outcome = cursor.handle_key(buf, code, modifiers, 512);
+                        self.input_cursor.set(cursor);
+                        if outcome == widgets::text_input::EditOutcome::LimitReached {
+                            hit_limit = true;
+                        }
+                    }
                 }
-                KeyCode::Tab if !ctrl && !alt && pending.masked() => {
-                    self.input_reveal = !self.input_reveal;
-                }
-                KeyCode::Enter if !ctrl && !alt => {
-                    self.input_reveal = false;
-                    self.input_cursor.set(TextCursor::default());
-                    self.submit_input();
-                }
-                _ => {
-                    let mut cursor = self.input_cursor.get();
-                    let _ = cursor.handle_key(buf, code, modifiers, 512);
-                    self.input_cursor.set(cursor);
-                }
+            }
+            if hit_limit {
+                self.set_error("input reached the 512-byte limit; extra characters were not added");
             }
             return;
         }
@@ -711,7 +741,7 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
                     self.confirm = None;
                     self.camera_confirmation = None;
-                    self.resume_enroll = None;
+                    self.cancel_parked_enrollment(None);
                 }
                 _ => {} // ignore stray keys
             }
@@ -745,6 +775,69 @@ impl App {
                 && matches!(code, KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q'))
             {
                 self.show_help = false;
+            }
+            return;
+        }
+        // Explicit input state while an enrollment result occupies the Faces
+        // content pane: dismissal (Enter/Esc), Activity/history (L/A/PgUp/PgDn),
+        // F4, and Ctrl+Q were already handled above; allow navigation, section
+        // switching, view/mouse toggles, help, and quit while suppressing all
+        // underlying Faces page actions (such as `a` starting another capture).
+        if self.enrollment_result.is_some() && self.enrollment_result_is_exposed() {
+            if alt && !ctrl {
+                match code {
+                    KeyCode::Left => self.navigate_back(),
+                    KeyCode::Right => self.navigate_forward(),
+                    _ => {}
+                }
+                return;
+            }
+            if ctrl {
+                return;
+            }
+            if shift && code == KeyCode::Tab {
+                self.step(-1);
+                return;
+            }
+            match code {
+                KeyCode::Char('q') => self.request_quit(),
+                KeyCode::Char('h') if self.visible.contains(&SC_WELCOME) => self.go_home(),
+                KeyCode::Tab | KeyCode::Right => self.step(1),
+                KeyCode::BackTab | KeyCode::Left => self.step(-1),
+                KeyCode::Char(digit @ '0'..='9') => {
+                    let target = match digit {
+                        '0' => SC_CAMERA_CONTROLS,
+                        '1' => SC_WELCOME,
+                        '2' => SC_PROFILES,
+                        '3' => SC_KEYRING,
+                        '4' => SC_RECOVERY,
+                        '5' => SC_PAM,
+                        '6' => SC_REPAIR,
+                        '7' => SC_CAMERAS,
+                        '8' => SC_SETTINGS,
+                        _ => SC_FINGERPRINT,
+                    };
+                    if self.visible.contains(&target) {
+                        self.enter_screen(target);
+                    } else {
+                        let reason = self.hidden_section_reason(target);
+                        self.log('·', format!("{} is hidden: {reason}", SCREENS[target]));
+                    }
+                }
+                KeyCode::F(3) => {
+                    self.sections = Some(
+                        self.visible
+                            .iter()
+                            .position(|&s| s == self.screen)
+                            .unwrap_or(0),
+                    );
+                }
+                KeyCode::Char('?') => self.show_help = true,
+                KeyCode::Char('M') => self.toggle_mouse(),
+                KeyCode::Char('v') => self.set_advanced(!self.advanced, true),
+                KeyCode::Home => self.act_scroll = self.act_max(),
+                KeyCode::End => self.act_scroll = 0,
+                _ => {}
             }
             return;
         }
@@ -853,14 +946,36 @@ impl App {
                 self.inspector_scroll = 0;
             }
             KeyCode::Esc => self.go_home(),
-            KeyCode::Char('/') => self.open_filter_bar(),
-            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => {
+                if self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some(
+                        "paused enrollment cancelled: started filtering",
+                    ));
+                }
+                self.open_filter_bar();
+            }
+            KeyCode::Char('?') => {
+                if self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some("paused enrollment cancelled: opened help"));
+                }
+                self.show_help = true;
+            }
             KeyCode::F(2) => {
+                if self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some(
+                        "paused enrollment cancelled: opened More Actions",
+                    ));
+                }
                 self.more_actions = Some((String::new(), 0));
                 self.more_actions_cursor.set(TextCursor::default());
                 self.more_actions_scroll.set(0);
             }
             KeyCode::F(3) => {
+                if self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some(
+                        "paused enrollment cancelled: opened section chooser",
+                    ));
+                }
                 self.sections = Some(
                     self.visible
                         .iter()
@@ -930,9 +1045,14 @@ impl App {
                 {
                     // Replay the established handler without interpreting a
                     // focused Enter (e.g. Use camera) recursively as activation.
+                    // Restore focus only if the dispatched key kept us on the
+                    // same screen.
+                    let origin_screen = self.screen;
                     let focus = self.action_focus.take();
                     self.on_key(key);
-                    self.action_focus = focus;
+                    if self.screen == origin_screen {
+                        self.action_focus = focus;
+                    }
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
@@ -942,6 +1062,11 @@ impl App {
             KeyCode::Home => self.act_scroll = self.act_max(),
             KeyCode::End => self.act_scroll = 0,
             _ => {
+                if code != KeyCode::Char('r') && self.confirm.is_none() && self.suspend.is_none() {
+                    self.cancel_parked_enrollment(Some(
+                        "paused enrollment cancelled: started another interaction",
+                    ));
+                }
                 self.on_action(code);
                 if self.input.is_some() {
                     self.input_profile_generation = self.profile_generation;
@@ -1044,7 +1169,10 @@ impl App {
             }
             self.nav_forward.clear();
         }
+        self.cancel_parked_enrollment(Some("paused enrollment cancelled: moved to another page"));
         self.enrollment_result = None;
+        self.action_focus = None;
+        self.action_reveal.set(false);
         self.context_menu = None;
         self.page_context_menu = None;
         self.palette = None;
@@ -1162,6 +1290,9 @@ impl App {
 
     /// Open or focus the inline `/` / `Ctrl+F` filter bar on supported screens.
     pub(super) fn open_filter_bar(&mut self) {
+        if self.confirm.is_none() && self.suspend.is_none() {
+            self.cancel_parked_enrollment(Some("paused enrollment cancelled: started filtering"));
+        }
         if !Self::is_filterable_screen(self.screen) {
             self.log(
                 '·',
@@ -2324,7 +2455,7 @@ impl App {
             // while on, so remind the user to turn it back off. Reads cached
             // off-thread probe state so the UI thread never blocks on fs I/O
             // and never guesses when the drop-in directory is unreadable.
-            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => match self.probes.debug_tracing {
+            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => match self.debug_tracing_state() {
                 DebugTracingState::Active => {
                     self.confirm = Some((
                         "Turn off daemon debug logging? This changes the system logging configuration."
@@ -2552,18 +2683,34 @@ impl App {
             );
             return;
         };
-        let scan_count = self
+        let (active_count, total_count, at_limit) = self
             .profiles
             .iter()
             .find(|p| p.name == profile_name)
-            .map_or(0, |p| p.scans.len());
-        let cap_note = if scan_count >= MAX_SCANS_PER_PROFILE {
+            .map_or((0, 0, false), |p| {
+                (
+                    views::faces::profile_recognizer_scan_count(p),
+                    p.scans.len(),
+                    views::faces::profile_at_scan_limit(p),
+                )
+            });
+        let cap_note = if at_limit {
+            if total_count != active_count {
+                format!(
+                    "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit for the loaded recognizer ({active_count} active; {total_count} stored total)."
+                )
+            } else {
+                format!(
+                    "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit ({active_count} scans)."
+                )
+            }
+        } else if total_count != active_count {
             format!(
-                "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit ({scan_count} scans)."
+                "Profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer ({total_count} stored total)."
             )
         } else {
             format!(
-                "Profile '{profile_name}' currently holds {scan_count} / {MAX_SCANS_PER_PROFILE} scans."
+                "Profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans."
             )
         };
         self.confirm = Some((
@@ -3245,7 +3392,10 @@ impl App {
             }
             return;
         }
-        if self.daemon_task_running() || self.enroll.is_some() {
+        if self.daemon_task_running()
+            || self.enroll.is_some()
+            || (self.enrollment_result.is_some() && self.enrollment_result_is_exposed())
+        {
             return;
         }
         let (_, content) = self.body_split(body);
@@ -3667,8 +3817,12 @@ impl App {
     /// Every mutating, root, or camera-opening entry delegates to its existing
     /// confirmation/input route and never mutates directly.
     pub(super) fn open_page_context_menu(&mut self, hit: PageRowHit, anchor_x: u16, anchor_y: u16) {
-        self.context_menu = None;
+        if self.confirm.is_none() && self.suspend.is_none() {
+            self.cancel_parked_enrollment(Some("paused enrollment cancelled: opened context menu"));
+        }
         self.action_focus = None;
+        self.action_reveal.set(false);
+        self.context_menu = None;
         if let Some(fb) = self.filter_bar.as_mut() {
             fb.editing = false;
         }
@@ -3683,7 +3837,7 @@ impl App {
                 match row_kind {
                     Row::Profile(pi) | Row::PrimaryCamera(pi) => {
                         let name = self.profiles[pi].name.clone();
-                        let full = self.profiles[pi].scans.len() >= MAX_SCANS_PER_PROFILE;
+                        let full = views::faces::profile_at_scan_limit(&self.profiles[pi]);
                         let mut items = vec![
                             PageContextMenuItem::details("Show or Hide Scans"),
                             PageContextMenuItem::confirm_improve(
@@ -3784,9 +3938,17 @@ impl App {
                 };
                 self.repair_sel = idx;
                 self.repair_reveal.set(true);
-                let mut items = vec![PageContextMenuItem::details("Show or Hide Details")];
+                let fix_id = diagnostic_fix_id(&check.fix);
+                let mut items = vec![PageContextMenuItem::diagnostic_details(
+                    "Show or Hide Details",
+                    check.label.clone(),
+                    fix_id.clone(),
+                )];
                 if !matches!(check.fix, Fix::None) {
-                    items.push(PageContextMenuItem::key("Fix Selected Issue…", "f", 'f'));
+                    items.push(PageContextMenuItem::diagnostic_fix(
+                        check.label.clone(),
+                        fix_id,
+                    ));
                 }
                 items.push(PageContextMenuItem::key("Recheck Diagnostics", "r", 'r'));
                 items.push(PageContextMenuItem::key("Create Support Report…", "s", 's'));
@@ -3846,6 +4008,44 @@ impl App {
         match &item.action {
             PageContextAction::TriggerKey(ch) => self.on_key(KeyCode::Char(*ch)),
             PageContextAction::OpenDetails => self.on_key(KeyCode::Enter),
+            PageContextAction::OpenDiagnosticDetails { label, fix_id } => {
+                let matching_idx = self.filtered_repair_indices().into_iter().find(|&idx| {
+                    self.repair
+                        .get(idx)
+                        .is_some_and(|c| c.label == *label && diagnostic_fix_id(&c.fix) == *fix_id)
+                });
+                if let Some(idx) = matching_idx {
+                    self.repair_sel = idx;
+                    self.repair_expanded = !self.repair_expanded;
+                    self.repair_reveal.set(true);
+                } else {
+                    self.log(
+                        '·',
+                        "diagnostics changed while the menu was open; re-select the check",
+                    );
+                }
+            }
+            PageContextAction::FixDiagnosticCheck { label, fix_id } => {
+                let matching_idx = self.filtered_repair_indices().into_iter().find(|&idx| {
+                    self.repair
+                        .get(idx)
+                        .is_some_and(|c| c.label == *label && diagnostic_fix_id(&c.fix) == *fix_id)
+                });
+                if let Some(idx) = matching_idx {
+                    self.repair_sel = idx;
+                    self.repair_reveal.set(true);
+                    self.apply_fix(idx);
+                } else {
+                    self.log(
+                        '·',
+                        "diagnostics changed while the menu was open; re-select the check before fixing",
+                    );
+                    self.show_toast_kind(
+                        "Check changed after refresh; re-open menu to fix",
+                        ToastKind::Warn,
+                    );
+                }
+            }
             PageContextAction::ConfirmImproveProfile {
                 profile,
                 generation,
@@ -4201,6 +4401,20 @@ impl App {
             && self.enroll_merge.is_none()
         {
             if let Some(key) = activity_hit {
+                // End inline filter editing before dispatching Activity clicks,
+                // using the same rule as other pointer-selected actions so
+                // clicking [A] or [L] toggles Activity instead of typing into
+                // the filter input.
+                if self.filter_bar_editing() {
+                    if let Some(fb) = self.filter_bar.as_mut() {
+                        if fb.input.is_empty() {
+                            self.filter_bar = None;
+                        } else {
+                            fb.editing = false;
+                        }
+                    }
+                    self.clamp_selection_to_filter();
+                }
                 self.on_key(key);
             }
             return;

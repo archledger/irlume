@@ -5,6 +5,25 @@
 
 use crate::tui::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalletAuthTrigger {
+    FaceIr,
+    Fingerprint,
+    FaceAndFingerprint,
+    Unknown,
+}
+
+impl WalletAuthTrigger {
+    fn short_noun(self) -> &'static str {
+        match self {
+            Self::FaceIr => "face",
+            Self::Fingerprint => "fingerprint",
+            Self::FaceAndFingerprint => "face or fingerprint",
+            Self::Unknown => "biometric",
+        }
+    }
+}
+
 impl App {
     /// Derive a consistent `PreferencesState` from a daemon-observed
     /// `SettingsSnapshot` so legacy Settings rows and registry rows / Inspector
@@ -637,9 +656,78 @@ impl App {
             widgets::CardTone::Neutral
         };
 
-        // Render live 3-Node TPM Unlock Pipeline Card (horizontal on wide >= 58,
-        // vertically stacked on narrow) reflecting live sensor/TPM/wallet state.
-        let horiz_pipe = area.width >= 58;
+        // Build the 3 TPM Unlock Pipeline node labels first, then measure the
+        // full horizontal pipeline width against the actual inner width (4 cols
+        // reserved for border + horizontal padding) so narrow split panes (such
+        // as 45% on 160x45) automatically stack vertically without truncating
+        // the third node.
+        let (n1_txt, n1_style) = match self.wallet_auth_trigger() {
+            WalletAuthTrigger::FaceIr => (
+                "● IR Face Login".to_string(),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+            ),
+            WalletAuthTrigger::Fingerprint => (
+                "● Fingerprint Login".to_string(),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+            ),
+            WalletAuthTrigger::FaceAndFingerprint => (
+                "● Face / Fingerprint".to_string(),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+            ),
+            WalletAuthTrigger::Unknown => ("◐ Biometric Login".to_string(), theme.muted_style()),
+        };
+        let tier_short = self.keyring_policy.as_deref().and_then(|p| {
+            ["Tier 1", "Tier 2", "Tier 3"]
+                .into_iter()
+                .find(|t| p.contains(t))
+        });
+        let (n2_txt, n2_style) = if !machine_usable {
+            ("◐ TPM Checking".to_string(), Style::new().fg(theme.warn))
+        } else if !tpm {
+            (
+                "✕ No TPM 2.0".to_string(),
+                Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
+            )
+        } else if let Some(tier) = tier_short {
+            (
+                format!("● TPM 2.0 · {tier}"),
+                Style::new()
+                    .fg(if self.keyring_drift == Some(true) {
+                        theme.warn
+                    } else {
+                        theme.ok
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "● TPM 2.0".to_string(),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+            )
+        };
+        let (n3_txt, n3_style) = match self.keyring_armed {
+            Some(true) => {
+                use irlume_common::KeyringSecretKind as K;
+                let lbl = match self.keyring_kind {
+                    Some(K::LoginPassword) => "● Login Password",
+                    Some(K::KdeWalletKey) => "● KDE Wallet Key",
+                    Some(K::GnomeKeyringToken) => "● GNOME Token",
+                    None => "● Wallet Armed",
+                };
+                (
+                    lbl.to_string(),
+                    Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                )
+            }
+            Some(false) => ("○ Not Armed".to_string(), theme.muted_style()),
+            None => ("◐ Unknown".to_string(), Style::new().fg(theme.warn)),
+        };
+        let horiz_inner_avail = usize::from(area.width.saturating_sub(4));
+        let horiz_needed = Line::raw(n1_txt.as_str()).width()
+            + Line::raw(n2_txt.as_str()).width()
+            + Line::raw(n3_txt.as_str()).width()
+            + 16; // 3 * "[]" (6) + 2 * " ──▶ " (10)
+        let horiz_pipe = horiz_needed <= horiz_inner_avail;
         let pipe_card_h = if horiz_pipe { 3u16 } else { 7u16 };
         let body_area = if area.height >= pipe_card_h.saturating_add(6) && area.width >= 30 {
             let card_rect = Rect::new(area.x, area.y, area.width, pipe_card_h);
@@ -649,66 +737,6 @@ impl App {
             let inner = blk.inner(card_rect);
             f.render_widget(blk, card_rect);
             if inner.width > 0 && inner.height > 0 {
-                let (n1_txt, n1_style) = if self.caps.ir_pair {
-                    (
-                        "● IR Face Login".to_string(),
-                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                    )
-                } else if self.fp_present {
-                    (
-                        "● Fingerprint Login".to_string(),
-                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    ("◐ Biometric Login".to_string(), theme.muted_style())
-                };
-                let tier_short = self.keyring_policy.as_deref().and_then(|p| {
-                    ["Tier 1", "Tier 2", "Tier 3"]
-                        .into_iter()
-                        .find(|t| p.contains(t))
-                });
-                let (n2_txt, n2_style) = if !machine_usable {
-                    ("◐ TPM Checking".to_string(), Style::new().fg(theme.warn))
-                } else if !tpm {
-                    (
-                        "✕ No TPM 2.0".to_string(),
-                        Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
-                    )
-                } else if let Some(tier) = tier_short {
-                    (
-                        format!("● TPM 2.0 · {tier}"),
-                        Style::new()
-                            .fg(if self.keyring_drift == Some(true) {
-                                theme.warn
-                            } else {
-                                theme.ok
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    (
-                        "● TPM 2.0".to_string(),
-                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                    )
-                };
-                let (n3_txt, n3_style) = match self.keyring_armed {
-                    Some(true) => {
-                        use irlume_common::KeyringSecretKind as K;
-                        let lbl = match self.keyring_kind {
-                            Some(K::LoginPassword) => "● Login Password",
-                            Some(K::KdeWalletKey) => "● KDE Wallet Key",
-                            Some(K::GnomeKeyringToken) => "● GNOME Token",
-                            None => "● Wallet Armed",
-                        };
-                        (
-                            lbl.to_string(),
-                            Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                        )
-                    }
-                    Some(false) => ("○ Not Armed".to_string(), theme.muted_style()),
-                    None => ("◐ Unknown".to_string(), Style::new().fg(theme.warn)),
-                };
-
                 if horiz_pipe {
                     let arrow = Span::styled(" ──▶ ", theme.muted_style());
                     let line = clip_line(
@@ -864,18 +892,29 @@ impl App {
         lines.push(state_row("TPM", 10, tpm_val));
         lines.push(state_row("binding", 10, binding));
         self.push_unanswered_remedy(&mut lines, &mut targets, body_area.width);
+        let wallet_trigger = self.wallet_auth_trigger();
         if !wide {
             lines.push(Line::raw(""));
-            if self.caps.ir_pair {
-                lines.push(Line::from(Span::styled(
-                    "  At a face login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
-                    theme.muted_style(),
-                )));
-            } else if self.fp_present {
-                lines.push(Line::from(Span::styled(
-                    "  At a fingerprint login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
-                    theme.muted_style(),
-                )));
+            match wallet_trigger {
+                WalletAuthTrigger::FaceIr => {
+                    lines.push(Line::from(Span::styled(
+                        "  At a face login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
+                        theme.muted_style(),
+                    )));
+                }
+                WalletAuthTrigger::Fingerprint => {
+                    lines.push(Line::from(Span::styled(
+                        "  At a fingerprint login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
+                        theme.muted_style(),
+                    )));
+                }
+                WalletAuthTrigger::FaceAndFingerprint => {
+                    lines.push(Line::from(Span::styled(
+                        "  At a face or fingerprint login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
+                        theme.muted_style(),
+                    )));
+                }
+                WalletAuthTrigger::Unknown => {}
             }
             if armed {
                 if tier2 {
@@ -896,22 +935,14 @@ impl App {
                     )));
                 }
             } else if self.keyring_armed == Some(false) {
-                let how = if self.caps.ir_pair {
-                    "face"
-                } else {
-                    "fingerprint"
-                };
+                let how = wallet_trigger.short_noun();
                 lines.push(Line::from(Span::styled(
                     format!("  Not armed; {how} login won't open your wallet yet."),
                     theme.muted_style(),
                 )));
             }
         } else if self.keyring_armed == Some(false) {
-            let how = if self.caps.ir_pair {
-                "face"
-            } else {
-                "fingerprint"
-            };
+            let how = wallet_trigger.short_noun();
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
                 format!("  Not armed; {how} login won't open your wallet yet."),
@@ -947,17 +978,73 @@ impl App {
         self.draw_page_paragraph(f, body_area, lines, &targets, None);
     }
 
+    /// Authentication method that triggers TPM wallet unlock, derived from
+    /// observed auth method, enrollment, and wiring rather than hardware alone.
+    fn wallet_auth_trigger(&self) -> WalletAuthTrigger {
+        let machine_ok = self.source_usable(Source::Machine) && self.probes_landed;
+        let method = if machine_ok {
+            self.fp.method.as_str()
+        } else {
+            ""
+        };
+        let fp_has_hw = self.fp_present || self.fp.available;
+        let fp_enrolled = self.source_usable(Source::Fingerprint) && !self.fp.enrolled.is_empty();
+        let fp_wired = machine_ok && self.probes.fprintd_wired;
+        let face_enrolled = self.enrolled_known() == Some(true);
+        let face_wired = machine_ok && self.probes.face_login_wired == Some(true);
+
+        if method == "fingerprint" {
+            return if fp_has_hw {
+                WalletAuthTrigger::Fingerprint
+            } else {
+                WalletAuthTrigger::Unknown
+            };
+        }
+        if method == "both" {
+            if self.caps.ir_pair && fp_has_hw {
+                return if fp_enrolled && fp_wired && !face_enrolled && !face_wired {
+                    WalletAuthTrigger::Fingerprint
+                } else if face_enrolled && face_wired && !fp_enrolled && !fp_wired {
+                    WalletAuthTrigger::FaceIr
+                } else {
+                    WalletAuthTrigger::FaceAndFingerprint
+                };
+            }
+        } else if self.caps.ir_pair && fp_has_hw {
+            if fp_wired && fp_enrolled && !face_wired && !face_enrolled {
+                return WalletAuthTrigger::Fingerprint;
+            }
+            if fp_wired && fp_enrolled && (face_wired || face_enrolled) {
+                return WalletAuthTrigger::FaceAndFingerprint;
+            }
+        }
+        if self.caps.ir_pair {
+            WalletAuthTrigger::FaceIr
+        } else if fp_has_hw {
+            WalletAuthTrigger::Fingerprint
+        } else {
+            WalletAuthTrigger::Unknown
+        }
+    }
+
     /// Wide-viewport right-hand Password Wallet Guide Inspector ("How Automatic
     /// Unlock Works"), keeping the primary pane focused on live pipeline status.
     fn keyring_inspector_spec(&self, armed: bool, tier2: bool) -> widgets::InspectorSpec {
         use widgets::InspectorItem;
         let theme = th();
-        let trigger_copy = if self.caps.ir_pair {
-            "  At a face login the daemon unseals your TPM-protected secret and delivers it to PAM, so your desktop wallet opens with no extra prompt."
-        } else if self.fp_present {
-            "  At a fingerprint login the daemon unseals your TPM-protected secret (ADR-0003) and delivers it, so your wallet opens with no extra prompt."
-        } else {
-            "  On hosts with an IR face camera or fingerprint reader, biometric login unseals the TPM-bound wallet secret automatically."
+        let trigger_copy = match self.wallet_auth_trigger() {
+            WalletAuthTrigger::FaceIr => {
+                "  At a face login the daemon unseals your TPM-protected secret and delivers it to PAM, so your desktop wallet opens with no extra prompt."
+            }
+            WalletAuthTrigger::Fingerprint => {
+                "  At a fingerprint login the daemon unseals your TPM-protected secret (ADR-0003) and delivers it, so your wallet opens with no extra prompt."
+            }
+            WalletAuthTrigger::FaceAndFingerprint => {
+                "  At a face or fingerprint login the daemon unseals your TPM-protected secret (ADR-0003) and delivers it, so your wallet opens with no extra prompt."
+            }
+            WalletAuthTrigger::Unknown => {
+                "  On hosts with an IR face camera or fingerprint reader, biometric login unseals the TPM-bound wallet secret automatically."
+            }
         };
         let mut items = vec![
             InspectorItem::Section("How Automatic Unlock Works".into()),
@@ -1366,7 +1453,7 @@ impl App {
         buttons.push(widgets::ActionButton::secondary("s", "Support Report"));
         buttons.push(widgets::ActionButton::secondary("c", "Filter"));
         if self.advanced {
-            let debug_lbl = match self.probes.debug_tracing {
+            let debug_lbl = match self.debug_tracing_state() {
                 DebugTracingState::Active => "Debug Logs (ON)",
                 DebugTracingState::Inactive => "Debug Logs (OFF)",
                 DebugTracingState::Unreadable => "Debug Logs (?)",

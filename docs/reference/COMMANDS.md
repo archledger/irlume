@@ -251,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 309144665a180dbb484c7ce8ced1d454e7f89099073539e4dee3d2f4d756e3c2 -->
+<!-- parser option inventory sha256: a9800f29bc8bf7455bab0ee21ddbcac6e5253708d0ee9bb4e470b459f6787665 -->
 
 ```text
 irlume - local face authentication

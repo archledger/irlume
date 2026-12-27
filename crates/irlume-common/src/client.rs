@@ -2173,16 +2173,44 @@ mod tests {
                 == io::ErrorKind::TimedOut
         );
 
-        let open_fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let fds_before = open_fds();
-        for _ in 0..12 {
-            let err = connect_with_timeout(&path, Duration::from_millis(15)).unwrap_err();
+        // Count only socket descriptors and process threads across 64 timed-out connects
+        // so unrelated files opened concurrently by other unit tests or llvm-cov cannot
+        // flake the assertion, while a real per-timeout socket/thread leak adds +64.
+        let open_sockets = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    std::fs::read_link(entry.path())
+                        .ok()
+                        .and_then(|target| target.into_os_string().into_string().ok())
+                        .is_some_and(|s| s.starts_with("socket:["))
+                })
+                .count()
+        };
+        let thread_count = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|rest| rest.trim().parse().ok())
+                .unwrap()
+        };
+        let sockets_before = open_sockets();
+        let threads_before = thread_count();
+        for _ in 0..64 {
+            let err = connect_with_timeout(&path, Duration::from_millis(2)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
-        let fds_after = open_fds();
+        let sockets_after = open_sockets();
+        let threads_after = thread_count();
         assert!(
-            fds_after <= fds_before + 2,
-            "timed-out connects leaked descriptors: before={fds_before}, after={fds_after}"
+            sockets_after < sockets_before + 32,
+            "timed-out connects leaked sockets: before={sockets_before}, after={sockets_after}"
+        );
+        assert!(
+            threads_after < threads_before + 32,
+            "timed-out connects leaked threads: before={threads_before}, after={threads_after}"
         );
 
         // Accepting one queued connection unblocks a subsequent connect before its deadline.

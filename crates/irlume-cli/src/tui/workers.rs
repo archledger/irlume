@@ -2136,6 +2136,7 @@ impl App {
     }
 
     fn apply_handoff_screen(&mut self, screen: usize) {
+        self.pending_handoff = None;
         if Self::is_advanced_only_screen(screen) && !self.advanced {
             self.enable_session_advanced();
         }
@@ -2213,6 +2214,7 @@ impl App {
                         ),
                     );
                 } else {
+                    self.pending_handoff = None;
                     self.apply_handoff_screen(screen);
                 }
             }

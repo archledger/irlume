@@ -2101,7 +2101,7 @@ impl App {
                     .map(|&(label, _)| Line::raw(label).width() + 2)
                     .sum::<usize>();
             if max_width.is_some_and(|cap| full_w > cap) {
-                let active_label = segments
+                let active_label: String = segments
                     .iter()
                     .find_map(|&(label, canonical)| {
                         let is_active = if canonical.is_empty() {
@@ -2109,11 +2109,46 @@ impl App {
                         } else {
                             current == canonical
                         };
-                        is_active.then_some(label)
+                        is_active.then(|| label.to_owned())
                     })
-                    .or_else(|| segments.first().map(|&(label, _)| label))
-                    .unwrap_or("?");
-                let text = format!("[ ▸ {active_label} ]");
+                    .or_else(|| {
+                        obs.effective_value
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(|v| {
+                                let clean = printable(v);
+                                if key == SettingKey::GraceMs {
+                                    if let Ok(ms) = clean.parse::<u64>() {
+                                        if ms >= 1000 && ms % 1000 == 0 {
+                                            format!("{}s", ms / 1000)
+                                        } else if ms >= 1000 && ms % 100 == 0 {
+                                            format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
+                                        } else {
+                                            format!("{ms}ms")
+                                        }
+                                    } else {
+                                        format!("{clean}ms")
+                                    }
+                                } else {
+                                    clean
+                                }
+                            })
+                    })
+                    .or_else(|| segments.first().map(|&(label, _)| label.to_owned()))
+                    .unwrap_or_else(|| "?".to_owned());
+                let raw_text = format!("[ ▸ {active_label} ]");
+                let text = match max_width {
+                    Some(cap) if Line::raw(raw_text.as_str()).width() > cap => {
+                        let inner_cap = cap.saturating_sub(6);
+                        if inner_cap > 0 {
+                            format!("[ ▸ {} ]", clip_columns(&active_label, inner_cap))
+                        } else {
+                            clip_columns(&raw_text, cap)
+                        }
+                    }
+                    _ => raw_text,
+                };
                 let w = Line::raw(text.as_str()).width() as u16;
                 let style = theme.pill_active_style();
                 return (

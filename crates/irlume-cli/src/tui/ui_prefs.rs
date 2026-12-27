@@ -328,21 +328,20 @@ fn verify_ancestor_dir(dir: &std::fs::File, euid: libc::uid_t) -> std::io::Resul
     Ok(uid)
 }
 
-/// Walk `parent` component-by-component with `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
-/// verifying owner UID and mode on every existing component, optionally creating
-/// missing leaf directories (`mkdirat(..., 0o700)`), and returning an open fd to
-/// the verified parent directory owned by `euid` and not world-writable (or
-/// group-writable when `euid == 0`).
+/// Walk `parent` component-by-component with `openat(..., O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// (so search-only `0711` ancestors such as hardened `/home` traverse without
+/// requiring read permission), verifying owner UID and mode on every existing
+/// component, optionally creating missing leaf directories (`mkdirat(..., 0o700)`),
+/// and returning an open fd to the verified parent directory owned by `euid`
+/// and not world-writable (or group-writable when `euid == 0`).
 fn walk_verified_parent(
     parent: &Path,
     euid: libc::uid_t,
     create_missing: bool,
 ) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
-    use std::fs::OpenOptions;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
 
     let mut normal_segments: Vec<&std::ffi::OsStr> = Vec::new();
     let mut is_absolute = false;
@@ -366,10 +365,18 @@ fn walk_verified_parent(
         ));
     }
 
-    let mut cur = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")?;
+    // SAFETY: `c"/"` is a static NUL-terminated path and `O_CREAT` is not set.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `open` returned a newly opened, owned descriptor.
+    let mut cur = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(root_fd) });
     let mut cur_uid = verify_ancestor_dir(&cur, euid)?;
 
     for seg in normal_segments {
@@ -384,7 +391,7 @@ fn walk_verified_parent(
             libc::openat(
                 cur.as_raw_fd(),
                 cseg.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if fd >= 0 {
@@ -419,7 +426,7 @@ fn walk_verified_parent(
             libc::openat(
                 cur.as_raw_fd(),
                 cseg.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if created_fd < 0 {
@@ -618,56 +625,59 @@ mod tests {
                 "root inheriting non-root HOME must ignore IRLUME_TUI_CONFIG"
             );
             std::env::remove_var("HOME");
-
-            // Even with root HOME, IRLUME_TUI_CONFIG must NEVER be honored as root
-            // (blocks `su` without `-` targeting `/etc/hosts` or relative `hosts`).
-            std::env::set_var("HOME", "/root");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                None,
-                "root with IRLUME_TUI_CONFIG under non-root dir must return None"
-            );
-            std::env::set_var("IRLUME_TUI_CONFIG", "/etc/hosts");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                None,
-                "root with IRLUME_TUI_CONFIG=/etc/hosts must return None"
-            );
-            std::env::set_var("IRLUME_TUI_CONFIG", "hosts");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                None,
-                "root with relative IRLUME_TUI_CONFIG=hosts must return None"
-            );
-            std::env::remove_var("IRLUME_TUI_CONFIG");
-            std::env::set_var("XDG_CONFIG_HOME", "/etc");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                None,
-                "root with arbitrary XDG_CONFIG_HOME must return None"
-            );
-            std::env::remove_var("XDG_CONFIG_HOME");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                Some(PathBuf::from("/root/.config/irlume/tui.toml")),
-                "clean root login shell uses only /root/.config/irlume/tui.toml"
-            );
-            std::env::set_var("HOME", "/tmp");
-            assert_eq!(
-                resolve_path_for_euid(0),
-                None,
-                "root with non-/root HOME must return None"
-            );
-            std::env::set_var("IRLUME_TUI_CONFIG", &cfg);
         }
 
+        // Even with root HOME, IRLUME_TUI_CONFIG must NEVER be honored as root
+        // (blocks `su` without `-` targeting `/etc/hosts` or relative `hosts`).
+        std::env::set_var("HOME", "/root");
+        std::env::set_var("IRLUME_TUI_CONFIG", &cfg);
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "root with IRLUME_TUI_CONFIG must return None"
+        );
+        std::env::set_var("IRLUME_TUI_CONFIG", "/etc/hosts");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "root with IRLUME_TUI_CONFIG=/etc/hosts must return None"
+        );
+        std::env::set_var("IRLUME_TUI_CONFIG", "hosts");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "root with relative IRLUME_TUI_CONFIG=hosts must return None"
+        );
+        std::env::remove_var("IRLUME_TUI_CONFIG");
+        std::env::set_var("XDG_CONFIG_HOME", "/etc");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "root with arbitrary XDG_CONFIG_HOME must return None"
+        );
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            Some(PathBuf::from("/root/.config/irlume/tui.toml")),
+            "clean root login shell uses only /root/.config/irlume/tui.toml"
+        );
+        std::env::set_var("HOME", "/tmp");
+        assert_eq!(
+            resolve_path_for_euid(0),
+            None,
+            "root with non-/root HOME must return None"
+        );
+        std::env::set_var("IRLUME_TUI_CONFIG", &cfg);
+
         // 3. Ordinary non-root user honours clean absolute IRLUME_TUI_CONFIG,
-        //    but rejects relative or parent-traversing paths.
-        assert_eq!(resolve_path_for_euid(current_uid), Some(cfg.clone()));
+        //    but rejects relative or parent-traversing paths (tested with an
+        //    explicit non-root UID so `cargo test` as root also passes cleanly).
+        let non_root_uid: libc::uid_t = if current_uid != 0 { current_uid } else { 1000 };
+        assert_eq!(resolve_path_for_euid(non_root_uid), Some(cfg.clone()));
         std::env::set_var("IRLUME_TUI_CONFIG", "relative/tui.toml");
-        assert_eq!(resolve_path_for_euid(current_uid), None);
+        assert_eq!(resolve_path_for_euid(non_root_uid), None);
         std::env::set_var("IRLUME_TUI_CONFIG", "/tmp/../etc/tui.toml");
-        assert_eq!(resolve_path_for_euid(current_uid), None);
+        assert_eq!(resolve_path_for_euid(non_root_uid), None);
         assert!(has_non_root_existing_ancestor(Path::new("relative")));
         assert!(has_non_root_existing_ancestor(Path::new("")));
 
@@ -684,13 +694,49 @@ mod tests {
     fn save_rejects_symlink_ancestors_and_foreign_owners_without_creating_leaves() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
-        let dir = std::env::temp_dir().join(format!(
+        // SAFETY: geteuid is infallible and read-only.
+        let current_uid = unsafe { libc::geteuid() };
+        let unique = format!(
             "irlume-ui-prefs-walk-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        );
+
+        // Choose a parent base that satisfies the caller's own ancestor rules:
+        // non-root uses `temp_dir()` (sticky 1777 `/tmp` is allowed for non-root);
+        // root rejects world-writable `/tmp`, so root uses a private dir under `/run`
+        // (0755 root-owned) when writable.
+        let tmp_dir = std::env::temp_dir().join(&unique);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Simulated or actual root MUST refuse `/tmp` (world-writable) or non-root ancestors
+        // without creating any leaf directory.
+        let under_tmp_root = tmp_dir.join("root-must-not-create").join("tui.toml");
+        assert!(
+            save_for_euid(&under_tmp_root, UiPrefs::default(), 0).is_err(),
+            "root save must refuse world-writable or non-root ancestor"
+        );
+        assert!(
+            !tmp_dir.join("root-must-not-create").exists(),
+            "root save must not create leaf under rejected ancestor"
+        );
+
+        let (dir, dir_is_writable_by_euid) = if current_uid != 0 {
+            (tmp_dir.clone(), true)
+        } else {
+            let run_candidate = Path::new("/run").join(&unique);
+            let _ = std::fs::remove_dir_all(&run_candidate);
+            if std::fs::create_dir(&run_candidate).is_ok() {
+                let _ = std::fs::set_permissions(
+                    &run_candidate,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+                (run_candidate, true)
+            } else {
+                (tmp_dir.clone(), false)
+            }
+        };
 
         let target_dir = dir.join("real");
         std::fs::create_dir(&target_dir).unwrap();
@@ -706,20 +752,6 @@ mod tests {
         assert!(
             !target_dir.join("nested").exists(),
             "save must not create leaf dir through symlink ancestor"
-        );
-        let real_cfg = target_dir.join("tui.toml");
-        save(
-            &real_cfg,
-            UiPrefs {
-                advanced: true,
-                ..UiPrefs::default()
-            },
-        )
-        .expect("real save");
-        assert_eq!(
-            load(&link_dir.join("tui.toml")),
-            UiPrefs::default(),
-            "load must fail open through symlinked parent dir"
         );
 
         // 2. Relative paths and parent traversal `..` must be rejected.
@@ -750,37 +782,67 @@ mod tests {
         );
         std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        // 4. Simulated root (euid == 0) must refuse non-root-owned ancestor without creating leaf.
-        // SAFETY: geteuid is infallible and read-only.
-        let current_uid = unsafe { libc::geteuid() };
-        if current_uid != 0 {
-            let under_user = dir.join("root-must-not-create").join("tui.toml");
-            assert!(
-                save_for_euid(&under_user, UiPrefs::default(), 0).is_err(),
-                "simulated root save must refuse non-root ancestor"
-            );
-            assert!(
-                !dir.join("root-must-not-create").exists(),
-                "simulated root save must not create leaf under non-root ancestor"
-            );
+        if dir_is_writable_by_euid {
+            let real_cfg = target_dir.join("tui.toml");
+            save(
+                &real_cfg,
+                UiPrefs {
+                    advanced: true,
+                    ..UiPrefs::default()
+                },
+            )
+            .expect("real save");
             assert_eq!(
-                load_for_euid(&real_cfg, 0),
+                load(&link_dir.join("tui.toml")),
                 UiPrefs::default(),
-                "simulated root load must fail open on non-root file"
+                "load must fail open through symlinked parent dir"
             );
+            if current_uid != 0 {
+                assert_eq!(
+                    load_for_euid(&real_cfg, 0),
+                    UiPrefs::default(),
+                    "simulated root load must fail open on non-root file"
+                );
+            }
+
+            // 4. Search-only (`0o111`, no read bit) ancestor must traverse cleanly via `O_PATH`
+            //    for both save and load (supports hardened `0711` `/home` directories).
+            let search_only = dir.join("search-only-home");
+            let leaf_dir = search_only.join("alice").join("irlume");
+            std::fs::create_dir_all(&leaf_dir).unwrap();
+            std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let search_cfg = leaf_dir.join("tui.toml");
+            let search_prefs = UiPrefs {
+                advanced: true,
+                checklist_dismissed: false,
+                high_contrast: true,
+                split_ratio_pct: Some(45),
+            };
+            let save_res = save(&search_cfg, search_prefs);
+            let loaded_res = load(&search_cfg);
+            // Restore readable mode before asserting so cleanup always removes the tree.
+            let _ = std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o700));
+            save_res.expect("save must traverse search-only (0111) ancestor via O_PATH");
+            assert_eq!(
+                loaded_res, search_prefs,
+                "load must traverse search-only (0111) ancestor via O_PATH"
+            );
+
+            // 5. Clean nested leaf creation succeeds with 0o600 file and 0o700 dir.
+            let clean = dir.join("deep").join("irlume").join("tui.toml");
+            let prefs = UiPrefs {
+                advanced: true,
+                checklist_dismissed: true,
+                high_contrast: false,
+                split_ratio_pct: Some(50),
+            };
+            save(&clean, prefs).expect("clean nested save succeeds");
+            assert_eq!(load(&clean), prefs);
         }
 
-        // 5. Clean nested leaf creation succeeds with 0o600 file and 0o700 dir.
-        let clean = dir.join("deep").join("irlume").join("tui.toml");
-        let prefs = UiPrefs {
-            advanced: true,
-            checklist_dismissed: true,
-            high_contrast: false,
-            split_ratio_pct: Some(50),
-        };
-        save(&clean, prefs).expect("clean nested save succeeds");
-        assert_eq!(load(&clean), prefs);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        if dir != tmp_dir {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

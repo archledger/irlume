@@ -4952,6 +4952,28 @@ fn c5_07_handoff_defers_while_camera_sheet_or_dialog_owns_ui_and_pam_copy_is_acc
     assert!(app.handoff_navigation_deferred());
     app.v4l2_inspect_load = None;
 
+    // 2d. A newer immediate Goto(B) after a dialog closes supersedes an older
+    //     queued pending_handoff = Some(A) instead of snapping back to A.
+    app.confirm = Some((
+        "Confirm?".into(),
+        "Confirm",
+        ConfirmAct::Sus(Suspend::LoginEnable),
+    ));
+    send("goto:settings\n");
+    app.drain_handoff();
+    assert_eq!(app.pending_handoff, Some(SC_SETTINGS));
+    app.confirm = None;
+    send("goto:cameras\n");
+    app.drain_handoff();
+    assert_eq!(
+        app.screen, SC_CAMERAS,
+        "newer immediate handoff must supersede stale queued pending_handoff"
+    );
+    assert_eq!(
+        app.pending_handoff, None,
+        "stale pending_handoff must be cleared when superseded"
+    );
+
     // 3. Login & Apps Inspector copy describes Disconnect accurately without raw [x] or "No lockout".
     let mut pam_app = visual_fixture(SC_PAM);
     pam_app.pam_plan = Some(crate::pamwire::PamPlanPreview {
@@ -5124,6 +5146,26 @@ fn c5_08_p2_interactions_and_polish_regressions() {
             );
         }
     }
+
+    // Custom non-preset value (e.g. grace_ms=7500) in narrow compact pill must render the
+    // formatted effective value (`[ ▸ 7.5s ]`), never falsely falling back to `[ ▸ Def ]`.
+    if let Some(snap) = pref_app.settings_snapshot.as_mut() {
+        if let Some(obs) = snap.settings.iter_mut().find(|s| s.key == "grace_ms") {
+            obs.source = SettingSource::File;
+            obs.file_value = Some("7500".into());
+            obs.effective_value = Some("7500".into());
+        }
+    }
+    pref_app.settings_tab = SettingsControlsTab::PerformanceCache;
+    let custom_grace_text = draw_text_at(&pref_app, 118, 36);
+    assert!(
+        custom_grace_text.contains("[ ▸ 7.5s ]"),
+        "narrow compact pill must show actual custom grace_ms=7500 value:\n{custom_grace_text}"
+    );
+    assert!(
+        !custom_grace_text.contains("[ ▸ Def ]"),
+        "narrow compact pill must not fall back to Def for custom grace_ms=7500:\n{custom_grace_text}"
+    );
 
     // 7. OC3-B6: Settings Inspectors support continuous scrolling via inspector_view and Alt+Down/Up.
     let mut insp_app = camera_controls_app();

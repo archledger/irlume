@@ -42,7 +42,7 @@
         "description": "Symptom-first diagnostic guide for irlume covering the 30-second health check, blocked capture recovery, PAM trigger modes, TPM keyring unseal, retry lockouts, AppArmor polkit denials, uvcvideo quirks, fprintd, and share-safe bug reports.",
         "url": "https://irlume.org/troubleshooting/",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-26",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -220,6 +220,26 @@ sudo irlume retry reset --user &lt;account&gt;   # administrator override (requi
             A denial naming <code class="inline-code">label="irlumed"</code> against a unique bus destination such as <code class="inline-code">name=":1.8"</code> matches the v0.15.0 AppArmor bug (<a class="inline-link" href="https://github.com/archledger/irlume/issues/1207" target="_blank" rel="noopener noreferrer">#1207</a>). Upgrade to a fixed release instead of disabling AppArmor. As an interim administrator workaround, <code class="inline-code">sudo irlume enroll --user USER</code> and <code class="inline-code">sudo irlume recovery setup --user USER</code> bypass the per-request polkit prompt.
           </p>
 
+          <h2 id="rgb-pad-blc">Genuine face flagged as a spoof by RGB PAD (<code class="inline-code">liveness_vit</code>)</h2>
+          <p>
+            Enable temporary debug logging, reproduce one refusal, and disable debug logging immediately afterward:
+          </p>
+          <pre class="cmd-pre"><code>sudo irlume logs debug on
+irlume logs -f
+# reproduce the refusal, press Ctrl+C, then turn debug logging off:
+sudo irlume logs debug off</code></pre>
+          <p>
+            Look for <code class="inline-code">pad-vit: p_spoof</code>, <code class="inline-code">backlight compensation</code> lines on the RGB node, and the <code class="inline-code">attempt:</code> line (<code class="inline-code">rgb_bright</code>, <code class="inline-code">ir_bright</code>, <code class="inline-code">face_frac</code>), then inspect idle RGB controls with <code class="inline-code">v4l2-ctl -d /dev/videoX --list-ctrls</code> or <code class="inline-code">irlume camera diagnostics</code>. Test one setting at a time via <code class="inline-code">sudo irlume config set</code> (or a temporary <code class="inline-code">sudo systemctl edit irlumed</code> drop-in):
+          </p>
+          <ul>
+            <li><strong>RGB backlight compensation (<code class="inline-code">rgb_blc</code> / <code class="inline-code">rgb_blc_policy</code> / <code class="inline-code">profile_rgb_blc</code>):</strong> By default (<code class="inline-code">rgb_blc_policy=auto</code>), irlume boosts only cameras whose valid hardware <code class="inline-code">GET_DEF</code> is <code class="inline-code">0</code> and leaves <code class="inline-code">default &gt;= 1</code> cameras untouched unless a shipped <code class="inline-code">cameras.d</code> schema v3 profile sets <code class="inline-code">preferred_rgb_blc</code>. Set <code class="inline-code">rgb_blc=0</code> (<code class="inline-code">IRLUME_RGB_BLC=0</code>) as a hard kill switch to force <code class="inline-code">keep</code> with zero V4L2 BLC ioctls, set <code class="inline-code">rgb_blc_policy</code> (<code class="inline-code">IRLUME_RGB_BLC_POLICY</code>) to <code class="inline-code">auto</code>, <code class="inline-code">boost</code>, <code class="inline-code">keep</code>, or <code class="inline-code">zero</code> (<code class="inline-code">off</code> is rejected so it cannot invert <code class="inline-code">rgb_blc=off</code>; verify both genuine and print/screen attacks before keeping <code class="inline-code">zero</code> permanently), or set <code class="inline-code">profile_rgb_blc=ignore</code> (<code class="inline-code">IRLUME_PROFILE_RGB_BLC=0</code> or <code class="inline-code">ignore</code>) to suppress shipped schema-v3 overrides.</li>
+            <li><strong>Dim-room frame grain (<code class="inline-code">rgb_fixed_framerate=0</code>):</strong> Locking 30 fps via <code class="inline-code">V4L2_CID_EXPOSURE_AUTO_PRIORITY=0</code> can force shorter exposure times and higher sensor gain in dim rooms, pushing ViT <code class="inline-code">p_spoof</code> upward. Test <code class="inline-code">sudo irlume config set rgb_fixed_framerate 0</code> (or <code class="inline-code">IRLUME_RGB_FIXED_FRAMERATE=0</code>).</li>
+            <li><strong>Model cache A/B check (<code class="inline-code">model_cache=0</code>):</strong> Set <code class="inline-code">IRLUME_MODEL_CACHE=0</code> (or <code class="inline-code">sudo irlume config set model_cache 0</code> + <code class="inline-code">sudo systemctl restart irlumed</code>) to load weights in memory without the prepacked ONNX cache under <code class="inline-code">/var/cache/irlume/onnx/</code>.</li>
+          </ul>
+          <p>
+            Do not set <code class="inline-code">IRLUME_PAD_VIT=0</code> (<code class="inline-code">pad_vit=0</code>) as a face-unlock workaround: under <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0019-fail-closed-pad-availability.md" target="_blank" rel="noopener noreferrer">ADR-0019</a>, disabling a required PAD model fails closed to password-only by design.
+          </p>
+
           <h2 id="kernel-quirks">Cameras: check Linux uvcvideo quirks, formats, and shutters</h2>
           <p>
             Many USB camera issues stem from Linux <code class="inline-code">uvcvideo</code> per-USB-ID quirks (<code class="inline-code">drivers/media/usb/uvc/uvc_driver.c</code>). Find your USB <code class="inline-code">vid:pid</code> with <code class="inline-code">irlume camera census</code> and check the table below before deep capture debugging:
@@ -278,6 +298,12 @@ irlume camera diagnostics --concurrent --rgb-format mjpg --json</code></pre>
           <p>
             <strong>Electronic or darkness-triggered firmware privacy shutters:</strong> Laptops without a physical lens slider (such as ASUS Zenbook S 14 <code class="inline-code">UX5406SA</code>, USB <code class="inline-code">3277:0059</code>) can report <code class="inline-code">privacy_engaged: false</code> while idle and assert <code class="inline-code">V4L2_CID_PRIVACY=1</code> plus blank frames mid-stream. If live auth refuses with a privacy-shutter error while census looks open, check the laptop camera key (such as <code class="inline-code">F10</code> / <code class="inline-code">Fn+F10</code>) and ambient lighting.
           </p>
+          <p>
+            <strong>Lenovo SMBIOS hardware privacy shutter hints:</strong> On Lenovo laptops, <code class="inline-code">irlumed</code> (running as root, permitted by the shipped AppArmor profiles) and <code class="inline-code">sudo irlume doctor</code> passively read SMBIOS Type 11 OEM Strings (<code class="inline-code">/sys/firmware/dmi/entries/11-0/raw</code>: <code class="inline-code">CAM_ST_NO</code>, <code class="inline-code">CAM_ST_ME</code>, <code class="inline-code">CAM_ST_EL</code>, <code class="inline-code">CAM_ST_EA</code>) to distinguish physical sliders from electronic keyboard privacy keys in doctor output and privacy-shutter refusals without relaxing live <code class="inline-code">V4L2_CID_PRIVACY</code> checks. Because the kernel exposes <code class="inline-code">/sys/firmware/dmi/entries/11-0/raw</code> as <code class="inline-code">0400 root:root</code>, unprivileged <code class="inline-code">irlume doctor</code> omits this hint; run <code class="inline-code">sudo irlume doctor</code> to display it.
+          </p>
+          <p>
+            <strong>MIPI / ISP camera pipelines (<code class="inline-code">mipi_isp</code> / <code class="inline-code">mipi_ipu</code>):</strong> If <code class="inline-code">irlume camera census</code> lists no standard UVC cameras, check for passive MIPI/ISP rows covering Intel IPU3/IPU6 (including Tiger Lake-H)/IPU7/IPU8 (Nova Lake), USBIO/LJCA MIPI bridges, AMD ISP4 (<code class="inline-code">amd_isp_capture</code>), and Qualcomm CAMSS. MIPI/ISP pipelines are currently unsupported and require a UVC RGB+IR camera.
+          </p>
 
           <h2 id="fingerprint">Fingerprint reader stopped responding after suspend</h2>
           <p>
@@ -334,6 +360,7 @@ sudo irlume trace summary ./irlume-trace.jsonl</code></pre>
             <li><a href="#keyring-locked">Keyring stayed locked</a></li>
             <li><a href="#retry-limit">Retry cooldown &amp; reset</a></li>
             <li><a href="#polkit-apparmor">Polkit &amp; AppArmor denials</a></li>
+            <li><a href="#rgb-pad-blc">RGB PAD &amp; BLC tuning</a></li>
             <li><a href="#kernel-quirks">uvcvideo quirks &amp; shutters</a></li>
             <li><a href="#fingerprint">fprintd after suspend</a></li>
             <li><a href="#bug-report">Share-safe bug reports</a></li>

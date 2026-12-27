@@ -112,6 +112,7 @@ var errorMeanings = {
     "operation-failed": "irlume could not carry out the request.",
     "camera-busy": "The camera is in use by another application. Close it, then retry.",
     "session-busy": "Another irlume operation is running. Retry when it has finished.",
+    "startup-timed-out": "The camera did not deliver a first usable frame before startup timed out. Use your password or check Diagnostics.",
     "deadline-expired": "The authentication window closed before a decision was made.",
     "protocol-error": "The irlume daemon answered with something unexpected.",
 };

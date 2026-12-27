@@ -14,7 +14,7 @@
 # demand, so model loading is not paid by the first login that arrives.
 [Unit]
 Description=irlume face authentication socket
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 
 [Socket]
 ListenStream=/run/irlume.sock

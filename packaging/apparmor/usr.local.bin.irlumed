@@ -10,12 +10,13 @@
 # UnsealPassword) produced ZERO would-be-denials, then ran clean under enforce.
 # A policy gap here degrades face auth to the password (irlume never locks out),
 # so enforce is fail-safe; still soak new hardware/derivatives in complain
-# before trusting enforce there (add `, complain` to the flags below to do so;
-# do NOT replace the flags entirely, see the attach_disconnected comment).
+# before trusting enforce there: use `flags=(attach_disconnected,complain)`
+# below. Do NOT replace `flags=(attach_disconnected)` with `flags=(complain)`
+# alone (see the attach_disconnected comment, #1213).
 #
 # Reload:  apparmor_parser -r /etc/apparmor.d/usr.local.bin.irlumed
-# Complain (per-box soak):  add `, complain` to the flags below + reload;
-# do NOT replace the flags entirely (see the attach_disconnected comment).
+# Complain (per-box soak):  change `flags=(attach_disconnected)` to
+# `flags=(attach_disconnected,complain)` + reload (never drop attach_disconnected, #1213).
 
 # AppArmor ABI: pin the OLDEST parser we support, not the newest.
 #
@@ -50,7 +51,7 @@ include <tunables/global>
 # the already-shipped usr-bin behavior and are accepted here as documented
 # residuals requiring an already-compromised daemon.
 #
-# Complain-mode soaks: use flags=(attach_disconnected, complain) to keep this
+# Complain-mode soaks: use flags=(attach_disconnected,complain) to keep this
 # flag while testing; replacing the flags entirely changes what is tested.
 profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   include <abstractions/base>

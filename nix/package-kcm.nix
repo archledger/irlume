@@ -63,6 +63,7 @@ stdenv.mkDerivation {
 
   meta = {
     description = "Plasma System Settings module for irlume";
+    homepage = "https://irlume.org/";
     license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;
   };

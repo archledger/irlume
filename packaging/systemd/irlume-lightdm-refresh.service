@@ -1,6 +1,6 @@
 [Unit]
 Description=Refresh policy in LightDM's private PAM view
-Documentation=https://github.com/archledger/irlume
+Documentation=https://irlume.org/
 
 [Service]
 Type=oneshot

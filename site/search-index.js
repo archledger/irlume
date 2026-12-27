@@ -21,15 +21,15 @@ window.IRLUME_SEARCH_INDEX = [
     url: "/reference/",
     title: "CLI commands, configuration files, and environment variables",
     category: "Reference",
-    summary: "Complete reference for irlume CLI subcommands, TUI keyboard shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* systemd overrides, and polkit actions.",
-    keywords: "cli commands flags reference configuration settings.conf cameras.conf env environment variables doctor enroll profiles login disable uninstall keyring reseal recovery retry diag logs trace support-report camera-tune camera-mode census diagnostics split ir-setup bitwarden fingerprint selinux biopolicy auth backend consent sensor"
+    summary: "Complete reference for irlume CLI subcommands (including config and split setup), TUI shortcuts (Ctrl+K Command Palette, F2 More actions, camera-controls page 0, --high-contrast), all 23 /etc/irlume/settings.conf keys, cameras.d drop-in profiles, IRLUME_* systemd overrides, and polkit actions.",
+    keywords: "cli commands flags reference configuration config settings.conf 23 settings cameras.conf cameras.d tui.toml camera-controls ctrl+k command palette high-contrast env environment variables rgb_blc rgb_blc_policy profile_rgb_format profile_rgb_blc ir_face_roi_proactive doctor enroll profiles login disable uninstall keyring reseal recovery retry diag logs trace support-report camera-tune camera-mode census mipi_isp amd isp4 qualcomm camss usbio ljca ipu8 diagnostics split setup ir-setup bitwarden fingerprint selinux biopolicy auth backend consent sensor"
   },
   {
     url: "/troubleshooting/",
     title: "Troubleshooting Linux face unlock, cameras, PAM, and keyrings",
     category: "Reference",
-    summary: "30-second health check, camera capture blocked, login not triggering, keyring stayed locked, retry cooldown reset, AppArmor polkit denials, uvcvideo quirks, fprintd suspend fix, and bug reports.",
-    keywords: "troubleshooting debugging broken fix error camera light stays on capture blocked no face trigger keyring locked kwallet tpm unseal failed too many recent face attempts retry reset apparmor polkit dbus denied uvcvideo quirk probe_minmax fix_bandwidth force_y8 privacy shutter fprintd suspend support-report trace summary"
+    summary: "30-second health check, camera capture blocked, login not triggering, keyring stayed locked, retry cooldown reset, AppArmor polkit denials, RGB PAD liveness_vit dim-room and rgb_blc_policy tuning, Lenovo SMBIOS privacy shutter hints, MIPI/ISP census notes, uvcvideo quirks, fprintd suspend fix, and bug reports.",
+    keywords: "troubleshooting debugging broken fix error camera light stays on capture blocked no face trigger keyring locked kwallet tpm unseal failed too many recent face attempts retry reset apparmor polkit dbus denied rgb pad liveness_vit false spoof dim room rgb_blc rgb_blc_policy profile_rgb_blc rgb_fixed_framerate uvcvideo quirk probe_minmax fix_bandwidth force_y8 privacy shutter lenovo smbios 11-0/raw mipi_isp ipu8 tgl-h usbio ljca amd isp4 qualcomm camss fprintd suspend support-report trace summary"
   },
   {
     url: "/faq/",
@@ -49,8 +49,8 @@ window.IRLUME_SEARCH_INDEX = [
     url: "/hardware/",
     title: "Validated Linux IR cameras and built-in emitters",
     category: "Reference",
-    summary: "Measured laptops and USB Windows Hello IR cameras (Logitech BRIO 046d:085e, ASUS Zenbook 3277:0059, NexiGo N930W 3443:c803 and 3443:930d, ThinkPad T480 5986:1141, ThinkPad X13 04f2:b7bf) and read-only checks.",
-    keywords: "hardware cameras usb vid pid brio 046d:085e zenbook 3277:0059 nexigo 3443:c803 3443:930d thinkpad t480 5986:1141 x13 04f2:b7bf emitter split pair rgb-only census"
+    summary: "Measured laptops and USB Windows Hello IR cameras (Logitech BRIO 046d:085e, ASUS Zenbook 3277:0059, NexiGo N930W 3443:c803 and 3443:930d, ThinkPad T480 5986:1141, ThinkPad X13 04f2:b7bf), MIPI/ISP passive census detection, Lenovo SMBIOS shutter notes, and read-only checks.",
+    keywords: "hardware cameras usb vid pid brio 046d:085e zenbook 3277:0059 nexigo 3443:c803 3443:930d thinkpad t480 5986:1141 x13 04f2:b7bf emitter split pair rgb-only census mipi_isp mipi_ipu ipu8 tgl-h usbio ljca amd isp4 qualcomm camss lenovo smbios privacy shutter"
   },
   {
     url: "/guides/fedora/",

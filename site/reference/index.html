@@ -42,7 +42,7 @@
         "description": "Reference for irlume CLI subcommands, TUI keyboard shortcuts, /etc/irlume/settings.conf, cameras.conf, IRLUME_* systemd drop-in overrides, PAD route rules, and polkit actions.",
         "url": "https://irlume.org/reference/",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-26",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -142,7 +142,7 @@
             <li><strong>Account scope:</strong> Commands act on <code class="inline-code">$USER</code> by default; root can pass <code class="inline-code">--user U</code>.</li>
             <li><strong>Active local seat:</strong> Camera commands (<code class="inline-code">enroll</code>, <code class="inline-code">profiles add-scan</code>, <code class="inline-code">identify</code>, <code class="inline-code">auth test</code>, <code class="inline-code">camera diagnostics</code>) run as a normal user only from the active local logind seat (SSH or inactive sessions must use <code class="inline-code">sudo</code>).</li>
             <li><strong>Machine API:</strong> Commands marked <code class="inline-code">--json</code> emit versioned Contract 1 JSON (<code class="inline-code">--contract 1</code>; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/reference/MACHINE-API.md" target="_blank" rel="noopener noreferrer">MACHINE-API.md</a>).</li>
-            <li><strong>TUI shortcuts (<code class="inline-code">irlume tui</code>):</strong> <strong>F2</strong> command palette, <strong>F3</strong> switch sections, <strong>F4</strong> live observations, <strong>F6</strong> page actions, <strong>Shift+L</strong> session history.</li>
+            <li><strong>TUI shortcuts (<code class="inline-code">irlume tui</code>):</strong> <strong>Ctrl+K</strong> fuzzy Command Palette, <strong>F2</strong> More actions, <strong>F3</strong> switch sections, <strong>F4</strong> live observations, <strong>F6</strong> page actions, <strong>/</strong> or <strong>Ctrl+F</strong> inline filter, <strong>Shift+L</strong> or <strong>Ctrl+L</strong> session history.</li>
           </ul>
 
           <h2 id="commands">CLI commands</h2>
@@ -158,8 +158,8 @@
               </thead>
               <tbody>
                 <tr>
-                  <td class="mono td-strong">irlume tui [--page P] [--new]</td>
-                  <td>Guided Simple Mode and Advanced Mode dashboard (<code class="inline-code">overview</code>, <code class="inline-code">diagnostics</code>, <code class="inline-code">cameras</code>, <code class="inline-code">faces</code>, <code class="inline-code">wallet</code>, <code class="inline-code">recovery</code>, <code class="inline-code">fingerprint</code>, <code class="inline-code">login</code>, <code class="inline-code">settings</code>)</td>
+                  <td class="mono td-strong">irlume tui [--page P] [--new] [--high-contrast]</td>
+                  <td>Guided Simple Mode and Advanced Mode dashboard (<code class="inline-code">overview</code>, <code class="inline-code">diagnostics</code>, <code class="inline-code">cameras</code>, <code class="inline-code">camera-controls</code> [page <code class="inline-code">0</code>], <code class="inline-code">faces</code>, <code class="inline-code">wallet</code>, <code class="inline-code">recovery</code>, <code class="inline-code">fingerprint</code>, <code class="inline-code">login</code>, <code class="inline-code">settings</code>); <code class="inline-code">--high-contrast</code> renders monochrome bold/underline focus without hue</td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">irlume setup</td>
@@ -275,14 +275,19 @@
                   <td>Inspect or load Fedora's SELinux policy module for login greeters</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">irlume camera census [--json]</td>
-                  <td>no</td>
-                  <td>Passively classify every camera-like node (UVC RGB/IR, metadata, ghost-IR, MIPI/IPU) without opening streams</td>
+                  <td class="mono td-strong">irlume config &lt;list | get | set | reset&gt;</td>
+                  <td>for change</td>
+                  <td>Inspect or update all 23 typed <code class="inline-code">/etc/irlume/settings.conf</code> keys (<code class="inline-code">list</code>/<code class="inline-code">get</code> query <code class="inline-code">irlumed</code> first and accept <code class="inline-code">--json</code>, which is refused on <code class="inline-code">set</code>/<code class="inline-code">reset</code>; <code class="inline-code">--section</code> applies to <code class="inline-code">list</code> [<code class="inline-code">all|camera|settings</code>] and <code class="inline-code">reset</code> [<code class="inline-code">camera|settings</code>]; <code class="inline-code">--yes</code> required for security-impacting changes or bulk resets; refuses declarative NixOS symlinks)</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">irlume camera diagnostics [--concurrent] [--compare-formats]</td>
+                  <td class="mono td-strong">irlume camera census [--json]</td>
                   <td>no</td>
-                  <td>Measure delivered frame rates, skew, negotiated formats, and MS-XU illumination without altering saved qualifications</td>
+                  <td>Passively classify every camera-like device (UVC RGB/IR, metadata, ghost-IR, Intel IPU3/6/7/8 including Tiger Lake-H, USBIO/LJCA bridges, AMD ISP4, and Qualcomm CAMSS via <code class="inline-code">mipi_isp</code> / <code class="inline-code">mipi_ipu</code>) without opening streams</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">irlume camera diagnostics [--concurrent] [--rgb-format F] [--compare-formats] [--json]</td>
+                  <td>no</td>
+                  <td>Measure delivered frame rates, startup and AE warmup timing, skew, negotiated formats, pre-tuning <code class="inline-code">rgb_controls</code> snapshots, and MS-XU illumination without altering saved qualifications</td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">irlume camera-tune [--emit-record F | --verify-record F]</td>
@@ -295,9 +300,9 @@
                   <td>Inspect (<code class="inline-code">--dry-run</code>) or safely probe descriptor-validated IR emitter controls with journaled undo</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">irlume split &lt;list | status | add | remove | select | experimental&gt;</td>
+                  <td class="mono td-strong">irlume split &lt;list | status | setup | add | remove | select | experimental&gt;</td>
                   <td>yes</td>
-                  <td>Authorize and opt into split RGB+IR camera pairs on separate USB devices (e.g. ThinkPad T480)</td>
+                  <td>Authorize and opt into split RGB+IR camera pairs on separate USB devices (e.g. ThinkPad T480); <code class="inline-code">setup</code> runs guided interactive authorization</td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">irlume support-report [--since 10m] [--json]</td>
@@ -325,14 +330,14 @@
 
           <h2 id="config-files">Configuration files &amp; <code class="inline-code">/etc/irlume/settings.conf</code></h2>
           <p>
-            Configuration files are root-owned <code class="inline-code">key=value</code> files (supporting <code class="inline-code">#</code> comments). Secrets never live here; sealed biometric and keyring envelopes reside under <code class="inline-code">/var/lib/irlume</code>.
+            Configuration files are root-owned <code class="inline-code">key=value</code> files (supporting <code class="inline-code">#</code> comments). Secrets never live here; sealed biometric and keyring envelopes reside under <code class="inline-code">/var/lib/irlume</code>. Precedence for settings that also accept an environment override is always <code class="inline-code">IRLUME_*</code> &gt; <code class="inline-code">/etc/irlume/settings.conf</code> &gt; built-in default.
           </p>
           <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>File / key</th>
+                  <th>File</th>
                   <th>Default</th>
                   <th>Behavior</th>
                 </tr>
@@ -341,12 +346,17 @@
                 <tr>
                   <td class="mono td-strong">/etc/irlume/settings.conf</td>
                   <td>managed</td>
-                  <td>Machine-wide policies (<code class="inline-code">face_sensor_policy</code>, <code class="inline-code">privileged_face_consent</code>, <code class="inline-code">split_camera_pairs</code>, <code class="inline-code">forbid_external_cameras</code>, <code class="inline-code">enforce_biopolicy</code>, <code class="inline-code">model_cache</code>)</td>
+                  <td>23 typed keys managed by <code class="inline-code">irlume config</code>, TUI <strong>Camera Controls</strong> (<code class="inline-code">0</code>) and <strong>Preferences</strong> (<code class="inline-code">8</code>), plus unmanaged keys (<code class="inline-code">split_camera_pairs=experimental</code>, <code class="inline-code">pad_vit</code>, <code class="inline-code">pad_ir</code>)</td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">/etc/irlume/cameras.conf</td>
                   <td>auto</td>
                   <td>Pinned RGB+IR device nodes and USB <code class="inline-code">vid:pid[:serial]</code> identities plus split-pair selection keys</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">/usr/share/irlume/cameras.d/*.toml</td>
+                  <td>shipped</td>
+                  <td>Read-only per-camera drop-in profiles (ADR-0023 / ADR-0045): schema v2 <code class="inline-code">[capture].preferred_rgb_format</code> and schema v3 <code class="inline-code">[capture].preferred_rgb_blc</code>; audited passively by <code class="inline-code">irlume doctor</code></td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">/etc/irlume/method</td>
@@ -359,24 +369,50 @@
                   <td>Selected UVC extension-unit control (stores control ID only, never raw payload bytes)</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">forbid_external_cameras=1</td>
-                  <td>off</td>
-                  <td>Restrict face authentication strictly to cameras reporting <code class="inline-code">removable: fixed</code></td>
+                  <td class="mono td-strong">$XDG_CONFIG_HOME/irlume/tui.toml</td>
+                  <td>per-user</td>
+                  <td>Visual-only TUI preferences (<code class="inline-code">mode</code>, <code class="inline-code">checklist_dismissed</code>, <code class="inline-code">high_contrast</code>, <code class="inline-code">split_ratio_pct</code> clamped <code class="inline-code">35..=70</code>); never read by <code class="inline-code">irlumed</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>23 registered <code class="inline-code">/etc/irlume/settings.conf</code> keys (<code class="inline-code">irlume config list</code>)</h3>
+          <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Group</th>
+                  <th>Keys &amp; defaults</th>
+                  <th>Apply</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="td-strong">Camera Controls: RGB Lighting (9)</td>
+                  <td><code class="inline-code">rgb_blc=1</code> (kill switch: <code class="inline-code">0</code> forces <code class="inline-code">keep</code>), <code class="inline-code">rgb_blc_policy=auto</code> (<code class="inline-code">auto | boost | keep | zero</code>), <code class="inline-code">rgb_fixed_framerate=1</code>, <code class="inline-code">rgb_auto_exposure=1</code>, <code class="inline-code">rgb_antiflicker=1</code>, <code class="inline-code">rgb_auto_focus=1</code>, <code class="inline-code">rgb_zoom_reset=1</code>, <code class="inline-code">profile_rgb_format=auto</code> (<code class="inline-code">auto | ignore</code>), <code class="inline-code">profile_rgb_blc=auto</code> (<code class="inline-code">auto | ignore</code>)</td>
+                  <td>live</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">privileged_face_consent=0</td>
-                  <td>on (<code class="inline-code">1</code>)</td>
-                  <td>Waive hidden literal <code class="inline-code">yes</code> on <code class="inline-code">sudo</code>, <code class="inline-code">su</code>, <code class="inline-code">doas</code>, and polkit</td>
+                  <td class="td-strong">Camera Controls: IR &amp; Washout (4)</td>
+                  <td><code class="inline-code">ir_face_roi=1</code>, <code class="inline-code">ir_face_roi_proactive=1</code>, <code class="inline-code">ir_zoom_reset=1</code>, <code class="inline-code">ir_ambient_subtract=0</code> (experimental; re-enroll after toggling)</td>
+                  <td>live</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">split_camera_pairs=experimental</td>
-                  <td>off</td>
-                  <td>Opt into administrator-authorized split USB RGB+IR pairs (read at <code class="inline-code">irlumed</code> startup)</td>
+                  <td class="td-strong">Camera Controls: Hardware Policy (3)</td>
+                  <td><code class="inline-code">forbid_external_cameras=0</code> (fixed cameras only), <code class="inline-code">ignore_lid_state=0</code> (restart recommended), <code class="inline-code">parallel_stream_start=auto</code> (<code class="inline-code">auto | sequential | parallel</code>)</td>
+                  <td>live / restart rec.</td>
                 </tr>
                 <tr>
-                  <td class="mono td-strong">model_cache=0</td>
-                  <td>on</td>
-                  <td>Disable host-local prepacked ONNX cache under <code class="inline-code">/var/cache/irlume/onnx/</code> (ADR-0047)</td>
+                  <td class="td-strong">General &amp; Security (5)</td>
+                  <td><code class="inline-code">face_sensor_policy=dual</code> (<code class="inline-code">dual | ir-only-experimental</code>), <code class="inline-code">privileged_face_consent=1</code>, <code class="inline-code">enforce_biopolicy=0</code>, <code class="inline-code">privileged_grouped_pad_evidence=1</code>, <code class="inline-code">allow_external_split_cameras=0</code></td>
+                  <td>live</td>
+                </tr>
+                <tr>
+                  <td class="td-strong">Performance &amp; Cache (2)</td>
+                  <td><code class="inline-code">grace_ms</code> (unset: <code class="inline-code">0..=60000</code> ms; live), <code class="inline-code">model_cache=1</code> (host-local prepacked ONNX cache under <code class="inline-code">/var/cache/irlume/onnx/</code>; restart required)</td>
+                  <td>live / restart req.</td>
                 </tr>
               </tbody>
             </table>
@@ -458,9 +494,34 @@
                   <td>Finish TPM enrollment unseal serially before opening camera streams</td>
                 </tr>
                 <tr>
+                  <td class="mono td-strong">IRLUME_RGB_BLC=0</td>
+                  <td>on (<code class="inline-code">1</code>)</td>
+                  <td>Hard kill switch for <code class="inline-code">V4L2_CID_BACKLIGHT_COMPENSATION</code> during RGB sessions: forces <code class="inline-code">keep</code> (zero V4L2 BLC ioctls, overriding <code class="inline-code">rgb_blc_policy</code> and schema-v3 <code class="inline-code">preferred_rgb_blc</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_RGB_BLC_POLICY</td>
+                  <td><code class="inline-code">auto</code></td>
+                  <td>Backlight compensation policy when <code class="inline-code">rgb_blc=1</code>: <code class="inline-code">auto</code> (boost valid <code class="inline-code">GET_DEF=0</code> cameras only), <code class="inline-code">boost</code>, <code class="inline-code">keep</code>, or <code class="inline-code">zero</code> (rejects <code class="inline-code">off</code>/<code class="inline-code">0</code>/<code class="inline-code">1</code>)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_PROFILE_RGB_FORMAT</td>
+                  <td><code class="inline-code">auto</code></td>
+                  <td>Set <code class="inline-code">0</code> or <code class="inline-code">ignore</code> to skip shipped <code class="inline-code">cameras.d</code> schema-v2 <code class="inline-code">[capture].preferred_rgb_format</code> preferences (ADR-0045)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_PROFILE_RGB_BLC</td>
+                  <td><code class="inline-code">auto</code></td>
+                  <td>Set <code class="inline-code">0</code> or <code class="inline-code">ignore</code> to skip shipped <code class="inline-code">cameras.d</code> schema-v3 <code class="inline-code">[capture].preferred_rgb_blc</code> preferences (ADR-0023)</td>
+                </tr>
+                <tr>
                   <td class="mono td-strong">IRLUME_IR_FACE_ROI=0</td>
                   <td>on</td>
-                  <td>Disable all native-IR UVC 1.50 Face-AE ROI (both proactive Round-1 and reactive washout ROI) on Linux 6.15+ (ADR-0048; set <code class="inline-code">IRLUME_IR_FACE_ROI_PROACTIVE=0</code> to disable proactive Round-1 ROI only)</td>
+                  <td>Disable all native-IR UVC 1.50 Face-AE ROI (both proactive Round-1 and reactive washout ROI) on Linux 6.15+ (ADR-0048)</td>
+                </tr>
+                <tr>
+                  <td class="mono td-strong">IRLUME_IR_FACE_ROI_PROACTIVE=0</td>
+                  <td>on</td>
+                  <td>Disable proactive Round-1 native-IR Face-AE ROI on clean rounds while keeping reactive washout ROI active (also disabled when <code class="inline-code">IRLUME_IR_FACE_ROI=0</code>)</td>
                 </tr>
                 <tr>
                   <td class="mono td-strong">IRLUME_PARALLEL_STREAM_START=0</td>

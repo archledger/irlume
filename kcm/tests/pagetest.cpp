@@ -953,6 +953,7 @@ int main(int argc, char **argv)
             "    readonly property string titleRgbUsbStreaming: L.checkTitle(\"rgb-usb-streaming\")\n"
             "    readonly property string titleCaptureBlocked: L.checkTitle(\"capture-blocked\")\n"
             "    readonly property string titleUnknownFuture: L.checkTitle(\"future-unknown-check\")\n"
+            "    readonly property string errStartupTimedOut: L.errorText({code: \"startup-timed-out\"})\n"
             "    readonly property string mipiIspAmd: L.censusClass({\"class\": \"mipi_isp\", platform: \"AMD ISP4\"})\n"
             "    readonly property string mipiIspQcom: L.censusClass({\"class\": \"mipi_isp\", platform: \"Qualcomm CAMSS\"})\n"
             "    readonly property string mipiIspFallback: L.censusClass({\"class\": \"mipi_isp\"})\n"
@@ -1002,6 +1003,9 @@ int main(int argc, char **argv)
                   QStringLiteral("checkTitle formats capture-blocked"));
             check(probe->property("titleUnknownFuture").toString() == QLatin1String("future-unknown-check"),
                   QStringLiteral("checkTitle falls back to the raw id for unknown future checks"));
+            check(probe->property("errStartupTimedOut").toString()
+                      == QLatin1String("The camera did not deliver a first usable frame before startup timed out. Use your password or check Diagnostics."),
+                  QStringLiteral("errorText formats startup-timed-out"));
             check(probe->property("mipiIspAmd").toString() == QLatin1String("AMD ISP4 MIPI camera pipeline"),
                   QStringLiteral("censusClass formats AMD ISP4 mipi_isp platform"));
             check(probe->property("mipiIspQcom").toString() == QLatin1String("Qualcomm CAMSS MIPI camera pipeline"),

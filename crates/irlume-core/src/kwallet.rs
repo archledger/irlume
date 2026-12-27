@@ -67,14 +67,17 @@ fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
 }
 
 /// Parse `/proc/self/uid_map` and return true ONLY when `uid` is unmapped in
-/// the current user namespace AND host root (`outside == 0`) is NOT mapped into
-/// the namespace. Fails closed (`false`) on empty, malformed, zero-length, or
-/// overflowing maps, so `nobody` (65534) is never trusted on normal hosts or
-/// root-mapped namespaces.
+/// the current user namespace AND identity-mapped root (`inside == 0` mapped to
+/// `outside == 0`) is absent. Fails closed (`false`) on empty, malformed,
+/// zero-length, or overflowing maps, so `nobody` (65534) is never trusted on
+/// normal hosts (`0 0 4294967295`) or root-mapped containers (`0 0 65536`),
+/// while allowing unmapped host `/` in both 1-level (`0 1000 1`) and 2-level
+/// nested non-root user namespaces (`1000 0 1`, where `outside == 0` is the
+/// intermediate setup userns rather than `init_user_ns`).
 fn is_unmapped_userns_root_in_map(uid: u32, uid_map: &str) -> bool {
     let mut saw_entry = false;
     let mut uid_is_mapped = false;
-    let mut host_root_is_mapped = false;
+    let mut identity_root_is_mapped = false;
     for line in uid_map.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -106,11 +109,11 @@ fn is_unmapped_userns_root_in_map(uid: u32, uid_map: &str) -> bool {
         if uid64 >= u64::from(inside) && uid64 < inside_end {
             uid_is_mapped = true;
         }
-        if outside == 0 {
-            host_root_is_mapped = true;
+        if inside == 0 && outside == 0 {
+            identity_root_is_mapped = true;
         }
     }
-    saw_entry && !uid_is_mapped && !host_root_is_mapped
+    saw_entry && !uid_is_mapped && !identity_root_is_mapped
 }
 
 fn is_unmapped_userns_root(uid: libc::uid_t) -> bool {
@@ -136,6 +139,7 @@ enum EntryCheck {
 fn verify_ancestors(
     ancestors: &[(libc::uid_t, libc::mode_t)],
     owner_uid: Option<libc::uid_t>,
+    accepted_root_uid: libc::uid_t,
 ) -> bool {
     for &(anc_uid, anc_mode) in ancestors {
         let sticky = (anc_mode & libc::S_ISVTX) != 0;
@@ -143,7 +147,7 @@ fn verify_ancestors(
             if (anc_mode & 0o002) != 0 && !sticky {
                 return false;
             }
-        } else if anc_uid == 0 || is_unmapped_userns_root(anc_uid) {
+        } else if anc_uid == accepted_root_uid {
             if (anc_mode & 0o022) != 0 && !sticky {
                 return false;
             }
@@ -203,11 +207,14 @@ fn open_verified_keyrings_dir(home: &Path, expected_uid: Option<u32>) -> Keyring
     let Some(root_st) = fstat_fd(cur_fd.as_raw_fd()) else {
         return KeyringsDir::Rejected;
     };
-    let root_owner_ok = root_st.st_uid == 0 || is_unmapped_userns_root(root_st.st_uid);
-    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-        || !root_owner_ok
-        || (root_st.st_mode & 0o022) != 0
-    {
+    let accepted_root_uid = if root_st.st_uid == 0 {
+        0
+    } else if is_unmapped_userns_root(root_st.st_uid) {
+        root_st.st_uid
+    } else {
+        return KeyringsDir::Rejected;
+    };
+    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (root_st.st_mode & 0o022) != 0 {
         return KeyringsDir::Rejected;
     }
 
@@ -229,7 +236,7 @@ fn open_verified_keyrings_dir(home: &Path, expected_uid: Option<u32>) -> Keyring
         };
         if raw_next < 0 {
             let is_not_found = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
-            if is_not_found && verify_ancestors(&ancestors, expected_uid) {
+            if is_not_found && verify_ancestors(&ancestors, expected_uid, accepted_root_uid) {
                 return KeyringsDir::Absent;
             }
             return KeyringsDir::Rejected;
@@ -265,7 +272,7 @@ fn open_verified_keyrings_dir(home: &Path, expected_uid: Option<u32>) -> Keyring
     if (home_st.st_mode & 0o002) != 0 {
         return KeyringsDir::Rejected;
     }
-    if !verify_ancestors(&ancestors, Some(owner_uid)) {
+    if !verify_ancestors(&ancestors, Some(owner_uid), accepted_root_uid) {
         return KeyringsDir::Rejected;
     }
 
@@ -889,8 +896,9 @@ mod tests {
     fn unmapped_userns_root_parser_fails_closed_on_normal_hosts_and_malformed_maps() {
         // Normal host mapping: host root (0) is mapped, so 65534 (nobody) is never trusted.
         assert!(!is_unmapped_userns_root_in_map(65534, "0 0 4294967295\n"));
-        // Container/userns with host root mapped: never trust unmapped UIDs.
+        // Container/userns with identity-mapped root: never trust unmapped UIDs.
         assert!(!is_unmapped_userns_root_in_map(65534, "0 0 65536\n"));
+        assert!(!is_unmapped_userns_root_in_map(65534, "0 0 1000\n"));
         // Unprivileged single-UID userns (bwrap --unshare-user --uid 0):
         // host root (outside 0) is unmapped, so overflowuid (65534) is accepted
         // while mapped UID 0 is not considered unmapped.
@@ -901,6 +909,17 @@ mod tests {
         assert!(!is_unmapped_userns_root_in_map(
             0,
             "         0       1000          1\n"
+        ));
+        // 2-level nested non-root bwrap userns (`bwrap --unshare-user --dev /dev`):
+        // outside 0 refers to the intermediate setup userns, not init_user_ns, so
+        // unmapped 65534 is accepted while mapped 1000 is rejected.
+        assert!(is_unmapped_userns_root_in_map(
+            65534,
+            "      1000          0          1\n"
+        ));
+        assert!(!is_unmapped_userns_root_in_map(
+            1000,
+            "      1000          0          1\n"
         ));
         // Multi-UID unprivileged userns: mapped UID 500 is rejected, unmapped 65534 accepted.
         assert!(!is_unmapped_userns_root_in_map(500, "0 100000 1000\n"));

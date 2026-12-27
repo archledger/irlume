@@ -24,6 +24,13 @@ use crate::split_schema::{self, AuthorizationRecord, GenerationObservation, Sche
 /// writer temporaries.
 pub const GENERATION_DIR: &str = "split-pairs";
 
+/// Hidden high-water marker persisted under [`GENERATION_DIR`] before the
+/// daemon-start sweep or an empty publication deletes orphan or retired
+/// generations, so a deleted generation number is never reused on a later
+/// publication (ADR-0032 §4.1.3, §4.1.5).
+const HIGH_WATER_FILE: &str = ".high-water";
+const MAX_HIGH_WATER_BYTES: usize = 64;
+
 /// One successful publication (ADR-0032 §4.1.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
@@ -152,8 +159,9 @@ fn parse_generation_name(name: &str) -> Option<u64> {
 }
 
 /// Writer temporaries from `write_0600_atomic`: `.{name}.tmp.{pid}.{seq}`
-/// where `{name}` is a canonical generation name. Only that exact shape is
-/// swept, so a foreign file is never deleted (ADR-0032 §4.1.3).
+/// where `{name}` is a canonical generation name or [`HIGH_WATER_FILE`]. Only
+/// that exact shape is swept, so a foreign file is never deleted (ADR-0032
+/// §4.1.3).
 fn is_writer_temp(name: &str) -> bool {
     let Some(stripped) = name.strip_prefix('.') else {
         return false;
@@ -161,7 +169,7 @@ fn is_writer_temp(name: &str) -> bool {
     let Some((target, tail)) = stripped.split_once(".tmp.") else {
         return false;
     };
-    if parse_generation_name(target).is_none() {
+    if parse_generation_name(target).is_none() && target != HIGH_WATER_FILE {
         return false;
     }
     tail.split_once('.').is_some_and(|(pid, seq)| {
@@ -169,6 +177,82 @@ fn is_writer_temp(name: &str) -> bool {
             && pid.bytes().all(|b| b.is_ascii_digit())
             && !seq.is_empty()
             && seq.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn parse_high_water(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        || (trimmed.len() > 1 && trimmed.starts_with('0'))
+    {
+        return None;
+    }
+    let n: u64 = trimmed.parse().ok()?;
+    (n >= 1).then_some(n)
+}
+
+fn read_high_water_io(dir: &Path) -> std::io::Result<Option<u64>> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let path = dir.join(HIGH_WATER_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::IsADirectory,
+            "high-water marker is a directory",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "high-water marker is not a regular file",
+        ));
+    }
+    let max_u64 = u64::try_from(MAX_HIGH_WATER_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "split generation high-water mark exceeds 64 bytes",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HIGH_WATER_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "split generation high-water mark exceeds 64 bytes",
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+    parse_high_water(&text).map(Some).ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            "malformed split generation high-water mark",
+        )
+    })
+}
+
+fn read_high_water(dir: &Path) -> Result<Option<u64>, PublishError> {
+    read_high_water_io(dir).map_err(|e| {
+        if e.kind() == ErrorKind::InvalidData {
+            PublishError::MalformedConfig
+        } else {
+            PublishError::Io(e)
+        }
     })
 }
 
@@ -227,22 +311,43 @@ fn sweep_temps(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Delete writer temporaries and unreferenced generations numbered above the
-/// referenced one. The referenced generation and everything below it is left
-/// for publication-time retention (the predecessor is only known there).
+/// referenced one. Before deleting any orphan generation, persist the highest
+/// swept generation number to [`HIGH_WATER_FILE`] so a later publication never
+/// reuses a swept generation number (ADR-0032 §4.1.3, §4.1.5). The referenced
+/// generation and everything below it is left for publication-time retention
+/// (the predecessor is only known there).
 fn sweep_dir(dir: &Path, referenced: Option<u64>) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
+    let mut temps = Vec::new();
+    let mut orphans = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if is_writer_temp(&name) {
-            let _ = std::fs::remove_file(entry.path());
+            temps.push(entry.path());
         } else if let Some(n) = parse_generation_name(&name) {
             if referenced.is_some_and(|r| n > r) {
-                let _ = std::fs::remove_file(entry.path());
+                orphans.push((n, entry.path()));
             }
+        }
+    }
+    for path in temps {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(max_orphan) = orphans.iter().map(|(n, _)| *n).max() {
+        let existing = read_high_water_io(dir)?;
+        let next_high_water = existing.map_or(max_orphan, |hw| hw.max(max_orphan));
+        if existing != Some(next_high_water) {
+            crate::write_0600_atomic(
+                &dir.join(HIGH_WATER_FILE),
+                format!("{next_high_water}\n").as_bytes(),
+            )?;
+        }
+        for (_, path) in orphans {
+            let _ = std::fs::remove_file(path);
         }
     }
     Ok(())
@@ -261,12 +366,29 @@ fn retain_only(dir: &Path, keep: &[u64]) {
 /// The daemon-start sweep: writer temporaries and unreferenced generations
 /// above the reference, under the writer lock.
 ///
+/// Returns `Ok(())` without creating the config directory or lock sidecar when
+/// the generation directory does not exist yet.
+///
 /// # Errors
-/// When the lock cannot be taken or the directory cannot be read.
+/// When the lock cannot be taken, the high-water marker is unreadable or
+/// cannot be persisted before deleting orphan generations, or the generation
+/// directory path is not a real directory or its metadata cannot be checked.
 pub fn sweep_split_artifacts() -> std::io::Result<()> {
+    let dir = generation_dir();
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "split generation directory is not a real directory",
+            ));
+        }
+    }
     let _guard = config::lock_exclusive(config::CAMERAS_CONF)?;
     let referenced = split_keys_in(&config::observe_camera_conf()).map(|(g, _, _)| g);
-    sweep_dir(&generation_dir(), referenced)
+    sweep_dir(&dir, referenced)
 }
 
 /// Publish one coherent generation + selection state (ADR-0032 §4.1.3).
@@ -315,23 +437,45 @@ pub fn publish_split(
     if records.is_empty() {
         // Removal of the last record drops the split keys entirely; the just
         // de-referenced generation counts as the predecessor and is kept.
+        // Fail closed on a malformed or unreadable high-water marker, and
+        // persist any dropped generation number before removing files so no
+        // generation number can ever be reused (ADR-0032 §4.1.3, §4.1.5).
+        let high_water = read_high_water(&dir)?;
+        let keep: Vec<u64> = predecessor.into_iter().collect();
+        let dropped_max = list_generations(&dir)
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !keep.contains(n))
+            .max();
+        if let Some(dropped) = dropped_max {
+            let next_hw = high_water.map_or(dropped, |hw| hw.max(dropped));
+            if high_water != Some(next_hw) {
+                crate::write_0600_atomic(
+                    &dir.join(HIGH_WATER_FILE),
+                    format!("{next_hw}\n").as_bytes(),
+                )
+                .map_err(PublishError::Io)?;
+            }
+        }
         config::publish_kv_changes(
             config::CAMERAS_CONF,
             &[],
             &["split_generation", "split_digest", "split_pair"],
         )
         .map_err(PublishError::Io)?;
-        retain_only(&dir, &predecessor.into_iter().collect::<Vec<_>>());
+        retain_only(&dir, &keep);
         return Ok(Published {
             generation: predecessor.unwrap_or_default(),
             digest: String::new(),
         });
     }
 
+    let high_water = read_high_water(&dir)?;
     let highest = list_generations(&dir).into_iter().map(|(n, _)| n).max();
     let n = highest
         .into_iter()
         .chain(predecessor)
+        .chain(high_water)
         .max()
         .unwrap_or(0)
         .checked_add(1)
@@ -365,6 +509,11 @@ pub fn publish_split(
         }
     }
     retain_only(&dir, &keep);
+    if high_water.is_some_and(|hw| n > hw) {
+        // Now that `n` (> high_water) is durably referenced in `cameras.conf`
+        // and present on disk, the temporary high-water floor is superseded.
+        let _ = std::fs::remove_file(dir.join(HIGH_WATER_FILE));
+    }
     Ok(Published {
         generation: n,
         digest,
@@ -1342,9 +1491,9 @@ mod tests {
     #[test]
     fn the_writer_refuses_a_malformed_config() {
         let env = env();
-        config::write_kvs(
-            config::CAMERAS_CONF,
-            &[("rgb", "/dev/a"), ("rgb", "/dev/b")],
+        std::fs::write(
+            config::config_path(config::CAMERAS_CONF),
+            "rgb=/dev/a\nrgb=/dev/b\n",
         )
         .unwrap();
         let published = publish_split(&[record("a:1", "b:2")], None);
@@ -1466,6 +1615,249 @@ mod tests {
             .expect("read_split must not block on a FIFO generation file");
         assert_eq!(got, SplitReadState::Unreadable);
 
+        drop(env);
+    }
+
+    #[test]
+    fn crash_then_start_sweep_then_publish_never_reuses_swept_generation() {
+        let env = env();
+        // Simulated crash after writing generations 4 and 5 while cameras.conf
+        // still references generation 3.
+        let referenced = generation_file(&env.dir, 3, &[record("a:1", "b:2")]);
+        generation_file(&env.dir, 1, &[record("old:1", "old:2")]);
+        generation_file(&env.dir, 4, &[record("c:3", "d:4")]);
+        generation_file(&env.dir, 5, &[record("e:5", "f:6")]);
+        std::fs::write(env.dir.join(GENERATION_DIR).join(".6.conf.tmp.1.0"), b"t").unwrap();
+        config::write_kvs(
+            config::CAMERAS_CONF,
+            &[
+                ("split_generation", "3"),
+                ("split_digest", &digest_key(referenced.as_bytes())),
+            ],
+        )
+        .unwrap();
+
+        sweep_split_artifacts().expect("start sweep");
+        let after_sweep: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            after_sweep,
+            vec![1, 3],
+            "sweep must remove orphan generations above the reference"
+        );
+        assert!(
+            env.dir.join(GENERATION_DIR).join(HIGH_WATER_FILE).exists(),
+            "sweep must persist high-water floor before deleting orphans"
+        );
+
+        let published = publish_split(&[record("g:7", "h:8")], None).expect("republish");
+        assert_eq!(
+            published.generation, 6,
+            "swept generations 4 and 5 must never be reused"
+        );
+        let after_publish: Vec<u64> = list_generations(&env.dir.join(GENERATION_DIR))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(after_publish, vec![3, 6]);
+        assert!(
+            !env.dir.join(GENERATION_DIR).join(HIGH_WATER_FILE).exists(),
+            "superseded high-water file is cleaned once generation 6 is committed"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn crash_sweep_removal_then_publish_still_never_reuses_swept_generation() {
+        let env = env();
+        let referenced = generation_file(&env.dir, 3, &[record("a:1", "b:2")]);
+        generation_file(&env.dir, 5, &[record("e:5", "f:6")]);
+        config::write_kvs(
+            config::CAMERAS_CONF,
+            &[
+                ("split_generation", "3"),
+                ("split_digest", &digest_key(referenced.as_bytes())),
+            ],
+        )
+        .unwrap();
+
+        sweep_split_artifacts().expect("start sweep");
+        // Removing all split records drops the reference and retains only
+        // predecessor 3, so the high-water floor of 5 must remain intact.
+        publish_split(&[], None).expect("remove last record");
+        assert!(
+            env.dir.join(GENERATION_DIR).join(HIGH_WATER_FILE).exists(),
+            "high-water marker must survive removal of all split records"
+        );
+        let published = publish_split(&[record("g:7", "h:8")], None).expect("republish");
+        assert_eq!(
+            published.generation, 6,
+            "swept generation 5 must still never be reused after removal"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn sweep_split_artifacts_is_noop_when_generation_dir_is_absent() {
+        let env = env();
+        let lock = config::config_path("cameras.conf.lock");
+        sweep_split_artifacts().expect("sweep with no split-pairs dir");
+        assert!(
+            !lock.exists(),
+            "sweep must not create cameras.conf.lock when split-pairs does not exist"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn empty_publish_after_crash_preserves_orphan_high_water_without_prior_sweep() {
+        let env = env();
+        let referenced = generation_file(&env.dir, 3, &[record("a:1", "b:2")]);
+        generation_file(&env.dir, 4, &[record("c:3", "d:4")]);
+        config::write_kvs(
+            config::CAMERAS_CONF,
+            &[
+                ("split_generation", "3"),
+                ("split_digest", &digest_key(referenced.as_bytes())),
+            ],
+        )
+        .unwrap();
+
+        // Removing all split records without a prior daemon-start sweep drops
+        // orphan 4.conf, so its number must be persisted in .high-water first.
+        publish_split(&[], None).expect("empty publish");
+        let dir = env.dir.join(GENERATION_DIR);
+        let remaining: Vec<u64> = list_generations(&dir).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(remaining, vec![3], "predecessor 3 stays, orphan 4 dropped");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(HIGH_WATER_FILE)).unwrap(),
+            "4\n"
+        );
+
+        let published = publish_split(&[record("e:5", "f:6")], None).expect("republish");
+        assert_eq!(
+            published.generation, 5,
+            "dropped orphan generation 4 must never be reused"
+        );
+        drop(env);
+    }
+
+    #[test]
+    fn consecutive_empty_publishes_never_reuse_removed_predecessor() {
+        let env = env();
+        let first = publish_split(&[record("a:1", "b:2")], None).expect("first publish");
+        assert_eq!(first.generation, 1);
+
+        // First empty publish clears cameras.conf and retains predecessor 1.conf.
+        publish_split(&[], None).expect("first empty publish");
+        let dir = env.dir.join(GENERATION_DIR);
+        assert!(dir.join("1.conf").exists());
+
+        // Second empty publish has no predecessor in cameras.conf, so it drops
+        // 1.conf after recording 1 in .high-water.
+        publish_split(&[], None).expect("second empty publish");
+        assert!(list_generations(&dir).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(HIGH_WATER_FILE)).unwrap(),
+            "1\n"
+        );
+
+        let next = publish_split(&[record("c:3", "d:4")], None).expect("republish");
+        assert!(
+            next.generation > first.generation,
+            "generation {} must stay strictly above removed predecessor {}",
+            next.generation,
+            first.generation
+        );
+        assert_eq!(next.generation, 2);
+        drop(env);
+    }
+
+    #[test]
+    fn empty_publish_fails_closed_on_malformed_high_water() {
+        let env = env();
+        let first = publish_split(&[record("a:1", "b:2")], None).expect("first publish");
+        assert_eq!(first.generation, 1);
+
+        let hw = env.dir.join(GENERATION_DIR).join(HIGH_WATER_FILE);
+        std::fs::write(&hw, b"not-a-number\n").unwrap();
+
+        let err = publish_split(&[], None).expect_err("malformed .high-water must fail closed");
+        assert!(
+            matches!(err, PublishError::MalformedConfig),
+            "expected MalformedConfig, got {err:?}"
+        );
+        // cameras.conf must remain untouched on refusal.
+        assert!(matches!(
+            read_split(),
+            SplitReadState::Valid { generation: 1, .. }
+        ));
+        drop(env);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn high_water_symlinks_and_oversized_files_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let env = env();
+        let dir = env.dir.join(GENERATION_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hw = dir.join(HIGH_WATER_FILE);
+
+        // Live symlink to a regular file containing a valid number must fail closed.
+        let target = env.dir.join("decoy-hw");
+        std::fs::write(&target, b"9\n").unwrap();
+        symlink(&target, &hw).unwrap();
+        let live_err = read_high_water_io(&dir).expect_err("live symlink at .high-water must fail");
+        assert_ne!(live_err.kind(), ErrorKind::NotFound);
+        assert!(matches!(publish_split(&[], None), Err(PublishError::Io(_))));
+        std::fs::remove_file(&hw).unwrap();
+
+        // Dangling symlink at .high-water must also fail closed (O_NOFOLLOW -> ELOOP).
+        symlink(env.dir.join("does-not-exist"), &hw).unwrap();
+        let dangling_err =
+            read_high_water_io(&dir).expect_err("dangling symlink at .high-water must fail");
+        assert_ne!(dangling_err.kind(), ErrorKind::NotFound);
+        assert!(matches!(
+            publish_split(&[record("a:1", "b:2")], None),
+            Err(PublishError::Io(_))
+        ));
+        std::fs::remove_file(&hw).unwrap();
+
+        // Oversized (> 64 bytes) and invalid UTF-8 files fail with InvalidData.
+        std::fs::write(&hw, "1".repeat(65)).unwrap();
+        let oversize_err = read_high_water_io(&dir).expect_err("oversized .high-water must fail");
+        assert_eq!(oversize_err.kind(), ErrorKind::InvalidData);
+        std::fs::write(&hw, b"\xff\xfe\n").unwrap();
+        let utf8_err = read_high_water_io(&dir).expect_err("non-UTF-8 .high-water must fail");
+        assert_eq!(utf8_err.kind(), ErrorKind::InvalidData);
+
+        drop(env);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_split_artifacts_refuses_symlink_generation_directory() {
+        use std::os::unix::fs::symlink;
+
+        let env = env();
+        let real_target = env.dir.join("elsewhere");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let decoy_temp = real_target.join(".9.conf.tmp.1.0");
+        std::fs::write(&decoy_temp, b"do-not-delete").unwrap();
+
+        let split_link = env.dir.join(GENERATION_DIR);
+        symlink(&real_target, &split_link).unwrap();
+
+        let err = sweep_split_artifacts().expect_err("symlink at split-pairs must be refused");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            decoy_temp.exists(),
+            "sweep must never follow a symlinked split-pairs directory"
+        );
         drop(env);
     }
 }

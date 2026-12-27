@@ -45,11 +45,11 @@ use irlume_common::{IntentAttestation, Request, Response};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd as _;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -712,94 +712,199 @@ fn cargo_cdylib(package: &str, library: &str) -> PathBuf {
 
 // ------------------------------------------------------------- fake daemon
 
+struct ExitFlag(Arc<AtomicBool>);
+
+impl Drop for ExitFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Owned fake-daemon guard: dropping it signals the listener loop to exit via
+/// an in-process wake pair (so teardown succeeds even if the socket file was
+/// already unlinked), closes the listener descriptor, joins the worker thread,
+/// and propagates any mock-responder panic unless the test is already
+/// unwinding.
+#[must_use = "dropping MockServer immediately stops the fake daemon listener"]
+struct MockServer<T> {
+    state: T,
+    shutdown: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    wake_tx: Option<UnixStream>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T> std::ops::Deref for MockServer<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl<T> MockServer<T> {
+    fn exit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.exited)
+    }
+
+    fn stop_catching_panic(mut self) -> std::thread::Result<()> {
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.wake_tx.take());
+        match self.handle.take() {
+            Some(handle) => handle.join(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<T> Drop for MockServer<T> {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.wake_tx.take());
+        if let Some(handle) = self.handle.take() {
+            if let Err(payload) = handle.join() {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    }
+}
+
+fn spawn_mock_server<T>(
+    sock: &Path,
+    state: T,
+    mut handle_conn: impl FnMut(UnixStream) + Send + 'static,
+) -> MockServer<T> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = Arc::clone(&shutdown);
+    let exited = Arc::new(AtomicBool::new(false));
+    let thread_exited = Arc::clone(&exited);
+    let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+    let handle = std::thread::spawn(move || {
+        let _exit_flag = ExitFlag(thread_exited);
+        while !thread_shutdown.load(Ordering::Acquire) {
+            let mut fds = [
+                libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` points to 2 initialized `pollfd` structs backed by
+            // descriptors owned for the duration of this loop.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if thread_shutdown.load(Ordering::Acquire) || fds[1].revents != 0 {
+                break;
+            }
+            if (fds[0].revents & libc::POLLIN) != 0 {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            handle_conn(stream);
+                            if thread_shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+    });
+    MockServer {
+        state,
+        shutdown,
+        exited,
+        wake_tx: Some(wake_tx),
+        handle: Some(handle),
+    }
+}
+
 /// Serve canned responses on `sock` with the daemon's line-JSON protocol (one
-/// request per connection), logging every parsed request so tests can assert
-/// exactly what the module sent. Same pattern as the irlume-cli test daemon.
+/// request per connection), logging every parsed request BEFORE invoking the
+/// responder so tests observe the request even if the responder panics, and
+/// joining the server thread on drop so panics are never silently lost.
 fn serve(
     sock: &Path,
     respond: impl Fn(&Request) -> Response + Send + 'static,
-) -> Arc<Mutex<Vec<Request>>> {
-    let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock).unwrap();
+) -> MockServer<Arc<Mutex<Vec<Request>>>> {
     let log = Arc::new(Mutex::new(Vec::new()));
     let thread_log = log.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            let mut line = String::new();
-            if BufReader::new(&stream).read_line(&mut line).is_err() {
-                continue;
-            }
-            let Ok(req) = serde_json::from_str::<Request>(&line) else {
-                continue;
-            };
-            let mut reply = serde_json::to_string(&respond(&req)).unwrap();
-            reply.push('\n');
-            thread_log.lock().unwrap().push(req);
-            let _ = (&stream).write_all(reply.as_bytes());
+    spawn_mock_server(sock, log, move |stream| {
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            return;
         }
-    });
-    log
+        let Ok(req) = serde_json::from_str::<Request>(&line) else {
+            return;
+        };
+        thread_log.lock().unwrap().push(req.clone());
+        let mut reply = serde_json::to_string(&respond(&req)).unwrap();
+        reply.push('\n');
+        let _ = (&stream).write_all(reply.as_bytes());
+    })
 }
 
 /// A daemon that answers every request with a non-JSON line.
-fn serve_garbage(sock: &Path) {
-    let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            let mut line = String::new();
-            let _ = BufReader::new(&stream).read_line(&mut line);
-            let _ = (&stream).write_all(b"segfault in sector 7G\n");
-        }
-    });
+fn serve_garbage(sock: &Path) -> MockServer<()> {
+    spawn_mock_server(sock, (), |stream| {
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let _ = (&stream).write_all(b"segfault in sector 7G\n");
+    })
 }
 
 /// A daemon that reads each request line whole and then closes the
 /// connection without a reply, as one that stops mid-request does. Counts
 /// the connections it accepted.
-fn serve_then_close(sock: &Path) -> Arc<AtomicUsize> {
-    let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock).unwrap();
+fn serve_then_close(sock: &Path) -> MockServer<Arc<AtomicUsize>> {
     let connections = Arc::new(AtomicUsize::new(0));
     let thread_connections = connections.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            thread_connections.fetch_add(1, Ordering::SeqCst);
-            let mut line = String::new();
-            let _ = BufReader::new(&stream).read_line(&mut line);
-            drop(stream);
-        }
-    });
-    connections
+    spawn_mock_server(sock, connections, move |stream| {
+        thread_connections.fetch_add(1, Ordering::SeqCst);
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        drop(stream);
+    })
 }
 
 /// A daemon that waits until a request has arrived and then closes the
 /// connection with most of it unread, so the module sees a reset rather than
 /// an orderly close. It reads one byte to know the request is queued. Counts
 /// the connections it accepted.
-fn serve_then_reset(sock: &Path) -> Arc<AtomicUsize> {
-    let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock).unwrap();
+fn serve_then_reset(sock: &Path) -> MockServer<Arc<AtomicUsize>> {
     let connections = Arc::new(AtomicUsize::new(0));
     let thread_connections = connections.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            thread_connections.fetch_add(1, Ordering::SeqCst);
-            let mut first = [0u8; 1];
-            let _ = stream.read(&mut first);
-            drop(stream);
-        }
-    });
-    connections
+    spawn_mock_server(sock, connections, move |mut stream| {
+        thread_connections.fetch_add(1, Ordering::SeqCst);
+        let mut first = [0u8; 1];
+        let _ = stream.read(&mut first);
+        drop(stream);
+    })
 }
 
 /// Starts a daemon on the socket that fails every connection, returning its
-/// connection counter.
-type FailingDaemon = fn(&Path) -> Arc<AtomicUsize>;
+/// owned server guard and connection counter.
+type FailingDaemon = fn(&Path) -> MockServer<Arc<AtomicUsize>>;
 
 /// The two ways a daemon fails a request, each with the verb a failed
 /// assertion names it by.
@@ -2644,7 +2749,7 @@ fn pamwrap_malformed_daemon_reply_is_ignore_fail_closed() {
         return;
     };
     h.write_service("irlume-garbage", &[h.auth_line("required", "")]);
-    serve_garbage(&h.socket);
+    let _server = serve_garbage(&h.socket);
 
     let (ok, out) = h.run("irlume-garbage", &["authenticate"], "", None);
     assert!(!ok, "a garbage reply must never authenticate: {out}");
@@ -2705,7 +2810,7 @@ fn pamwrap_nul_poisoned_secret_is_ignore_fail_closed() {
         return;
     };
     h.write_service("irlume-nul", &[h.auth_line("required", "unseal")]);
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             kind: irlume_common::KeyringSecretKind::LoginPassword,
             secret: irlume_common::SecretBytes::new(b"hun\0ter".to_vec()),
@@ -3933,7 +4038,7 @@ const GKR_HAND_OFF_FAILED: &str = "GNOME keyring token hand-off failed: irlume-g
 /// every service. Without it libpam logs an error of its own through
 /// `pam_syslog` on every run, and the module's lines would not be the only
 /// ones [`gnome_token_session`] collects.
-fn gnome_token_service(h: &Harness) -> Arc<Mutex<Vec<Request>>> {
+fn gnome_token_service(h: &Harness) -> MockServer<Arc<Mutex<Vec<Request>>>> {
     let log = serve(&h.socket, |req| match req {
         Request::UnsealKeyring { .. } => gnome_token(),
         _ => Response::Error("unexpected request".into()),
@@ -4216,7 +4321,7 @@ fn kde_wallet_service(
     h: &Harness,
     earlier: &[String],
     login_env: Option<&str>,
-) -> Arc<Mutex<Vec<Request>>> {
+) -> MockServer<Arc<Mutex<Vec<Request>>>> {
     let log = serve(&h.socket, |req| match req {
         Request::UnsealKeyring { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![
@@ -4396,7 +4501,7 @@ fn pamwrap_kde_wallet_warm_login_starts_one_wallet_in_the_session() {
     let Some(mut h) = Harness::try_new("kwallet-warm") else {
         return;
     };
-    kde_wallet_service(&h, &[], Some(FAKE_KWALLET_SOCK));
+    let _server = kde_wallet_service(&h, &[], Some(FAKE_KWALLET_SOCK));
 
     let log = h.root.join("deliveries.log");
     let counter = h.root.join("deliveries.count");
@@ -4429,7 +4534,7 @@ fn pamwrap_kde_wallet_helper_failure_is_not_retried() {
     let Some(mut h) = Harness::try_new("kwallet-fail") else {
         return;
     };
-    kde_wallet_service(&h, &[], None);
+    let _server = kde_wallet_service(&h, &[], None);
 
     let log = h.root.join("deliveries.log");
     let counter = h.root.join("deliveries.count");
@@ -5296,7 +5401,7 @@ fn pamwrap_kde_wallet_deferred_key_is_not_delivered_after_account_denial() {
     let Some(mut h) = Harness::try_new("face-account-deny") else {
         return;
     };
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
@@ -5335,7 +5440,7 @@ fn pamwrap_legacy_wallet_helper_cannot_authorize_strict_deferral() {
     let Some(mut h) = Harness::try_new("legacy-wallet-contract") else {
         return;
     };
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
@@ -5373,7 +5478,7 @@ fn pamwrap_kde_wallet_defer_option_does_not_accept_delivery_failure() {
         let Some(mut h) = Harness::try_new(&format!("face-failure-{length}")) else {
             return;
         };
-        serve(&h.socket, move |req| match req {
+        let _server = serve(&h.socket, move |req| match req {
             Request::UnsealPassword { .. } => Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(vec![0x42; length]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
@@ -5412,7 +5517,7 @@ fn pamwrap_kde_wallet_face_unseal_is_not_deferred() {
     let Some(mut h) = Harness::try_new("kwallet-unseal-notready") else {
         return;
     };
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![
                 0x42;
@@ -5565,7 +5670,7 @@ fn pamwrap_usability_situation_prompts_one_action_line() {
         return;
     };
     h.write_service("irlume-lock", &[h.auth_line("required", "")]);
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::Authenticate { .. } => Response::AuthResult {
             granted: false,
             score: 0.10,
@@ -5599,7 +5704,7 @@ fn pamwrap_attack_situation_stays_silent_at_the_prompt() {
         return;
     };
     h.write_service("irlume-lock", &[h.auth_line("required", "")]);
-    serve(&h.socket, |req| match req {
+    let _server = serve(&h.socket, |req| match req {
         Request::Authenticate { .. } => Response::AuthResult {
             granted: false,
             score: 0.10,
@@ -5640,7 +5745,7 @@ fn pamwrap_removed_gesture_settings_do_not_change_privileged_confirmation() {
     let Some(h) = Harness::try_new("retired-gesture") else {
         return;
     };
-    serve(&h.socket, |_| Response::AuthResult {
+    let _server = serve(&h.socket, |_| Response::AuthResult {
         granted: true,
         score: 0.9,
         live: true,
@@ -6355,4 +6460,123 @@ fn pamwrap_bounded_run_ends_a_fixture_that_never_exits_with_its_child() {
         "the bound took too long to end the fixture: {took:?}"
     );
     assert_fixture_stopped(leader, child);
+}
+
+#[test]
+fn mock_server_records_request_before_responder_panic_and_propagates_it() {
+    let dir = std::env::temp_dir().join(format!("irlume-pam-mock-panic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("daemon.sock");
+
+    // Verify that dropping the guard propagates responder panics and that the
+    // request log already recorded the incoming request before the panic.
+    let server = serve(&sock, |_| panic!("deliberate responder failure"));
+    let log = Arc::clone(&server);
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.write_all(b"\"Ping\"\n").unwrap();
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    // Wait for the server thread to handle the request and unwind on EOF.
+    let mut drain = [0u8; 16];
+    let _ = client.read(&mut drain);
+    drop(client);
+
+    let recorded = log.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "request must be logged before invoking the responder"
+    );
+    assert!(matches!(recorded[0], Request::Ping));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(server);
+    }));
+    assert!(
+        panicked.is_err(),
+        "dropping MockServer must propagate a responder panic to the parent test"
+    );
+
+    // Explicit `stop_catching_panic` returns Err for callers that inspect panics.
+    let server = serve(&sock, |_| panic!("caught responder failure"));
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.write_all(b"\"Ping\"\n").unwrap();
+    let mut drain = [0u8; 16];
+    let _ = client.read(&mut drain);
+    drop(client);
+    assert!(
+        server.stop_catching_panic().is_err(),
+        "stop_catching_panic must surface the responder panic"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_servers_terminate_threads_and_release_fds_across_repeated_lifecycles() {
+    let dir = std::env::temp_dir().join(format!("irlume-pam-mock-reap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("daemon.sock");
+
+    for round in 0..16 {
+        let s = serve(&sock, |_| Response::Pong);
+        let s_exited = s.exit_flag();
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(b"\"Ping\"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(&c).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "\"Pong\"");
+        assert_eq!(s.lock().unwrap().len(), 1);
+        // Unlinking the socket before drop must not prevent teardown or hang.
+        if round % 2 == 0 {
+            let _ = std::fs::remove_file(&sock);
+        }
+        drop(s);
+        assert!(
+            s_exited.load(Ordering::Acquire),
+            "serve thread must exit before MockServer::drop returns"
+        );
+
+        let g = serve_garbage(&sock);
+        let g_exited = g.exit_flag();
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(b"\"Ping\"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(&c).read_line(&mut line).unwrap();
+        assert!(line.contains("segfault"));
+        drop(g);
+        assert!(
+            g_exited.load(Ordering::Acquire),
+            "serve_garbage thread must exit before MockServer::drop returns"
+        );
+
+        let tc = serve_then_close(&sock);
+        let tc_exited = tc.exit_flag();
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(b"\"Ping\"\n").unwrap();
+        let mut buf = [0u8; 8];
+        let _ = c.read(&mut buf);
+        assert_eq!(tc.load(Ordering::SeqCst), 1);
+        drop(tc);
+        assert!(
+            tc_exited.load(Ordering::Acquire),
+            "serve_then_close thread must exit before MockServer::drop returns"
+        );
+
+        let tr = serve_then_reset(&sock);
+        let tr_exited = tr.exit_flag();
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(b"\"Ping\"\n").unwrap();
+        let mut buf = [0u8; 8];
+        let _ = c.read(&mut buf);
+        assert_eq!(tr.load(Ordering::SeqCst), 1);
+        drop(tr);
+        assert!(
+            tr_exited.load(Ordering::Acquire),
+            "serve_then_reset thread must exit before MockServer::drop returns"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

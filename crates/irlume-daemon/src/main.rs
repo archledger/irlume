@@ -19,12 +19,12 @@
 use irlume_common::pam_service::ServiceKind;
 use irlume_common::{jout_debug, jout_err, jout_info, jout_notice, jout_warn};
 use irlume_common::{HashedModel, IntentAttestation, Request, Response, SOCKET_PATH};
+use std::io::Read;
 #[cfg(test)]
-use std::io::Write;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use trace_stream::serve_trace;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// The one lock that serialises `environ` access across this binary's tests.
 ///
@@ -1406,6 +1406,18 @@ fn explicit_transport_note() -> Option<&'static str> {
     )
 }
 
+/// Sweep leftover ADR-0032 split-pair writer temporaries and orphan generations
+/// above the current reference at daemon startup. Failures are logged and
+/// retried on the next publication (ADR-0032 §4.1.5).
+fn sweep_split_artifacts_at_startup() {
+    if let Err(error) = irlume_common::split_publish::sweep_split_artifacts() {
+        jout_warn!(
+            "irlumed: could not sweep leftover split camera artifacts ({error}); \
+             cleanup will retry at the next split publication"
+        );
+    }
+}
+
 fn main() {
     // First, before any thread can load a runtime (ADR-0044 §1).
     irlume_common::process::deny_third_party_telemetry();
@@ -1621,6 +1633,9 @@ fn main() {
         std::thread::Builder::new()
             .name("irlume-startup".into())
             .spawn(move || {
+            // ADR-0032 §4.1.5 daemon-start sweep: runs off the early socket
+            // bind path and before any engine or split management request.
+            sweep_split_artifacts_at_startup();
             // Descriptor monitoring is independent of model readiness, but its
             // initialization must not delay the already-bound accept loop.
             // LiveStatus only copies an existing publication; it never starts it.
@@ -5737,22 +5752,55 @@ impl Read for DeadlineRead<'_> {
 /// left of the deadline. Called by [`serve_peer_until`] on the connection's
 /// own thread (test seam: exercised over a socketpair without an
 /// [`irlume_auth::Engine`]).
+///
+/// Uses chunked reads into a pre-allocated [`Zeroizing`] buffer with a
+/// [`Zeroizing`] stack scratch array instead of `BufReader::read_line`: a
+/// `BufReader` retains an unreachable 8 KiB heap copy and a growing `String`
+/// can leave freed copies of secret-bearing requests (`SealPassword`,
+/// `RecoverySetup`, `ResealPassword`) on the heap.
 fn read_request(stream: &UnixStream, deadline: std::time::Instant) -> std::io::Result<ReadOutcome> {
-    let mut reader = BufReader::new(DeadlineRead { stream, deadline }).take(MAX_REQUEST_BYTES);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    const CHUNK: usize = 4096;
+    let mut src = DeadlineRead { stream, deadline }.take(MAX_REQUEST_BYTES);
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES as usize));
+    let mut chunk = Zeroizing::new([0u8; CHUNK]);
+    let mut line_end = None;
+    loop {
+        let n = match src.read(&mut chunk[..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        let prev_len = buf.len();
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(rel) = chunk[..n].iter().position(|b| *b == b'\n') {
+            line_end = Some(prev_len + rel + 1);
+            break;
+        }
+    }
+    if buf.is_empty() {
         return Ok(ReadOutcome::Closed);
     }
+    // Reject payloads that hit the byte cap without ever terminating a line.
+    if line_end.is_none() && buf.len() >= MAX_REQUEST_BYTES as usize {
+        return Ok(ReadOutcome::Bad);
+    }
+    // Slice to the newline without truncating `buf`, so `Zeroizing<Vec<u8>>`
+    // scrubs every byte read from the socket (including any trailing bytes
+    // after the newline) on every return path.
+    let line_bytes = match line_end {
+        Some(end) => &buf[..end],
+        None => &buf[..],
+    };
+    let Ok(line) = std::str::from_utf8(line_bytes) else {
+        return Ok(ReadOutcome::Bad);
+    };
     let req: Request = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
-        Err(_) => {
-            line.zeroize();
-            return Ok(ReadOutcome::Bad);
-        }
+        Err(_) => return Ok(ReadOutcome::Bad),
     };
-    // The line may hold a plaintext secret (SealPassword/RecoverySetup); wipe it
-    // now that it's parsed into the zeroizing SecretBytes.
-    line.zeroize();
     Ok(ReadOutcome::Req(req))
 }
 
@@ -9372,6 +9420,24 @@ fn set_camera_devices_with(
     identity: impl Fn(&str) -> Option<String>,
     share_usb_device: impl Fn(&str, &str) -> Option<bool>,
 ) -> Response {
+    set_camera_devices_with_writer(
+        rgb,
+        ir,
+        engine,
+        identity,
+        share_usb_device,
+        irlume_common::config::write_camera_pin_reporting,
+    )
+}
+
+fn set_camera_devices_with_writer(
+    rgb: &str,
+    ir: &str,
+    engine: &mut irlume_auth::Engine,
+    identity: impl Fn(&str) -> Option<String>,
+    share_usb_device: impl Fn(&str, &str) -> Option<bool>,
+    write_pin: impl FnOnce(&str, &str, &str, &str) -> std::io::Result<irlume_common::AtomicWrite>,
+) -> Response {
     use irlume_common::config::{
         config_value_is_serializable, observe_camera_conf, CameraSelectionObservation,
     };
@@ -9439,14 +9505,23 @@ fn set_camera_devices_with(
     // sequence could see one camera's RGB path beside another's IR path,
     // a write failing partway left the earlier keys published, and an
     // unlocked rewrite could erase a locked writer's keys (#365, #374).
-    // `write_camera_pin` now takes the lock AND builds the whole file
-    // once, so the pin lands whole or not at all.
-    match irlume_common::config::write_camera_pin(rgb, ir, &rgb_id, &ir_id) {
+    // `write_camera_pin_reporting` takes the lock, builds the whole file
+    // once, and distinguishes a rename whose directory fsync failed from a
+    // pre-rename failure where nothing was published.
+    match write_pin(rgb, ir, &rgb_id, &ir_id) {
         Err(e) => msg = format!("{msg} (live only; could not persist: {e})"),
+        Ok(irlume_common::AtomicWrite::VisibleNotDurable(e)) => {
+            msg = format!("{msg} (saved, durability unconfirmed: {e})");
+            if let CameraSelectionObservation::Malformed { line, problem } =
+                observe_camera_conf().selection
+            {
+                msg = format!("{msg} ({} line {line}: {problem})", conf.display());
+            }
+        }
         // The save rewrote all four pin keys, so a problem that survives it
         // is in `mode` (ADR-0029 §4); ignored lines are left to the startup
         // warnings.
-        Ok(()) => {
+        Ok(irlume_common::AtomicWrite::Durable) => {
             if let CameraSelectionObservation::Malformed { line, problem } =
                 observe_camera_conf().selection
             {
@@ -23785,6 +23860,67 @@ mod tests {
     }
 
     #[test]
+    fn read_request_rejects_invalid_utf8_and_handles_multichunk_lines() {
+        // Invalid UTF-8 bytes (including a secret-like prefix followed by bad
+        // UTF-8) are rejected as Bad without returning an unhandled error.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&theirs)
+            .write_all(b"{\"SealPassword\":{\"user\":\"alice\"}\xff\xfe\n")
+            .unwrap();
+        assert!(matches!(
+            read_request(&ours, relaxed_deadline()).unwrap(),
+            ReadOutcome::Bad
+        ));
+
+        // Oversized space-padded request without a newline inside MAX_REQUEST_BYTES
+        // is rejected as Bad.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut payload = b"\"Ping\"".to_vec();
+            payload.resize(MAX_REQUEST_BYTES as usize + 16, b' ');
+            payload.push(b'\n');
+            let _ = (&theirs).write_all(&payload);
+        });
+        assert!(matches!(
+            read_request(&ours, relaxed_deadline()).unwrap(),
+            ReadOutcome::Bad
+        ));
+        writer.join().unwrap();
+
+        // Multi-chunk request spanning several 4 KiB reads parses intact,
+        // ignoring trailing bytes after the newline delimiter.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let long_secret = vec![b's'; 9000];
+        let req = Request::SealPassword {
+            user: "alice".into(),
+            password: irlume_common::SecretBytes::new(long_secret.clone()),
+            kind: None,
+            wallet_salt: None,
+            wallet_salt_checked: true,
+        };
+        let mut wire = serde_json::to_vec(&req).unwrap();
+        assert!(
+            wire.len() > 8192,
+            "multi-chunk test payload must span multiple 4 KiB chunks"
+        );
+        wire.push(b'\n');
+        wire.extend_from_slice(b"trailing-bytes-after-newline");
+        let writer = std::thread::spawn(move || {
+            for part in wire.chunks(1500) {
+                (&theirs).write_all(part).unwrap();
+            }
+        });
+        match read_request(&ours, relaxed_deadline()).unwrap() {
+            ReadOutcome::Req(Request::SealPassword { user, password, .. }) => {
+                assert_eq!(user, "alice");
+                assert_eq!(password.expose(), long_secret.as_slice());
+            }
+            other => panic!("multi-chunk SealPassword must parse cleanly, got {other:?}"),
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn read_request_honours_the_read_deadline_against_a_silent_peer() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let t = std::time::Instant::now();
@@ -23890,6 +24026,58 @@ mod tests {
         assert!(reply.is_empty(), "no reply is owed to an incomplete line");
         drop(ours);
         writer.join().unwrap();
+    }
+
+    /// Before the startup thread flips `engine_ready`, `serve_peer_until`
+    /// answers `Request::Ping` with `Response::Ok("starting")`; once
+    /// `engine_ready` becomes `true`, the same path answers `Response::Pong`
+    /// directly without waiting on a worker thread.
+    #[test]
+    fn serve_peer_until_transitions_ping_from_starting_to_pong_on_engine_ready() {
+        let _passwd = passwd_lock();
+        let arbiter = arbiter::Arbiter::<Queued>::new();
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        let state = diagnostics::DiagnosticState::default();
+        let ping_once = || -> Response {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut request = serde_json::to_string(&Request::Ping).unwrap();
+            request.push('\n');
+            client.write_all(request.as_bytes()).unwrap();
+            serve_peer_until(
+                server,
+                &arbiter,
+                &ready,
+                &state,
+                Peer {
+                    uid: 0,
+                    gid: 0,
+                    pid: i32::MAX,
+                },
+                std::time::Instant::now() + REQUEST_LINE_DEADLINE,
+            )
+            .expect("serve Request::Ping");
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).unwrap();
+            serde_json::from_str(line.trim()).expect("decode Ping response")
+        };
+
+        match ping_once() {
+            Response::Ok(msg) if msg == "starting" => {}
+            other => {
+                panic!("expected Response::Ok(\"starting\") before engine_ready, got {other:?}")
+            }
+        }
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        match ping_once() {
+            Response::Pong => {}
+            other => panic!("expected Response::Pong after engine_ready, got {other:?}"),
+        }
     }
 
     /// One account at its connection cap is answered "daemon busy" at
@@ -32728,6 +32916,157 @@ mod tests {
 
         e.set_devices(NO_RGB, NO_IR);
         publish_engine_bits_raw(previous_bits);
+    }
+
+    #[test]
+    fn set_cameras_reports_visible_not_durable_distinct_from_pre_rename_failure() {
+        let _g = env_lock();
+        let mut e = engine();
+        let previous_bits = engine_bits().lock().unwrap().clone();
+        let sb = sandbox("setcam-durability");
+        let _ = &sb;
+        let (rgb, ir) = ("/dev/irlume-test-alt-rgb", "/dev/irlume-test-alt-ir");
+        let identity = |_: &str| None;
+        let same_usb = |_: &str, _: &str| Some(true);
+
+        // Published via rename, but directory fsync failed: must NOT claim
+        // "live only; could not persist".
+        match set_camera_devices_with_writer(rgb, ir, &mut e, identity, same_usb, |_, _, _, _| {
+            Ok(irlume_common::AtomicWrite::VisibleNotDurable(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "dir fsync failed"),
+            ))
+        }) {
+            Response::Ok(msg) => {
+                assert!(
+                    msg.contains("saved, durability unconfirmed: dir fsync failed"),
+                    "unexpected message: {msg}"
+                );
+                assert!(
+                    !msg.contains("live only"),
+                    "published write must not be reported as live only: {msg}"
+                );
+            }
+            other => panic!("VisibleNotDurable must return Ok with durability note, got {other:?}"),
+        }
+
+        // Genuine pre-rename failure: nothing was published, so "live only"
+        // remains accurate.
+        match set_camera_devices_with_writer(rgb, ir, &mut e, identity, same_usb, |_, _, _, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disk read-only",
+            ))
+        }) {
+            Response::Ok(msg) => {
+                assert!(
+                    msg.contains("live only; could not persist: disk read-only"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("pre-rename Err must report live-only outcome, got {other:?}"),
+        }
+
+        // Real filesystem check on a 0o300 config directory where rename lands
+        // and directory open for fsync fails with EACCES.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_dir = irlume_common::config::config_path("cameras.conf")
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            std::fs::create_dir_all(&cfg_dir).unwrap();
+            irlume_common::config::write_camera_pin("/dev/old-r", "/dev/old-i", "", "").unwrap();
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+            let resp = set_camera_devices_with(rgb, ir, &mut e, identity, same_usb);
+            let can_open_dir = std::fs::File::open(&cfg_dir).is_ok();
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if !can_open_dir {
+                match resp {
+                    Response::Ok(msg) => {
+                        assert!(
+                            msg.contains("saved, durability unconfirmed:"),
+                            "real 0o300 dir must report unconfirmed durability, got {msg}"
+                        );
+                        assert!(
+                            !msg.contains("live only"),
+                            "real 0o300 dir published the rename, got {msg}"
+                        );
+                    }
+                    other => panic!("expected Ok with durability note, got {other:?}"),
+                }
+            }
+            let pin = irlume_common::config::read_camera_pin();
+            assert_eq!(pin.rgb.as_deref(), Some(rgb));
+            assert_eq!(pin.ir.as_deref(), Some(ir));
+        }
+
+        e.set_devices(NO_RGB, NO_IR);
+        publish_engine_bits_raw(previous_bits);
+    }
+
+    #[test]
+    fn startup_split_sweep_removes_orphans_and_prevents_generation_reuse() {
+        let _g = env_lock();
+        let sb = sandbox("startup-split-sweep");
+        let _ = &sb;
+        let split_dir =
+            irlume_common::config::config_path(irlume_common::split_publish::GENERATION_DIR);
+        std::fs::create_dir_all(&split_dir).unwrap();
+        let make_record =
+            |rgb_id: &str, ir_id: &str| irlume_common::split_schema::AuthorizationRecord {
+                rgb: irlume_common::split_schema::SideFields {
+                    identity: rgb_id.into(),
+                    path: "/dev/video0".into(),
+                    controller: "0000:00:14.0".into(),
+                    domain: irlume_common::split_key::SplitDomain::Usb2,
+                    ports: vec![1],
+                },
+                ir: irlume_common::split_schema::SideFields {
+                    identity: ir_id.into(),
+                    path: "/dev/video2".into(),
+                    controller: "0000:00:14.0".into(),
+                    domain: irlume_common::split_key::SplitDomain::Usb2,
+                    ports: vec![2],
+                },
+            };
+        let gen3 = irlume_common::split_schema::serialize_generation(&[make_record("a:1", "b:2")])
+            .unwrap();
+        let gen5 = irlume_common::split_schema::serialize_generation(&[make_record("c:3", "d:4")])
+            .unwrap();
+        std::fs::write(split_dir.join("3.conf"), &gen3).unwrap();
+        std::fs::write(split_dir.join("5.conf"), &gen5).unwrap();
+        let temp = split_dir.join(".6.conf.tmp.42.0");
+        std::fs::write(&temp, b"partial").unwrap();
+        use sha2::{Digest, Sha256};
+        let digest = format!(
+            "sha256:{}",
+            Sha256::digest(gen3.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        irlume_common::config::write_kvs(
+            irlume_common::config::CAMERAS_CONF,
+            &[("split_generation", "3"), ("split_digest", &digest)],
+        )
+        .unwrap();
+
+        sweep_split_artifacts_at_startup();
+        assert!(!temp.exists(), "startup sweep must remove writer temp");
+        assert!(
+            !split_dir.join("5.conf").exists(),
+            "startup sweep must remove orphan generation above reference"
+        );
+        assert!(split_dir.join("3.conf").exists());
+
+        let published =
+            irlume_common::split_publish::publish_split(&[make_record("e:5", "f:6")], None)
+                .expect("republish after startup sweep");
+        assert_eq!(
+            published.generation, 6,
+            "generation 5 swept at startup must never be reused"
+        );
     }
 
     /// SetCameras rewrites all four pin keys, so a pin key repeated by hand

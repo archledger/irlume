@@ -6338,3 +6338,122 @@ fn grouped_rgb_only_capture_with_overlaps_warmup_and_blocks_capture_on_abort_ref
         assert!(resolved_enr.is_none());
     }
 }
+
+#[test]
+fn grouped_rgb_only_overlapped_capture_setup_excludes_warmup_and_defers_until_authorized() {
+    let _env = env_guard();
+    let mut shared = shared();
+    let _rig = OverlapRig::new("grouped-rgb-setup-timing");
+    let embed_space = shared.engine.embed_space().to_owned();
+    let ir_space = shared.engine.ir_space().to_owned();
+    let enr = sample_overlap_enrollment(
+        OVERLAP_USER,
+        Some(OVERLAP_UID),
+        None,
+        &embed_space,
+        &ir_space,
+    );
+    let mode = crate::unavailable_capture_mode_selection();
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    // 1. Authorized overlapped RGB-only attempt: warm-up takes 120ms, yet
+    //    CaptureSetup is measured immediately before stream arming (excluding
+    //    warm-up and join wait) while still deferred until authorization passes.
+    {
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.ir_available = false;
+        restore.engine.begin_capture_setup();
+        let mut resolved_enr = None;
+        let enr_for_join = enr.clone();
+        let mut finish =
+            |_engine: &mut Engine| -> Result<Enrollment, irlume_common::Result<Outcome>> {
+                Ok(enr_for_join.clone())
+            };
+        let join = crate::managed_pad::OverlappedStreamJoin {
+            loader_failed: Arc::new(AtomicBool::new(false)),
+            stop_draining: Arc::new(AtomicBool::new(true)),
+            finish: &mut finish,
+        };
+        let saw_setup_before_auth = std::cell::Cell::new(false);
+        let result = restore.engine.grouped_rgb_only_capture_with(
+            &mut resolved_enr,
+            Some(join),
+            &mode,
+            deadline,
+            &sink,
+            |_| Ok(()),
+            |_, _, _| {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(irlume_camera::StartupWait::Ready)
+            },
+            |_, _, authorize| {
+                saw_setup_before_auth.set(!sink.stage_timings(TraceStage::CaptureSetup).is_empty());
+                authorize();
+                Ok(irlume_camera::StartupWait::Ready)
+            },
+            |_, _| Ok(Vec::new()),
+        );
+        assert!(result.is_ok());
+        assert!(
+            !saw_setup_before_auth.get(),
+            "CaptureSetup must remain deferred until authorization completes"
+        );
+        let setup_timings = sink.stage_timings(TraceStage::CaptureSetup);
+        assert_eq!(setup_timings.len(), 1, "CaptureSetup must be emitted once");
+        assert!(
+            setup_timings[0] < 80_000,
+            "overlapped RGB-only CaptureSetup ({}us) must exclude 120ms stream warm-up",
+            setup_timings[0]
+        );
+        assert_eq!(
+            sink.stages_in_order(),
+            vec![TraceStage::CaptureSetup, TraceStage::SequentialRgbSample]
+        );
+    }
+
+    // 2. Authorization refusal must still withhold CaptureSetup completely.
+    {
+        let sink = TraceRecorder::new();
+        let restore = EngineRestore::new(&mut shared.engine);
+        restore.engine.ir_available = false;
+        restore.engine.begin_capture_setup();
+        let mut resolved_enr = None;
+        let mut finish =
+            |_engine: &mut Engine| -> Result<Enrollment, irlume_common::Result<Outcome>> {
+                Err(Ok(Outcome::deny_because(
+                    OutcomeKind::SetupUnavailable,
+                    OutcomeCause::NotEnrolledOnThisCamera,
+                    "refused",
+                )))
+            };
+        let join = crate::managed_pad::OverlappedStreamJoin {
+            loader_failed: Arc::new(AtomicBool::new(false)),
+            stop_draining: Arc::new(AtomicBool::new(true)),
+            finish: &mut finish,
+        };
+        let result = restore.engine.grouped_rgb_only_capture_with(
+            &mut resolved_enr,
+            Some(join),
+            &mode,
+            deadline,
+            &sink,
+            |_| Ok(()),
+            |_, _, _| Ok(irlume_camera::StartupWait::Ready),
+            |_, _, authorize| {
+                authorize();
+                Ok(irlume_camera::StartupWait::Ready)
+            },
+            |_, _| Ok(Vec::new()),
+        );
+        assert!(result.is_err());
+        assert!(
+            sink.stage_timings(TraceStage::CaptureSetup).is_empty(),
+            "deferred CaptureSetup must not be emitted on authorization refusal"
+        );
+        assert!(
+            restore.engine.capture_setup_started.is_none(),
+            "early authorization refusal must clear capture_setup_started"
+        );
+    }
+}

@@ -1585,6 +1585,22 @@ impl StageSink {
             })
             .collect()
     }
+
+    fn timings_us(&self, target: irlume_common::diagnostics::TraceStage) -> Vec<u64> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                irlume_common::diagnostics::TraceEventKind::StageTiming { stage, elapsed_us }
+                    if *stage == target =>
+                {
+                    Some(*elapsed_us)
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Each phase of the grouped route's sequential batch becomes its own
@@ -2583,8 +2599,11 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
     }
 
     // 1. Authorization refusal drops the warmed session strictly before any
-    //    pipelined `collect_batch` closure runs.
+    //    pipelined `collect_batch` closure runs, withholds `CaptureSetup`, and
+    //    clears `capture_setup_started` on the engine.
     let refusal_log = Rc::new(RefCell::new(Vec::new()));
+    let refusal_sink = StageSink::default();
+    shared.engine.begin_capture_setup();
     let mut resolved = None;
     let mut finish_refuse =
         |_engine: &mut Engine| Err(Err(irlume_common::Error::Enrollment("not enrolled".into())));
@@ -2598,7 +2617,7 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
         Some(join_refuse),
         &mode,
         deadline,
-        &(),
+        &refusal_sink,
         |_| {
             refusal_log.borrow_mut().push("open");
             Ok(GuardSession(Rc::clone(&refusal_log)))
@@ -2621,14 +2640,29 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
         Err(Err(irlume_common::Error::Enrollment(_)))
     ));
     assert!(resolved.is_none());
+    assert!(
+        refusal_sink
+            .timings_us(irlume_common::diagnostics::TraceStage::CaptureSetup)
+            .is_empty(),
+        "authorization refusal must not emit TraceStage::CaptureSetup"
+    );
+    assert!(
+        shared.engine.capture_setup_started.is_none(),
+        "early authorization refusal must clear capture_setup_started"
+    );
     assert_eq!(
         *refusal_log.borrow(),
         ["open", "warm-up", "serve", "drop-session"]
     );
 
-    // 2. Authorized overlap join populates `resolved_enr` first and hands the
-    //    warmed session directly to the pipelined `collect_batch` closure.
+    // 2. Authorized overlap join populates `resolved_enr` first, defers
+    //    `CaptureSetup` until authorization completes while excluding post-arm
+    //    warm-up work from its duration, and hands the warmed session directly
+    //    to the pipelined `collect_batch` closure.
     let ok_log = Rc::new(RefCell::new(Vec::new()));
+    let ok_sink = StageSink::default();
+    let saw_setup_before_auth = Cell::new(false);
+    shared.engine.begin_capture_setup();
     let mut resolved_ok = None;
     let mut enr_slot = Some(enr);
     let mut finish_ok = |_engine: &mut Engine| Ok(enr_slot.take().expect("called once"));
@@ -2644,17 +2678,23 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
             Some(join_ok),
             &mode,
             deadline,
-            &(),
+            &ok_sink,
             |_| {
                 ok_log.borrow_mut().push("open");
                 Ok(GuardSession(Rc::clone(&ok_log)))
             },
             |_s, _stop, _budget| {
                 ok_log.borrow_mut().push("warm-up");
+                std::thread::sleep(Duration::from_millis(120));
                 Ok(irlume_camera::StartupWait::Ready)
             },
             |_s, _budget, authorize| {
                 ok_log.borrow_mut().push("serve");
+                saw_setup_before_auth.set(
+                    !ok_sink
+                        .timings_us(irlume_common::diagnostics::TraceStage::CaptureSetup)
+                        .is_empty(),
+                );
                 authorize();
                 Ok(irlume_camera::StartupWait::Ready)
             },
@@ -2666,6 +2706,21 @@ fn grouped_rgb_only_capture_samples_composes_overlap_join_with_precomputed_halve
         )
         .expect("authorized overlap capture succeeds");
     assert!(resolved_ok.is_some());
+    assert!(
+        !saw_setup_before_auth.get(),
+        "CaptureSetup must remain deferred until authorization completes"
+    );
+    assert!(
+        shared.engine.capture_setup_started.is_none(),
+        "capture_setup_started must be cleared after capture setup completes"
+    );
+    let setup_us = ok_sink.timings_us(irlume_common::diagnostics::TraceStage::CaptureSetup);
+    assert_eq!(setup_us.len(), 1, "CaptureSetup must be emitted once");
+    assert!(
+        setup_us[0] < 80_000,
+        "overlapped RGB-only CaptureSetup ({}us) must exclude 120ms warm-up after arming",
+        setup_us[0]
+    );
     assert_eq!(samples, vec![(1, Some(10)), (2, Some(20))]);
     assert_eq!(
         *ok_log.borrow(),

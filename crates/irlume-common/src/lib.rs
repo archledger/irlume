@@ -423,6 +423,18 @@ pub fn write_0600_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     write_atomic_mode(path, bytes, 0o600)
 }
 
+/// Like [`write_0600_atomic`], reporting whether the content became visible
+/// when the directory durability step failed. `Err` means nothing was published.
+///
+/// # Errors
+/// Returns an I/O error if staging, syncing, or renaming the temporary file fails.
+pub fn write_0600_atomic_reporting(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<AtomicWrite> {
+    write_atomic_reporting(path, bytes, 0o600)
+}
+
 /// [`write_0600_atomic`] at a caller-chosen mode.
 ///
 /// Exists because not everything that needs the atomic, fsynced write is secret.

@@ -1200,6 +1200,15 @@ impl Engine {
                 Err(stop) => stop,
             }
         };
+        // Capture the setup duration immediately before stream arming begins
+        // (matching the non-overlapped path and docs/reference/TRACING.md),
+        // while keeping trace publication deferred until authorization passes.
+        // Taking the timestamp here also clears `capture_setup_started` on
+        // early refusal or error exits so a later call cannot observe stale state.
+        let capture_setup_elapsed = self
+            .capture_setup_started
+            .take()
+            .map(|started| started.elapsed());
         let mut session = match open_session(&control) {
             Ok(session) => session,
             Err(error) => {
@@ -1279,7 +1288,13 @@ impl Engine {
         *resolved_enr = Some(enrollment);
         emit_capture_context(mode, self.ir_available, diagnostics);
         emit_attempt_schedule(mode, self.ir_available, diagnostics);
-        self.emit_capture_setup(diagnostics);
+        if let Some(elapsed) = capture_setup_elapsed {
+            emit_trace_stage_ms(
+                diagnostics,
+                irlume_common::diagnostics::TraceStage::CaptureSetup,
+                elapsed.as_millis(),
+            );
+        }
         let started = Instant::now();
         let frames = collect_batch(self, session, &control);
         if frames.is_ok() {

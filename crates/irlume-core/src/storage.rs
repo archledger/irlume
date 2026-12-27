@@ -6371,12 +6371,9 @@ mod tests {
         let _g = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // The no-TPM plaintext path is the one exercisable in a unit test; on
-        // a box with /dev/tpm* present, save() would try to seal a real key.
-        if crate::template_key::tpm_reachable() {
-            eprintln!("skipping: TPM present; save() would touch real hardware");
-            return;
-        }
+        // Pin TPM presence off under ENV_LOCK so the plaintext atomic-save path
+        // is always exercised, including on TPM-equipped hosts.
+        let _no_tpm = crate::template_key::test_support::TpmPresence::force(false);
         let dir = std::env::temp_dir().join(format!("irlume-core-save-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -6386,11 +6383,21 @@ mod tests {
         e.user = "atomic-save-test".into();
         save(&e).unwrap();
         let path = profile_path(&e.user);
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let temp_prefix = format!(".{file_name}.tmp.");
+        let has_temp_residue = || {
+            fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&temp_prefix))
+            })
+        };
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(
-            !path.with_extension("json.tmp").exists(),
-            "a successful save must leave no temp file behind"
+            !has_temp_residue(),
+            "a successful save must leave no {temp_prefix}<pid>.<seq> temp file behind"
         );
         let before = fs::read(&path).unwrap();
 
@@ -6409,12 +6416,21 @@ mod tests {
             return;
         }
         let mut e2 = e.clone();
-        e2.require_eyes_open = true;
+        e2.profiles[0].name = "Face Profile Replacement".into();
+        let replacement_bytes = serialize_enrollment(&e2, None).unwrap();
+        assert_ne!(
+            replacement_bytes, before,
+            "replacement payload must serialize differently from the existing profile"
+        );
         assert!(
             save(&e2).is_err(),
             "save must fail when the temp file cannot be created"
         );
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            !has_temp_residue(),
+            "a failed save must leave no {temp_prefix}<pid>.<seq> temp file behind"
+        );
         assert_eq!(
             fs::read(&path).unwrap(),
             before,

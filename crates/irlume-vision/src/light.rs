@@ -20,7 +20,7 @@ const MAX_LUMA_GAIN: f32 = 8.0;
 
 /// Rescale each RGB pixel so its luma becomes `new_y[i]`, preserving hue.
 fn apply_luma_map(chip: &mut [u8], new_y: &[f32]) {
-    for (i, px) in chip.chunks_mut(3).enumerate() {
+    for (i, px) in chip.chunks_exact_mut(3).enumerate() {
         let y = luma(px[0], px[1], px[2]).max(1.0);
         let gain = (new_y[i] / y).clamp(0.0, MAX_LUMA_GAIN);
         for pc in px.iter_mut() {
@@ -36,19 +36,21 @@ pub fn darken(chip: &mut [u8], factor: f32) {
     }
 }
 
-/// Gamma correction. `g > 1` lifts shadows (brightens dark regions).
+/// Gamma correction on luma, rescaling RGB by per-pixel luma gain to preserve
+/// hue. `g > 1` lifts shadows (brightens dark regions).
 pub fn gamma(chip: &mut [u8], g: f32) {
+    if chip.len() < 3 || !g.is_finite() || g <= 0.0 {
+        return;
+    }
     let inv = 1.0 / g;
-    let lut: Vec<u8> = (0..256)
-        .map(|v| {
-            (255.0 * (v as f32 / 255.0).powf(inv))
-                .round()
-                .clamp(0.0, 255.0) as u8
+    let new_y: Vec<f32> = chip
+        .chunks_exact(3)
+        .map(|p| {
+            let y = luma(p[0], p[1], p[2]).clamp(0.0, 255.0);
+            255.0 * (y / 255.0).powf(inv)
         })
         .collect();
-    for v in chip.iter_mut() {
-        *v = lut[*v as usize];
-    }
+    apply_luma_map(chip, &new_y);
 }
 
 /// Global histogram equalization on luma.
@@ -172,6 +174,42 @@ mod tests {
         let mut c = chip(40);
         gamma(&mut c, 2.2);
         assert!(c[0] > 40, "gamma>1 should brighten dark pixel: {}", c[0]);
+    }
+
+    #[test]
+    fn gamma_preserves_hue_on_non_gray_rgb() {
+        fn hue_degrees(r: u8, g: u8, b: u8) -> f32 {
+            let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+            let max = rf.max(gf).max(bf);
+            let min = rf.min(gf).min(bf);
+            let delta = max - min;
+            assert!(delta > 0.0, "expected non-gray RGB pixel");
+            let raw = if (max - rf).abs() < f32::EPSILON {
+                60.0 * (((gf - bf) / delta) % 6.0)
+            } else if (max - gf).abs() < f32::EPSILON {
+                60.0 * (((bf - rf) / delta) + 2.0)
+            } else {
+                60.0 * (((rf - gf) / delta) + 4.0)
+            };
+            if raw < 0.0 {
+                raw + 360.0
+            } else {
+                raw
+            }
+        }
+
+        let mut px = [64u8, 32, 16];
+        let before_hue = hue_degrees(px[0], px[1], px[2]);
+        gamma(&mut px, 2.2);
+        assert!(
+            px[0] > 64 && px[1] > 32 && px[2] > 16,
+            "gamma>1 should brighten every non-zero channel: {px:?}"
+        );
+        let after_hue = hue_degrees(px[0], px[1], px[2]);
+        assert!(
+            (after_hue - before_hue).abs() < 1.0,
+            "gamma must preserve hue on non-gray RGB: before={before_hue:.2} deg, after={after_hue:.2} deg, px={px:?}"
+        );
     }
 
     #[test]

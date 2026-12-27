@@ -166,6 +166,11 @@ pub struct FaceProfile {
     /// calibration of the model you switched away from.
     #[serde(default)]
     pub ir_calibs: std::collections::BTreeMap<String, crate::calib::IrCalibration>,
+    /// Additive per-profile isometric IR calibration (Phase 1A, ADR-0004) keyed
+    /// by recognizer. Omitted when empty so downgrades to `<= v0.21.0` and
+    /// uncalibrated profiles stay byte-identical and deserialize cleanly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ir_calibs_v2: std::collections::BTreeMap<String, crate::calib::IsometricCalibration>,
 }
 
 impl FaceProfile {
@@ -408,6 +413,14 @@ impl FaceProfile {
         cov
     }
 
+    fn has_untagged_ir_in(&self, space: &str) -> bool {
+        self.scans.iter().any(|s| {
+            s.ir.is_some()
+                && s.ir_space.is_none()
+                && recognizer_space_matches(s.embed_space.as_deref(), space)
+        })
+    }
+
     /// This profile's calibration for `space`, or `None`.
     ///
     /// Falls back to the legacy single slot for the shipped recognizer, so a
@@ -418,11 +431,7 @@ impl FaceProfile {
     /// changes stored scans or calibration; adding tagged scans alone does not
     /// establish the provenance of a cache in a mixed legacy profile.
     pub fn calib_for(&self, space: &str) -> Option<&crate::calib::IrCalibration> {
-        if self.scans.iter().any(|s| {
-            s.ir.is_some()
-                && s.ir_space.is_none()
-                && recognizer_space_matches(s.embed_space.as_deref(), space)
-        }) {
+        if self.has_untagged_ir_in(space) {
             return None;
         }
         self.ir_calibs.get(space).or_else(|| {
@@ -447,6 +456,37 @@ impl FaceProfile {
         // an older irlume reading this file still finds it.
         if space == LEGACY_RECOGNIZER_SPACE {
             self.ir_calib = calib;
+        }
+    }
+
+    /// This profile's isometric calibration for `space`, or `None`.
+    ///
+    /// Enforces the same ADR-0004 untagged-IR provenance guard as
+    /// [`Self::calib_for`]: while `space` has any scan with `ir.is_some()` and
+    /// `ir_space.is_none()`, calibration is withheld without mutating stored
+    /// state.
+    pub fn calib_v2_for(&self, space: &str) -> Option<&crate::calib::IsometricCalibration> {
+        if self.has_untagged_ir_in(space) {
+            return None;
+        }
+        self.ir_calibs_v2.get(space)
+    }
+
+    /// Record (or clear) this profile's isometric calibration for `space`,
+    /// leaving every other recognizer's calibration and the legacy `ir_calib` /
+    /// `ir_calibs` slots untouched.
+    pub fn set_calib_v2_for(
+        &mut self,
+        space: &str,
+        calib: Option<crate::calib::IsometricCalibration>,
+    ) {
+        match calib {
+            Some(c) => {
+                self.ir_calibs_v2.insert(space.to_string(), c);
+            }
+            None => {
+                self.ir_calibs_v2.remove(space);
+            }
         }
     }
 }
@@ -783,6 +823,7 @@ fn migrate(old: LegacyProfile) -> Enrollment {
             ir_calibs: Default::default(),
             name: "Face Profile 1".into(),
             scans,
+            ir_calibs_v2: Default::default(),
         }],
         require_eyes_open: false,
         camera_binding: None,
@@ -3589,6 +3630,7 @@ mod tests {
                 scan_in_space("adapter", 4, Some("adapter:old")),
                 scan_in_space("old-dimension", 2, None),
             ],
+            ir_calibs_v2: Default::default(),
         });
         let before = serde_json::to_value(&enr).unwrap();
         for space in ["adapter:new", IR_RAW_SPACE] {
@@ -3612,6 +3654,7 @@ mod tests {
             scans: vec![scan_in_space("legacy", 4, None)],
             ir_calib: Some(c.clone()),
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         // Old calibration may have fitted this unknown IR, even though newly
         // tagged templates are the only templates that matching will admit.
@@ -3672,6 +3715,7 @@ mod tests {
                 ],
                 ir_calib: None,
                 ir_calibs: Default::default(),
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -3713,6 +3757,7 @@ mod tests {
                 scan("c", 3.0, Some("embed:model-b")),
                 scan("legacy", 4.0, None),
             ],
+            ir_calibs_v2: Default::default(),
         };
         assert_eq!(p.scans_in("embed:model-a"), 2);
         assert_eq!(p.scans_in("embed:model-b"), 1);
@@ -3738,6 +3783,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
 
         // A profile written before per-model keying carries only the legacy
@@ -3915,6 +3961,7 @@ mod tests {
                     ambient_lit: None,
                     generation: None,
                 }],
+                ir_calibs_v2: Default::default(),
             }],
             require_eyes_open: true,
             camera_binding: None,
@@ -6775,6 +6822,7 @@ mod tests {
             ir_calibs: Default::default(),
             name: "p".into(),
             scans: vec![scan_with_pitch(0.60)],
+            ir_calibs_v2: Default::default(),
         });
         assert!(e.pitch_neutral().is_none());
         // Add more -> median of {0.60, 0.58, 0.62} = 0.60.
@@ -6795,6 +6843,7 @@ mod tests {
             ir_calibs: Default::default(),
             name: "p".into(),
             scans: vec![scan_with_ir(1.5, 100.0)],
+            ir_calibs_v2: Default::default(),
         });
         assert!(e.ir_center_edge_ratio_floor().is_none());
 
@@ -6837,6 +6886,7 @@ mod tests {
                 scan_in_space("v1-256", 2, None), // unknown regardless of width
                 scan_in_space("tagged-short", 2, Some("raw")),
             ],
+            ir_calibs_v2: Default::default(),
         });
         // Only the explicitly matching tag is admitted in either pipeline.
         let raw: Vec<_> = e.ir_scans_for("raw", 4).iter().map(|s| s.1).collect();
@@ -6926,6 +6976,7 @@ mod tests {
                 },
                 scan_with_ir(1.5, 100.0),
             ],
+            ir_calibs_v2: Default::default(),
         });
         assert!(e.ir_center_edge_ratio_floor().is_none()); // only one IR-bearing scan
     }
@@ -6939,6 +6990,7 @@ mod tests {
             ir_calibs: Default::default(),
             name: "Face Profile 1".into(),
             scans: vec![],
+            ir_calibs_v2: Default::default(),
         });
         assert_eq!(e.next_profile_name(), "Face Profile 2");
         let p = &e.profiles[0];
@@ -7414,6 +7466,7 @@ mod tests {
                 ir_scan("fresh", Some("raw")),
                 ir_scan("legacy-untagged", None),
             ],
+            ir_calibs_v2: Default::default(),
         });
         // The upgrade-outage notice keys off this split: stale>0 AND usable==0.
         assert_eq!(e.stale_ir_scans("raw"), 2);
@@ -7567,6 +7620,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let legacy_cov = legacy_profile.coverage_in(space);
         assert_eq!(legacy_cov.total_scans, 2);
@@ -7658,6 +7712,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let cov = profile.coverage_in(space);
         assert_eq!(cov.total_scans, 8);
@@ -7717,6 +7772,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let empty_cov = empty.coverage_in(space);
         assert_eq!(empty_cov.yaw_bins_6, None);
@@ -7734,6 +7790,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let bad_cov = non_finite.coverage_in(space);
         assert_eq!(bad_cov.yaw_bins_6, None);
@@ -7770,6 +7827,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let sweep_cov = sweep.coverage_in(space);
         assert_eq!(sweep_cov.yaw_bins_6, Some([2, 1, 1, 2, 1, 2]));
@@ -7796,6 +7854,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let low_cov = low_cam.coverage_in(space);
         assert_eq!(low_cov.yaw_bins_6, None);
@@ -7819,6 +7878,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let bound_cov = boundaries.coverage_in(space);
         assert_eq!(bound_cov.yaw_bins_6, Some([1, 1, 1, 2, 1, 1]));
@@ -7832,6 +7892,7 @@ mod tests {
             scans: vec![mk("only", 0.60, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let single_cov = single_pitch.coverage_in(space);
         assert_eq!(single_cov.yaw_bins_6, None);
@@ -8021,6 +8082,7 @@ mod tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         assert_eq!(profile.evict_oldest_in("embed:b", 5), 5);
         for i in 41..=45 {
@@ -8058,6 +8120,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         legacy.scans.push(mk("b0", space_b, None));
         for i in 0..MAX_SCANS_PER_PROFILE {
@@ -8097,6 +8160,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         for i in 0..DEFAULT_ENROLL_SCANS {
             mixed.scans.push(mk(&format!("base{i}"), space_a, None));
@@ -8140,6 +8204,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         for i in 0..DEFAULT_ENROLL_SCANS {
             let gen = if i % 2 == 0 { None } else { Some(0) };
@@ -8160,6 +8225,7 @@ mod tests {
             scans: vec![mk("sat", space_a, Some(u32::MAX))],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         assert_eq!(saturated.max_generation_in(space_a), u32::MAX);
         assert_eq!(saturated.next_generation_in(space_a), u32::MAX);
@@ -8596,5 +8662,143 @@ mod tests {
         std::env::remove_var("IRLUME_STATE_DIR");
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn face_profile_with_ir_calibs_v2_downgrades_cleanly_to_legacy_v021_parser() {
+        #[derive(Debug, Deserialize)]
+        struct LegacyFaceProfileV021 {
+            name: String,
+            scans: Vec<FaceScan>,
+            #[serde(default)]
+            ir_calib: Option<crate::calib::IrCalibration>,
+            #[serde(default)]
+            ir_calibs: std::collections::BTreeMap<String, crate::calib::IrCalibration>,
+        }
+
+        let geo = crate::calib::IsometricCalibration::GeodesicTransportV1 {
+            u1: vec![1.0, 0.0, 0.0, 0.0],
+            u2: vec![0.0, 1.0, 0.0, 0.0],
+            cos_theta: 1.0,
+            sin_theta: 0.0,
+            theta_rad: 0.0,
+            fitted_pairs: 4,
+        };
+        let proc = crate::calib::IsometricCalibration::ProcrustesSubspaceV1 {
+            dim: 4,
+            rank: 2,
+            q_t: vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            delta: vec![0.0, 0.0, 0.0, 0.0],
+            lambda: 0.5,
+            max_angle_rad: 0.5,
+            fitted_pairs: 8,
+        };
+
+        let mut profile = FaceProfile {
+            name: "p".into(),
+            scans: vec![scan_in_space("tagged", 4, Some("raw"))],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+
+        // Empty ir_calibs_v2 must omit the key completely for byte-for-byte legacy parity.
+        let empty_json = serde_json::to_string(&profile).unwrap();
+        assert!(!empty_json.contains("\"ir_calibs_v2\""));
+        let empty_val = serde_json::to_value(&profile).unwrap();
+        assert!(empty_val.get("ir_calibs_v2").is_none());
+
+        // Populated with both IsometricCalibration variants; legacy slots remain empty.
+        profile.set_calib_v2_for(LEGACY_RECOGNIZER_SPACE, Some(geo.clone()));
+        profile.set_calib_v2_for("embed:other", Some(proc.clone()));
+        assert!(profile.ir_calib.is_none());
+        assert!(profile.ir_calibs.is_empty());
+
+        let populated_json = serde_json::to_string(&profile).unwrap();
+        let legacy: LegacyFaceProfileV021 =
+            serde_json::from_str(&populated_json).expect("v0.21 parser must ignore ir_calibs_v2");
+        assert_eq!(legacy.name, "p");
+        assert_eq!(legacy.scans.len(), 1);
+        assert_eq!(legacy.scans[0].name, "tagged");
+        assert!(legacy.ir_calib.is_none());
+        assert!(legacy.ir_calibs.is_empty());
+
+        // Round-trip in current parser preserves both variants.
+        let roundtrip: FaceProfile = serde_json::from_str(&populated_json).unwrap();
+        assert_eq!(roundtrip.calib_v2_for(LEGACY_RECOGNIZER_SPACE), Some(&geo));
+        assert_eq!(roundtrip.calib_v2_for("embed:other"), Some(&proc));
+    }
+
+    #[test]
+    fn calib_v2_for_enforces_adr0004_untagged_ir_withholding_and_per_recognizer_isolation() {
+        let geo = crate::calib::IsometricCalibration::GeodesicTransportV1 {
+            u1: vec![1.0, 0.0, 0.0, 0.0],
+            u2: vec![0.0, 1.0, 0.0, 0.0],
+            cos_theta: 1.0,
+            sin_theta: 0.0,
+            theta_rad: 0.0,
+            fitted_pairs: 5,
+        };
+        let proc = crate::calib::IsometricCalibration::ProcrustesSubspaceV1 {
+            dim: 4,
+            rank: 2,
+            q_t: vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            delta: vec![0.0, 0.0, 0.0, 0.0],
+            lambda: 0.5,
+            max_angle_rad: 0.5,
+            fitted_pairs: 9,
+        };
+
+        let mut p = FaceProfile {
+            name: "p".into(),
+            scans: vec![scan_in_space("legacy", 4, None)],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+
+        // 1. Untagged IR scan in LEGACY_RECOGNIZER_SPACE withholds calib_v2_for(LEGACY_RECOGNIZER_SPACE),
+        //    while calib_v2_for("embed:other") still returns Some.
+        p.set_calib_v2_for(LEGACY_RECOGNIZER_SPACE, Some(geo.clone()));
+        p.set_calib_v2_for("embed:other", Some(proc.clone()));
+        assert!(p.calib_v2_for(LEGACY_RECOGNIZER_SPACE).is_none());
+        assert_eq!(p.calib_v2_for("embed:other"), Some(&proc));
+        assert!(p.ir_calib.is_none());
+        assert!(p.ir_calibs.is_empty());
+
+        let before = serde_json::to_value(&p).unwrap();
+        assert!(p.calib_v2_for(LEGACY_RECOGNIZER_SPACE).is_none());
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            before,
+            "calib_v2_for read must preserve stored data"
+        );
+
+        // 2. Explicitly tagged IR scans return Some(&IsometricCalibration).
+        p.scans[0].ir_space = Some("raw".into());
+        assert_eq!(p.calib_v2_for(LEGACY_RECOGNIZER_SPACE), Some(&geo));
+        assert_eq!(p.calib_v2_for("embed:other"), Some(&proc));
+
+        // 3. set_calib_v2_for(space, None) removes only that recognizer's entry and does not
+        //    mutate ir_calib/ir_calibs in PR 1A.
+        let legacy_c = crate::calib::IrCalibration {
+            m: vec![vec![1.0]],
+            n_rows: vec![vec![1.0]],
+            lambda: 0.1,
+            fitted_pairs: 5,
+        };
+        p.set_calib_for(LEGACY_RECOGNIZER_SPACE, Some(legacy_c.clone()));
+        p.set_calib_for("embed:other", Some(legacy_c));
+
+        p.set_calib_v2_for("embed:other", None);
+        assert!(p.calib_v2_for("embed:other").is_none());
+        assert_eq!(p.calib_v2_for(LEGACY_RECOGNIZER_SPACE), Some(&geo));
+        assert!(p.ir_calib.is_some());
+        assert_eq!(p.ir_calibs.len(), 2);
+
+        p.set_calib_v2_for(LEGACY_RECOGNIZER_SPACE, None);
+        assert!(p.calib_v2_for(LEGACY_RECOGNIZER_SPACE).is_none());
+        assert!(p.ir_calib.is_some());
+        assert_eq!(p.ir_calibs.len(), 2);
     }
 }

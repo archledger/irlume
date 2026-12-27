@@ -339,6 +339,7 @@ fn primary_with(binding: Option<CameraBinding>, with_scans: bool) -> Enrollment 
             scans: vec![scan512(1, true, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
     }
     enrollment.camera_binding = binding;

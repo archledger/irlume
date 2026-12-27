@@ -104,6 +104,7 @@ fn backend_request_preparation_round_trip_keeps_both_profiles() {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         enrollment
     };

@@ -532,6 +532,7 @@ fn full_enrollment() -> crate::storage::Enrollment {
             scans,
             ir_calib: Some(calibration(&mut state)),
             ir_calibs,
+            ir_calibs_v2: Default::default(),
         });
     }
     enrollment

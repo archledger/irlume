@@ -2857,6 +2857,7 @@ mod adapter_match_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         enr
     }
@@ -13946,6 +13947,7 @@ impl Engine {
             ir_calibs: Default::default(),
             name: name.clone(),
             scans: Vec::new(),
+            ir_calibs_v2: Default::default(),
         };
         let mut ambient_lit = 0usize;
         // One capture session, one date (ADR-0030 §2); an added camera's
@@ -16704,6 +16706,7 @@ mod tests {
                 scans,
                 ir_calib: calib,
                 ir_calibs: Default::default(),
+                ir_calibs_v2: Default::default(),
             },
             probe,
         )
@@ -17755,12 +17758,14 @@ mod tests {
                     ir_calibs: Default::default(),
                     name: "Face Profile 1".into(),
                     scans: vec![scan(face1.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     name: "Face Profile 2".into(),
                     scans: vec![scan(face2.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
         };
@@ -18312,6 +18317,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         profile.scans.extend(
             (0..irlume_core::storage::MAX_SCANS_PER_PROFILE).map(|i| FaceScan {
@@ -18357,12 +18363,14 @@ mod tests {
                     ir_calibs: Default::default(),
                     name: "Mine".into(),
                     scans: vec![scan(mine.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     name: "Theirs".into(),
                     scans: vec![scan(theirs.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
             ..Default::default()
@@ -18425,6 +18433,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans: vec![scan(b)],
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -18454,6 +18463,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans: vec![foreign],
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -18509,6 +18519,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans,
+                ir_calibs_v2: Default::default(),
             });
             enr
         };
@@ -18585,6 +18596,7 @@ mod tests {
             ir_calibs: Default::default(),
             name: "P2".into(),
             scans: vec![ir_scan(face2.clone(), Some("adapter:deadbeef0123"))],
+            ir_calibs_v2: Default::default(),
         });
         let err = enroll_merge_target(
             &enr,
@@ -18884,6 +18896,7 @@ mod tests {
                 ambient_lit: None,
                 generation: None,
             }],
+            ir_calibs_v2: Default::default(),
         };
         let mut enr = Enrollment::new("u");
         enr.profiles.push(mk_prof("A", &a));
@@ -20284,6 +20297,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let a = Assessment {
             verdict: if deny { Verdict::Spoof } else { Verdict::Live },
@@ -20715,6 +20729,7 @@ mod engine_tests {
             scans: vec![scan512(seed, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e
     }
@@ -22037,6 +22052,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut prof);
         let calib = prof.ir_calib.as_ref().expect("calibration fitted");
@@ -22052,6 +22068,7 @@ mod engine_tests {
                     ..scan512(i, true, Some("raw"))
                 })
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut bad);
         assert!(bad.ir_calib.is_none());
@@ -22063,6 +22080,7 @@ mod engine_tests {
             scans: (0..5)
                 .map(|i| scan512(i, true, Some("adapter:deadbeef0123")))
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign);
         assert!(foreign.ir_calib.is_none());
@@ -22078,6 +22096,7 @@ mod engine_tests {
                     ..scan512(i, true, Some("raw"))
                 })
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign_rec);
         assert!(foreign_rec.ir_calib.is_none());
@@ -22116,6 +22135,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut fresh);
         assert!(fresh.ir_calib.is_none(), "adapter mode must not fit anew");
@@ -22157,6 +22177,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut prof);
         let shipped_pairs = prof
@@ -22414,6 +22435,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let o = s.engine.authenticate("irlume-test-empty", None).unwrap();
@@ -22427,6 +22449,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e.camera_binding = Some(CameraBinding::Ordinary {
             rgb: Some("dead:beef".into()),
@@ -22451,6 +22474,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut legacy = serde_json::to_value(&e).unwrap();
         legacy
@@ -22479,6 +22503,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s.engine.authenticate("irlume-test-cam", None).unwrap_err();
@@ -22512,6 +22537,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let sink = StageSink::default();
@@ -22662,6 +22688,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let unseals = std::sync::Arc::new(AtomicUsize::new(0));
@@ -22772,6 +22799,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let loaded = StageSink::default();
@@ -23012,6 +23040,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -23064,6 +23093,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &old);
         let path = dir.join("replacement-test.json");
@@ -23109,6 +23139,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Accept(std::cell::Cell<usize>);
         impl super::EnrollmentObserver for Accept {
@@ -23360,6 +23391,7 @@ mod engine_tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let cov = profile.coverage_in(space);
         assert_eq!(
@@ -23392,6 +23424,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Decline;
         impl super::EnrollmentObserver for Decline {
@@ -23449,6 +23482,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Decline(std::cell::Cell<usize>);
         impl super::EnrollmentObserver for Decline {
@@ -23594,6 +23628,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &old);
         let path = dir.join("candidate-test.json");
@@ -24309,6 +24344,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -24374,6 +24410,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let primary_before = std::fs::read(dir.join("irlume-test-add.json")).unwrap();
@@ -24393,6 +24430,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s.engine.add_scan("irlume-test-full", "P1", 1).unwrap_err();
@@ -24413,6 +24451,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -24632,6 +24671,7 @@ mod engine_tests {
                     ir_calibs: Default::default(),
                     name: "Face Profile 1".into(),
                     scans: vec![scan512(1, false, None)],
+                    ir_calibs_v2: Default::default(),
                 }],
             },
         );
@@ -26194,6 +26234,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         let cam_a = irlume_core::storage::CameraBinding::Ordinary {
@@ -26739,6 +26780,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut scans_merge = make_scans(Some(cam_a.clone())).into_iter();
         let err_merge = s
@@ -27356,6 +27398,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         // Secondary profile (idx 1): 30 legacy gen-0 scans.
         enr.profiles.push(FaceProfile {
@@ -27365,6 +27408,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         // Without allow_generational_prune, full primary profile keeps exact refusal.
@@ -27475,6 +27519,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         base_enr.profiles.push(FaceProfile {
             name: "Partner".into(),
@@ -27495,6 +27540,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         let make_captured = |rgb: Vec<f32>, binding: Option<CameraBinding>| {
@@ -27645,6 +27691,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut previous: Vec<_> = enr.profiles[0]
             .scans
@@ -27807,6 +27854,7 @@ mod engine_tests {
             scans,
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         assert!(enr.profiles[0].calib_for(&space).is_none());
 
@@ -27922,6 +27970,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e.profiles.push(FaceProfile {
             name: "Secondary".into(),
@@ -27933,6 +27982,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let emitter_touched = std::cell::Cell::new(false);

@@ -17076,6 +17076,7 @@ mod tests {
                     // tagging, the same rule matching applies.
                     scan("legacy", None),
                 ],
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -17132,12 +17133,14 @@ mod tests {
                         // position, not the name, carries the time.
                         scan("new", Some(1_790_000_100)),
                     ],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     name: "Undated".into(),
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     scans: vec![scan("a", None)],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
             ..Default::default()
@@ -17186,6 +17189,7 @@ mod tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let c = irlume_core::calib::IrCalibration {
             m: vec![],
@@ -17338,12 +17342,14 @@ mod tests {
                         mk_scan("s1", 0.50, Some(-0.15), Some(60.0), Some(false)),
                         mk_scan("s2", 0.50, Some(0.15), Some(190.0), Some(false)),
                     ],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     name: "Legacy".into(),
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     scans: vec![mk_scan("old", 0.50, None, None, None)],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
             ..Default::default()
@@ -26516,6 +26522,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         store.save(&enr).unwrap();
         let pub_lock = irlume_core::backend_enrollment::lock_face_publication("carol").unwrap();
@@ -27483,6 +27490,7 @@ mod tests {
                     .enumerate()
                     .map(|(i, s)| rgb_scan(s, i + 1))
                     .collect(),
+                ir_calibs_v2: Default::default(),
             }],
             require_eyes_open: false,
             camera_binding: None,
@@ -31167,6 +31175,7 @@ mod tests {
                 tagged("Face Scan 2", 4, "embed:model-b"),
                 tagged("Face Scan 3", 5, "embed:model-b"),
             ],
+            ir_calibs_v2: Default::default(),
         };
         mixed.set_calib_for(
             irlume_core::storage::LEGACY_RECOGNIZER_SPACE,
@@ -32479,6 +32488,7 @@ mod tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&sb.dir, &two_prof);
         match dispatch(
@@ -37002,6 +37012,7 @@ mod tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&sb.dir, &enr);
         let digest = irlume_common::sha256_hex(
@@ -37102,6 +37113,7 @@ mod tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(dir, &enr);
         let store = irlume_core::multi_camera::SecondaryStore {
@@ -37776,6 +37788,7 @@ mod tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&sb.dir, &enr);
         let digest = irlume_common::sha256_hex(
@@ -37969,6 +37982,7 @@ mod tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&sb.dir, &enr);
         std::fs::create_dir_all(sb.dir.join("keyring")).unwrap();

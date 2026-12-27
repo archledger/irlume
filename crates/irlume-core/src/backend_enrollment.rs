@@ -811,6 +811,7 @@ mod tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         enrollment
     }

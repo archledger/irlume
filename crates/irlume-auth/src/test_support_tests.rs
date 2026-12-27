@@ -272,6 +272,7 @@ fn whole_entry_authentication_grants_after_real_pad_retries() {
         scans: vec![scan],
         ir_calib: None,
         ir_calibs: Default::default(),
+        ir_calibs_v2: Default::default(),
     });
     std::fs::write(fixture.primary(), serde_json::to_vec(&enrollment).unwrap()).unwrap();
     let _admission = fixture
@@ -368,6 +369,7 @@ fn write_split_enrollment(shared: &mut Shared, fixture: &Fixture) {
         scans: vec![scan],
         ir_calib: None,
         ir_calibs: Default::default(),
+        ir_calibs_v2: Default::default(),
     });
     std::fs::write(fixture.primary(), serde_json::to_vec(&enrollment).unwrap()).unwrap();
 }

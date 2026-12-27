@@ -1359,6 +1359,7 @@ mod integration {
                     scans: vec![scan(0.1), scan(0.12), scan(0.14)],
                     ir_calib: None,
                     ir_calibs: Default::default(),
+                    ir_calibs_v2: Default::default(),
                 }],
                 ..Enrollment::default()
             };
@@ -1410,6 +1411,7 @@ mod integration {
                 scans: vec![scan(0.1), scan(0.12), scan(0.14)],
                 ir_calib: None,
                 ir_calibs: Default::default(),
+                ir_calibs_v2: Default::default(),
             }],
             ..Enrollment::default()
         };
